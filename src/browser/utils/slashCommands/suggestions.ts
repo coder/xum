@@ -3,7 +3,7 @@
  */
 
 import {
-  matchesNameBySegmentPrefix,
+  filterAndRankByNameMatch,
   matchesTextByWordPrefix,
 } from "@/browser/utils/suggestionMatching";
 import type { InvocableSkill } from "@/common/types/agentSkill";
@@ -24,25 +24,24 @@ interface SlashCandidate {
 }
 
 /**
- * Lists every name match first, then the candidates found only by a word of
- * their displayed description, each tier in source order. Matching the shown
- * description (plugin and server suffixes included) keeps what a row says and
- * what finds it the same. An empty partial lists everything in source order.
+ * Lists every name match first, best match first (exact name, then whole-name
+ * prefix, then segment prefix, so "/lint" puts a `lint` skill above
+ * `auto-lint`), then the candidates found only by a word of their displayed
+ * description, each tier in source order. Matching the shown description
+ * (plugin and server suffixes included) keeps what a row says and what finds it
+ * the same. An empty partial lists everything in source order.
  */
 function selectMatchingSuggestions(
   candidates: readonly SlashCandidate[],
   partial: string
 ): SlashSuggestion[] {
-  const nameMatches: SlashSuggestion[] = [];
-  const descriptionMatches: SlashSuggestion[] = [];
-  for (const candidate of candidates) {
-    if (matchesNameBySegmentPrefix(candidate.name, partial)) {
-      nameMatches.push(candidate.suggestion);
-    } else if (matchesTextByWordPrefix(candidate.suggestion.description, partial)) {
-      descriptionMatches.push(candidate.suggestion);
-    }
-  }
-  return [...nameMatches, ...descriptionMatches];
+  const nameMatches = filterAndRankByNameMatch(candidates, partial, (candidate) => candidate.name);
+  const named = new Set(nameMatches);
+  const descriptionMatches = candidates.filter(
+    (candidate) =>
+      !named.has(candidate) && matchesTextByWordPrefix(candidate.suggestion.description, partial)
+  );
+  return [...nameMatches, ...descriptionMatches].map((candidate) => candidate.suggestion);
 }
 
 function buildCommandCandidates(context: SlashSuggestionContext): SlashCandidate[] {
