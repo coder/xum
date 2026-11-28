@@ -19,3 +19,12 @@ export const MAX_IMAGE_DIMENSION = 2000;
 // bounded placeholder. 64 stays under Anthropic's 100-images-per-request
 // rejection threshold.
 export const MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST = 64;
+
+// Request-wide cap on media payload (base64 characters, which is what goes on the wire). The
+// parts cap alone let a long screenshot session resend 40 MB of images on every request, so the
+// provider answered HTTP 413 to each retry. Providers reject the whole request body, not one
+// image: Anthropic's first-party API allows 128 MB, Claude on Bedrock 20 MB, Claude on Google
+// Cloud 30 MB and Anthropic-managed clouds 32 MB; Gemini inline data 20 MB; OpenAI 50 MB of
+// images. Routes (Coder, custom base URLs) hide which platform serves a model, so the cap
+// fits the smallest of these and leaves room for text. Same eviction as the parts cap.
+export const MAX_TOOL_MEDIA_BYTES_PER_REQUEST = 12 * 1024 * 1024;

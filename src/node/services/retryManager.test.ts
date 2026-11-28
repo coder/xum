@@ -92,6 +92,36 @@ describe("RetryManager", () => {
     });
   }
 
+  it("stops retrying an error type at its consecutive limit", () => {
+    const { manager, events } = createRetryManager();
+    const scheduled = () => events.filter((event) => event.type === "auto-retry-scheduled").length;
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(scheduled()).toBe(1);
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(scheduled()).toBe(1);
+    expect(events.at(-1)).toEqual({ type: "auto-retry-abandoned", reason: "request_too_large" });
+    expect(manager.isRetryPending).toBe(false);
+
+    for (let i = 0; i < 20; i++) manager.handleStreamFailure({ type: "api" });
+    expect(scheduled()).toBe(11);
+    expect(manager.isRetryPending).toBe(false);
+  });
+
+  it("counts only consecutive failures of the same type toward the limit", () => {
+    const { manager, events } = createRetryManager();
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    manager.handleStreamFailure({ type: "network" });
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(events.filter((event) => event.type === "auto-retry-scheduled")).toHaveLength(3);
+    expect(manager.isRetryPending).toBe(true);
+
+    manager.cancel();
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(manager.isRetryPending).toBe(true);
+  });
+
   it("non-retryable error cancels pending retryable timer", async () => {
     const { manager, onRetry, events } = createRetryManager();
 

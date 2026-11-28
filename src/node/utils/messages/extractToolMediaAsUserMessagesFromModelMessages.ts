@@ -1,5 +1,8 @@
 import type { FilePart, ImagePart, ModelMessage, TextPart, ToolResultPart } from "ai";
-import { MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST } from "@/common/constants/imageAttachments";
+import {
+  MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
+  MAX_TOOL_MEDIA_BYTES_PER_REQUEST,
+} from "@/common/constants/imageAttachments";
 import { isRasterAttachmentMediaType } from "@/node/utils/attachments/resizeRasterImageAttachment";
 import { sanitizeAnthropicDocumentFilename } from "@/node/utils/messages/sanitizeAnthropicDocumentFilename";
 import {
@@ -30,12 +33,18 @@ type ToolResultOutput = ToolResultPart["output"];
  * text placeholders, and inserts a synthetic user message containing the extracted attachments.
  * After a deferred server tool call the attachments stay inside the tool result instead (see
  * holdsDeferredProviderToolCall).
+ *
+ * `maxMediaBytes` lowers the request-wide media byte cap (MAX_TOOL_MEDIA_BYTES_PER_REQUEST),
+ * for the retry of a request the provider rejected as too large.
  */
 export async function extractToolMediaAsUserMessagesFromModelMessages(
-  input: ModelMessage[]
+  input: ModelMessage[],
+  options: { maxMediaBytes?: number } = {}
 ): Promise<ModelMessage[]> {
-  const { messages, pools, evictedSyntheticParts, omittedByPart } =
-    await planWithInlineMedia(input);
+  const { messages, pools, evictedSyntheticParts, omittedByPart } = await planWithInlineMedia(
+    input,
+    options.maxMediaBytes
+  );
   const { extractionsByPart } = pools;
   const nothingToRewrite = extractionsByPart.size === 0 && evictedSyntheticParts.size === 0;
   if (nothingToRewrite) return messages;
@@ -209,11 +218,14 @@ async function createInlineMediaOutput(
 const MAX_INLINE_MEDIA_PREPARE_ROUNDS = 3;
 
 /** Plans the cap and prepares the inline media it keeps (see MAX_INLINE_MEDIA_PREPARE_ROUNDS). */
-async function planWithInlineMedia(input: ModelMessage[]) {
+async function planWithInlineMedia(
+  input: ModelMessage[],
+  maxMediaBytes = MAX_TOOL_MEDIA_BYTES_PER_REQUEST
+) {
   let messages = input;
   for (let round = 0; ; round++) {
     const pools = collectToolMedia(messages);
-    const plan = planRequestMediaCap(pools);
+    const plan = planRequestMediaCap(pools, maxMediaBytes);
     if (round === MAX_INLINE_MEDIA_PREPARE_ROUNDS) {
       const evicted = new Set(plan.evictedSyntheticParts);
       for (const item of unpreparedInlineMedia(messages)) evicted.add(item);
@@ -250,15 +262,18 @@ function unpreparedInlineMedia(messages: ModelMessage[]): object[] {
  * kinds: media already in the request (synthetic parts, MCP images inside tool results) is
  * evicted, and new extractions are omitted behind bounded placeholders. One order for both
  * keeps a rebuild (which extracts every step's media again) and an in-turn step (which sees
- * earlier steps' media as synthetic parts) dropping the same items.
+ * earlier steps' media as synthetic parts) dropping the same items. The byte cap drops in the
+ * same order until the request's media (reserved uploads included) fits `maxMediaBytes`.
  */
-function planRequestMediaCap(pools: ToolMediaPools) {
+function planRequestMediaCap(pools: ToolMediaPools, maxMediaBytes: number) {
   const budget = Math.max(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - pools.reservedMediaParts);
-  const overBudget = Math.max(
-    0,
-    pools.syntheticMediaParts.length + pools.totalAttachments - budget
+  const overParts = Math.max(0, pools.syntheticMediaParts.length + pools.totalAttachments - budget);
+  const evictableBytes = pools.order.reduce(
+    (sum, entry) => sum + entry.sizes.reduce((a, b) => a + b, 0),
+    0
   );
-  return planMediaCap(pools.order, overBudget);
+  const overBytes = pools.reservedMediaBytes + evictableBytes - maxMediaBytes;
+  return planMediaCap(pools.order, overParts, overBytes);
 }
 
 /**
@@ -273,6 +288,7 @@ function collectToolMedia(messages: ModelMessage[]) {
     extractionsByPart: new Map(),
     totalAttachments: 0,
     reservedMediaParts: 0,
+    reservedMediaBytes: 0,
     syntheticMediaParts: [],
     order: [],
   };
@@ -300,20 +316,32 @@ interface ToolMediaPools {
   extractionsByPart: Map<object, NonNullable<ReturnType<typeof extractAttachmentsFromToolOutput>>>;
   totalAttachments: number;
   reservedMediaParts: number;
+  reservedMediaBytes: number;
   syntheticMediaParts: unknown[];
-  /** Evictable media and extractions in message order, oldest first (see planMediaCap). */
-  order: Array<{ key: object; count: number; extraction: boolean }>;
+  /**
+   * Evictable media and extractions in message order, oldest first (see planMediaCap), with the
+   * payload size of each item (one for an existing part, one per attachment of an extraction).
+   */
+  order: Array<{ key: object; sizes: number[]; extraction: boolean }>;
 }
 
-/** Drops the oldest `overBudget` media items of `order`: evicts existing ones, omits extractions. */
-function planMediaCap(order: ToolMediaPools["order"], overBudget: number) {
+/**
+ * Drops the oldest media items of `order` until `overParts` items and `overBytes` bytes are
+ * gone: evicts existing ones, omits extractions.
+ */
+function planMediaCap(order: ToolMediaPools["order"], overParts: number, overBytes: number) {
   const evictedSyntheticParts = new Set<unknown>();
   const omittedByPart = new Map<object, number>();
-  let remaining = overBudget;
+  let parts = overParts;
+  let bytes = overBytes;
   for (const entry of order) {
-    if (remaining === 0) break;
-    const dropped = Math.min(remaining, entry.count);
-    remaining -= dropped;
+    if (parts <= 0 && bytes <= 0) break;
+    let dropped = 0;
+    while (dropped < entry.sizes.length && (parts > 0 || bytes > 0)) {
+      parts--;
+      bytes -= entry.sizes[dropped];
+      dropped++;
+    }
     if (entry.extraction) omittedByPart.set(entry.key, dropped);
     else evictedSyntheticParts.add(entry.key);
   }
@@ -322,7 +350,31 @@ function planMediaCap(order: ToolMediaPools["order"], overBudget: number) {
 
 function addEvictableMedia(pools: ToolMediaPools, parts: object[]): void {
   pools.syntheticMediaParts.push(...parts);
-  for (const key of parts) pools.order.push({ key, count: 1, extraction: false });
+  for (const key of parts) {
+    pools.order.push({ key, sizes: [mediaPayloadLength(key)], extraction: false });
+  }
+}
+
+/**
+ * Wire size of a media part's payload: base64 characters, or the base64 length of raw bytes.
+ * Reads `image` (ImagePart), `data` (FilePart, tool-result media items) and the nested
+ * `{ type: "data", data }` shape of mcpToModelOutput.
+ */
+function mediaPayloadLength(part: unknown): number {
+  const record = part as { image?: unknown; data?: unknown };
+  return payloadLength(record.image ?? record.data);
+}
+
+function payloadLength(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (value instanceof URL) return value.href.length;
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    return Math.ceil(value.byteLength / 3) * 4;
+  }
+  if (typeof value === "object" && value !== null && "data" in value) {
+    return payloadLength((value as { data: unknown }).data);
+  }
+  return 0;
 }
 
 function collectMessageMedia(part: unknown, pools: ToolMediaPools): void {
@@ -332,6 +384,7 @@ function collectMessageMedia(part: unknown, pools: ToolMediaPools): void {
     addEvictableMedia(pools, [part as object]);
   } else {
     pools.reservedMediaParts++;
+    pools.reservedMediaBytes += mediaPayloadLength(part);
   }
 }
 
@@ -348,11 +401,17 @@ function collectToolResultMedia(part: ToolResultPart, pools: ToolMediaPools): vo
   }
   // This part is extracted again, which leaves its inline media in place: it reserves its share.
   if (part.output.type === "content") {
-    pools.reservedMediaParts += part.output.value.filter(isSyntheticToolMediaPart).length;
+    const reserved = part.output.value.filter(isSyntheticToolMediaPart);
+    pools.reservedMediaParts += reserved.length;
+    for (const item of reserved) pools.reservedMediaBytes += mediaPayloadLength(item);
   }
   pools.extractionsByPart.set(part, extracted);
   pools.totalAttachments += extracted.attachments.length;
-  pools.order.push({ key: part, count: extracted.attachments.length, extraction: true });
+  pools.order.push({
+    key: part,
+    sizes: extracted.attachments.map((attachment) => attachment.data.length),
+    extraction: true,
+  });
 }
 
 /** Media items a tool result carries inline (see collectToolResultMedia). */

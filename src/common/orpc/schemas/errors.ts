@@ -73,6 +73,7 @@ export const StreamErrorTypeSchema = z.enum([
   "network", // Network/fetch errors
   "context_exceeded", // Context length/token limit exceeded
   "context_budget_blocked", // Local assembled-request preflight refused an oversized request
+  "request_too_large", // Request body over the provider's or a proxy's byte limit (HTTP 413); see RetryManager
   "quota", // Usage quota/billing limits
   "model_not_found", // Model does not exist
   "runtime_not_ready", // Container/runtime doesn't exist or failed to start (permanent)

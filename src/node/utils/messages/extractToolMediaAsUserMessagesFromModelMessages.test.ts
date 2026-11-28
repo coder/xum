@@ -836,6 +836,66 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
     expect(serialized).toContain("JVBERi1AAA");
   });
 
+  describe("request media byte cap", () => {
+    const attachCall = (index: number): ModelMessage[] => [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: `call-${index}`, toolName: "attach_file", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: `call-${index}`,
+            toolName: "attach_file",
+            output: {
+              type: "content",
+              value: [{ type: "media", data: `JVBERi${index}AAA`, mediaType: "application/pdf" }],
+            },
+          } as unknown as ToolResultPart,
+        ],
+      },
+    ];
+
+    it("drops the oldest tool media until the request fits the byte budget", async () => {
+      const input = [0, 1, 2].flatMap(attachCall);
+      // Each payload is 10 base64 characters: 25 fits the two newest.
+      const serialized = JSON.stringify(
+        await extractToolMediaAsUserMessagesFromModelMessages(input, { maxMediaBytes: 25 })
+      );
+
+      expect(serialized).not.toContain("JVBERi0AAA");
+      expect(serialized).toContain("JVBERi1AAA");
+      expect(serialized).toContain("JVBERi2AAA");
+      expect(serialized).toContain("1 extracted media attachment(s) omitted");
+    });
+
+    it("a zero budget drops every tool attachment but keeps the user's uploads", async () => {
+      const input: ModelMessage[] = [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "upload" },
+            { type: "file", mediaType: "application/pdf", data: "VVNFUlVQTE9BRA==" },
+          ],
+        },
+        ...attachCall(0),
+        ...attachCall(1),
+      ];
+
+      const serialized = JSON.stringify(
+        await extractToolMediaAsUserMessagesFromModelMessages(input, { maxMediaBytes: 0 })
+      );
+
+      expect(serialized).toContain("VVNFUlVQTE9BRA==");
+      expect(serialized).not.toContain("JVBERi0AAA");
+      expect(serialized).not.toContain("JVBERi1AAA");
+    });
+  });
+
   it("is a no-op when there is no media", async () => {
     const input: ModelMessage[] = [
       {

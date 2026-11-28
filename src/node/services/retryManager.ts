@@ -7,6 +7,7 @@ import {
   type RetryState,
 } from "@/common/utils/messages/retryState";
 import {
+  getConsecutiveAutoRetryLimit,
   isNonRetryableSendError,
   isNonRetryableStreamError,
 } from "@/common/utils/messages/retryEligibility";
@@ -42,6 +43,8 @@ export type RetryStatusEvent =
 
 export class RetryManager {
   private state: RetryState<RetryFailureError>;
+  /** Failures in a row with the type of state.lastError (getConsecutiveAutoRetryLimit). */
+  private sameTypeFailures = 0;
   /**
    * The forked retry fiber: sleeps for the backoff delay (Effect's clock
    * registers a plain `setTimeout` under the hood), then emits
@@ -107,7 +110,11 @@ export class RetryManager {
     // Check non-retryable errors using extracted common utils.
     // Cancel any pending retry first — a retryable error may have scheduled
     // a timer, but a later non-retryable error supersedes it.
-    if (isNonRetryableSendError(error) || isNonRetryableStreamError(error)) {
+    if (
+      isNonRetryableSendError(error) ||
+      isNonRetryableStreamError(error) ||
+      this.exceedsConsecutiveRetryLimit(error)
+    ) {
       this.onStatusChange({ type: "auto-retry-abandoned", reason: error.type });
       return;
     }
@@ -134,6 +141,14 @@ export class RetryManager {
     }
 
     this.scheduleRetry(delay, scheduledGeneration, scheduledEvent.attempt);
+  }
+
+  /** Counts this failure; true once its type failed more times in a row than its limit allows. */
+  private exceedsConsecutiveRetryLimit(error: RetryFailureError): boolean {
+    this.sameTypeFailures =
+      this.state.lastError?.type === error.type ? this.sameTypeFailures + 1 : 1;
+    const limit = getConsecutiveAutoRetryLimit(error.type);
+    return limit != null && this.sameTypeFailures > limit;
   }
 
   /**

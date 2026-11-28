@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { APICallError, LoadAPIKeyError, RetryError } from "ai";
+import { APICallError, LoadAPIKeyError, RetryError, StreamProviderError } from "ai";
 import {
   categorizeAPICallError,
   categorizeError,
@@ -43,6 +43,19 @@ describe("categorizeError", () => {
     ["structured cause", { error: { code: "rate_limit_exceeded" } }, "rate_limit"],
     // A structured shape without a known code falls through to the message rules.
     ["unknown structured code", Object.assign(new Error("network down"), { error: {} }), "network"],
+    [
+      "provider stream error typed request_too_large",
+      new StreamProviderError({ message: "too big", type: "request_too_large" }),
+      "request_too_large",
+    ],
+    [
+      "Anthropic request_too_large wrapped in a generic stream error",
+      new StreamProviderError({
+        message: 'Error: {"type":"error","error":{"type":"request_too_large","message":"x"}}',
+        type: "error",
+      }),
+      "request_too_large",
+    ],
     ["plain error", new Error("boom"), "api"],
     ["non-error value", "boom", "unknown"],
   ];
@@ -90,6 +103,27 @@ describe("categorizeAPICallError", () => {
     ],
     ["token without a limit stays api", apiError(400, "token exceeds"), "api"],
     ["generic 400 is api", apiError(400, "Bad request"), "api"],
+    ["a proxy's bare 413", apiError(413, "Request Entity Too Large"), "request_too_large"],
+    [
+      "Anthropic request_too_large type off 413",
+      apiError(400, "x", { error: { type: "request_too_large" } }),
+      "request_too_large",
+    ],
+    [
+      "Google payload size before the token rule",
+      apiError(400, "Request payload size exceeds the limit: 20971520 bytes (token)."),
+      "request_too_large",
+    ],
+    [
+      "OpenAI tokens-per-minute 429 stays rate_limit",
+      apiError(429, "Request too large for gpt-4o on tokens per min (TPM): Limit 30000"),
+      "rate_limit",
+    ],
+    [
+      "too large for a model is not a byte limit",
+      apiError(400, "Request too large for gpt-4o"),
+      "api",
+    ],
   ];
   for (const [name, error, expected] of cases) {
     test(name, () => {
@@ -104,6 +138,7 @@ describe("categorizeStructuredError", () => {
     ["not_found_error type", { error: { type: "not_found_error" } }, "model_not_found"],
     ["context length", { error: { code: "context_length_exceeded" } }, "context_exceeded"],
     ["rate limit", { error: { code: "rate_limit_exceeded" } }, "rate_limit"],
+    ["request_too_large type", { error: { type: "request_too_large" } }, "request_too_large"],
     ["unknown code", { error: { code: "other" } }, null],
     ["null error", { error: null }, null],
     ["string error", { error: "nope" }, null],
@@ -160,6 +195,11 @@ describe("categorizeErrorMessage", () => {
     ["model access short", new Error("you don't have access to the model"), "model_not_found"],
     ["model no access", new Error("model: no access"), "model_not_found"],
     ["model alone is not a match", new Error("model overloaded"), "api"],
+    [
+      "request too large before maximum",
+      new Error("request exceeds the maximum allowed number of bytes"),
+      "request_too_large",
+    ],
     ["context before quota", new Error("context limit"), "context_exceeded"],
     ["too long", new Error("too long"), "context_exceeded"],
     ["maximum before limit", new Error("maximum limit"), "context_exceeded"],

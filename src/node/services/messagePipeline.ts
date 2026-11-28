@@ -72,6 +72,8 @@ export interface PrepareMessagesOptions {
   anthropicCacheTtl?: AnthropicCacheTtl | null;
   /** Workspace ID (used only for debug logging). */
   workspaceId: string;
+  /** Lower request-wide tool-media byte cap (see AssemblePromptPayloadOptions.maxToolMediaBytes). */
+  maxToolMediaBytes?: number;
   /**
    * Tools the request marks for native Anthropic deferred loading. Non-empty
    * only in native tool-search mode, where replayed tool_catalog_search results
@@ -137,6 +139,7 @@ export async function prepareMessagesForProvider(
     deferLoadingToolNames,
     replayReceiptMessages,
     toolCallReplayNamespace,
+    maxToolMediaBytes,
   } = opts;
 
   // --- XumMessage-level transforms ---
@@ -241,8 +244,12 @@ export async function prepareMessagesForProvider(
   // replaces appended it after the whole assistant row instead. Every later thinking block of
   // that turn then lost part of its prefix, and Anthropic rejected it ("Content that preceded
   // this block when it was created is missing").
-  const messagesWithToolMediaExtracted =
-    await extractToolMediaAsUserMessagesFromModelMessages(rawModelMessages);
+  const messagesWithToolMediaExtracted = await extractToolMediaAsUserMessagesFromModelMessages(
+    rawModelMessages,
+    {
+      maxMediaBytes: maxToolMediaBytes,
+    }
+  );
 
   const modelMessages = applyNativeToolSearchReplay(
     normalizeLegacyToolSearchMessages(

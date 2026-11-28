@@ -60,6 +60,24 @@ const NON_RETRYABLE_STREAM_ERRORS = [
   "plugin_blocked", // The plugin refuses the same message again
 ] as const satisfies readonly StreamErrorType[];
 
+/**
+ * Retryable stream errors that an identical request usually reproduces: RetryManager retries
+ * each at most this many times in a row, then abandons and leaves the error to the user.
+ */
+const CONSECUTIVE_AUTO_RETRY_LIMITS: Partial<Record<StreamErrorType, number>> = {
+  // The retry is smaller (AgentSession drops older tool attachments); another one is not.
+  request_too_large: 1,
+  // Unclassified provider rejections, mostly 4xx. Bounded so one cannot retry for hours.
+  api: 10,
+};
+
+/** How many consecutive auto-retries an error type gets, or undefined for no limit. */
+export function getConsecutiveAutoRetryLimit(type: string): number | undefined {
+  return Object.hasOwn(CONSECUTIVE_AUTO_RETRY_LIMITS, type)
+    ? CONSECUTIVE_AUTO_RETRY_LIMITS[type as StreamErrorType]
+    : undefined;
+}
+
 const NON_RETRYABLE_STREAM_ERROR_SET = new Set<string>(NON_RETRYABLE_STREAM_ERRORS);
 const PROVIDER_CONFIG_FIXABLE_ERROR_SET = new Set<string>([
   ...PROVIDER_CONFIG_FIXABLE_STREAM_ERRORS,
