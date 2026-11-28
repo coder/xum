@@ -925,6 +925,50 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
       );
     });
 
+    it("prepares tool images one at a time, newest first, only until the budget is full", async () => {
+      // Distinct bytes: preparation is cached per payload.
+      const pngs = await Promise.all(Array.from({ length: 10 }, () => noisyPngBase64(200)));
+      const input = pngs.map((png, i): ModelMessage[] => [
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: `call-${i}`,
+              toolName: "attach_file",
+              output: {
+                type: "content",
+                value: [{ type: "media", mediaType: "image/png", data: png }],
+              } as unknown as ToolResultPart["output"],
+            },
+          ],
+        },
+      ]);
+      const original = toolResultAttachments.prepareExtractedToolAttachmentForProvider;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const prepare = jest
+        .spyOn(toolResultAttachments, "prepareExtractedToolAttachmentForProvider")
+        .mockImplementation(async (attachment) => {
+          maxInFlight = Math.max(maxInFlight, ++inFlight);
+          try {
+            return await original(attachment);
+          } finally {
+            inFlight--;
+          }
+        });
+      try {
+        await extractToolMediaAsUserMessagesFromModelMessages(input.flat(), {
+          maxMediaBytes: pngs[9].length + pngs[8].length + 1,
+        });
+        // The two newest fit; the third is the one that fills the budget.
+        expect(prepare).toHaveBeenCalledTimes(3);
+        expect(maxInFlight).toBe(1);
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+
     it("a zero budget drops every tool attachment but keeps the user's uploads", async () => {
       const input: ModelMessage[] = [
         {

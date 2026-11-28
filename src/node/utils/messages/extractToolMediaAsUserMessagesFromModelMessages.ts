@@ -243,7 +243,7 @@ async function planWithInlineMedia(
   for (let round = 0; ; round++) {
     const pools = collectToolMedia(messages);
     const partsPlan = planMediaCap(pools.order, partsOverCap(pools), 0);
-    await measurePreparedExtractions(pools, partsPlan.omittedByPart, prepare);
+    await measurePreparedExtractions(pools, partsPlan.omittedByPart, prepare, maxMediaBytes);
     const plan = planRequestMediaCap(pools, maxMediaBytes);
     if (round === MAX_INLINE_MEDIA_PREPARE_ROUNDS) {
       const evicted = new Set(plan.evictedSyntheticParts);
@@ -338,24 +338,49 @@ function createAttachmentPreparer(): AttachmentPreparer {
   };
 }
 
-/** Replaces the sizes of the extracted attachments the parts cap keeps with their prepared sizes. */
+/**
+ * Replaces the sizes of the extracted attachments the parts cap keeps with their prepared sizes,
+ * newest first and one at a time, until the media fills `maxMediaBytes`: preparation decodes
+ * (and may resize) each image, so a flood of large images is neither held at once nor prepared
+ * past the point where the byte cap drops everything older anyway.
+ */
 async function measurePreparedExtractions(
   pools: ToolMediaPools,
   omittedByPart: ReadonlyMap<object, number>,
-  prepare: AttachmentPreparer
+  prepare: AttachmentPreparer,
+  maxMediaBytes: number
 ): Promise<void> {
-  await Promise.all(
-    pools.order.map(async (entry) => {
-      const extraction = entry.extraction ? pools.extractionsByPart.get(entry.key) : undefined;
-      if (extraction === undefined) return;
-      const omitted = omittedByPart.get(entry.key) ?? 0;
-      const kept = extraction.attachments.slice(omitted);
-      const prepared = await Promise.all(kept.map(prepare));
-      prepared.forEach((result, index) => {
-        entry.sizes[omitted + index] = result.type === "text" ? 0 : result.attachment.data.length;
-      });
-    })
-  );
+  let remaining = maxMediaBytes - pools.reservedMediaBytes;
+  for (const entry of [...pools.order].reverse()) {
+    if (remaining < 0) return;
+    const extraction = entry.extraction ? pools.extractionsByPart.get(entry.key) : undefined;
+    remaining = await measureEntryNewestFirst(
+      entry,
+      extraction?.attachments ?? [],
+      omittedByPart.get(entry.key) ?? 0,
+      prepare,
+      remaining
+    );
+  }
+}
+
+/** measurePreparedExtractions for one entry; returns the budget left after it. */
+async function measureEntryNewestFirst(
+  entry: ToolMediaPools["order"][number],
+  attachments: ExtractedToolAttachment[],
+  omitted: number,
+  prepare: AttachmentPreparer,
+  remaining: number
+): Promise<number> {
+  for (let index = entry.sizes.length - 1; index >= 0 && remaining >= 0; index--) {
+    const attachment = index >= omitted ? attachments.at(index) : undefined;
+    if (attachment !== undefined) {
+      const result = await prepare(attachment);
+      entry.sizes[index] = result.type === "text" ? 0 : result.attachment.data.length;
+    }
+    remaining -= entry.sizes[index];
+  }
+  return remaining;
 }
 
 /**
