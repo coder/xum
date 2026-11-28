@@ -435,8 +435,8 @@ export interface StreamMessageOptions {
    * trimmed on this attempt too, since nothing would retry it at 1M.
    */
   compactionContextRetryAvailable?: boolean;
-  /** See AssemblePromptPayloadOptions.maxToolMediaBytes; AgentSession sets it after a 413. */
-  maxToolMediaBytes?: number;
+  /** See AssemblePromptPayloadOptions.dropToolMedia; AgentSession sets it after a 413. */
+  dropToolMedia?: boolean;
   /**
    * Model floor already resolved by AgentSession (config.json
    * minThinkingLevelByModel → resolveMinimumThinkingLevel). Passed down so
@@ -1796,7 +1796,7 @@ export class TurnRequestBuilder {
       openaiTruncationModeOverride,
       compactionInputBudgetScale,
       compactionContextRetryAvailable,
-      maxToolMediaBytes,
+      dropToolMedia,
       muxMetadata,
       minThinkingLevel: providedMinThinkingLevel,
     } = opts;
@@ -3712,7 +3712,7 @@ export class TurnRequestBuilder {
               workspaceId,
               tagHistoryItemIds: tokenBudgetEnabled,
               ...compactionInputBudget,
-              maxToolMediaBytes,
+              dropToolMedia,
               requestContextMessage: mcpAppContextMessage,
             },
             {

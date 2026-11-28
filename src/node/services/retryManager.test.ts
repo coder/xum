@@ -121,6 +121,23 @@ describe("RetryManager", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it("a deferred retry neither uses up nor resets the limit", async () => {
+    const { manager, events } = createRetryManager();
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    await adjustPastAnyBackoff();
+    manager.handleStreamFailure({
+      type: "unknown",
+      message: "retry_deferred_busy",
+      deferred: true,
+    });
+    expect(manager.isRetryPending).toBe(true);
+    await adjustPastAnyBackoff();
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(manager.isRetryPending).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "auto-retry-abandoned", reason: "request_too_large" });
+  });
+
   it("counts only consecutive failures of the same type toward the limit", async () => {
     const { manager } = createRetryManager();
 

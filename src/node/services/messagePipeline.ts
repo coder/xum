@@ -72,8 +72,8 @@ export interface PrepareMessagesOptions {
   anthropicCacheTtl?: AnthropicCacheTtl | null;
   /** Workspace ID (used only for debug logging). */
   workspaceId: string;
-  /** Lower request-wide tool-media byte cap (see AssemblePromptPayloadOptions.maxToolMediaBytes). */
-  maxToolMediaBytes?: number;
+  /** Drop every tool attachment (see AssemblePromptPayloadOptions.dropToolMedia). */
+  dropToolMedia?: boolean;
   /**
    * Tools the request marks for native Anthropic deferred loading. Non-empty
    * only in native tool-search mode, where replayed tool_catalog_search results
@@ -139,7 +139,7 @@ export async function prepareMessagesForProvider(
     deferLoadingToolNames,
     replayReceiptMessages,
     toolCallReplayNamespace,
-    maxToolMediaBytes,
+    dropToolMedia,
   } = opts;
 
   // --- XumMessage-level transforms ---
@@ -247,7 +247,7 @@ export async function prepareMessagesForProvider(
   const messagesWithToolMediaExtracted = await extractToolMediaAsUserMessagesFromModelMessages(
     rawModelMessages,
     {
-      maxMediaBytes: maxToolMediaBytes,
+      dropToolMedia,
     }
   );
 

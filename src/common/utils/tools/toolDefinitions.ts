@@ -79,7 +79,6 @@ import {
   MEMORY_TOOL_COMMANDS,
 } from "@/common/utils/tools/bashCommandAlias";
 import { STATUS_PAGE_AGENT_MAX_UPDATE_CHARS } from "@/common/constants/artifacts";
-import { MAX_TOOL_MEDIA_BYTES_PER_REQUEST } from "@/common/constants/imageAttachments";
 import {
   ConfigMutationPathSchema,
   ConfigOperationsSchema,
@@ -2581,7 +2580,7 @@ export const TOOL_DEFINITIONS = {
     description:
       "Attach a file of any type from any path, including outside the workspace, for later model steps. " +
       "Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with file_read. " +
-      `A request carries at most ${MAX_TOOL_MEDIA_BYTES_PER_REQUEST / (1024 * 1024)} MiB of attachments; older ones are dropped first, so attach only what you need and prefer small or cropped images.`,
+      "Each attachment is sent again with every later request, so attach only what you need and prefer small or cropped images.",
     schema: z.preprocess(
       normalizeFilePath,
       z

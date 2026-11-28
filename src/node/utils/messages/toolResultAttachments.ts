@@ -623,15 +623,15 @@ export function createToolAttachmentSummaryText(count: number): string {
 }
 
 /**
- * Placeholder for extracted attachments dropped by the request-wide media caps
- * (MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST, MAX_TOOL_MEDIA_BYTES_PER_REQUEST): capture
- * bounds bytes and per-container parts, not distinct records across a transcript, so a looped
- * media tool could otherwise fan out tens of thousands of synthetic provider parts (r28
- * security), or resend more bytes than the provider accepts in one request. The newest
- * attachments are kept.
+ * Placeholder for extracted attachments dropped by the request-wide media cap
+ * (see MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST): capture bounds bytes and
+ * per-container parts, not distinct records across a transcript, so a looped
+ * media tool could otherwise fan out tens of thousands of synthetic provider
+ * parts (r28 security). The newest attachments are kept. The retry of a request
+ * the provider rejected as too large drops them all (dropToolMedia).
  */
 export function createOmittedToolAttachmentText(omitted: number): string {
-  return `[${omitted} extracted media attachment(s) omitted: request-wide cap of ${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST} media parts or the request size limit reached; newest attachments are kept. Attach a file again if you still need it.]`;
+  return `[${omitted} extracted media attachment(s) omitted: the request-wide cap of ${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST} media parts keeps the newest, or the provider rejected the request as too large. Attach a file again if you still need it.]`;
 }
 
 /**

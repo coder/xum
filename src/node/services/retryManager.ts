@@ -19,6 +19,8 @@ export interface RetryFailureError {
   message?: string;
   /** Provider-requested wait (Retry-After) for a rate-limited stream; see calculateRetryDelay. */
   retryAfterMs?: number;
+  /** The retry sent no request (the session was busy): see exceedsConsecutiveRetryLimit. */
+  deferred?: boolean;
 }
 
 // Status events emitted during auto-retry lifecycle
@@ -43,8 +45,8 @@ export type RetryStatusEvent =
 
 export class RetryManager {
   private state: RetryState<RetryFailureError>;
-  /** Failures in a row with the type of state.lastError (getConsecutiveAutoRetryLimit). */
-  private sameTypeFailures = 0;
+  /** Provider failures in a row of one type (getConsecutiveAutoRetryLimit), until cancel(). */
+  private consecutiveFailures: { type: string; count: number } | null = null;
   /**
    * The forked retry fiber: sleeps for the backoff delay (Effect's clock
    * registers a plain `setTimeout` under the hood), then emits
@@ -146,20 +148,23 @@ export class RetryManager {
   }
 
   /**
-   * Counts this failure, unless it repeats one whose retry has not run yet; true once its type
-   * failed more times in a row than its limit allows.
+   * Counts this failure in its type's run; true once the run is longer than the type's limit
+   * allows. A repeated report before the retry runs is the same failure, and a deferred retry
+   * sent no request: neither counts nor breaks the run.
    */
   private exceedsConsecutiveRetryLimit(error: RetryFailureError, repeat: boolean): boolean {
-    if (this.state.lastError?.type !== error.type) this.sameTypeFailures = 1;
-    else if (!repeat) this.sameTypeFailures++;
-    const limit = getConsecutiveAutoRetryLimit(error.type);
-    return limit != null && this.sameTypeFailures > limit;
+    if (error.deferred === true) return false;
+    const run = this.consecutiveFailures;
+    if (run?.type !== error.type) this.consecutiveFailures = { type: error.type, count: 1 };
+    else if (!repeat) run.count++;
+    return this.hasExhaustedRetryLimit(error.type);
   }
 
   /** True once handleStreamFailure abandoned `type` at its consecutive limit, until cancel(). */
   hasExhaustedRetryLimit(type: string): boolean {
     const limit = getConsecutiveAutoRetryLimit(type);
-    return limit != null && this.state.lastError?.type === type && this.sameTypeFailures > limit;
+    const run = this.consecutiveFailures;
+    return limit != null && run?.type === type && run.count > limit;
   }
 
   /**
@@ -281,6 +286,7 @@ export class RetryManager {
   cancel(): void {
     this.retryGeneration += 1;
     this.state = createFreshRetryState<RetryFailureError>();
+    this.consecutiveFailures = null;
     this.interruptRetryFiber();
   }
 

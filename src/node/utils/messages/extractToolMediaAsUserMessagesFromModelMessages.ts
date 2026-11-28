@@ -1,8 +1,5 @@
 import type { FilePart, ImagePart, ModelMessage, TextPart, ToolResultPart } from "ai";
-import {
-  MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
-  MAX_TOOL_MEDIA_BYTES_PER_REQUEST,
-} from "@/common/constants/imageAttachments";
+import { MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST } from "@/common/constants/imageAttachments";
 import { isRasterAttachmentMediaType } from "@/node/utils/attachments/resizeRasterImageAttachment";
 import { sanitizeAnthropicDocumentFilename } from "@/node/utils/messages/sanitizeAnthropicDocumentFilename";
 import {
@@ -34,18 +31,16 @@ type ToolResultOutput = ToolResultPart["output"];
  * After a deferred server tool call the attachments stay inside the tool result instead (see
  * holdsDeferredProviderToolCall).
  *
- * `maxMediaBytes` lowers the request-wide media byte cap (MAX_TOOL_MEDIA_BYTES_PER_REQUEST),
- * for the retry of a request the provider rejected as too large.
+ * `dropToolMedia` drops every tool attachment (the user's own uploads stay), for the retry of a
+ * request the provider rejected as too large.
  */
 export async function extractToolMediaAsUserMessagesFromModelMessages(
   input: ModelMessage[],
-  options: { maxMediaBytes?: number } = {}
+  options: { dropToolMedia?: boolean } = {}
 ): Promise<ModelMessage[]> {
-  const prepare = createAttachmentPreparer();
   const { messages, pools, evictedSyntheticParts, omittedByPart } = await planWithInlineMedia(
     input,
-    prepare,
-    options.maxMediaBytes
+    options.dropToolMedia === true
   );
   const { extractionsByPart } = pools;
   const nothingToRewrite = extractionsByPart.size === 0 && evictedSyntheticParts.size === 0;
@@ -104,10 +99,7 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
         // attachments 1:1.
         const output = coalesceAttachmentPlaceholders(extracted.newOutput, keptHere.length);
         if (inlineMedia) {
-          return {
-            ...part,
-            output: await createInlineMediaOutput(output, keptHere, omittedHere, prepare),
-          };
+          return { ...part, output: await createInlineMediaOutput(output, keptHere, omittedHere) };
         }
         keptAttachments = [...keptAttachments, ...keptHere];
         return { ...part, output: output as ToolResultOutput };
@@ -131,12 +123,7 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
     );
     if (totalExtracted > 0 && !inlineMedia) {
       result.push(
-        await createSyntheticUserMessage(
-          keptAttachments,
-          omittedForMessage,
-          totalExtracted,
-          prepare
-        )
+        await createSyntheticUserMessage(keptAttachments, omittedForMessage, totalExtracted)
       );
     }
   }
@@ -177,8 +164,7 @@ type ContentOutputItem = Extract<ToolResultOutput, { type: "content" }>["value"]
 async function createInlineMediaOutput(
   output: unknown,
   keptAttachments: ExtractedToolAttachment[],
-  omittedCount: number,
-  prepare: AttachmentPreparer
+  omittedCount: number
 ): Promise<ToolResultOutput> {
   const record = output as { type?: unknown; value?: unknown };
   const value: ContentOutputItem[] =
@@ -198,7 +184,7 @@ async function createInlineMediaOutput(
     value.push({ type: "text", text: createOmittedToolAttachmentText(omittedCount) });
   }
   for (const attachment of keptAttachments) {
-    const providerReadyAttachment = await prepare(attachment);
+    const providerReadyAttachment = await prepareExtractedToolAttachmentForProvider(attachment);
     if (providerReadyAttachment.type === "text") {
       value.push({ type: "text", text: providerReadyAttachment.text });
       continue;
@@ -228,29 +214,18 @@ async function createInlineMediaOutput(
  */
 const MAX_INLINE_MEDIA_PREPARE_ROUNDS = 3;
 
-/**
- * Plans the caps and prepares the inline media they keep (see MAX_INLINE_MEDIA_PREPARE_ROUNDS).
- * Media is prepared for everything the parts cap keeps before the byte cap measures it: a
- * resize can shrink a screenshot several times, and measuring the original would drop media
- * that fits once prepared.
- */
-async function planWithInlineMedia(
-  input: ModelMessage[],
-  prepare: AttachmentPreparer,
-  maxMediaBytes = MAX_TOOL_MEDIA_BYTES_PER_REQUEST
-) {
+/** Plans the cap and prepares the inline media it keeps (see MAX_INLINE_MEDIA_PREPARE_ROUNDS). */
+async function planWithInlineMedia(input: ModelMessage[], dropToolMedia: boolean) {
   let messages = input;
   for (let round = 0; ; round++) {
     const pools = collectToolMedia(messages);
-    const partsPlan = planMediaCap(pools.order, partsOverCap(pools), 0);
-    await measurePreparedExtractions(pools, partsPlan.omittedByPart, prepare, maxMediaBytes);
-    const plan = planRequestMediaCap(pools, maxMediaBytes);
+    const plan = planRequestMediaCap(pools, dropToolMedia);
     if (round === MAX_INLINE_MEDIA_PREPARE_ROUNDS) {
       const evicted = new Set(plan.evictedSyntheticParts);
       for (const item of unpreparedInlineMedia(messages)) evicted.add(item);
       return { messages, pools, ...plan, evictedSyntheticParts: evicted };
     }
-    const prepared = await prepareInlineMediaForProvider(messages, partsPlan.evictedSyntheticParts);
+    const prepared = await prepareInlineMediaForProvider(messages, plan.evictedSyntheticParts);
     if (prepared === messages) return { messages, pools, ...plan };
     messages = prepared;
   }
@@ -281,106 +256,17 @@ function unpreparedInlineMedia(messages: ModelMessage[]): object[] {
  * kinds: media already in the request (synthetic parts, MCP images inside tool results) is
  * evicted, and new extractions are omitted behind bounded placeholders. One order for both
  * keeps a rebuild (which extracts every step's media again) and an in-turn step (which sees
- * earlier steps' media as synthetic parts) dropping the same items. The byte cap drops in the
- * same order until the request's media (reserved uploads included) fits `maxMediaBytes`.
+ * earlier steps' media as synthetic parts) dropping the same items. `dropToolMedia` leaves no
+ * allowance, so every item is dropped.
  */
-function planRequestMediaCap(pools: ToolMediaPools, maxMediaBytes: number) {
-  const evictableBytes = pools.order.reduce(
-    (sum, entry) => sum + entry.sizes.reduce((a, b) => a + b, 0),
-    0
+function planRequestMediaCap(pools: ToolMediaPools, dropToolMedia: boolean) {
+  const allowance = dropToolMedia ? 0 : MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST;
+  const budget = Math.max(0, allowance - pools.reservedMediaParts);
+  const overBudget = Math.max(
+    0,
+    pools.syntheticMediaParts.length + pools.totalAttachments - budget
   );
-  const overBytes = pools.reservedMediaBytes + evictableBytes - maxMediaBytes;
-  return planMediaCap(pools.order, partsOverCap(pools), overBytes);
-}
-
-/** Evictable media items over the request-wide parts cap (reserved uploads count first). */
-function partsOverCap(pools: ToolMediaPools): number {
-  const budget = Math.max(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - pools.reservedMediaParts);
-  return Math.max(0, pools.syntheticMediaParts.length + pools.totalAttachments - budget);
-}
-
-type ProviderReadyToolAttachment = Awaited<
-  ReturnType<typeof prepareExtractedToolAttachmentForProvider>
->;
-type AttachmentPreparer = (
-  attachment: ExtractedToolAttachment
-) => Promise<ProviderReadyToolAttachment>;
-
-/**
- * prepareExtractedToolAttachmentForProvider with each raster prepared once per request: the
- * byte cap measures the prepared size and the emission sends those bytes, and the planning
- * rounds extract the same payloads again.
- */
-function createAttachmentPreparer(): AttachmentPreparer {
-  const rasters = new Map<string, Promise<ProviderReadyToolAttachment>>();
-  return async (attachment) => {
-    if (!isRasterAttachmentMediaType(attachment.mediaType)) {
-      return prepareExtractedToolAttachmentForProvider(attachment);
-    }
-    const key = `${attachment.mediaType}\n${attachment.data}`;
-    let prepared = rasters.get(key);
-    if (prepared === undefined) {
-      prepared = prepareExtractedToolAttachmentForProvider(attachment);
-      rasters.set(key, prepared);
-    }
-    const result = await prepared;
-    // The cache is keyed by bytes: keep this attachment's own filename.
-    return result.type === "attachment"
-      ? {
-          type: "attachment",
-          attachment: {
-            ...attachment,
-            data: result.attachment.data,
-            mediaType: result.attachment.mediaType,
-          },
-        }
-      : result;
-  };
-}
-
-/**
- * Replaces the sizes of the extracted attachments the parts cap keeps with their prepared sizes,
- * newest first and one at a time, until the media fills `maxMediaBytes`: preparation decodes
- * (and may resize) each image, so a flood of large images is neither held at once nor prepared
- * past the point where the byte cap drops everything older anyway.
- */
-async function measurePreparedExtractions(
-  pools: ToolMediaPools,
-  omittedByPart: ReadonlyMap<object, number>,
-  prepare: AttachmentPreparer,
-  maxMediaBytes: number
-): Promise<void> {
-  let remaining = maxMediaBytes - pools.reservedMediaBytes;
-  for (const entry of [...pools.order].reverse()) {
-    if (remaining < 0) return;
-    const extraction = entry.extraction ? pools.extractionsByPart.get(entry.key) : undefined;
-    remaining = await measureEntryNewestFirst(
-      entry,
-      extraction?.attachments ?? [],
-      omittedByPart.get(entry.key) ?? 0,
-      prepare,
-      remaining
-    );
-  }
-}
-
-/** measurePreparedExtractions for one entry; returns the budget left after it. */
-async function measureEntryNewestFirst(
-  entry: ToolMediaPools["order"][number],
-  attachments: ExtractedToolAttachment[],
-  omitted: number,
-  prepare: AttachmentPreparer,
-  remaining: number
-): Promise<number> {
-  for (let index = entry.sizes.length - 1; index >= 0 && remaining >= 0; index--) {
-    const attachment = index >= omitted ? attachments.at(index) : undefined;
-    if (attachment !== undefined) {
-      const result = await prepare(attachment);
-      entry.sizes[index] = result.type === "text" ? 0 : result.attachment.data.length;
-    }
-    remaining -= entry.sizes[index];
-  }
-  return remaining;
+  return planMediaCap(pools.order, overBudget);
 }
 
 /**
@@ -395,7 +281,6 @@ function collectToolMedia(messages: ModelMessage[]) {
     extractionsByPart: new Map(),
     totalAttachments: 0,
     reservedMediaParts: 0,
-    reservedMediaBytes: 0,
     syntheticMediaParts: [],
     order: [],
   };
@@ -423,32 +308,20 @@ interface ToolMediaPools {
   extractionsByPart: Map<object, NonNullable<ReturnType<typeof extractAttachmentsFromToolOutput>>>;
   totalAttachments: number;
   reservedMediaParts: number;
-  reservedMediaBytes: number;
   syntheticMediaParts: unknown[];
-  /**
-   * Evictable media and extractions in message order, oldest first (see planMediaCap), with the
-   * payload size of each item (one for an existing part, one per attachment of an extraction).
-   */
-  order: Array<{ key: object; sizes: number[]; extraction: boolean }>;
+  /** Evictable media and extractions in message order, oldest first (see planMediaCap). */
+  order: Array<{ key: object; count: number; extraction: boolean }>;
 }
 
-/**
- * Drops the oldest media items of `order` until `overParts` items and `overBytes` bytes are
- * gone: evicts existing ones, omits extractions.
- */
-function planMediaCap(order: ToolMediaPools["order"], overParts: number, overBytes: number) {
+/** Drops the oldest `overBudget` media items of `order`: evicts existing ones, omits extractions. */
+function planMediaCap(order: ToolMediaPools["order"], overBudget: number) {
   const evictedSyntheticParts = new Set<unknown>();
   const omittedByPart = new Map<object, number>();
-  let parts = overParts;
-  let bytes = overBytes;
+  let remaining = overBudget;
   for (const entry of order) {
-    if (parts <= 0 && bytes <= 0) break;
-    let dropped = 0;
-    while (dropped < entry.sizes.length && (parts > 0 || bytes > 0)) {
-      parts--;
-      bytes -= entry.sizes[dropped];
-      dropped++;
-    }
+    if (remaining === 0) break;
+    const dropped = Math.min(remaining, entry.count);
+    remaining -= dropped;
     if (entry.extraction) omittedByPart.set(entry.key, dropped);
     else evictedSyntheticParts.add(entry.key);
   }
@@ -457,31 +330,7 @@ function planMediaCap(order: ToolMediaPools["order"], overParts: number, overByt
 
 function addEvictableMedia(pools: ToolMediaPools, parts: object[]): void {
   pools.syntheticMediaParts.push(...parts);
-  for (const key of parts) {
-    pools.order.push({ key, sizes: [mediaPayloadLength(key)], extraction: false });
-  }
-}
-
-/**
- * Wire size of a media part's payload: base64 characters, or the base64 length of raw bytes.
- * Reads `image` (ImagePart), `data` (FilePart, tool-result media items) and the nested
- * `{ type: "data", data }` shape of mcpToModelOutput.
- */
-function mediaPayloadLength(part: unknown): number {
-  const record = part as { image?: unknown; data?: unknown };
-  return payloadLength(record.image ?? record.data);
-}
-
-function payloadLength(value: unknown): number {
-  if (typeof value === "string") return value.length;
-  if (value instanceof URL) return value.href.length;
-  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
-    return Math.ceil(value.byteLength / 3) * 4;
-  }
-  if (typeof value === "object" && value !== null && "data" in value) {
-    return payloadLength((value as { data: unknown }).data);
-  }
-  return 0;
+  for (const key of parts) pools.order.push({ key, count: 1, extraction: false });
 }
 
 function collectMessageMedia(part: unknown, pools: ToolMediaPools): void {
@@ -491,7 +340,6 @@ function collectMessageMedia(part: unknown, pools: ToolMediaPools): void {
     addEvictableMedia(pools, [part as object]);
   } else {
     pools.reservedMediaParts++;
-    pools.reservedMediaBytes += mediaPayloadLength(part);
   }
 }
 
@@ -508,17 +356,11 @@ function collectToolResultMedia(part: ToolResultPart, pools: ToolMediaPools): vo
   }
   // This part is extracted again, which leaves its inline media in place: it reserves its share.
   if (part.output.type === "content") {
-    const reserved = part.output.value.filter(isSyntheticToolMediaPart);
-    pools.reservedMediaParts += reserved.length;
-    for (const item of reserved) pools.reservedMediaBytes += mediaPayloadLength(item);
+    pools.reservedMediaParts += part.output.value.filter(isSyntheticToolMediaPart).length;
   }
   pools.extractionsByPart.set(part, extracted);
   pools.totalAttachments += extracted.attachments.length;
-  pools.order.push({
-    key: part,
-    sizes: extracted.attachments.map((attachment) => attachment.data.length),
-    extraction: true,
-  });
+  pools.order.push({ key: part, count: extracted.attachments.length, extraction: true });
 }
 
 /** Media items a tool result carries inline (see collectToolResultMedia). */
@@ -689,8 +531,7 @@ function evictSyntheticMediaParts(
 async function createSyntheticUserMessage(
   keptAttachments: ExtractedToolAttachment[],
   omittedCount: number,
-  totalExtracted: number,
-  prepare: AttachmentPreparer
+  totalExtracted: number
 ): Promise<ModelMessage> {
   const content: Array<TextPart | ImagePart | FilePart> = [
     {
@@ -700,7 +541,7 @@ async function createSyntheticUserMessage(
   ];
 
   for (const attachment of keptAttachments) {
-    const providerReadyAttachment = await prepare(attachment);
+    const providerReadyAttachment = await prepareExtractedToolAttachmentForProvider(attachment);
     if (providerReadyAttachment.type === "text") {
       content.push({
         type: "text",

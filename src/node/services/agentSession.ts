@@ -2673,6 +2673,7 @@ export class AgentSession {
           {
             type: "unknown",
             message: "retry_deferred_busy",
+            deferred: true,
           },
           isCurrent
         );
@@ -9609,8 +9610,8 @@ export class AgentSession {
    * succeeds, requests (RetryManager's one retry, a manual retry, the next send) carry no older
    * tool media: the history only grows, so the same request would be rejected again.
    */
-  private toolMediaRetryInput(): { maxToolMediaBytes?: number } {
-    return this.failureTypesSinceSuccess.has("request_too_large") ? { maxToolMediaBytes: 0 } : {};
+  private toolMediaRetryInput(): { dropToolMedia?: boolean } {
+    return this.failureTypesSinceSuccess.has("request_too_large") ? { dropToolMedia: true } : {};
   }
 
   /**

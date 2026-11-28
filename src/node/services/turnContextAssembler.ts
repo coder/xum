@@ -359,11 +359,10 @@ export interface AssemblePromptPayloadOptions {
    */
   compactionInputBudgetTokens?: number;
   /**
-   * The retry of a request the provider rejected as too large: a lower request-wide cap on tool
-   * media bytes (MAX_TOOL_MEDIA_BYTES_PER_REQUEST otherwise), so older tool attachments become
-   * omission notes. Later steps of the turn use the normal cap again.
+   * The retry of a request the provider rejected as too large: every tool attachment becomes an
+   * omission note (the user's own uploads stay). Later steps of the turn use the normal cap.
    */
-  maxToolMediaBytes?: number;
+  dropToolMedia?: boolean;
   /**
    * Request-only user-role context (MCP Apps model context), never persisted. It goes before the
    * newest user row (insertRequestContextMessage has the trailing-partial rule), or last when
@@ -837,7 +836,7 @@ export async function assemblePromptPayload(
       ? collectDeferLoadingToolNames(options.tools)
       : options.deferLoadingToolNames,
     toolCallReplayNamespace: requestProviderOptionsNamespace(options),
-    maxToolMediaBytes: options.maxToolMediaBytes,
+    dropToolMedia: options.dropToolMedia,
   });
   // Without a cached system row nothing is frozen (rowsSupported), so this is also the sent one.
   let system: Instructions | undefined = options.systemMessage;

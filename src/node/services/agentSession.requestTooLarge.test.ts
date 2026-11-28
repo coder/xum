@@ -17,15 +17,15 @@ type Outcome = "too-large" | "ok";
 
 async function sessionWithOutcomes(workspaceId: string, outcomes: Outcome[]) {
   const clock = makeTestEffectRunner();
-  const requests: Array<{ maxToolMediaBytes?: number }> = [];
+  const requests: Array<{ dropToolMedia?: boolean }> = [];
   const started = Array.from({ length: outcomes.length + 1 }, () => Promise.withResolvers<void>());
   const h = await createAgentSessionHarness({
     workspaceId,
     captureEvents: true,
     streamManager: createTestStreamManager(undefined, clock.runner),
     aiServiceOverrides: {
-      streamMessage: (request: { maxToolMediaBytes?: number }) => {
-        requests.push({ maxToolMediaBytes: request.maxToolMediaBytes });
+      streamMessage: (request: { dropToolMedia?: boolean }) => {
+        requests.push({ dropToolMedia: request.dropToolMedia });
         started[requests.length - 1]?.resolve();
         const messageId = `assistant-${requests.length}`;
         const outcome = outcomes[requests.length - 1] ?? "too-large";
@@ -83,7 +83,7 @@ test("a request too large retries once without older tool media, then stops", as
     expect(h.session.hasPendingAutoRetry()).toBe(true);
 
     await h.runRetry();
-    expect(h.requests).toEqual([{ maxToolMediaBytes: undefined }, { maxToolMediaBytes: 0 }]);
+    expect(h.requests).toEqual([{ dropToolMedia: undefined }, { dropToolMedia: true }]);
     expect(h.session.hasPendingAutoRetry()).toBe(false);
     expect(h.events).toContainEqual({
       type: "auto-retry-abandoned",
@@ -113,9 +113,9 @@ test("a turn that succeeds after the shrunk retry sends tool media normally agai
     await h.runRetry();
     expect((await h.session.sendMessage("next", options)).success).toBe(true);
     await h.session.waitForIdle();
-    expect(h.requests.map((request) => request.maxToolMediaBytes)).toEqual([
+    expect(h.requests.map((request) => request.dropToolMedia)).toEqual([
       undefined,
-      0,
+      true,
       undefined,
     ]);
   } finally {
