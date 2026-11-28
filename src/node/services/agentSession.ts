@@ -12281,6 +12281,10 @@ export class AgentSession {
     return this.retryManager.isRetryPending || this.coordinator.retryStarting;
   }
 
+  hasExhaustedAutoRetryLimit(errorType: string): boolean {
+    return this.retryManager.hasExhaustedRetryLimit(errorType);
+  }
+
   hasPendingManualFollowUp(): boolean {
     return !this.messageQueue.isEmpty() || this.coordinator.manualFollowUpPending;
   }

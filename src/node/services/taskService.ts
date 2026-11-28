@@ -327,7 +327,10 @@ import {
 } from "@/node/services/subagentFailureArtifacts";
 import { secretsToRecord } from "@/common/types/secrets";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isNonRetryableStreamError } from "@/common/utils/messages/retryEligibility";
+import {
+  getConsecutiveAutoRetryLimit,
+  isNonRetryableStreamError,
+} from "@/common/utils/messages/retryEligibility";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
@@ -21720,7 +21723,9 @@ export class TaskService implements AgentTaskIntegration {
 
     if (status !== "awaiting_report") {
       // Retryable errors during `running` are handled by the agent session's
-      // retry loop; TaskService only intervenes once the task owes its report.
+      // retry loop; TaskService only intervenes once the task owes its report,
+      // or once that loop gave up.
+      await this.failTaskIfAutoRetryExhausted(workspaceId, entry, event, errorAttemptId);
       return;
     }
 
@@ -21738,6 +21743,38 @@ export class TaskService implements AgentTaskIntegration {
       reason: "error",
       error: event,
     });
+  }
+
+  /**
+   * A retryable error type with a consecutive limit (getConsecutiveAutoRetryLimit) that the
+   * session's RetryManager abandoned: no retry and no later stream event follow, so the task
+   * settles like a non-retryable error instead of leaving its parent waiting until timeout.
+   * Waits for the session's decision first, as the context_exceeded path does.
+   */
+  private async failTaskIfAutoRetryExhausted(
+    workspaceId: string,
+    entry: { projectPath: string; workspace: WorkspaceConfigEntry },
+    event: ErrorEvent,
+    errorAttemptId: string | undefined
+  ): Promise<void> {
+    const errorType = event.errorType;
+    if (errorType == null || getConsecutiveAutoRetryLimit(errorType) == null) return;
+    await this.workspaceService.waitForPendingStreamErrorRecoveryDecision(
+      workspaceId,
+      event.messageId
+    );
+    if (!this.workspaceService.hasExhaustedAutoRetryLimit(workspaceId, errorType)) return;
+    log.error("Task stream error exhausted its auto-retries; interrupting task", {
+      workspaceId,
+      errorType,
+      error: event.error,
+    });
+    await this.failAgentTaskTerminally(
+      workspaceId,
+      entry,
+      { errorType, errorMessage: event.error },
+      { expectedAttemptId: errorAttemptId ?? null }
+    );
   }
 
   /**

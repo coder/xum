@@ -580,6 +580,7 @@ export interface TurnAdmissionHost {
    */
   drainQueuedMessagesIfIdle(workspaceId: string): void;
   hasPendingAutoRetry(workspaceId: string): boolean;
+  hasExhaustedAutoRetryLimit(workspaceId: string, errorType: string): boolean;
   hasPendingBashMonitorWakeContinuation(workspaceId: string): boolean;
   hasPendingWorkspaceTurnContinuation(
     workspaceId: string,

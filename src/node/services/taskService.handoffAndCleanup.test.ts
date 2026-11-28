@@ -2543,6 +2543,57 @@ describe("TaskService", () => {
     expect(childWorkspace?.taskLaunchError).toBe(contextMessage);
   });
 
+  test("settles a running task once its session stops retrying a bounded error type", async () => {
+    const config = await createTestConfig(rootDir);
+
+    const projectPath = path.join(rootDir, "repo");
+    const parentId = "parent-111";
+    const childId = "child-222";
+
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "parent", parentId),
+        projectWorkspace(projectPath, "child", childId, {
+          name: "agent_explore_child",
+          parentWorkspaceId: parentId,
+          agentType: "explore",
+          taskStatus: "running",
+          taskModelString: "openai:gpt-5.5-pro",
+        }),
+      ],
+      testTaskSettings(1, 3)
+    );
+
+    let exhausted = false;
+    const { workspaceService } = createWorkspaceServiceMocks({
+      waitForPendingStreamErrorRecoveryDecision: mock(() => Promise.resolve("terminal")),
+      hasExhaustedAutoRetryLimit: mock(() => exhausted),
+    });
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const childStatus = () =>
+      Array.from(config.loadConfigOrDefault().projects.values())
+        .flatMap((project) => project.workspaces)
+        .find((workspace) => workspace.id === childId);
+    const tooLarge = {
+      type: "error" as const,
+      workspaceId: childId,
+      error: "Request Entity Too Large",
+      errorType: "request_too_large" as const,
+    };
+
+    // The session's one shrunk retry is still pending.
+    await streamError(taskService, { ...tooLarge, messageId: "assistant-error-1" });
+    expect(childStatus()?.taskStatus).toBe("running");
+
+    exhausted = true;
+    await streamError(taskService, { ...tooLarge, messageId: "assistant-error-2" });
+    await flushTerminalAttentionDrains(taskService);
+    expect(childStatus()?.taskStatus).toBe("interrupted");
+    expect(childStatus()?.taskLaunchError).toBe("Request Entity Too Large");
+  });
+
   test("background task refusal stays observable after cleanup and restart via failure artifact", async () => {
     const config = await createTestConfig(rootDir);
 
