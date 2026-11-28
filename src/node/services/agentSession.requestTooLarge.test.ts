@@ -2,6 +2,8 @@
  * A provider's HTTP 413 (request_too_large) is about bytes, so an identical retry fails the same
  * way. AgentSession retries it once, with older tool attachments dropped, and then stops.
  */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { expect, test } from "bun:test";
 import type { StreamEndEvent } from "@/common/types/stream";
 import { Ok } from "@/common/types/result";
@@ -73,7 +75,8 @@ async function sessionWithOutcomes(workspaceId: string, outcomes: Outcome[]) {
 }
 
 test("a request too large retries once without older tool media, then stops", async () => {
-  const h = await sessionWithOutcomes("request-too-large-once", ["too-large", "too-large"]);
+  const workspaceId = "request-too-large-once";
+  const h = await sessionWithOutcomes(workspaceId, ["too-large", "too-large"]);
   try {
     expect((await h.session.sendMessage("hello", options)).success).toBe(true);
     await h.session.waitForIdle();
@@ -91,6 +94,12 @@ test("a request too large retries once without older tool media, then stops", as
     await h.clock.adjust(60 * 60_000);
     await h.session.waitForIdle();
     expect(h.requests).toHaveLength(2);
+
+    // Nor does a restart start the episode again.
+    const preference = path.join(h.config.sessionsDir, workspaceId, "auto-retry-preference.json");
+    expect(JSON.parse(await fs.readFile(preference, "utf-8"))).toMatchObject({
+      startupAutoRetryAbandon: { reason: "request_too_large" },
+    });
   } finally {
     await h.cleanup();
   }

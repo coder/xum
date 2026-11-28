@@ -2927,9 +2927,11 @@ export class AgentSession {
     userMessageId?: string,
     isCurrent = () => true
   ): Promise<void> {
+    // A type past its consecutive retry limit would only fail the same way after a restart.
     if (
       isNonRetryableSendError({ type: errorType }) ||
-      isNonRetryableStreamError({ type: errorType })
+      isNonRetryableStreamError({ type: errorType }) ||
+      this.retryManager.hasExhaustedRetryLimit(errorType)
     ) {
       await this.persistStartupAutoRetryAbandon(errorType, userMessageId, isCurrent);
       return;

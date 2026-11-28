@@ -287,19 +287,23 @@ function isAPICallModelNotFound(error: APICallError): boolean {
  * "Request payload size exceeds the limit") or a proxy's (a bare 413, as nginx or a gateway
  * sends it). Bytes, not tokens: context_exceeded recovery does not shrink attachments. OpenAI's
  * "Request too large for <model> ... on tokens per min" is a 429 rate limit, so the bare phrase
- * only counts when no "for" follows it.
+ * only counts when no "for" follows it. Text about tokens or context is a context overflow
+ * (some gateways say "request too large: maximum token limit exceeded").
  */
 const REQUEST_TOO_LARGE_PATTERN =
   /request entity too large|payload too large|request_too_large|request too large(?! for)|request payload size exceeds|exceeds the maximum allowed number of bytes/i;
+const TOKEN_LIMIT_PATTERN = /token|context/i;
 
 function isRequestTooLargeMessage(message: string): boolean {
-  return REQUEST_TOO_LARGE_PATTERN.test(message);
+  return REQUEST_TOO_LARGE_PATTERN.test(message) && !TOKEN_LIMIT_PATTERN.test(message);
 }
 
 function isAPICallRequestTooLarge(error: APICallError): boolean {
   if (error.statusCode === 413) return true;
   if (hasErrorType(error.data) && error.data.error.type === "request_too_large") return true;
-  return errorMentions(error, REQUEST_TOO_LARGE_PATTERN);
+  return [error.responseBody, error.message].some(
+    (text) => typeof text === "string" && isRequestTooLargeMessage(text)
+  );
 }
 
 /** Context exceeded errors (Anthropic + OpenAI-compatible / Copilot). */

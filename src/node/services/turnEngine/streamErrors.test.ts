@@ -110,9 +110,14 @@ describe("categorizeAPICallError", () => {
       "request_too_large",
     ],
     [
-      "Google payload size before the token rule",
-      apiError(400, "Request payload size exceeds the limit: 20971520 bytes (token)."),
+      "Google payload size",
+      apiError(400, "Request payload size exceeds the limit: 20971520 bytes."),
       "request_too_large",
+    ],
+    [
+      "a token overflow worded as too large stays context_exceeded",
+      apiError(400, "Request too large: token count exceeds the limit of 128000"),
+      "context_exceeded",
     ],
     [
       "OpenAI tokens-per-minute 429 stays rate_limit",
@@ -199,6 +204,11 @@ describe("categorizeErrorMessage", () => {
       "request too large before maximum",
       new Error("request exceeds the maximum allowed number of bytes"),
       "request_too_large",
+    ],
+    [
+      "a too-large token overflow is a context overflow",
+      new Error("request too large: maximum context length"),
+      "context_exceeded",
     ],
     ["context before quota", new Error("context limit"), "context_exceeded"],
     ["too long", new Error("too long"), "context_exceeded"],

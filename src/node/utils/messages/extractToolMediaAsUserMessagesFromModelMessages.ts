@@ -41,8 +41,10 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
   input: ModelMessage[],
   options: { maxMediaBytes?: number } = {}
 ): Promise<ModelMessage[]> {
+  const prepare = createAttachmentPreparer();
   const { messages, pools, evictedSyntheticParts, omittedByPart } = await planWithInlineMedia(
     input,
+    prepare,
     options.maxMediaBytes
   );
   const { extractionsByPart } = pools;
@@ -102,7 +104,10 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
         // attachments 1:1.
         const output = coalesceAttachmentPlaceholders(extracted.newOutput, keptHere.length);
         if (inlineMedia) {
-          return { ...part, output: await createInlineMediaOutput(output, keptHere, omittedHere) };
+          return {
+            ...part,
+            output: await createInlineMediaOutput(output, keptHere, omittedHere, prepare),
+          };
         }
         keptAttachments = [...keptAttachments, ...keptHere];
         return { ...part, output: output as ToolResultOutput };
@@ -126,7 +131,12 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
     );
     if (totalExtracted > 0 && !inlineMedia) {
       result.push(
-        await createSyntheticUserMessage(keptAttachments, omittedForMessage, totalExtracted)
+        await createSyntheticUserMessage(
+          keptAttachments,
+          omittedForMessage,
+          totalExtracted,
+          prepare
+        )
       );
     }
   }
@@ -167,7 +177,8 @@ type ContentOutputItem = Extract<ToolResultOutput, { type: "content" }>["value"]
 async function createInlineMediaOutput(
   output: unknown,
   keptAttachments: ExtractedToolAttachment[],
-  omittedCount: number
+  omittedCount: number,
+  prepare: AttachmentPreparer
 ): Promise<ToolResultOutput> {
   const record = output as { type?: unknown; value?: unknown };
   const value: ContentOutputItem[] =
@@ -187,7 +198,7 @@ async function createInlineMediaOutput(
     value.push({ type: "text", text: createOmittedToolAttachmentText(omittedCount) });
   }
   for (const attachment of keptAttachments) {
-    const providerReadyAttachment = await prepareExtractedToolAttachmentForProvider(attachment);
+    const providerReadyAttachment = await prepare(attachment);
     if (providerReadyAttachment.type === "text") {
       value.push({ type: "text", text: providerReadyAttachment.text });
       continue;
@@ -217,21 +228,29 @@ async function createInlineMediaOutput(
  */
 const MAX_INLINE_MEDIA_PREPARE_ROUNDS = 3;
 
-/** Plans the cap and prepares the inline media it keeps (see MAX_INLINE_MEDIA_PREPARE_ROUNDS). */
+/**
+ * Plans the caps and prepares the inline media they keep (see MAX_INLINE_MEDIA_PREPARE_ROUNDS).
+ * Media is prepared for everything the parts cap keeps before the byte cap measures it: a
+ * resize can shrink a screenshot several times, and measuring the original would drop media
+ * that fits once prepared.
+ */
 async function planWithInlineMedia(
   input: ModelMessage[],
+  prepare: AttachmentPreparer,
   maxMediaBytes = MAX_TOOL_MEDIA_BYTES_PER_REQUEST
 ) {
   let messages = input;
   for (let round = 0; ; round++) {
     const pools = collectToolMedia(messages);
+    const partsPlan = planMediaCap(pools.order, partsOverCap(pools), 0);
+    await measurePreparedExtractions(pools, partsPlan.omittedByPart, prepare);
     const plan = planRequestMediaCap(pools, maxMediaBytes);
     if (round === MAX_INLINE_MEDIA_PREPARE_ROUNDS) {
       const evicted = new Set(plan.evictedSyntheticParts);
       for (const item of unpreparedInlineMedia(messages)) evicted.add(item);
       return { messages, pools, ...plan, evictedSyntheticParts: evicted };
     }
-    const prepared = await prepareInlineMediaForProvider(messages, plan.evictedSyntheticParts);
+    const prepared = await prepareInlineMediaForProvider(messages, partsPlan.evictedSyntheticParts);
     if (prepared === messages) return { messages, pools, ...plan };
     messages = prepared;
   }
@@ -266,14 +285,77 @@ function unpreparedInlineMedia(messages: ModelMessage[]): object[] {
  * same order until the request's media (reserved uploads included) fits `maxMediaBytes`.
  */
 function planRequestMediaCap(pools: ToolMediaPools, maxMediaBytes: number) {
-  const budget = Math.max(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - pools.reservedMediaParts);
-  const overParts = Math.max(0, pools.syntheticMediaParts.length + pools.totalAttachments - budget);
   const evictableBytes = pools.order.reduce(
     (sum, entry) => sum + entry.sizes.reduce((a, b) => a + b, 0),
     0
   );
   const overBytes = pools.reservedMediaBytes + evictableBytes - maxMediaBytes;
-  return planMediaCap(pools.order, overParts, overBytes);
+  return planMediaCap(pools.order, partsOverCap(pools), overBytes);
+}
+
+/** Evictable media items over the request-wide parts cap (reserved uploads count first). */
+function partsOverCap(pools: ToolMediaPools): number {
+  const budget = Math.max(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - pools.reservedMediaParts);
+  return Math.max(0, pools.syntheticMediaParts.length + pools.totalAttachments - budget);
+}
+
+type ProviderReadyToolAttachment = Awaited<
+  ReturnType<typeof prepareExtractedToolAttachmentForProvider>
+>;
+type AttachmentPreparer = (
+  attachment: ExtractedToolAttachment
+) => Promise<ProviderReadyToolAttachment>;
+
+/**
+ * prepareExtractedToolAttachmentForProvider with each raster prepared once per request: the
+ * byte cap measures the prepared size and the emission sends those bytes, and the planning
+ * rounds extract the same payloads again.
+ */
+function createAttachmentPreparer(): AttachmentPreparer {
+  const rasters = new Map<string, Promise<ProviderReadyToolAttachment>>();
+  return async (attachment) => {
+    if (!isRasterAttachmentMediaType(attachment.mediaType)) {
+      return prepareExtractedToolAttachmentForProvider(attachment);
+    }
+    const key = `${attachment.mediaType}\n${attachment.data}`;
+    let prepared = rasters.get(key);
+    if (prepared === undefined) {
+      prepared = prepareExtractedToolAttachmentForProvider(attachment);
+      rasters.set(key, prepared);
+    }
+    const result = await prepared;
+    // The cache is keyed by bytes: keep this attachment's own filename.
+    return result.type === "attachment"
+      ? {
+          type: "attachment",
+          attachment: {
+            ...attachment,
+            data: result.attachment.data,
+            mediaType: result.attachment.mediaType,
+          },
+        }
+      : result;
+  };
+}
+
+/** Replaces the sizes of the extracted attachments the parts cap keeps with their prepared sizes. */
+async function measurePreparedExtractions(
+  pools: ToolMediaPools,
+  omittedByPart: ReadonlyMap<object, number>,
+  prepare: AttachmentPreparer
+): Promise<void> {
+  await Promise.all(
+    pools.order.map(async (entry) => {
+      const extraction = entry.extraction ? pools.extractionsByPart.get(entry.key) : undefined;
+      if (extraction === undefined) return;
+      const omitted = omittedByPart.get(entry.key) ?? 0;
+      const kept = extraction.attachments.slice(omitted);
+      const prepared = await Promise.all(kept.map(prepare));
+      prepared.forEach((result, index) => {
+        entry.sizes[omitted + index] = result.type === "text" ? 0 : result.attachment.data.length;
+      });
+    })
+  );
 }
 
 /**
@@ -582,7 +664,8 @@ function evictSyntheticMediaParts(
 async function createSyntheticUserMessage(
   keptAttachments: ExtractedToolAttachment[],
   omittedCount: number,
-  totalExtracted: number
+  totalExtracted: number,
+  prepare: AttachmentPreparer
 ): Promise<ModelMessage> {
   const content: Array<TextPart | ImagePart | FilePart> = [
     {
@@ -592,7 +675,7 @@ async function createSyntheticUserMessage(
   ];
 
   for (const attachment of keptAttachments) {
-    const providerReadyAttachment = await prepareExtractedToolAttachmentForProvider(attachment);
+    const providerReadyAttachment = await prepare(attachment);
     if (providerReadyAttachment.type === "text") {
       content.push({
         type: "text",

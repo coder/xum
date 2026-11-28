@@ -102,6 +102,8 @@ export class RetryManager {
       return;
     }
 
+    // A failure while the retry still sleeps is another report of the same failed request.
+    const repeatsPendingFailure = this.retryPending;
     const scheduledGeneration = ++this.retryGeneration;
     this.interruptRetryFiber();
     // Retiring ownership can synchronously schedule a replacement through its finalizer.
@@ -113,7 +115,7 @@ export class RetryManager {
     if (
       isNonRetryableSendError(error) ||
       isNonRetryableStreamError(error) ||
-      this.exceedsConsecutiveRetryLimit(error)
+      this.exceedsConsecutiveRetryLimit(error, repeatsPendingFailure)
     ) {
       this.onStatusChange({ type: "auto-retry-abandoned", reason: error.type });
       return;
@@ -143,12 +145,21 @@ export class RetryManager {
     this.scheduleRetry(delay, scheduledGeneration, scheduledEvent.attempt);
   }
 
-  /** Counts this failure; true once its type failed more times in a row than its limit allows. */
-  private exceedsConsecutiveRetryLimit(error: RetryFailureError): boolean {
-    this.sameTypeFailures =
-      this.state.lastError?.type === error.type ? this.sameTypeFailures + 1 : 1;
+  /**
+   * Counts this failure, unless it repeats one whose retry has not run yet; true once its type
+   * failed more times in a row than its limit allows.
+   */
+  private exceedsConsecutiveRetryLimit(error: RetryFailureError, repeat: boolean): boolean {
+    if (this.state.lastError?.type !== error.type) this.sameTypeFailures = 1;
+    else if (!repeat) this.sameTypeFailures++;
     const limit = getConsecutiveAutoRetryLimit(error.type);
     return limit != null && this.sameTypeFailures > limit;
+  }
+
+  /** True once handleStreamFailure abandoned `type` at its consecutive limit, until cancel(). */
+  hasExhaustedRetryLimit(type: string): boolean {
+    const limit = getConsecutiveAutoRetryLimit(type);
+    return limit != null && this.state.lastError?.type === type && this.sameTypeFailures > limit;
   }
 
   /**

@@ -46,6 +46,13 @@ async function pngBase64(width: number): Promise<string> {
   return (await image.png().toBuffer()).toString("base64");
 }
 
+/** A PNG whose size scales with its area, so a resize shrinks it. */
+async function noisyPngBase64(width: number): Promise<string> {
+  const noise = { type: "gaussian", mean: 128, sigma: 40 } as const;
+  const image = sharp({ create: { width, height: 20, channels: 3, background: "red", noise } });
+  return (await image.png().toBuffer()).toString("base64");
+}
+
 describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
   it("rewrites attach_file image output for prepareStep messages", async () => {
     const base64 = (
@@ -871,6 +878,51 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
       expect(serialized).toContain("JVBERi1AAA");
       expect(serialized).toContain("JVBERi2AAA");
       expect(serialized).toContain("1 extracted media attachment(s) omitted");
+    });
+
+    it("measures an oversized MCP image kept inline after its resize", async () => {
+      const original = await noisyPngBase64(MAX_IMAGE_DIMENSION * 2);
+      const serialized = JSON.stringify(
+        await extractToolMediaAsUserMessagesFromModelMessages(mcpImageCall(0, [original]), {
+          maxMediaBytes: Math.floor(original.length * 0.75),
+        })
+      );
+
+      expect(serialized).not.toContain("omitted");
+      expect(serialized).not.toContain(original);
+      expect(serialized).toContain('"mediaType":"image/png"');
+    });
+
+    it("measures an oversized screenshot after its resize", async () => {
+      const original = await noisyPngBase64(MAX_IMAGE_DIMENSION * 2);
+      const input: ModelMessage[] = [
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-shot",
+              toolName: "attach_file",
+              output: {
+                type: "content",
+                value: [{ type: "media", mediaType: "image/png", data: original }],
+              } as unknown as ToolResultPart["output"],
+            },
+          ],
+        },
+      ];
+
+      // Over the budget as captured, well under it at MAX_IMAGE_DIMENSION wide.
+      const rewritten = await extractToolMediaAsUserMessagesFromModelMessages(input, {
+        maxMediaBytes: Math.floor(original.length * 0.75),
+      });
+      const serialized = JSON.stringify(rewritten);
+
+      expect(serialized).not.toContain("omitted");
+      expect(serialized).not.toContain(original);
+      expect(rewritten.at(-1)?.content).toContainEqual(
+        expect.objectContaining({ type: "image", mediaType: "image/png" })
+      );
     });
 
     it("a zero budget drops every tool attachment but keeps the user's uploads", async () => {
