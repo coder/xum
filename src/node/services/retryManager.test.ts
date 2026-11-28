@@ -111,6 +111,21 @@ describe("RetryManager", () => {
     expect(onRetry).toHaveBeenCalledTimes(11);
   });
 
+  it("the force-all-retryable debug flag lifts the consecutive limit", async () => {
+    const runtime = globalThis as { __MUX_FORCE_ALL_RETRYABLE?: boolean };
+    runtime.__MUX_FORCE_ALL_RETRYABLE = true;
+    try {
+      const { manager } = createRetryManager();
+      for (let i = 0; i < 3; i++) {
+        manager.handleStreamFailure({ type: "request_too_large" });
+        expect(manager.isRetryPending).toBe(true);
+        await adjustPastAnyBackoff();
+      }
+    } finally {
+      delete runtime.__MUX_FORCE_ALL_RETRYABLE;
+    }
+  });
+
   it("does not count a repeated report of a failure whose retry has not run", async () => {
     const { manager, onRetry } = createRetryManager();
 

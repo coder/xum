@@ -73,6 +73,7 @@ const CONSECUTIVE_AUTO_RETRY_LIMITS: Partial<Record<StreamErrorType, number>> = 
 
 /** How many consecutive auto-retries an error type gets, or undefined for no limit. */
 export function getConsecutiveAutoRetryLimit(type: string): number | undefined {
+  if (isForceAllRetryableEnabled()) return undefined;
   return Object.hasOwn(CONSECUTIVE_AUTO_RETRY_LIMITS, type)
     ? CONSECUTIVE_AUTO_RETRY_LIMITS[type as StreamErrorType]
     : undefined;
