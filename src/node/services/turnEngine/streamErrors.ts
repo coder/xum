@@ -111,6 +111,9 @@ function isStreamTruncatedMessage(message: string): boolean {
   );
 }
 
+const REQUEST_TOO_LARGE_HINT =
+  "The request is larger than the provider accepts, usually because of image or file attachments. Xum retries once without older tool attachments. If it fails again, compact the conversation (/compact) or clear it (/clear), and attach fewer or smaller files.";
+
 // Lowercased prefix that google-auth-library puts on every failure to read or parse
 // the GOOGLE_APPLICATION_CREDENTIALS file.
 const GOOGLE_ADC_ENV_FILE_ERROR_PREFIX =
@@ -255,6 +258,10 @@ export function describeProviderStreamError(input: {
     errorType = "server_error";
   }
 
+  if (errorType === "request_too_large") {
+    errorMessage = `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
+  }
+
   const openAIResponsesBaseUrlHint = getOpenAIResponsesBaseUrlHint({
     providerId: input.routeProvider,
     error: actualError,
@@ -273,6 +280,30 @@ function isAPICallModelNotFound(error: APICallError): boolean {
   if (error.data.error.code === "model_not_found") return true;
   // Anthropic: 404 with error.type === 'not_found_error'
   return error.statusCode === 404 && error.data.error.type === "not_found_error";
+}
+
+/**
+ * A request body over a byte limit: the provider's (Anthropic 413 `request_too_large`, Google
+ * "Request payload size exceeds the limit") or a proxy's (a bare 413, as nginx or a gateway
+ * sends it). Bytes, not tokens: context_exceeded recovery does not shrink attachments. OpenAI's
+ * "Request too large for <model> ... on tokens per min" is a 429 rate limit, so the bare phrase
+ * only counts when no "for" follows it. Text about tokens or context is a context overflow
+ * (some gateways say "request too large: maximum token limit exceeded").
+ */
+const REQUEST_TOO_LARGE_PATTERN =
+  /request entity too large|payload too large|request_too_large|request too large(?! for)|request payload size exceeds|exceeds the maximum allowed number of bytes/i;
+const TOKEN_LIMIT_PATTERN = /token|context/i;
+
+function isRequestTooLargeMessage(message: string): boolean {
+  return REQUEST_TOO_LARGE_PATTERN.test(message) && !TOKEN_LIMIT_PATTERN.test(message);
+}
+
+function isAPICallRequestTooLarge(error: APICallError): boolean {
+  if (error.statusCode === 413) return true;
+  if (hasErrorType(error.data) && error.data.error.type === "request_too_large") return true;
+  return [error.responseBody, error.message].some(
+    (text) => typeof text === "string" && isRequestTooLargeMessage(text)
+  );
 }
 
 /** Context exceeded errors (Anthropic + OpenAI-compatible / Copilot). */
@@ -305,6 +336,7 @@ export function categorizeAPICallError(error: APICallError): StreamErrorType {
     });
   }
   if (error.statusCode && error.statusCode >= 500) return "server_error";
+  if (isAPICallRequestTooLarge(error)) return "request_too_large";
   // Check for model_not_found errors (OpenAI and Anthropic)
   if (isAPICallModelNotFound(error)) return "model_not_found";
   if (isAPICallContextExceeded(error)) return "context_exceeded";
@@ -343,6 +375,7 @@ export function categorizeStructuredError(error: unknown): StreamErrorType | nul
   }
   // OpenAI context length errors have code: 'context_length_exceeded'
   if (structuredError.code === "context_length_exceeded") return "context_exceeded";
+  if (structuredError.type === "request_too_large") return "request_too_large";
   // Check for other specific error codes/types
   if (structuredError.code === "rate_limit_exceeded") return "rate_limit";
   return null;
@@ -390,6 +423,10 @@ function isQuotaMessage(message: string): boolean {
   );
 }
 
+function isAuthenticationMessage(message: string): boolean {
+  return message.includes("auth") || message.includes("key");
+}
+
 /** Fall back to string matching for other errors. Rule order matters: the first match wins. */
 export function categorizeErrorMessage(error: Error): StreamErrorType {
   const message = error.message.toLowerCase();
@@ -401,9 +438,11 @@ export function categorizeErrorMessage(error: Error): StreamErrorType {
   if (error.name === "AbortError" || message.includes("abort")) return "aborted";
   if (isNetworkErrorMessage(message)) return "network";
   if (isModelNotFoundMessage(message)) return "model_not_found";
+  // Before the context rule: Anthropic's byte-limit text says "maximum".
+  if (isRequestTooLargeMessage(message)) return "request_too_large";
   if (isContextExceededMessage(message)) return "context_exceeded";
   if (isQuotaMessage(message)) return "quota";
-  if (message.includes("auth") || message.includes("key")) return "authentication";
+  if (isAuthenticationMessage(message)) return "authentication";
   return "api";
 }
 
@@ -419,6 +458,7 @@ export function categorizeError(error: unknown): StreamErrorType {
   // Use AI SDK error type guards first
   if (LoadAPIKeyError.isInstance(error)) return "authentication";
   if (APICallError.isInstance(error)) return categorizeAPICallError(error);
+  if (isStreamProviderErrorOfType(error, "request_too_large")) return "request_too_large";
   if (RetryError.isInstance(error)) return categorizeRetryError(error);
   const structuredType = categorizeStructuredError(error);
   if (structuredType != null) return structuredType;
@@ -465,6 +505,14 @@ function wrappedAnthropicErrorType(error: StreamProviderError): string | undefin
   }
 }
 
+/** A mid-stream provider error of `type`, typed as such or wrapped by a proxy. */
+function isStreamProviderErrorOfType(error: unknown, type: string): boolean {
+  return (
+    StreamProviderError.isInstance(error) &&
+    (error.type === type || wrappedAnthropicErrorType(error) === type)
+  );
+}
+
 function isOverloadedApiCallError(error: APICallError): boolean {
   return (
     error.statusCode === 529 ||
@@ -479,11 +527,7 @@ function isAnthropicOverloadError(error: unknown): boolean {
     return APICallError.isInstance(error.lastError) && isOverloadedApiCallError(error.lastError);
   }
   if (StreamProviderError.isInstance(error)) {
-    return (
-      error.statusCode === 529 ||
-      error.type === "overloaded_error" ||
-      wrappedAnthropicErrorType(error) === "overloaded_error"
-    );
+    return error.statusCode === 529 || isStreamProviderErrorOfType(error, "overloaded_error");
   }
   return false;
 }

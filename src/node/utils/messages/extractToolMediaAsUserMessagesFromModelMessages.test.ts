@@ -836,6 +836,53 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
     expect(serialized).toContain("JVBERi1AAA");
   });
 
+  it("dropToolMedia drops every tool attachment but keeps the user's uploads", async () => {
+    const attachCall = (index: number): ModelMessage[] => [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: `call-${index}`, toolName: "attach_file", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: `call-${index}`,
+            toolName: "attach_file",
+            output: {
+              type: "content",
+              value: [{ type: "media", data: `JVBERi${index}AAA`, mediaType: "application/pdf" }],
+            },
+          } as unknown as ToolResultPart,
+        ],
+      },
+    ];
+    const latestPng = await pngBase64(10);
+    const input: ModelMessage[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "upload" },
+          { type: "file", mediaType: "application/pdf", data: "VVNFUlVQTE9BRA==" },
+        ],
+      },
+      ...attachCall(0),
+      ...attachCall(1),
+      ...mcpImageCall(2, [latestPng]),
+    ];
+
+    const serialized = JSON.stringify(
+      await extractToolMediaAsUserMessagesFromModelMessages(input, { dropToolMedia: true })
+    );
+
+    expect(serialized).toContain("VVNFUlVQTE9BRA==");
+    expect(serialized).not.toContain("JVBERi0AAA");
+    expect(serialized).not.toContain("JVBERi1AAA");
+    expect(serialized).not.toContain(latestPng);
+  });
+
   it("is a no-op when there is no media", async () => {
     const input: ModelMessage[] = [
       {

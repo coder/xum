@@ -327,7 +327,10 @@ import {
 } from "@/node/services/subagentFailureArtifacts";
 import { secretsToRecord } from "@/common/types/secrets";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isNonRetryableStreamError } from "@/common/utils/messages/retryEligibility";
+import {
+  getConsecutiveAutoRetryLimit,
+  isNonRetryableStreamError,
+} from "@/common/utils/messages/retryEligibility";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
@@ -3137,6 +3140,9 @@ const RUNNING_TASK_TERMINAL_STREAM_ERRORS: ReadonlySet<StreamErrorType> = new Se
   "reasoning_rejected",
 ]);
 
+/** handleTaskStreamError's request to run failTaskIfAutoRetryExhausted once its lock is released. */
+const SETTLE_AFTER_RETRY_DECISION = "settle-after-retry-decision";
+
 type WorkflowTaskConfig = NonNullable<WorkspaceConfigEntry["workflowTask"]>;
 
 interface WorkflowTaskOwner {
@@ -5157,8 +5163,11 @@ export class TaskService implements AgentTaskIntegration {
       // another writer re-admit the row): the error settles that attempt only.
       const errorAttemptId = this.streamAttemptIdAtEvent(payload.workspaceId);
       void this.workspaceEventLocks
-        .withLock(payload.workspaceId, async () => {
-          await this.handleTaskStreamError(payload, errorAttemptId);
+        .withLock(payload.workspaceId, () => this.handleTaskStreamError(payload, errorAttemptId))
+        .then(async (next) => {
+          if (next === SETTLE_AFTER_RETRY_DECISION) {
+            await this.failTaskIfAutoRetryExhausted(payload, errorAttemptId);
+          }
         })
         .catch((error: unknown) => {
           log.error("TaskService.handleTaskStreamError failed", { error });
@@ -21588,7 +21597,7 @@ export class TaskService implements AgentTaskIntegration {
     event: ErrorEvent,
     /** Captured by the error listener in the event's own tick, before the lock wait. */
     errorAttemptId: string | undefined
-  ): Promise<void> {
+  ): Promise<typeof SETTLE_AFTER_RETRY_DECISION | undefined> {
     if (await this.getWorkspaceTurnManager().finalizeWorkspaceTurnFromStreamError(event)) {
       return;
     }
@@ -21720,8 +21729,9 @@ export class TaskService implements AgentTaskIntegration {
 
     if (status !== "awaiting_report") {
       // Retryable errors during `running` are handled by the agent session's
-      // retry loop; TaskService only intervenes once the task owes its report.
-      return;
+      // retry loop; TaskService only intervenes once the task owes its report,
+      // or once that loop gave up (checked after the lock: see failTaskIfAutoRetryExhausted).
+      return SETTLE_AFTER_RETRY_DECISION;
     }
 
     log.warn(
@@ -21738,6 +21748,57 @@ export class TaskService implements AgentTaskIntegration {
       reason: "error",
       error: event,
     });
+  }
+
+  /**
+   * A retryable error type with a consecutive limit (getConsecutiveAutoRetryLimit) that the
+   * session's RetryManager abandoned: no retry and no later stream event follow, so the task
+   * settles like a non-retryable error instead of leaving its parent waiting until timeout.
+   *
+   * The session's decision is awaited outside the workspace event lock: a stop or hard timeout
+   * takes that lock and can be what ends the error handling, so waiting inside it deadlocks.
+   * The row is re-read under the lock, since anything may have settled it meanwhile.
+   */
+  private async failTaskIfAutoRetryExhausted(
+    event: ErrorEvent,
+    errorAttemptId: string | undefined
+  ): Promise<void> {
+    const { workspaceId, errorType } = event;
+    if (errorType == null || getConsecutiveAutoRetryLimit(errorType) == null) return;
+    const outcome = await this.workspaceService.waitForPendingStreamErrorRecoveryDecision(
+      workspaceId,
+      event.messageId
+    );
+    if (outcome === "retry-started") return;
+    await this.workspaceEventLocks.withLock(workspaceId, async () => {
+      const entry = this.findRunningTaskEntryOfAttempt(workspaceId, errorAttemptId);
+      if (!entry || !this.workspaceService.hasExhaustedAutoRetryLimit(workspaceId, errorType)) {
+        return;
+      }
+      log.error("Task stream error exhausted its auto-retries; interrupting task", {
+        workspaceId,
+        errorType,
+        error: event.error,
+      });
+      await this.failAgentTaskTerminally(
+        workspaceId,
+        entry,
+        { errorType, errorMessage: event.error },
+        { expectedAttemptId: errorAttemptId ?? null }
+      );
+    });
+  }
+
+  /** The task row while it runs under the given attempt (no other writer re-admitted it). */
+  private findRunningTaskEntryOfAttempt(
+    workspaceId: string,
+    attemptId: string | undefined
+  ): ReturnType<typeof findWorkspaceEntry> {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (!entry?.workspace.parentWorkspaceId || entry.workspace.taskStatus !== "running") {
+      return null;
+    }
+    return rowSupersedes(entry.workspace, attemptId) ? null : entry;
   }
 
   /**

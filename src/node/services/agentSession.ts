@@ -140,7 +140,7 @@ import {
   type TaskTurnKind,
 } from "@/constants/goals";
 import { synthesizeSilentContinuationSummary } from "@/constants/goalPrompts";
-import type { SendMessageError } from "@/common/types/errors";
+import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { ChatMuxMessageSchema, SendMessageOptionsSchema } from "@/common/orpc/schemas";
 import { AutoModelRoutingRecordSchema } from "@/common/orpc/schemas/message";
 import { readPersistedPluginHookContext } from "@/common/utils/messages/pluginHookContext";
@@ -1827,6 +1827,8 @@ export class AgentSession {
    * automatic retry starts its stream (see maybeRetryCompactionOnContextExceeded).
    */
   private readonly compactionRetryBudgetScales = new Map<string, number>();
+  /** Terminal stream failure types since the last successful turn (see toolMediaRetryInput). */
+  private readonly failureTypesSinceSuccess = new Set<StreamErrorType>();
   /**
    * Active compaction request metadata for retry decisions (cleared on stream end/abort).
    */
@@ -2671,6 +2673,7 @@ export class AgentSession {
           {
             type: "unknown",
             message: "retry_deferred_busy",
+            deferred: true,
           },
           isCurrent
         );
@@ -2925,9 +2928,11 @@ export class AgentSession {
     userMessageId?: string,
     isCurrent = () => true
   ): Promise<void> {
+    // A type past its consecutive retry limit would only fail the same way after a restart.
     if (
       isNonRetryableSendError({ type: errorType }) ||
-      isNonRetryableStreamError({ type: errorType })
+      isNonRetryableStreamError({ type: errorType }) ||
+      this.retryManager.hasExhaustedRetryLimit(errorType)
     ) {
       await this.persistStartupAutoRetryAbandon(errorType, userMessageId, isCurrent);
       return;
@@ -9338,6 +9343,7 @@ export class AgentSession {
         ),
         openaiTruncationModeOverride,
         ...this.compactionRetryInputBudget(),
+        ...this.toolMediaRetryInput(),
         compactionContextRetryAvailable: this.hasCompactionContextRetry(),
         // Mid-turn thinking overrides clamp against the same floor as the
         // send-time level above (single source of truth for the floor).
@@ -9597,6 +9603,15 @@ export class AgentSession {
     const request = this.activeCompactionRequest;
     const scale = request != null ? this.compactionRetryBudgetScales.get(request.id) : undefined;
     return scale != null ? { compactionInputBudgetScale: scale } : {};
+  }
+
+  /**
+   * After the provider rejected a request as too large (request_too_large), and until a turn
+   * succeeds, requests (RetryManager's one retry, a manual retry, the next send) carry no older
+   * tool media: the history only grows, so the same request would be rejected again.
+   */
+  private toolMediaRetryInput(): { dropToolMedia?: boolean } {
+    return this.failureTypesSinceSuccess.has("request_too_large") ? { dropToolMedia: true } : {};
   }
 
   /**
@@ -10138,6 +10153,7 @@ export class AgentSession {
     // Terminal error — no retry succeeded
     const failedUserMessageId = this.activeStreamUserMessageId;
     const failureType = data.errorType ?? "unknown";
+    this.failureTypesSinceSuccess.add(failureType);
     const streamErrorMessage = createStreamErrorMessage(data);
     this.setTerminalStreamLifecycle("failed");
     this.terminalStreamError = streamErrorMessage;
@@ -10517,6 +10533,7 @@ export class AgentSession {
     if (!this.coordinator.isCurrentTurn(turn) || !this.coordinator.isCurrentOperation(operation))
       return;
     this.retryManager.handleStreamSuccess();
+    this.failureTypesSinceSuccess.clear();
     // A stream that ended normally proves the provider recovered: the next terminal error starts a
     // new goal resume episode, whatever path (queued successor or stream-end hook) follows.
     this.workspaceGoalService?.resetStreamErrorResumeEpisode(this.workspaceId);
@@ -12263,6 +12280,10 @@ export class AgentSession {
 
   hasPendingAutoRetry(): boolean {
     return this.retryManager.isRetryPending || this.coordinator.retryStarting;
+  }
+
+  hasExhaustedAutoRetryLimit(errorType: string): boolean {
+    return this.retryManager.hasExhaustedRetryLimit(errorType);
   }
 
   hasPendingManualFollowUp(): boolean {

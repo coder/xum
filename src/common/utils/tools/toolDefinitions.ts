@@ -2579,7 +2579,8 @@ export const TOOL_DEFINITIONS = {
     resultSchema: AttachFileToolResultSchema,
     description:
       "Attach a file of any type from any path, including outside the workspace, for later model steps. " +
-      "Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with file_read.",
+      "Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with file_read. " +
+      "Each attachment is sent again with every later request, so attach only what you need and prefer small or cropped images.",
     schema: z.preprocess(
       normalizeFilePath,
       z

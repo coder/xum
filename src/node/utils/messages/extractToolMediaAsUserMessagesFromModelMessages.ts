@@ -30,12 +30,18 @@ type ToolResultOutput = ToolResultPart["output"];
  * text placeholders, and inserts a synthetic user message containing the extracted attachments.
  * After a deferred server tool call the attachments stay inside the tool result instead (see
  * holdsDeferredProviderToolCall).
+ *
+ * `dropToolMedia` drops every tool attachment (the user's own uploads stay), for the retry of a
+ * request the provider rejected as too large.
  */
 export async function extractToolMediaAsUserMessagesFromModelMessages(
-  input: ModelMessage[]
+  input: ModelMessage[],
+  options: { dropToolMedia?: boolean } = {}
 ): Promise<ModelMessage[]> {
-  const { messages, pools, evictedSyntheticParts, omittedByPart } =
-    await planWithInlineMedia(input);
+  const { messages, pools, evictedSyntheticParts, omittedByPart } = await planWithInlineMedia(
+    input,
+    options.dropToolMedia === true
+  );
   const { extractionsByPart } = pools;
   const nothingToRewrite = extractionsByPart.size === 0 && evictedSyntheticParts.size === 0;
   if (nothingToRewrite) return messages;
@@ -209,11 +215,11 @@ async function createInlineMediaOutput(
 const MAX_INLINE_MEDIA_PREPARE_ROUNDS = 3;
 
 /** Plans the cap and prepares the inline media it keeps (see MAX_INLINE_MEDIA_PREPARE_ROUNDS). */
-async function planWithInlineMedia(input: ModelMessage[]) {
+async function planWithInlineMedia(input: ModelMessage[], dropToolMedia: boolean) {
   let messages = input;
   for (let round = 0; ; round++) {
     const pools = collectToolMedia(messages);
-    const plan = planRequestMediaCap(pools);
+    const plan = planRequestMediaCap(pools, dropToolMedia);
     if (round === MAX_INLINE_MEDIA_PREPARE_ROUNDS) {
       const evicted = new Set(plan.evictedSyntheticParts);
       for (const item of unpreparedInlineMedia(messages)) evicted.add(item);
@@ -250,10 +256,12 @@ function unpreparedInlineMedia(messages: ModelMessage[]): object[] {
  * kinds: media already in the request (synthetic parts, MCP images inside tool results) is
  * evicted, and new extractions are omitted behind bounded placeholders. One order for both
  * keeps a rebuild (which extracts every step's media again) and an in-turn step (which sees
- * earlier steps' media as synthetic parts) dropping the same items.
+ * earlier steps' media as synthetic parts) dropping the same items. `dropToolMedia` leaves no
+ * allowance, so every item is dropped.
  */
-function planRequestMediaCap(pools: ToolMediaPools) {
-  const budget = Math.max(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - pools.reservedMediaParts);
+function planRequestMediaCap(pools: ToolMediaPools, dropToolMedia: boolean) {
+  const allowance = dropToolMedia ? 0 : MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST;
+  const budget = Math.max(0, allowance - pools.reservedMediaParts);
   const overBudget = Math.max(
     0,
     pools.syntheticMediaParts.length + pools.totalAttachments - budget

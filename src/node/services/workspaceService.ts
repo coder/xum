@@ -17719,6 +17719,12 @@ export class WorkspaceService
     return session?.hasPendingAutoRetry() ?? false;
   }
 
+  /** Whether the session's auto-retry gave up on `errorType` at its consecutive limit. */
+  hasExhaustedAutoRetryLimit(workspaceId: string, errorType: string): boolean {
+    const session = this.sessions.get(workspaceId.trim());
+    return session?.hasExhaustedAutoRetryLimit(errorType) ?? false;
+  }
+
   /**
    * Delete a workspace's plan files (new + legacy paths) before a history commit that discards
    * them (full clear, replaceHistory with deletePlanFile). Missing files are fine; any other

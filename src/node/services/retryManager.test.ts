@@ -92,6 +92,81 @@ describe("RetryManager", () => {
     });
   }
 
+  it("stops retrying an error type at its consecutive limit", async () => {
+    const { manager, onRetry, events } = createRetryManager();
+    const scheduled = () => events.filter((event) => event.type === "auto-retry-scheduled").length;
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    await adjustPastAnyBackoff();
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(scheduled()).toBe(1);
+    expect(events.at(-1)).toEqual({ type: "auto-retry-abandoned", reason: "request_too_large" });
+    expect(manager.isRetryPending).toBe(false);
+
+    for (let i = 0; i < 20; i++) {
+      manager.handleStreamFailure({ type: "api" });
+      await adjustPastAnyBackoff();
+    }
+    expect(scheduled()).toBe(11);
+    expect(onRetry).toHaveBeenCalledTimes(11);
+  });
+
+  it("the force-all-retryable debug flag lifts the consecutive limit", async () => {
+    const runtime = globalThis as { __MUX_FORCE_ALL_RETRYABLE?: boolean };
+    runtime.__MUX_FORCE_ALL_RETRYABLE = true;
+    try {
+      const { manager } = createRetryManager();
+      for (let i = 0; i < 3; i++) {
+        manager.handleStreamFailure({ type: "request_too_large" });
+        expect(manager.isRetryPending).toBe(true);
+        await adjustPastAnyBackoff();
+      }
+    } finally {
+      delete runtime.__MUX_FORCE_ALL_RETRYABLE;
+    }
+  });
+
+  it("does not count a repeated report of a failure whose retry has not run", async () => {
+    const { manager, onRetry } = createRetryManager();
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(manager.isRetryPending).toBe(true);
+    await adjustPastAnyBackoff();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("a deferred retry neither uses up nor resets the limit", async () => {
+    const { manager, events } = createRetryManager();
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    await adjustPastAnyBackoff();
+    manager.handleStreamFailure({
+      type: "unknown",
+      message: "retry_deferred_busy",
+      deferred: true,
+    });
+    expect(manager.isRetryPending).toBe(true);
+    await adjustPastAnyBackoff();
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(manager.isRetryPending).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "auto-retry-abandoned", reason: "request_too_large" });
+  });
+
+  it("counts only consecutive failures of the same type toward the limit", async () => {
+    const { manager } = createRetryManager();
+
+    for (const type of ["request_too_large", "network", "request_too_large"]) {
+      manager.handleStreamFailure({ type });
+      expect(manager.isRetryPending).toBe(true);
+      await adjustPastAnyBackoff();
+    }
+
+    manager.cancel();
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(manager.isRetryPending).toBe(true);
+  });
+
   it("non-retryable error cancels pending retryable timer", async () => {
     const { manager, onRetry, events } = createRetryManager();
 
