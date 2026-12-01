@@ -1,5 +1,4 @@
 import { isIosStandaloneWebApp } from "@/browser/utils/env";
-import { isEditableElement } from "@/browser/utils/ui/keybinds";
 
 export const APP_VIEWPORT_HEIGHT_PROPERTY = "--app-viewport-height";
 
@@ -8,15 +7,37 @@ function readZoom(viewport: VisualViewport): number {
   return Math.max(viewport.scale, 1);
 }
 
+const NO_KEYBOARD_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+/** Whether the focused element is a field iOS opens the software keyboard for. */
+function canShowKeyboard(element: Element | null): boolean {
+  if (element instanceof window.HTMLTextAreaElement) return !element.readOnly && !element.disabled;
+  if (element instanceof window.HTMLInputElement) {
+    return !element.readOnly && !element.disabled && !NO_KEYBOARD_INPUT_TYPES.has(element.type);
+  }
+  return element instanceof window.HTMLElement && element.isContentEditable;
+}
+
 /**
  * The visual viewport's height in its own units, or a stand-in when iOS reports a wrong one. On
  * the iPhone Duo iOS has reported -33554432 after a fold until the app restarted, and kept reporting
  * 273 of 669pt after it was unfolded while the app was in the background. Only
  * the software keyboard makes the visible area shorter than the layout viewport, and it shows only
- * for a focused text field, so a shorter height with nothing focused is wrong.
+ * for a focused text field, so a shorter height without one is wrong.
  */
 function correctVisualViewportHeight(reported: number, zoom: number): number {
-  const keyboardMayShow = isEditableElement(document.activeElement);
+  const keyboardMayShow = canShowKeyboard(document.activeElement);
   if (reported > 0 && (keyboardMayShow || reported * zoom + 1 >= window.innerHeight)) {
     return reported;
   }

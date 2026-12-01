@@ -240,6 +240,25 @@ describe("iOS standalone viewport", () => {
     expect(appViewportHeight()).toBe("669px");
   });
 
+  test("ignores a short visual viewport height while a field that opens no keyboard has focus", () => {
+    setStandalone(true);
+    setInnerHeight(669);
+    const viewport = installVisualViewport(669);
+    cleanupSync = installViewportHeightSync();
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    const readOnly = document.createElement("textarea");
+    readOnly.readOnly = true;
+    for (const field of [checkbox, readOnly]) {
+      document.body.appendChild(field);
+      field.focus();
+      viewport.nativeHeight = 273;
+      viewport.dispatchEvent(new window.Event("resize"));
+      expect(appViewportHeight()).toBe("669px");
+    }
+  });
+
   test("ignores a zoom below 1, which the page cannot have", () => {
     setStandalone(true);
     setInnerHeight(678);
