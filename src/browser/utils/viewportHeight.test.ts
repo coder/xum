@@ -42,6 +42,22 @@ function installVisualViewport(height: number, scale = 1) {
   return viewport;
 }
 
+/** The software keyboard shows only for a focused text field. */
+function focusTextField(): HTMLTextAreaElement {
+  const field = document.createElement("textarea");
+  document.body.appendChild(field);
+  field.focus();
+  return field;
+}
+
+/** The only element the sync adds to <html> itself (its layout probe goes in <body>). */
+function documentHeightFloor(): HTMLElement | undefined {
+  return (
+    document.documentElement.querySelector<HTMLElement>(':scope > [aria-hidden="true"]') ??
+    undefined
+  );
+}
+
 function appViewportHeight(): string {
   return document.documentElement.style.getPropertyValue(APP_VIEWPORT_HEIGHT_PROPERTY);
 }
@@ -139,6 +155,7 @@ describe("iOS standalone viewport", () => {
     setInnerHeight(657);
     const viewport = installVisualViewport(657);
     cleanupSync = installViewportHeightSync();
+    focusTextField();
 
     viewport.nativeHeight = 324;
     viewport.dispatchEvent(new window.Event("resize"));
@@ -156,6 +173,7 @@ describe("iOS standalone viewport", () => {
     cleanupSync = installViewportHeightSync();
     expect(window.visualViewport?.height).toBe(678);
 
+    focusTextField();
     viewport.nativeHeight = 324;
     expect(window.visualViewport?.height).toBe(324);
 
@@ -187,9 +205,13 @@ describe("iOS standalone viewport", () => {
       cleanupSync = installViewportHeightSync();
 
       expect(consoleError).toHaveBeenCalledTimes(1);
+      const field = focusTextField();
       viewport.nativeHeight = 324;
       viewport.dispatchEvent(new window.Event("resize"));
       expect(appViewportHeight()).toBe("324px");
+
+      field.blur();
+      expect(appViewportHeight()).toBe("678px");
 
       viewport.nativeHeight = -33554432;
       viewport.dispatchEvent(new window.Event("resize"));
@@ -197,6 +219,61 @@ describe("iOS standalone viewport", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  // Unfolding the Duo while the app was in the background left iOS reporting 273 of 669pt.
+  test("ignores a short visual viewport height while no text field has focus", () => {
+    setStandalone(true);
+    setInnerHeight(669);
+    const viewport = installVisualViewport(669);
+    cleanupSync = installViewportHeightSync();
+
+    viewport.nativeHeight = 273;
+    viewport.dispatchEvent(new window.Event("resize"));
+    expect(appViewportHeight()).toBe("669px");
+    expect(window.visualViewport?.height).toBe(669);
+
+    const field = focusTextField();
+    expect(appViewportHeight()).toBe("273px");
+
+    field.blur();
+    expect(appViewportHeight()).toBe("669px");
+  });
+
+  test("ignores a zoom below 1, which the page cannot have", () => {
+    setStandalone(true);
+    setInnerHeight(678);
+    const viewport = installVisualViewport(678);
+    cleanupSync = installViewportHeightSync();
+
+    viewport.scale = 0.4017;
+    viewport.dispatchEvent(new window.Event("resize"));
+
+    expect(appViewportHeight()).toBe("678px");
+    expect(window.visualViewport?.height).toBe(678);
+  });
+
+  // The viewport only grows as far as the document reaches, so a shell sized from a shrunken
+  // viewport kept it shrunken (the unfolded Duo after a trip to the background).
+  test("keeps the document as tall as the web view, except above the keyboard", () => {
+    setStandalone(true);
+    setInnerHeight(669);
+    const viewport = installVisualViewport(669);
+    cleanupSync = installViewportHeightSync();
+    expect(documentHeightFloor()?.style.display).toBe("");
+
+    focusTextField();
+    viewport.nativeHeight = 324;
+    viewport.dispatchEvent(new window.Event("resize"));
+    expect(documentHeightFloor()?.style.display).toBe("none");
+
+    viewport.nativeHeight = 669;
+    viewport.dispatchEvent(new window.Event("resize"));
+    expect(documentHeightFloor()?.style.display).toBe("");
+
+    cleanupSync();
+    cleanupSync = null;
+    expect(documentHeightFloor()).toBeUndefined();
   });
 
   test("keeps the full height while pinch zoomed in", () => {
