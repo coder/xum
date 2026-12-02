@@ -37,7 +37,7 @@ enum WorkspaceAction: Hashable {
 
     var role: ButtonRole? { self == .archive || self == .delete ? .destructive : nil }
 
-    enum Surface { case list, chat }
+    enum Surface { case list, chat, info }
 
     /// workspaceActionItems.ts order: Pin and title; Fork, read state, copy; lifecycle. `unread` is
     /// nil where the read state does not apply (the open chat, the selected sidebar row).
@@ -51,7 +51,12 @@ enum WorkspaceAction: Hashable {
     }
 
     static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
-        groups(w, unread: surface == .list ? unread : nil)
+        switch surface {
+        case .list: groups(w, unread: unread)
+        case .chat: groups(w, unread: nil)
+        // Workspace info's More menu (docs/02 §10): copy, Fork, then Archive on its own.
+        case .info: [[.copyName] + (w.isScratch ? [] : [.fork]), [.archive]]
+        }
     }
 
     /// The chat's "..." menu (kept for the chat screen's existing call).

@@ -115,16 +115,11 @@ struct WorkspaceInfoView: View {
         .padding(.bottom, 4)
     }
 
-    /// Copy Workspace Name, then the list's own Fork and Archive rows (WorkspaceActionItems), so
-    /// their names, icons and confirmations match everywhere else.
+    /// The list's own rows (WorkspaceActionItems), so names, icons and confirmations match.
     private var moreMenu: some View {
         Menu {
-            Button {
-                UIPasteboard.general.string = workspace?.displayName ?? store.workspaceId
-            } label: { Label("Copy Workspace Name", systemImage: "doc.on.doc") }
             if let workspace {
-                Divider()
-                WorkspaceActionItems(workspace: workspace, groups: [(workspace.isScratch ? [] : [.fork]) + [.archive]])
+                WorkspaceActionItems(workspace: workspace, surface: .info)
             }
         } label: {
             Image(systemName: "ellipsis")

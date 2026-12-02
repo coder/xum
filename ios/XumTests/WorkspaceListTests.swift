@@ -91,6 +91,8 @@ struct WorkspaceListTests {
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .chat)[1] == [.copyName])
         #expect(WorkspaceAction.groups(ws("c", parent: "w"), surface: .chat)[0] == [.rename, .generateTitle])
         #expect(WorkspaceAction.groups(plain, surface: .chat)[0].first == .togglePinned)
+        #expect(WorkspaceAction.groups(plain, surface: .info) == [[.copyName, .fork], [.archive]])
+        #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .info) == [[.copyName], [.archive]])
     }
 
     // MARK: Filter and inbox
