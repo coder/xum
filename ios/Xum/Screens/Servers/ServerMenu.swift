@@ -7,18 +7,16 @@ struct ServerMenuButton: View {
 
     var body: some View {
         Menu {
-            Picker("Servers", selection: selection) {
+            // Toggles, not an inline Picker: a menu Picker drops each row's subtitle.
+            Section {
                 ForEach(model.servers.servers) { server in
-                    Label {
+                    Toggle(isOn: isCurrent(server.id)) {
                         Text(server.name)
                         Text(subtitle(server))
-                    } icon: {
                         StatusMarkImage(status: model.servers.shownStatus(server.id))
                     }
-                    .tag(server.id)
                 }
             }
-            .pickerStyle(.inline)
             Section {
                 Button { model.openAddServer() } label: { Label("Add Server", systemImage: "plus") }
                 Button { model.openServers() } label: { Label("Manage Servers", systemImage: "server.rack") }
@@ -39,8 +37,8 @@ struct ServerMenuButton: View {
         }
     }
 
-    private var selection: Binding<String> {
-        Binding(get: { model.servers.currentID ?? "" }, set: { model.switchServer($0) })
+    private func isCurrent(_ id: String) -> Binding<Bool> {
+        Binding(get: { model.servers.currentID == id }, set: { if $0 { model.switchServer(id) } })
     }
 
     /// Names are not unique: the host goes under a colliding name (docs/01 §10).
