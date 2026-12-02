@@ -7,7 +7,7 @@ final class ListsUAT: UATCase {
         [
             "navBar": Chrome.navBar("Workspaces"),
             "serverPill": Chrome.serverPill,
-            "filter": Chrome.button("Filter workspaces"),
+            "filter": Chrome.filter,
             "newChat": Chrome.button("New chat"),
             "overflow": Chrome.overflow,
             "tabBar": Chrome.tabBar,
@@ -110,25 +110,43 @@ final class ListsUAT: UATCase {
         event("server menu close")
         dismissMenu()
 
-        // Filter menu, then Archived Workspaces from it.
-        event("filter menu open")
-        let filterReach = tapToolbar("Filter workspaces")
-        let filterItems = waitForMenu(excluding: baseline)
-        report.notes["filterMenu"] = filterItems.joined(separator: " | ")
-        if let archived = filterItems.first(where: { $0.contains("Archived") }) {
-            event("archived sheet open")
-            app.buttons[archived].firstMatch.tap()
-            closeSheet("archived sheet")
+        // The filter segments: each must keep the chrome where it was.
+        let picker = app.segmentedControls.firstMatch
+        if picker.waitForExistence(timeout: 3) {
+            let segments = picker.buttons.allElementsBoundByIndex.map(\.label)
+            report.notes["filterSegments"] = segments.joined(separator: " | ")
+            for label in segments.reversed() {
+                event("filter tap \(label)")
+                picker.buttons[label].tap()
+                usleep(600_000)
+                let s = sample("filter \(label)", chrome)
+                for key in ["serverPill", "filter", "newChat"] {
+                    if let a = before.frames[key], let b = s.frames[key], abs(a.y - b.y) > 1 {
+                        finding("sticky-chrome", "\(key) moved \(Int(b.y - a.y)) pt when the filter switched to \(label)")
+                    }
+                }
+                attachScreenshot("filter-\(label)")
+            }
         } else {
-            dismissMenu()
+            finding("sticky-chrome", "the Workspaces filter control is not on screen")
+        }
+
+        // Archived: the row at the foot of the list.
+        let archivedRow = revealCell("Archived", maxSwipes: 15)
+        if archivedRow.exists {
+            event("archived sheet open")
+            archivedRow.tap()
+            closeSheet("archived sheet")
+            app.swipeDown(velocity: .fast); app.swipeDown(velocity: .fast); app.swipeDown(velocity: .fast)
+        } else {
+            report.notes["archivedRow"] = "not found"
         }
 
         // New chat sheet.
         event("new chat sheet open")
         let newChatReach = tapToolbar("New chat")
-        report.notes["reach.Filter workspaces"] = "\(filterReach)"
         report.notes["reach.New chat"] = "\(newChatReach)"
-        for (label, reach) in [("Filter workspaces", filterReach), ("New chat", newChatReach)] where reach != .bar {
+        for (label, reach) in [("New chat", newChatReach)] where reach != .bar {
             finding("toolbar-overflow", "on this \(Int(report.screen.w)) pt wide screen \(label) is \(reach == .missing ? "on neither the bar nor its overflow menu" : "only in the toolbar overflow menu")")
         }
         if newChatReach != .missing { closeSheet("new chat sheet") }

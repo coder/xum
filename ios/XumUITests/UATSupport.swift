@@ -274,7 +274,10 @@ enum Chrome {
         { $0.elementType == .navigationBar && (title == nil || $0.identifier == title) }
     }
     static let anyNavBar: (XCUIElementSnapshot) -> Bool = { $0.elementType == .navigationBar }
-    static let navScoped: Set<String> = ["serverPill", "filter", "newChat", "overflow", "title", "info", "more"]
+    static let navScoped: Set<String> = ["serverPill", "newChat", "overflow", "title", "info", "more"]
+    /// The Workspaces filter (W1): a segmented control in a bar under the navigation bar.
+    static let filter: (XCUIElementSnapshot) -> Bool = { $0.elementType == .segmentedControl }
+    static let stopLabel = "Stop the agent"
     static let tabBar: (XCUIElementSnapshot) -> Bool = { $0.elementType == .tabBar }
     static func button(_ label: String) -> (XCUIElementSnapshot) -> Bool {
         { $0.elementType == .button && $0.label == label }

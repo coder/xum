@@ -7,7 +7,7 @@ final class ActionsUAT: UATCase {
 
     static func concept(_ label: String) -> Concept? {
         let l = label.lowercased()
-        if l.contains("archived workspaces") || l.contains("restore") { return nil }
+        if l.hasPrefix("archived") || l.contains("restore") { return nil }
         if l.contains("archive") { return .archive }
         if l.hasPrefix("pin") || l.hasPrefix("unpin") { return .pin }
         if l.contains("unread") || l.contains("mark read") || l.contains("mark as read") { return .read }

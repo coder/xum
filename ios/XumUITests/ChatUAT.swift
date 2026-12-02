@@ -17,7 +17,7 @@ final class ChatUAT: UATCase {
             "more": { $0.elementType == .button && $0.label == "More" && $0.identifier != "TopOverflowBarButtonItem" },
             "composer": Self.composerMatch,
             "send": Chrome.button("Send"),
-            "stop": Chrome.button("Stop"),
+            "stop": Chrome.button(Chrome.stopLabel),
         ]
     }
 
@@ -146,7 +146,7 @@ final class ChatUAT: UATCase {
         let tap = Date()
         event("send long stream")
         app.buttons["Send"].tap()
-        let stop = app.buttons["Stop"]
+        let stop = app.buttons[Chrome.stopLabel]
         guard stop.waitForExistence(timeout: 6) else { return finding("stop", "Stop never appeared after Send") }
         report.notes["stop.visibleAfter"] = String(format: "%.2f", Date().timeIntervalSince(tap))
         sleep(2)
