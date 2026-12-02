@@ -78,15 +78,16 @@ struct Composer: View {
                 }
             } else {
                 field
-                HStack(spacing: ComposerMetrics.spacing) {
-                    agentChip
-                    modelChip
-                    thinkingChip
-                    Spacer(minLength: 0)
-                    contextRing
-                    attachButton
-                    actionButtons
+                // The model name reads in full whenever the row has room for it; only a row too
+                // narrow for the whole name truncates it.
+                ViewThatFits(in: .horizontal) {
+                    controlBar(fullModelName: true, tight: false)
+                    controlBar(fullModelName: true, tight: true)
+                    controlBar(fullModelName: false, tight: true)
                 }
+                // The control bar reaches 8 pt into the composer's leading padding (the package's
+                // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
+                .padding(.leading, -8)
             }
         }
         .padding(.init(top: 12, leading: 14, bottom: 8, trailing: 10))
@@ -163,10 +164,27 @@ struct Composer: View {
         .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
     }
 
-    private var modelChip: some View {
+    /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
+    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
+        HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
+            agentChip
+            modelChip(full: fullModelName)
+            thinkingChip
+            Spacer(minLength: 0)
+            contextRing
+            attachButton
+            actionButtons
+        }
+        .environment(\.composerChipsTight, tight)
+    }
+
+    private var modelChip: some View { modelChip(full: false) }
+
+    private func modelChip(full: Bool) -> some View {
         Button { showModels = true } label: {
             HStack(spacing: 4) {
                 Text(ModelName.display(modelId)).lineLimit(1).truncationMode(.tail)
+                    .fixedSize(horizontal: full, vertical: false)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(XumColor.contentSecondary)

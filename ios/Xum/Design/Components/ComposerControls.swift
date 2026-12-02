@@ -50,13 +50,14 @@ struct ComposerChipModifier: ViewModifier {
     var isPresented: Bool
     @ScaledMetric(relativeTo: .subheadline) private var height = ComposerMetrics.chipHeight
     @ScaledMetric(relativeTo: .subheadline) private var padding = ComposerMetrics.chipPadding
+    @Environment(\.composerChipsTight) private var tight
 
     func body(content: Content) -> some View {
         content
             .font(.custom(XumFonts.Face.uiMedium.rawValue, size: ComposerMetrics.chipFontSize, relativeTo: .subheadline))
             .lineLimit(1)
             .foregroundStyle(isOn ? XumColor.contentInvert : XumColor.contentPrimary)
-            .padding(.horizontal, padding)
+            .padding(.horizontal, tight ? padding - 2 : padding)
             .frame(height: height)
             .background(background, in: RoundedRectangle(cornerRadius: height / 2))
             .contentShape(ComposerHitShape(outset: 0))
@@ -120,4 +121,9 @@ struct ContextRing: View {
         .padding(ComposerMetrics.ringStroke / 2)
         .frame(width: side, height: side)
     }
+}
+
+extension EnvironmentValues {
+    /// A narrow composer row: chips give up 2 pt of padding a side so the model name stays whole.
+    @Entry var composerChipsTight = false
 }
