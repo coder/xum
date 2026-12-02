@@ -214,9 +214,25 @@ final class ChatStore {
     let workspaceId: String
     /// The replay being built. While a reconnect replays, `heldTranscript` keeps the last complete
     /// transcript on screen and is swapped out at `caught-up` (docs/02 §3.3).
-    private(set) var rows: [ChatMessage] = []
-    private(set) var heldTranscript: [ChatMessage]?
+    private(set) var rows: [ChatMessage] = [] { didSet { transcriptChanged() } }
+    private(set) var heldTranscript: [ChatMessage]? { didSet { transcriptChanged() } }
     var messages: [ChatMessage] { heldTranscript ?? rows }
+
+    /// `messages` for readers that do not show streamed text (open questions, plans, todos, the
+    /// inspected call): it changes with every event except text and reasoning deltas, so their
+    /// views do not re-render on each delta.
+    var structuralMessages: [ChatMessage] {
+        _ = structureVersion
+        return untrackedMessages
+    }
+    private(set) var structureVersion = 0
+    @ObservationIgnored private var untrackedMessages: [ChatMessage] = []
+    @ObservationIgnored private var applyingTextDelta = false
+
+    private func transcriptChanged() {
+        untrackedMessages = heldTranscript ?? rows
+        if !applyingTextDelta { structureVersion &+= 1 }
+    }
     /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
     var hasLoaded: Bool { caughtUp || heldTranscript != nil }
     private(set) var caughtUp = false
@@ -288,7 +304,7 @@ final class ChatStore {
     private var replayedFailures: [String: StreamFailure] = [:]
 
     var todos: [TodoItem] {
-        for m in messages.reversed() {
+        for m in structuralMessages.reversed() {
             for t in m.tools.reversed() where t.name == "todo_write" {
                 return (t.input["todos"]?.array ?? []).compactMap {
                     guard let c = $0["content"]?.string else { return nil }
@@ -316,7 +332,7 @@ final class ChatStore {
     var pendingQuestion: PendingQuestion? {
         guard hasLoaded else { return nil }
         var laterUserRow = false
-        for m in messages.reversed() {
+        for m in structuralMessages.reversed() {
             if m.role == .user { laterUserRow = true; continue }
             for t in m.tools.reversed() where t.name == "ask_user_question" {
                 guard let q = PendingQuestion(tool: t), !(heldTranscript != nil ? heldAnsweredQuestionIds : answeredQuestionIds).contains(q.toolCallId) else { continue }
@@ -330,13 +346,13 @@ final class ChatStore {
     /// The last proposed plan, when it is the newest output and no message answered it yet (so
     /// the card shows Implement).
     var latestPlanToolId: String? {
-        guard let last = messages.last(where: { $0.role != .system }), last.role == .assistant else { return nil }
+        guard let last = structuralMessages.last(where: { $0.role != .system }), last.role == .assistant else { return nil }
         // A failed call saved no plan, so there is nothing to implement.
         guard let plan = last.tools.last(where: { $0.name == "propose_plan" }), plan.state == .done else { return nil }
         return plan.id
     }
 
-    var lastModel: String? { messages.last(where: { $0.role == .assistant && $0.model != nil })?.model }
+    var lastModel: String? { structuralMessages.last(where: { $0.role == .assistant && $0.model != nil })?.model }
 
     func start() {
         guard task == nil else { return }
@@ -556,6 +572,8 @@ final class ChatStore {
             }
             if lastErrorFromStream { lastError = nil }
         case "stream-delta":
+            applyingTextDelta = true
+            defer { applyingTextDelta = false }
             mutate(ev["messageId"]?.string) { m in
                 let delta = ev["delta"]?.string ?? ""
                 if case .text(let pid, let t)? = m.parts.last {
@@ -566,6 +584,8 @@ final class ChatStore {
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
         case "reasoning-delta":
+            applyingTextDelta = true
+            defer { applyingTextDelta = false }
             mutate(ev["messageId"]?.string) { m in
                 let delta = ev["delta"]?.string ?? ""
                 if m.reasoningStartedAt == nil { m.reasoningStartedAt = date(ev["timestamp"]) ?? Date() }

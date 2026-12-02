@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import Observation
 @testable import Xum
 
 struct ChatActivityTests {
@@ -251,5 +252,30 @@ struct ChatStoreDeltaCoalescingTests {
         s.receive(["type": "caught-up"])
         try await Task.sleep(for: ChatStore.deltaInterval * 4)
         #expect(s.messages.map(\.text) == ["fresh"])
+    }
+}
+
+@MainActor
+struct ChatStoreStructureObservationTests {
+    /// Whether `apply(ev)` notifies an observer of `read`.
+    private func notifies(_ s: ChatStore, _ read: @escaping () -> Void, after ev: JSONValue) -> Bool {
+        nonisolated final class Flag: @unchecked Sendable { var fired = false }
+        let flag = Flag()
+        withObservationTracking(read) { flag.fired = true }
+        s.apply(ev)
+        return flag.fired
+    }
+
+    @Test func textDeltasDoNotNotifyStructuralReaders() {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"))
+        s.apply(["type": "caught-up"])
+        s.apply(["type": "stream-start", "messageId": "a1", "model": "m", "historySequence": 1])
+        let structural = { _ = s.pendingQuestion; _ = s.todos; _ = s.latestPlanToolId; _ = s.lastModel }
+        #expect(!notifies(s, structural, after: ["type": "stream-delta", "messageId": "a1", "delta": "Hi"]))
+        #expect(!notifies(s, structural, after: ["type": "reasoning-delta", "messageId": "a1", "delta": "hm"]))
+        #expect(notifies(s, { _ = s.messages }, after: ["type": "stream-delta", "messageId": "a1", "delta": "!"]))
+        #expect(notifies(s, structural, after: ["type": "tool-call-start", "messageId": "a1", "toolCallId": "t1", "toolName": "todo_write",
+                                                "args": ["todos": [["content": "x", "status": "pending"]]]]))
+        #expect(s.todos.map(\.content) == ["x"])
     }
 }

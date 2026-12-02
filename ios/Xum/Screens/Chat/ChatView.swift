@@ -25,7 +25,7 @@ struct ChatView: View {
     @State private var selectedToolId: String?
     private var selectedTool: ToolCall? {
         guard let id = selectedToolId else { return nil }
-        for m in store?.messages.reversed() ?? [] { if let t = m.tools.first(where: { $0.id == id }) { return t } }
+        for m in store?.structuralMessages.reversed() ?? [] { if let t = m.tools.first(where: { $0.id == id }) { return t } }
         return nil
     }
     private var selectedToolBinding: Binding<ToolCall?> {
@@ -173,7 +173,7 @@ struct ChatView: View {
     }
 
     private func steps(around tool: ToolCall) -> [ToolCall] {
-        ToolMeta.stepGroup(containing: tool.id, in: store?.messages ?? [])
+        ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
     }
 
     /// The info panel's Compact runs `/compact` as typed, without touching the draft.
@@ -326,9 +326,11 @@ struct ChatView: View {
                         store.dismissNotice(notice.id)
                     }
             }
-            messages(store)
+            // The transcript and the composer track the streamed text and the draft in their own
+            // scopes, so a delta or a keystroke does not re-render the whole chat.
+            ObservationScope { messages(store) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomArea(store) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { ObservationScope { bottomArea(store) } }
         .task { await store.loadSlashSources() }
         .alert("Clear Chat History?", isPresented: Binding(get: { confirmingClear != nil }, set: { if !$0 { confirmingClear = nil } })) {
             Button("Clear", role: .destructive) {
@@ -997,6 +999,12 @@ struct ChatView: View {
             .lineLimit(1)
         }
     }
+}
+
+/// Runs `content` in its own body, so the observable reads in it re-render only this view.
+private struct ObservationScope<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
 }
 
 private struct ChatObservers: ViewModifier {
