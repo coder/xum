@@ -15,6 +15,8 @@ final class FakeServer {
     var holdLookups = false
     private var lookups: [CheckedContinuation<Void, Never>] = []
     var pendingSends: [JSONValue] = []
+    /// Replies of other procedures.
+    var answers: [String: JSONValue] = [:]
 
     func call(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         calls.append((procedure, body))
@@ -24,8 +26,16 @@ final class FakeServer {
             return ["success": true, "data": ["receiverId": .string(receiverId), "statuses": []]]
         case "drafts/beginSend":
             if let p = body?["pendingSend"] { pendingSends.append(p) }
+            let have = Set(attachments.compactMap { $0["id"]?.string })
+            attachments += (body?["attachments"]?.array ?? []).filter { !have.contains($0["id"]?.string ?? "") }
             return view
-        case "drafts/get", "drafts/update":
+        case "drafts/update":
+            if let list = body?["attachments"]?.array {
+                let retained = Set(pendingSends.flatMap { ($0["attachmentIds"]?.array ?? []).compactMap(\.string) })
+                attachments = attachments.filter { retained.contains($0["id"]?.string ?? "") } + list
+            }
+            return view
+        case "drafts/get":
             return view
         case "drafts/resolveSends":
             let except = Set((body?["exceptSendIds"]?.array ?? []).compactMap(\.string))
@@ -46,11 +56,13 @@ final class FakeServer {
             await withCheckedContinuation { waiting.append($0) }
             return try sendReply.get()
         default:
-            return .null
+            return answers[procedure] ?? .null
         }
     }
 
-    private var view: JSONValue { ["revision": 1, "text": "", "attachments": [], "pendingSends": .array(pendingSends)] }
+    /// The draft's attachments with payloads (a real view lists metadata, which the draft matches by id).
+    var attachments: [JSONValue] = []
+    private var view: JSONValue { ["revision": 1, "text": "", "attachments": .array(attachments), "pendingSends": .array(pendingSends)] }
 
     func finishSend() {
         let w = waiting
@@ -86,7 +98,7 @@ struct ComposerDraftTests {
         let server = FakeServer()
         let d = draft(server)
         d.setText("hello")
-        try await d.send(message: "hello", options: ["model": "m", "agentId": "exec"])
+        try await d.send(text: "hello", options: ["model": "m", "agentId": "exec"])
         // The composer is free while the turn runs: sendMessage is still in flight.
         #expect(d.text == "")
         await settle()
@@ -106,9 +118,9 @@ struct ComposerDraftTests {
         server.holdLookups = true
         let d = draft(server)
         d.setText("hi")
-        let first = Task { try await d.send(message: "hi", options: [:]) }
+        let first = Task { try await d.send(text: "hi", options: [:]) }
         await settle()
-        let second = Task { try await d.send(message: "hi", options: [:]) }
+        let second = Task { try await d.send(text: "hi", options: [:]) }
         await settle()
         server.releaseLookups()
         try await first.value
@@ -125,7 +137,7 @@ struct ComposerDraftTests {
         server.holdLookups = true
         let d = draft(server)
         d.setText("hello")
-        let send = Task { try await d.send(message: "hello", options: [:]) }
+        let send = Task { try await d.send(text: "hello", options: [:]) }
         await settle()
         d.setText(typed)
         server.releaseLookups()
@@ -142,7 +154,7 @@ struct ComposerDraftTests {
         let server = FakeServer()
         let d = draft(server)
         d.setText("\n  hello \n")
-        try await d.send(message: d.text, options: [:])
+        try await d.send(text: d.text, options: [:])
         await settle()
         let begun = try #require(server.bodies("drafts/beginSend").first)
         // The backend removes the take from the composer text, so it must be that text whole.
@@ -155,7 +167,7 @@ struct ComposerDraftTests {
     @Test func anInFlightSendIsNeverLookedUp() async throws {
         let server = FakeServer()
         let d = draft(server)
-        try await d.send(message: "hi", options: [:])
+        try await d.send(text: "hi", options: [:])
         await settle()
         let id = try #require(server.bodies("drafts/beginSend").first?["pendingSend"]?["sendId"]?.string)
         d.onSendEvent()
@@ -175,7 +187,7 @@ struct ComposerDraftTests {
         let d = draft(server)
         var failures: [String] = []
         d.onNotAccepted = { failures.append($0) }
-        try await d.send(message: "hi", options: [:])
+        try await d.send(text: "hi", options: [:])
         await settle()
         let id = try #require(server.pendingSends.first?["sendId"]?.string)
         server.statuses[id] = "accepted"
@@ -191,7 +203,7 @@ struct ComposerDraftTests {
         let d = draft(server)
         var failures: [String] = []
         d.onNotAccepted = { failures.append($0) }
-        try await d.send(message: "hi", options: [:])
+        try await d.send(text: "hi", options: [:])
         await settle()
         server.statuses[try #require(server.pendingSends.first?["sendId"]?.string)] = "not-accepted"
         server.finishSend()
@@ -202,7 +214,7 @@ struct ComposerDraftTests {
     @Test func anUnknownSendMovesToThisReceiverAndIsSentAgainWithItsId() async throws {
         let server = FakeServer()
         let d = draft(server)
-        try await d.send(message: "hi", options: ["model": "m"])
+        try await d.send(text: "hi", options: ["model": "m"])
         await settle()
         let id = try #require(server.pendingSends.first?["sendId"]?.string)
         // The backend restarted: the receiver changed and the old one's answer is unknown.
@@ -225,7 +237,7 @@ struct ComposerDraftTests {
         let server = FakeServer()
         let d = draft(server)
         d.retryDelay = { _ in .milliseconds(30) }
-        try await d.send(message: "hi", options: [:])
+        try await d.send(text: "hi", options: [:])
         await settle()
         let id = try #require(server.pendingSends.first?["sendId"]?.string)
         server.statuses[id] = "unknown"

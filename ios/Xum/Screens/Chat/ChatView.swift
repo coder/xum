@@ -142,13 +142,9 @@ struct ChatView: View {
     // MARK: - Setup
 
     private func takeRestoredInput() {
-        guard let store, let r = store.takeRestoredInput(), !r.text.isEmpty else { return }
-        restoreToComposer(r.text)
+        guard let store, let r = store.takeRestoredInput(), !r.text.isEmpty || !r.fileParts.isEmpty else { return }
+        store.draft.restore(r.text, fileParts: r.fileParts)
         if r.textOnly { Task { await store.discardHeld(r.heldInputIds) } }
-    }
-
-    private func restoreToComposer(_ text: String) {
-        store?.draft.restore(text)
     }
 
     /// The first send runs after the chat opens, so its failure can arrive while it is shown. Its
@@ -158,7 +154,7 @@ struct ChatView: View {
         guard let store, let unsent = model.takeUnsentFirstMessage(workspaceId) else { return }
         // Skip only a draft that holds it as a whole block (a write whose reply was lost), never
         // a follow-up that merely contains the same words.
-        if let text = unsent.text, !store.draft.text.components(separatedBy: "\n\n").contains(text) { restoreToComposer(text) }
+        if let text = unsent.text, !store.draft.text.components(separatedBy: "\n\n").contains(text) { store.draft.restore(text) }
         store.report("The first message did not send: \(unsent.reason)")
     }
 

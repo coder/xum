@@ -69,6 +69,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
 struct AttachedFile: Hashable, Sendable {
     var name: String
     var mediaType: String
+    /// The part's `data:` URL (images show as thumbnails).
+    var url: String?
 }
 
 extension AttachedFile {
@@ -76,6 +78,64 @@ extension AttachedFile {
         guard part["type"]?.string == "file" else { return nil }
         mediaType = part["mediaType"]?.string ?? ""
         name = part["filename"]?.string ?? (mediaType.hasPrefix("image/") ? "Image" : "File")
+        url = part["url"]?.string
+    }
+
+    var isImage: Bool { mediaType.hasPrefix("image/") && url != nil }
+    var filePart: FilePart? { url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
+}
+
+/// The queued follow-up as the web's WorkspaceStore builds it from `queued-message-changed`:
+/// the backend's visible queue joined into one message.
+struct QueuedMessage: Equatable, Sendable {
+    enum DispatchMode: String, Sendable, CaseIterable {
+        /// "Send after step": delivered at the next tool boundary.
+        case toolEnd = "tool-end"
+        /// "Send after turn": waits for the turn to end.
+        case turnEnd = "turn-end"
+
+        var menuLabel: String { self == .toolEnd ? "Send after step" : "Send after turn" }
+        var statusLabel: String { self == .toolEnd ? "Sends after this step" : "Sends after this turn" }
+    }
+
+    /// Changes whenever the visible projection does, so a per-card action (Send now) resets.
+    var id: String
+    var text: String
+    var fileParts: [FilePart]
+    var reviewCount: Int
+    var sendIds: [String]
+    var dispatchMode: DispatchMode
+    var isCompaction: Bool
+    /// A message sent from an artifact: the artifact's, not a draft, so it has no Edit.
+    var isArtifactSend: Bool
+
+    init?(event ev: JSONValue) {
+        let texts = ev["queuedMessages"]?.array ?? []
+        let parts = (ev["fileParts"]?.array ?? []).compactMap(FilePart.init(json:))
+        let reviews = ev["reviews"]?.array ?? []
+        guard !texts.isEmpty || !parts.isEmpty || !reviews.isEmpty else { return nil }
+        text = ev["displayText"]?.string ?? ""
+        fileParts = parts
+        reviewCount = reviews.count
+        sendIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
+        dispatchMode = DispatchMode(rawValue: ev["queueDispatchMode"]?.string ?? "") ?? .toolEnd
+        isCompaction = ev["hasCompactionRequest"]?.bool == true
+        isArtifactSend = ev["artifactInteraction"].map { !$0.isNull } ?? false
+        let key: JSONValue = [
+            .string(text), .array(parts.map { [.string($0.mediaType), .string($0.filename ?? ""), .number(Double($0.url.count))] }),
+            .array(reviews.map { [$0["filePath"] ?? .null, $0["lineRange"] ?? .null] }),
+            .string(dispatchMode.rawValue), .bool(isCompaction), ev["artifactInteraction"]?["id"] ?? .null,
+        ]
+        id = "queued-\(ev["workspaceId"]?.string ?? "")-\(key.prettyString)"
+    }
+
+    /// What the card shows: review blocks are left out when the message carries reviews.
+    var preview: String {
+        let shown = reviewCount > 0
+            ? text.replacing(/<review>[\s\S]*?<\/review>\s*/, with: "").replacing(/<artifact_annotation\b[^>]*>[\s\S]*?<\/artifact_annotation>\s*/, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            : text
+        return shown.isEmpty ? "Queued message ready" : shown
     }
 }
 
@@ -135,8 +195,9 @@ struct HeldInput: Hashable, Sendable {
 struct RestoredInput: Equatable, Sendable {
     var seq: Int
     var text: String
+    var fileParts: [FilePart] = []
     var heldInputIds: [String]
-    /// Attachments and review notes cannot be put back in this composer, so such an input stays held.
+    /// Review notes cannot be put back in this composer, so such an input stays held.
     var textOnly: Bool
 }
 
@@ -157,6 +218,11 @@ final class ChatStore {
     private var lastErrorFromStream = false
     private(set) var contextTokens: Int?
     private(set) var hasQueued = false
+    private(set) var queued: QueuedMessage?
+    /// The last queued action's failure, shown on the card it belongs to.
+    private(set) var queuedActionError: (queuedId: String, message: String)?
+    /// Send now went out for this queued message: blocked until the queue changes.
+    private(set) var sendingQueuedNowId: String?
     /// Rows exist before the oldest loaded one (an earlier compaction epoch).
     private(set) var hasOlder = false
     private(set) var loadingOlder = false
@@ -167,11 +233,14 @@ final class ChatStore {
     private var task: Task<Void, Never>?
     /// The composer's draft and its sends (the web client's DraftStore, for this workspace).
     let draft: ComposerDraft
+    /// Unary calls of the composer actions (a test answers them).
+    private let call: ComposerDraft.Call
 
-    init(workspaceId: String, client: APIClient) {
+    init(workspaceId: String, client: APIClient, call injected: ComposerDraft.Call? = nil) {
         self.workspaceId = workspaceId
         self.client = client
-        draft = ComposerDraft(workspaceId: workspaceId, client: client)
+        call = injected ?? { try await client.call($0, $1) }
+        draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
         draft.onNotAccepted = { [weak self] reason in self?.lastError = "Message not sent: \(reason)" }
     }
 
@@ -282,6 +351,8 @@ final class ChatStore {
         answeredQuestionIds = []
         sandboxApprovals = []
         heldInputs = []
+        queued = nil
+        hasQueued = false
         caughtUp = false
         replayFailed = false
         hasOlder = false
@@ -416,14 +487,16 @@ final class ChatStore {
             // Per send: one this composer's draft still retains comes back through the draft
             // (not accepted) instead, so inserting it here would show it twice.
             var restored = ev["text"]?.string ?? ""
-            var textOnly = (ev["fileParts"]?.array ?? []).isEmpty && (ev["reviews"]?.array ?? []).isEmpty
+            var parts = (ev["fileParts"]?.array ?? []).compactMap(FilePart.init(json:))
+            var textOnly = (ev["reviews"]?.array ?? []).isEmpty
             if let inputs = ev["inputs"]?.array {
                 let rest = inputs.filter { !($0["sendIds"]?.array ?? []).compactMap(\.string).contains(where: draft.retains) }
                 restored = rest.compactMap { $0["text"]?.string }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-                textOnly = rest.allSatisfy { ($0["fileParts"]?.array ?? []).isEmpty && ($0["reviews"]?.array ?? []).isEmpty }
+                parts = rest.flatMap { ($0["fileParts"]?.array ?? []).compactMap(FilePart.init(json:)) }
+                textOnly = rest.allSatisfy { ($0["reviews"]?.array ?? []).isEmpty }
             }
             restoreSeq += 1
-            restoredInput = RestoredInput(seq: restoreSeq, text: restored,
+            restoredInput = RestoredInput(seq: restoreSeq, text: restored, fileParts: parts,
                                           heldInputIds: (ev["heldInputIds"]?.array ?? []).compactMap(\.string),
                                           textOnly: textOnly)
         case "held-inputs-changed":
@@ -467,7 +540,10 @@ final class ChatStore {
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
         case "queued-message-changed":
-            hasQueued = ev["hasQueuedMessages"]?.bool ?? false
+            queued = QueuedMessage(event: ev)
+            hasQueued = ev["hasQueuedMessages"]?.bool ?? (queued != nil)
+            if sendingQueuedNowId != queued?.id { sendingQueuedNowId = nil }
+            if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
             draft.onQueuedSends((ev["sendIds"]?.array ?? []).compactMap(\.string))
         default:
             break
@@ -603,14 +679,21 @@ final class ChatStore {
 
     /// A composer send, as the web composer makes it: recorded in the draft, then sent; the
     /// draft reports whether the backend took it (ComposerDraft).
-    func send(_ text: String, model: String, agentId: String, thinking: ThinkingLevel?) async throws {
+    /// `attachments` are the composer's (provider ones go as file parts, staged ones as the
+    /// message's `<attached-files>` notice); `dispatch` is the web's "Send after turn" choice
+    /// while a turn runs (the default, after step, sends no mode).
+    func send(_ text: String, attachments: [DraftAttachment] = [], model: String, agentId: String, thinking: ThinkingLevel?,
+              dispatch: QueuedMessage.DispatchMode = .toolEnd) async throws {
         var options: [String: JSONValue] = [
             "model": .string(model), "agentId": .string(agentId),
             "muxMetadata": ["type": "normal", "requestedModel": .string(model)],
         ]
         if let thinking { options["thinkingLevel"] = .string(thinking.rawValue) }
+        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        let parts = attachments.compactMap(\.filePart)
+        if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
         do {
-            try await draft.send(message: text, options: options)
+            try await draft.send(text: text, message: StagedAttachmentNotice.append(ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
         } catch {
             lastError = "Message not sent: \(error.localizedDescription)"
             throw error
@@ -618,6 +701,55 @@ final class ChatStore {
     }
 
     func report(_ error: String) { lastError = error }
+
+    // MARK: - Queued message (ChatPane's queued card handlers)
+
+    /// Edit: the queue is cleared, then its content goes back into the composer.
+    func editQueued() async {
+        guard let q = queued, !q.isArtifactSend else { return }
+        do {
+            try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+        } catch {
+            queuedActionError = (q.id, error.localizedDescription)
+            return
+        }
+        draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+    }
+
+    func setQueueDispatchMode(_ mode: QueuedMessage.DispatchMode) async {
+        guard let q = queued else { return }
+        queuedActionError = nil
+        do {
+            let r = try await call("workspace/setQueuedMessageDispatchMode", ["workspaceId": .string(workspaceId), "queueDispatchMode": .string(mode.rawValue)])
+            if r["data"]?.bool == false { queuedActionError = (q.id, "The queued message is no longer available.") }
+        } catch {
+            queuedActionError = (q.id, error.localizedDescription)
+        }
+    }
+
+    /// Send now: interrupts the turn so the queue runs at once. Only while a turn runs, once per
+    /// queued message (the interrupt can answer before the queue change arrives).
+    func sendQueuedNow() async {
+        guard let q = queued, isStreaming, sendingQueuedNowId != q.id else { return }
+        queuedActionError = nil
+        sendingQueuedNowId = q.id
+        do {
+            try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
+        } catch {
+            if sendingQueuedNowId == q.id { sendingQueuedNowId = nil }
+            queuedActionError = (q.id, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Attachments
+
+    /// Stages a file that is not an image or PDF into the workspace (`workspace.stageAttachment`).
+    func stageAttachment(data: Data, filename: String, mediaType: String?) async throws -> DraftAttachment {
+        let r = try await call("workspace/stageAttachment", AttachmentRules.stageRequest(workspaceId: workspaceId, data: data, filename: filename, mediaType: mediaType))
+        guard let d = r["data"], let path = d["stagedPath"]?.string else { throw APIError.decoding }
+        return DraftAttachment(kind: .staged(stagedPath: path, sizeBytes: d["sizeBytes"]?.int ?? data.count),
+                               mediaType: d["mediaType"]?.string ?? "application/octet-stream", filename: d["filename"]?.string ?? filename)
+    }
 
     func takeRestoredInput() -> RestoredInput? {
         defer { restoredInput = nil }

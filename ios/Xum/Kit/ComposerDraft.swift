@@ -21,6 +21,8 @@ final class ComposerDraft {
         var receiverId: String
         var text: String
         var request: JSONValue
+        /// Draft attachments the send took, in send order (provider ones are its file parts).
+        var attachmentIds: [String] = []
     }
 
     typealias Call = (String, JSONValue?) async throws -> JSONValue
@@ -33,6 +35,13 @@ final class ComposerDraft {
     /// Whether a server view of the draft has arrived. Until then an edit is kept but not
     /// written: the write would replace a draft another client already holds.
     private(set) var loaded = false
+    /// Every attachment the draft holds with its payload, the ones pending sends retain included.
+    private(set) var attachments: [DraftAttachment] = []
+    /// The composer's attachments: those no pending send retains.
+    var visibleAttachments: [DraftAttachment] {
+        let hidden = Set(pendingSends.flatMap(\.attachmentIds)).union(taken)
+        return hidden.isEmpty ? attachments : attachments.filter { !hidden.contains($0.id) }
+    }
     /// Sends whose last answer was unknown or a failed lookup: still being resolved.
     var unresolvedCount: Int { pendingSends.filter { isUnresolved($0.sendId) }.count }
     /// A send the backend did not accept, with its reason (its text is back in the composer).
@@ -48,6 +57,12 @@ final class ComposerDraft {
     /// Bumped on every local edit; `savedEdit` is the edit the backend has.
     private var edit = 0
     private var savedEdit = 0
+    /// The same for the attachment list, which is written on its own (the web's partial writes).
+    private var attachEdit = 0
+    private var savedAttachEdit = 0
+    /// Attachments a send in flight took: hidden before its draft write answers.
+    private var taken: Set<String> = []
+    private var loadingPayloads = false
     private var writeTask: Task<Void, Never>?
     private var subscription: Task<Void, Never>?
     private var receiverId: String?
@@ -83,6 +98,7 @@ final class ComposerDraft {
     }
 
     private var dirty: Bool { edit != savedEdit }
+    private var attachmentsDirty: Bool { attachEdit != savedAttachEdit }
 
     // MARK: - Lifecycle
 
@@ -152,7 +168,30 @@ final class ComposerDraft {
             text = remote.components(separatedBy: "\n\n").contains(text) ? remote : Self.join(remote, text)
             scheduleWrite()
         }
+        if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
+    }
+
+    /// `drafts.get` lists payloads; writes and events list metadata only, and a list that no
+    /// longer matches the loaded payloads is read again (the web's ensurePayloads).
+    private func applyAttachments(_ list: [JSONValue]) {
+        let full = list.compactMap(DraftAttachment.init(json:))
+        if full.count == list.count {
+            attachments = full
+            return
+        }
+        let keys = list.map(DraftAttachment.metadataKey)
+        if attachments.map(\.metadataKey) == keys { return }
+        // Meanwhile show the loaded ones the server still lists.
+        let ids = Set(list.compactMap { $0["id"]?.string })
+        attachments = attachments.filter { ids.contains($0.id) }
+        guard !loadingPayloads else { return }
+        loadingPayloads = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { loadingPayloads = false }
+            if let v = try? await call("drafts/get", ["scope": scope]) { applyView(v) }
+        }
     }
 
     private func applyDeleted(revision r: Double?) {
@@ -161,11 +200,13 @@ final class ComposerDraft {
         loaded = true
         pendingSends = []
         if !dirty { text = "" } else if first { scheduleWrite() }
+        if !attachmentsDirty { attachments = [] }
     }
 
     static func pendingSend(_ v: JSONValue) -> PendingSend? {
         guard let id = v["sendId"]?.string, let receiver = v["receiverId"]?.string, let request = v["request"] else { return nil }
-        return PendingSend(sendId: id, receiverId: receiver, text: v["text"]?.string ?? "", request: request)
+        return PendingSend(sendId: id, receiverId: receiver, text: v["text"]?.string ?? "", request: request,
+                           attachmentIds: (v["attachmentIds"]?.array ?? []).compactMap(\.string))
     }
 
     // MARK: - Typing
@@ -183,9 +224,91 @@ final class ComposerDraft {
 
     /// Puts returned text in front of what the composer holds (the web's `restore` mode: a newer
     /// draft typed meanwhile survives).
-    func restore(_ restored: String) {
-        guard !restored.isEmpty else { return }
-        setText(Self.join(restored, text))
+    func restore(_ restored: String, fileParts: [FilePart] = []) {
+        let parsed = StagedAttachmentNotice.parse(restored)
+        if !parsed.text.isEmpty { setText(Self.join(parsed.text, text)) }
+        addAttachmentsInFront(fileParts.map { DraftAttachment(filePart: $0) } + parsed.attachments)
+    }
+
+    /// Replaces the composer's attachments; the ones pending sends retain stay.
+    func setAttachments(_ visible: [DraftAttachment]) {
+        guard visible != visibleAttachments else { return }
+        let hidden = Set(attachments.map(\.id)).subtracting(visibleAttachments.map(\.id))
+        attachments = attachments.filter { hidden.contains($0.id) } + visible.filter { !hidden.contains($0.id) }
+        attachEdit += 1
+        scheduleWrite()
+    }
+
+    func addAttachments(_ added: [DraftAttachment]) {
+        guard !added.isEmpty else { return }
+        setAttachments(visibleAttachments + added)
+    }
+
+    func removeAttachment(_ id: String) {
+        setAttachments(visibleAttachments.filter { $0.id != id })
+    }
+
+    /// A queued message taken back for editing (the web's ChatInput restoreDraft after
+    /// `workspace.clearQueue`). Sends this draft still retains come back on their own once the
+    /// backend no longer holds them, so only the rest is inserted, in front; a queue holding none
+    /// of them replaces the composer's text and attachments, as the web's restore does.
+    func restoreQueued(text queued: String, fileParts: [FilePart], sendIds: [String]) {
+        let parsed = StagedAttachmentNotice.parse(queued)
+        let pending = (text: parsed.text, attachments: fileParts.map { DraftAttachment(filePart: $0) } + parsed.attachments)
+        let retained = sendIds.filter { id in pendingSends.contains { $0.sendId == id } }
+        if retained.isEmpty {
+            setText(pending.text)
+            setAttachments(pending.attachments)
+            return
+        }
+        triggerResolution()
+        guard retained.count < sendIds.count else { return }
+        let rest = withoutRetainedSends(retained, text: pending.text, attachments: pending.attachments)
+        setText(Self.join(rest.text, text))
+        addAttachmentsInFront(rest.attachments)
+    }
+
+    private func addAttachmentsInFront(_ added: [DraftAttachment]) {
+        guard !added.isEmpty else { return }
+        setAttachments(added + visibleAttachments)
+    }
+
+    /// DraftStore.withoutRetainedSends: what a restored input holds beyond these pending sends.
+    /// Text goes only where removeSentText finds it, file parts by url, staged files by path.
+    func withoutRetainedSends(_ sendIds: [String], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
+        var text = input
+        var rest = input2
+        for send in pendingSends where sendIds.contains(send.sendId) {
+            let message = send.request["message"]?.string ?? send.text
+            let without = Self.removeSentText(text, message)
+            text = without != text ? without : Self.removeSentText(text, send.text)
+            for id in send.attachmentIds {
+                guard let a = attachments.first(where: { $0.id == id }) else { continue }
+                let match: (DraftAttachment) -> Bool = switch a.kind {
+                case .provider(let url): { if case .provider(let u) = $0.kind { u == url } else { false } }
+                case .staged(let path, _): { if case .staged(let p, _) = $0.kind { p == path } else { false } }
+                case .pendingFile: { _ in false }
+                }
+                if let i = rest.firstIndex(where: match) { rest.remove(at: i) }
+            }
+        }
+        return (text, rest)
+    }
+
+    /// composerDraftText.ts removeSentText: the sent text out of `current`, only at its end or
+    /// start on a whitespace boundary.
+    static func removeSentText(_ current: String, _ sent: String) -> String {
+        if current == sent { return "" }
+        if sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return current }
+        if current.hasSuffix(sent) {
+            let before = String(current.dropLast(sent.count))
+            if before.last?.isWhitespace == true { return String(before.reversed().drop(while: \.isWhitespace).reversed()) }
+        }
+        if current.hasPrefix(sent) {
+            let after = String(current.dropFirst(sent.count))
+            if after.first?.isWhitespace == true { return String(after.drop(while: \.isWhitespace)) }
+        }
+        return current
     }
 
     /// The text a send carries, as the web composer makes it from its input (#5695): a slash
@@ -216,39 +339,47 @@ final class ComposerDraft {
 
     /// Writes the visible text now (a later edit schedules its own write).
     func flush() async {
-        guard dirty else { return }
-        let written = edit
+        guard dirty || attachmentsDirty else { return }
+        let written = edit, writtenAttach = attachEdit
+        let wroteText = dirty, wroteAttach = attachmentsDirty
+        var body: [String: JSONValue] = ["scope": scope, "basisSends": basisSends]
+        if wroteText { body["text"] = .string(text) }
+        if wroteAttach { body["attachments"] = .array(visibleAttachments.map(\.json)) }
         do {
-            let v = try await call("drafts/update", ["scope": scope, "text": .string(text), "basisSends": basisSends])
-            if edit == written { savedEdit = written }
+            let v = try await call("drafts/update", .object(body))
+            if wroteText, edit == written { savedEdit = written }
+            if wroteAttach, attachEdit == writtenAttach { savedAttachEdit = writtenAttach }
             applyView(v)
         } catch {
             // Keep the change and try again, as the web store does.
-            if edit == written { scheduleWrite() }
+            if (wroteText && edit == written) || (wroteAttach && attachEdit == writtenAttach) { scheduleWrite() }
         }
     }
 
     /// The pending sends this composer's text was written against (BasisSendSchema).
     private var basisSends: JSONValue {
-        var basis: [JSONValue] = pendingSends.map { ["sendId": .string($0.sendId), "text": .string($0.text), "attachmentIds": []] }
+        func ids(_ s: PendingSend) -> JSONValue { .array(s.attachmentIds.map { .string($0) }) }
+        var basis: [JSONValue] = pendingSends.map { ["sendId": .string($0.sendId), "text": .string($0.text), "attachmentIds": ids($0)] }
         for u in undone.values where !pendingSends.contains(where: { $0.sendId == u.sendId }) {
-            basis.append(["sendId": .string(u.sendId), "text": .string(u.text), "attachmentIds": [], "undone": true])
+            basis.append(["sendId": .string(u.sendId), "text": .string(u.text), "attachmentIds": ids(u), "undone": true])
         }
         return .array(basis)
     }
 
     // MARK: - Sending
 
-    /// Takes `message` (the composer text at the tap, as the web's pending send keeps it) out of
-    /// the composer and sends it as `messageText`. Returns once the draft holds the send
-    /// (the composer is usable again at once); throws only when nothing was taken. Whether the
-    /// backend accepted it arrives later through the draft, and `onNotAccepted` says why it did not.
-    func send(message: String, options: [String: JSONValue]) async throws {
+    /// Takes `text` (the composer text at the tap, as the web's pending send keeps it) and
+    /// `attachments` out of the composer and sends `message` (by default the trimmed text; a
+    /// staged-file notice or a skill invocation overrides it) with the attachments' file parts.
+    /// Returns once the draft holds the send (the composer is usable again at once); throws only
+    /// when nothing was taken. Whether the backend accepted it arrives later through the draft, and
+    /// `onNotAccepted` says why it did not.
+    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue]) async throws {
         // The receiver lookup comes before the text leaves the composer, so a second tap while it
         // runs would send the same text again under another id.
         guard !lookingUpReceiver else { return }
         lookingUpReceiver = true
-        sendMark = (text, text == message, false)
+        sendMark = (text, text == sentText, false)
         retriesStopped = false
         retryAttempt = 0
         let receiver: String
@@ -270,22 +401,27 @@ final class ComposerDraft {
         sendMark = nil
         let sendId = UUID().uuidString.lowercased()
         var request: [String: JSONValue] = options
-        request.removeValue(forKey: "sendId")
-        let pending = PendingSend(sendId: sendId, receiverId: receiver, text: message,
-                                  request: ["message": .string(Self.messageText(message)), "options": .object(request)])
+        // File parts are rebuilt from the retained attachments, so the request does not store them twice.
+        for key in ["sendId", "fileParts", "editMessageId", "historyEditPrecondition", "unfencedEdit"] { request.removeValue(forKey: key) }
+        let pending = PendingSend(sendId: sendId, receiverId: receiver, text: sentText,
+                                  request: ["message": .string(message ?? Self.messageText(sentText)), "options": .object(request)],
+                                  attachmentIds: sent.map(\.id))
         let visible = text
         writeTask?.cancel()
         issuing.insert(sendId)
         // The composer shows what the user types from here on; the draft write takes the sent text.
-        let after = typedAfter ? String(visible.dropFirst(message.count)) : edited ? visible : ""
+        let after = typedAfter ? String(visible.dropFirst(sentText.count)) : edited ? visible : ""
         text = after
         edit += 1
         let taken = edit
+        let missing = sent.filter { a in !attachments.contains { $0.id == a.id } }
+        attachments += missing
+        self.taken.formUnion(pending.attachmentIds)
         var body: [String: JSONValue] = [
             "scope": scope,
-            "pendingSend": ["sendId": .string(sendId), "receiverId": .string(receiver), "text": .string(message),
-                            "attachmentIds": [], "request": pending.request],
-            "attachments": [],
+            "pendingSend": ["sendId": .string(sendId), "receiverId": .string(receiver), "text": .string(sentText),
+                            "attachmentIds": .array(pending.attachmentIds.map { .string($0) }), "request": pending.request],
+            "attachments": .array(sent.map(\.json)),
             "text": .string(visible),
             "basisSends": basisSends,
         ]
@@ -295,17 +431,19 @@ final class ComposerDraft {
             let v = try await call("drafts/beginSend", .object(body))
             if edit == taken { savedEdit = taken }
             applyView(v)
-            if dirty { scheduleWrite() }
+            self.taken.subtract(pending.attachmentIds)
+            if dirty || attachmentsDirty { scheduleWrite() }
         } catch {
             issuing.remove(sendId)
+            self.taken.subtract(pending.attachmentIds)
             // The write may have landed with its reply lost: show the text again, and let the
             // next write and lookup settle the entry the backend may hold.
             undone[sendId] = pending
             // Keys typed after the take still follow the sent text.
             if edited {
-                text = Self.join(message, text)
+                text = Self.join(sentText, text)
             } else {
-                text = !after.isEmpty && text.hasPrefix(after) ? message + text : Self.join(visible, text)
+                text = !after.isEmpty && text.hasPrefix(after) ? sentText + text : Self.join(visible, text)
             }
             edit += 1
             scheduleWrite()
@@ -317,7 +455,7 @@ final class ComposerDraft {
     private func issue(_ send: PendingSend) async {
         var reply: String?
         do {
-            _ = try await call("workspace/sendMessage", sendMessageBody(send))
+            _ = try await call("workspace/sendMessage", await sendMessageBody(send))
         } catch {
             reply = error.localizedDescription
         }
@@ -330,9 +468,19 @@ final class ComposerDraft {
         }
     }
 
-    private func sendMessageBody(_ send: PendingSend) -> JSONValue {
+    /// The stored request with its file parts rebuilt from the draft's attachments (read again
+    /// when a reload left payloads unloaded), as DraftStore.loadFileParts does.
+    private func sendMessageBody(_ send: PendingSend) async -> JSONValue {
         var options = send.request["options"]?.object ?? [:]
         options["sendId"] = .string(send.sendId)
+        if !send.attachmentIds.isEmpty {
+            if !send.attachmentIds.allSatisfy({ id in attachments.contains { $0.id == id } }),
+               let v = try? await call("drafts/get", ["scope": scope]) {
+                applyView(v)
+            }
+            let parts = send.attachmentIds.compactMap { id in attachments.first { $0.id == id }?.filePart }
+            if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
+        }
         return ["workspaceId": .string(workspaceId), "message": send.request["message"] ?? .string(send.text), "options": .object(options)]
     }
 
@@ -450,7 +598,7 @@ final class ComposerDraft {
                     issuing.remove(send.sendId)
                     resending.removeValue(forKey: send.sendId)
                 }
-                _ = try? await call("workspace/sendMessage", sendMessageBody(send))
+                _ = try? await call("workspace/sendMessage", await sendMessageBody(send))
             } catch {
                 // The lookup below decides what happened to it.
             }
