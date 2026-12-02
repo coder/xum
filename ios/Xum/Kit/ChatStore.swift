@@ -682,18 +682,18 @@ final class ChatStore {
     /// `attachments` are the composer's (provider ones go as file parts, staged ones as the
     /// message's `<attached-files>` notice); `dispatch` is the web's "Send after turn" choice
     /// while a turn runs (the default, after step, sends no mode).
-    func send(_ text: String, attachments: [DraftAttachment] = [], model: String, agentId: String, thinking: ThinkingLevel?,
-              dispatch: QueuedMessage.DispatchMode = .toolEnd) async throws {
-        var options: [String: JSONValue] = [
-            "model": .string(model), "agentId": .string(agentId),
-            "muxMetadata": ["type": "normal", "requestedModel": .string(model)],
-        ]
+    /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
+    func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
+              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd) async throws {
+        var meta = metadata?.object ?? ["type": "normal"]
+        meta["requestedModel"] = .string(model)
+        var options: [String: JSONValue] = ["model": .string(model), "agentId": .string(agentId), "muxMetadata": .object(meta)]
         if let thinking { options["thinkingLevel"] = .string(thinking.rawValue) }
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let parts = attachments.compactMap(\.filePart)
         if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
         do {
-            try await draft.send(text: text, message: StagedAttachmentNotice.append(ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
         } catch {
             lastError = "Message not sent: \(error.localizedDescription)"
             throw error
@@ -701,6 +701,7 @@ final class ChatStore {
     }
 
     func report(_ error: String) { lastError = error }
+    func dismissError() { lastError = nil }
 
     // MARK: - Queued message (ChatPane's queued card handlers)
 
@@ -708,7 +709,7 @@ final class ChatStore {
     func editQueued() async {
         guard let q = queued, !q.isArtifactSend else { return }
         do {
-            try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+            _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
         } catch {
             queuedActionError = (q.id, error.localizedDescription)
             return
@@ -734,10 +735,85 @@ final class ChatStore {
         queuedActionError = nil
         sendingQueuedNowId = q.id
         do {
-            try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
+            _ = try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
         } catch {
             if sendingQueuedNowId == q.id { sendingQueuedNowId = nil }
             queuedActionError = (q.id, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Slash commands
+
+    private(set) var skills: [InvocableSkill] = []
+    private(set) var pluginCommands: [PluginSlashCommand] = []
+
+    /// The slash menu's sources, as the web composer loads them for a workspace.
+    func loadSlashSources() async {
+        if let r = try? await call("agentSkills/list", ["workspaceId": .string(workspaceId)]) {
+            skills = InvocableSkill.list(r)
+        }
+        if let r = try? await call("workspace/plugins/slashCommands/list", ["workspaceId": .string(workspaceId)]) {
+            pluginCommands = (r.array ?? []).compactMap(PluginSlashCommand.init(json:))
+        }
+    }
+
+    /// What the web's toast would say after a command ran.
+    private(set) var commandNotice: (id: Int, text: String)?
+    private var noticeSeq = 0
+
+    private func notice(_ text: String) {
+        noticeSeq += 1
+        commandNotice = (noticeSeq, text)
+    }
+
+    func dismissNotice(_ id: Int) {
+        if commandNotice?.id == id { commandNotice = nil }
+    }
+
+    /// /clear: `workspace.truncateHistory` of all of it, or with --soft `workspace.resetContext`.
+    /// The composer is cleared first and gets its text back on a failure (the web's restore).
+    func clear(soft: Bool, typed: String) async {
+        guard caughtUp else {
+            lastError = Self.transcriptLoading
+            return
+        }
+        draft.setText("")
+        do {
+            if soft {
+                let r = try await call("workspace/resetContext", ["workspaceId": .string(workspaceId)])
+                if r["data"]?.string == "reset" { draft.setAttachments([]) }
+                notice(r["data"]?.string == "noop" ? "No context to reset" : "Context reset; history preserved")
+            } else {
+                _ = try await call("workspace/truncateHistory", ["workspaceId": .string(workspaceId), "percentage": .number(1)])
+                draft.setAttachments([])
+                notice("Chat history cleared")
+            }
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
+        }
+    }
+
+    static let transcriptLoading = "Transcript is still loading. Wait until it is up to date before sending or editing."
+
+    /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
+    func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
+                 attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd) async {
+        let config = try? await call("config/getConfig", nil)
+        var options = base
+        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
+                                                   continueMessage: continueMessage, attachments: attachments, base: options,
+                                                   compactDefaults: config?["agentAiDefaults"]?["compact"])
+        draft.setText("")
+        do {
+            _ = try await call("workspace/sendMessage", body)
+            draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } })
+            notice(continueMessage != nil ? "Compaction started. Will continue automatically after completion."
+                                          : "Compaction started. AI will summarize the conversation.")
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
         }
     }
 
@@ -749,6 +825,40 @@ final class ChatStore {
         guard let d = r["data"], let path = d["stagedPath"]?.string else { throw APIError.decoding }
         return DraftAttachment(kind: .staged(stagedPath: path, sizeBytes: d["sizeBytes"]?.int ?? data.count),
                                mediaType: d["mediaType"]?.string ?? "application/octet-stream", filename: d["filename"]?.string ?? filename)
+    }
+
+    /// Files picked or pasted while they are being read, scaled or staged (Send waits for them).
+    private(set) var processingAttachments = 0
+
+    /// The web's attachFiles: each file becomes an inline image/PDF or a staged file; the ones
+    /// that worked join the composer together, and each failure is reported.
+    func attachFiles(_ files: [PickedFile]) async {
+        processingAttachments += files.count
+        let tasks = files.map { f in
+            Task { () -> Result<DraftAttachment, Error> in
+                defer { processingAttachments = max(0, processingAttachments - 1) }
+                do {
+                    if let type = AttachmentRules.providerMediaType(mediaType: f.mediaType, filename: f.filename) {
+                        return .success(try await Task.detached { try AttachmentRules.providerAttachment(data: f.data, mediaType: type, filename: f.filename) }.value)
+                    }
+                    return .success(try await stageAttachment(data: f.data, filename: f.filename, mediaType: f.mediaType))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+        var outcomes: [Result<DraftAttachment, Error>] = []
+        for t in tasks { outcomes.append(await t.value) }
+        let added = outcomes.compactMap { try? $0.get() }
+        let failures = outcomes.compactMap { o -> String? in if case .failure(let e) = o { e.localizedDescription } else { nil } }
+        draft.addAttachments(added)
+        let resized = added.compactMap(\.resizeInfo)
+        if resized.count == 1, let r = resized.first {
+            notice("Image resized from \(r["originalWidth"]?.int ?? 0)×\(r["originalHeight"]?.int ?? 0) to \(r["newWidth"]?.int ?? 0)×\(r["newHeight"]?.int ?? 0)")
+        } else if resized.count > 1 {
+            notice("\(resized.count) images resized to fit provider limits")
+        }
+        if let f = failures.first { lastError = f }
     }
 
     func takeRestoredInput() -> RestoredInput? {

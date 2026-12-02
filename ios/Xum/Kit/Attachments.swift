@@ -2,6 +2,14 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// A file the user picked, pasted or took, before it becomes an attachment.
+nonisolated struct PickedFile: Sendable {
+    var data: Data
+    var filename: String
+    /// Nil when the source does not say (the file's extension decides then).
+    var mediaType: String?
+}
+
 /// A provider file part (`FilePartSchema`): a `data:` URL sent inline with the message.
 nonisolated struct FilePart: Hashable, Sendable {
     var url: String

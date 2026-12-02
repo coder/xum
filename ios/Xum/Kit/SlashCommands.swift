@@ -1,0 +1,320 @@
+import Foundation
+
+/// A slash menu row, as the web's getSlashCommandSuggestions builds it.
+nonisolated struct SlashSuggestion: Identifiable, Equatable, Sendable {
+    var id: String
+    var display: String
+    var description: String
+    /// The composer text after picking it.
+    var replacement: String
+    /// False for a web command the iOS app cannot run (it is listed, dimmed, so the menu
+    /// matches the web's).
+    var available = true
+}
+
+/// An agent skill a user can invoke (`AgentSkillDescriptorSchema` and listInvocableSkills).
+nonisolated struct InvocableSkill: Equatable, Sendable {
+    var name: String
+    var description: String
+    var scope: String
+    var displayName: String?
+    var argumentHint: String?
+    var userInvocable: Bool?
+
+    init(name: String, description: String, scope: String, displayName: String? = nil, argumentHint: String? = nil, userInvocable: Bool? = nil) {
+        self.name = name
+        self.description = description
+        self.scope = scope
+        self.displayName = displayName
+        self.argumentHint = argumentHint
+        self.userInvocable = userInvocable
+    }
+
+    init?(json v: JSONValue, name override: String? = nil) {
+        guard let name = v["name"]?.string, let scope = v["scope"]?.string else { return nil }
+        self.init(name: override ?? name, description: v["description"]?.string ?? "", scope: scope,
+                  displayName: v["displayName"]?.string, argumentHint: v["argumentHint"]?.string,
+                  userInvocable: v["userInvocable"]?.bool)
+    }
+
+    /// `agentSkills.list`: the winning skills, then each shadowed plugin skill as `<plugin>:<name>`.
+    static func list(_ result: JSONValue) -> [InvocableSkill] {
+        let skills = (result["skills"]?.array ?? []).compactMap { InvocableSkill(json: $0) }
+        let shadowed = (result["shadowedPluginSkills"]?.array ?? []).compactMap { v -> InvocableSkill? in
+            guard let plugin = v["pluginName"]?.string, let name = v["name"]?.string else { return nil }
+            return InvocableSkill(json: v, name: "\(plugin):\(name)")
+        }
+        return skills + shadowed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
+/// A plugin's slash command (`PluginSlashCommandDescriptorSchema`): picking it inserts its expansion.
+nonisolated struct PluginSlashCommand: Equatable, Sendable {
+    var name: String
+    var description: String?
+    var expansion: String
+    var pluginName: String
+
+    init?(json v: JSONValue) {
+        guard let name = v["name"]?.string, let expansion = v["expansion"]?.string, let plugin = v["pluginName"]?.string else { return nil }
+        self.name = name
+        description = v["description"]?.string
+        self.expansion = expansion
+        pluginName = plugin
+    }
+
+    init(name: String, description: String?, expansion: String, pluginName: String) {
+        self.name = name
+        self.description = description
+        self.expansion = expansion
+        self.pluginName = pluginName
+    }
+}
+
+/// The web composer's slash commands (src/browser/utils/slashCommands): the menu, and what a
+/// typed command does on send.
+nonisolated enum SlashCommands {
+    struct Builtin: Sendable {
+        var key: String
+        var description: String
+        var appendSpace = true
+        /// The iOS app runs it the way the web does.
+        var supported = false
+    }
+
+    /// The registry in its order; /dream and /refine are behind experiments the app cannot read.
+    static let builtins: [Builtin] = [
+        Builtin(key: "clear", description: "Clear history, or use --soft to reset context while preserving history", appendSpace: false, supported: true),
+        Builtin(key: "compact", description: "Compact conversation history using AI summarization. Use -t <tokens> to set max output tokens, -m <model> to set compaction model. Add continue message on lines after the command.", supported: true),
+        Builtin(key: "model", description: "Select AI model"),
+        Builtin(key: "plan", description: "Show or edit the current plan", appendSpace: false),
+        Builtin(key: "fork", description: "Fork workspace. Optionally include a start message."),
+        Builtin(key: "new", description: "Create a new workspace from the project's trunk branch. Optionally include a start message."),
+        Builtin(key: "side", description: "Open a new side chat next to this chat. Closing it discards it.", appendSpace: false),
+        Builtin(key: "btw", description: "Alias for /side.", appendSpace: false),
+        Builtin(key: "vim", description: "Toggle Vim mode for the chat input", appendSpace: false),
+        Builtin(key: "fast", description: "Toggle Fast mode (faster responses at higher cost)", appendSpace: false),
+        Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false),
+        Builtin(key: "idle", description: "Configure idle compaction for this project. Usage: /idle <hours>|off", appendSpace: false),
+        Builtin(key: "heartbeat", description: "Configure workspace heartbeats. Usage: /heartbeat <minutes>|off", appendSpace: false),
+        Builtin(key: "goal", description: "Create, view, or clear a workspace goal. Usage: /goal [-b <amount>] [--turns <n>] <objective>|budget <amount>|clear", appendSpace: false),
+        Builtin(key: "workflow", description: "Run an explicit workflow by script path"),
+        Builtin(key: "debug-llm-request", description: "Show the last LLM request sent (debug)", appendSpace: false),
+    ]
+    static let builtinKeys = Set(builtins.map(\.key) + ["dream", "refine"])
+    static let unavailableNote = "Not available in the iOS app"
+
+    /// matchesNameBySegmentPrefix: a case-insensitive prefix of the name or of one of its
+    /// `-`/`:` segments; an empty partial matches everything.
+    static func matches(_ name: String, _ partial: String) -> Bool {
+        let p = partial.trimmingCharacters(in: .whitespaces).lowercased()
+        let n = name.lowercased()
+        return p.isEmpty || n.hasPrefix(p) || n.split(separator: /[-:]/, omittingEmptySubsequences: false).contains { $0.hasPrefix(p) }
+    }
+
+    /// The menu for the composer text: only while it starts with "/" and the first word is
+    /// still being typed. Built-in commands, then skills, then plugin commands.
+    static func suggestions(_ input: String, skills: [InvocableSkill], plugins: [PluginSlashCommand]) -> [SlashSuggestion] {
+        guard input.hasPrefix("/") else { return [] }
+        let rest = input.dropFirst()
+        if rest.first == " " || rest.contains(where: \.isWhitespace) { return [] }
+        let partial = String(rest)
+        let commands = builtins.filter { matches($0.key, partial) }.map { b in
+            SlashSuggestion(id: "command:\(b.key)", display: "/\(b.key)",
+                            description: b.supported ? b.description : "\(b.description) (\(unavailableNote))",
+                            replacement: "/\(b.key)\(b.appendSpace ? " " : "")", available: b.supported)
+        }
+        let invocable = skills.filter { $0.userInvocable != false && !builtinKeys.contains($0.name) }
+        let skillRows = invocable.filter { matches($0.name, partial) }.map { s in
+            let scope = s.scope == "global" ? "user" : s.scope
+            return SlashSuggestion(id: "skill:\(s.name)", display: s.argumentHint.map { "/\(s.name) \($0)" } ?? "/\(s.name)",
+                                   description: "\(s.displayName.map { "\($0): " } ?? "")\(s.description) (\(scope))",
+                                   replacement: "/\(s.name) ")
+        }
+        let claimed = Set(invocable.map(\.name))
+        let pluginRows = plugins.filter { !builtinKeys.contains($0.name) && !claimed.contains($0.name) && matches($0.name, partial) }.map { c in
+            SlashSuggestion(id: "plugin-command:\(c.name)", display: "/\(c.name)",
+                            description: "\(c.description ?? "Plugin command") (plugin:\(c.pluginName))", replacement: c.expansion)
+        }
+        return commands + skillRows + pluginRows
+    }
+
+    enum Command: Equatable, Sendable {
+        case clear(soft: Bool)
+        case compact(maxOutputTokens: Int?, model: String?, continueMessage: String?)
+        /// `text` is what the model reads ("Using skill …"), `arguments` the trimmed argument text.
+        case skill(InvocableSkill, text: String, arguments: String)
+        /// A web command this app does not run.
+        case unavailable(String)
+        /// The web's toast text for a command it refuses.
+        case invalid(String)
+    }
+
+    /// What a typed send of `text` is, or nil for a plain message (the web's parseCommand and
+    /// resolveSkillInvocation).
+    static func parse(_ text: String, skills: [InvocableSkill]) -> Command? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        let tokens = tokenize(String(trimmed.dropFirst()))
+        guard let key = tokens.first else { return nil }
+        var raw = String(trimmed.dropFirst(key.count + 1))
+        while raw.hasPrefix(" ") { raw.removeFirst() }
+        let args = Array(tokens.dropFirst()).map(unquote)
+        switch key {
+        case "clear":
+            if args.isEmpty { return .clear(soft: false) }
+            if args == ["--soft"] { return .clear(soft: true) }
+            return .invalid("Unknown command: /clear \(args[0])")
+        case "compact":
+            return parseCompact(raw)
+        case _ where builtinKeys.contains(key):
+            return .unavailable("/\(key) is not available in the iOS app.")
+        default:
+            break
+        }
+        let after = String(text.drop(while: \.isWhitespace).dropFirst(key.count + 1))
+        if after.isEmpty || after.first?.isWhitespace == true,
+           let skill = skills.first(where: { $0.userInvocable != false && $0.name == key }) {
+            let message = String(after.drop(while: \.isWhitespace))
+            return .skill(skill, text: message.isEmpty ? "Use skill \(skill.name)" : "Using skill \(skill.name): \(message)",
+                          arguments: after.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return .invalid("Unknown command: /\(key)\(args.first.map { " \($0)" } ?? "")")
+    }
+
+    /// The registry's /compact handler: `-t`, `-m` and `-c` flags on the first line, the
+    /// continue message on the lines after it.
+    private static func parseCompact(_ raw: String) -> Command {
+        let lines = raw.components(separatedBy: "\n")
+        let multiline = lines.count > 1
+        let rest = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = tokenize(lines[0]).map(unquote)
+        if let bad = tokens.first(where: { $0.hasPrefix("-") && !["-t", "-c", "-m"].contains($0) }) {
+            return .invalid("Unknown command: /compact Unknown flag: \(bad)")
+        }
+        var flags: [String: String] = [:]
+        var positional: [String] = []
+        var i = 0
+        while i < tokens.count {
+            let t = tokens[i]
+            if ["-t", "-c", "-m"].contains(t) {
+                flags[String(t.dropFirst())] = i + 1 < tokens.count ? tokens[i + 1] : ""
+                i += 2
+            } else {
+                positional.append(t)
+                i += 1
+            }
+        }
+        var maxTokens: Int?
+        if let t = flags["t"] {
+            guard let n = Int(t), n > 0 else { return .invalid("Unknown command: /compact -t requires a positive number, got \(t)") }
+            maxTokens = n
+        }
+        if let first = positional.first, !multiline {
+            return .invalid("Unknown command: /compact Unexpected argument: \(first)")
+        }
+        let model = flags["m"].map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
+        let c = flags["c"]?.trimmingCharacters(in: .whitespaces)
+        let continueMessage = c.flatMap { $0.isEmpty ? nil : $0 } ?? (rest.isEmpty ? nil : rest)
+        return .compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage)
+    }
+
+    /// Words and "quoted strings" (the parser's tokenizeSlashCommandTokens).
+    private static func tokenize(_ s: String) -> [String] {
+        s.matches(of: /(?:[^\s"]+|"[^"]*")+/).map { String($0.output) }
+    }
+
+    private static func unquote(_ t: String) -> String {
+        t.count >= 2 && t.hasPrefix("\"") && t.hasSuffix("\"") ? String(t.dropFirst().dropLast()) : t
+    }
+
+    // MARK: - /compact request
+
+    static let wordsPerToken = 1.3
+    static let defaultWordTarget = 2000
+
+    /// buildCompactionPrompt (src/common/constants/ui.ts).
+    static func compactionPrompt(targetWords: Int) -> String {
+        """
+        Summarize this conversation for a new Assistant to continue helping the user.
+
+        Your summary must be approximately \(targetWords) words.
+
+        Include:
+        - The user's overall goal and current task
+        - Key decisions made and their rationale
+        - Current state of the work (what's done, what's in progress)
+        - Important technical details (file paths, function names, configurations)
+        - Any errors encountered and how they were resolved
+        - Unresolved issues or blockers
+
+        Do not include:
+        - Suggestions for next steps
+        - Conversational filler or pleasantries
+        - Redundant information
+
+        Write in a factual, dense style. Every sentence should convey essential context.
+        """
+    }
+
+    /// The web's executeCompaction `workspace.sendMessage` body (prepareCompactionMessage with
+    /// applyCompactionOverrides). `base` is the composer's send options; `compactDefaults` is the
+    /// app config's `agentAiDefaults.compact`.
+    static func compactionRequest(workspaceId: String, maxOutputTokens: Int?, model: String?, continueMessage: String?,
+                                  attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?) -> JSONValue {
+        let staged = attachments.filter { if case .staged = $0.kind { true } else { false } }
+        let parts = attachments.compactMap(\.filePart)
+        let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty
+        var followUp: [String: JSONValue]?
+        if hasContent {
+            var f: [String: JSONValue] = ["text": .string(StagedAttachmentNotice.append(continueMessage ?? "", staged))]
+            if !parts.isEmpty { f["fileParts"] = .array(parts.map(\.json)) }
+            f["model"] = base["model"]
+            f["agentId"] = base["agentId"] ?? "exec"
+            if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
+            followUp = f
+        }
+        let followText = followUp?["text"]?.string ?? ""
+        let isDefaultResume = followText.trimmingCharacters(in: .whitespacesAndNewlines) == "Continue" && parts.isEmpty
+        let words = maxOutputTokens.map { Int((Double($0) / wordsPerToken).rounded()) } ?? defaultWordTarget
+        var message = compactionPrompt(targetWords: words)
+        if followUp != nil, !isDefaultResume { message += "\n\nThe user wants to continue with: \(followText)" }
+
+        let preferred = model ?? compactDefaults?["modelString"]?.string.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0.trimmingCharacters(in: .whitespaces) }
+        let effective = preferred ?? base["model"]?.string ?? ""
+        var commandLine = "/compact"
+        if let maxOutputTokens { commandLine += " -t \(maxOutputTokens)" }
+        if let model { commandLine += " -m \(model)" }
+        let continueText = followUp != nil && !isDefaultResume && !followText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? followText : nil
+
+        var parsed: [String: JSONValue] = [:]
+        if let preferred { parsed["model"] = .string(preferred) }
+        if let maxOutputTokens { parsed["maxOutputTokens"] = .number(Double(maxOutputTokens)) }
+        if let followUp { parsed["followUpContent"] = .object(followUp) }
+
+        var options = base
+        options["agentId"] = "compact"
+        options["skipAiSettingsPersistence"] = true
+        options["model"] = .string(effective)
+        if let t = compactDefaults?["thinkingLevel"]?.string { options["thinkingLevel"] = .string(t) }
+        if let maxOutputTokens { options["maxOutputTokens"] = .number(Double(maxOutputTokens)) }
+        options["toolPolicy"] = [["regex_match": ".*", "action": "disable"]]
+        options["muxMetadata"] = [
+            "type": "compaction-request",
+            "rawCommand": .string(continueText.map { "\(commandLine)\n\($0)" } ?? commandLine),
+            "commandPrefix": .string(commandLine),
+            "parsed": .object(parsed),
+            "requestedModel": .string(effective),
+        ]
+        return ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)]
+    }
+
+    /// buildAgentSkillMetadata for a slash invocation.
+    static func skillMetadata(_ skill: InvocableSkill, rawCommand: String, arguments: String) -> JSONValue {
+        [
+            "type": "agent-skill", "rawCommand": .string(rawCommand), "commandPrefix": .string("/\(skill.name)"),
+            "skillName": .string(skill.name), "scope": .string(skill.scope), "arguments": .string(arguments),
+            "agentSkillRefs": [["skillName": .string(skill.name), "scope": .string(skill.scope), "source": "slash"]],
+        ]
+    }
+}
