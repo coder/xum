@@ -1,14 +1,19 @@
 import PDFKit
 import SwiftUI
+import UIKit
 import WebKit
 
-/// The desktop right sidebar on the phone: Stats (context, cost, timing), Artifacts and Changes.
-/// A sheet on compact width; the chat's side column on the Duo's inner display.
+/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A sheet on compact
+/// width; the chat's side column on the Duo's inner display. The header stays put while the
+/// tab's content scrolls under it.
 struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     var onClose: () -> Void
+    /// Runs `/compact` with the composer's send options; the Compact button hides without it.
+    var onCompact: (() -> Void)?
 
+    @Environment(AppModel.self) private var model
     @State private var tab: Tab = .stats
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
@@ -16,8 +21,8 @@ struct WorkspaceInfoView: View {
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
-        case artifacts = "Artifacts"
         case changes = "Changes"
+        case artifacts = "Artifacts"
     }
 
     enum Detail: Hashable {
@@ -32,6 +37,8 @@ struct WorkspaceInfoView: View {
         }
     }
 
+    private var workspace: Workspace? { model.list?.workspace(store.workspaceId) }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -45,16 +52,17 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                SegmentedTabs(options: Tab.allCases.map(\.rawValue), selection: Binding(
-                    get: { Tab.allCases.firstIndex(of: tab) ?? 0 },
-                    set: { tab = Tab.allCases[$0] }
-                ))
+                Picker("Workspace info", selection: $tab) {
+                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 ScrollView {
                     Group {
                         switch tab {
-                        case .stats: StatsTab(store: store, chat: chat)
+                        case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
+                                              serverName: model.servers.current?.name, onCompact: onCompact)
                         case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                         case .changes: ChangesTab(store: store) { open(.file($0)) }
                         }
@@ -68,6 +76,7 @@ struct WorkspaceInfoView: View {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(XumColor.surfacePrimary)
+        .presentationDragIndicator(.visible)
     }
 
     private func open(_ d: Detail) { withAnimation(.easeOut(duration: 0.2)) { detail = d } }
@@ -75,38 +84,70 @@ struct WorkspaceInfoView: View {
     private var header: some View {
         HStack(spacing: 8) {
             if detail != nil {
-                Button { withAnimation(.easeOut(duration: 0.2)) { detail = nil } } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
-                        .frame(width: 32, height: 32).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(XumColor.contentPrimary)
-                .accessibilityLabel("Back")
+                roundButton("chevron.left", label: "Back") { withAnimation(.easeOut(duration: 0.2)) { detail = nil } }
+            } else {
+                roundButton("xmark", label: "Close", action: onClose)
             }
-            Text(detail?.title ?? "Workspace")
+            Spacer(minLength: 8)
+            Text(detail?.title ?? workspace?.displayName ?? "Workspace")
                 .textStyle(.rowTitle, size: 17)
                 .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             if case .artifact? = detail, let shareText = store.lastReadText {
                 ShareLink(item: shareText) {
-                    Image(systemName: "square.and.arrow.up").font(.system(size: 14, weight: .semibold))
-                        .frame(width: 32, height: 32)
+                    Image(systemName: "square.and.arrow.up").font(.system(size: 15, weight: .semibold))
+                        .frame(width: 44, height: 44).contentShape(Circle())
                 }
-                .foregroundStyle(XumColor.contentSecondary)
+                .foregroundStyle(XumColor.contentPrimary)
+                .glassCircle()
+                .accessibilityLabel("Share")
+            } else if detail == nil {
+                moreMenu
+            } else {
+                Color.clear.frame(width: 44, height: 44)
             }
-            Button(action: onClose) {
-                Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                    .frame(width: 32, height: 32).background(XumColor.surfaceTertiary, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(XumColor.contentSecondary)
-            .accessibilityLabel("Close")
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 4)
+    }
+
+    /// Copy Workspace Name, then the list's own Fork and Archive rows (WorkspaceActionItems), so
+    /// their names, icons and confirmations match everywhere else.
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                UIPasteboard.general.string = workspace?.displayName ?? store.workspaceId
+            } label: { Label("Copy Workspace Name", systemImage: "doc.on.doc") }
+            if let workspace {
+                Divider()
+                WorkspaceActionItems(workspace: workspace, groups: [(workspace.isScratch ? [] : [.fork]) + [.archive]])
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(XumColor.contentPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+                .glassCircle()
+        }
+        .accessibilityLabel("More: copy workspace name, fork, archive")
+    }
+
+    private func roundButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(XumColor.contentPrimary)
+        .glassCircle()
+        .accessibilityLabel(label)
     }
 
     private func refresh() async {
@@ -123,6 +164,7 @@ struct WorkspaceInfoView: View {
 private struct InfoSection<Content: View>: View {
     let title: String
     var trailing: String?
+    var trailingColor = XumColor.contentSecondary
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -130,12 +172,12 @@ private struct InfoSection<Content: View>: View {
             HStack {
                 SectionLabel(title)
                 Spacer()
-                if let trailing { Text(trailing).textStyle(.meta).foregroundStyle(XumColor.contentSecondary) }
+                if let trailing { Text(trailing).textStyle(.meta).monospacedDigit().foregroundStyle(trailingColor) }
             }
             .padding(.horizontal, 4)
             VStack(alignment: .leading, spacing: 0) { content }
-                .padding(.vertical, 4)
-                .card()
+                .padding(.vertical, 2)
+                .card(radius: 24)
         }
         .padding(.top, 14)
     }
@@ -145,20 +187,23 @@ private struct InfoRow: View {
     let label: String
     let value: String
     var detail: String?
+    var secondaryLabel = false
     var mono = true
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(label).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary)
+            Text(label).textStyle(.callout, size: 15).foregroundStyle(secondaryLabel ? XumColor.contentSecondary : XumColor.contentPrimary)
             Spacer(minLength: 12)
             if let detail { Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary) }
             Text(value)
                 .font(mono ? XumTextStyle.code.font(size: 14) : XumTextStyle.callout.font(size: 15))
                 .foregroundStyle(XumColor.contentPrimary)
                 .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
         .padding(.horizontal, 14)
-        .frame(minHeight: 40)
+        .frame(minHeight: 46)
     }
 }
 
@@ -206,57 +251,45 @@ enum InfoFormat {
 private struct StatsTab: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
+    let workspace: Workspace?
+    let serverName: String?
+    let onCompact: (() -> Void)?
 
-    /// Same budget as the composer's context ring.
-    private var contextLimit: Int { ModelName.contextWindow(store.contextModel ?? chat?.lastModel) }
+    private var contextModel: String? { store.contextModel ?? chat?.lastModel }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            summary
             if let tokens = store.contextTokens ?? chat?.contextTokens {
-                InfoSection(title: "Context", trailing: store.contextModel.map(ModelName.display)) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(InfoFormat.tokens(tokens)).textStyle(.heading).monospacedDigit().foregroundStyle(XumColor.contentPrimary)
-                            Text("of \(InfoFormat.tokens(contextLimit)) tokens").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-                            Spacer()
-                            Text("\(Int(fraction(tokens) * 100))%").font(.geistMono(14)).foregroundStyle(tint(tokens))
-                        }
-                        ProgressView(value: fraction(tokens)).tint(tint(tokens))
-                    }
-                    .padding(14)
+                InfoSection(title: "Context") {
+                    contextCard(ContextUse(tokens: tokens, window: ModelName.knownContextWindow(contextModel)))
                 }
             }
-            InfoSection(title: "Cost", trailing: store.hasUnknownCosts ? "some prices unknown" : nil) {
+            InfoSection(title: "Cost this session", trailing: store.usage.isEmpty ? nil : InfoFormat.cost(store.totalCost),
+                        trailingColor: XumColor.contentPrimary) {
                 if !store.usageLoaded {
                     ProgressView().frame(maxWidth: .infinity).padding(20)
                 } else if store.usage.isEmpty {
                     InfoRow(label: "No usage yet", value: "")
                 } else {
-                    InfoRow(label: "Session", value: InfoFormat.cost(store.totalCost))
-                    ForEach(store.usage) { u in
-                        Divider().overlay(XumColor.border).padding(.leading, 14)
+                    ForEach(Array(store.usage.enumerated()), id: \.element.id) { i, u in
+                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
                         ModelUsageRow(usage: u)
+                    }
+                    if store.hasUnknownCosts {
+                        Divider().overlay(XumColor.border).padding(.leading, 14)
+                        Text("Some prices are unknown.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                            .padding(.horizontal, 14).frame(minHeight: 40)
                     }
                 }
             }
-            if let t = store.timing {
-                if let last = t.last {
-                    InfoSection(title: "Last response", trailing: last.model.map(ModelName.display)) {
-                        InfoRow(label: "Total", value: InfoFormat.ms(last.totalMs))
-                        InfoRow(label: "Time to first token", value: InfoFormat.ms(last.ttftMs))
-                        InfoRow(label: "Model", value: InfoFormat.ms(last.modelMs))
-                        InfoRow(label: "Tools", value: InfoFormat.ms(last.toolMs))
-                        if let tps = last.tokensPerSecond {
-                            InfoRow(label: "Output speed", value: String(format: "%.0f tok/s", tps))
-                        }
-                    }
-                }
-                InfoSection(title: "Session timing") {
-                    InfoRow(label: "Responses", value: "\(t.responses)")
-                    InfoRow(label: "Total time", value: InfoFormat.ms(t.sessionMs))
-                    InfoRow(label: "Tool time", value: InfoFormat.ms(t.sessionToolMs))
-                    InfoRow(label: "Avg. first token", value: InfoFormat.ms(t.avgTtftMs))
-                    InfoRow(label: "Output tokens", value: InfoFormat.tokens(t.sessionOutputTokens))
+            if let last = store.timing?.last {
+                InfoSection(title: "Timing") {
+                    InfoRow(label: "Last response", value: InfoFormat.ms(last.totalMs))
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "First token", value: InfoFormat.ms(last.ttftMs))
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "In tools", value: InfoFormat.ms(last.toolMs))
                 }
             }
         }
@@ -267,47 +300,99 @@ private struct StatsTab: View {
         }
     }
 
-    private func fraction(_ t: Int) -> Double { min(1, Double(t) / Double(contextLimit)) }
-    private func tint(_ t: Int) -> Color { ContextRing.color(fraction(t)) }
+    @ViewBuilder private var summary: some View {
+        if let workspace {
+            VStack(spacing: 0) {
+                if !workspace.isScratch {
+                    InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                }
+                InfoRow(label: "Runs on", value: RunsOn.label(workspace.runtime), secondaryLabel: true, mono: false)
+                if let serverName {
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "Server", value: serverName, secondaryLabel: true, mono: false)
+                }
+            }
+            .padding(.vertical, 2)
+            .card(radius: 24)
+            .padding(.top, 8)
+        }
+    }
+
+    private func contextCard(_ use: ContextUse) -> some View {
+        HStack(spacing: 14) {
+            if let fraction = use.fraction {
+                ContextUseRing(fraction: fraction)
+                    .accessibilityLabel("\(Int((fraction * 100).rounded())) percent")
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(use.percentLabel ?? "\(InfoFormat.tokens(use.tokens)) tokens")
+                    .textStyle(.rowTitle, size: 17)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Text(contextDetail(use))
+                    .textStyle(.meta)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let onCompact {
+                Button("Compact", action: onCompact)
+                    .buttonStyle(CardChipStyle(kind: .secondary))
+                    .disabled(chat?.isStreaming == true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private func contextDetail(_ use: ContextUse) -> String {
+        var parts: [String] = []
+        if let window = use.window { parts.append("\(InfoFormat.tokens(use.tokens)) of \(InfoFormat.tokens(window)) tokens") }
+        if let contextModel { parts.append(ModelName.display(contextModel)) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// The context card's ring: the composer ring's colors at the card's size.
+private struct ContextUseRing: View {
+    let fraction: Double
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(XumColor.surfaceQuaternary, lineWidth: 7)
+            Circle()
+                .trim(from: 0, to: min(max(fraction, 0), 1))
+                .stroke(fraction > 0.6 ? ContextRing.color(fraction) : XumColor.contentPrimary, style: StrokeStyle(lineWidth: 7, lineCap: .butt))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 40, height: 40)
+        .padding(3)
+    }
 }
 
 private struct ModelUsageRow: View {
     let usage: ModelUsage
-    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() } } label: {
-                HStack {
-                    Text(ModelName.display(usage.model)).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
-                    Spacer(minLength: 12)
-                    Text(InfoFormat.tokens(usage.totalTokens) + " tok").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
-                    Text(usage.hasUnknownCosts && usage.cost == 0 ? "–" : InfoFormat.cost(usage.cost))
-                        .font(.geistMono(14)).foregroundStyle(XumColor.contentPrimary).monospacedDigit()
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(XumColor.contentSecondary)
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 40)
-                .contentShape(Rectangle())
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ModelName.display(usage.model)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                Text(breakdown).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.tail)
             }
-            .buttonStyle(.plain)
-            if expanded {
-                ForEach(usage.buckets.filter { $0.1.tokens > 0 }, id: \.0) { name, b in
-                    HStack {
-                        Text(name).font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
-                        Spacer()
-                        Text(InfoFormat.tokens(b.tokens)).font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
-                        Text(b.cost.map(InfoFormat.cost) ?? "–").font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
-                            .frame(minWidth: 56, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.leading, 12)
-                    .frame(minHeight: 28)
-                }
-                .padding(.bottom, 6)
-            }
+            Spacer(minLength: 12)
+            Text(usage.hasUnknownCosts && usage.cost == 0 ? "–" : InfoFormat.cost(usage.cost))
+                .textStyle(.callout, size: 15).monospacedDigit().foregroundStyle(XumColor.contentPrimary)
         }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 60)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// `in 1.2M · cached 9.4M · out 86k`, plus cache writes and reasoning when there are any.
+    private var breakdown: String {
+        let parts: [(String, ModelUsage.Bucket)] = [("in", usage.input), ("cached", usage.cached), ("write", usage.cacheCreate),
+                                                     ("out", usage.output), ("reasoning", usage.reasoning)]
+        return parts.filter { $0.1.tokens > 0 }.map { "\($0.0) \(InfoFormat.tokens($0.1.tokens))" }.joined(separator: " · ")
     }
 }
 

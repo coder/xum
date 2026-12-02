@@ -328,37 +328,6 @@ struct StepCodeView: View {
     }
 }
 
-/// Segmented control: the selected pill raised on `surface-tertiary` in a `surface-secondary` track.
-struct SegmentedTabs: View {
-    let options: [String]
-    @Binding var selection: Int
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(options.indices, id: \.self) { i in
-                Button { selection = i } label: {
-                    Text(options[i])
-                        .font(.geist(14, weight: .medium))
-                        .foregroundStyle(i == selection ? XumColor.contentPrimary : XumColor.contentSecondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background {
-                            if i == selection {
-                                Capsule()
-                                    .fill(XumColor.surfaceTertiary)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(2)
-        .background(XumColor.surfaceSecondary, in: Capsule())
-        .overlay(Capsule().strokeBorder(XumColor.border))
-    }
-}
-
 /// One line of the phone's own LCS diff of an edit's before and after text.
 struct DiffLine {
     enum Kind { case context, del, add }
