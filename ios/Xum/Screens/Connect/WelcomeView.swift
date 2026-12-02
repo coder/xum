@@ -111,7 +111,7 @@ struct WelcomeView: View {
             }
             .primaryActionStyle()
             Button { model.sheet = .connectLink(prefill: nil) } label: {
-                ActionLabel(title: "Enter Connection Link", systemImage: "link")
+                ActionLabel(title: "Enter URL or Connection Link", systemImage: "link")
             }
             .secondaryActionStyle()
             Text("https://host:3000/?token=…")

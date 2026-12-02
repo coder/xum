@@ -23,13 +23,6 @@ struct SignInSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Text("This server requires authentication. Enter the token provided at startup, or sign in with GitHub when enabled.")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Color.xText2)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
-                }
                 tokenSection
                 if githubEnabled == true, let github { githubSection(github) }
             }
@@ -64,7 +57,15 @@ struct SignInSheet: View {
             }
             .disabled(token.trimmingCharacters(in: .whitespaces).isEmpty || tokenState == .checking)
         } header: {
-            Text("Token")
+            // A first row with a clear background is clipped to the section's rounded corner, so
+            // the explanation sits in the header.
+            VStack(alignment: .leading, spacing: 14) {
+                Text("This server requires authentication. Enter the token provided at startup, or sign in with GitHub when enabled.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.xText2)
+                Text("Token")
+            }
+            .textCase(nil)
         } footer: {
             switch tokenState {
             case .rejected: Text("Token rejected").foregroundStyle(Color.xBad)

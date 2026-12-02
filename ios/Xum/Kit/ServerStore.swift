@@ -148,12 +148,6 @@ final class ServerStore {
         persist()
     }
 
-    func rename(_ id: String, to name: String) {
-        guard let i = servers.firstIndex(where: { $0.id == id }) else { return }
-        servers[i].name = name
-        persist()
-    }
-
     enum UpdateError: Error, Equatable { case duplicateURL }
 
     /// Saves an edited name and base URL; the credential stays (the same server at a new address).

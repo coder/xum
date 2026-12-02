@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 enum ServerLoginError: Error, Equatable, LocalizedError {
     case denied
@@ -174,6 +175,11 @@ final class GitHubSignIn {
             let code = try await client.start()
             guard !Task.isCancelled else { return }
             phase = .waiting(code)
+            // The user enters the code in Safari, which sends this app to the background, and the
+            // server cancels the flow when the waiting request drops. Ask for background time so
+            // the request survives a short trip there.
+            let background = BackgroundTime(name: "GitHub sign-in")
+            defer { background.end() }
             let token = try await client.wait(flowId: code.flowId)
             guard !Task.isCancelled else { return }
             onSession(token)
@@ -188,5 +194,20 @@ final class GitHubSignIn {
         task?.cancel()
         task = nil
         phase = .idle
+    }
+}
+
+/// A UIKit background task that ends itself on expiry, so the system never kills the app for it.
+private final class BackgroundTime {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }

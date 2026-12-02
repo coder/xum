@@ -140,7 +140,8 @@ struct EditServerView: View {
                 }
             }
             if model.servers.reachability[serverID] == .unauthorized {
-                Label("The server rejected this iPhone. Sign in again.", systemImage: "exclamationmark.triangle")
+                Label(kind == .none ? "The server needs a sign-in." : "The server rejected this sign-in. Sign in again.",
+                      systemImage: "exclamationmark.triangle")
                     .font(.system(size: 14))
                     .foregroundStyle(Color.xWarn)
             }
