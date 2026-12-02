@@ -18,7 +18,28 @@ struct WorkspacesView: View {
                     }
                     // A later refresh or archive failure keeps the loaded rows and says so.
                     .safeAreaInset(edge: .top, spacing: 0) {
-                        if let err = list.error {
+                        if let server = unauthorizedServer {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "key")
+                                    .foregroundStyle(XumColor.warning)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(server.name) needs you to sign in again.")
+                                        .textStyle(.rowTitle)
+                                        .foregroundStyle(XumColor.contentPrimary)
+                                    Button("Sign In") { model.sheet = .signIn(serverID: server.id) }
+                                        .buttonStyle(.plain)
+                                        .textStyle(.callout)
+                                        .foregroundStyle(XumColor.contentLink)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(12)
+                            .card(stroke: XumColor.borderWarning)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(XumColor.surfacePrimary)
+                        } else if let err = list.error {
                             ErrorAlertBox(message: err) {
                                 Button("Retry") { Task { await list.refresh() } }
                                     .buttonStyle(.plain)
@@ -30,6 +51,15 @@ struct WorkspacesView: View {
                             .background(XumColor.surfacePrimary)
                         }
                     }
+                } else if let server = unauthorizedServer {
+                    EmptyStateView(
+                        "Sign in to \(server.name)",
+                        systemImage: "key",
+                        description: "The server needs its token, or a GitHub sign-in when it offers one."
+                    ) {
+                        Button("Sign In") { model.sheet = .signIn(serverID: server.id) }.primaryActionStyle(controlSize: .large)
+                        Button("Switch Server") { model.sheet = .servers }.secondaryActionStyle(controlSize: .large)
+                    }
                 } else if let err = list.error {
                     EmptyStateView("Can't reach \(model.servers.current?.name ?? "server")", systemImage: "wifi.exclamationmark", description: err) {
                         Button("Try Again") { Task { await list.refresh() } }.primaryActionStyle(controlSize: .large)
@@ -37,16 +67,6 @@ struct WorkspacesView: View {
                     }
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else if let server = model.servers.current {
-                // The record exists but its token does not (see ServerStore.refreshReachability).
-                EmptyStateView(
-                    "Sign in to \(server.name) again",
-                    systemImage: "key",
-                    description: "This iPhone has no token for this server. Paste its connection link to add one."
-                ) {
-                    Button("Paste Link") { model.sheet = .connectLink(prefill: nil) }.primaryActionStyle(controlSize: .large)
-                    Button("Switch Server") { model.sheet = .servers }.secondaryActionStyle(controlSize: .large)
                 }
             } else {
                 EmptyStateView("No server", systemImage: "server.rack")
@@ -59,6 +79,11 @@ struct WorkspacesView: View {
             ToolbarItem(placement: .topBarLeading) { ServerMenuButton() }
             ToolbarItemGroup(placement: .topBarTrailing) { trailingCapsule.foregroundStyle(XumColor.contentPrimary) }
         }
+    }
+
+    /// The current server answered 401: its token or session is missing or no longer valid.
+    private var unauthorizedServer: ServerRecord? {
+        model.servers.current.flatMap { model.servers.reachability[$0.id] == .unauthorized ? $0 : nil }
     }
 
     private var trailingCapsule: some View {

@@ -10,7 +10,7 @@ enum APIError: Error, LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .unauthorized: "Token rejected"
+        case .unauthorized: "Sign-in required"
         case .http(let code, let body): "Server error \(code): \(body.prefix(120))"
         case .transport(let m): m
         case .decoding: "Unexpected response"
@@ -24,10 +24,33 @@ enum APIError: Error, LocalizedError, Equatable {
 /// server's origin check allows for native clients.
 struct APIClient: Sendable {
     let baseURL: URL
-    let token: String
+    /// `nil` for a server saved by URL alone: a server without auth accepts that, others answer 401.
+    let credential: ServerCredential?
+    /// Runs on every 401, so the app can offer sign-in wherever the call came from.
+    var onUnauthorized: (@MainActor @Sendable () -> Void)?
+
+    init(baseURL: URL, credential: ServerCredential?, onUnauthorized: (@MainActor @Sendable () -> Void)? = nil) {
+        self.baseURL = baseURL
+        self.credential = credential
+        self.onUnauthorized = onUnauthorized
+    }
+
+    init(baseURL: URL, token: String) {
+        self.init(baseURL: baseURL, credential: .token(token))
+    }
+
+    /// Auth travels only in the headers the credential sets: a cookie jar would add a stored
+    /// session to requests for a server that was signed out or edited.
+    private static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.default
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.httpCookieAcceptPolicy = .never
+        return c
+    }
 
     private static let session: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = configuration()
         c.timeoutIntervalForRequest = 20
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
@@ -38,7 +61,7 @@ struct APIClient: Sendable {
     /// a 20-second idle timeout would still cut every longer turn's request.
     private static let turnProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
     private static let turnSession: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 24 * 3600
         c.waitsForConnectivity = false
@@ -46,7 +69,7 @@ struct APIClient: Sendable {
     }()
 
     private static let streamSession: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 7 * 24 * 3600
         return URLSession(configuration: c)
@@ -56,10 +79,11 @@ struct APIClient: Sendable {
         baseURL.appending(path: "api/" + procedure)
     }
 
-    private func request(_ procedure: String, body: JSONValue?) -> URLRequest {
+    func request(_ procedure: String, body: JSONValue?, stream: Bool = false) -> URLRequest {
         var r = URLRequest(url: url(procedure))
         r.httpMethod = "POST"
-        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        credential?.authorize(&r)
+        if stream { r.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try? JSONEncoder().encode(body)
@@ -79,7 +103,10 @@ struct APIClient: Sendable {
             throw APIError.transport(error.localizedDescription)
         }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 { throw APIError.unauthorized }
+        if code == 401 {
+            onUnauthorized?()
+            throw APIError.unauthorized
+        }
         guard (200..<300).contains(code) else { throw APIError.http(code, String(decoding: data, as: UTF8.self)) }
         if data.isEmpty { return .null }
         guard let v = JSONValue.parse(data) else { throw APIError.decoding }
@@ -101,17 +128,17 @@ struct APIClient: Sendable {
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
     /// stream or the consuming task is cancelled.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil) -> AsyncThrowingStream<JSONValue, Error> {
-        let req = { () -> URLRequest in
-            var r = request(procedure, body: body)
-            r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            return r
-        }()
+        let req = request(procedure, body: body, stream: true)
+        let onUnauthorized = onUnauthorized
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let (bytes, response) = try await Self.streamSession.bytes(for: req)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    if code == 401 { throw APIError.unauthorized }
+                    if code == 401 {
+                        await onUnauthorized?()
+                        throw APIError.unauthorized
+                    }
                     guard (200..<300).contains(code) else { throw APIError.http(code, "") }
                     var dataLines: [String] = []
                     for try await line in bytes.lines {
@@ -135,6 +162,15 @@ struct APIClient: Sendable {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// Signs this GitHub session out on the server (the session cannot name itself, so find it
+    /// among the sessions the server lists as current for this cookie).
+    func revokeCurrentSession() async throws {
+        guard case .githubSession = credential else { return }
+        let sessions = try await call("serverAuth/listSessions")
+        guard let id = sessions.array?.first(where: { $0["isCurrent"]?.bool == true })?["id"]?.string else { return }
+        try await call("serverAuth/revokeSession", ["sessionId": .string(id)])
     }
 
     /// `GET /version` with round-trip time, for "Reachable · 38 ms".

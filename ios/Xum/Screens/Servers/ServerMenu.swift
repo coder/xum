@@ -17,7 +17,7 @@ extension ServerStore {
         case .online:
             server.id == currentID ? "\(runningCount) running" : "Idle"
         case .offline: "Offline"
-        case .unauthorized: "Unauthorized"
+        case .unauthorized: "Sign in"
         case .checking: "Checking"
         case .unknown, nil: "Idle"
         }
@@ -64,11 +64,16 @@ struct ServerMenuButton: View {
                 }
             }
             Divider()
+            if let s = model.servers.current, model.servers.reachability[s.id] == .unauthorized {
+                Button { model.sheet = .signIn(serverID: s.id) } label: {
+                    Label("Sign In to \(s.name)", systemImage: "key")
+                }
+            }
             Button { model.sheet = .scanner } label: {
                 Label("Scan QR Code", systemImage: "qrcode.viewfinder")
             }
             Button { model.sheet = .connectLink(prefill: nil) } label: {
-                Label("Enter Connection Link", systemImage: "link")
+                Label("Enter URL or Connection Link", systemImage: "link")
             }
             Button { model.sheet = .servers } label: {
                 Label("Manage Servers", systemImage: "server.rack")

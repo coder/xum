@@ -71,7 +71,11 @@ struct SettingsView: View {
     private var serverSection: some View {
         Section {
             Button {
-                model.sheet = .servers
+                if let id = model.servers.currentID, model.servers.reachability[id] == .unauthorized {
+                    model.sheet = .signIn(serverID: id)
+                } else {
+                    model.sheet = .servers
+                }
             } label: {
                 HStack(spacing: XumMetrics.space12) {
                     LetterTile(serverName, size: 44)
@@ -118,8 +122,8 @@ struct SettingsView: View {
                 StatusDot(color: XumColor.contentSecondary)
                 Text("Checking…")
             case .unauthorized:
-                StatusDot(color: XumColor.destructive)
-                Text("Token rejected")
+                StatusDot(color: XumColor.warning)
+                Text("Sign-in required · Tap to sign in")
             case .offline:
                 StatusDot(color: XumColor.destructive)
                 Text("Offline")

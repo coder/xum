@@ -20,6 +20,7 @@ struct RootView: View {
             case .connectLink(let prefill): ConnectLinkSheet(prefill: prefill)
             case .servers: ServersSheet()
             case .newChat(let path): NewChatView(projectPath: path)
+            case .signIn(let id): SignInSheet(serverID: id)
             case .scanner: EmptyView()
             }
         }

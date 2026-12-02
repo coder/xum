@@ -6,6 +6,7 @@ enum AppSheet: Identifiable, Hashable {
     case scanner
     case servers
     case newChat(projectPath: String?)
+    case signIn(serverID: String)
 
     var id: String {
         switch self {
@@ -13,6 +14,7 @@ enum AppSheet: Identifiable, Hashable {
         case .scanner: "scanner"
         case .servers: "servers"
         case .newChat: "new"
+        case .signIn(let id): "signin-\(id)"
         }
     }
 }
@@ -140,10 +142,39 @@ final class AppModel {
         Task { if let s = servers.current { await servers.refreshReachability(s) } }
     }
 
-    func forgetServer(_ id: String) {
+    /// Saves a server by its URL alone and makes it current; one that answered 401 opens sign-in.
+    func addServer(url: URL, name: String, version: String?, needsSignIn: Bool, credential: ServerCredential? = nil) {
+        let rec = servers.add(baseURL: url, name: name, version: version, credential: credential)
+        connectCurrent()
+        if needsSignIn { servers.reachability[rec.id] = .unauthorized }
+        sheet = needsSignIn ? .signIn(serverID: rec.id) : nil
+        if !needsSignIn { Task { await servers.refreshReachability(rec) } }
+    }
+
+    /// After a sign-in stored a new credential: the current server's stores reconnect with it.
+    func signedIn(_ id: String) {
+        if id == servers.currentID { connectCurrent() }
+        Task { if let s = servers.server(id) { await servers.refreshReachability(s) } }
+    }
+
+    func updateServer(_ id: String, name: String, baseURL: URL) throws(ServerStore.UpdateError) {
+        let moved = servers.server(id)?.baseURL != baseURL
+        try servers.update(id, name: name, baseURL: baseURL)
+        if moved, id == servers.currentID { connectCurrent() }
+        Task { if let s = servers.server(id) { await servers.refreshReachability(s) } }
+    }
+
+    func signOut(_ id: String) async {
+        await servers.signOut(id)
+        if id == servers.currentID { connectCurrent() }
+        if let s = servers.server(id) { await servers.refreshReachability(s) }
+    }
+
+    func removeServer(_ id: String) {
         let wasCurrent = id == servers.currentID
-        servers.forget(id)
+        servers.remove(id)
         if wasCurrent { connectCurrent() }
+        if !hasServers { sheet = nil }
     }
 
     /// Live chats, most recent last. Each holds an SSE stream and a transcript, so only the
@@ -191,6 +222,7 @@ final class AppModel {
             case "new": sheet = .newChat(projectPath: nil)
             case "scanner": sheet = .scanner
             case "link": sheet = .connectLink(prefill: nil)
+            case "signin": if let id = servers.currentID { sheet = .signIn(serverID: id) }
             default: break
             }
             return
@@ -211,6 +243,15 @@ final class AppModel {
            let u = items.first(where: { $0.name == "url" })?.value, let t = items.first(where: { $0.name == "token" })?.value,
            let link = ConnectionLink.parse("\(u)?token=\(t.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? t)") {
             addServer(link, name: items.first(where: { $0.name == "name" })?.value ?? link.suggestedName, version: nil)
+            return
+        }
+        // `xum://connect?url=…&auto=1` saves by URL alone; `&session=…` adds a GitHub session.
+        if url.scheme == "xum", let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+           items.contains(where: { $0.name == "auto" }),
+           let base = items.first(where: { $0.name == "url" })?.value.flatMap(ServerAddress.parse) {
+            let session = items.first(where: { $0.name == "session" })?.value.map(ServerCredential.githubSession)
+            addServer(url: base, name: items.first(where: { $0.name == "name" })?.value ?? ServerAddress.suggestedName(for: base),
+                      version: nil, needsSignIn: false, credential: session)
             return
         }
         #endif

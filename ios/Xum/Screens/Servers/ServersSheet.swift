@@ -1,13 +1,13 @@
 import SwiftUI
 
-/// Switch B: manage saved servers. Current server card, others with Edit / Forget swipe actions,
+/// Switch B: manage saved servers. Current server card, others with Edit / Remove swipe actions,
 /// and the two add paths.
 struct ServersSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var renaming: ServerRecord?
-    @State private var renameText = ""
-    @State private var forgettingCurrent = false
+    @State private var editing: String?
+    @State private var removing: ServerRecord?
+    @State private var signingIn: ServerRecord?
 
     private var others: [ServerRecord] {
         model.servers.servers.filter { $0.id != model.servers.currentID }
@@ -18,23 +18,23 @@ struct ServersSheet: View {
             List {
                 if let current = model.servers.current {
                     Section {
-                        CurrentServerCard(server: current)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                        // The only way to remove the last server and its Keychain token.
-                        Button(role: .destructive) { forgettingCurrent = true } label: {
-                            Text("Forget This Server").textStyle(.rowTitle).foregroundStyle(XumColor.destructive)
+                        Button { editing = current.id } label: {
+                            CurrentServerCard(server: current)
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .contextMenu { serverActions(current) }
+                        if model.servers.reachability[current.id] == .unauthorized {
+                            addRow("Sign In to \(current.name)", systemImage: "key") { signingIn = current }
+                        }
+                        addRow("Edit Server", systemImage: "pencil") { editing = current.id }
+                        // The only way to remove the last server and its Keychain credential.
+                        Button(role: .destructive) { removing = current } label: {
+                            Text("Remove This Server").textStyle(.rowTitle).foregroundStyle(XumColor.destructive)
                         }
                         .surfaceListRow(minHeight: 50)
-                    }
-                    .confirmationDialog("Forget \(current.name)?", isPresented: $forgettingCurrent, titleVisibility: .visible) {
-                        Button("Forget", role: .destructive) {
-                            if others.isEmpty { dismiss() }
-                            model.forgetServer(current.id)
-                        }
-                    } message: {
-                        Text("This removes the server and its token from this iPhone. Its workspaces stay on the server.")
                     }
                 }
                 if !others.isEmpty {
@@ -43,17 +43,17 @@ struct ServersSheet: View {
                             otherRow(server)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     Button(role: .destructive) {
-                                        model.forgetServer(server.id)
+                                        removing = server
                                     } label: {
-                                        Label("Forget", systemImage: "trash")
+                                        Label("Remove", systemImage: "trash")
                                     }
                                     Button {
-                                        renaming = server
-                                        renameText = server.name
+                                        editing = server.id
                                     } label: {
                                         Label("Edit", systemImage: "pencil")
                                     }
                                 }
+                                .contextMenu { serverActions(server) }
                         }
                     } header: {
                         SectionLabel("Other servers").padding(.horizontal, -16)
@@ -63,14 +63,14 @@ struct ServersSheet: View {
                     addRow("Scan QR Code", systemImage: "qrcode.viewfinder") {
                         model.sheet = .scanner
                     }
-                    addRow("Enter Connection Link", systemImage: "link") {
+                    addRow("Enter URL or Connection Link", systemImage: "link") {
                         model.sheet = .connectLink(prefill: nil)
                     }
                 } header: {
                     SectionLabel("Add a server").padding(.horizontal, -16)
                 }
                 Section {
-                    Text("Each server keeps its own token in Keychain. The app follows only the current server: switch to another to see its workspaces and questions.")
+                    Text("Each server keeps its own token or GitHub sign-in in Keychain. The app follows only the current server: switch to another to see its workspaces and questions.")
                         .textStyle(.caption)
                         .foregroundStyle(XumColor.contentSecondary)
                         .listRowBackground(Color.clear)
@@ -98,7 +98,7 @@ struct ServersSheet: View {
                             Label("Scan QR Code", systemImage: "qrcode.viewfinder")
                         }
                         Button { model.sheet = .connectLink(prefill: nil) } label: {
-                            Label("Enter Connection Link", systemImage: "link")
+                            Label("Enter URL or Connection Link", systemImage: "link")
                         }
                     } label: {
                         Image(systemName: "plus")
@@ -108,18 +108,29 @@ struct ServersSheet: View {
                 }
             }
             .task { await model.servers.refreshAll() }
-            .alert("Rename Server", isPresented: Binding(
-                get: { renaming != nil },
-                set: { if !$0 { renaming = nil } }
-            )) {
-                TextField("Name", text: $renameText)
-                Button("Cancel", role: .cancel) { renaming = nil }
-                Button("Save") {
-                    if let r = renaming { model.servers.rename(r.id, to: renameText) }
-                    renaming = nil
+            .navigationDestination(item: $editing) { EditServerView(serverID: $0) }
+            .sheet(item: $signingIn) { SignInSheet(serverID: $0.id) }
+            .confirmationDialog("Remove \(removing?.name ?? "server")?", isPresented: Binding(
+                get: { removing != nil },
+                set: { if !$0 { removing = nil } }
+            ), titleVisibility: .visible, presenting: removing) { server in
+                Button("Remove", role: .destructive) {
+                    model.removeServer(server.id)
+                    removing = nil
                 }
+            } message: { _ in
+                Text("This removes the server and its sign-in from this iPhone. Its workspaces stay on the server.")
             }
         }
+    }
+
+    @ViewBuilder
+    private func serverActions(_ server: ServerRecord) -> some View {
+        Button { editing = server.id } label: { Label("Edit", systemImage: "pencil") }
+        if model.servers.reachability[server.id] == .unauthorized {
+            Button { signingIn = server } label: { Label("Sign In", systemImage: "key") }
+        }
+        Button(role: .destructive) { removing = server } label: { Label("Remove", systemImage: "trash") }
     }
 
     private func otherRow(_ server: ServerRecord) -> some View {
@@ -133,11 +144,18 @@ struct ServersSheet: View {
                     Text(server.hostLabel).textStyle(.code, size: 12.5).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    StatusDot(color: statusColor(server))
-                    Text(statusText(server)).textStyle(.meta)
+                if model.servers.reachability[server.id] == .unauthorized {
+                    Button("Sign In") { signingIn = server }
+                        .buttonStyle(.borderless)
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentLink)
+                } else {
+                    HStack(spacing: 6) {
+                        StatusDot(color: statusColor(server))
+                        Text(statusText(server)).textStyle(.meta)
+                    }
+                    .foregroundStyle(statusColor(server) == XumColor.success ? XumColor.contentSecondary : statusColor(server))
                 }
-                .foregroundStyle(statusColor(server) == XumColor.success ? XumColor.contentSecondary : statusColor(server))
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
             }
             .contentShape(Rectangle())
