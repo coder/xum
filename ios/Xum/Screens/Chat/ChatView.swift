@@ -42,6 +42,8 @@ struct ChatView: View {
     @State private var planFile: (toolId: String, content: String)?
     /// Implement was tapped and its send is not yet accepted: a second tap would queue it twice.
     @State private var implementing = false
+    /// A response fork is in flight: a second tap would make a second workspace.
+    @State private var forking = false
 
     private var workspace: Workspace? { model.list?.workspace(workspaceId) }
     private var pendingQuestion: PendingQuestion? { store?.pendingQuestion }
@@ -292,7 +294,8 @@ struct ChatView: View {
                     elementView(element, message: m, store: store)
                 }
                 if showFooter(m, in: store.messages) {
-                    MessageFooter(message: m)
+                    MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
+                                  forkDisabled: !store.caughtUp || forking)
                 }
             }
         }
@@ -473,6 +476,20 @@ struct ChatView: View {
         store.report(store.caughtUp && store.draft.loaded ? "This server's models are still loading. Try again in a moment."
                                                           : "The chat is still loading. Try again in a moment.")
         return false
+    }
+
+    /// AssistantMessage's "Fork": a new workspace from this response, then switch to it.
+    private func fork(from m: ChatMessage) {
+        guard !forking, store?.caughtUp == true else { return }
+        forking = true
+        Task {
+            defer { forking = false }
+            do {
+                try await model.forkAndOpen(workspaceId, sourceMessageId: m.id)
+            } catch {
+                store?.report("Failed to fork chat: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func send(_ store: ChatStore) {

@@ -272,11 +272,18 @@ struct ThinkingBlock: View {
 /// Copy / Fork / More + `Model · h:mm a` under the last assistant message of a turn.
 struct MessageFooter: View {
     let message: ChatMessage
+    /// AssistantMessage's response fork; nil where the web hides it (scratch chats).
+    var onFork: (() -> Void)?
+    var forkDisabled = false
 
     var body: some View {
         HStack(spacing: 4) {
             iconButton("doc.on.doc", "Copy") { UIPasteboard.general.string = message.text }
-            iconButton("arrow.triangle.branch", "Fork from here").disabled(true)
+            if let onFork {
+                iconButton("arrow.triangle.branch", "Fork", action: onFork)
+                    .accessibilityHint("Fork a new workspace from this response")
+                    .disabled(forkDisabled)
+            }
             Menu {
                 Button("Copy message text") { UIPasteboard.general.string = message.text }
             } label: {
