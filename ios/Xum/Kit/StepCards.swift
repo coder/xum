@@ -243,7 +243,7 @@ struct AnsweredQuestions: Equatable {
 }
 
 /// The plan card's reading of a plan: title, the steps it lists, its file name.
-struct PlanSummary: Equatable {
+struct PlanCardSummary: Equatable {
     var title: String
     var steps: [String]
     var fileName: String?

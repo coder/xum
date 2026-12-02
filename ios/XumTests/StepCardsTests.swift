@@ -90,11 +90,11 @@ struct StepCardsTests {
 
     @Test func planSummaryReadsTitleAndTopLevelSteps() {
         let md = "# Persist the cursor\n\nIntro.\n\n1. Add it\n   - detail\n2. Write it\n```\n1. not a step\n```\n- [ ] Test it\n\n## Notes\n\n- not a step\n"
-        let p = PlanSummary(markdown: md, inputTitle: nil, planPath: "/x/plan.md")
+        let p = PlanCardSummary(markdown: md, inputTitle: nil, planPath: "/x/plan.md")
         #expect(p.title == "Persist the cursor")
         #expect(p.steps == ["Add it", "Write it", "Test it"])
         #expect(p.meta == "plan.md · 3 steps")
-        #expect(PlanSummary(markdown: md, inputTitle: "Given", planPath: nil).title == "Given")
+        #expect(PlanCardSummary(markdown: md, inputTitle: "Given", planPath: nil).title == "Given")
     }
 
     @Test func contextWithoutAKnownWindowHasNoPercentage() {

@@ -31,8 +31,8 @@ struct PlanCard: View {
 
     private var planPath: String? { tool.output?["planPath"]?.string }
 
-    private var plan: PlanSummary {
-        PlanSummary(markdown: markdown, inputTitle: fileContent == nil ? tool.input["title"]?.string : nil, planPath: planPath)
+    private var plan: PlanCardSummary {
+        PlanCardSummary(markdown: markdown, inputTitle: fileContent == nil ? tool.input["title"]?.string : nil, planPath: planPath)
     }
 
     var body: some View {
