@@ -421,6 +421,17 @@ enum ThinkingLevel: String, CaseIterable, Sendable {
         case .max: "MAX"
         }
     }
+    /// The composer chip and the model sheet's segments (docs/02 §5.2).
+    var shortLabel: String {
+        switch self {
+        case .off: "Off"
+        case .low: "Low"
+        case .medium: "Med"
+        case .high: "High"
+        case .xhigh: "XHigh"
+        case .max: "Max"
+        }
+    }
     var label: String {
         switch self {
         case .off: "Off"

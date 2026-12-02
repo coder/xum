@@ -1,137 +1,61 @@
 import SwiftUI
 
-/// Agent roster for the composer chip and the pickers popover.
+/// Names and dot colors of agents when the server's list does not say (or has not loaded).
 enum AgentOption {
     static let all: [(id: String, label: String, color: Color)] = [
-        ("exec", "Exec", XumColor.agentExec),
-        ("plan", "Plan", XumColor.agentPlan),
+        ("exec", "Exec", XumColor.contentPrimary),
+        ("plan", "Plan", XumColor.contentLink),
         ("ask", "Ask", XumColor.agentAsk),
         ("explore", "Explore", XumColor.agentExplore),
     ]
 
-    static let selectable: Set<String> = ["exec", "plan"]
-
     static func label(_ id: String) -> String { all.first { $0.id == id }?.label ?? id.capitalized }
-    static func color(_ id: String) -> Color { all.first { $0.id == id }?.color ?? XumColor.agentExec }
+    static func color(_ id: String) -> Color { all.first { $0.id == id }?.color ?? XumColor.contentSecondary }
+
+    /// `uiColor` when the server sends a hex color, else the built-in color.
+    static func color(_ id: String, descriptor: AgentDescriptor?) -> Color {
+        if let hex = descriptor?.colorHex, let v = Int(hex.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) {
+            return Color(uiColor: UIColor(hex: v))
+        }
+        return color(id)
+    }
 }
 
-/// Agent / model / thinking picker, opened from the composer chips.
-struct PickersPopover: View {
+/// H3: the agent chip's system menu, built from `agents.list` (AgentModePicker shows the agents
+/// marked `uiSelectable`). Built-ins first, then custom agents tagged by where they live.
+struct AgentMenu<Label: View>: View {
     @Binding var agent: String
-    @Binding var modelId: String
-    @Binding var thinking: ThinkingLevel
-
-    @Environment(\.dismiss) private var dismiss
-
-    @Environment(AppModel.self) private var app
-
-    /// Every level, as the New Chat picker offers; the server clamps one a model does not support.
-    private var levels: [ThinkingLevel] { ThinkingLevel.allCases }
+    let agents: [AgentDescriptor]?
+    @ViewBuilder var label: Label
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SectionLabel("Agent")
-                .padding(.init(top: 12, leading: 18, bottom: 8, trailing: 18))
-            HStack(spacing: 6) {
-                ForEach(AgentOption.all, id: \.id) { a in
-                    // The server has no user-selectable Ask or Explore agent yet (docs/07), so
-                    // those pills show the design but stay disabled.
-                    agentPill(a)
-                        .disabled(!AgentOption.selectable.contains(a.id))
-                        .opacity(AgentOption.selectable.contains(a.id) ? 1 : 0.45)
+        let sections = AgentDescriptor.menuSections(agents)
+        Menu {
+            Picker("Agent", selection: $agent) {
+                Section {
+                    ForEach(sections.builtIn) { row($0) }
+                }
+                if !sections.custom.isEmpty {
+                    Section {
+                        ForEach(sections.custom) { row($0) }
+                    }
                 }
             }
-            .padding(.horizontal, 12)
-            divider
-            SectionLabel("Model")
-                .padding(.init(top: 10, leading: 18, bottom: 4, trailing: 18))
-            ForEach(app.modelChoices, id: \.self) { m in
-                modelRow(m)
-            }
-            divider
-            HStack {
-                SectionLabel("Thinking")
-                Spacer()
-                Text(thinking.label).textStyle(.rowTitle, size: 14).foregroundStyle(XumColor.contentPrimary)
-            }
-            .padding(.init(top: 10, leading: 18, bottom: 0, trailing: 18))
-            Slider(value: sliderBinding, in: 0...Double(levels.count - 1), step: 1)
-                .tint(XumColor.contentPrimary)
-                .padding(.horizontal, 18)
-                .padding(.top, 8)
-            HStack {
-                ForEach(levels, id: \.self) { l in
-                    Text(l.chip)
-                        .textStyle(.meta)
-                        .foregroundStyle(l == thinking ? XumColor.contentPrimary : XumColor.contentSecondary)
-                    if l != .max { Spacer() }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 2)
-            .padding(.bottom, 14)
-        }
-        .frame(width: 330)
-    }
-
-    private var divider: some View {
-        Rectangle().fill(XumColor.border).frame(height: 1)
-            .padding(.init(top: 14, leading: 0, bottom: 4, trailing: 0))
-    }
-
-    private func agentPill(_ a: (id: String, label: String, color: Color)) -> some View {
-        let selected = agent == a.id
-        return Button {
-            agent = a.id
-            dismiss()
+            .pickerStyle(.inline)
         } label: {
-            HStack(spacing: 6) {
-                StatusDot(color: a.color, size: 8)
-                Text(a.label)
-            }
-            .textStyle(.rowTitle, size: 14)
-            .foregroundStyle(selected ? XumColor.contentInvert : XumColor.contentPrimary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 40)
-            .background(selected ? XumColor.surfaceInvertPrimary : XumColor.surfaceSecondary, in: Capsule())
-            .overlay(Capsule().strokeBorder(selected ? .clear : XumColor.border, lineWidth: 1))
-            .contentShape(Capsule())
+            label
         }
-        .buttonStyle(.plain)
     }
 
-    private func modelRow(_ m: String) -> some View {
-        let selected = modelId == m
-        return Button {
-            modelId = m
-            dismiss()
-        } label: {
-            HStack(spacing: 10) {
-                Text(ModelName.display(m)).lineLimit(1)
-                Spacer(minLength: 8)
-                Text(ModelName.provider(m)).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
-                Image(systemName: "checkmark")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .opacity(selected ? 1 : 0)
-                    .accessibilityHidden(true)
-            }
-            .textStyle(.callout)
-            .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
-            .padding(.horizontal, XumMetrics.space8)
-            .frame(minHeight: XumMetrics.touchTarget)
-            .background(selected ? XumColor.surfaceSecondary : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .padding(.horizontal, 10)
-            .contentShape(Rectangle())
+    private func row(_ a: AgentDescriptor) -> some View {
+        let subtitle = [a.tag, a.description].compactMap { $0 }.joined(separator: " · ")
+        return SwiftUI.Label {
+            Text(a.name)
+            if !subtitle.isEmpty { Text(subtitle) }
+        } icon: {
+            Image(systemName: "circle.fill")
+                .foregroundStyle(AgentOption.color(a.id, descriptor: a))
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var sliderBinding: Binding<Double> {
-        Binding(
-            get: { Double(levels.firstIndex(of: thinking) ?? 2) },
-            set: { thinking = levels[Int($0)] }
-        )
+        .tag(a.id)
     }
 }

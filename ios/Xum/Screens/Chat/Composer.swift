@@ -3,12 +3,14 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Glass composer above the tab bar, shared by Chat and NewChat.
+/// The chat composer (docs/02 §5): the field, then separate compact controls: agent menu, model
+/// and thinking chips (one sheet), context ring, attach, Stop and Send. One row on regular width.
 struct Composer: View {
     @Binding var text: String
     @Binding var agent: String
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
+    var agents: [AgentDescriptor]?
     var placeholder: String
     var isStreaming: Bool
     var contextFraction: Double?
@@ -16,6 +18,10 @@ struct Composer: View {
     var ready = true
     var attachments: [DraftAttachment] = []
     var processingAttachments = 0
+    /// A question card sits above: the composer is the one-row form with Stop and Send (H5).
+    var oneRow = false
+    /// The field's tallest size: 6 lines, 3 on a short window (docs/04 §2).
+    var maxLines = 6
     /// Nil leaves the paperclip off.
     var onPick: (([PickedFile]) -> Void)?
     var onRemoveAttachment: (String) -> Void = { _ in }
@@ -28,47 +34,71 @@ struct Composer: View {
     /// A sheet covers the composer. Its focus must end with the sheet's arrival: SwiftUI keeps
     /// it otherwise, and the keyboard comes back over the sheet when a menu there opens.
     var covered = false
+    /// The context ring opens the workspace's Stats.
+    var onContext: (() -> Void)?
 
+    @Environment(AppModel.self) private var app
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @FocusState private var focused: Bool
-    @State private var showPicker = false
+    @State private var showModels = false
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photoItems: [PhotosPickerItem] = []
+    @State private var width: CGFloat = 390
 
     private var canSend: Bool {
-        ready && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) && processingAttachments == 0
+        ready && hasContent && processingAttachments == 0
     }
+
+    private var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    private var regular: Bool { sizeClass == .regular }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !attachments.isEmpty || processingAttachments > 0 {
                 ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }
-            TextField(placeholder, text: $text, axis: .vertical)
-                .textStyle(.body)
-                .foregroundStyle(XumColor.contentPrimary)
-                .lineLimit(1...6)
-                .padding(.horizontal, 2)
-                .focused($focused)
-            HStack(spacing: ComposerMetrics.spacing) {
-                // Clipped, not clip-disabled: on narrow widths (Duo cover) the chips scroll under
-                // their own edge instead of drawing over the attach button.
-                ScrollView(.horizontal, showsIndicators: false) { chips }
-                    .layoutPriority(-1)
-                Spacer(minLength: 0)
-                contextChip
-                attachButton
-                sendStopButton
+            if oneRow {
+                HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
+                    field
+                    actionButtons
+                }
+            } else if regular {
+                HStack(alignment: .center, spacing: ComposerMetrics.spacing) {
+                    agentChip
+                    field.padding(.horizontal, 6)
+                    modelChip.layoutPriority(-1)
+                    thinkingChip
+                    contextRing
+                    attachButton
+                    actionButtons
+                }
+            } else {
+                field
+                HStack(spacing: ComposerMetrics.spacing) {
+                    agentChip
+                    modelChip.layoutPriority(-1)
+                    thinkingChip
+                    Spacer(minLength: 0)
+                    contextRing
+                    attachButton
+                    actionButtons
+                }
             }
         }
-        .padding(.init(top: 12, leading: 16, bottom: 8, trailing: 10))
+        .padding(.init(top: 12, leading: 14, bottom: 8, trailing: 10))
         .glassRect(26)
         .onChange(of: focusRequest) { focused = true }
         .onChange(of: covered) { if covered { focused = false } }
-        .popover(isPresented: $showPicker, arrowEdge: .bottom) {
-            PickersPopover(agent: $agent, modelId: $modelId, thinking: $thinking)
-                .presentationCompactAdaptation(.popover)
-                .presentationBackground(XumColor.surfacePrimary)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .popover(isPresented: $showModels, arrowEdge: .bottom) {
+            ModelSheet(modelId: $modelId, thinking: $thinking, catalog: app.modelChoices, defaultModel: app.defaultModel)
+                .frame(idealWidth: 360, idealHeight: 520)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
         .onChange(of: photoItems) { _, items in
@@ -80,6 +110,16 @@ struct Composer: View {
             guard case .success(let urls) = result else { return }
             onPick?(urls.compactMap(Self.read))
         }
+    }
+
+    private var field: some View {
+        TextField(placeholder, text: $text, axis: .vertical)
+            .textStyle(.body)
+            .foregroundStyle(XumColor.contentPrimary)
+            .lineLimit(1...max(1, maxLines))
+            .padding(.horizontal, 2)
+            .focused($focused)
+            .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
     }
 
     private static func load(_ items: [PhotosPickerItem]) async -> [PickedFile] {
@@ -111,42 +151,57 @@ struct Composer: View {
         }
     }
 
-    private var chips: some View {
-        HStack(spacing: ComposerMetrics.spacing) {
-            chip {
-                HStack(spacing: 6) {
-                    StatusDot(color: AgentOption.color(agent), size: 8)
-                    Text(AgentOption.label(agent))
-                }
+    private var agentChip: some View {
+        AgentMenu(agent: $agent, agents: agents) {
+            HStack(spacing: 6) {
+                StatusDot(color: AgentOption.color(agent, descriptor: agents?.first { $0.id == agent }), size: 8)
+                Text(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))
             }
-            chip {
-                HStack(spacing: 6) {
-                    Text(ModelName.display(modelId))
-                    EffortBars(fraction: EffortBars.fraction(of: thinking))
-                    Text(thinking.chip)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .rotationEffect(.degrees(showPicker ? 180 : 0))
-                }
-            }
+            .fixedSize()
+            .composerChip()
         }
+        .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
     }
 
-    private func chip<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        Button { showPicker = true } label: {
-            content()
-                .fixedSize()
-                .composerChip(isPresented: showPicker)
+    private var modelChip: some View {
+        Button { showModels = true } label: {
+            HStack(spacing: 4) {
+                Text(ModelName.display(modelId)).truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+            .frame(minWidth: 44)
+            .composerChip(isPresented: showModels)
         }
         .buttonStyle(.plain)
+        .frame(minWidth: 64)
+        .accessibilityLabel("Model: \(ModelName.display(modelId))")
     }
 
-    private var contextChip: some View {
-        ContextRing(fraction: contextFraction ?? 0, color: ContextRing.color(contextFraction ?? 0))
-            .frame(width: ComposerMetrics.roundButton, height: ComposerMetrics.roundButton)
-            .accessibilityElement()
-            .accessibilityLabel(contextFraction.map { "Context \(Int(($0 * 100).rounded()))% used" } ?? "Context usage")
+    private var thinkingChip: some View {
+        let level = ThinkingPolicy.clamp(thinking, for: modelId)
+        return Button { showModels = true } label: {
+            HStack(spacing: 6) {
+                EffortBars(fraction: EffortBars.fraction(of: level))
+                if width >= 360 || regular { Text(level.shortLabel) }
+            }
+            .fixedSize()
+            .composerChip(isPresented: showModels)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Thinking: \(level.label)")
+    }
+
+    private var contextRing: some View {
+        Button { onContext?() } label: {
+            ContextRing(fraction: contextFraction ?? 0, color: ContextRing.color(contextFraction ?? 0))
+                .frame(width: ComposerMetrics.roundButton, height: ComposerMetrics.roundButton)
+                .contentShape(ComposerHitShape(outset: 5))
+        }
+        .buttonStyle(.plain)
+        .disabled(onContext == nil)
+        .accessibilityLabel(contextFraction.map { "Context \(Int(($0 * 100).rounded()))% used" } ?? "Context usage")
     }
 
     private var attachButton: some View {
@@ -165,17 +220,20 @@ struct Composer: View {
         .accessibilityLabel("Attach")
     }
 
-    /// Send; while streaming with an empty field, Stop replaces it.
-    @ViewBuilder private var sendStopButton: some View {
-        if isStreaming, !canSend {
+    /// Stop never leaves while a turn runs: alone on an empty field, beside Send (which queues)
+    /// once there is text (docs/02 §5).
+    @ViewBuilder private var actionButtons: some View {
+        if isStreaming {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .composerRoundButton(prominent: true)
+                    .font(.system(size: hasContent ? 10 : 12, weight: .bold))
+                    .composerRoundButton(prominent: !hasContent)
+                    .scaleEffect(hasContent ? 0.82 : 1)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Stop")
-        } else {
+            .accessibilityLabel("Stop the agent")
+        }
+        if !isStreaming || hasContent {
             Button(action: onSend) {
                 Image(systemName: "arrow.up")
                     .composerRoundButton(prominent: true)
@@ -183,6 +241,7 @@ struct Composer: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend ? 1 : 0.32)
+            .keyboardShortcut(.return, modifiers: .command)
             .contextMenu {
                 if canSend, let onSendAfterTurn {
                     Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)

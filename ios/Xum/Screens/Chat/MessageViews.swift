@@ -10,6 +10,11 @@ enum ChatFormat {
         return "\(s / 60)m \(s % 60)s"
     }
 
+    /// "8 s", "1 min 12 s": the thinking row's duration.
+    static func spacedDuration(_ seconds: Int) -> String {
+        seconds < 60 ? "\(seconds) s" : "\(seconds / 60) min \(seconds % 60) s"
+    }
+
     static let time: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "h:mm a"
@@ -62,10 +67,13 @@ struct UserBubble: View {
         Text(text)
             .textStyle(.body)
             .foregroundStyle(XumColor.contentPrimary)
-            .textSelection(.enabled)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contextMenu {
+                Button { UIPasteboard.general.string = text } label: { Label("Copy", systemImage: "doc.on.doc") }
+            }
             .frame(maxWidth: 300, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -98,132 +106,115 @@ struct AttachmentChip: View {
     }
 }
 
-/// Reasoning block: lightbulb header with live duration, italic body, blinking block cursor while
-/// streaming. Expanded while it streams, collapsed once it has ended.
+/// Reasoning as one quiet line, "Thought for 8 s" (live: "Thinking… 8 s" with a spinner), that
+/// expands in place to the text with a left rule (docs/02 §3.1).
 struct ThinkingBlock: View {
     let text: String
     let startedAt: Date?
     let endedAt: Date?
     let isStreaming: Bool
 
-    @State private var expanded: Bool
-
-    init(text: String, startedAt: Date?, endedAt: Date?, isStreaming: Bool) {
-        self.text = text
-        self.startedAt = startedAt
-        self.endedAt = endedAt
-        self.isStreaming = isStreaming
-        _expanded = State(initialValue: isStreaming)
-    }
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             header
             if expanded {
                 if isStreaming {
-                    // Live reasoning shows only its newest lines in a fixed-height window, so
-                    // the block does not grow past the screen and push the stream out of view
-                    // while it is still being written.
-                    // The cursor is part of the text so it sits at the end of the last line.
-                    TimelineView(.periodic(from: .now, by: 0.55)) { ctx in
-                        let on = Int(ctx.date.timeIntervalSinceReferenceDate / 0.55) % 2 == 0
-                        (Text(text) + Text(" \u{258D}").foregroundStyle(XumColor.contentSecondary.opacity(on ? 1 : 0)))
-                            .textStyle(.callout)
-                            .foregroundStyle(XumColor.contentSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: Self.liveHeight, alignment: .bottom)
-                    .clipped()
-                    .mask {
-                        // Fade the cut-off top edge only once the text overflows the window.
-                        if text.count > 280 || ChatFormat.lineCount(text) > 6 {
-                            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.3)],
-                                           startPoint: .top, endPoint: .bottom)
-                        } else {
-                            Color.black
-                        }
-                    }
+                    // Live reasoning shows only its newest lines in a fixed-height window, so the
+                    // block does not grow past the screen while it is still being written.
+                    Text(text)
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxHeight: Self.liveHeight, alignment: .bottom)
+                        .clipped()
+                        .padding(.leading, 12)
+                        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
                 } else {
-                    thinkingText.textSelection(.enabled)
+                    Text(text)
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .textSelection(.enabled)
+                        .padding(.leading, 12)
+                        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
                 }
             }
-        }
-        .onChange(of: isStreaming) { old, live in
-            if old, !live { withAnimation(.easeOut(duration: 0.2)) { expanded = false } }
-            if !old, live { expanded = true }
         }
     }
 
     private static let liveHeight: CGFloat = 132
-
-    private var thinkingText: some View {
-        Text(text)
-            .textStyle(.callout)
-            .foregroundStyle(XumColor.contentSecondary)
-            .padding(.leading, 12)
-            .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
-    }
 
     private var header: some View {
         Button {
             withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "lightbulb").font(.system(size: 13))
-                Text("Thinking").textStyle(.rowTitle, size: 14)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
                 if isStreaming {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in durationLabel }
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in Text(title(now: ctx.date)) }
+                    ProgressView().controlSize(.mini)
                 } else {
-                    durationLabel
+                    Text(title(now: Date()))
                 }
-                Spacer(minLength: 8)
-                Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
+                Spacer(minLength: 0)
             }
+            .textStyle(.body)
             .foregroundStyle(XumColor.contentSecondary)
-            .frame(height: 28)
+            .frame(minHeight: 32)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityHint(expanded ? "Hides the reasoning" : "Shows the reasoning")
     }
 
-    @ViewBuilder private var durationLabel: some View {
-        if let startedAt, isStreaming || (endedAt ?? Date()).timeIntervalSince(startedAt) >= 1 {
-            let end = isStreaming ? Date() : (endedAt ?? Date())
-            Text("· " + ChatFormat.duration(end.timeIntervalSince(startedAt)))
-                .textStyle(.meta)
-                .monospacedDigit()
-        }
+    private func title(now: Date) -> String {
+        let seconds = startedAt.map { Int(max(0, (isStreaming ? now : (endedAt ?? now)).timeIntervalSince($0))) }
+        if isStreaming { return seconds.map { "Thinking… \(ChatFormat.spacedDuration($0))" } ?? "Thinking…" }
+        guard let seconds, seconds >= 1 else { return "Thinking" }
+        return "Thought for \(ChatFormat.spacedDuration(seconds))"
     }
 }
 
-/// Copy / Fork / More + `Model · h:mm a` under the last assistant message of a turn.
+/// Under the last reply of a finished turn: Copy, Fork from here, More (Start Here, Show
+/// Markdown source), then `model · time` (AssistantMessage.tsx's buttons).
 struct MessageFooter: View {
     let message: ChatMessage
     /// AssistantMessage's response fork; nil where the web hides it (scratch chats).
     var onFork: (() -> Void)?
     var forkDisabled = false
+    var onStartHere: (() -> Void)?
+    var startHereDisabled = false
+    @Binding var showSource: Bool
 
     var body: some View {
         HStack(spacing: 4) {
-            iconButton("doc.on.doc", "Copy") { UIPasteboard.general.string = message.text }
+            iconButton("doc.on.doc", "Copy reply") { UIPasteboard.general.string = message.text }
             if let onFork {
-                iconButton("arrow.triangle.branch", "Fork", action: onFork)
+                iconButton("arrow.triangle.branch", "Fork from here", action: onFork)
                     .accessibilityHint("Fork a new workspace from this response")
                     .disabled(forkDisabled)
             }
             Menu {
-                Button("Copy message text") { UIPasteboard.general.string = message.text }
+                if let onStartHere {
+                    Button(action: onStartHere) { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                        .disabled(startHereDisabled)
+                }
+                Toggle(isOn: $showSource) { Label("Show Markdown source", systemImage: "doc.plaintext") }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 13))
                     .frame(width: 36, height: 36)
+                    .contentShape(ComposerHitShape(outset: 4))
             }
             .accessibilityLabel("More actions")
             Spacer(minLength: 8)
             Text(footerText)
                 .textStyle(.meta)
                 .foregroundStyle(XumColor.contentSecondary)
+                .lineLimit(1)
         }
         .padding(.leading, -8)
         .foregroundStyle(XumColor.contentSecondary)
@@ -240,12 +231,28 @@ struct MessageFooter: View {
             Image(systemName: symbol)
                 .font(.system(size: 13))
                 .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
+                .contentShape(ComposerHitShape(outset: 4))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 }
+
+/// Show Markdown source: the reply as typed, in mono.
+struct MarkdownSourceView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .textStyle(.codeBlock)
+            .foregroundStyle(XumColor.contentPrimary)
+            .textSelection(.enabled)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
 /// The `/compact` request row: a short centered marker instead of the long summarization prompt.
 struct CompactionRequestMarker: View {
     let command: String

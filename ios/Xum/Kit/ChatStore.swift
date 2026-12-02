@@ -60,6 +60,10 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var files: [AttachedFile] = []
     /// Question tool calls this row answers (`muxMetadata.askUserQuestionAnswer`).
     var answersQuestionIds: [String] = []
+    /// The turn ended on an error (`metadata.error`, or a live `stream-error`).
+    var failure: StreamFailure?
+    /// The turn was cut short (`metadata.partial`, or a `stream-abort`).
+    var isPartial = false
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -208,7 +212,13 @@ struct RestoredInput: Equatable, Sendable {
 @Observable
 final class ChatStore {
     let workspaceId: String
-    private(set) var messages: [ChatMessage] = []
+    /// The replay being built. While a reconnect replays, `heldTranscript` keeps the last complete
+    /// transcript on screen and is swapped out at `caught-up` (docs/02 §3.3).
+    private(set) var rows: [ChatMessage] = []
+    private(set) var heldTranscript: [ChatMessage]?
+    var messages: [ChatMessage] { heldTranscript ?? rows }
+    /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
+    var hasLoaded: Bool { caughtUp || heldTranscript != nil }
     private(set) var caughtUp = false
     /// The server ended the replay with `historyReplayStatus: "failed"`: the rows are incomplete.
     private(set) var replayFailed = false
@@ -242,13 +252,38 @@ final class ChatStore {
         self.client = client
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
-        draft.onNotAccepted = { [weak self] reason in self?.lastError = "Message not sent: \(reason)" }
+        draft.onNotAccepted = { [weak self] reason in self?.reportNotSent(reason) }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
     /// take a while before `stream-start`), so the composer offers Stop, not a second Send.
-    var isStreaming: Bool { streamingMessageId != nil || preparing }
+    /// `awaitingStart` covers the gap from Send to the server's first lifecycle event, so the
+    /// status line and Stop are there from the first moment (docs/02 §4.1).
+    var isStreaming: Bool { streamingMessageId != nil || preparing || awaitingStart }
     private(set) var preparing = false
+    private(set) var awaitingStart = false
+    /// Stop was sent and the stream has not ended yet ("Stopping…").
+    private(set) var interrupting = false
+    /// `runtime-status` detail while the runtime starts ("Starting Coder workspace…").
+    private(set) var runtimeDetail: String?
+    /// The last `stream-lifecycle` phase and abort reason (`user`, `startup`, `system`).
+    private(set) var lifecyclePhase: String?
+    private(set) var lastAbortReason: String?
+    private(set) var autoRetry: AutoRetryStatus?
+    /// When the running turn started, for the status line's elapsed time.
+    private(set) var turnStartedAt: Date?
+    /// The effective thinking level the server reported in the last `stream-start`, with its model.
+    private(set) var streamThinking: (model: String?, agentId: String?, level: ThinkingLevel)?
+    /// A refused send's reason, shown as the Not sent dock (the text is back in the field).
+    private(set) var notSent: (id: Int, reason: String)?
+    private var notSentSeq = 0
+
+    /// The subscription is down: 0 while connected, else the attempt about to run.
+    private(set) var reconnectAttempt = 0
+    private(set) var nextAttemptAt: Date?
+    private var sleeper: Task<Void, Never>?
+    /// Question answers known when the held transcript was taken (the replay rebuilds its own).
+    private var heldAnsweredQuestionIds: Set<String> = []
 
     var todos: [TodoItem] {
         for m in messages.reversed() {
@@ -277,12 +312,12 @@ final class ChatStore {
     /// one moves on to the next open one.
     /// Nil until the replay is caught up: a later row may still show the question answered.
     var pendingQuestion: PendingQuestion? {
-        guard caughtUp else { return nil }
+        guard hasLoaded else { return nil }
         var laterUserRow = false
         for m in messages.reversed() {
             if m.role == .user { laterUserRow = true; continue }
             for t in m.tools.reversed() where t.name == "ask_user_question" {
-                guard let q = PendingQuestion(tool: t), !answeredQuestionIds.contains(q.toolCallId) else { continue }
+                guard let q = PendingQuestion(tool: t), !(heldTranscript != nil ? heldAnsweredQuestionIds : answeredQuestionIds).contains(q.toolCallId) else { continue }
                 if laterUserRow && !q.answerByMessage { continue }
                 return q
             }
@@ -322,17 +357,22 @@ final class ChatStore {
     }
 
     private func run() async {
-        var backoff: UInt64 = 1
         while !Task.isCancelled {
+            var fresh = true
             do {
-                resetForReplay()
                 for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]]) {
+                    // Reset on the first event, not before subscribing: while the server is away
+                    // the last transcript, docks and turn state stay on screen.
+                    if fresh {
+                        fresh = false
+                        beginReplay()
+                    }
                     connectionError = nil
-                    backoff = 1
+                    reconnectAttempt = 0
+                    nextAttemptAt = nil
                     apply(ev)
                     if replayFailed { break }
                 }
-                // A failed replay leaves partial history, so resubscribe instead of showing it.
                 if replayFailed { connectionError = "The server could not load this chat's history." }
             } catch is CancellationError {
                 return
@@ -340,15 +380,36 @@ final class ChatStore {
                 if Task.isCancelled { return }
                 connectionError = error.localizedDescription
             }
-            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-            backoff = min(backoff * 2, 15)
+            if Task.isCancelled { return }
+            reconnectAttempt += 1
+            let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
+            nextAttemptAt = Date().addingTimeInterval(TimeInterval(delay))
+            let s = Task { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            sleeper = s
+            await s.value
+            nextAttemptAt = nil
         }
+    }
+
+    /// The connection dock's Try Now: ends the wait before the next attempt.
+    func retryConnectionNow() {
+        sleeper?.cancel()
+        if task == nil { start() }
+    }
+
+    /// A new replay starts: the transcript on screen stays until it reaches `caught-up`.
+    private func beginReplay() {
+        if caughtUp {
+            heldTranscript = rows
+            heldAnsweredQuestionIds = answeredQuestionIds
+        }
+        resetForReplay()
     }
 
     private func resetForReplay() {
         // Another client may have retried or truncated the failed turn while this one was away.
         if lastErrorFromStream { lastError = nil }
-        messages = []
+        rows = []
         answeredQuestionIds = []
         sandboxApprovals = []
         heldInputs = []
@@ -359,12 +420,33 @@ final class ChatStore {
         hasOlder = false
         autoCompacting = false
         preparing = false
+        awaitingStart = false
+        interrupting = false
+        runtimeDetail = nil
+        lifecyclePhase = nil
+        lastAbortReason = nil
+        autoRetry = nil
         streamingMessageId = nil
+    }
+
+    /// Keeps `turnStartedAt` in step with whether a turn runs.
+    private func updateTurnClock(start: Date? = nil) {
+        if isStreaming {
+            if turnStartedAt == nil { turnStartedAt = start ?? Date() }
+        } else {
+            turnStartedAt = nil
+            interrupting = false
+        }
     }
 
     // MARK: - Event application
 
     func apply(_ ev: JSONValue) {
+        applyEvent(ev)
+        updateTurnClock(start: ev["type"]?.string == "stream-start" ? date(ev["startTime"]) : nil)
+    }
+
+    private func applyEvent(_ ev: JSONValue) {
         let type = ev["type"]?.string
         if type == nil || type == "message", ev["role"] != nil {
             upsertPersisted(ev)
@@ -372,24 +454,39 @@ final class ChatStore {
         }
         switch type {
         case "message-batch":
-            for m in ev["messages"]?.array ?? [] { apply(m) }
+            for m in ev["messages"]?.array ?? [] { applyEvent(m) }
         case "caught-up":
             if ev["historyReplayStatus"]?.string == "failed" {
                 replayFailed = true
                 return
             }
             caughtUp = true
+            heldTranscript = nil
+            heldAnsweredQuestionIds = []
+            // A cut-short turn that is not running any more: its open calls will not finish.
+            for i in rows.indices where rows[i].isPartial && rows[i].id != streamingMessageId {
+                rows[i].parts = Self.interruptingRunningTools(rows[i].parts)
+            }
             // A reconnect: pending sends may have settled while the stream was down.
             draft.triggerResolution(afterStop: true)
             // Servers send hasOlderHistory only to windowed clients; otherwise the replay holds
             // the active epoch, and rows before a compaction boundary are older pages.
             if let older = ev["hasOlderHistory"]?.bool {
                 hasOlder = older
-            } else if let first = messages.first {
+            } else if let first = rows.first {
                 hasOlder = (first.historySequence ?? 0) > 0
             }
         case "stream-lifecycle":
-            preparing = ev["phase"]?.string == "preparing"
+            let phase = ev["phase"]?.string
+            lifecyclePhase = phase
+            preparing = phase == "preparing"
+            if phase != nil, phase != "preparing" { awaitingStart = false }
+            if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
+            if let r = ev["abortReason"]?.string { lastAbortReason = r } else if phase == "preparing" || phase == "streaming" { lastAbortReason = nil }
+        case "runtime-status":
+            runtimeDetail = ev["phase"]?.string == "ready" ? nil : ev["detail"]?.string
+        case "auto-retry-scheduled", "auto-retry-starting":
+            autoRetry = AutoRetryStatus(event: ev)
         case "auto-compaction-triggered":
             autoCompacting = true
         case "auto-compaction-completed":
@@ -404,7 +501,14 @@ final class ChatStore {
             }
             upsert(m)
             streamingMessageId = id
-            lastError = nil
+            awaitingStart = false
+            runtimeDetail = nil
+            autoRetry = nil
+            lastAbortReason = nil
+            if let level = ev["thinkingLevel"]?.string.flatMap(ThinkingLevel.init(rawValue:)) {
+                streamThinking = (m.model, m.agentId, level)
+            }
+            if lastErrorFromStream { lastError = nil }
         case "stream-delta":
             mutate(ev["messageId"]?.string) { m in
                 let delta = ev["delta"]?.string ?? ""
@@ -455,10 +559,10 @@ final class ChatStore {
             }
         case "bash-output":
             guard let tid = ev["toolCallId"]?.string, let text = ev["text"]?.string else { return }
-            for mi in messages.indices.reversed() {
-                if let pi = messages[mi].parts.firstIndex(where: { $0.id == tid }), case .tool(var t) = messages[mi].parts[pi] {
+            for mi in rows.indices.reversed() {
+                if let pi = rows[mi].parts.firstIndex(where: { $0.id == tid }), case .tool(var t) = rows[mi].parts[pi] {
                     t.liveOutput += text
-                    messages[mi].parts[pi] = .tool(t)
+                    rows[mi].parts[pi] = .tool(t)
                     return
                 }
             }
@@ -481,6 +585,7 @@ final class ChatStore {
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
+            autoRetry = nil
             draft.onSendEvent()
             if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
         case "restore-to-input":
@@ -516,28 +621,38 @@ final class ChatStore {
         case "stream-abort":
             sandboxApprovals = []
             if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            lastAbortReason = ev["abortReason"]?.string ?? lastAbortReason
             mutate(ev["messageId"]?.string) { m in
                 m.isStreaming = false
-                m.parts = m.parts.map { p in
-                    if case .tool(var t) = p, t.state == .running { t.state = .interrupted; t.endedAt = Date(); return .tool(t) }
-                    return p
-                }
+                m.isPartial = true
+                m.parts = Self.interruptingRunningTools(m.parts)
             }
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
         case "auto-retry-abandoned":
+            autoRetry = AutoRetryStatus(event: ev)
             // The retries ended without another stream-end or stream-abort.
             if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
         case "stream-error", "error":
-            lastError = ev["error"]?.string ?? "Stream failed"
-            lastErrorFromStream = true
-            mutate(ev["messageId"]?.string) { m in m.isStreaming = false }
+            let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
+            if let id = ev["messageId"]?.string {
+                mutate(id) { m in
+                    m.isStreaming = false
+                    m.failure = failure
+                    m.parts = Self.interruptingRunningTools(m.parts)
+                }
+            } else {
+                lastError = failure.message
+                lastErrorFromStream = true
+            }
             streamingMessageId = nil
+            awaitingStart = false
+            preparing = false
         case "usage-delta":
             if let n = ev["usage"]?["inputTokens"]?.int { contextTokens = n }
         case "delete":
             let seqs = Set((ev["historySequences"]?.array ?? []).compactMap(\.int))
-            let deleted = messages.filter { $0.historySequence.map(seqs.contains) ?? false }
-            messages.removeAll { $0.historySequence.map(seqs.contains) ?? false }
+            let deleted = rows.filter { $0.historySequence.map(seqs.contains) ?? false }
+            rows.removeAll { $0.historySequence.map(seqs.contains) ?? false }
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
         case "queued-message-changed":
@@ -557,9 +672,9 @@ final class ChatStore {
             draft.onSendEvent(rowSendIds: ids.compactMap(\.string))
         }
         guard let m = persistedMessage(ev) else { return }
-        if m.parts.isEmpty, m.role == .assistant, messages.contains(where: { $0.id == m.id }) { return }
+        if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
         var merged = m
-        if let existing = messages.first(where: { $0.id == m.id }) {
+        if let existing = rows.first(where: { $0.id == m.id }) {
             merged.isStreaming = existing.isStreaming && streamingMessageId == m.id
             merged.reasoningStartedAt = existing.reasoningStartedAt
             merged.reasoningEndedAt = existing.reasoningEndedAt
@@ -585,6 +700,11 @@ final class ChatStore {
                             model: meta?["model"]?.string, agentId: meta?["agentId"]?.string,
                             timestamp: date(meta?["timestamp"]), historySequence: meta?["historySequence"]?.int)
         m.files = (ev["parts"]?.array ?? []).compactMap(AttachedFile.init(part:))
+        if role == .assistant {
+            m.isPartial = meta?["partial"]?.bool == true
+            if let e = meta?["error"]?.string, !e.isEmpty { m.failure = StreamFailure(message: e, type: meta?["errorType"]?.string ?? "unknown") }
+            if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
+        }
         m.answersQuestionIds = answered
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
@@ -600,7 +720,7 @@ final class ChatStore {
 
     /// Prepends the page of history before the oldest loaded row (`workspace.history.loadMore`).
     func loadOlder() async {
-        guard hasOlder, !loadingOlder, let first = messages.first, let seq = first.historySequence else { return }
+        guard hasOlder, !loadingOlder, let first = rows.first, let seq = first.historySequence else { return }
         loadingOlder = true
         defer { loadingOlder = false }
         do {
@@ -608,9 +728,9 @@ final class ChatStore {
                 "workspaceId": .string(workspaceId),
                 "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)],
             ])
-            let known = Set(messages.map(\.id))
+            let known = Set(rows.map(\.id))
             let older = (res["messages"]?.array ?? []).compactMap(persistedMessage).filter { !known.contains($0.id) }
-            messages.insert(contentsOf: older, at: 0)
+            rows.insert(contentsOf: older, at: 0)
             hasOlder = res["hasOlder"]?.bool ?? false
         } catch {
             lastError = error.localizedDescription
@@ -618,22 +738,30 @@ final class ChatStore {
     }
 
     private func upsert(_ m: ChatMessage) {
-        if let i = messages.firstIndex(where: { $0.id == m.id }) { messages[i] = m } else { messages.append(m) }
+        if let i = rows.firstIndex(where: { $0.id == m.id }) { rows[i] = m } else { rows.append(m) }
     }
 
     private func mutate(_ id: String?, _ f: (inout ChatMessage) -> Void) {
         guard let id else { return }
-        if messages.firstIndex(where: { $0.id == id }) == nil {
+        if rows.firstIndex(where: { $0.id == id }) == nil {
             var m = ChatMessage(id: id, role: .assistant, parts: [])
             m.isStreaming = true
-            messages.append(m)
+            rows.append(m)
         }
-        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
-        f(&messages[i])
+        guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
+        f(&rows[i])
     }
 
     private func date(_ v: JSONValue?) -> Date? { Self.date(v) }
     private static func date(_ v: JSONValue?) -> Date? { v?.double.map { Date(timeIntervalSince1970: $0 / 1000) } }
+
+    /// A call still marked running in a turn that ended will not finish: Interrupted, not Failed.
+    static func interruptingRunningTools(_ parts: [ChatPart]) -> [ChatPart] {
+        parts.map { p in
+            if case .tool(var t) = p, t.state == .running, t.name != "ask_user_question" { t.state = .interrupted; t.endedAt = t.endedAt ?? Date(); return .tool(t) }
+            return p
+        }
+    }
 
     static func failed(_ output: JSONValue?) -> Bool {
         guard let o = output else { return false }
@@ -693,13 +821,29 @@ final class ChatStore {
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let parts = attachments.compactMap(\.filePart)
         if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
+        let startsTurn = !isStreaming
+        if startsTurn {
+            awaitingStart = true
+            updateTurnClock()
+        }
         do {
             try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
         } catch {
-            lastError = "Message not sent: \(error.localizedDescription)"
+            if startsTurn { awaitingStart = false; updateTurnClock() }
+            reportNotSent(error.localizedDescription)
             throw error
         }
     }
+
+    /// A refused send: its text is back in the field, its reason shows as the Not sent dock.
+    func reportNotSent(_ reason: String) {
+        awaitingStart = false
+        updateTurnClock()
+        notSentSeq += 1
+        notSent = (notSentSeq, reason)
+    }
+
+    func dismissNotSent() { notSent = nil }
 
     func report(_ error: String) { lastError = error }
     func dismissError() { lastError = nil }
@@ -716,6 +860,18 @@ final class ChatStore {
             return
         }
         draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+    }
+
+    /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
+    /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft).
+    func removeQueued() async {
+        guard let q = queued else { return }
+        queuedActionError = nil
+        do {
+            _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+        } catch {
+            queuedActionError = (q.id, error.localizedDescription)
+        }
     }
 
     func setQueueDispatchMode(_ mode: QueuedMessage.DispatchMode) async {
@@ -800,22 +956,22 @@ final class ChatStore {
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
-                 keepDraft: Bool = false) async {
+                 fromComposer: Bool = true) async {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"])
-        // The info panel's Compact is not typed: the composer's own text stays.
-        if !keepDraft { draft.setText("") }
+        // A card's Compact leaves what the user is typing alone.
+        if fromComposer { draft.setText("") }
         do {
             _ = try await call("workspace/sendMessage", body)
-            if !keepDraft { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
+            if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
             notice(continueMessage != nil ? "Compaction started. Will continue automatically after completion."
                                           : "Compaction started. AI will summarize the conversation.")
         } catch {
-            if !keepDraft { draft.restore(typed) }
+            if fromComposer { draft.restore(typed) }
             lastError = error.localizedDescription
         }
     }
@@ -905,6 +1061,7 @@ final class ChatStore {
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
         await draft.abortRetries()
+        if isStreaming { interrupting = true }
         do {
             try await client.call("workspace/interruptStream", [
                 "workspaceId": .string(workspaceId),
@@ -912,9 +1069,91 @@ final class ChatStore {
                 "options": ["retireBashMonitorAttention": true],
             ])
         } catch {
+            interrupting = false
             lastError = "Could not stop: \(error.localizedDescription)"
             throw error
         }
+    }
+
+    // MARK: - Retry and continue (RetryBarrier, InterruptedBarrier)
+
+    /// Why the last retry or continue did not start, shown on its card.
+    private(set) var retryError: String?
+    private(set) var retrying = false
+
+    /// RetryBarrier's Stop while an automatic retry is armed: stopStream with disableAutoRetry.
+    func stopRetrying() async {
+        retryError = nil
+        await draft.abortRetries()
+        do {
+            try await client.call("workspace/interruptStream", [
+                "workspaceId": .string(workspaceId),
+                "options": ["disableAutoRetry": true, "retireBashMonitorAttention": true],
+            ])
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// RetryBarrier's Retry: auto-retry on for this attempt (rolled back once it ends), then
+    /// `resumeStream` with the composer's options.
+    func retry(options: [String: JSONValue]) async {
+        guard !retrying else { return }
+        retrying = true
+        retryError = nil
+        defer { retrying = false }
+                do {
+            let enabled = try await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
+            if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+            let resumed = try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
+        } catch {
+            retryError = error.localizedDescription
+            await rollbackAutoRetry()
+        }
+    }
+
+    /// The Interrupted line's Continue (useResumeStream): a plain `resumeStream`. A user asked
+    /// to stop, so the auto-retry preference is left as it is.
+    func resume(options: [String: JSONValue]) async {
+        guard !retrying else { return }
+        retrying = true
+        retryError = nil
+        defer { retrying = false }
+        do {
+            try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+        } catch {
+            retryError = error.localizedDescription
+        }
+    }
+
+    /// The Start Here confirmation's OK (useStartHere): this reply becomes a compaction boundary
+    /// that later requests start from; the history before it stays.
+    func startHere(from m: ChatMessage) async throws {
+        guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
+        let id = "start-here-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(9).lowercased())"
+        var meta: [String: JSONValue] = ["timestamp": .number(Date().timeIntervalSince1970 * 1000), "compacted": "user"]
+        if let a = m.agentId { meta["agentId"] = .string(a) }
+        let summary: JSONValue = [
+            "id": .string(id), "role": "assistant",
+            "parts": m.text.isEmpty ? [] : [["type": "text", "text": .string(m.text), "state": "done"]],
+            "metadata": .object(meta),
+        ]
+        try await client.call("workspace/replaceChatHistory", [
+            "workspaceId": .string(workspaceId), "summaryMessage": summary, "mode": "append-compaction-boundary",
+        ])
+    }
+
+    // MARK: - Agents
+
+    /// `agents.list` for this workspace, as AgentContext loads it; nil until it loads.
+    private(set) var agents: [AgentDescriptor]?
+
+    func loadAgents(projectPath: String?) async {
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        if let projectPath, !projectPath.isEmpty { body["projectPath"] = .string(projectPath) }
+        guard let r = try? await call("agents/list", .object(body)) else { return }
+        agents = (r.array ?? []).compactMap(AgentDescriptor.init(json:))
     }
 
     /// Answers a question card as the web card does. A message-delivered question takes a normal

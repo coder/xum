@@ -1,0 +1,54 @@
+import Foundation
+
+/// One `agents.list` entry (src/common/orpc/schemas/agentDefinition.ts).
+struct AgentDescriptor: Identifiable, Hashable, Sendable {
+    enum Scope: String, Sendable { case builtIn = "built-in", project, global }
+
+    var id: String
+    var name: String
+    var description: String?
+    var scope: Scope
+    var uiSelectable: Bool
+    /// `uiColor` when it is a hex color; other CSS values fall back to the agent's default.
+    var colorHex: String?
+
+    init?(json: JSONValue) {
+        guard let id = json["id"]?.string else { return nil }
+        self.id = id
+        name = json["name"]?.string ?? id
+        description = json["description"]?.string
+        scope = Scope(rawValue: json["scope"]?.string ?? "") ?? .builtIn
+        uiSelectable = json["uiSelectable"]?.bool ?? false
+        colorHex = json["uiColor"]?.string.flatMap { $0.wholeMatch(of: /#?[0-9A-Fa-f]{6}/) != nil ? $0 : nil }
+    }
+
+    init(id: String, name: String, description: String? = nil, scope: Scope = .builtIn, uiSelectable: Bool = true, colorHex: String? = nil) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.scope = scope
+        self.uiSelectable = uiSelectable
+        self.colorHex = colorHex
+    }
+
+    /// Until the list loads, or when it fails: Exec and Plan (docs/02 §11).
+    static let fallback = [
+        AgentDescriptor(id: "exec", name: "Exec", description: "Implement changes in the repository"),
+        AgentDescriptor(id: "plan", name: "Plan", description: "Create a plan before coding"),
+    ]
+
+    /// The agent menu's two sections: selectable built-ins, then custom agents (project or yours).
+    static func menuSections(_ agents: [AgentDescriptor]?) -> (builtIn: [AgentDescriptor], custom: [AgentDescriptor]) {
+        let selectable = (agents.map { $0.isEmpty ? fallback : $0 } ?? fallback).filter(\.uiSelectable)
+        return (selectable.filter { $0.scope == .builtIn }, selectable.filter { $0.scope != .builtIn })
+    }
+
+    /// The tag beside a custom agent, by where its file lives.
+    var tag: String? {
+        switch scope {
+        case .builtIn: nil
+        case .project: "Project"
+        case .global: "Yours"
+        }
+    }
+}
