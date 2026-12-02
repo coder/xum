@@ -51,6 +51,9 @@ struct APIClient: Sendable {
     var onUnauthorized: (@MainActor @Sendable () -> Void)?
     /// `nil`: the shared URLSessions below.
     var transport: HTTPTransport?
+    /// Runs when a call or stream loses the server, so the app can check whether it went Offline
+    /// instead of waiting for the next scheduled probe.
+    var onTransportFailure: (@MainActor @Sendable () -> Void)?
 
     init(baseURL: URL, credential: ServerCredential?, transport: HTTPTransport? = nil, onUnauthorized: (@MainActor @Sendable () -> Void)? = nil) {
         self.baseURL = baseURL
@@ -137,6 +140,7 @@ struct APIClient: Sendable {
             let send = transport?.send ?? { try await session.data(for: $0) }
             (data, response) = try await send(request(procedure, body: body))
         } catch {
+            if !Self.isCancellation(error) { onTransportFailure?() }
             throw APIError.transport(error.localizedDescription)
         }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -167,6 +171,7 @@ struct APIClient: Sendable {
     func subscribe(_ procedure: String, _ body: JSONValue? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let onUnauthorized = onUnauthorized
+        let onTransportFailure = onTransportFailure
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -192,8 +197,11 @@ struct APIClient: Sendable {
                             dataLines.removeAll()
                         }
                     }
+                    // A stream the server closed can mean it went away.
+                    if !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
                 } catch {
+                    if !Task.isCancelled, !(error is APIError), !Self.isCancellation(error) { await onTransportFailure?() }
                     continuation.finish(throwing: error)
                 }
             }
@@ -211,6 +219,10 @@ struct APIClient: Sendable {
     }
 
     static let liveTransport = HTTPTransport.session(session)
+
+    nonisolated static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
 }
 
 struct ServerVersion: Codable, Hashable, Sendable {

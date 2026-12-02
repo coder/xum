@@ -207,8 +207,23 @@ final class ServerStore {
     func client(for server: ServerRecord) -> APIClient {
         let credential = credential(for: server.id)
         let id = server.id
-        return APIClient(baseURL: url(for: server), credential: credential, transport: clientTransport) { [weak self] in
+        var c = APIClient(baseURL: url(for: server), credential: credential, transport: clientTransport) { [weak self] in
             self?.markUnauthorized(id, credential: credential)
+        }
+        c.onTransportFailure = { [weak self] in self?.lostConnection(id) }
+        return c
+    }
+
+    private var probing: Set<String> = []
+
+    /// A call lost the server: probe it now (once at a time, at most every few seconds), so a
+    /// server that went away turns Offline while its list is on screen (docs/01 §7.7).
+    func lostConnection(_ id: String) {
+        guard !probing.contains(id), lastChecked[id].map({ now().timeIntervalSince($0) > 3 }) ?? true else { return }
+        probing.insert(id)
+        Task {
+            await refresh(id)
+            probing.remove(id)
         }
     }
 

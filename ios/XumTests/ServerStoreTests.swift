@@ -247,6 +247,17 @@ struct ServerProbeTests {
         guard case .connected? = await probe(store, rec.id) else { Issue.record("not connected"); return }
     }
 
+    @Test func aCallThatLosesTheServerProbesIt() async throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
+        let store = ServerStore(fileURL: file, secrets: MemorySecrets(), defaults: defaults,
+                                transport: fakeNet { _ in nil }, routeClients: true)
+        let rec = try store.save(address: ServerAddress(url: URL(string: "https://a.example.com/")!), name: "a", version: nil, credential: .token("t"))
+        _ = try? await store.client(for: rec).call("workspace/list")
+        for _ in 0..<50 where store.status[rec.id]?.isOffline != true { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(store.status[rec.id]?.isOffline == true)
+    }
+
     @Test func a401OnAnyCallMarksSignInUnlessTheCredentialChanged() async throws {
         let store = makeStore()
         let rec = try store.save(address: ServerAddress(url: URL(string: "https://a.example.com/")!), name: "a", version: nil, credential: .token("old"))
