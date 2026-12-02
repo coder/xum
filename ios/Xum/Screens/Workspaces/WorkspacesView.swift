@@ -6,6 +6,7 @@ struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
     @State private var filter: WorkspaceFilter = .all
+    @State private var filterWidth: CGFloat = .infinity
 
     var body: some View {
         Group {
@@ -136,15 +137,26 @@ struct WorkspacesView: View {
     }
 
     private func filterBar(_ list: WorkspaceListStore) -> some View {
+        // Equal segments need the widest label three times over, which a 290 pt sidebar does not
+        // have: there the labels drop to their short form and VoiceOver still reads the full one.
+        // (ViewThatFits picks the short form on a phone too, where the full one fits.)
+        filterPicker(list, short: filterWidth < 360)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    private func filterPicker(_ list: WorkspaceListStore, short: Bool) -> some View {
         Picker("Filter", selection: $filter) {
             ForEach(WorkspaceFilter.allCases, id: \.self) { f in
-                Text(f.label(running: list.runningCount, waiting: list.waitingCount)).tag(f)
+                let full = f.label(running: list.runningCount, waiting: list.waitingCount)
+                Text(short ? f.shortLabel(running: list.runningCount, waiting: list.waitingCount) : full)
+                    .accessibilityLabel(full)
+                    .tag(f)
             }
         }
         .pickerStyle(.segmented)
         .accessibilityLabel("Filter")
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
     }
 
     private func row(_ w: Workspace, list: WorkspaceListStore) -> some View {

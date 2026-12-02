@@ -23,6 +23,10 @@ enum WorkspaceFilter: CaseIterable, Hashable {
         }
     }
 
+    func shortLabel(running: Int, waiting: Int) -> String {
+        self == .waitingOnYou ? "Waiting · \(waiting)" : label(running: running, waiting: waiting)
+    }
+
     var emptyText: String {
         switch self {
         case .all: ""
