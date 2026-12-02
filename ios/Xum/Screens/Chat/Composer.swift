@@ -23,6 +23,8 @@ struct Composer: View {
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
     var onSendAfterTurn: (() -> Void)?
     var onStop: () -> Void
+    /// Each change focuses the field (the plan card's Revise).
+    var focusRequest = 0
 
     @FocusState private var focused: Bool
     @State private var showPicker = false
@@ -58,6 +60,7 @@ struct Composer: View {
         }
         .padding(.init(top: 12, leading: 16, bottom: 8, trailing: 10))
         .glassRect(26)
+        .onChange(of: focusRequest) { focused = true }
         .popover(isPresented: $showPicker, arrowEdge: .bottom) {
             PickersPopover(agent: $agent, modelId: $modelId, thinking: $thinking)
                 .presentationCompactAdaptation(.popover)

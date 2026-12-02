@@ -48,6 +48,9 @@ struct ChatView: View {
     @State private var confirmingClear: String?
     /// The slash pick that set the composer text: its menu stays closed until the text changes.
     @State private var pickedSlash: String?
+    /// The plan card's Revise: the composer asks for plan changes until the next send.
+    @State private var revisingPlan = false
+    @State private var composerFocus = 0
 
     private var workspace: Workspace? { model.list?.workspace(workspaceId) }
     private var pendingQuestion: PendingQuestion? { store?.pendingQuestion }
@@ -100,13 +103,11 @@ struct ChatView: View {
         // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
         // beside the chat instead of a modal sheet; tapping another row swaps its content.
         .sheet(item: sizeClass == .regular ? .constant(nil) : selectedToolBinding) { tool in
-            ToolDetailSheet(tool: tool) { prefill in
-                store?.draft.setText(prefill)
-            }
+            ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
         }
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
             if let info {
-                WorkspaceInfoView(store: info, chat: store) { showInfo = false }
+                WorkspaceInfoView(store: info, chat: store, onClose: { showInfo = false }, onCompact: compactFromInfo)
                     .presentationDetents([.medium, .large])
                     .presentationBackground(XumColor.surfacePrimary)
             }
@@ -123,9 +124,10 @@ struct ChatView: View {
             // A pending question takes the panel (read the plan while answering); a tapped tool
             // row replaces it until the panel is closed.
             if showInfo, let info {
-                WorkspaceInfoView(store: info, chat: store) { withAnimation { showInfo = false } }
+                WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo)
             } else if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: { store?.draft.setText($0) }, onClose: { selectedToolId = nil })
+                ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
+                                onNavigate: { selectedToolId = $0.id })
                     .id(tool.id)
             } else if let question = pendingQuestion, let store {
                 QuestionCard(question: question, panel: true) { answers in
@@ -136,11 +138,33 @@ struct ChatView: View {
                 .padding(.top, 8)
             }
         }
-        .frame(width: 410)
+        .frame(width: 360)
         .frame(maxHeight: .infinity)
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
         .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
+    }
+
+    /// Ask About This appends the quoted step to what is already typed.
+    private func askAbout(_ reference: String) {
+        guard let store else { return }
+        store.draft.setText(StepText.appending(reference, to: store.draft.text))
+        composerFocus += 1
+    }
+
+    private func steps(around tool: ToolCall) -> [ToolCall] {
+        ToolMeta.stepGroup(containing: tool.id, in: store?.messages ?? [])
+    }
+
+    /// The info panel's Compact runs `/compact` as typed, without touching the draft.
+    private func compactFromInfo() {
+        guard let store, modelReady(store) else { return }
+        showInfo = false
+        let options = sendOptions
+        Task {
+            await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
+                                options: options, keepDraft: true)
+        }
     }
 
     // MARK: - Setup
@@ -262,6 +286,9 @@ struct ChatView: View {
         var planFileToolId: String?
         var planFileContent: String?
         var implementing: Bool
+        /// The newest user row: steps cards of older turns start collapsed.
+        var latestUserId: String?
+        var turnActive: Bool
     }
 
     /// The transcript follows the end while the reader is there (a streamed reply stays in
@@ -273,7 +300,9 @@ struct ChatView: View {
             latestPlanToolId: store.latestPlanToolId,
             planFileToolId: planFile?.toolId,
             planFileContent: planFile?.content,
-            implementing: implementing
+            implementing: implementing,
+            latestUserId: messages.last(where: { $0.role == .user })?.id,
+            turnActive: store.isStreaming || !store.caughtUp
         )
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
@@ -361,6 +390,7 @@ struct ChatView: View {
             case reasoning(String, live: Bool)
             case tools([ToolCall])
             case plan(ToolCall)
+            case answered(AnsweredQuestions)
         }
         let id: String
         let kind: Kind
@@ -383,6 +413,9 @@ struct ChatView: View {
                 if tool.name == "propose_plan" {
                     pushGroup()
                     out.append(BodyElement(id: tool.id, kind: .plan(tool)))
+                } else if let answered = AnsweredQuestions(tool: tool) {
+                    pushGroup()
+                    out.append(BodyElement(id: "ans-" + tool.id, kind: .answered(answered)))
                 } else if !ToolMeta.hidden.contains(tool.name) {
                     group.append(tool)
                 }
@@ -424,11 +457,14 @@ struct ChatView: View {
         case .reasoning(let text, let live):
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
-            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil) { tool in
+            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+                          isLatestTurn: isLatestTurn(m, in: store.messages)) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
             }
+        case .answered(let answered):
+            AnsweredQuestionsLine(answered: answered)
         case .plan(let tool):
             PlanCard(
                 tool: tool,
@@ -447,9 +483,23 @@ struct ChatView: View {
                         defer { implementing = false }
                         try? await store.implement(plan: tool, planFile: file, options: sendOptions)
                     }
-                }
+                },
+                onRevise: {
+                    revisingPlan = true
+                    composerFocus += 1
+                },
+                onStartHere: {
+                    try await store.startHere(plan: tool, planFile: planFile?.toolId == tool.id ? planFile?.content : nil)
+                },
+                startHereDisabled: store.isStreaming || !store.caughtUp
             )
         }
+    }
+
+    private func isLatestTurn(_ m: ChatMessage, in messages: [ChatMessage]) -> Bool {
+        guard let lastUser = messages.lastIndex(where: { $0.role == .user }) else { return true }
+        guard let i = messages.firstIndex(where: { $0.id == m.id }) else { return true }
+        return i > lastUser
     }
 
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
@@ -505,7 +555,8 @@ struct ChatView: View {
                     agent: Binding(get: { agent }, set: { if $0 != agent { settingsEdited = true; applySettings(for: $0) } }),
                     modelId: Binding(get: { modelId }, set: { settingsEdited = true; pickedModel = $0 }),
                     thinking: Binding(get: { thinking }, set: { settingsEdited = true; thinking = $0 }),
-                    placeholder: store.isStreaming ? "Queue a follow-up" : "Message \(workspace?.displayName ?? "agent")",
+                    placeholder: store.isStreaming ? "Queue a follow-up"
+                        : revisingPlan && agent == "plan" ? "Ask for changes to the plan" : "Message \(workspace?.displayName ?? "agent")",
                     isStreaming: store.isStreaming,
                     contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
                     ready: canDispatch(store),
@@ -515,7 +566,8 @@ struct ChatView: View {
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
-                    onStop: { Task { try? await store.interrupt() } }
+                    onStop: { Task { try? await store.interrupt() } },
+                    focusRequest: composerFocus
                 )
             }
         }
@@ -574,6 +626,7 @@ struct ChatView: View {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
         guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0, modelReady(store) else { return }
+        revisingPlan = false
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
