@@ -197,3 +197,17 @@ struct ChatStoreTurnTests {
         #expect(s.draft.text.isEmpty)
     }
 }
+
+@MainActor
+struct ChatStoreReplayOrderTests {
+    @Test func replayedErrorBeforeTheHistoryLandsOnItsRowInPlace() {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"))
+        s.apply(["type": "stream-error", "messageId": "a1", "error": "slow down", "errorType": "rate_limit", "replay": true])
+        s.apply(["type": "message", "id": "u1", "role": "user", "parts": [["type": "text", "text": "hi"]], "metadata": [:]])
+        s.apply(["type": "message", "id": "a1", "role": "assistant", "parts": [["type": "text", "text": "…"]], "metadata": ["partial": true]])
+        s.apply(["type": "caught-up"])
+        #expect(s.messages.map(\.id) == ["u1", "a1"])
+        #expect(s.messages.last?.failure?.type == "rate_limit")
+        #expect(!s.isStreaming)
+    }
+}

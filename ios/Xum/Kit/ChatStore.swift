@@ -284,6 +284,8 @@ final class ChatStore {
     private var sleeper: Task<Void, Never>?
     /// Question answers known when the held transcript was taken (the replay rebuilds its own).
     private var heldAnsweredQuestionIds: Set<String> = []
+    /// Replayed `stream-error`s whose rows have not arrived yet.
+    private var replayedFailures: [String: StreamFailure] = [:]
 
     var todos: [TodoItem] {
         for m in messages.reversed() {
@@ -410,6 +412,7 @@ final class ChatStore {
         // Another client may have retried or truncated the failed turn while this one was away.
         if lastErrorFromStream { lastError = nil }
         rows = []
+        replayedFailures = [:]
         answeredQuestionIds = []
         sandboxApprovals = []
         heldInputs = []
@@ -635,10 +638,15 @@ final class ChatStore {
         case "stream-error", "error":
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
-                mutate(id) { m in
-                    m.isStreaming = false
-                    m.failure = failure
-                    m.parts = Self.interruptingRunningTools(m.parts)
+                if !caughtUp, !rows.contains(where: { $0.id == id }) {
+                    // A replay sends the turn's error before the history: its row comes later.
+                    replayedFailures[id] = failure
+                } else {
+                    mutate(id) { m in
+                        m.isStreaming = false
+                        m.failure = failure
+                        m.parts = Self.interruptingRunningTools(m.parts)
+                    }
                 }
             } else {
                 lastError = failure.message
@@ -703,6 +711,7 @@ final class ChatStore {
         if role == .assistant {
             m.isPartial = meta?["partial"]?.bool == true
             if let e = meta?["error"]?.string, !e.isEmpty { m.failure = StreamFailure(message: e, type: meta?["errorType"]?.string ?? "unknown") }
+            if m.failure == nil, let f = replayedFailures.removeValue(forKey: id) { m.failure = f }
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
