@@ -27,7 +27,7 @@ struct MarkdownBlockView: View, Equatable {
 
     var body: some View {
         switch block.kind {
-        case .prose: MarkdownBlocks(text: block.text)
+        case .prose: MarkdownProse(text: block.text)
         case .code(let info, _): CodeBlock(code: block.text, language: SyntaxLanguage(fence: info))
         }
     }
