@@ -44,6 +44,10 @@ struct ChatView: View {
     @State private var implementing = false
     /// A response fork is in flight: a second tap would make a second workspace.
     @State private var forking = false
+    /// The typed /clear waiting for its confirmation.
+    @State private var confirmingClear: String?
+    /// The slash pick that set the composer text: its menu stays closed until the text changes.
+    @State private var pickedSlash: String?
 
     private var workspace: Workspace? { model.list?.workspace(workspaceId) }
     private var pendingQuestion: PendingQuestion? { store?.pendingQuestion }
@@ -211,6 +215,8 @@ struct ChatView: View {
         VStack(spacing: 0) {
             if let error = store.lastError {
                 banner(error, style: .error, icon: "exclamationmark.triangle")
+                    .onTapGesture { store.dismissError() }
+                    .accessibilityHint("Dismisses the error")
             }
             if store.autoCompacting {
                 banner("Compacting the conversation to free up context", style: .info, icon: "arrow.down.right.and.arrow.up.left")
@@ -218,9 +224,28 @@ struct ChatView: View {
             if let connection = store.connectionError {
                 banner(connection, style: .warning, icon: "wifi.exclamationmark")
             }
+            if let notice = store.commandNotice {
+                banner(notice.text, style: .success, icon: "checkmark.circle")
+                    .onTapGesture { store.dismissNotice(notice.id) }
+                    .task(id: notice.id) {
+                        try? await Task.sleep(for: .seconds(4))
+                        store.dismissNotice(notice.id)
+                    }
+            }
             messages(store)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomArea(store) }
+        .task { await store.loadSlashSources() }
+        .alert("Clear Chat History?", isPresented: Binding(get: { confirmingClear != nil }, set: { if !$0 { confirmingClear = nil } })) {
+            Button("Clear", role: .destructive) {
+                let typed = confirmingClear ?? ""
+                confirmingClear = nil
+                Task { await store.clear(soft: false, typed: typed) }
+            }
+            Button("Cancel", role: .cancel) { confirmingClear = nil }
+        } message: {
+            Text("This will remove all messages from the conversation. This action cannot be undone.")
+        }
     }
 
     /// Following the stream: while the user is at the bottom, content growth keeps the bottom
@@ -280,9 +305,17 @@ struct ChatView: View {
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)
         } else if m.role == .user {
+            let shown = StagedAttachmentNotice.parse(m.text)
+            let images = m.files.filter(\.isImage).compactMap(\.filePart)
             VStack(spacing: 6) {
-                if !m.text.isEmpty { UserBubble(text: m.text) }
-                ForEach(Array(m.files.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                if !shown.text.isEmpty { UserBubble(text: shown.text) }
+                if !images.isEmpty {
+                    ImageThumbnailRow(parts: images)
+                        .frame(maxWidth: 300)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
@@ -427,6 +460,20 @@ struct ChatView: View {
                 // A new call gets fresh state: the old page index could be out of its range.
                 .id(question.toolCallId)
             } else {
+                if let q = store.queued {
+                    QueuedMessageCard(queued: q, error: store.queuedActionError.flatMap { $0.queuedId == q.id ? $0.message : nil },
+                                      sendingNow: store.sendingQueuedNowId == q.id, canSendNow: store.isStreaming,
+                                      onEdit: { Task { await store.editQueued() } },
+                                      onMode: { mode in Task { await store.setQueueDispatchMode(mode) } },
+                                      onSendNow: { Task { await store.sendQueuedNow() } })
+                }
+                let slash = pickedSlash == store.draft.text ? [] : SlashCommands.suggestions(store.draft.text, skills: store.skills, plugins: store.pluginCommands)
+                if !slash.isEmpty {
+                    SlashMenu(suggestions: slash) { s in
+                        pickedSlash = s.replacement
+                        store.draft.setText(s.replacement)
+                    }
+                }
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     // Each agent has its own saved model and thinking, as Implement applies them.
@@ -437,7 +484,12 @@ struct ChatView: View {
                     isStreaming: store.isStreaming,
                     contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
                     ready: canDispatch(store),
+                    attachments: store.draft.visibleAttachments,
+                    processingAttachments: store.processingAttachments,
+                    onPick: { files in Task { await store.attachFiles(files) } },
+                    onRemoveAttachment: { store.draft.removeAttachment($0) },
                     onSend: { send(store) },
+                    onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } }
                 )
             }
@@ -488,13 +540,41 @@ struct ChatView: View {
         }
     }
 
-    private func send(_ store: ChatStore) {
-        // The draft takes the text as typed and trims what it sends, as the web composer does:
-        // a trimmed take would not match the composer text the backend removes it from.
-        let text = store.draft.text
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, modelReady(store) else { return }
-        // The draft takes the text out of the composer and puts it back if it was not sent.
-        Task { try? await store.send(text, model: modelId, agentId: agent, thinking: thinking) }
+    /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
+    /// a message (the draft takes it out of the composer and puts it back if it was not sent).
+    /// The draft takes the text as typed and trims what it sends, as the web composer does: a
+    /// trimmed take would not match the composer text the backend removes it from.
+    private func send(_ store: ChatStore, dispatch: QueuedMessage.DispatchMode = .toolEnd) {
+        let typed = store.draft.text
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = store.draft.visibleAttachments
+        guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0, modelReady(store) else { return }
+        let options = sendOptions
+        switch SlashCommands.parse(text, skills: store.skills) {
+        case nil:
+            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: thinking, dispatch: dispatch) }
+        case .clear(let soft)?:
+            if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
+                store.report("This command cannot include staged files. Remove them or send a normal message.")
+            } else if soft {
+                Task { await store.clear(soft: true, typed: typed) }
+            } else {
+                confirmingClear = typed
+            }
+        case .compact(let maxTokens, let model, let continueMessage)?:
+            Task {
+                await store.compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage, typed: typed,
+                                    attachments: attachments, options: options, dispatch: dispatch)
+            }
+        case .skill(let skill, let message, let arguments)?:
+            let metadata = SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments)
+            Task {
+                try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
+                                      thinking: thinking, dispatch: dispatch)
+            }
+        case .unavailable(let reason)?, .invalid(let reason)?:
+            store.report(reason)
+        }
     }
 
     // MARK: - Toolbar

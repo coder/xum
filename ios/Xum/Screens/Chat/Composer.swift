@@ -1,4 +1,7 @@
+import PhotosUI
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// Glass composer above the tab bar, shared by Chat and NewChat.
 struct Composer: View {
@@ -11,18 +14,31 @@ struct Composer: View {
     var contextFraction: Double?
     /// False while the chat cannot take a send yet (transcript or models still loading).
     var ready = true
+    var attachments: [DraftAttachment] = []
+    var processingAttachments = 0
+    /// Nil leaves the paperclip off.
+    var onPick: (([PickedFile]) -> Void)?
+    var onRemoveAttachment: (String) -> Void = { _ in }
     var onSend: () -> Void
+    /// The web's long-press choice on Send: queue for after the turn instead of after the step.
+    var onSendAfterTurn: (() -> Void)?
     var onStop: () -> Void
 
     @FocusState private var focused: Bool
     @State private var showPicker = false
+    @State private var showPhotos = false
+    @State private var showFiles = false
+    @State private var photoItems: [PhotosPickerItem] = []
 
     private var canSend: Bool {
-        ready && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ready && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) && processingAttachments == 0
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if !attachments.isEmpty || processingAttachments > 0 {
+                ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
+            }
             TextField(placeholder, text: $text, axis: .vertical)
                 .textStyle(.body)
                 .foregroundStyle(XumColor.contentPrimary)
@@ -46,6 +62,45 @@ struct Composer: View {
             PickersPopover(agent: $agent, modelId: $modelId, thinking: $thinking)
                 .presentationCompactAdaptation(.popover)
                 .presentationBackground(XumColor.surfacePrimary)
+        }
+        .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            Task { onPick?(await Self.load(items)) }
+        }
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            onPick?(urls.compactMap(Self.read))
+        }
+    }
+
+    private static func load(_ items: [PhotosPickerItem]) async -> [PickedFile] {
+        var out: [PickedFile] = []
+        for (i, item) in items.enumerated() {
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let type = item.supportedContentTypes.first { $0.conforms(to: .image) }
+            out.append(PickedFile(data: data, filename: "image-\(i + 1).\(type?.preferredFilenameExtension ?? "jpg")",
+                                  mediaType: type?.preferredMIMEType))
+        }
+        return out
+    }
+
+    private static func read(_ url: URL) -> PickedFile? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return PickedFile(data: data, filename: url.lastPathComponent, mediaType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType)
+    }
+
+    private func pasteImage() {
+        let board = UIPasteboard.general
+        if let png = board.data(forPasteboardType: UTType.png.identifier) {
+            onPick?([PickedFile(data: png, filename: "image.png", mediaType: "image/png")])
+        } else if let jpeg = board.data(forPasteboardType: UTType.jpeg.identifier) {
+            onPick?([PickedFile(data: jpeg, filename: "image.jpg", mediaType: "image/jpeg")])
+        } else if let png = board.image?.pngData() {
+            onPick?([PickedFile(data: png, filename: "image.png", mediaType: "image/png")])
         }
     }
 
@@ -88,13 +143,18 @@ struct Composer: View {
     }
 
     private var attachButton: some View {
-        Button { } label: {
+        Menu {
+            Button { showPhotos = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
+            Button { showFiles = true } label: { Label("Files", systemImage: "folder") }
+            if UIPasteboard.general.hasImages {
+                Button(action: pasteImage) { Label("Paste Image", systemImage: "doc.on.clipboard") }
+            }
+        } label: {
             Image(systemName: "paperclip")
                 .composerRoundButton()
         }
-        .buttonStyle(.plain)
-        .disabled(true)
-        .opacity(0.5)
+        .disabled(onPick == nil)
+        .opacity(onPick == nil ? 0.5 : 1)
         .accessibilityLabel("Attach")
     }
 
@@ -116,6 +176,12 @@ struct Composer: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend ? 1 : 0.32)
+            .contextMenu {
+                if canSend, let onSendAfterTurn {
+                    Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)
+                    Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
+                }
+            }
             .accessibilityLabel("Send")
         }
     }
