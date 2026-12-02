@@ -13,9 +13,10 @@ struct ListToolbar: ToolbarContent {
                 Button {
                     model.sheet = .newChat(projectPath: nil)
                 } label: {
-                    Image(systemName: "plus")
+                    // A Label, not a bare Image: if the bar ever overflows, the system menu shows
+                    // this title and icon instead of an untitled row.
+                    Label("New chat", systemImage: "plus")
                 }
-                .accessibilityLabel("New chat")
                 .disabled(model.list == nil || model.currentOffline)
             }
         }
