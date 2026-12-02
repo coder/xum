@@ -435,9 +435,13 @@ final class WorkspaceListStore {
         var last: Attention??
         do {
             for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]]) {
+                let type = ev["type"]?.string ?? ""
+                // A watcher reads only what the chat waits for, never the streamed text, and
+                // appending every delta of a few background chats cost the main thread.
+                guard type != "stream-delta", type != "reasoning-delta" else { continue }
                 store.apply(ev)
                 // Text and tool deltas never change what the chat waits for.
-                guard store.caughtUp, !(ev["type"]?.string ?? "").hasSuffix("-delta") else { continue }
+                guard store.caughtUp, !type.hasSuffix("-delta") else { continue }
                 let now = Self.observation(store)
                 // Errors and plans are decided when the turn ends; mid-turn only waits count.
                 let waiting = now.attention?.isWaiting == true ? now.attention : nil
