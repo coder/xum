@@ -80,7 +80,6 @@ final class NearbyServers {
     private func resolve(_ name: String, _ endpoint: NWEndpoint) {
         guard resolvers[name] == nil else { return }
         let params = NWParameters.tcp
-        if let ip = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
         let c = NWConnection(to: endpoint, using: params)
         resolvers[name] = c
         c.stateUpdateHandler = { [weak self, weak c] state in

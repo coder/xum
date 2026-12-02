@@ -11,6 +11,8 @@ struct ServerDetailView: View {
     @State private var confirmSignOut = false
     @State private var signOutNote: String?
     @State private var sessionCount: Int?
+    /// GitHub sign-in turned on after the server was added with a token (docs/01 §10).
+    @State private var offersGitHub = false
 
     var body: some View {
         if let server = model.servers.server(serverID) {
@@ -177,7 +179,7 @@ struct ServerDetailView: View {
                         Button("Replace") { model.push(.token(target), in: stack) }.buttonStyle(.borderless)
                     }
                 }
-                if model.servers.offersGitHub[serverID] == true, let target {
+                if offersGitHub || model.servers.offersGitHub[serverID] == true, let target {
                     Button { model.push(.github(target), in: stack) } label: { Label("Switch to GitHub", systemImage: "person.badge.key") }
                 }
             case .none:
@@ -204,6 +206,9 @@ struct ServerDetailView: View {
         if let urls = try? await client.call("server/getApiServerStatus")["networkBaseUrls"]?.array {
             let reported = urls.compactMap { $0.string.flatMap(URL.init(string:)).flatMap { ServerAddress.parse($0.absoluteString) } }
             model.servers.addReported(reported, to: serverID)
+        }
+        if server.credentialKind == .token {
+            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: APIClient.liveTransport) == true
         }
         // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
         if server.credentialKind == .githubSession, let sessions = try? await client.call("serverAuth/listSessions").array {
