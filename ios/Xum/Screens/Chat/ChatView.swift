@@ -942,11 +942,8 @@ struct ChatView: View {
                 .accessibilityLabel("Workspace info")
                 Menu {
                     if let workspace {
-                        WorkspaceActionItems(workspace: workspace, groups: WorkspaceAction.topBarGroups(workspace))
+                        WorkspaceActionItems(workspace: workspace, surface: .chat)
                         Divider()
-                    }
-                    Button("Copy workspace name") {
-                        UIPasteboard.general.string = workspace?.displayName ?? workspaceId
                     }
                     Button("Refresh") {
                         store?.stop()
