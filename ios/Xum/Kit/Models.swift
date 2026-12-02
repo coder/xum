@@ -321,7 +321,10 @@ enum ModelName {
 
     /// Input token limit for the context ring, from `max_input_tokens` in
     /// src/common/utils/tokens/models-extra.ts; other models fall back to 200K.
-    static func contextWindow(_ id: String?) -> Int {
+    static func contextWindow(_ id: String?) -> Int { knownContextWindow(id) ?? 200_000 }
+
+    /// The window of a built-in model; nil for one the table does not know.
+    static func knownContextWindow(_ id: String?) -> Int? {
         let model = id?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
         // Every built-in (knownModels.test.ts checks these against models-extra.ts).
         let known: [String: Int] = [
@@ -333,7 +336,7 @@ enum ModelName {
             "deepseek-v4-flash": 1_000_000, "kimi-k3": 1_048_576, "muse-wonder-1.0": 1_048_576,
             "glm-5.3-flash": 1_048_576,
         ]
-        return known[model] ?? 200_000
+        return known[model]
     }
 
     private static func splitParts(_ s: String, separator: Character = "-") -> [String] {
