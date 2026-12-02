@@ -60,7 +60,7 @@ final class WorkspaceListStore {
     var waitingCount: Int { visibleWorkspaces.filter { attention[$0.id]?.isWaiting == true }.count }
     var stoppedCount: Int { visibleWorkspaces.filter { if case .error? = attention[$0.id] { true } else { false } }.count }
     /// The Inbox badge: Waiting on you plus Stopped.
-    var inboxBadgeCount: Int { waitingCount + stoppedCount }
+    var inboxBadgeCount: Int { let i = inbox; return i.waiting.count + i.stopped.count }
 
     /// The project config each `projects/list` pair carries, by path.
     private(set) var projectConfigs: [String: JSONValue] = [:]
@@ -68,9 +68,11 @@ final class WorkspaceListStore {
 
     /// Top-level user projects: the ones a new workspace can start in (ProjectContext.tsx filters
     /// system projects; sub-projects share their parent's checkout).
-    var creatableProjects: [Project] {
+    var creatableProjects: [Project] { Self.creatable(projects, configs: projectConfigs) }
+
+    static func creatable(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
         projects.filter { p in
-            let c = projectConfigs[p.path]
+            let c = configs[p.path]
             return c?["projectKind"]?.string != "system" && c?["parentProjectPath"]?.string == nil && p.path != "_scratch"
         }
     }
@@ -487,8 +489,13 @@ final class WorkspaceListStore {
     }
 
     var inbox: InboxSections {
+        Self.inboxSections(visibleWorkspaces, attention: attention, activity: activity, isUnread: isUnread)
+    }
+
+    static func inboxSections(_ visible: [Workspace], attention: [String: Attention], activity: [String: WorkspaceActivity],
+                              isUnread: (String) -> Bool) -> InboxSections {
         var out = InboxSections()
-        for w in Self.sortByRecency(visibleWorkspaces, activity) {
+        for w in sortByRecency(visible, activity) {
             switch attention[w.id] {
             case .error?: out.stopped.append(w)
             case let a? where a.isWaiting: out.waiting.append(w)
