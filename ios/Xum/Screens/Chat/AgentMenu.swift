@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Names and dot colors of agents when the server's list does not say (or has not loaded).
 enum AgentOption {
@@ -27,6 +28,17 @@ struct AgentMenu<Label: View>: View {
     @Binding var agent: String
     let agents: [AgentDescriptor]?
     @ViewBuilder var label: Label
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// A system menu draws its icons as templates in the label color, dropping any
+    /// `foregroundStyle`; a dot baked with its color and drawn as original keeps it.
+    static func dot(_ color: Color, scheme: ColorScheme) -> UIImage {
+        let traits = UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light)
+        let tint = UIColor(color).resolvedColor(with: traits)
+        let config = UIImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        let image = UIImage(systemName: "circle.fill", withConfiguration: config) ?? UIImage()
+        return image.withTintColor(tint, renderingMode: .alwaysOriginal)
+    }
 
     var body: some View {
         let sections = AgentDescriptor.menuSections(agents)
@@ -53,8 +65,7 @@ struct AgentMenu<Label: View>: View {
             Text(a.name)
             if !subtitle.isEmpty { Text(subtitle) }
         } icon: {
-            Image(systemName: "circle.fill")
-                .foregroundStyle(AgentOption.color(a.id, descriptor: a))
+            Image(uiImage: Self.dot(AgentOption.color(a.id, descriptor: a), scheme: colorScheme))
         }
         .tag(a.id)
     }
