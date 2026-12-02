@@ -73,7 +73,7 @@ struct CompactRootView: View {
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
                 NavigationStack { InboxView() }
             }
-            .badge(model.list?.inboxBadgeCount ?? 0)
+            .badge(model.list?.summary.badge ?? 0)
             Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
                 NavigationStack { SettingsView() }
             }
@@ -168,7 +168,7 @@ struct SidebarTabs: View {
                     .frame(maxWidth: selected ? .infinity : 52, minHeight: 40)
                     .background(selected ? XumColor.surfaceTertiary : .clear, in: Capsule())
                     .overlay(alignment: .topTrailing) {
-                        if tab == .inbox, let n = model.list?.inboxBadgeCount, n > 0 {
+                        if tab == .inbox, let n = model.list?.summary.badge, n > 0 {
                             Text("\(n)").font(.geist(11, weight: .semibold)).foregroundStyle(XumColor.contentInvert)
                                 .frame(minWidth: 17, minHeight: 17).background(XumColor.surfaceInvertPrimary, in: Capsule())
                                 .offset(x: -6, y: 2)
@@ -178,7 +178,7 @@ struct SidebarTabs: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(label)
-                .accessibilityValue(tab == .inbox && (model.list?.inboxBadgeCount ?? 0) > 0 ? "\(model.list?.inboxBadgeCount ?? 0) need you" : "")
+                .accessibilityValue(tab == .inbox && (model.list?.summary.badge ?? 0) > 0 ? "\(model.list?.summary.badge ?? 0) need you" : "")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }

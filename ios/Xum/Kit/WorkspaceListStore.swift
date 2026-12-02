@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-struct WorkspaceSection: Identifiable {
+struct WorkspaceSection: Identifiable, Equatable {
     let id: String
     let title: String
     let projectPath: String?
@@ -11,13 +11,31 @@ struct WorkspaceSection: Identifiable {
 /// Workspaces, projects and live activity for the current server.
 @Observable
 final class WorkspaceListStore {
-    private(set) var projects: [Project] = []
-    private(set) var workspaces: [Workspace] = []
-    private(set) var activity: [String: WorkspaceActivity] = [:]
-    private(set) var attention: [String: Attention] = [:]
+    private(set) var projects: [Project] = [] { didSet { syncRows() } }
+    private(set) var workspaces: [Workspace] = [] { didSet { syncRows() } }
+    private(set) var activity: [String: WorkspaceActivity] = [:] { didSet { rowsChanged() } }
+    private(set) var attention: [String: Attention] = [:] { didSet { rowsChanged() } }
     /// `+N −N` against the trunk, computed client side like the web GitStatusStore.
-    private(set) var diffStats: [String: (added: Int, removed: Int)] = [:]
-    private(set) var loaded = false
+    private(set) var diffStats: [String: (added: Int, removed: Int)] = [:] { didSet { rowsChanged() } }
+    private(set) var loaded = false { didSet { syncRows() } }
+
+    /// What the Workspaces list and its badges show, kept apart from the live dictionaries:
+    /// any write to `activity` invalidated every view that read it, so each activity event
+    /// (several a second with a few chats running) re-rendered the whole list, its filter,
+    /// the sidebar tabs and the root view. These change only when what they show changes,
+    /// and each row reads its own `WorkspaceRowState`.
+    private(set) var listSections: [WorkspaceSection] = []
+    private(set) var summary = ListSummary()
+    struct ListSummary: Equatable {
+        var running = 0
+        var waiting = 0
+        var badge = 0
+    }
+    @ObservationIgnored private var rowStates: [String: WorkspaceRowState] = [:]
+    @ObservationIgnored private var rowSync: Task<Void, Never>?
+    /// Live changes reach the list at most this often; changes to the rows themselves (a
+    /// refresh, a pin, a rename) apply at once.
+    static let rowSyncInterval: Duration = .milliseconds(100)
     var error: String?
 
     private(set) var client: APIClient
@@ -529,6 +547,7 @@ final class WorkspaceListStore {
 
     private func setLastRead(_ id: String, _ ms: Double) {
         lastRead[id] = ms
+        rowsChanged()
         defaults.set(lastRead, forKey: readKey)
     }
 
@@ -571,8 +590,63 @@ final class WorkspaceListStore {
     }
 
     /// Adds a workspace the server just made (a fork) before its metadata event arrives.
+    /// The row's live state, filled from the store now and kept current by `syncRows`.
+    func rowState(_ id: String) -> WorkspaceRowState {
+        if let state = rowStates[id] { return state }
+        let state = WorkspaceRowState()
+        fill(state, id)
+        rowStates[id] = state
+        return state
+    }
+
+    private func rowsChanged() {
+        guard rowSync == nil else { return }
+        rowSync = Task { [weak self] in
+            try? await Task.sleep(for: Self.rowSyncInterval)
+            guard !Task.isCancelled else { return }
+            self?.syncRows()
+        }
+    }
+
+    /// Brings the list's sections, counts and row states up to date, writing only what differs.
+    func syncRows() {
+        rowSync?.cancel()
+        rowSync = nil
+        let sections = sections
+        if sections != listSections { listSections = sections }
+        let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
+        if s != summary { summary = s }
+        let ids = Set(workspaces.map(\.id))
+        rowStates = rowStates.filter { ids.contains($0.key) }
+        for (id, state) in rowStates { fill(state, id) }
+    }
+
+    private func fill(_ state: WorkspaceRowState, _ id: String) {
+        state.update(activity: activity[id], attention: attention[id], diff: diffStats[id],
+                     unread: isUnread(id), subAgents: activeSubAgentCount(id))
+    }
+
     func upsert(_ w: Workspace) {
         if let i = workspaces.firstIndex(where: { $0.id == w.id }) { workspaces[i] = w } else { workspaces.append(w) }
         addProject(of: w)
+    }
+}
+
+/// One Workspaces row's live part (see `WorkspaceListStore.listSections`).
+@Observable
+final class WorkspaceRowState {
+    private(set) var activity: WorkspaceActivity?
+    private(set) var attention: Attention?
+    private(set) var diff: (added: Int, removed: Int)?
+    private(set) var unread = false
+    private(set) var subAgents = 0
+
+    fileprivate func update(activity: WorkspaceActivity?, attention: Attention?, diff: (added: Int, removed: Int)?,
+                            unread: Bool, subAgents: Int) {
+        if self.activity != activity { self.activity = activity }
+        if self.attention != attention { self.attention = attention }
+        if self.diff?.added != diff?.added || self.diff?.removed != diff?.removed { self.diff = diff }
+        if self.unread != unread { self.unread = unread }
+        if self.subAgents != subAgents { self.subAgents = subAgents }
     }
 }

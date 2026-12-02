@@ -12,7 +12,7 @@ struct WorkspacesView: View {
         Group {
             if let list = model.list {
                 if list.loaded {
-                    if list.sections.isEmpty { emptyView } else { listView(list) }
+                    if list.listSections.isEmpty { emptyView } else { listView(list) }
                 } else if let server = unauthorizedServer {
                     EmptyStateView(
                         "Sign in to \(server.name)",
@@ -107,7 +107,9 @@ struct WorkspacesView: View {
             }
             ForEach(sections) { section in
                 Section {
-                    ForEach(section.items) { w in row(w, list: list).opacity(offline == nil ? 1 : 0.5) }
+                    ForEach(section.items) { w in
+                        WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil)
+                    }
                 } header: {
                     sectionHeader(section, first: section.id == sections.first?.id)
                 }
@@ -175,8 +177,8 @@ struct WorkspacesView: View {
     private func filterPicker(_ list: WorkspaceListStore, short: Bool) -> some View {
         Picker("Filter", selection: $filter) {
             ForEach(WorkspaceFilter.allCases, id: \.self) { f in
-                let full = f.label(running: list.runningCount, waiting: list.waitingCount)
-                Text(short ? f.shortLabel(running: list.runningCount, waiting: list.waitingCount) : full)
+                let full = f.label(running: list.summary.running, waiting: list.summary.waiting)
+                Text(short ? f.shortLabel(running: list.summary.running, waiting: list.summary.waiting) : full)
                     .accessibilityLabel(full)
                     .tag(f)
             }
@@ -185,34 +187,47 @@ struct WorkspacesView: View {
         .accessibilityLabel("Filter")
     }
 
-    private func row(_ w: Workspace, list: WorkspaceListStore) -> some View {
+    /// "All" reads no live dictionary, so an activity event does not re-render the list.
+    private func filteredSections(_ list: WorkspaceListStore) -> [WorkspaceSection] {
+        guard filter != .all else { return list.listSections }
+        return list.listSections.compactMap { section in
+            let items = section.items.filter { filter.matches($0, activity: list.activity, attention: list.attention) }
+            guard !items.isEmpty else { return nil }
+            return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
+        }
+    }
+}
+
+/// A list row that observes only its own `WorkspaceRowState`.
+private struct WorkspaceListRow: View {
+    @Environment(AppModel.self) private var model
+    let workspace: Workspace
+    let state: WorkspaceRowState
+    let sidebar: Bool
+    let dimmed: Bool
+
+    var body: some View {
+        let w = workspace
         let selected = sidebar && model.shownWorkspaceId == w.id
-        let unread = !selected && list.isUnread(w.id)
+        let unread = !selected && state.unread
         let rowView = WorkspaceRow(
             workspace: w,
-            activity: list.activity[w.id],
-            attention: list.attention[w.id],
+            activity: state.activity,
+            attention: state.attention,
             selected: selected,
-            diff: list.diffStats[w.id],
-            subAgents: list.activeSubAgentCount(w.id),
+            diff: state.diff,
+            subAgents: state.subAgents,
             sidebar: sidebar,
             unread: unread
         )
-        return Button { model.open(w.id) } label: { rowView }
+        Button { model.open(w.id) } label: { rowView }
             .accessibilityLabel(rowView.accessibilityText)
             .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: w.isScratch ? 52 : 62))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
                 WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread))
             }
-    }
-
-    private func filteredSections(_ list: WorkspaceListStore) -> [WorkspaceSection] {
-        list.sections.compactMap { section in
-            let items = section.items.filter { filter.matches($0, activity: list.activity, attention: list.attention) }
-            guard !items.isEmpty else { return nil }
-            return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
-        }
+            .opacity(dimmed ? 0.5 : 1)
     }
 }
 
