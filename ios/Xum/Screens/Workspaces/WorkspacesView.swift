@@ -34,7 +34,6 @@ struct WorkspacesView: View {
                 EmptyStateView("No server", systemImage: "server.rack")
             }
         }
-        .serverOfflineState()
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
         .navigationBarTitleDisplayMode(.large)
@@ -43,19 +42,22 @@ struct WorkspacesView: View {
 
     /// The current server answered 401: its token or session is missing or no longer valid.
     private var unauthorizedServer: ServerRecord? {
-        model.servers.current.flatMap { model.servers.reachability[$0.id] == .unauthorized ? $0 : nil }
+        model.servers.current.flatMap { model.servers.currentStatus?.signInReason != nil ? $0 : nil }
     }
 
     private var emptyView: some View {
         EmptyStateView("No workspaces", systemImage: "square.stack.3d.up", description: "Start a new chat to create one.") {
             Button("New Chat") { model.sheet = .newChat(projectPath: nil) }
                 .primaryActionStyle(controlSize: .large)
+                .disabled(model.currentOffline)
         }
     }
 
     /// Cards above the rows: sign-in needed, a failed refresh, and the Offline card.
     @ViewBuilder private func statusBanner(_ list: WorkspaceListStore) -> some View {
-        if let server = unauthorizedServer {
+        if let offline {
+            OfflineCard(server: offline.server, since: offline.since, plainHTTPOnly: offline.plainHTTPOnly)
+        } else if let server = unauthorizedServer {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "key")
                     .foregroundStyle(XumColor.warning)
@@ -83,7 +85,15 @@ struct WorkspacesView: View {
         }
     }
 
-    private var hasBanner: Bool { unauthorizedServer != nil || model.list?.error != nil }
+    private var hasBanner: Bool { offline != nil || unauthorizedServer != nil || model.list?.error != nil }
+
+    /// S5 (docs/01 §7.7): the current server went Offline with the list loaded. The rows stay,
+    /// dimmed, under the Offline card; the navigation title and the filter keep full contrast.
+    private var offline: (server: ServerRecord, since: Date, plainHTTPOnly: URL?)? {
+        guard model.list?.loaded == true, let server = model.servers.current,
+              case .offline(let since, let plain)? = model.servers.currentStatus else { return nil }
+        return (server, since, plain)
+    }
 
     private func listView(_ list: WorkspaceListStore) -> some View {
         let sections = filteredSections(list)
@@ -97,9 +107,9 @@ struct WorkspacesView: View {
             }
             ForEach(sections) { section in
                 Section {
-                    ForEach(section.items) { w in row(w, list: list) }
+                    ForEach(section.items) { w in row(w, list: list).opacity(offline == nil ? 1 : 0.5) }
                 } header: {
-                    SectionLabel("\(section.title) · \(section.items.count)")
+                    sectionHeader(section, first: section.id == sections.first?.id)
                 }
             }
             if filter == .all {
@@ -117,9 +127,11 @@ struct WorkspacesView: View {
                         .contentShape(Rectangle())
                     }
                     .surfaceListRow(minHeight: 48)
+                    .opacity(offline == nil ? 1 : 0.5)
                 }
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: offline == nil)
         .modifier(SidebarAwareListStyle(sidebar: sidebar))
         .scrollContentBackground(.hidden)
         // The filter is a bar under the navigation bar: it stays while rows scroll under it, and
@@ -135,6 +147,19 @@ struct WorkspacesView: View {
             }
         }
         .refreshable { await list.refresh() }
+    }
+
+    /// The first header ends "As of <relative>" while offline: the rows are what the server last sent.
+    @ViewBuilder private func sectionHeader(_ section: WorkspaceSection, first: Bool) -> some View {
+        let base = "\(section.title) · \(section.items.count)"
+        if first, let offline {
+            // Ticks with the Offline card's "Last answered" line so the two never disagree.
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                SectionLabel("\(base) · As of \(RelativeTime.ago(offline.server.lastConnectedAt ?? offline.since, now: context.date))")
+            }
+        } else {
+            SectionLabel(base)
+        }
     }
 
     private func filterBar(_ list: WorkspaceListStore) -> some View {

@@ -21,7 +21,7 @@ struct InboxView: View {
     }
 
     private var offlineServer: String? {
-        guard let s = model.servers.current, case .offline? = model.servers.reachability[s.id] else { return nil }
+        guard let s = model.servers.current, model.currentOffline else { return nil }
         return s.name
     }
 

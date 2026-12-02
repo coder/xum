@@ -92,7 +92,7 @@ struct SettingsView: View {
     }
 
     private var needSignInCount: Int {
-        model.servers.servers.filter { model.servers.reachability[$0.id] == .unauthorized }.count
+        model.servers.servers.filter { model.servers.status[$0.id]?.signInReason != nil }.count
     }
 
     /// "4 saved · 1 needs sign-in".

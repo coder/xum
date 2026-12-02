@@ -16,7 +16,7 @@ struct ListToolbar: ToolbarContent {
                     Image(systemName: "plus")
                 }
                 .accessibilityLabel("New chat")
-                .disabled(model.list == nil)
+                .disabled(model.list == nil || model.currentOffline)
             }
         }
     }
