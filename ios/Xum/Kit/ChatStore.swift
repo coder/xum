@@ -799,21 +799,23 @@ final class ChatStore {
 
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
-                 attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd) async {
+                 attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
+                 keepDraft: Bool = false) async {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"])
-        draft.setText("")
+        // The info panel's Compact is not typed: the composer's own text stays.
+        if !keepDraft { draft.setText("") }
         do {
             _ = try await call("workspace/sendMessage", body)
-            draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } })
+            if !keepDraft { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
             notice(continueMessage != nil ? "Compaction started. Will continue automatically after completion."
                                           : "Compaction started. AI will summarize the conversation.")
         } catch {
-            draft.restore(typed)
+            if !keepDraft { draft.restore(typed) }
             lastError = error.localizedDescription
         }
     }
