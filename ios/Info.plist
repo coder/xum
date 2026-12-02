@@ -10,10 +10,11 @@
 	<string>Scan a pairing code from a screenshot.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- Xum servers are usually plain HTTP on a LAN or tailnet address. -->
+		<!-- Xum servers are usually plain HTTP on a LAN or tailnet address. The app asks for
+		     consent per address before it sends a sign-in over plain HTTP (ServerAddress).
+		     Do not add NSAllowsLocalNetworking: with it iOS ignores NSAllowsArbitraryLoads, and a
+		     Tailscale 100.64.0.0/10 address is not local, so ATS blocked it. -->
 		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSBonjourServices</key>
