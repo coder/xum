@@ -12,7 +12,9 @@ enum UATLaunch {
             for s in servers.servers { servers.forget(s.id) }
         }
         let token = environment["XUM_UAT_TOKEN"].flatMap { $0.isEmpty ? nil : ServerCredential.token($0) }
-        servers.add(baseURL: url, name: environment["XUM_UAT_SERVER_NAME"] ?? "UAT mock", version: nil, credential: token)
+        // The mock serves plain HTTP; the test run stands in for the user's consent.
+        _ = try? servers.save(address: ServerAddress(url: url, allowsPlainHTTP: url.scheme == "http"),
+                              name: environment["XUM_UAT_SERVER_NAME"] ?? "UAT mock", version: nil, credential: token)
     }
 }
 #endif
