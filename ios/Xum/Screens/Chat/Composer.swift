@@ -25,6 +25,9 @@ struct Composer: View {
     var onStop: () -> Void
     /// Each change focuses the field (the plan card's Revise).
     var focusRequest = 0
+    /// A sheet covers the composer. Its focus must end with the sheet's arrival: SwiftUI keeps
+    /// it otherwise, and the keyboard comes back over the sheet when a menu there opens.
+    var covered = false
 
     @FocusState private var focused: Bool
     @State private var showPicker = false
@@ -61,6 +64,7 @@ struct Composer: View {
         .padding(.init(top: 12, leading: 16, bottom: 8, trailing: 10))
         .glassRect(26)
         .onChange(of: focusRequest) { focused = true }
+        .onChange(of: covered) { if covered { focused = false } }
         .popover(isPresented: $showPicker, arrowEdge: .bottom) {
             PickersPopover(agent: $agent, modelId: $modelId, thinking: $thinking)
                 .presentationCompactAdaptation(.popover)

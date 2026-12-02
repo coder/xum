@@ -567,7 +567,8 @@ struct ChatView: View {
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
-                    focusRequest: composerFocus
+                    focusRequest: composerFocus,
+                    covered: sizeClass != .regular && (showInfo || selectedTool != nil)
                 )
             }
         }
