@@ -261,6 +261,8 @@ struct PlanSummary: Equatable {
                 heading = String(t.dropFirst(2)).trimmingCharacters(in: .whitespaces)
                 continue
             }
+            // The steps are the plan's first list: a later section's list is notes, not steps.
+            if t.hasPrefix("#"), !steps.isEmpty { break }
             // Top-level list items only: nested ones are details of a step.
             guard raw.first.map({ !$0.isWhitespace }) ?? false else { continue }
             if let m = t.firstMatch(of: /^[0-9]+[.)]\s+(.*)$/) {
