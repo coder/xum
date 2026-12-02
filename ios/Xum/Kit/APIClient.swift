@@ -170,12 +170,15 @@ struct APIClient: Sendable {
     /// stream or the consuming task is cancelled.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
+        let session = Self.streamSession
         let onUnauthorized = onUnauthorized
         let onTransportFailure = onTransportFailure
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            // Off the main actor: with several chats streaming, reading and decoding every SSE
+            // line there competed with rendering.
+            let task = Task.detached {
                 do {
-                    let (bytes, response) = try await Self.streamSession.bytes(for: req)
+                    let (bytes, response) = try await session.bytes(for: req)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                     if code == 401 {
                         await onUnauthorized?()
