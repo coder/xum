@@ -46,6 +46,16 @@ struct ChatStoreToolTests {
         #expect(s.messages.first?.tools.first?.startedAt == Date(timeIntervalSince1970: 6))
     }
 
+    @Test func abortInterruptsRunningToolsAndKeepsFinishedOnes() {
+        let s = store()
+        s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])
+        s.apply(["type": "tool-call-start", "messageId": "m", "toolCallId": "a", "toolName": "bash", "args": [:], "timestamp": 1000])
+        s.apply(["type": "tool-call-end", "messageId": "m", "toolCallId": "a", "toolName": "bash", "result": ["success": true], "timestamp": 2000])
+        s.apply(["type": "tool-call-start", "messageId": "m", "toolCallId": "b", "toolName": "bash", "args": [:], "timestamp": 3000])
+        s.apply(["type": "stream-abort", "messageId": "m"])
+        #expect(s.messages.first?.tools.map(\.state) == [.done, .interrupted])
+    }
+
     private func question(_ id: String, byMessage: Bool) -> JSONValue {
         var p: [String: JSONValue] = ["type": "dynamic-tool", "toolCallId": .string(id), "toolName": "ask_user_question",
                                       "input": ["questions": [["question": "Pick", "options": [["label": "A"]]]]]]

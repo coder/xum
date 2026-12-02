@@ -192,6 +192,9 @@ struct ToolRow: View {
         case .failed:
             Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.destructive)
                 .accessibilityLabel("Failed")
+        case .interrupted:
+            Image(systemName: "stop.circle").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.warning)
+                .accessibilityLabel("Interrupted")
         }
     }
 }

@@ -1,7 +1,8 @@
 import Foundation
 import Observation
 
-enum ToolState: Hashable, Sendable { case running, done, failed }
+/// `interrupted`: cut short by Stop or a stream abort, not a tool failure (docs/02 §3.2).
+enum ToolState: Hashable, Sendable { case running, done, failed, interrupted }
 
 struct ToolCall: Identifiable, Hashable, Sendable {
     var id: String
@@ -518,7 +519,7 @@ final class ChatStore {
             mutate(ev["messageId"]?.string) { m in
                 m.isStreaming = false
                 m.parts = m.parts.map { p in
-                    if case .tool(var t) = p, t.state == .running { t.state = .failed; t.endedAt = Date(); return .tool(t) }
+                    if case .tool(var t) = p, t.state == .running { t.state = .interrupted; t.endedAt = Date(); return .tool(t) }
                     return p
                 }
             }
