@@ -307,7 +307,8 @@ struct ImageViewer: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 40, height: 40)
-                    .glassEffect(.regular, in: Circle())
+                    // Tinted dark so the white mark reads over a light image too.
+                    .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
             }
             .padding(16)
             .accessibilityLabel("Close")
