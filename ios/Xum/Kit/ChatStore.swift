@@ -398,7 +398,7 @@ final class ChatStore {
     }
 
     /// A new replay starts: the transcript on screen stays until it reaches `caught-up`.
-    private func beginReplay() {
+    func beginReplay() {
         if caughtUp {
             heldTranscript = rows
             heldAnsweredQuestionIds = answeredQuestionIds
@@ -1086,7 +1086,7 @@ final class ChatStore {
         retryError = nil
         await draft.abortRetries()
         do {
-            try await client.call("workspace/interruptStream", [
+            _ = try await call("workspace/interruptStream", [
                 "workspaceId": .string(workspaceId),
                 "options": ["disableAutoRetry": true, "retireBashMonitorAttention": true],
             ])
@@ -1102,10 +1102,10 @@ final class ChatStore {
         retrying = true
         retryError = nil
         defer { retrying = false }
-                do {
-            let enabled = try await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
+        do {
+            let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
             if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
-            let resumed = try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
             if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
         } catch {
             retryError = error.localizedDescription
@@ -1121,7 +1121,7 @@ final class ChatStore {
         retryError = nil
         defer { retrying = false }
         do {
-            try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            _ = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
         } catch {
             retryError = error.localizedDescription
         }
@@ -1139,7 +1139,7 @@ final class ChatStore {
             "parts": m.text.isEmpty ? [] : [["type": "text", "text": .string(m.text), "state": "done"]],
             "metadata": .object(meta),
         ]
-        try await client.call("workspace/replaceChatHistory", [
+        _ = try await call("workspace/replaceChatHistory", [
             "workspaceId": .string(workspaceId), "summaryMessage": summary, "mode": "append-compaction-boundary",
         ])
     }

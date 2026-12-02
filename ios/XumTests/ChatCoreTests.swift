@@ -1,0 +1,199 @@
+import Foundation
+import Testing
+@testable import Xum
+
+struct ChatActivityTests {
+    @Test func autoRetryEventsBecomeAStatus() {
+        let s = AutoRetryStatus(event: ["type": "auto-retry-scheduled", "attempt": 2, "scheduledAt": 1_000_000, "delayMs": 20_000])
+        #expect(s == .scheduled(attempt: 2, retryAt: Date(timeIntervalSince1970: 1020)))
+        #expect(s?.isActive == true)
+        #expect(AutoRetryStatus(event: ["type": "auto-retry-abandoned", "reason": "user_interrupt"])?.isActive == false)
+        #expect(AutoRetryStatus(event: ["type": "stream-start"]) == nil)
+    }
+
+    @Test func countdownRoundsUpAndEndsAtZero() {
+        let at = Date(timeIntervalSince1970: 100)
+        let s = AutoRetryStatus.scheduled(attempt: 3, retryAt: at)
+        #expect(s.line(now: Date(timeIntervalSince1970: 80.2)).contains("20 s"))
+        #expect(!s.line(now: Date(timeIntervalSince1970: 101)).contains(" s,"))
+    }
+
+    @Test func onlyContextExceededOffersCompact() {
+        #expect(StreamFailure(message: "", type: "context_exceeded").isContextFull)
+        #expect(!StreamFailure(message: "", type: "rate_limit").isContextFull)
+        // Transport failures share one title; an unknown type falls back to the generic one.
+        #expect(StreamFailure(message: "", type: "network").title == StreamFailure(message: "", type: "server_error").title)
+        #expect(StreamFailure(message: "", type: "whatever").title == StreamFailure(message: "", type: "unknown").title)
+    }
+
+    @Test func statusLineIsHiddenWithoutATurn() {
+        var a = ChatActivity()
+        a.isStreamingText = true
+        #expect(a.phrase == nil)
+    }
+
+    @Test func statusLinePrecedence() {
+        var a = ChatActivity(turnActive: true)
+        let starting = a.phrase
+        a.hasOutput = true
+        #expect(a.phrase != starting)
+        a.runningToolName = "bash"
+        #expect(a.phrase == "Running bash")
+        a.workspaceStatusMessage = "Running the tests"
+        #expect(a.phrase == "Running the tests")
+        a.runtimeDetail = "Starting Coder workspace…"
+        #expect(a.phrase == "Starting Coder workspace…")
+        let interrupting = { var b = a; b.interrupting = true; return b.phrase }()
+        a.reconnecting = true
+        a.interrupting = true
+        #expect(a.phrase != interrupting)
+        #expect(a.phrase == ChatActivity(turnActive: true, reconnecting: true).phrase)
+    }
+
+    @Test func allDocksShowWhenThereIsRoom() {
+        let r = ChatDock.visible([.notSent, .todo, .connection], short: false)
+        #expect(r.shown == [.connection, .todo, .notSent])
+        #expect(r.hidden == 0)
+    }
+
+    @Test func shortWindowKeepsTheMostImportantDock() {
+        #expect(ChatDock.visible([.todo, .queued, .notSent], short: true) == ([.notSent], 2))
+        #expect(ChatDock.visible([.todo, .queued], short: true) == ([.queued], 1))
+        #expect(ChatDock.visible([.todo, .connection], short: true) == ([.connection], 1))
+        #expect(ChatDock.visible([.todo], short: true) == ([.todo], 0))
+    }
+
+    @Test func reconnectBackoff() {
+        #expect((1...6).map(ReconnectBackoff.delay(attempt:)) == [1, 2, 4, 8, 15, 15])
+    }
+}
+
+struct AgentAndModelPickerTests {
+    @Test func agentMenuFallsBackToExecAndPlan() {
+        #expect(AgentDescriptor.menuSections(nil).builtIn.map(\.id) == ["exec", "plan"])
+        #expect(AgentDescriptor.menuSections([]).builtIn.map(\.id) == ["exec", "plan"])
+    }
+
+    @Test func agentMenuKeepsSelectableAgentsAndSplitsCustomOnes() {
+        let list: [JSONValue] = [
+            ["id": "exec", "name": "Exec", "scope": "built-in", "uiSelectable": true],
+            ["id": "compact", "name": "Compact", "scope": "built-in", "uiSelectable": false],
+            ["id": "review", "name": "Review", "scope": "project", "uiSelectable": true, "uiColor": "#22c55e"],
+            ["id": "mine", "name": "Mine", "scope": "global", "uiSelectable": true, "uiColor": "var(--color-x)"],
+        ]
+        let agents = list.compactMap(AgentDescriptor.init(json:))
+        let sections = AgentDescriptor.menuSections(agents)
+        #expect(sections.builtIn.map(\.id) == ["exec"])
+        #expect(sections.custom.map(\.id) == ["review", "mine"])
+        #expect(sections.custom.map(\.tag) == ["Project", "Yours"])
+        #expect(agents[2].colorHex == "#22c55e")
+        #expect(agents[3].colorHex == nil)
+    }
+
+    @Test func modelSectionsGroupByProviderAndFilter() {
+        let catalog = ["anthropic:opus", "openai:gpt", "anthropic:sonnet"]
+        let all = ModelCatalog.sections(catalog, display: { $0 })
+        #expect(all.map(\.provider) == ["anthropic", "openai"])
+        #expect(all[0].models == ["anthropic:opus", "anthropic:sonnet"])
+        let found = ModelCatalog.sections(catalog, query: "Fancy", display: { $0 == "openai:gpt" ? "Fancy GPT" : $0 })
+        #expect(found.map(\.models) == [["openai:gpt"]])
+    }
+
+    @Test func recentPicksAreDedupedAndFiltered() {
+        let history = ModelCatalog.recording("b", in: ["a", "b", "c"])
+        #expect(history == ["b", "a", "c"])
+        #expect(ModelCatalog.recent(history, catalog: ["a", "c"], limit: 1) == ["a"])
+    }
+}
+
+@MainActor
+struct ChatStoreTurnTests {
+    private func store(_ server: FakeServer = FakeServer()) -> ChatStore {
+        ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                  call: { try await server.call($0, $1) })
+    }
+
+    private func row(_ id: String, _ role: String, _ text: String, metadata: [String: JSONValue] = [:]) -> JSONValue {
+        ["type": "message", "id": .string(id), "role": .string(role),
+         "parts": [["type": "text", "text": .string(text)]], "metadata": .object(metadata)]
+    }
+
+    @Test func reconnectKeepsTheTranscriptUntilTheReplayCatchesUp() {
+        let s = store()
+        s.apply(row("u1", "user", "hi"))
+        s.apply(row("a1", "assistant", "hello"))
+        s.apply(["type": "caught-up"])
+        s.beginReplay()
+        #expect(s.hasLoaded)
+        #expect(s.messages.map(\.id) == ["u1", "a1"])
+        s.apply(row("u1", "user", "hi"))
+        #expect(s.messages.map(\.id) == ["u1", "a1"])
+        s.apply(row("a1", "assistant", "hello"))
+        s.apply(row("u2", "user", "more"))
+        s.apply(["type": "caught-up"])
+        #expect(s.messages.map(\.id) == ["u1", "a1", "u2"])
+    }
+
+    @Test func firstLoadShowsNothingUntilCaughtUp() {
+        let s = store()
+        s.beginReplay()
+        s.apply(row("u1", "user", "hi"))
+        #expect(!s.hasLoaded)
+    }
+
+    @Test func persistedErrorAndPartialRowsCarryTheirState() {
+        let s = store()
+        s.apply(row("a1", "assistant", "cut", metadata: ["partial": true]))
+        s.apply(row("a2", "assistant", "", metadata: ["error": "slow down", "errorType": "rate_limit"]))
+        s.apply(["type": "caught-up"])
+        #expect(s.messages[0].isPartial)
+        #expect(s.messages[0].failure == nil)
+        #expect(s.messages[1].failure == StreamFailure(message: "slow down", type: "rate_limit"))
+    }
+
+    @Test func liveStreamErrorMarksItsMessageAndEndsTheTurn() {
+        let s = store()
+        s.apply(["type": "caught-up"])
+        s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])
+        #expect(s.isStreaming)
+        s.apply(["type": "stream-error", "messageId": "m", "error": "overloaded", "errorType": "server_error"])
+        #expect(!s.isStreaming)
+        #expect(s.messages.last?.failure?.type == "server_error")
+    }
+
+    @Test func autoRetryClearsWhenTheNextStreamStarts() {
+        let s = store()
+        s.apply(["type": "caught-up"])
+        s.apply(["type": "auto-retry-scheduled", "attempt": 1, "scheduledAt": 0, "delayMs": 1000])
+        #expect(s.autoRetry?.isActive == true)
+        s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])
+        #expect(s.autoRetry == nil)
+    }
+
+    @Test func stopRetryingInterruptsWithAutoRetryOff() async {
+        let server = FakeServer()
+        let s = store(server)
+        await s.stopRetrying()
+        let call = server.calls.last { $0.procedure == "workspace/interruptStream" }
+        #expect(call?.body?["options"]?["disableAutoRetry"]?.bool == true)
+    }
+
+    @Test func retryTurnsAutoRetryOnForOneAttemptThenResumes() async {
+        let server = FakeServer()
+        let s = store(server)
+        await s.retry(options: ["model": "x"])
+        let names = server.calls.map(\.procedure).filter { $0.hasPrefix("workspace/") }
+        #expect(names.prefix(2) == ["workspace/setAutoRetryEnabled", "workspace/resumeStream"])
+        #expect(server.calls.first { $0.procedure == "workspace/setAutoRetryEnabled" }?.body?["persist"]?.bool == false)
+    }
+
+    @Test func removingTheQueuedMessageClearsTheQueueWithoutRestoringIt() async {
+        let server = FakeServer()
+        let s = store(server)
+        s.apply(["type": "queued-message-changed", "workspaceId": "ws", "hasQueuedMessages": true,
+                 "queuedMessages": ["later"], "displayText": "later"])
+        await s.removeQueued()
+        #expect(server.calls.contains { $0.procedure == "workspace/clearQueue" })
+        #expect(s.draft.text.isEmpty)
+    }
+}
