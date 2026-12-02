@@ -211,3 +211,45 @@ struct ChatStoreReplayOrderTests {
         #expect(!s.isStreaming)
     }
 }
+
+@MainActor
+struct ChatStoreDeltaCoalescingTests {
+    private func store() -> ChatStore {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"))
+        s.receive(["type": "caught-up"])
+        s.receive(["type": "stream-start", "messageId": "a1", "model": "m", "historySequence": 1])
+        return s
+    }
+
+    @Test func deltasWaitAndApplyTogether() async throws {
+        let s = store()
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "Hel"])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "lo"])
+        #expect(s.messages.last?.text == "")
+        try await Task.sleep(for: ChatStore.deltaInterval * 4)
+        #expect(s.messages.last?.text == "Hello")
+    }
+
+    @Test func anotherEventAppliesHeldDeltasFirst() {
+        let s = store()
+        s.receive(["type": "reasoning-delta", "messageId": "a1", "delta": "think"])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "Hi"])
+        s.receive(["type": "tool-call-start", "messageId": "a1", "toolCallId": "t1", "toolName": "bash", "args": [:]])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": " there"])
+        s.receive(["type": "stream-end", "messageId": "a1", "metadata": [:]])
+        let parts = s.messages.last?.parts.map(\.id) ?? []
+        #expect(parts == ["a1-r0", "a1-t1", "t1", "a1-t3"])
+        #expect(s.messages.last?.text == "Hi there")
+        #expect(!s.isStreaming)
+    }
+
+    @Test func aNewReplayDropsHeldDeltas() async throws {
+        let s = store()
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "stale"])
+        s.beginReplay()
+        s.receive(["type": "message", "id": "a1", "role": "assistant", "parts": [["type": "text", "text": "fresh"]], "metadata": [:]])
+        s.receive(["type": "caught-up"])
+        try await Task.sleep(for: ChatStore.deltaInterval * 4)
+        #expect(s.messages.map(\.text) == ["fresh"])
+    }
+}

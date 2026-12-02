@@ -348,6 +348,7 @@ final class ChatStore {
     func stop() {
         task?.cancel()
         task = nil
+        flushDeltas()
         draft.stop()
     }
 
@@ -369,10 +370,11 @@ final class ChatStore {
                         fresh = false
                         beginReplay()
                     }
-                    connectionError = nil
-                    reconnectAttempt = 0
-                    nextAttemptAt = nil
-                    apply(ev)
+                    // Observation notifies on every write, equal or not, and this runs per event.
+                    if connectionError != nil { connectionError = nil }
+                    if reconnectAttempt != 0 { reconnectAttempt = 0 }
+                    if nextAttemptAt != nil { nextAttemptAt = nil }
+                    receive(ev)
                     if replayFailed { break }
                 }
                 if replayFailed { connectionError = "The server could not load this chat's history." }
@@ -409,6 +411,10 @@ final class ChatStore {
     }
 
     private func resetForReplay() {
+        // The replay sends them again.
+        pendingDeltas = []
+        deltaFlush?.cancel()
+        deltaFlush = nil
         // Another client may have retried or truncated the failed turn while this one was away.
         if lastErrorFromStream { lastError = nil }
         rows = []
@@ -437,12 +443,49 @@ final class ChatStore {
         if isStreaming {
             if turnStartedAt == nil { turnStartedAt = start ?? Date() }
         } else {
-            turnStartedAt = nil
-            interrupting = false
+            if turnStartedAt != nil { turnStartedAt = nil }
+            if interrupting { interrupting = false }
         }
     }
 
     // MARK: - Event application
+
+    /// Live text and reasoning deltas that are not in `rows` yet.
+    @ObservationIgnored private var pendingDeltas: [JSONValue] = []
+    @ObservationIgnored private var deltaFlush: Task<Void, Never>?
+    /// Every applied delta re-renders the transcript and re-measures the growing row; a few
+    /// chats streaming at once kept the main thread busy. Like the web's WorkspaceStore
+    /// (scheduleIdleStateBump), deltas reach the UI at most this often.
+    static let deltaInterval: Duration = .milliseconds(50)
+
+    /// A live event: text and reasoning deltas are applied together, at most every
+    /// `deltaInterval`; any other event applies the held deltas first, so the order holds.
+    func receive(_ ev: JSONValue) {
+        let type = ev["type"]?.string
+        if type == "stream-delta" || type == "reasoning-delta" {
+            pendingDeltas.append(ev)
+            if deltaFlush == nil {
+                deltaFlush = Task { [weak self] in
+                    try? await Task.sleep(for: Self.deltaInterval)
+                    guard !Task.isCancelled else { return }
+                    self?.flushDeltas()
+                }
+            }
+            return
+        }
+        flushDeltas()
+        apply(ev)
+    }
+
+    /// Applies the held deltas now.
+    func flushDeltas() {
+        deltaFlush?.cancel()
+        deltaFlush = nil
+        guard !pendingDeltas.isEmpty else { return }
+        let held = pendingDeltas
+        pendingDeltas = []
+        for ev in held { apply(ev) }
+    }
 
     func apply(_ ev: JSONValue) {
         applyEvent(ev)
