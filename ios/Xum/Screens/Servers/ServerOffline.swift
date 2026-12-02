@@ -1,30 +1,5 @@
 import SwiftUI
 
-/// S5: the current server stopped answering while its list is loaded. The rows stay, dimmed,
-/// under a card that says what was tried and when the next try runs (docs/01 §7.7).
-struct ServerOfflineState: ViewModifier {
-    @Environment(AppModel.self) private var model
-
-    func body(content: Content) -> some View {
-        let offline = model.servers.currentStatus?.isOffline == true && model.list?.loaded == true
-        content
-            .opacity(offline ? 0.5 : 1)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if offline, let server = model.servers.current, case .offline(let since, let plain)? = model.servers.currentStatus {
-                    OfflineCard(server: server, since: since, plainHTTPOnly: plain)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .transition(.opacity)
-                }
-            }
-            .animation(.easeInOut(duration: 0.2), value: offline)
-    }
-}
-
-extension View {
-    func serverOfflineState() -> some View { modifier(ServerOfflineState()) }
-}
-
 extension AppModel {
     /// The current server is Offline: new chats wait (docs/01 §7.7).
     var currentOffline: Bool { servers.currentStatus?.isOffline == true }

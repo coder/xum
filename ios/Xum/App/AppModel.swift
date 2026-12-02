@@ -536,7 +536,7 @@ final class AppModel {
         if url.scheme == "xum", url.host() == "sheet" {
             switch url.lastPathComponent {
             case "servers": openServers()
-            case "new": sheet = .newChat(projectPath: nil)
+            case "new": if !currentOffline { sheet = .newChat(projectPath: nil) }
             case "scanner": sheet = .scanner
             case "link", "add": openAddServer()
             case "signin": if let id = servers.currentID { sheet = .signIn(serverID: id) }
