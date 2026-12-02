@@ -30,7 +30,10 @@ struct ArchivedWorkspacesView: View {
             .navigationTitle("Archived Workspaces")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                // The same close as the Servers sheet (Servers-List.html "Close").
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { Label("Close", systemImage: "xmark") }
+                }
             }
         }
         .task { await load() }
