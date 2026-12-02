@@ -36,32 +36,28 @@ struct PlanCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text("PLAN")
-                    .font(XumTextStyle.meta.font)
-                    .kerning(0.4)
-                    .foregroundStyle(XumColor.agentPlan)
-                Text(metaText).font(.geist(12)).foregroundStyle(XumColor.contentSecondary)
+                StatusDot(color: XumColor.agentPlan, size: 8)
+                SectionLabel("Plan")
+                Text(metaText).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
                 Spacer(minLength: 0)
             }
             Text(title)
-                .font(XumTextStyle.heading.font)
+                .textStyle(.heading)
                 .foregroundStyle(XumColor.contentPrimary)
-                .padding(.top, 6)
+                .padding(.top, 8)
             ForEach(lines) { line in
                 lineView(line).padding(.top, line.kind == .heading || line.kind == .subheading ? 12 : 4)
             }
             if markdown.isEmpty, let planPath {
                 Text("Plan saved to \(planPath)")
-                    .font(.system(size: 13))
-                    .italic()
+                    .textStyle(.caption)
                     .foregroundStyle(XumColor.contentSecondary)
                     .padding(.top, 4)
             }
             if !markdown.isEmpty { Divider().overlay(XumColor.border).padding(.top, 14) }
             HStack(alignment: .center, spacing: 10) {
                 Text("Revise in chat, or switch to Exec to implement.")
-                    .font(.geistMono(11.5))
-                    .italic()
+                    .textStyle(.caption)
                     .foregroundStyle(XumColor.contentSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 // Implement only a plan the user can read.
@@ -69,22 +65,16 @@ struct PlanCard: View {
                     Button(action: onImplement) {
                         HStack(spacing: 6) {
                             Image(systemName: "play.fill").font(.system(size: 10))
-                            Text("Implement").font(.geist(14, weight: .semibold))
+                            Text("Implement").textStyle(.rowTitle, size: 14)
                         }
-                        .foregroundStyle(XumColor.agentPlan)
-                        .padding(.horizontal, 14)
-                        .frame(height: 36)
-                        .overlay(Capsule().strokeBorder(XumColor.border, lineWidth: 1))
-                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .outlineActionStyle(minHeight: 36)
                 }
             }
             .padding(.top, 12)
         }
         .padding(16)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(XumColor.border, lineWidth: 1))
+        .card()
     }
 
     private var metaText: String {
@@ -124,21 +114,21 @@ struct PlanCard: View {
     @ViewBuilder private func lineView(_ l: Line) -> some View {
         switch l.kind {
         case .heading:
-            MarkdownInline(text: l.text, size: 17).font(.system(size: 17, weight: .bold)).foregroundStyle(XumColor.contentPrimary)
+            MarkdownInline(text: l.text, size: 17).font(.geist(17, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
         case .subheading:
-            MarkdownInline(text: l.text, size: 15).font(.system(size: 15, weight: .semibold)).foregroundStyle(XumColor.agentPlan)
+            MarkdownInline(text: l.text, size: 15).font(.geist(15, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
         case .bullet:
             HStack(alignment: .top, spacing: 8) {
-                Text("•").font(.geist(15))
-                MarkdownInline(text: l.text, size: 15).font(.system(size: 15)).foregroundStyle(XumColor.contentPrimary)
+                Text("•").font(.geist(15)).foregroundStyle(XumColor.contentSecondary)
+                MarkdownInline(text: l.text, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
             }
         case .ordered:
             HStack(alignment: .top, spacing: 8) {
-                Text("\(l.number ?? 1).").font(.geist(15)).monospacedDigit()
-                MarkdownInline(text: l.text, size: 15).font(.system(size: 15)).foregroundStyle(XumColor.contentPrimary)
+                Text("\(l.number ?? 1).").font(.geist(15)).monospacedDigit().foregroundStyle(XumColor.contentSecondary)
+                MarkdownInline(text: l.text, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
             }
         case .paragraph:
-            MarkdownInline(text: l.text, size: 15).font(.system(size: 15)).foregroundStyle(XumColor.contentPrimary)
+            MarkdownInline(text: l.text, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
         }
     }
 }
@@ -165,18 +155,17 @@ struct QuestionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                StatusDot(color: XumColor.warning, size: 8)
+                StatusGlyph(appearance: .waiting, size: 14)
                 Text("WAITING ON YOU")
-                    .font(XumTextStyle.meta.font)
-                    .kerning(0.4)
+                    .textStyle(.label)
                     .foregroundStyle(XumColor.warning)
                 Spacer(minLength: 8)
                 Text("\(index + 1) of \(question.questions.count)")
-                    .font(.system(size: 12.5))
+                    .textStyle(.meta)
                     .foregroundStyle(XumColor.contentSecondary)
             }
             Text(q.question)
-                .font(.system(size: panel ? 22 : 17, weight: .semibold))
+                .textStyle(panel ? .heading : .rowTitle, size: panel ? 22 : 17)
                 .foregroundStyle(XumColor.contentPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, panel ? 12 : 8)
@@ -189,11 +178,11 @@ struct QuestionCard: View {
             .padding(.top, 12)
             if panel {
                 if !isLast {
-                    Divider().padding(.top, 16)
+                    Divider().overlay(XumColor.border).padding(.top, 16)
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("NEXT").font(XumTextStyle.meta.font).kerning(0.4).foregroundStyle(XumColor.contentSecondary)
+                        SectionLabel("Next")
                         Text(question.questions[index + 1].question)
-                            .font(.system(size: 15))
+                            .textStyle(.callout)
                             .foregroundStyle(XumColor.contentSecondary)
                     }
                     .padding(.top, 14)
@@ -203,21 +192,14 @@ struct QuestionCard: View {
             HStack(spacing: 10) {
                 Button(action: skip) {
                     Text("Skip")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(XumColor.contentPrimary)
-                        .padding(.horizontal, 22)
-                        .frame(height: 48)
-                        .background(XumColor.surfaceTertiary, in: Capsule())
-                        .contentShape(Capsule())
+                        .textStyle(.rowTitle)
+                        .padding(.horizontal, 6)
                 }
-                .buttonStyle(.plain)
+                .outlineActionStyle(minHeight: 48)
                 Button(action: advance) {
-                    Text(isLast ? "Submit" : "Next")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
+                    ActionLabel(title: isLast ? "Submit" : "Next")
                 }
-                .buttonStyle(.glassProminent)
+                .primaryActionStyle(controlSize: .large)
             }
             .padding(.top, 14)
         }
@@ -264,17 +246,14 @@ struct QuestionCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(displayLabel(option.label))
-                            .font(.system(size: 15, weight: .medium))
+                            .textStyle(.rowTitle, size: 15)
                         if option.label.contains("(Recommended)") {
-                            Text("RECOMMENDED")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .kerning(0.4)
-                                .foregroundStyle(XumColor.contentPrimary)
+                            CapsuleBadge("RECOMMENDED")
                         }
                     }
                     if !option.description.isEmpty {
                         Text(option.description)
-                            .font(.system(size: 13))
+                            .textStyle(.caption)
                             .foregroundStyle(XumColor.contentSecondary)
                     }
                 }
@@ -282,8 +261,8 @@ struct QuestionCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(selected ? XumColor.surfaceTertiary : XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(selected ? XumColor.contentPrimary : .clear, lineWidth: 1.5))
+            .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous).strokeBorder(XumColor.border))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -298,12 +277,12 @@ struct QuestionCard: View {
                     get: { customText[index] ?? "" },
                     set: { customText[index] = $0 }
                 ))
-                .font(.system(size: 15))
+                .textStyle(.callout)
             }
             .padding(.horizontal, 14)
             .frame(minHeight: 44)
-            .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(XumColor.contentPrimary, lineWidth: 1.5))
+            .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous).strokeBorder(XumColor.borderControl))
         } else {
             Button {
                 selections[index] = -1
@@ -311,13 +290,13 @@ struct QuestionCard: View {
                 HStack(spacing: 12) {
                     radioDot(selected: false, square: q.multiSelect)
                     Text("Something else…")
-                        .font(.system(size: 15))
+                        .textStyle(.callout)
                         .foregroundStyle(XumColor.contentSecondary)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 14)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous).strokeBorder(XumColor.border))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -328,8 +307,8 @@ struct QuestionCard: View {
     private func radioDot(selected: Bool, square: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: square ? 5 : 10)
         return ZStack {
-            shape.strokeBorder(XumColor.contentSecondary, lineWidth: 1.5)
-            if selected { RoundedRectangle(cornerRadius: square ? 2.5 : 5).fill(XumColor.contentPrimary).frame(width: 10, height: 10) }
+            shape.strokeBorder(XumColor.borderControl, lineWidth: 1)
+            if selected { RoundedRectangle(cornerRadius: square ? 2.5 : 5).fill(XumColor.surfaceInvertPrimary).frame(width: 10, height: 10) }
         }
         .frame(width: 20, height: 20)
     }
@@ -445,17 +424,18 @@ struct TodoPill: View {
     private var pill: some View {
         HStack(spacing: 10) {
             if isStreaming {
-                ProgressView().controlSize(.small).tint(XumColor.contentPrimary)
+                WorkingSpinner(size: 16)
             } else {
-                StatusDot(color: XumColor.contentPrimary, size: 8)
+                StatusDot(color: XumColor.contentSecondary, size: 8)
             }
             Text(current?.content ?? "")
-                .font(.system(size: 14))
+                .textStyle(.callout)
                 .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Text("TODO \(completedCount)/\(todos.count)")
-                .font(XumTextStyle.meta.font)
+                .textStyle(.meta)
+                .monospacedDigit()
                 .foregroundStyle(XumColor.contentSecondary)
             Image(systemName: expanded ? "chevron.up" : "chevron.down")
                 .font(.system(size: 10, weight: .semibold))
@@ -473,7 +453,7 @@ struct TodoPill: View {
                 HStack(alignment: .top, spacing: 10) {
                     statusIcon(todo.status)
                     Text(todo.content)
-                        .font(.system(size: 14))
+                        .textStyle(.callout)
                         .lineLimit(2)
                 }
                 .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
@@ -488,9 +468,9 @@ struct TodoPill: View {
         if status == "completed" {
             Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(XumColor.success)
         } else if status == "in_progress" {
-            ProgressView().controlSize(.small).tint(XumColor.contentPrimary)
+            WorkingSpinner(size: 14)
         } else {
-            Circle().strokeBorder(XumColor.contentSecondary, lineWidth: 1.5).frame(width: 14, height: 14)
+            Circle().strokeBorder(XumColor.borderControl, lineWidth: 1).frame(width: 14, height: 14)
         }
     }
 }
@@ -507,34 +487,32 @@ struct SandboxApprovalCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "lock.trianglebadge.exclamationmark").foregroundStyle(XumColor.warning)
-                Text("SANDBOX BLOCKED A COMMAND").font(XumTextStyle.meta.font).kerning(0.4).foregroundStyle(XumColor.warning)
+                Text("SANDBOX BLOCKED A COMMAND").textStyle(.label).foregroundStyle(XumColor.warning)
             }
             if !approval.reason.isEmpty {
-                Text(approval.reason).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
+                Text(approval.reason).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             ScrollView {
-                Text(approval.script).font(.geistMono(12.5)).foregroundStyle(XumColor.contentSecondary).textSelection(.enabled)
+                Text(approval.script).textStyle(.codeBlock).foregroundStyle(XumColor.contentPrimary).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
             }
             .frame(maxHeight: 120)
-            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12))
+            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
             Text("Runs once outside the sandbox, with full access to your files, keys and network.")
-                .font(.system(size: 13)).foregroundStyle(XumColor.contentSecondary)
+                .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Button { answer(false) } label: {
-                    Text("Deny").font(.geist(16, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-                        .padding(.horizontal, 22).frame(height: 48)
-                        .background(XumColor.surfaceTertiary, in: Capsule()).contentShape(Capsule())
+                    Text("Deny").textStyle(.rowTitle).padding(.horizontal, 6)
                 }
-                .buttonStyle(.plain)
+                .outlineActionStyle(minHeight: 48)
                 Button { answer(true) } label: {
-                    Text("Run outside once").font(.geist(16, weight: .semibold))
-                        .frame(maxWidth: .infinity).frame(height: 48)
+                    ActionLabel(title: "Run outside once")
                 }
-                .buttonStyle(.glassProminent)
+                .primaryActionStyle(controlSize: .large)
             }
             .disabled(answering)
         }
@@ -562,9 +540,9 @@ struct HeldInputRow: View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.uturn.backward.circle").foregroundStyle(XumColor.warning)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Not sent").font(XumTextStyle.meta.font).foregroundStyle(XumColor.warning)
+                Text("Not sent").textStyle(.meta).foregroundStyle(XumColor.warning)
                 Text(held.text.isEmpty ? "No text" : held.text)
-                    .font(.system(size: 14)).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
+                    .textStyle(.callout).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
             }
             Spacer(minLength: 8)
             Button(action: onDiscard) {
@@ -573,7 +551,7 @@ struct HeldInputRow: View {
             .buttonStyle(.plain)
             .foregroundStyle(XumColor.contentSecondary)
             .accessibilityLabel("Discard unsent message")
-            Button("Send", action: onSend).font(.geist(14, weight: .semibold)).buttonStyle(.glass)
+            Button("Send", action: onSend).textStyle(.rowTitle, size: 14).outlineActionStyle(border: XumColor.borderSecondary, minHeight: 32)
                 .accessibilityLabel("Send unsent message")
         }
         .padding(.horizontal, 14)

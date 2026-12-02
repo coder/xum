@@ -121,6 +121,7 @@ struct ChatView: View {
         .frame(width: 410)
         .frame(maxHeight: .infinity)
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
+        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
     }
 
@@ -199,13 +200,13 @@ struct ChatView: View {
     private func chat(_ store: ChatStore) -> some View {
         VStack(spacing: 0) {
             if let error = store.lastError {
-                banner(error, tint: XumColor.destructive, icon: "exclamationmark.triangle")
+                banner(error, style: .error, icon: "exclamationmark.triangle")
             }
             if store.autoCompacting {
-                banner("Compacting the conversation to free up context", tint: XumColor.contentPrimary, icon: "arrow.down.right.and.arrow.up.left")
+                banner("Compacting the conversation to free up context", style: .info, icon: "arrow.down.right.and.arrow.up.left")
             }
             if let connection = store.connectionError {
-                banner(connection, tint: XumColor.warning, icon: "wifi.exclamationmark")
+                banner(connection, style: .warning, icon: "wifi.exclamationmark")
             }
             messages(store)
         }
@@ -230,6 +231,7 @@ struct ChatView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 8)
             }
+            .scrollTopFade()
             .scrollPosition($scrollPosition)
             .defaultScrollAnchor(.bottom)
             .defaultScrollAnchor(followBottom ? .bottom : .top, for: .sizeChanges)
@@ -434,18 +436,10 @@ struct ChatView: View {
         .padding(.bottom, 8)
     }
 
-    private func banner(_ text: String, tint: Color, icon: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 12))
-            Text(text).font(.geist(13)).lineLimit(2)
-        }
-        .foregroundStyle(tint)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+    private func banner(_ text: String, style: ToastView.Style, icon: String) -> some View {
+        ToastView(style: style, text: text, systemImage: icon)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
     }
 
     // MARK: - Actions
@@ -484,7 +478,7 @@ struct ChatView: View {
         ToolbarItem(placement: .principal) {
             VStack(spacing: 1) {
                 Text(workspace?.displayName ?? workspaceId)
-                    .font(.geistMono(15, weight: .semibold))
+                    .textStyle(.codeTitle, size: 15)
                     .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 subtitle
@@ -503,7 +497,8 @@ struct ChatView: View {
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .foregroundStyle(showInfo ? XumColor.contentPrimary : XumColor.contentPrimary)
+                .foregroundStyle(XumColor.contentPrimary)
+                .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
                 .accessibilityLabel("Workspace info")
                 Menu {
                     Button("Copy workspace name") {
@@ -526,7 +521,7 @@ struct ChatView: View {
         }
     }
 
-    /// `projectName · runtime · serverName`, with the `ssh` runtime word in `xSsh`.
+    /// `projectName · runtime · serverName`, with the `ssh` runtime word in `content-link`.
     private var subtitle: some View {
         let ws = workspace
         let runtime = ws?.runtime ?? .local
@@ -536,7 +531,7 @@ struct ChatView: View {
             Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
             Text(" · \(serverName)").foregroundStyle(base)
         }
-        .font(.system(size: 12))
+        .textStyle(.meta)
         .lineLimit(1)
     }
 }

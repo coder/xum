@@ -84,7 +84,7 @@ struct WorkspaceInfoView: View {
                 .accessibilityLabel("Back")
             }
             Text(detail?.title ?? "Workspace")
-                .font(.system(size: 17, weight: .semibold))
+                .textStyle(.rowTitle, size: 17)
                 .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -98,7 +98,7 @@ struct WorkspaceInfoView: View {
             }
             Button(action: onClose) {
                 Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                    .frame(width: 32, height: 32).background(XumColor.surfaceSecondary, in: Circle())
+                    .frame(width: 32, height: 32).background(XumColor.surfaceTertiary, in: Circle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(XumColor.contentSecondary)
@@ -128,14 +128,14 @@ private struct InfoSection<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(title.uppercased()).font(.geist(12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
+                SectionLabel(title)
                 Spacer()
-                if let trailing { Text(trailing).font(.geist(12)).foregroundStyle(XumColor.contentSecondary) }
+                if let trailing { Text(trailing).textStyle(.meta).foregroundStyle(XumColor.contentSecondary) }
             }
             .padding(.horizontal, 4)
             VStack(alignment: .leading, spacing: 0) { content }
                 .padding(.vertical, 4)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 14))
+                .card()
         }
         .padding(.top, 14)
     }
@@ -149,11 +149,11 @@ private struct InfoRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(label).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
+            Text(label).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary)
             Spacer(minLength: 12)
-            if let detail { Text(detail).font(.geist(13)).foregroundStyle(XumColor.contentSecondary) }
+            if let detail { Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary) }
             Text(value)
-                .font(mono ? .geistMono(14) : .system(size: 15))
+                .font(mono ? XumTextStyle.code.font(size: 14) : XumTextStyle.callout.font(size: 15))
                 .foregroundStyle(XumColor.contentPrimary)
                 .monospacedDigit()
         }
@@ -169,7 +169,7 @@ private struct EmptyNote: View {
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: icon).font(.system(size: 26)).foregroundStyle(XumColor.contentSecondary)
-            Text(text).font(.geist(14)).foregroundStyle(XumColor.contentSecondary).multilineTextAlignment(.center)
+            Text(text).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
@@ -216,8 +216,8 @@ private struct StatsTab: View {
                 InfoSection(title: "Context", trailing: store.contextModel.map(ModelName.display)) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .firstTextBaseline) {
-                            Text(InfoFormat.tokens(tokens)).font(.geistMono(22, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-                            Text("of \(InfoFormat.tokens(contextLimit)) tokens").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
+                            Text(InfoFormat.tokens(tokens)).textStyle(.heading).monospacedDigit().foregroundStyle(XumColor.contentPrimary)
+                            Text("of \(InfoFormat.tokens(contextLimit)) tokens").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                             Spacer()
                             Text("\(Int(fraction(tokens) * 100))%").font(.geistMono(14)).foregroundStyle(tint(tokens))
                         }
@@ -234,7 +234,7 @@ private struct StatsTab: View {
                 } else {
                     InfoRow(label: "Session", value: InfoFormat.cost(store.totalCost))
                     ForEach(store.usage) { u in
-                        Divider().padding(.leading, 14)
+                        Divider().overlay(XumColor.border).padding(.leading, 14)
                         ModelUsageRow(usage: u)
                     }
                 }
@@ -268,7 +268,7 @@ private struct StatsTab: View {
     }
 
     private func fraction(_ t: Int) -> Double { min(1, Double(t) / Double(contextLimit)) }
-    private func tint(_ t: Int) -> Color { fraction(t) > 0.85 ? XumColor.destructive : fraction(t) > 0.6 ? XumColor.warning : XumColor.contentPrimary }
+    private func tint(_ t: Int) -> Color { ContextRing.color(fraction(t)) }
 }
 
 private struct ModelUsageRow: View {
@@ -328,7 +328,7 @@ private struct ArtifactsTab: View {
             } else {
                 InfoSection(title: "\(store.artifacts.count) \(store.artifacts.count == 1 ? "file" : "files")") {
                     ForEach(Array(store.artifacts.enumerated()), id: \.element.id) { i, entry in
-                        if i > 0 { Divider().padding(.leading, 52) }
+                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 52) }
                         Button { onOpen(entry) } label: { ArtifactRow(entry: entry) }
                             .buttonStyle(.plain)
                     }
@@ -356,8 +356,8 @@ private struct ArtifactRow: View {
                 .foregroundStyle(XumColor.contentPrimary)
                 .frame(width: 26)
             VStack(alignment: .leading, spacing: 2) {
-                Text((entry.path as NSString).lastPathComponent).font(.geist(15)).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                Text(subtitle).font(.geist(12)).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                Text((entry.path as NSString).lastPathComponent).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text(subtitle).textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
             }
             Spacer(minLength: 8)
             Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
@@ -544,7 +544,7 @@ private struct ChangesTab: View {
             let removed = store.changes.reduce(0) { $0 + $1.removed }
             InfoSection(title: "\(store.changes.count) \(store.changes.count == 1 ? "file" : "files") · +\(added) −\(removed)", trailing: store.changesBase.map { "vs \($0)" }) {
                 ForEach(Array(store.changes.enumerated()), id: \.element.id) { i, f in
-                    if i > 0 { Divider().padding(.leading, 14) }
+                    if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
                     Button { onOpen(f) } label: { ChangeRow(file: f) }.buttonStyle(.plain)
                 }
             }
@@ -558,16 +558,15 @@ private struct ChangeRow: View {
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text((file.path as NSString).lastPathComponent).font(.geistMono(14)).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text((file.path as NSString).lastPathComponent).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
                 let dir = (file.path as NSString).deletingLastPathComponent
                 if !dir.isEmpty || file.untracked {
                     Text([dir.isEmpty ? nil : dir, file.untracked ? "new" : nil].compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 12)).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.head)
+                        .textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.head)
                 }
             }
             Spacer(minLength: 8)
-            Text("+\(file.added)").font(.geistMono(12)).foregroundStyle(XumColor.success)
-            Text("−\(file.removed)").font(.geistMono(12)).foregroundStyle(XumColor.destructive)
+            DiffStatText(additions: file.added, deletions: file.removed)
             Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.horizontal, 14)
@@ -598,7 +597,7 @@ private struct FileDiffView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(XumColor.surfaceSecondary)
+        .background(XumColor.surfacePrimary)
         .task {
             do {
                 let out = try await store.diff(file)
@@ -614,8 +613,8 @@ private struct FileDiffView: View {
         let isHunk = line.hasPrefix("@@")
         let add = line.hasPrefix("+"), del = line.hasPrefix("-")
         return Text(isHunk ? AttributedString(line) : Syntax.highlight(line.isEmpty ? " " : line))
-            .font(.geistMono(12.5))
-            .foregroundStyle(isHunk ? XumColor.contentSecondary : XumColor.contentPrimary)
+            .textStyle(.code, size: 12.5)
+            .foregroundStyle(isHunk ? XumColor.highlightSky : XumColor.contentPrimary)
             .padding(.horizontal, 12)
             .frame(minWidth: 600, minHeight: 20, alignment: .leading)
             .background(add ? XumColor.surfaceGitAdded : del ? XumColor.surfaceGitDeleted : Color.clear)

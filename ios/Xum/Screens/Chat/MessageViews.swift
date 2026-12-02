@@ -35,7 +35,7 @@ enum ChatFormat {
     }
 }
 
-/// Inline markdown (bold, links, inline code). Code runs render mono in `xCode`.
+/// Inline markdown (bold, links, inline code). Code runs render mono on `surface-tertiary`.
 struct MarkdownInline: View {
     let text: String
     var size: CGFloat = 16
@@ -48,25 +48,30 @@ struct MarkdownInline: View {
         for run in Array(s.runs) {
             guard let intent = run.inlinePresentationIntent, intent.contains(.code) else { continue }
             s[run.range].foregroundColor = XumColor.contentPrimary
-            s[run.range].font = .geistMono(size - 1.5)
+            s[run.range].backgroundColor = XumColor.surfaceTertiary
+            s[run.range].font = XumTextStyle.code.font(size: size * 0.88)
         }
         return s
     }
 }
 
-/// Fenced code block: mono 13 on `xCodeBg`, horizontally scrollable.
+/// Fenced code block: the web's Geist Mono 12/20 on `surface-primary` in a `border` frame,
+/// horizontally scrollable.
 struct CodeBlock: View {
     let code: String
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             Text(code)
-                .font(.geistMono(13))
+                .textStyle(.markdownCode)
                 .foregroundStyle(XumColor.contentPrimary)
                 .textSelection(.enabled)
-                .padding(12)
+                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
         }
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
+        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
     }
 }
 
@@ -75,14 +80,13 @@ struct UserBubble: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 17))
+            .textStyle(.body)
             .foregroundStyle(XumColor.contentPrimary)
             .textSelection(.enabled)
-            .padding(.horizontal, 15)
-            .padding(.vertical, 11)
-            .frame(maxWidth: 300, alignment: .leading)
-            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(XumColor.border, lineWidth: 0.5))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .frame(maxWidth: 300, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
@@ -97,19 +101,18 @@ struct AttachmentChip: View {
                 .font(.system(size: 13))
                 .foregroundStyle(XumColor.contentSecondary)
             Text(file.name)
-                .font(.system(size: 14))
+                .textStyle(.callout)
                 .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             if !file.mediaType.isEmpty {
-                Text(file.mediaType).font(.geist(12)).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                Text(file.mediaType).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .frame(maxWidth: 300, alignment: .leading)
-        .background(XumColor.surfaceSecondary, in: Capsule())
-        .overlay(Capsule().strokeBorder(XumColor.border, lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: XumMetrics.tileRadius).fill(XumColor.surfaceTertiary))
         .frame(maxWidth: .infinity, alignment: .trailing)
         .accessibilityElement(children: .combine)
     }
@@ -131,6 +134,9 @@ struct AssistantTextView: View {
                 if seg.isCode { CodeBlock(code: seg.body) } else { MarkdownBlocks(text: seg.body) }
             }
         }
+        .textStyle(.body)
+        .foregroundStyle(XumColor.contentPrimary)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var segments: [Segment] {
@@ -193,7 +199,7 @@ struct ThinkingBlock: View {
                     TimelineView(.periodic(from: .now, by: 0.55)) { ctx in
                         let on = Int(ctx.date.timeIntervalSinceReferenceDate / 0.55) % 2 == 0
                         (Text(text) + Text(" \u{258D}").foregroundStyle(XumColor.contentSecondary.opacity(on ? 1 : 0)))
-                            .font(.system(size: 15).italic())
+                            .textStyle(.callout)
                             .foregroundStyle(XumColor.contentSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -214,10 +220,6 @@ struct ThinkingBlock: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 14)
-        .background(XumColor.contentSecondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
         .onChange(of: isStreaming) { old, live in
             if old, !live { withAnimation(.easeOut(duration: 0.2)) { expanded = false } }
             if !old, live { expanded = true }
@@ -228,8 +230,10 @@ struct ThinkingBlock: View {
 
     private var thinkingText: some View {
         Text(text)
-            .font(.system(size: 15).italic())
+            .textStyle(.callout)
             .foregroundStyle(XumColor.contentSecondary)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
     }
 
     private var header: some View {
@@ -238,7 +242,7 @@ struct ThinkingBlock: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "lightbulb").font(.system(size: 13))
-                Text("Thinking").font(.geist(13, weight: .semibold))
+                Text("Thinking").textStyle(.rowTitle, size: 14)
                 if isStreaming {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in durationLabel }
                 } else {
@@ -259,8 +263,8 @@ struct ThinkingBlock: View {
         if let startedAt, isStreaming || (endedAt ?? Date()).timeIntervalSince(startedAt) >= 1 {
             let end = isStreaming ? Date() : (endedAt ?? Date())
             Text("· " + ChatFormat.duration(end.timeIntervalSince(startedAt)))
-                .font(.system(size: 13))
-                .opacity(0.8)
+                .textStyle(.meta)
+                .monospacedDigit()
         }
     }
 }
@@ -282,7 +286,7 @@ struct MessageFooter: View {
             .accessibilityLabel("More actions")
             Spacer(minLength: 8)
             Text(footerText)
-                .font(.system(size: 12))
+                .textStyle(.meta)
                 .foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.leading, -8)
@@ -313,12 +317,12 @@ struct CompactionRequestMarker: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 11, weight: .semibold))
-            Text(command).font(.geistMono(12, weight: .medium))
+            Text(command).textStyle(.meta)
         }
         .foregroundStyle(XumColor.contentSecondary)
         .padding(.horizontal, 12)
         .frame(height: 28)
-        .background(XumColor.surfaceSecondary, in: Capsule())
+        .background(Capsule().strokeBorder(XumColor.border))
         .frame(maxWidth: .infinity)
     }
 }
@@ -348,11 +352,11 @@ struct CompactionCard: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 13, weight: .semibold))
-                    Text(title).font(.geist(14, weight: .semibold))
+                    Text(title).textStyle(.rowTitle, size: 14)
                     if message.isStreaming { ProgressView().controlSize(.mini) }
                     Spacer(minLength: 8)
                     if let t = message.timestamp {
-                        Text(ChatFormat.time.string(from: t)).font(.geist(12)).foregroundStyle(XumColor.contentSecondary)
+                        Text(ChatFormat.time.string(from: t)).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
                     }
                     Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
                 }
@@ -362,7 +366,7 @@ struct CompactionCard: View {
             }
             .buttonStyle(.plain)
             Text("Earlier messages were summarized so the agent can keep going with a smaller context.")
-                .font(.system(size: 13))
+                .textStyle(.caption)
                 .foregroundStyle(XumColor.contentSecondary)
             if !message.text.isEmpty {
                 Group {
@@ -370,23 +374,23 @@ struct CompactionCard: View {
                         AssistantTextView(text: message.text)
                     } else {
                         Text(message.text)
-                            .font(.system(size: 14))
+                            .textStyle(.callout)
                             .foregroundStyle(XumColor.contentPrimary)
                             .lineLimit(4)
                     }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 12))
+                .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous))
                 if !expanded, message.text.count > 240 || ChatFormat.lineCount(message.text) > 4 {
                     Button("Show summary") { withAnimation(.easeOut(duration: 0.2)) { expanded = true } }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(XumColor.contentPrimary)
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentLink)
                 }
             }
         }
         .padding(14)
-        .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18))
+        .card()
     }
 }
 
@@ -401,11 +405,11 @@ struct LoadOlderButton: View {
                 if loading { ProgressView().controlSize(.mini) } else { Image(systemName: "clock.arrow.circlepath") }
                 Text(loading ? "Loading…" : "Earlier messages")
             }
-            .font(.system(size: 13, weight: .medium))
+            .textStyle(.caption)
             .foregroundStyle(XumColor.contentSecondary)
             .padding(.horizontal, 14)
             .frame(height: 32)
-            .background(XumColor.surfaceSecondary, in: Capsule())
+            .background(Capsule().strokeBorder(XumColor.border))
         }
         .buttonStyle(.plain)
         .disabled(loading)
@@ -431,7 +435,7 @@ struct MarkdownBlocks: View {
                 switch blocks[i] {
                 case .heading(let level, let t):
                     MarkdownInline(text: t, size: level == 1 ? 20 : level == 2 ? 18 : 16)
-                        .font(.system(size: level == 1 ? 20 : level == 2 ? 18 : 16, weight: .semibold))
+                        .font(.geist(level == 1 ? 20 : level == 2 ? 18 : 16, weight: .semibold))
                         .padding(.top, i == 0 ? 0 : 6)
                 case .bullet(let marker, let t):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {

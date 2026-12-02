@@ -62,7 +62,7 @@ enum ToolMeta {
 /// One collapsible group card for the consecutive tool calls of a message.
 struct ToolGroupCard: View {
     let tools: [ToolCall]
-    /// The tool shown in the regular-width inspector, highlighted in `accentSoft`.
+    /// The tool shown in the regular-width inspector, highlighted in `surface-tertiary`.
     var inspectedId: String?
     var onTap: (ToolCall) -> Void = { _ in }
 
@@ -89,7 +89,7 @@ struct ToolGroupCard: View {
                         ToolRow(tool: tool) { onTap(tool) }
                             .background(
                                 tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
                             )
                     }
                 }
@@ -98,7 +98,7 @@ struct ToolGroupCard: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
+        .card()
     }
 
     private var headerRow: some View {
@@ -106,12 +106,12 @@ struct ToolGroupCard: View {
             Image(systemName: "chevron.right")
                 .font(.system(size: 10, weight: .semibold))
                 .rotationEffect(.degrees(expanded ? 90 : 0))
-            Text(tools.count == 1 ? "1 step" : "\(tools.count) steps").fontWeight(.medium)
-            if let span { Text("· " + ChatFormat.duration(span)).foregroundStyle(XumColor.contentSecondary) }
+            Text(tools.count == 1 ? "1 step" : "\(tools.count) steps").textStyle(.rowTitle, size: 13)
+            if let span { Text("· " + ChatFormat.duration(span)).textStyle(.meta).monospacedDigit() }
             Spacer(minLength: 8)
             statusLabel
         }
-        .font(.system(size: 13))
+        .textStyle(.caption)
         .foregroundStyle(XumColor.contentSecondary)
         .frame(height: 32)
         .contentShape(Rectangle())
@@ -121,7 +121,7 @@ struct ToolGroupCard: View {
         if anyRunning {
             HStack(spacing: 6) {
                 Text("Running…")
-                ProgressView().controlSize(.small).tint(XumColor.contentPrimary)
+                WorkingSpinner(size: 14)
             }
         } else if anyFailed {
             Text("Failed").foregroundStyle(XumColor.destructive)
@@ -147,9 +147,9 @@ struct ToolRow: View {
 
     private var row: some View {
         HStack(spacing: 10) {
-            Image(systemName: ToolMeta.icon(tool.name)).font(.system(size: 12))
+            Image(systemName: ToolMeta.icon(tool.name)).font(.system(size: 12)).foregroundStyle(XumColor.contentSecondary)
             Text(ToolMeta.summary(tool))
-                .font(.geistMono(13))
+                .textStyle(.code)
                 .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -163,41 +163,35 @@ struct ToolRow: View {
 
     @ViewBuilder private var trailing: some View {
         if let pill = ToolMeta.passedPill(tool) {
-            Text(pill)
-                .font(.system(size: 11.5))
-                .foregroundStyle(XumColor.success)
-                .padding(.horizontal, 7)
-                .frame(height: 20)
-                .background(XumColor.surfaceGitAdded, in: Capsule())
+            CapsuleBadge(pill, color: XumColor.success)
         } else if let counts = ToolMeta.editCounts(tool) {
-            HStack(spacing: 4) {
-                Text("+\(counts.added)").foregroundStyle(XumColor.success)
-                Text("−\(counts.removed)").foregroundStyle(XumColor.destructive)
-            }
-            .font(.geistMono(13))
+            DiffStatText(additions: counts.added, deletions: counts.removed)
         } else if tool.state == .running {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 durationText
             }
         } else if let label = ToolMeta.trailingLabel(tool) {
-            Text(label).font(.geistMono(13)).foregroundStyle(XumColor.contentSecondary)
+            Text(label).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
         }
     }
 
     private var durationText: some View {
         Text(tool.duration.map { ChatFormat.duration($0) } ?? "")
-            .font(.geistMono(13))
+            .textStyle(.meta)
+            .monospacedDigit()
             .foregroundStyle(XumColor.contentSecondary)
     }
 
     @ViewBuilder private var statusIcon: some View {
         switch tool.state {
         case .running:
-            ProgressView().controlSize(.small).tint(XumColor.contentPrimary)
+            WorkingSpinner(size: 14).accessibilityLabel("Running")
         case .done:
             Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.success)
+                .accessibilityLabel("Done")
         case .failed:
             Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.destructive)
+                .accessibilityLabel("Failed")
         }
     }
 }
@@ -210,7 +204,7 @@ struct LiveOutput: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 Text(line)
-                    .font(.geistMono(12))
+                    .textStyle(.codeBlock)
                     .foregroundStyle(color(for: line))
                     .lineLimit(1)
                     .frame(height: 18)
@@ -218,7 +212,8 @@ struct LiveOutput: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12))
+        .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
     }
 
     private var lines: [String] {

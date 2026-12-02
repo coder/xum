@@ -49,7 +49,7 @@ struct ToolDetailSheet: View {
                 .padding(.top, 16)
             if tab == .diff, let path {
                 Text(path)
-                    .font(.geistMono(12))
+                    .textStyle(.code, size: 12)
                     .foregroundStyle(XumColor.contentSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -90,7 +90,7 @@ struct ToolDetailSheet: View {
             Spacer(minLength: 8)
             VStack(spacing: 1) {
                 Text(title)
-                    .font(.geistMono(15, weight: .semibold))
+                    .textStyle(.codeTitle, size: 15)
                     .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 subtitle
@@ -112,13 +112,12 @@ struct ToolDetailSheet: View {
             Text(tool.name)
             if let c = counts {
                 Text("·")
-                Text("+\(c.added)").foregroundStyle(XumColor.success)
-                Text("−\(c.removed)").foregroundStyle(XumColor.destructive)
+                DiffStatText(additions: c.added, deletions: c.removed)
             } else if let label = ToolMeta.trailingLabel(tool) {
                 Text("· \(label)")
             }
         }
-        .font(.geistMono(12))
+        .textStyle(.meta)
         .foregroundStyle(XumColor.contentSecondary)
     }
 
@@ -165,8 +164,8 @@ struct ToolDetailSheet: View {
     private var diffView: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(Diff.hunkHeader(diff))
-                .font(.geistMono(12))
-                .foregroundStyle(XumColor.contentSecondary)
+                .textStyle(.code, size: 12)
+                .foregroundStyle(XumColor.highlightSky)
                 .padding(.leading, 46)
                 .frame(height: 26)
             ForEach(Array(diff.enumerated()), id: \.offset) { _, line in
@@ -175,8 +174,9 @@ struct ToolDetailSheet: View {
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .background(XumColor.surfacePrimary)
+        .clipShape(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous).strokeBorder(XumColor.border))
         .padding(.vertical, 8)
     }
 
@@ -187,14 +187,14 @@ struct ToolDetailSheet: View {
                 .frame(width: 28, alignment: .trailing)
                 .padding(.trailing, 4)
             Text(line.kind == .context ? "" : line.sign)
-                .foregroundStyle(line.kind == .add ? XumColor.success : XumColor.destructive)
+                .foregroundStyle(line.kind == .add ? XumColor.gitAdded : XumColor.gitDeleted)
                 .frame(width: 14)
             Text(Syntax.highlight(line.text.isEmpty ? " " : line.text))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.geistMono(13))
+        .textStyle(.code)
         .frame(height: 22)
         .foregroundStyle(XumColor.contentPrimary)
         .background(rowBackground(line.kind))
@@ -220,19 +220,21 @@ struct ToolDetailSheet: View {
                         Text(line.isEmpty ? " " : line)
                             .frame(minWidth: 320, maxWidth: .infinity, alignment: .leading)
                     }
-                    .font(.geistMono(11.5))
+                    .textStyle(.code, size: 11.5)
                     .foregroundStyle(XumColor.contentPrimary)
                     .frame(height: 19)
                 }
             }
-            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
+            .padding(.vertical, 6)
+            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous).strokeBorder(XumColor.border))
             .padding(.vertical, 8)
         }
     }
 
     private func emptyText(_ s: String) -> some View {
         Text(s)
-            .font(.system(size: 14))
+            .textStyle(.callout)
             .foregroundStyle(XumColor.contentSecondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 40)
@@ -271,14 +273,9 @@ struct ToolDetailSheet: View {
                 onAsk(askText)
                 dismiss()
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "bubble.left").font(.system(size: 13))
-                    Text("Ask about these lines").font(.geist(15, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 44)
+                ActionLabel(title: "Ask about these lines", systemImage: "bubble.left")
             }
-            .buttonStyle(.glassProminent)
+            .primaryActionStyle(controlSize: .large)
         }
     }
 
@@ -291,7 +288,7 @@ struct ToolDetailSheet: View {
     }
 }
 
-/// Segmented control styled like the mockups: raised pill in a fill2 track.
+/// Segmented control: the selected pill raised on `surface-tertiary` in a `surface-secondary` track.
 struct SegmentedTabs: View {
     let options: [String]
     @Binding var selection: Int
@@ -301,15 +298,14 @@ struct SegmentedTabs: View {
             ForEach(options.indices, id: \.self) { i in
                 Button { selection = i } label: {
                     Text(options[i])
-                        .font(.system(size: 14, weight: i == selection ? .semibold : .regular))
-                        .foregroundStyle(XumColor.contentPrimary)
+                        .font(.geist(14, weight: .medium))
+                        .foregroundStyle(i == selection ? XumColor.contentPrimary : XumColor.contentSecondary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 32)
                         .background {
                             if i == selection {
-                                RoundedRectangle(cornerRadius: 16)
+                                Capsule()
                                     .fill(XumColor.surfaceTertiary)
-                                    .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
                             }
                         }
                         .contentShape(Rectangle())
@@ -319,6 +315,7 @@ struct SegmentedTabs: View {
         }
         .padding(2)
         .background(XumColor.surfaceSecondary, in: Capsule())
+        .overlay(Capsule().strokeBorder(XumColor.border))
     }
 }
 
@@ -342,7 +339,7 @@ extension DiffLine: CustomStringConvertible {
     var description: String { sign + " " + text }
 }
 
-/// Minimal highlighting for diff lines: keywords in accent, string literals in `code`.
+/// Minimal highlighting for diff lines: keywords in `syntax-key`, string literals in `syntax-string`.
 enum Syntax {
     static let keywords: Set<String> = ["export", "function", "return", "const", "let", "var", "if", "else", "new", "throw",
                                         "async", "await", "import", "from", "class", "func", "struct", "for", "while", "null",
@@ -350,10 +347,10 @@ enum Syntax {
     static func highlight(_ line: String) -> AttributedString {
         var out = AttributedString(line)
         for m in line.matches(of: /"[^"]*"|'[^']*'|`[^`]*`/) {
-            if let r = Range(m.range, in: out) { out[r].foregroundColor = XumColor.contentPrimary }
+            if let r = Range(m.range, in: out) { out[r].foregroundColor = XumColor.syntaxString }
         }
         for m in line.matches(of: /\b[A-Za-z]+\b/) where keywords.contains(String(m.output)) {
-            if let r = Range(m.range, in: out), out[r].foregroundColor == nil { out[r].foregroundColor = XumColor.contentPrimary }
+            if let r = Range(m.range, in: out), out[r].foregroundColor == nil { out[r].foregroundColor = XumColor.syntaxKey }
         }
         return out
     }
