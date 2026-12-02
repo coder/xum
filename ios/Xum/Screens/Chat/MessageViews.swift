@@ -55,26 +55,6 @@ struct MarkdownInline: View {
     }
 }
 
-/// Fenced code block: the web's Geist Mono 12/20 on `surface-primary` in a `border` frame,
-/// horizontally scrollable.
-struct CodeBlock: View {
-    let code: String
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Text(code)
-                .textStyle(.markdownCode)
-                .foregroundStyle(XumColor.contentPrimary)
-                .textSelection(.enabled)
-                .padding(.vertical, 8)
-                .padding(.horizontal, 12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
-    }
-}
-
 struct UserBubble: View {
     let text: String
 
@@ -115,57 +95,6 @@ struct AttachmentChip: View {
         .background(RoundedRectangle(cornerRadius: XumMetrics.tileRadius).fill(XumColor.surfaceTertiary))
         .frame(maxWidth: .infinity, alignment: .trailing)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// Assistant message text: fenced ``` blocks split out into code blocks, the rest inline markdown.
-struct AssistantTextView: View {
-    let text: String
-
-    private struct Segment: Identifiable {
-        let id: Int
-        let isCode: Bool
-        let body: String
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(segments) { seg in
-                if seg.isCode { CodeBlock(code: seg.body) } else { MarkdownBlocks(text: seg.body) }
-            }
-        }
-        .textStyle(.body)
-        .foregroundStyle(XumColor.contentPrimary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var segments: [Segment] {
-        var out: [Segment] = []
-        var md = ""
-        var code = ""
-        var inCode = false
-        func flush() {
-            if inCode {
-                if !code.isEmpty { out.append(Segment(id: out.count, isCode: true, body: code)) }
-                code = ""
-            } else {
-                let trimmed = md.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { out.append(Segment(id: out.count, isCode: false, body: trimmed)) }
-                md = ""
-            }
-        }
-        for line in text.components(separatedBy: "\n") {
-            if line.hasPrefix("```") {
-                flush()
-                inCode.toggle()
-            } else if inCode {
-                code += code.isEmpty ? line : "\n" + line
-            } else {
-                md += line + "\n"
-            }
-        }
-        flush()
-        return out
     }
 }
 
@@ -421,67 +350,5 @@ struct LoadOlderButton: View {
         .buttonStyle(.plain)
         .disabled(loading)
         .frame(maxWidth: .infinity)
-    }
-}
-
-/// Markdown prose: headings and list items get their own lines (AttributedString's inline
-/// parsing leaves `#` and `-` as literal text); everything else is inline markdown.
-struct MarkdownBlocks: View {
-    let text: String
-
-    private enum Block {
-        case heading(Int, String)
-        case bullet(String, String)
-        case paragraph(String)
-    }
-
-    var body: some View {
-        let blocks = parse()
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(blocks.indices, id: \.self) { i in
-                switch blocks[i] {
-                case .heading(let level, let t):
-                    MarkdownInline(text: t, size: level == 1 ? 20 : level == 2 ? 18 : 16)
-                        .font(.geist(level == 1 ? 20 : level == 2 ? 18 : 16, weight: .semibold))
-                        .padding(.top, i == 0 ? 0 : 6)
-                case .bullet(let marker, let t):
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(marker).foregroundStyle(XumColor.contentSecondary)
-                        MarkdownInline(text: t)
-                    }
-                    .padding(.leading, 4)
-                case .paragraph(let t):
-                    MarkdownInline(text: t)
-                }
-            }
-        }
-    }
-
-    private func parse() -> [Block] {
-        var out: [Block] = []
-        var para: [String] = []
-        func flush() {
-            if !para.isEmpty { out.append(.paragraph(para.joined(separator: "\n"))) }
-            para = []
-        }
-        for raw in text.components(separatedBy: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if let m = line.wholeMatch(of: /(#{1,6})\s+(.*)/) {
-                flush()
-                out.append(.heading(m.1.count, String(m.2)))
-            } else if let m = line.wholeMatch(of: /[-*+]\s+(.*)/) {
-                flush()
-                out.append(.bullet("•", String(m.1)))
-            } else if let m = line.wholeMatch(of: /(\d+[.)])\s+(.*)/) {
-                flush()
-                out.append(.bullet(String(m.1), String(m.2)))
-            } else if line.isEmpty {
-                flush()
-            } else {
-                para.append(raw)
-            }
-        }
-        flush()
-        return out
     }
 }

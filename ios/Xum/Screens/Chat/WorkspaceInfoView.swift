@@ -612,7 +612,7 @@ private struct FileDiffView: View {
     private func row(_ line: String) -> some View {
         let isHunk = line.hasPrefix("@@")
         let add = line.hasPrefix("+"), del = line.hasPrefix("-")
-        return Text(isHunk ? AttributedString(line) : Syntax.highlight(line.isEmpty ? " " : line))
+        return Text(isHunk ? AttributedString(line) : Syntax.highlight(line.isEmpty ? " " : line, path: file.path))
             .textStyle(.code, size: 12.5)
             .foregroundStyle(isHunk ? XumColor.highlightSky : XumColor.contentPrimary)
             .padding(.horizontal, 12)

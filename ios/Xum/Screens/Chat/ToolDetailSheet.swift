@@ -135,15 +135,15 @@ struct ToolDetailSheet: View {
             if let file = fileContent {
                 numberedView(file)
             } else if tool.name == "bash", let script = tool.input["script"]?.string {
-                CodeBlock(code: script)
+                CodeBlock(code: script, language: .bash)
             } else {
                 emptyText("This call has no file content.")
             }
         case .raw:
             VStack(alignment: .leading, spacing: 10) {
-                CodeBlock(code: tool.input.prettyString)
+                CodeBlock(code: tool.input.prettyString, language: .json)
                 if let output = tool.output, !output.isNull {
-                    CodeBlock(code: output.prettyString)
+                    CodeBlock(code: output.prettyString, language: .json)
                 }
             }
         }
@@ -151,7 +151,7 @@ struct ToolDetailSheet: View {
 
     private var bashContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            CodeBlock(code: tool.input["script"]?.string ?? tool.input["command"]?.string ?? "")
+            CodeBlock(code: tool.input["script"]?.string ?? tool.input["command"]?.string ?? "", language: .bash)
             let out = ChatFormat.outputText(tool.output)
             if !out.isEmpty { CodeBlock(code: out) }
         }
@@ -189,7 +189,7 @@ struct ToolDetailSheet: View {
             Text(line.kind == .context ? "" : line.sign)
                 .foregroundStyle(line.kind == .add ? XumColor.gitAdded : XumColor.gitDeleted)
                 .frame(width: 14)
-            Text(Syntax.highlight(line.text.isEmpty ? " " : line.text))
+            Text(Syntax.highlight(line.text.isEmpty ? " " : line.text, path: path))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -337,23 +337,6 @@ struct DiffLine {
 
 extension DiffLine: CustomStringConvertible {
     var description: String { sign + " " + text }
-}
-
-/// Minimal highlighting for diff lines: keywords in `syntax-key`, string literals in `syntax-string`.
-enum Syntax {
-    static let keywords: Set<String> = ["export", "function", "return", "const", "let", "var", "if", "else", "new", "throw",
-                                        "async", "await", "import", "from", "class", "func", "struct", "for", "while", "null",
-                                        "true", "false", "type", "interface"]
-    static func highlight(_ line: String) -> AttributedString {
-        var out = AttributedString(line)
-        for m in line.matches(of: /"[^"]*"|'[^']*'|`[^`]*`/) {
-            if let r = Range(m.range, in: out) { out[r].foregroundColor = XumColor.syntaxString }
-        }
-        for m in line.matches(of: /\b[A-Za-z]+\b/) where keywords.contains(String(m.output)) {
-            if let r = Range(m.range, in: out), out[r].foregroundColor == nil { out[r].foregroundColor = XumColor.syntaxKey }
-        }
-        return out
-    }
 }
 
 enum Diff {
