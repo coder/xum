@@ -1,0 +1,333 @@
+import SwiftUI
+import UIKit
+
+/// One transcript row: what its view shows. A row whose value changes is reconfigured; the
+/// others keep their cells.
+struct TranscriptRow: Equatable {
+    var id: String
+    var value: AnyHashable
+    /// The streaming answer, which grows only at its end.
+    var isLive = false
+}
+
+/// ChatView's handle on the transcript's scroll actions.
+@MainActor
+final class TranscriptController {
+    fileprivate weak var viewController: TranscriptViewController?
+
+    func scrollToEnd(animated: Bool) { viewController?.scrollToEnd(animated: animated) }
+    /// Stops following and keeps the visible rows in place (before older messages are added).
+    func holdPlace() { viewController?.holdPlace() }
+}
+
+/// The chat transcript: a collection view whose cells host the SwiftUI rows, scrolled by
+/// `TranscriptScroller` from real frames. The rows scroll under the bars and the composer; the
+/// content is inset by the safe area they leave.
+struct TranscriptCollection: UIViewControllerRepresentable {
+    /// The older-messages button's row, which never anchors the reader's place.
+    static let olderID = "transcript.older"
+
+    let rows: [TranscriptRow]
+    let controller: TranscriptController
+    /// The SwiftUI safe area's top and bottom (the composer and the keyboard included); UIKit
+    /// sees only the bars' and the home indicator's part of it.
+    let topSafeArea: CGFloat
+    let bottomSafeArea: CGFloat
+    let onScrolledChange: (Bool) -> Void
+    let content: (String) -> AnyView
+
+    func makeUIViewController(context: Context) -> TranscriptViewController {
+        let viewController = TranscriptViewController()
+        controller.viewController = viewController
+        return viewController
+    }
+
+    func updateUIViewController(_ viewController: TranscriptViewController, context: Context) {
+        controller.viewController = viewController
+        viewController.content = content
+        viewController.onScrolledChange = onScrolledChange
+        viewController.topSafeArea = topSafeArea
+        viewController.bottomSafeArea = bottomSafeArea
+        viewController.apply(rows)
+    }
+}
+
+/// Reports every layout pass, so size, bounds and inset changes are corrected before the frame
+/// renders.
+final class TranscriptCollectionView: UICollectionView {
+    var didLayout: (() -> Void)?
+    var isInSizeTransition = false
+    /// Offsets reported during a layout pass come from the layout moving content, not from the reader.
+    private(set) var isInLayout = false
+
+    override func layoutSubviews() {
+        isInLayout = true
+        // UIKit animates each self-sizing change, and the hosted SwiftUI content is not laid out
+        // at the animating height: a streamed reply's text slid by half of each delta and eased
+        // back. Only a rotation keeps the animation.
+        if isInSizeTransition {
+            super.layoutSubviews()
+        } else {
+            UIView.performWithoutAnimation { super.layoutSubviews() }
+        }
+        isInLayout = false
+        didLayout?()
+    }
+}
+
+final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
+    var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
+    var onScrolledChange: (Bool) -> Void = { _ in }
+    var topSafeArea: CGFloat = 0 {
+        didSet { if topSafeArea != oldValue { updateInsets() } }
+    }
+    var bottomSafeArea: CGFloat = 0 {
+        didSet { if bottomSafeArea != oldValue { updateInsets() } }
+    }
+
+    private let scroller = TranscriptScroller()
+    private var collectionView: TranscriptCollectionView!
+    private var dataSource: UICollectionViewDiffableDataSource<Int, String>!
+    private var rows: [String: TranscriptRow] = [:]
+    private var itemIDs: [String] = []
+    private var lastLayout: LayoutSignature?
+    private var lastOffset: CGFloat = 0
+    private var isRevealed = false
+    private var isHandlingLayout = false
+    private var isAnimatingToEnd = false
+    /// The status bar tap's scroll: rows measured on the way must not pull it back.
+    private var isScrollingToTop = false
+    /// From a snapshot apply until the next layout pass corrects the offset, frames already
+    /// include the change while the offset does not.
+    private var awaitsCorrection = false
+    private var isApplying = false
+    private var isScrolled = false
+
+    private struct LayoutSignature: Equatable {
+        var contentSize: CGSize
+        var boundsSize: CGSize
+        var insets: UIEdgeInsets
+    }
+
+    override func loadView() {
+        let layout = UICollectionViewCompositionalLayout { _, _ in
+            let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120))
+            let section = NSCollectionLayoutSection(group: .vertical(layoutSize: size, subitems: [NSCollectionLayoutItem(layoutSize: size)]))
+            section.interGroupSpacing = 14
+            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+            return section
+        }
+        let collectionView = TranscriptCollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView.backgroundColor = .clear
+        collectionView.allowsSelection = false
+        collectionView.contentInsetAdjustmentBehavior = .always
+        collectionView.keyboardDismissMode = .interactive
+        collectionView.delegate = self
+        // Hidden until the first layout is pinned to the end, so opening never shows a jump.
+        collectionView.alpha = 0
+        collectionView.didLayout = { [weak self] in self?.handleLayout() }
+        self.collectionView = collectionView
+        scroller.viewport = self
+
+        let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, id in
+            cell.backgroundConfiguration = .clear()
+            guard let self else { return }
+            cell.contentConfiguration = UIHostingConfiguration {
+                // A reused cell must not carry another row's view state.
+                self.content(id).id(id)
+            }
+            .margins(.all, 0)
+        }
+        dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, id in
+            collectionView.dequeueConfiguredReusableCell(using: registration, for: indexPath, item: id)
+        }
+        view = collectionView
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        collectionView.isInSizeTransition = true
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.collectionView.isInSizeTransition = false }
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        updateInsets()
+    }
+
+    /// The composer and the keyboard go into the bottom inset. A transcript shorter than the
+    /// visible area sits at its bottom, above the composer: the top inset takes the rest.
+    private func updateInsets() {
+        guard let collectionView else { return }
+        let bottom = max(0, bottomSafeArea - view.safeAreaInsets.bottom)
+        let top = max(0, topSafeArea - view.safeAreaInsets.top)
+        let systemTop = collectionView.adjustedContentInset.top - collectionView.contentInset.top
+        let systemBottom = collectionView.adjustedContentInset.bottom - collectionView.contentInset.bottom
+        let visible = collectionView.bounds.height - systemTop - top - systemBottom - bottom
+        let fill = itemIDs.isEmpty ? 0 : max(0, visible - collectionView.contentSize.height)
+        if collectionView.contentInset.bottom != bottom { collectionView.contentInset.bottom = bottom }
+        if abs(collectionView.contentInset.top - (top + fill)) > 0.25 { collectionView.contentInset.top = top + fill }
+    }
+
+    // MARK: Content
+
+    func apply(_ newRows: [TranscriptRow]) {
+        var byID: [String: TranscriptRow] = [:]
+        var ids: [String] = []
+        // A repeated ID would crash the data source; the first row with it is shown.
+        for row in newRows where byID[row.id] == nil {
+            byID[row.id] = row
+            ids.append(row.id)
+        }
+        let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
+        rows = byID
+        guard ids != itemIDs || !changed.isEmpty else { return }
+        var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
+        snapshot.appendSections([0])
+        snapshot.appendItems(ids)
+        if !changed.isEmpty { snapshot.reconfigureItems(changed) }
+        itemIDs = ids
+        awaitsCorrection = true
+        isApplying = true
+        dataSource.apply(snapshot, animatingDifferences: false)
+        isApplying = false
+    }
+
+    // MARK: Commands
+
+    func scrollToEnd(animated: Bool) {
+        isAnimatingToEnd = false
+        // Stops a fling, so the jump does not race the deceleration.
+        collectionView.setContentOffset(collectionView.contentOffset, animated: false)
+        scroller.scrollToEnd(animated: animated)
+    }
+
+    func holdPlace() {
+        isAnimatingToEnd = false
+        scroller.holdPlace()
+    }
+
+    // MARK: Layout
+
+    private func handleLayout() {
+        guard !isHandlingLayout else { return }
+        defer { awaitsCorrection = false }
+        updateInsets()
+        let signature = LayoutSignature(
+            contentSize: collectionView.contentSize,
+            boundsSize: collectionView.bounds.size,
+            insets: collectionView.adjustedContentInset
+        )
+        guard signature != lastLayout else { return }
+        lastLayout = signature
+        isHandlingLayout = true
+        defer { isHandlingLayout = false }
+        if !isRevealed {
+            guard collectionView.bounds.height > 0, !itemIDs.isEmpty else { return }
+            isRevealed = true
+            scroller.settle()
+            collectionView.alpha = 1
+        } else if isAnimatingToEnd || isScrollingToTop {
+            return
+        } else if case .following = scroller.mode, collectionView.isTracking {
+            return
+        } else {
+            scroller.layoutDidChange()
+        }
+        lastOffset = collectionView.contentOffset.y
+        reportScrolled()
+    }
+
+    private func reportScrolled() {
+        let scrolled = collectionView.contentOffset.y + collectionView.adjustedContentInset.top > 1
+        guard scrolled != isScrolled else { return }
+        isScrolled = scrolled
+        onScrolledChange(scrolled)
+    }
+
+    // MARK: TranscriptViewport
+
+    var geometry: TranscriptScrollGeometry {
+        TranscriptScrollGeometry(
+            offset: collectionView.contentOffset.y,
+            contentHeight: collectionView.contentSize.height,
+            viewportHeight: collectionView.bounds.height,
+            insetTop: collectionView.adjustedContentInset.top,
+            insetBottom: collectionView.adjustedContentInset.bottom
+        )
+    }
+
+    func setOffset(_ offset: CGFloat, animated: Bool) {
+        let animates = animated && abs(offset - collectionView.contentOffset.y) > 0.5
+        if animates { isAnimatingToEnd = true }
+        collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: offset), animated: animates)
+    }
+
+    func layoutNow() {
+        collectionView.layoutIfNeeded()
+    }
+
+    func frame(ofItem id: String) -> CGRect? {
+        guard let indexPath = dataSource.indexPath(for: id) else { return nil }
+        return collectionView.layoutAttributesForItem(at: indexPath)?.frame
+    }
+
+    func laidOutItems() -> [(id: String, frame: CGRect)] {
+        collectionView.indexPathsForVisibleItems
+            .compactMap { indexPath -> (id: String, frame: CGRect)? in
+                guard let id = dataSource.itemIdentifier(for: indexPath), id != TranscriptCollection.olderID,
+                      let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
+                return (id, frame)
+            }
+            .sorted { $0.frame.minY < $1.frame.minY }
+    }
+
+    func isLiveItem(_ id: String) -> Bool { rows[id]?.isLive ?? false }
+
+    // MARK: UIScrollViewDelegate
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        let isReader = !isApplying && !isHandlingLayout && !collectionView.isInLayout
+            && (scrollView.isTracking || scrollView.isDecelerating)
+        if isReader {
+            if awaitsCorrection {
+                // Frames already include the change, so the reader's movement until the
+                // correction goes into the anchor directly.
+                scroller.readerMoved(by: scrollView.contentOffset.y - lastOffset)
+            } else {
+                scroller.userDidScroll(from: lastOffset, isDragging: scrollView.isTracking)
+            }
+        }
+        lastOffset = scrollView.contentOffset.y
+        reportScrolled()
+    }
+
+    /// An inset change does not always lay out again; the correction for the composer and the
+    /// keyboard runs in the layout pass.
+    func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {
+        scrollView.setNeedsLayout()
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        isAnimatingToEnd = false
+        isScrollingToTop = false
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard isAnimatingToEnd else { return }
+        isAnimatingToEnd = false
+        scroller.settle()
+    }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        isAnimatingToEnd = false
+        isScrollingToTop = true
+        return true
+    }
+
+    /// The status bar tap is the reader leaving the end.
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        isScrollingToTop = false
+        scroller.holdPlace()
+    }
+}

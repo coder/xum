@@ -32,10 +32,10 @@ struct ChatView: View {
         Binding(get: { selectedTool }, set: { selectedToolId = $0?.id })
     }
     @State private var seeded = false
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
-    @State private var followBottom = true
-    @State private var lastAtBottom = true
-    @State private var userScrolling = false
+    @State private var transcript = TranscriptController()
+    @State private var transcriptScrolled = false
+    @State private var topSafeArea: CGFloat = 0
+    @State private var bottomSafeArea: CGFloat = 0
     @State private var showInfo = false
     @State private var info: WorkspaceInfoStore?
     /// The plan file's text for the latest plan (keyed by its tool call ID).
@@ -248,42 +248,66 @@ struct ChatView: View {
         }
     }
 
-    /// Following the stream: while the user is at the bottom, content growth keeps the bottom
-    /// edge in place (the `.sizeChanges` anchor), with no animated scroll per delta. Scrolling up
-    /// stops following; only the user's own scroll gestures change that, never content growth.
+    /// What a message row shows besides its message: a change reconfigures its cell.
+    private struct RowValue: Hashable {
+        var message: ChatMessage
+        var footer: Bool
+        var context: RowContext
+    }
+
+    /// The chat state that rows read (plan cards, the inspected tool row).
+    private struct RowContext: Hashable {
+        var inspectedId: String?
+        var latestPlanToolId: String?
+        var planFileToolId: String?
+        var planFileContent: String?
+        var implementing: Bool
+    }
+
+    /// The transcript follows the end while the reader is there (a streamed reply stays in
+    /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        ZStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if store.hasOlder {
-                        LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) }
-                    }
-                    ForEach(store.messages) { message in
-                        messageRow(message, store: store)
-                    }
+        let messages = store.messages
+        let context = RowContext(
+            inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+            latestPlanToolId: store.latestPlanToolId,
+            planFileToolId: planFile?.toolId,
+            planFileContent: planFile?.content,
+            implementing: implementing
+        )
+        var rows: [TranscriptRow] = []
+        if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
+        var shown: [String: RowValue] = [:]
+        for (i, m) in messages.enumerated() {
+            let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context)
+            rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
+            if shown[m.id] == nil { shown[m.id] = value }
+        }
+        return ZStack {
+            TranscriptCollection(
+                rows: rows,
+                controller: transcript,
+                topSafeArea: topSafeArea,
+                bottomSafeArea: bottomSafeArea,
+                onScrolledChange: { transcriptScrolled = $0 }
+            ) { id in
+                if id == TranscriptCollection.olderID {
+                    AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
+                } else if let value = shown[id] {
+                    AnyView(messageRow(value.message, footer: value.footer, store: store))
+                } else {
+                    AnyView(EmptyView())
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
             }
-            .scrollTopFade()
-            .scrollPosition($scrollPosition)
-            .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(followBottom ? .bottom : .top, for: .sizeChanges)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 48
-            } action: { _, atBottom in
-                lastAtBottom = atBottom
-                if userScrolling { followBottom = atBottom }
-            }
-            .onScrollPhaseChange { _, phase in
-                userScrolling = phase == .interacting || phase == .decelerating
-                if phase == .idle { followBottom = lastAtBottom }
-            }
-            .onChange(of: store.messages.last(where: { $0.role == .user })?.id) { _, _ in
+            // Keyboard avoidance would shrink the frame while the bottom inset also grows by
+            // the keyboard; the collection view insets its content by the whole safe area.
+            .ignoresSafeArea(edges: .vertical)
+            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
+            .scrollTopFade(isScrolled: transcriptScrolled)
+            .onChange(of: messages.last(where: { $0.role == .user })?.id) { old, new in
                 // The user's own new message always brings the stream back into view.
-                followBottom = true
-                scrollPosition.scrollTo(edge: .bottom)
+                if new != nil { transcript.scrollToEnd(animated: old != nil) }
             }
             // Replaying a long transcript lays out in several passes; showing it only once the
             // server has caught up avoids watching the list jump to the bottom.
@@ -295,11 +319,12 @@ struct ChatView: View {
     }
 
     private func loadOlder(_ store: ChatStore) {
-        followBottom = false
+        // The rows being read stay put while the older page lands above them.
+        transcript.holdPlace()
         Task { await store.loadOlder() }
     }
 
-    @ViewBuilder private func messageRow(_ m: ChatMessage, store: ChatStore) -> some View {
+    @ViewBuilder private func messageRow(_ m: ChatMessage, footer: Bool, store: ChatStore) -> some View {
         if case .request(let command)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
@@ -322,7 +347,7 @@ struct ChatView: View {
                 ForEach(bodyElements(m)) { element in
                     elementView(element, message: m, store: store)
                 }
-                if showFooter(m, in: store.messages) {
+                if footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
                                   forkDisabled: !store.caughtUp || forking)
                 }
@@ -428,9 +453,9 @@ struct ChatView: View {
     }
 
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
-    private func showFooter(_ m: ChatMessage, in messages: [ChatMessage]) -> Bool {
+    private func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
+        let m = messages[i]
         guard m.role == .assistant, !m.isStreaming, !m.parts.isEmpty else { return false }
-        guard let i = messages.firstIndex(where: { $0.id == m.id }) else { return false }
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
