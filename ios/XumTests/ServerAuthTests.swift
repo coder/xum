@@ -25,6 +25,8 @@ nonisolated final class StubProtocol: URLProtocol, @unchecked Sendable {
         var status: Int
         var json: String
         var headers: [String: String] = [:]
+        /// Fails the request with this error instead of answering.
+        var failure: URLError.Code?
     }
     typealias Handler = @Sendable (URLRequest, Data) -> Reply
 
@@ -59,6 +61,10 @@ nonisolated final class StubProtocol: URLProtocol, @unchecked Sendable {
             return Self.handlers[host]
         }
         let reply = handler?(request, body) ?? Reply(status: 404, json: "{}")
+        if let failure = reply.failure {
+            client?.urlProtocol(self, didFailWithError: URLError(failure))
+            return
+        }
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
                                        headerFields: reply.headers.merging(["Content-Type": "application/json"]) { a, _ in a })!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -173,6 +179,7 @@ struct DeviceFlowTests {
         (400, #"{"error":"GitHub user 'x' is not authorized for this server"}"#, .server("GitHub user 'x' is not authorized for this server")),
         (500, "not json", .server("GitHub login failed (HTTP 500)")),
         (200, #"{"ok":true}"#, .missingSession),
+        (400, #"{"error":"Device flow cancelled"}"#, .cancelled),
     ])
     func waitFailures(status: Int, body: String, expected: ServerLoginError) async {
         let host = "wait-\(status)-\(abs(body.hashValue)).test"
@@ -184,6 +191,20 @@ struct DeviceFlowTests {
         await signIn.run { stored = $0 }
         #expect(signIn.phase == .failed(expected))
         #expect(stored == nil)
+    }
+
+    /// Safari in front can drop the waiting request: the sheet must offer a retry, not go idle.
+    @Test func droppedWaitCanBeRetried() async {
+        let host = "wait-dropped.test"
+        let client = loginClient(host: host) { req, _ in
+            req.url?.path() == "/auth/server-login/github/start" ? startReply : .init(status: 0, json: "", failure: .networkConnectionLost)
+        }
+        let signIn = GitHubSignIn(client: client)
+        await signIn.run { _ in Issue.record("no session expected") }
+        guard case .failed(.transport) = signIn.phase else {
+            Issue.record("expected a transport failure, got \(signIn.phase)")
+            return
+        }
     }
 
     @Test(arguments: [

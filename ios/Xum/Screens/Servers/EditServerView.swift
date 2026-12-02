@@ -53,14 +53,26 @@ struct EditServerView: View {
             if let server {
                 form(server)
             } else {
-                ContentUnavailableView("Server removed", systemImage: "server.rack")
+                EmptyStateView("Server removed", systemImage: "server.rack")
             }
         }
-        .navigationTitle("Edit Server")
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save", action: save).disabled(!canSave)
+            ToolbarItem(placement: .principal) {
+                Text("Edit Server").textStyle(.rowTitle, size: 17)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: save) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .tint(XumColor.surfaceInvertPrimary)
+                .foregroundStyle(XumColor.contentInvert)
+                .disabled(!canSave)
+                .accessibilityLabel("Save")
             }
         }
         .onAppear(perform: load)
@@ -71,41 +83,60 @@ struct EditServerView: View {
     }
 
     private func form(_ server: ServerRecord) -> some View {
-        Form {
+        List {
             Section {
-                LabeledContent("Name") {
-                    TextField("Name", text: $name).multilineTextAlignment(.trailing)
+                LabeledContent {
+                    TextField("Name", text: $name)
+                        .textStyle(.rowTitle, size: 15)
+                        .multilineTextAlignment(.trailing)
+                } label: {
+                    Text("Name").textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentSecondary)
                 }
+                .surfaceListRow(minHeight: 50)
                 TextField("https://host:3000", text: $urlText)
-                    .font(.xMono(14))
+                    .textStyle(.code, size: 14)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .surfaceListRow(minHeight: 50)
             } header: {
-                Text("Server")
+                SectionLabel("Server").textCase(nil).padding(.horizontal, -16)
             } footer: {
                 if case .failure(.invalid) = urlResult {
-                    Text("Enter a URL such as https://host:3000").foregroundStyle(Color.xBad)
+                    errorText("Enter a URL such as https://host:3000")
                 } else if let saveError {
-                    Text(saveError).foregroundStyle(Color.xBad)
+                    errorText(saveError)
                 }
             }
             if needsCleartextConsent {
                 Section {
-                    Toggle("Connect over plain HTTP", isOn: allowCleartext).tint(Color.xWarn)
-                } header: {
-                    Label("This URL is not encrypted", systemImage: "lock.open").foregroundStyle(Color.xWarn)
-                } footer: {
-                    Text("Anyone on this network can read the token or session and use it to run commands on the server. Use HTTPS, or turn on Tailscale on this iPhone for a Tailscale address.")
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("This URL is not encrypted", systemImage: "lock.open")
+                            .textStyle(.rowTitle, size: 15)
+                            .foregroundStyle(XumColor.warning)
+                        Text("Anyone on this network can read the token or session and use it to run commands on the server. Use HTTPS if the server has it.")
+                            .textStyle(.caption)
+                            .foregroundStyle(XumColor.contentSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Toggle(isOn: allowCleartext) {
+                            Text("Connect over plain HTTP").textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
+                        }
+                        .toggleStyle(.xumSwitch)
+                    }
+                    .padding(.vertical, 4)
+                    .surfaceListRow(background: XumColor.warning.opacity(0.08))
                 }
             }
             signInSection(server)
             Section {
-                Button("Remove Server", role: .destructive) { confirmRemove = true }
+                Button(role: .destructive) { confirmRemove = true } label: {
+                    Text("Remove Server").textStyle(.rowTitle).foregroundStyle(XumColor.destructive)
+                }
+                .surfaceListRow(minHeight: 50)
             }
         }
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg2)
         .confirmationDialog("Sign out of \(server.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) {
                 signingOut = true
@@ -129,38 +160,66 @@ struct EditServerView: View {
         }
     }
 
+    private func errorText(_ text: String) -> some View {
+        Text(text).textStyle(.caption).foregroundStyle(XumColor.destructive)
+    }
+
     private func signInSection(_ server: ServerRecord) -> some View {
         let kind = model.servers.credentialKind(for: serverID)
         return Section {
-            LabeledContent("Signed in") {
-                switch kind {
-                case .githubSession: Text("With GitHub")
-                case .token: Text("Token ••••\(server.tokenLast4)").font(.xMono(14))
-                case .none: Text("None")
+            LabeledContent {
+                Group {
+                    switch kind {
+                    case .githubSession: Text("With GitHub").textStyle(.rowTitle, size: 15)
+                    case .token: Text("Token ••••\(server.tokenLast4)").textStyle(.code, size: 14)
+                    case .none: Text("None").textStyle(.rowTitle, size: 15)
+                    }
                 }
+                .foregroundStyle(XumColor.contentSecondary)
+            } label: {
+                Text("Signed in").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
             }
+            .surfaceListRow(minHeight: 50)
             if model.servers.reachability[serverID] == .unauthorized {
                 Label(kind == .none ? "The server needs a sign-in." : "The server rejected this sign-in. Sign in again.",
                       systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.xWarn)
+                    .textStyle(.callout)
+                    .foregroundStyle(XumColor.warning)
+                    .surfaceListRow(minHeight: 44)
             }
-            Button(kind == .token ? "Change Token" : "Use a Token") { signIn = .token }
+            actionRow(kind == .token ? "Change Token" : "Use a Token", systemImage: "key") { signIn = .token }
             if githubEnabled {
-                Button(kind == .githubSession ? "Sign In with GitHub Again" : "Sign In with GitHub") { signIn = .github }
+                actionRow(kind == .githubSession ? "Sign In with GitHub Again" : "Sign In with GitHub", systemImage: "person.badge.key") {
+                    signIn = .github
+                }
             }
             if kind != .none {
                 Button(role: .destructive) { confirmSignOut = true } label: {
                     HStack {
-                        Text("Sign Out")
+                        Text("Sign Out").textStyle(.rowTitle).foregroundStyle(XumColor.destructive)
                         if signingOut { Spacer(); ProgressView() }
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(signingOut)
+                .surfaceListRow(minHeight: 50)
             }
         } header: {
-            Text("Sign-in")
+            SectionLabel("Sign-in").textCase(nil).padding(.horizontal, -16)
         }
+    }
+
+    private func actionRow(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                SettingsView.rowLabel(icon: systemImage, title: title)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .surfaceListRow(minHeight: 50)
     }
 
     private func load() {

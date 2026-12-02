@@ -9,12 +9,12 @@ struct SignInSheet: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var token = ""
     @State private var tokenState: TokenState = .idle
     @State private var githubEnabled: Bool?
     @State private var github: GitHubSignIn?
     @State private var copied = false
+    @State private var webPage: WebPage?
 
     enum TokenState: Equatable { case idle, checking, rejected, failed(String) }
 
@@ -22,109 +22,144 @@ struct SignInSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                tokenSection
-                if githubEnabled == true, let github { githubSection(github) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("This server requires authentication. Enter the token provided at startup, or sign in with GitHub when enabled.")
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentSecondary)
+                    SectionLabel("Token").padding(.top, 22)
+                    tokenSection.padding(.top, 8)
+                    if githubEnabled == true, let github {
+                        SectionLabel("GitHub").padding(.top, 26)
+                        githubSection(github).padding(.top, 8)
+                    }
+                }
+                .padding(.horizontal, XumMetrics.listMargin)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollContentBackground(.hidden)
-            .background(Color.xBg2)
-            .navigationTitle(server.map { "Sign In to \($0.name)" } ?? "Sign In")
+            .background(XumColor.surfacePrimary)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel("Close")
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(XumColor.contentPrimary)
+                    }
+                    .accessibilityLabel("Close")
+                }
+                ToolbarItem(placement: .principal) {
+                    Text(server.map { "Sign In to \($0.name)" } ?? "Sign In")
+                        .textStyle(.rowTitle, size: 17)
+                        .lineLimit(1)
                 }
             }
             .task { await loadOptions() }
             .onDisappear { github?.cancel() }
+            .sheet(item: $webPage) { page in
+                SafariView(url: page.url) { webPage = nil }.ignoresSafeArea()
+            }
         }
     }
 
     private var tokenSection: some View {
-        Section {
+        VStack(alignment: .leading, spacing: 12) {
             SecureField("Enter auth token", text: $token)
-                .font(.xMono(15))
+                .textStyle(.code, size: 15)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.go)
                 .onSubmit(connectWithToken)
-            Button(action: connectWithToken) {
-                HStack {
-                    Text("Connect with token")
-                    if tokenState == .checking { Spacer(); ProgressView() }
-                }
-            }
-            .disabled(token.trimmingCharacters(in: .whitespaces).isEmpty || tokenState == .checking)
-        } header: {
-            // A first row with a clear background is clipped to the section's rounded corner, so
-            // the explanation sits in the header.
-            VStack(alignment: .leading, spacing: 14) {
-                Text("This server requires authentication. Enter the token provided at startup, or sign in with GitHub when enabled.")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.xText2)
-                Text("Token")
-            }
-            .textCase(nil)
-        } footer: {
+                .padding(.horizontal, XumMetrics.space16)
+                .frame(minHeight: 48)
+                .card()
             switch tokenState {
-            case .rejected: Text("Token rejected").foregroundStyle(Color.xBad)
-            case .failed(let m): Text(m).foregroundStyle(Color.xBad)
+            case .rejected: errorText("Token rejected")
+            case .failed(let m): errorText(m)
             case .idle, .checking: EmptyView()
             }
+            Button(action: connectWithToken) {
+                ActionLabel(title: "Connect with Token", isLoading: tokenState == .checking)
+            }
+            .primaryActionStyle(controlSize: .large)
+            .disabled(token.trimmingCharacters(in: .whitespaces).isEmpty || tokenState == .checking)
         }
+    }
+
+    private func errorText(_ text: String) -> some View {
+        Text(text).textStyle(.caption).foregroundStyle(XumColor.destructive)
     }
 
     @ViewBuilder
     private func githubSection(_ github: GitHubSignIn) -> some View {
-        Section {
-            switch github.phase {
-            case .idle:
-                Button("Sign in with GitHub") { startGitHubLogin() }
-            case .starting:
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Starting GitHub login…").foregroundStyle(Color.xText2)
-                }
-            case .waiting(let code):
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Enter this code on GitHub:").font(.system(size: 14)).foregroundStyle(Color.xText2)
-                    HStack {
-                        Text(code.userCode)
-                            .font(.xMono(30, weight: .bold))
-                            .kerning(3)
-                            .textSelection(.enabled)
-                            .accessibilityLabel("Code \(code.userCode)")
-                        Spacer(minLength: 8)
-                        Button { copy(code.userCode) } label: {
-                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-                .padding(.vertical, 4)
-                Button {
-                    copy(code.userCode)
-                    openURL(code.verificationURL)
-                } label: {
-                    Label("Copy & Open GitHub", systemImage: "safari")
-                }
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Waiting for authorization…").foregroundStyle(Color.xText2)
-                }
-                Button("Cancel", role: .cancel) { github.cancel() }
-            case .failed(let error):
-                Text("GitHub login failed: \(error.localizedDescription)")
-                    .foregroundStyle(Color.xBad)
-                    .font(.system(size: 14))
-                Button("Retry GitHub login") { startGitHubLogin() }
-            case .done:
-                Label("Signed in with GitHub", systemImage: "checkmark.circle").foregroundStyle(Color.xOk)
+        switch github.phase {
+        case .idle:
+            Button { startGitHubLogin() } label: {
+                ActionLabel(title: "Sign In with GitHub", systemImage: "person.badge.key")
             }
-        } header: {
-            Text("GitHub")
+            .secondaryActionStyle(controlSize: .large)
+        case .starting:
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Starting GitHub sign-in…").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+            }
+            .padding(XumMetrics.space16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card()
+        case .waiting(let code):
+            waitingCard(code, github: github)
+        case .failed(let error):
+            ErrorAlertBox(message: "GitHub sign-in failed", detail: error.localizedDescription) {
+                Button("Try Again") { startGitHubLogin() }
+                    .buttonStyle(.plain)
+                    .textStyle(.callout)
+                    .foregroundStyle(XumColor.contentLink)
+            }
+        case .done:
+            Label("Signed in with GitHub", systemImage: "checkmark.circle")
+                .textStyle(.rowTitle)
+                .foregroundStyle(XumColor.success)
         }
+    }
+
+    private func waitingCard(_ code: GitHubDeviceCode, github: GitHubSignIn) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Enter this code on GitHub:").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+            HStack {
+                Text(code.userCode)
+                    .font(.geistMono(30, weight: .medium, relativeTo: .title))
+                    .kerning(3)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .textSelection(.enabled)
+                    .accessibilityLabel("Code \(code.userCode)")
+                Spacer(minLength: 8)
+                Button { copy(code.userCode) } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .textStyle(.callout)
+                }
+                .outlineActionStyle(minHeight: 36)
+            }
+            Button {
+                copy(code.userCode)
+                webPage = WebPage(url: code.verificationURL)
+            } label: {
+                ActionLabel(title: "Copy Code & Open GitHub", systemImage: "safari")
+            }
+            .primaryActionStyle(controlSize: .large)
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Waiting for authorization…").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                Spacer(minLength: 8)
+                Button("Cancel") { github.cancel() }
+                    .buttonStyle(.plain)
+                    .textStyle(.callout)
+                    .foregroundStyle(XumColor.contentLink)
+            }
+        }
+        .padding(XumMetrics.space16)
+        .card()
     }
 
     private func loadOptions() async {
@@ -142,6 +177,7 @@ struct SignInSheet: View {
         github?.start { session in
             model.servers.setCredential(.githubSession(session), for: id)
             model.signedIn(id)
+            webPage = nil
             dismiss()
         }
     }

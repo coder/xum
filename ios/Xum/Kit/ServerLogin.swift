@@ -19,7 +19,7 @@ enum ServerLoginError: Error, Equatable, LocalizedError {
         case .expired: "The GitHub code expired before it was entered. Start again."
         case .tooManyAttempts: "Too many GitHub login attempts. Wait a minute and try again."
         case .notConfigured: "This server does not have GitHub login turned on."
-        case .cancelled: "GitHub login was cancelled."
+        case .cancelled: "The server stopped this GitHub sign-in before it finished. Try again."
         case .invalidResponse: "Server returned an invalid GitHub login response"
         case .missingSession: "The server did not return a session."
         case .server(let m), .transport(let m): m
@@ -185,8 +185,11 @@ final class GitHubSignIn {
             onSession(token)
             phase = .done
         } catch {
+            // Only the user's Cancel cancels this task, and cancel() already went back to idle.
+            // Any other end, including the server cancelling the flow because the waiting
+            // request dropped while Safari was in front, is a failure the user can retry.
             guard !Task.isCancelled else { return }
-            phase = error == .cancelled ? .idle : .failed(error)
+            phase = .failed(error)
         }
     }
 
