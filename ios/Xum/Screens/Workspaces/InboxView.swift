@@ -23,12 +23,12 @@ struct InboxView: View {
     var body: some View {
         Group {
             if entries.isEmpty {
-                ContentUnavailableView("Nothing needs you", systemImage: "tray")
+                EmptyStateView("Nothing needs you", systemImage: "tray")
             } else {
                 List(entries) { entry in
                     row(entry)
                 }
-                .listStyle(.plain)
+                .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
             }
         }
@@ -40,30 +40,28 @@ struct InboxView: View {
         Button {
             model.open(entry.id)
         } label: {
-            HStack(spacing: 12) {
-                StatusIcon(streaming: false, attention: entry.attention, todosDone: false)
+            HStack(spacing: XumMetrics.space12) {
+                StatusGlyph(appearance: StatusAppearance(streaming: false, attention: entry.attention, todosDone: false, scratch: entry.workspace.isScratch))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.workspace.displayName)
-                        .font(.geistMono(15, weight: .semibold))
+                        .textStyle(entry.workspace.isScratch ? .rowTitle : .codeTitle, size: entry.workspace.isScratch ? nil : 15)
                         .foregroundStyle(XumColor.contentPrimary)
                         .lineLimit(1)
                     Text(detail(entry))
-                        .font(.system(size: 14))
+                        .textStyle(.caption)
                         .foregroundStyle(entry.attention.isWaiting ? XumColor.warning : XumColor.destructive)
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
                 Text(RelativeTime.short(entry.recency))
-                    .font(.system(size: 13))
+                    .textStyle(.caption)
                     .foregroundStyle(XumColor.contentSecondary)
+                    .monospacedDigit()
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 66)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets())
-        .listRowSeparator(.hidden)
-        .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(XumColor.surfaceSecondary))
+        .surfaceListRow(minHeight: 64)
     }
 
     private func detail(_ entry: Entry) -> String {

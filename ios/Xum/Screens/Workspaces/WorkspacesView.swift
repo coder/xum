@@ -19,41 +19,37 @@ struct WorkspacesView: View {
                     // A later refresh or archive failure keeps the loaded rows and says so.
                     .safeAreaInset(edge: .top, spacing: 0) {
                         if let err = list.error {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle").foregroundStyle(XumColor.destructive)
-                                Text(err).font(.geist(13)).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
-                                Spacer(minLength: 0)
-                                Button("Retry") { Task { await list.refresh() } }.font(.geist(13, weight: .semibold))
+                            ErrorAlertBox(message: err) {
+                                Button("Retry") { Task { await list.refresh() } }
+                                    .buttonStyle(.plain)
+                                    .textStyle(.callout)
+                                    .foregroundStyle(XumColor.contentLink)
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(XumColor.surfaceSecondary)
+                            .padding(.vertical, 8)
+                            .background(XumColor.surfacePrimary)
                         }
                     }
                 } else if let err = list.error {
-                    ContentUnavailableView {
-                        Label("Can't reach \(model.servers.current?.name ?? "server")", systemImage: "wifi.exclamationmark")
-                    } description: {
-                        Text(err)
-                    } actions: {
-                        Button("Try Again") { Task { await list.refresh() } }.buttonStyle(.glass)
-                        Button("Switch Server") { model.sheet = .servers }
+                    EmptyStateView("Can't reach \(model.servers.current?.name ?? "server")", systemImage: "wifi.exclamationmark", description: err) {
+                        Button("Try Again") { Task { await list.refresh() } }.primaryActionStyle(controlSize: .large)
+                        Button("Switch Server") { model.sheet = .servers }.secondaryActionStyle(controlSize: .large)
                     }
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else if let server = model.servers.current {
                 // The record exists but its token does not (see ServerStore.refreshReachability).
-                ContentUnavailableView {
-                    Label("Sign in to \(server.name) again", systemImage: "key")
-                } description: {
-                    Text("This iPhone has no token for this server. Paste its connection link to add one.")
-                } actions: {
-                    Button("Paste Link") { model.sheet = .connectLink(prefill: nil) }.buttonStyle(.glass)
-                    Button("Switch Server") { model.sheet = .servers }
+                EmptyStateView(
+                    "Sign in to \(server.name) again",
+                    systemImage: "key",
+                    description: "This iPhone has no token for this server. Paste its connection link to add one."
+                ) {
+                    Button("Paste Link") { model.sheet = .connectLink(prefill: nil) }.primaryActionStyle(controlSize: .large)
+                    Button("Switch Server") { model.sheet = .servers }.secondaryActionStyle(controlSize: .large)
                 }
             } else {
-                ContentUnavailableView("No server", systemImage: "server.rack")
+                EmptyStateView("No server", systemImage: "server.rack")
             }
         }
         .background(XumColor.surfacePrimary.ignoresSafeArea())
@@ -89,13 +85,9 @@ struct WorkspacesView: View {
     }
 
     private var emptyView: some View {
-        ContentUnavailableView {
-            Label("No workspaces", systemImage: "square.stack.3d.up")
-        } description: {
-            Text("Start a new chat to create one.")
-        } actions: {
+        EmptyStateView("No workspaces", systemImage: "square.stack.3d.up", description: "Start a new chat to create one.") {
             Button("New Chat") { model.sheet = .newChat(projectPath: nil) }
-                .buttonStyle(.borderedProminent)
+                .primaryActionStyle(controlSize: .large)
         }
     }
 
@@ -114,11 +106,11 @@ struct WorkspacesView: View {
                     }
                 } header: {
                     SectionLabel("\(section.title) · \(section.items.count)")
-                        .textCase(nil)
                 }
             }
         }
         .scrollContentBackground(.hidden)
+        .scrollTopFade()
         .refreshable { await list.refresh() }
         .confirmationDialog(lossyTitle, isPresented: Binding(get: { lossyArchive != nil }, set: { if !$0 { lossyArchive = nil } }),
                             titleVisibility: .visible, presenting: lossyArchive) { pending in
@@ -226,41 +218,9 @@ enum WorkspaceFilter: CaseIterable, Hashable {
     }
 }
 
-/// 20 pt leading status icon (docs/02 §6): running, waiting, failed, done or idle.
-struct StatusIcon: View {
-    let streaming: Bool
-    let attention: Attention?
-    let todosDone: Bool
-    var scratch = false
-
-    var body: some View {
-        Group {
-            if streaming {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .symbolEffect(.rotate, options: .repeating)
-            } else if let attention {
-                switch attention {
-                case .question, .planReady, .approval:
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(XumColor.warning)
-                case .error:
-                    Image(systemName: "xmark.circle").foregroundStyle(XumColor.destructive)
-                }
-            } else if todosDone {
-                Image(systemName: "checkmark").foregroundStyle(XumColor.success)
-            } else if scratch {
-                Image(systemName: "bubble.left").foregroundStyle(XumColor.contentSecondary)
-            } else {
-                Image(systemName: "circle").foregroundStyle(XumColor.contentSecondary)
-            }
-        }
-        .font(.system(size: 20))
-        .frame(width: 20, height: 20)
-    }
-}
-
-/// One workspace row: status icon, mono branch name, status line, trailing time (+ accent dot
-/// when waiting). First/last rows round the section's `xCell` card.
+/// One workspace row (Coder Agents docs/10 row anatomy): the status glyph, the name on one line,
+/// the status line, and a trailing column with the relative time over the unread dot (waiting on
+/// you) or the diff stat.
 struct WorkspaceRow: View {
     let workspace: Workspace
     let activity: WorkspaceActivity?
@@ -273,67 +233,67 @@ struct WorkspaceRow: View {
 
     private var waiting: Bool { attention?.isWaiting ?? false }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                StatusIcon(
-                    streaming: activity?.streaming == true,
-                    attention: attention,
-                    todosDone: ["✅", "✓", "✔️"].contains(activity?.statusLine?.emoji ?? ""),
-                    scratch: workspace.isScratch
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(workspace.displayName)
-                        .font(workspace.isScratch ? .system(size: 16) : .geistMono(15, weight: waiting ? .bold : .medium))
-                        .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentPrimary)
-                        .lineLimit(1)
-                    statusLine
-                }
-                Spacer(minLength: 8)
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text(RelativeTime.short(activity?.recency ?? workspace.createdAt))
-                        .font(.system(size: 13))
-                        .foregroundStyle(XumColor.contentSecondary)
-                    if waiting {
-                        StatusDot(color: XumColor.contentPrimary)
-                    } else if let diff, diff.added + diff.removed > 0 {
-                        HStack(spacing: 4) {
-                            Text("+\(diff.added)").foregroundStyle(XumColor.success)
-                            Text("−\(diff.removed)").foregroundStyle(XumColor.destructive)
-                        }
-                        .font(.geistMono(12, weight: .medium))
-                    }
-                }
-            }
-            .padding(.horizontal, sidebar ? 12 : 16)
-            .frame(minHeight: sidebar ? 52 : (workspace.isScratch ? 60 : 70))
-        }
-        .listRowInsets(sidebar ? EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8) : EdgeInsets())
-        .listRowSeparator(sidebar ? .hidden : .automatic)
-        .listRowBackground(background)
-    }
-
-    @ViewBuilder private var background: some View {
-        if sidebar {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(selected ? XumColor.surfaceTertiary : .clear)
-                .padding(.horizontal, 8)
-        } else {
-            ZStack { XumColor.surfaceSecondary; if selected { XumColor.surfaceTertiary } }
-        }
-    }
-
-    private var shape: some Shape {
-        UnevenRoundedRectangle(
-            topLeadingRadius: isFirst ? 26 : 0,
-            bottomLeadingRadius: isLast ? 26 : 0,
-            bottomTrailingRadius: isLast ? 26 : 0,
-            topTrailingRadius: isFirst ? 26 : 0,
-            style: .continuous
+    private var status: StatusAppearance {
+        StatusAppearance(
+            streaming: activity?.streaming == true,
+            attention: attention,
+            todosDone: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
+            scratch: workspace.isScratch
         )
     }
 
-    @ViewBuilder
+    var body: some View {
+        HStack(spacing: XumMetrics.space12) {
+            StatusGlyph(appearance: status)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(workspace.displayName)
+                    .textStyle(workspace.isScratch ? .rowTitle : .codeTitle, size: workspace.isScratch ? nil : 15)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                statusLine
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(RelativeTime.short(activity?.recency ?? workspace.createdAt))
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .monospacedDigit()
+                if waiting {
+                    StatusDot(color: XumColor.contentLink)
+                } else if let diff, diff.added + diff.removed > 0 {
+                    DiffStatText(additions: diff.added, deletions: diff.removed)
+                }
+            }
+        }
+        .modifier(RowChrome(sidebar: sidebar, selected: selected, minHeight: workspace.isScratch ? 56 : 64))
+    }
+
+    private struct RowChrome: ViewModifier {
+        let sidebar: Bool
+        let selected: Bool
+        let minHeight: CGFloat
+
+        func body(content: Content) -> some View {
+            if sidebar {
+                content
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 52)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            // The web marks the current chat with `surface-quaternary` at 50%.
+                            .fill(selected ? XumColor.surfaceQuaternary.opacity(0.5) : .clear)
+                            .padding(.horizontal, 8)
+                    )
+            } else {
+                content
+                    .contentShape(Rectangle())
+                    .surfaceListRow(minHeight: minHeight)
+            }
+        }
+    }
+
     private var statusLine: some View {
         HStack(spacing: 0) {
             if let prefix {
@@ -348,11 +308,11 @@ struct WorkspaceRow: View {
                 Text("Idle").foregroundStyle(XumColor.contentSecondary)
             }
         }
-        .font(.system(size: 14))
+        .textStyle(.caption)
         .lineLimit(1)
     }
 
-    /// `ssh · ` for remote runtimes, in the runtime blue (docs/03 §6).
+    /// `ssh · ` for remote runtimes, in `content-link` (docs/03 §6).
     private var prefix: String? {
         switch workspace.runtime {
         case .ssh: "ssh · "

@@ -27,31 +27,29 @@ struct SearchView: View {
                     Button {
                         model.open(w.id)
                     } label: {
-                        HStack(spacing: 12) {
+                        HStack(spacing: XumMetrics.space12) {
                             Image(systemName: w.isScratch ? "message" : "arrow.triangle.branch")
-                                .font(.system(size: 18))
+                                .font(.system(size: 16))
                                 .foregroundStyle(XumColor.contentSecondary)
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(w.displayName)
-                                    .font(.geistMono(15, weight: .medium))
+                                    .textStyle(w.isScratch ? .rowTitle : .codeTitle, size: w.isScratch ? nil : 15)
                                     .foregroundStyle(XumColor.contentPrimary)
                                     .lineLimit(1)
                                 Text(w.projectName)
-                                    .font(.system(size: 14))
+                                    .textStyle(.caption)
                                     .foregroundStyle(XumColor.contentSecondary)
                                     .lineLimit(1)
                             }
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 60)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(XumColor.surfaceSecondary))
+                    .surfaceListRow(minHeight: 60)
                 }
-                .listStyle(.plain)
+                .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
             }
         }
