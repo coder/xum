@@ -14,6 +14,10 @@ struct UATFrame: Codable, Equatable {
     var x, y, w, h: Double
     init(_ r: CGRect) { x = r.minX; y = r.minY; w = r.width; h = r.height }
     var rect: CGRect { CGRect(x: x, y: y, width: w, height: h) }
+    /// Layout reports sub-point float noise (63.0 vs 63.00000000000004) after a sheet closes.
+    func moved(from o: UATFrame) -> Bool {
+        [x - o.x, y - o.y, w - o.w, h - o.h].contains { abs($0) >= 0.5 }
+    }
 }
 
 /// One scenario's evidence, attached as `uat-<test>.json` and merged by `ios/scripts/uat-device.sh`.

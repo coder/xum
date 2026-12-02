@@ -30,15 +30,13 @@ final class ActionsUAT: UATCase {
         swipe(row, toLeading: false)
         surfaces["swipe trailing"] = settleLabels(excluding: baseline)
         attachScreenshot("swipe-trailing")
-        swipe(row, toLeading: true)
-        usleep(500_000)
+        closeSwipe()
 
         event("swipe leading")
         swipe(row, toLeading: true)
         surfaces["swipe leading"] = settleLabels(excluding: baseline)
         attachScreenshot("swipe-leading")
-        swipe(row, toLeading: false)
-        usleep(500_000)
+        closeSwipe()
 
         event("context menu open")
         row.press(forDuration: 1.2)
@@ -150,10 +148,22 @@ final class ActionsUAT: UATCase {
     // MARK: Helpers
 
     /// A partial swipe (40% of the row) that reveals the actions without the full-swipe action.
+    // Screen coordinates, not the cell's: a cell with revealed actions is offset, so a drag
+    // anchored to it can start off screen (x = -162 on a 393pt screen).
     func swipe(_ row: XCUIElement, toLeading: Bool) {
-        let a = row.coordinate(withNormalizedOffset: CGVector(dx: toLeading ? 0.15 : 0.85, dy: 0.5))
-        let b = row.coordinate(withNormalizedOffset: CGVector(dx: toLeading ? 0.55 : 0.45, dy: 0.5))
+        let width = app.windows.firstMatch.frame.width
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let y = row.frame.midY
+        let a = origin.withOffset(CGVector(dx: width * (toLeading ? 0.15 : 0.85), dy: y))
+        let b = origin.withOffset(CGVector(dx: width * (toLeading ? 0.55 : 0.45), dy: y))
         a.press(forDuration: 0.05, thenDragTo: b, withVelocity: 600, thenHoldForDuration: 0.05)
+    }
+
+    // A tap on the large title closes revealed swipe actions. A counter swipe can open the other
+    // edge's actions, and both edges allow a full swipe.
+    func closeSwipe() {
+        app.navigationBars.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
+        usleep(500_000)
     }
 
     func settleLabels(excluding before: Set<String>) -> [String] {

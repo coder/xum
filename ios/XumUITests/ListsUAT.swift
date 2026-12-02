@@ -176,7 +176,7 @@ final class ListsUAT: UATCase {
 
         let after = sample("menus end", chrome)
         for key in ["serverPill", "filter", "newChat", "navBar"] {
-            if let a = before.frames[key], let b = after.frames[key], a != b {
+            if let a = before.frames[key], let b = after.frames[key], b.moved(from: a) {
                 finding("sticky-chrome", "\(key) frame changed after the sheets closed: \(a.rect) -> \(b.rect)")
             }
         }

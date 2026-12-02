@@ -158,7 +158,7 @@ if input.offset == nil, launches.count >= 2, blankRuns.count >= 2 {
 }
 if input.offset == nil && !synced {
     var best = -1.0
-    for k in stride(from: -2.0, through: 8.0, by: 0.02) {
+    for k in stride(from: -10.0, through: 10.0, by: 0.02) {
         let s = score(k)
         if s > best + 1e-9 { best = s; offset = k }
     }
