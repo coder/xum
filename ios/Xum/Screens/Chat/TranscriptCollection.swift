@@ -122,6 +122,8 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         collectionView.allowsSelection = false
         collectionView.contentInsetAdjustmentBehavior = .always
         collectionView.keyboardDismissMode = .interactive
+        // A transcript shorter than the screen does not scroll, so without the bounce a drag can't hide the keyboard.
+        collectionView.alwaysBounceVertical = true
         collectionView.delegate = self
         // Hidden until the first layout is pinned to the end, so opening never shows a jump.
         collectionView.alpha = 0
