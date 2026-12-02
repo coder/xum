@@ -26,25 +26,12 @@ final class ActionsUAT: UATCase {
         XCTAssertTrue(row.isHittable, "\(title) not reachable")
 
         let baseline = buttonLabels()
-        event("swipe trailing")
-        swipe(row, toLeading: false)
-        surfaces["swipe trailing"] = settleLabels(excluding: baseline)
-        attachScreenshot("swipe-trailing")
-        closeSwipe()
-
-        event("swipe leading")
-        swipe(row, toLeading: true)
-        surfaces["swipe leading"] = settleLabels(excluding: baseline)
-        attachScreenshot("swipe-leading")
-        closeSwipe()
-
         event("context menu open")
         row.press(forDuration: 1.2)
         surfaces["context menu"] = settleLabels(excluding: baseline)
         attachScreenshot("context-menu")
         event("context menu close")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
-        usleep(600_000)
+        closeContextMenu()
 
         row.tap()
         event("chat open")
@@ -58,6 +45,25 @@ final class ActionsUAT: UATCase {
         attachScreenshot("more-menu")
         event("more menu close")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+
+        // Swipes go last: after a swipe the cell's accessibility frame keeps the revealed offset
+        // although the row has closed on screen, so a later press or tap on the cell misses it.
+        launch()
+        XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
+        let listRow = revealCell(title)
+        XCTAssertTrue(listRow.isHittable, "\(title) not reachable after relaunch")
+        let listBaseline = buttonLabels()
+        event("swipe trailing")
+        swipe(listRow, toLeading: false)
+        surfaces["swipe trailing"] = settleLabels(excluding: listBaseline)
+        attachScreenshot("swipe-trailing")
+        closeSwipe()
+
+        event("swipe leading")
+        swipe(listRow, toLeading: true)
+        surfaces["swipe leading"] = settleLabels(excluding: listBaseline)
+        attachScreenshot("swipe-leading")
+        closeSwipe()
 
         for (k, v) in surfaces { report.notes["labels.\(k)"] = v.joined(separator: " | ") }
         compare(surfaces)
@@ -157,6 +163,17 @@ final class ActionsUAT: UATCase {
         let a = origin.withOffset(CGVector(dx: width * (toLeading ? 0.15 : 0.85), dy: y))
         let b = origin.withOffset(CGVector(dx: width * (toLeading ? 0.55 : 0.45), dy: y))
         a.press(forDuration: 0.05, thenDragTo: b, withVelocity: 600, thenHoldForDuration: 0.05)
+    }
+
+    // A tap on the status bar does not reach the menu's dimmed background, so the menu stayed
+    // open and the next row tap landed on its Archive item. Tap beside the menu until it closes.
+    func closeContextMenu() {
+        let item = app.buttons["Archive workspace"]
+        for dx in [0.97, 0.03] where item.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)).tap()
+            _ = waitGone(item, timeout: 1.5)
+        }
+        XCTAssertFalse(item.exists, "context menu did not close")
     }
 
     // A tap on the large title closes revealed swipe actions. A counter swipe can open the other
