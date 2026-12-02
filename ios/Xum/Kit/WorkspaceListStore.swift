@@ -589,7 +589,6 @@ final class WorkspaceListStore {
         try await actions.regenerateTitle(id)
     }
 
-    /// Adds a workspace the server just made (a fork) before its metadata event arrives.
     /// The row's live state, filled from the store now and kept current by `syncRows`.
     func rowState(_ id: String) -> WorkspaceRowState {
         if let state = rowStates[id] { return state }
@@ -617,7 +616,7 @@ final class WorkspaceListStore {
         let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
         let ids = Set(workspaces.map(\.id))
-        rowStates = rowStates.filter { ids.contains($0.key) }
+        rowStates = rowStates.filter { ids.contains($0.key) || activity[$0.key] != nil }
         for (id, state) in rowStates { fill(state, id) }
     }
 
@@ -626,6 +625,7 @@ final class WorkspaceListStore {
                      unread: isUnread(id), subAgents: activeSubAgentCount(id))
     }
 
+    /// Adds a workspace the server just made (a fork) before its metadata event arrives.
     func upsert(_ w: Workspace) {
         if let i = workspaces.firstIndex(where: { $0.id == w.id }) { workspaces[i] = w } else { workspaces.append(w) }
         addProject(of: w)

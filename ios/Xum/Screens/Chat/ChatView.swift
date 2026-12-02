@@ -506,7 +506,8 @@ struct ChatView: View {
         a.compacting = store.autoCompacting || streaming?.compaction != nil
         a.runtimeDetail = store.runtimeDetail
         a.runningToolName = runningTool.map { $0.name }
-        a.workspaceStatusMessage = model.list?.activity[workspaceId]?.statusLine?.message
+        // The row's own state: reading `activity` re-rendered the transcript on every workspace's activity event.
+        a.workspaceStatusMessage = model.list?.rowState(workspaceId).activity?.statusLine?.message
         if let last = streaming?.parts.last {
             switch last {
             case .reasoning: a.isReasoning = true
