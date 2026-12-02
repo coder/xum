@@ -27,7 +27,7 @@ struct WelcomeView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.xBg2)
+        .background(XumColor.surfacePrimary)
         .onAppear(perform: checkClipboard)
     }
 
@@ -43,13 +43,13 @@ struct WelcomeView: View {
         VStack(alignment: .leading, spacing: 0) {
             Wordmark(size: 44)
             Text("Connect to your Xum server")
-                .font(.xLargeTitle)
-                .foregroundStyle(Color.xText)
+                .font(XumTextStyle.title.font)
+                .foregroundStyle(XumColor.contentPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 36)
             Text("Agents run on your computer or dev box. This app steers them over your network, and nothing runs on the phone.")
                 .font(.system(size: 16))
-                .foregroundStyle(Color.xText2)
+                .foregroundStyle(XumColor.contentSecondary)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 10)
@@ -69,12 +69,12 @@ struct WelcomeView: View {
             Divider().padding(.leading, 58)
             stepRow("03", step3)
         }
-        .background(Color.xCell, in: RoundedRectangle(cornerRadius: 26))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 26))
     }
 
     private var step1: some View {
         Text("Run ")
-            + Text("xum server").font(.xMono(14)).foregroundStyle(Color.xCode)
+            + Text("xum server").font(.geistMono(14)).foregroundStyle(XumColor.contentPrimary)
             + Text(" or open Xum on desktop")
     }
 
@@ -90,12 +90,12 @@ struct WelcomeView: View {
     private func stepRow(_ number: String, _ content: some View) -> some View {
         HStack(spacing: 12) {
             Text(number)
-                .font(.xMono(13, weight: .medium))
-                .foregroundStyle(Color.xAccent)
+                .font(.geistMono(13, weight: .medium))
+                .foregroundStyle(XumColor.contentPrimary)
                 .frame(width: 30, alignment: .leading)
             content
                 .font(.system(size: 16))
-                .foregroundStyle(Color.xText)
+                .foregroundStyle(XumColor.contentPrimary)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -122,8 +122,8 @@ struct WelcomeView: View {
             }
             .buttonStyle(.glass)
             Text("https://host:3000/?token=…")
-                .font(.xMono(12))
-                .foregroundStyle(Color.xText3)
+                .font(.geistMono(12))
+                .foregroundStyle(XumColor.contentSecondary)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 6)
         }

@@ -30,16 +30,16 @@ struct SearchView: View {
                         HStack(spacing: 12) {
                             Image(systemName: w.isScratch ? "message" : "arrow.triangle.branch")
                                 .font(.system(size: 18))
-                                .foregroundStyle(Color.xText3)
+                                .foregroundStyle(XumColor.contentSecondary)
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(w.displayName)
-                                    .font(.xMono(15, weight: .medium))
-                                    .foregroundStyle(Color.xText)
+                                    .font(.geistMono(15, weight: .medium))
+                                    .foregroundStyle(XumColor.contentPrimary)
                                     .lineLimit(1)
                                 Text(w.projectName)
                                     .font(.system(size: 14))
-                                    .foregroundStyle(Color.xText2)
+                                    .foregroundStyle(XumColor.contentSecondary)
                                     .lineLimit(1)
                             }
                         }
@@ -49,13 +49,13 @@ struct SearchView: View {
                     .buttonStyle(.plain)
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
-                    .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color.xCell))
+                    .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(XumColor.surfaceSecondary))
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
             }
         }
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Search")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Workspaces and projects")
     }

@@ -88,7 +88,7 @@ struct ToolGroupCard: View {
                     ForEach(tools) { tool in
                         ToolRow(tool: tool) { onTap(tool) }
                             .background(
-                                tool.id == inspectedId ? Color.xAccentSoft : .clear,
+                                tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
                     }
@@ -98,7 +98,7 @@ struct ToolGroupCard: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
-        .background(Color.xFill2, in: RoundedRectangle(cornerRadius: 18))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var headerRow: some View {
@@ -107,12 +107,12 @@ struct ToolGroupCard: View {
                 .font(.system(size: 10, weight: .semibold))
                 .rotationEffect(.degrees(expanded ? 90 : 0))
             Text(tools.count == 1 ? "1 step" : "\(tools.count) steps").fontWeight(.medium)
-            if let span { Text("· " + ChatFormat.duration(span)).foregroundStyle(Color.xText3) }
+            if let span { Text("· " + ChatFormat.duration(span)).foregroundStyle(XumColor.contentSecondary) }
             Spacer(minLength: 8)
             statusLabel
         }
         .font(.system(size: 13))
-        .foregroundStyle(Color.xText2)
+        .foregroundStyle(XumColor.contentSecondary)
         .frame(height: 32)
         .contentShape(Rectangle())
     }
@@ -121,12 +121,12 @@ struct ToolGroupCard: View {
         if anyRunning {
             HStack(spacing: 6) {
                 Text("Running…")
-                ProgressView().controlSize(.small).tint(.xAccent)
+                ProgressView().controlSize(.small).tint(XumColor.contentPrimary)
             }
         } else if anyFailed {
-            Text("Failed").foregroundStyle(Color.xBad)
+            Text("Failed").foregroundStyle(XumColor.destructive)
         } else {
-            Text("Done").foregroundStyle(Color.xOk)
+            Text("Done").foregroundStyle(XumColor.success)
         }
     }
 }
@@ -149,8 +149,8 @@ struct ToolRow: View {
         HStack(spacing: 10) {
             Image(systemName: ToolMeta.icon(tool.name)).font(.system(size: 12))
             Text(ToolMeta.summary(tool))
-                .font(.xMono(13))
-                .foregroundStyle(Color.xText)
+                .font(.geistMono(13))
+                .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
@@ -165,39 +165,39 @@ struct ToolRow: View {
         if let pill = ToolMeta.passedPill(tool) {
             Text(pill)
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color.xOk)
+                .foregroundStyle(XumColor.success)
                 .padding(.horizontal, 7)
                 .frame(height: 20)
-                .background(Color.xDiffAdd, in: Capsule())
+                .background(XumColor.surfaceGitAdded, in: Capsule())
         } else if let counts = ToolMeta.editCounts(tool) {
             HStack(spacing: 4) {
-                Text("+\(counts.added)").foregroundStyle(Color.xOk)
-                Text("−\(counts.removed)").foregroundStyle(Color.xBad)
+                Text("+\(counts.added)").foregroundStyle(XumColor.success)
+                Text("−\(counts.removed)").foregroundStyle(XumColor.destructive)
             }
-            .font(.xMono(13))
+            .font(.geistMono(13))
         } else if tool.state == .running {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 durationText
             }
         } else if let label = ToolMeta.trailingLabel(tool) {
-            Text(label).font(.xMono(13)).foregroundStyle(Color.xText3)
+            Text(label).font(.geistMono(13)).foregroundStyle(XumColor.contentSecondary)
         }
     }
 
     private var durationText: some View {
         Text(tool.duration.map { ChatFormat.duration($0) } ?? "")
-            .font(.xMono(13))
-            .foregroundStyle(Color.xText3)
+            .font(.geistMono(13))
+            .foregroundStyle(XumColor.contentSecondary)
     }
 
     @ViewBuilder private var statusIcon: some View {
         switch tool.state {
         case .running:
-            ProgressView().controlSize(.small).tint(.xAccent)
+            ProgressView().controlSize(.small).tint(XumColor.contentPrimary)
         case .done:
-            Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.xOk)
+            Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.success)
         case .failed:
-            Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.xBad)
+            Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.destructive)
         }
     }
 }
@@ -210,7 +210,7 @@ struct LiveOutput: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 Text(line)
-                    .font(.xMono(12))
+                    .font(.geistMono(12))
                     .foregroundStyle(color(for: line))
                     .lineLimit(1)
                     .frame(height: 18)
@@ -218,7 +218,7 @@ struct LiveOutput: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
-        .background(Color.xCodeBg, in: RoundedRectangle(cornerRadius: 12))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var lines: [String] {
@@ -226,8 +226,8 @@ struct LiveOutput: View {
     }
 
     private func color(for line: String) -> Color {
-        if line.contains("RUNS") { return .xWarn }
-        if line.contains("PASS") { return .xOk }
-        return .xText2
+        if line.contains("RUNS") { return XumColor.warning }
+        if line.contains("PASS") { return XumColor.success }
+        return XumColor.contentSecondary
     }
 }

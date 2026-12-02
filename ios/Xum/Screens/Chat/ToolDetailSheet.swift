@@ -49,8 +49,8 @@ struct ToolDetailSheet: View {
                 .padding(.top, 16)
             if tab == .diff, let path {
                 Text(path)
-                    .font(.xMono(12))
-                    .foregroundStyle(Color.xText2)
+                    .font(.geistMono(12))
+                    .foregroundStyle(XumColor.contentSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -66,7 +66,7 @@ struct ToolDetailSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
         }
-        .background(Color.xBg)
+        .background(XumColor.surfacePrimary)
         .presentationDetents([.large])
     }
 
@@ -82,7 +82,7 @@ struct ToolDetailSheet: View {
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Color.xText)
+                    .foregroundStyle(XumColor.contentPrimary)
                     .frame(width: 44, height: 44)
             }
             .glassCircle()
@@ -90,8 +90,8 @@ struct ToolDetailSheet: View {
             Spacer(minLength: 8)
             VStack(spacing: 1) {
                 Text(title)
-                    .font(.xMono(15, weight: .semibold))
-                    .foregroundStyle(Color.xText)
+                    .font(.geistMono(15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 subtitle
             }
@@ -99,7 +99,7 @@ struct ToolDetailSheet: View {
             ShareLink(item: shareText) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 17))
-                    .foregroundStyle(Color.xText)
+                    .foregroundStyle(XumColor.contentPrimary)
                     .frame(width: 44, height: 44)
             }
             .glassCircle()
@@ -112,14 +112,14 @@ struct ToolDetailSheet: View {
             Text(tool.name)
             if let c = counts {
                 Text("·")
-                Text("+\(c.added)").foregroundStyle(Color.xOk)
-                Text("−\(c.removed)").foregroundStyle(Color.xBad)
+                Text("+\(c.added)").foregroundStyle(XumColor.success)
+                Text("−\(c.removed)").foregroundStyle(XumColor.destructive)
             } else if let label = ToolMeta.trailingLabel(tool) {
                 Text("· \(label)")
             }
         }
-        .font(.xMono(12))
-        .foregroundStyle(Color.xText2)
+        .font(.geistMono(12))
+        .foregroundStyle(XumColor.contentSecondary)
     }
 
     @ViewBuilder private var content: some View {
@@ -165,8 +165,8 @@ struct ToolDetailSheet: View {
     private var diffView: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(Diff.hunkHeader(diff))
-                .font(.xMono(12))
-                .foregroundStyle(Color.xThink)
+                .font(.geistMono(12))
+                .foregroundStyle(XumColor.contentSecondary)
                 .padding(.leading, 46)
                 .frame(height: 26)
             ForEach(Array(diff.enumerated()), id: \.offset) { _, line in
@@ -175,7 +175,7 @@ struct ToolDetailSheet: View {
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.xCodeBg, in: RoundedRectangle(cornerRadius: 18))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .padding(.vertical, 8)
     }
@@ -183,28 +183,28 @@ struct ToolDetailSheet: View {
     private func diffRow(_ line: DiffLine) -> some View {
         HStack(spacing: 0) {
             Text(line.newNumber.map(String.init) ?? "")
-                .foregroundStyle(Color.xText3)
+                .foregroundStyle(XumColor.contentSecondary)
                 .frame(width: 28, alignment: .trailing)
                 .padding(.trailing, 4)
             Text(line.kind == .context ? "" : line.sign)
-                .foregroundStyle(line.kind == .add ? Color.xOk : Color.xBad)
+                .foregroundStyle(line.kind == .add ? XumColor.success : XumColor.destructive)
                 .frame(width: 14)
             Text(Syntax.highlight(line.text.isEmpty ? " " : line.text))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.xMono(13))
+        .font(.geistMono(13))
         .frame(height: 22)
-        .foregroundStyle(Color.xText)
+        .foregroundStyle(XumColor.contentPrimary)
         .background(rowBackground(line.kind))
     }
 
     private func rowBackground(_ kind: DiffLine.Kind) -> Color? {
         switch kind {
         case .context: nil
-        case .del: Color.xDiffDel
-        case .add: Color.xDiffAdd
+        case .del: XumColor.surfaceGitDeleted
+        case .add: XumColor.surfaceGitAdded
         }
     }
 
@@ -215,17 +215,17 @@ struct ToolDetailSheet: View {
                     HStack(spacing: 0) {
                         Text("\(i + 1)")
                             .frame(width: 26, alignment: .trailing)
-                            .foregroundStyle(Color.xText3)
+                            .foregroundStyle(XumColor.contentSecondary)
                             .padding(.trailing, 6)
                         Text(line.isEmpty ? " " : line)
                             .frame(minWidth: 320, maxWidth: .infinity, alignment: .leading)
                     }
-                    .font(.xMono(11.5))
-                    .foregroundStyle(Color.xText)
+                    .font(.geistMono(11.5))
+                    .foregroundStyle(XumColor.contentPrimary)
                     .frame(height: 19)
                 }
             }
-            .background(Color.xCodeBg, in: RoundedRectangle(cornerRadius: 18))
+            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18))
             .padding(.vertical, 8)
         }
     }
@@ -233,7 +233,7 @@ struct ToolDetailSheet: View {
     private func emptyText(_ s: String) -> some View {
         Text(s)
             .font(.system(size: 14))
-            .foregroundStyle(Color.xText3)
+            .foregroundStyle(XumColor.contentSecondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 40)
     }
@@ -266,14 +266,14 @@ struct ToolDetailSheet: View {
                 .accessibilityLabel("Open in Review")
             }
             .glassCapsule()
-            .foregroundStyle(Color.xText)
+            .foregroundStyle(XumColor.contentPrimary)
             Button {
                 onAsk(askText)
                 dismiss()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "bubble.left").font(.system(size: 13))
-                    Text("Ask about these lines").font(.system(size: 15, weight: .semibold))
+                    Text("Ask about these lines").font(.geist(15, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
@@ -302,13 +302,13 @@ struct SegmentedTabs: View {
                 Button { selection = i } label: {
                     Text(options[i])
                         .font(.system(size: 14, weight: i == selection ? .semibold : .regular))
-                        .foregroundStyle(Color.xText)
+                        .foregroundStyle(XumColor.contentPrimary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 32)
                         .background {
                             if i == selection {
                                 RoundedRectangle(cornerRadius: 16)
-                                    .fill(Color.xRaised)
+                                    .fill(XumColor.surfaceTertiary)
                                     .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
                             }
                         }
@@ -318,7 +318,7 @@ struct SegmentedTabs: View {
             }
         }
         .padding(2)
-        .background(Color.xFill2, in: Capsule())
+        .background(XumColor.surfaceSecondary, in: Capsule())
     }
 }
 
@@ -350,10 +350,10 @@ enum Syntax {
     static func highlight(_ line: String) -> AttributedString {
         var out = AttributedString(line)
         for m in line.matches(of: /"[^"]*"|'[^']*'|`[^`]*`/) {
-            if let r = Range(m.range, in: out) { out[r].foregroundColor = Color.xCode }
+            if let r = Range(m.range, in: out) { out[r].foregroundColor = XumColor.contentPrimary }
         }
         for m in line.matches(of: /\b[A-Za-z]+\b/) where keywords.contains(String(m.output)) {
-            if let r = Range(m.range, in: out), out[r].foregroundColor == nil { out[r].foregroundColor = Color.xAccent }
+            if let r = Range(m.range, in: out), out[r].foregroundColor == nil { out[r].foregroundColor = XumColor.contentPrimary }
         }
         return out
     }

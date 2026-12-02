@@ -22,13 +22,14 @@ struct Composer: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 10) {
             TextField(placeholder, text: $text, axis: .vertical)
-                .font(.system(size: 16))
+                .textStyle(.body)
+                .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1...6)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 2)
                 .focused($focused)
-            HStack(spacing: 6) {
+            HStack(spacing: ComposerMetrics.spacing) {
                 // Clipped, not clip-disabled: on narrow widths (Duo cover) the chips scroll under
                 // their own edge instead of drawing over the attach button.
                 ScrollView(.horizontal, showsIndicators: false) { chips }
@@ -38,70 +39,62 @@ struct Composer: View {
                 attachButton
                 sendStopButton
             }
-            .padding(.top, 12)
         }
-        .padding(.init(top: 14, leading: 10, bottom: 10, trailing: 10))
-        .glassRect(28)
+        .padding(.init(top: 12, leading: 16, bottom: 8, trailing: 10))
+        .glassRect(26)
         .popover(isPresented: $showPicker, arrowEdge: .bottom) {
             PickersPopover(agent: $agent, modelId: $modelId, thinking: $thinking)
                 .presentationCompactAdaptation(.popover)
+                .presentationBackground(XumColor.surfacePrimary)
         }
     }
 
     private var chips: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: ComposerMetrics.spacing) {
             chip {
                 HStack(spacing: 6) {
                     StatusDot(color: AgentOption.color(agent), size: 8)
                     Text(AgentOption.label(agent))
                 }
-                .foregroundStyle(AgentOption.color(agent))
             }
             chip {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(ModelName.display(modelId))
+                    EffortBars(fraction: EffortBars.fraction(of: thinking))
+                    Text(thinking.chip)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(XumColor.contentSecondary)
                         .rotationEffect(.degrees(showPicker ? 180 : 0))
                 }
             }
-            chip { Text(thinking.chip) }
         }
     }
 
     private func chip<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Button { showPicker = true } label: {
             content()
-                .font(.system(size: 15, weight: .medium))
-                .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 9)
-                .frame(height: 32)
-                .background(Color.xFill2, in: Capsule())
-                .contentShape(Capsule())
+                .composerChip(isPresented: showPicker)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(Color.xText)
     }
 
     private var contextChip: some View {
-        HStack(spacing: 6) {
-            ContextRing(fraction: contextFraction)
-        }
-        .frame(width: 32, height: 32)
-        .background(Color.xFill2, in: Circle())
-        .accessibilityLabel(contextFraction.map { "Context \(Int(($0 * 100).rounded()))% used" } ?? "Context usage")
+        ContextRing(fraction: contextFraction ?? 0, color: ContextRing.color(contextFraction ?? 0))
+            .frame(width: ComposerMetrics.roundButton, height: ComposerMetrics.roundButton)
+            .accessibilityElement()
+            .accessibilityLabel(contextFraction.map { "Context \(Int(($0 * 100).rounded()))% used" } ?? "Context usage")
     }
 
     private var attachButton: some View {
         Button { } label: {
             Image(systemName: "paperclip")
-                .font(.system(size: 17))
-                .frame(width: 30, height: 34)
-                .contentShape(Rectangle())
+                .composerRoundButton()
         }
-        .foregroundStyle(Color.xText2)
+        .buttonStyle(.plain)
         .disabled(true)
+        .opacity(0.5)
         .accessibilityLabel("Attach")
     }
 
@@ -109,39 +102,21 @@ struct Composer: View {
     @ViewBuilder private var sendStopButton: some View {
         if isStreaming, !canSend {
             Button(action: onStop) {
-                RoundedRectangle(cornerRadius: 2.5)
-                    .fill(Color.xBg)
-                    .frame(width: 12, height: 12)
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .composerRoundButton(prominent: true)
             }
-            .frame(width: 36, height: 36)
-            .background(Color.xText, in: Circle())
+            .buttonStyle(.plain)
             .accessibilityLabel("Stop")
         } else {
             Button(action: onSend) {
                 Image(systemName: "arrow.up")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 36, height: 36)
+                    .composerRoundButton(prominent: true)
             }
-            .background(canSend ? Color.xAccentFill : Color.xFill, in: Circle())
-            .foregroundStyle(canSend ? Color.white : Color.xText3)
+            .buttonStyle(.plain)
             .disabled(!canSend)
+            .opacity(canSend ? 1 : 0.32)
             .accessibilityLabel("Send")
         }
-    }
-}
-
-/// Context usage ring (trim from 12 o'clock).
-struct ContextRing: View {
-    let fraction: Double?
-
-    var body: some View {
-        ZStack {
-            Circle().stroke(Color.xFill, lineWidth: 2.5)
-            Circle()
-                .trim(to: max(0, min(1, fraction ?? 0)))
-                .stroke(Color.xText2, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-        }
-        .frame(width: 16, height: 16)
     }
 }

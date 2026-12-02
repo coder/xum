@@ -20,9 +20,9 @@ struct ConnectLinkSheet: View {
 
         var color: Color? {
             switch self {
-            case .reachable: .xOk
-            case .unreachable, .rejected: .xBad
-            case .checking, .idle: .xText3
+            case .reachable: XumColor.success
+            case .unreachable, .rejected: XumColor.destructive
+            case .checking, .idle: XumColor.contentSecondary
             }
         }
 
@@ -58,19 +58,19 @@ struct ConnectLinkSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    SectionCaption(text: "Link")
+                    SectionLabel("Link")
                     linkField.padding(.top, 8)
                     if pastedFromMac {
                         pastedRow.padding(.top, 8)
                     }
                     if let link = parsed {
-                        SectionCaption(text: "Parsed").padding(.top, 22)
+                        SectionLabel("Parsed").padding(.top, 22)
                         parsedGroup(link).padding(.top, 8)
                         if !link.isProtectedTransport { cleartextWarning.padding(.top, 12) }
                         nameGroup(link).padding(.top, 12)
                         Text("The token stays in this iPhone's Keychain. Revoke it any time from Server Access on the computer.")
                             .font(.system(size: 13))
-                            .foregroundStyle(Color.xText3)
+                            .foregroundStyle(XumColor.contentSecondary)
                             .lineSpacing(2)
                             .padding(.top, 10)
                     }
@@ -80,18 +80,18 @@ struct ConnectLinkSheet: View {
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(Color.xBg2)
+            .background(XumColor.surfacePrimary)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color.xText)
+                            .foregroundStyle(XumColor.contentPrimary)
                     }
                 }
                 ToolbarItem(placement: .principal) {
-                    Text("Connection Link").font(.system(size: 17, weight: .semibold))
+                    Text("Connection Link").font(.geist(17, weight: .semibold))
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: confirm) {
@@ -107,14 +107,14 @@ struct ConnectLinkSheet: View {
                 Button { model.sheet = .scanner } label: {
                     Label("Scan a QR code instead", systemImage: "qrcode.viewfinder")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color.xAccent)
+                        .foregroundStyle(XumColor.contentPrimary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
                 }
                 .padding(.bottom, 8)
                 .frame(maxWidth: .infinity)
                 // Opaque, so the form does not show through when it scrolls under the button.
-                .background(Color.xBg2)
+                .background(XumColor.surfacePrimary)
             }
             .task(id: "\(text)|\(cleartextAllowedFor?.absoluteString ?? "")") { await probe() }
             .task { checkClipboardOrigin() }
@@ -175,17 +175,17 @@ struct ConnectLinkSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             Label("This link is not encrypted", systemImage: "lock.open")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.xWarn)
+                .foregroundStyle(XumColor.warning)
             Text("Anyone on this network can read the token and use it to run commands on the server. Use an HTTPS link if the server has one.")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.xText2)
+                .foregroundStyle(XumColor.contentSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             Toggle("Connect over plain HTTP", isOn: allowCleartext)
                 .font(.system(size: 15))
-                .tint(Color.xWarn)
+                .tint(XumColor.warning)
         }
         .padding(14)
-        .background(Color.xWarn.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        .background(XumColor.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
     }
 
     /// The "Pasted from your Mac" row shows only when the prefill still matches the clipboard.
@@ -198,30 +198,30 @@ struct ConnectLinkSheet: View {
     private var linkField: some View {
         HStack(alignment: .top, spacing: 8) {
             TextField("https://host:3000/?token=…", text: $text, axis: .vertical)
-                .font(.xMono(14))
+                .font(.geistMono(14))
                 .lineLimit(2...5)
             if !text.isEmpty {
                 Button { text = "" } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Color.xText2)
+                        .foregroundStyle(XumColor.contentSecondary)
                         .frame(width: 24, height: 24)
-                        .background(Color.xFill, in: Circle())
+                        .background(XumColor.surfaceTertiary, in: Circle())
                 }
             }
         }
         .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 12))
-        .background(Color.xFill2, in: RoundedRectangle(cornerRadius: 22))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 22))
     }
 
     private var pastedRow: some View {
         HStack(spacing: 6) {
             Image(systemName: "doc.on.clipboard")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.xAccent)
+                .foregroundStyle(XumColor.contentPrimary)
             Text("Pasted from your Mac")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.xText2)
+                .foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.leading, 16)
     }
@@ -230,26 +230,26 @@ struct ConnectLinkSheet: View {
         VStack(spacing: 0) {
             kvRow("Host") {
                 Text(link.host)
-                    .font(.xMono(14))
+                    .font(.geistMono(14))
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Divider()
             kvRow("Port") {
                 Text(link.port.map(String.init) ?? "")
-                    .font(.xMono(14))
+                    .font(.geistMono(14))
             }
             Divider()
             kvRow("Token") {
                 HStack(spacing: 4) {
                     Text(revealToken ? link.token : "•••••••• \(link.tokenLast4)")
-                        .font(.xMono(14))
+                        .font(.geistMono(14))
                         .lineLimit(1)
                         .truncationMode(.head)
                     Button { revealToken.toggle() } label: {
                         Image(systemName: revealToken ? "eye.slash" : "eye")
                             .font(.system(size: 13))
-                            .foregroundStyle(Color.xText2)
+                            .foregroundStyle(XumColor.contentSecondary)
                             .frame(width: 32, height: 32)
                     }
                 }
@@ -257,18 +257,18 @@ struct ConnectLinkSheet: View {
             Divider()
             kvRow("Status") {
                 HStack(spacing: 7) {
-                    StatusDot(color: status.color ?? .xText3)
-                    Text(status.label).font(.system(size: 15)).foregroundStyle(Color.xText2)
+                    StatusDot(color: status.color ?? XumColor.contentSecondary)
+                    Text(status.label).font(.geist(15)).foregroundStyle(XumColor.contentSecondary)
                 }
             }
         }
         .padding(.horizontal, 16)
-        .background(Color.xFill2, in: RoundedRectangle(cornerRadius: 26))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 26))
     }
 
     private func nameGroup(_ link: ConnectionLink) -> some View {
         HStack {
-            Text("Name").font(.system(size: 15)).foregroundStyle(Color.xText2)
+            Text("Name").font(.geist(15)).foregroundStyle(XumColor.contentSecondary)
             Spacer()
             TextField("Name", text: Binding(
                 get: { name.isEmpty ? link.suggestedName : name },
@@ -279,14 +279,14 @@ struct ConnectLinkSheet: View {
         }
         .padding(.horizontal, 16)
         .frame(minHeight: 46)
-        .background(Color.xFill2, in: RoundedRectangle(cornerRadius: 26))
+        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 26))
     }
 
     private func kvRow<Value: View>(_ key: String, @ViewBuilder value: () -> Value) -> some View {
         HStack {
             Text(key)
                 .font(.system(size: 15))
-                .foregroundStyle(Color.xText2)
+                .foregroundStyle(XumColor.contentSecondary)
                 .frame(width: 74, alignment: .leading)
             Spacer(minLength: 12)
             value()

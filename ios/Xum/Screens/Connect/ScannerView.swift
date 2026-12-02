@@ -198,16 +198,16 @@ struct ScanResultCard: View {
     var body: some View {
         HStack(spacing: 12) {
             RoundedRectangle(cornerRadius: 24)
-                .fill(Color.xAccentFill)
+                .fill(XumColor.surfaceInvertPrimary)
                 .frame(width: 48, height: 48)
                 .overlay(Image(systemName: "server.rack").font(.system(size: 20)).foregroundStyle(.white))
             VStack(alignment: .leading, spacing: 2) {
                 Text(link.suggestedName)
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Color.xText)
+                    .foregroundStyle(XumColor.contentPrimary)
                 Text(hostDisplay)
-                    .font(.xMono(12.5))
-                    .foregroundStyle(Color.xText2)
+                    .font(.geistMono(12.5))
+                    .foregroundStyle(XumColor.contentSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -248,14 +248,14 @@ struct ScannerCore: View {
 
     var body: some View {
         ZStack {
-            Color.xCam
+            Color.black
             if !unavailable {
                 CameraPreviewView(session: camera.session)
             }
             if unavailable {
                 VStack(spacing: 10) {
                     Image(systemName: "camera.badge.ellipsis").font(.system(size: 30, weight: .light))
-                    Text("Camera unavailable").font(.system(size: 15))
+                    Text("Camera unavailable").font(.geist(15))
                 }
                 .foregroundStyle(Color.white.opacity(0.7))
             }
@@ -316,7 +316,7 @@ struct ScannerCore: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 14, weight: .semibold))
                                 .frame(width: 32, height: 32)
-                                .background(Color.xFill2, in: Circle())
+                                .background(XumColor.surfaceSecondary, in: Circle())
                         }
                     }
                     .padding(.leading, 16)
@@ -337,7 +337,7 @@ struct ScannerCore: View {
             VStack {
                 HStack {
                     Text("Scan pairing code")
-                        .font(.xCaption)
+                        .font(XumTextStyle.meta.font)
                         .kerning(0.4)
                         .foregroundStyle(Color.white.opacity(0.8))
                     Spacer()
@@ -346,7 +346,7 @@ struct ScannerCore: View {
                 Spacer()
                 HStack(spacing: 8) {
                     Image(systemName: "qrcode.viewfinder").font(.system(size: 13))
-                    Text("Point at the code in Server Access").font(.system(size: 14))
+                    Text("Point at the code in Server Access").font(.geist(14))
                 }
                 .foregroundStyle(Color.white)
                 .padding(.horizontal, 16)
@@ -373,10 +373,10 @@ struct ScannerCore: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Scan the pairing code")
                 .font(.system(size: 21, weight: .semibold))
-                .foregroundStyle(Color.xText)
+                .foregroundStyle(XumColor.contentPrimary)
             Text("On your computer, open Xum › Settings › Server Access and choose Pair device.")
                 .font(.system(size: 15))
-                .foregroundStyle(Color.xText2)
+                .foregroundStyle(XumColor.contentSecondary)
                 .padding(.top, 6)
             HStack(spacing: 10) {
                 Button { model.sheet = .connectLink(prefill: nil) } label: {

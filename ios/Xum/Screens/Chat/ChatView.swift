@@ -53,10 +53,10 @@ struct ChatView: View {
                 if let store {
                     chat(store)
                 } else {
-                    Color.xBg
+                    XumColor.surfacePrimary
                 }
             }
-            .background { Color.xBg.ignoresSafeArea() }
+            .background { XumColor.surfacePrimary.ignoresSafeArea() }
             if sizeClass == .regular, showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -90,7 +90,7 @@ struct ChatView: View {
             if let info {
                 WorkspaceInfoView(store: info, chat: store) { showInfo = false }
                     .presentationDetents([.medium, .large])
-                    .presentationBackground(Color.xBg2)
+                    .presentationBackground(XumColor.surfacePrimary)
             }
         }
         .task(id: pendingQuestion?.toolCallId) {
@@ -120,7 +120,7 @@ struct ChatView: View {
         }
         .frame(width: 410)
         .frame(maxHeight: .infinity)
-        .background { Color.xBg2.ignoresSafeArea() }
+        .background { XumColor.surfacePrimary.ignoresSafeArea() }
         .transition(.move(edge: .trailing))
     }
 
@@ -199,13 +199,13 @@ struct ChatView: View {
     private func chat(_ store: ChatStore) -> some View {
         VStack(spacing: 0) {
             if let error = store.lastError {
-                banner(error, tint: .xBad, icon: "exclamationmark.triangle")
+                banner(error, tint: XumColor.destructive, icon: "exclamationmark.triangle")
             }
             if store.autoCompacting {
-                banner("Compacting the conversation to free up context", tint: .xAccent, icon: "arrow.down.right.and.arrow.up.left")
+                banner("Compacting the conversation to free up context", tint: XumColor.contentPrimary, icon: "arrow.down.right.and.arrow.up.left")
             }
             if let connection = store.connectionError {
-                banner(connection, tint: .xWarn, icon: "wifi.exclamationmark")
+                banner(connection, tint: XumColor.warning, icon: "wifi.exclamationmark")
             }
             messages(store)
         }
@@ -437,7 +437,7 @@ struct ChatView: View {
     private func banner(_ text: String, tint: Color, icon: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon).font(.system(size: 12))
-            Text(text).font(.system(size: 13)).lineLimit(2)
+            Text(text).font(.geist(13)).lineLimit(2)
         }
         .foregroundStyle(tint)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -484,8 +484,8 @@ struct ChatView: View {
         ToolbarItem(placement: .principal) {
             VStack(spacing: 1) {
                 Text(workspace?.displayName ?? workspaceId)
-                    .font(.xMono(15, weight: .semibold))
-                    .foregroundStyle(Color.xText)
+                    .font(.geistMono(15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 subtitle
             }
@@ -503,7 +503,7 @@ struct ChatView: View {
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .foregroundStyle(showInfo ? Color.xAccent : Color.xText)
+                .foregroundStyle(showInfo ? XumColor.contentPrimary : XumColor.contentPrimary)
                 .accessibilityLabel("Workspace info")
                 Menu {
                     Button("Copy workspace name") {
@@ -519,7 +519,7 @@ struct ChatView: View {
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .foregroundStyle(Color.xText)
+                .foregroundStyle(XumColor.contentPrimary)
                 .accessibilityLabel("More")
             }
 
@@ -530,10 +530,10 @@ struct ChatView: View {
     private var subtitle: some View {
         let ws = workspace
         let runtime = ws?.runtime ?? .local
-        let base = Color.xText2
+        let base = XumColor.contentSecondary
         return HStack(spacing: 0) {
             Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
-            Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? Color.xSsh : base)
+            Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
             Text(" · \(serverName)").foregroundStyle(base)
         }
         .font(.system(size: 12))

@@ -113,12 +113,13 @@ struct RegularRootView: View {
         } else if let id = model.shownWorkspaceId {
             ChatView(workspaceId: id).id(id)
         } else {
-            ContentUnavailableView("Pick a workspace", systemImage: "folder", description: Text("Its chat opens here."))
+            EmptyStateView("Pick a workspace", systemImage: "folder", description: "Its chat opens here.")
+                .background(XumColor.surfacePrimary)
         }
     }
 }
 
-/// Sidebar tabs (`.sbtabs`): 48 high capsule on `fill2`; the selected tab is raised with its label,
+/// Sidebar tabs (`.sbtabs`): 48 high capsule on `surface-secondary`; the selected tab is raised with its label,
 /// the others are icon only.
 struct SidebarTabs: View {
     @Environment(AppModel.self) private var model
@@ -136,15 +137,15 @@ struct SidebarTabs: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: icon)
-                        if selected { Text(label).font(.system(size: 14, weight: .semibold)) }
+                        if selected { Text(label).font(.geist(14, weight: .semibold)) }
                     }
-                    .foregroundStyle(selected ? Color.xAccent : Color.xText2)
+                    .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
                     .frame(maxWidth: selected ? .infinity : 52, minHeight: 40)
-                    .background(selected ? Color.xRaised : .clear, in: Capsule())
+                    .background(selected ? XumColor.surfaceTertiary : .clear, in: Capsule())
                     .overlay(alignment: .topTrailing) {
                         if tab == .inbox, let n = model.list?.waitingCount, n > 0 {
-                            Text("\(n)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                                .frame(minWidth: 17, minHeight: 17).background(Color.xAccentFill, in: Capsule())
+                            Text("\(n)").font(.geist(11, weight: .semibold)).foregroundStyle(XumColor.contentInvert)
+                                .frame(minWidth: 17, minHeight: 17).background(XumColor.surfaceInvertPrimary, in: Capsule())
                                 .offset(x: -6, y: 2)
                         }
                     }
@@ -156,7 +157,7 @@ struct SidebarTabs: View {
         }
         .padding(4)
         .frame(height: 48)
-        .background(Color.xFill2, in: Capsule())
+        .background(XumColor.surfaceSecondary, in: Capsule())
         .glassEffect(.regular, in: .capsule)
     }
 }

@@ -32,7 +32,7 @@ struct InboxView: View {
                 .scrollContentBackground(.hidden)
             }
         }
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Inbox")
     }
 
@@ -44,18 +44,18 @@ struct InboxView: View {
                 StatusIcon(streaming: false, attention: entry.attention, todosDone: false)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.workspace.displayName)
-                        .font(.xMono(15, weight: .semibold))
-                        .foregroundStyle(Color.xText)
+                        .font(.geistMono(15, weight: .semibold))
+                        .foregroundStyle(XumColor.contentPrimary)
                         .lineLimit(1)
                     Text(detail(entry))
                         .font(.system(size: 14))
-                        .foregroundStyle(entry.attention.isWaiting ? Color.xWarn : Color.xBad)
+                        .foregroundStyle(entry.attention.isWaiting ? XumColor.warning : XumColor.destructive)
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
                 Text(RelativeTime.short(entry.recency))
                     .font(.system(size: 13))
-                    .foregroundStyle(Color.xText3)
+                    .foregroundStyle(XumColor.contentSecondary)
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 66)
@@ -63,7 +63,7 @@ struct InboxView: View {
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets())
         .listRowSeparator(.hidden)
-        .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color.xCell))
+        .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(XumColor.surfaceSecondary))
     }
 
     private func detail(_ entry: Entry) -> String {

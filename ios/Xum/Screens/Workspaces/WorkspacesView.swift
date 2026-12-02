@@ -20,14 +20,14 @@ struct WorkspacesView: View {
                     .safeAreaInset(edge: .top, spacing: 0) {
                         if let err = list.error {
                             HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.xBad)
-                                Text(err).font(.system(size: 13)).foregroundStyle(Color.xText).lineLimit(2)
+                                Image(systemName: "exclamationmark.triangle").foregroundStyle(XumColor.destructive)
+                                Text(err).font(.geist(13)).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
                                 Spacer(minLength: 0)
-                                Button("Retry") { Task { await list.refresh() } }.font(.system(size: 13, weight: .semibold))
+                                Button("Retry") { Task { await list.refresh() } }.font(.geist(13, weight: .semibold))
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
-                            .background(Color.xCell)
+                            .background(XumColor.surfaceSecondary)
                         }
                     }
                 } else if let err = list.error {
@@ -56,12 +56,12 @@ struct WorkspacesView: View {
                 ContentUnavailableView("No server", systemImage: "server.rack")
             }
         }
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
         .navigationBarTitleDisplayMode(sidebar ? .large : .automatic)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { ServerMenuButton() }
-            ToolbarItemGroup(placement: .topBarTrailing) { trailingCapsule.foregroundStyle(Color.xText) }
+            ToolbarItemGroup(placement: .topBarTrailing) { trailingCapsule.foregroundStyle(XumColor.contentPrimary) }
         }
     }
 
@@ -113,7 +113,7 @@ struct WorkspacesView: View {
                         row(w, index: i, count: section.items.count, list: list)
                     }
                 } header: {
-                    SectionCaption(text: "\(section.title) · \(section.items.count)")
+                    SectionLabel("\(section.title) · \(section.items.count)")
                         .textCase(nil)
                 }
             }
@@ -237,21 +237,21 @@ struct StatusIcon: View {
         Group {
             if streaming {
                 Image(systemName: "arrow.triangle.2.circlepath")
-                    .foregroundStyle(Color.xAccent)
+                    .foregroundStyle(XumColor.contentPrimary)
                     .symbolEffect(.rotate, options: .repeating)
             } else if let attention {
                 switch attention {
                 case .question, .planReady, .approval:
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(Color.xWarn)
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(XumColor.warning)
                 case .error:
-                    Image(systemName: "xmark.circle").foregroundStyle(Color.xBad)
+                    Image(systemName: "xmark.circle").foregroundStyle(XumColor.destructive)
                 }
             } else if todosDone {
-                Image(systemName: "checkmark").foregroundStyle(Color.xOk)
+                Image(systemName: "checkmark").foregroundStyle(XumColor.success)
             } else if scratch {
-                Image(systemName: "bubble.left").foregroundStyle(Color.xText2)
+                Image(systemName: "bubble.left").foregroundStyle(XumColor.contentSecondary)
             } else {
-                Image(systemName: "circle").foregroundStyle(Color.xText3)
+                Image(systemName: "circle").foregroundStyle(XumColor.contentSecondary)
             }
         }
         .font(.system(size: 20))
@@ -284,8 +284,8 @@ struct WorkspaceRow: View {
                 )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(workspace.displayName)
-                        .font(workspace.isScratch ? .system(size: 16) : .xMono(15, weight: waiting ? .bold : .medium))
-                        .foregroundStyle(selected ? Color.xAccent : Color.xText)
+                        .font(workspace.isScratch ? .system(size: 16) : .geistMono(15, weight: waiting ? .bold : .medium))
+                        .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentPrimary)
                         .lineLimit(1)
                     statusLine
                 }
@@ -293,15 +293,15 @@ struct WorkspaceRow: View {
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(RelativeTime.short(activity?.recency ?? workspace.createdAt))
                         .font(.system(size: 13))
-                        .foregroundStyle(Color.xText3)
+                        .foregroundStyle(XumColor.contentSecondary)
                     if waiting {
-                        StatusDot(color: .xAccent)
+                        StatusDot(color: XumColor.contentPrimary)
                     } else if let diff, diff.added + diff.removed > 0 {
                         HStack(spacing: 4) {
-                            Text("+\(diff.added)").foregroundStyle(Color.xOk)
-                            Text("−\(diff.removed)").foregroundStyle(Color.xBad)
+                            Text("+\(diff.added)").foregroundStyle(XumColor.success)
+                            Text("−\(diff.removed)").foregroundStyle(XumColor.destructive)
                         }
-                        .font(.xMono(12, weight: .medium))
+                        .font(.geistMono(12, weight: .medium))
                     }
                 }
             }
@@ -316,10 +316,10 @@ struct WorkspaceRow: View {
     @ViewBuilder private var background: some View {
         if sidebar {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(selected ? Color.xAccentSoft : .clear)
+                .fill(selected ? XumColor.surfaceTertiary : .clear)
                 .padding(.horizontal, 8)
         } else {
-            ZStack { Color.xCell; if selected { Color.xAccentSoft } }
+            ZStack { XumColor.surfaceSecondary; if selected { XumColor.surfaceTertiary } }
         }
     }
 
@@ -337,15 +337,15 @@ struct WorkspaceRow: View {
     private var statusLine: some View {
         HStack(spacing: 0) {
             if let prefix {
-                Text(prefix).foregroundStyle(Color.xSsh)
+                Text(prefix).foregroundStyle(XumColor.contentLink)
             }
             if let attention {
                 Text(attention.line)
-                    .foregroundStyle(attention.isWaiting ? Color.xWarn : Color.xBad)
+                    .foregroundStyle(attention.isWaiting ? XumColor.warning : XumColor.destructive)
             } else if let message = activity?.statusLine?.message {
-                Text(message).foregroundStyle(Color.xText2)
+                Text(message).foregroundStyle(XumColor.contentSecondary)
             } else {
-                Text("Idle").foregroundStyle(Color.xText2)
+                Text("Idle").foregroundStyle(XumColor.contentSecondary)
             }
         }
         .font(.system(size: 14))

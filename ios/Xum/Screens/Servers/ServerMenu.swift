@@ -4,10 +4,10 @@ extension ServerStore {
     /// Dot colour for the status pill and menu rows: online ok, offline bad, unauthorized warn.
     func dotColor(for server: ServerRecord) -> Color {
         switch reachability[server.id] {
-        case .online: .xOk
-        case .offline: .xBad
-        case .unauthorized: .xWarn
-        case .checking, .unknown, nil: .xText3
+        case .online: XumColor.success
+        case .offline: XumColor.destructive
+        case .unauthorized: XumColor.warning
+        case .checking, .unknown, nil: XumColor.contentSecondary
         }
     }
 
@@ -49,8 +49,8 @@ struct ServerMenuButton: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(server.name)
                                 Text(server.hostLabel)
-                                    .font(.xMono(12))
-                                    .foregroundStyle(Color.xText2)
+                                    .font(.geistMono(12))
+                                    .foregroundStyle(XumColor.contentSecondary)
                             }
                             Spacer(minLength: 12)
                             HStack(spacing: 6) {
@@ -58,7 +58,7 @@ struct ServerMenuButton: View {
                                 Text(model.servers.statusLabel(for: server, runningCount: model.list?.runningCount ?? 0))
                             }
                             .font(.system(size: 13))
-                            .foregroundStyle(Color.xText2)
+                            .foregroundStyle(XumColor.contentSecondary)
                         }
                     }
                 }
@@ -82,7 +82,7 @@ struct ServerMenuButton: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))
             }
-            .foregroundStyle(Color.xText)
+            .foregroundStyle(XumColor.contentPrimary)
             .padding(.horizontal, 6)
 
         }
@@ -95,7 +95,7 @@ struct ServerMenuButton: View {
     private var currentName: String { currentServer?.name ?? "Servers" }
 
     private var currentDotColor: Color {
-        guard let s = currentServer else { return Color.xText3 }
+        guard let s = currentServer else { return XumColor.contentSecondary }
         return model.servers.dotColor(for: s)
     }
 }

@@ -11,19 +11,19 @@ struct AgentListDetail: View {
     var body: some View {
         List {
             if failed {
-                Text("Could not load agents.").font(.system(size: 14)).foregroundStyle(Color.xText2)
+                Text("Could not load agents.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
             }
             ForEach(agents, id: \.id) { agent in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(agent.name).font(.system(size: 16)).foregroundStyle(Color.xText)
-                    Text(agent.id).font(.xMono(12)).foregroundStyle(Color.xText3)
+                    Text(agent.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                    Text(agent.id).font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
                 }
                 .padding(.vertical, 4)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Agents")
         .navigationBarTitleDisplayMode(.inline)
         // Keyed by server: switching servers while this page is open loads the new one's list.
@@ -50,17 +50,17 @@ struct ProviderListDetail: View {
     var body: some View {
         List {
             if failed {
-                Text("Could not load providers.").font(.system(size: 14)).foregroundStyle(Color.xText2)
+                Text("Could not load providers.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
             }
             ForEach(providers, id: \.name) { provider in
                 HStack(spacing: 12) {
-                    Text(provider.name).font(.system(size: 16)).foregroundStyle(Color.xText)
+                    Text(provider.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                     Spacer(minLength: 8)
                     if provider.configured {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.xOk)
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(XumColor.success)
                             .accessibilityLabel("Configured")
                     } else {
-                        Text("Not configured").font(.system(size: 13)).foregroundStyle(Color.xText3)
+                        Text("Not configured").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
                     }
                 }
                 .padding(.vertical, 4)
@@ -68,7 +68,7 @@ struct ProviderListDetail: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Providers")
         .navigationBarTitleDisplayMode(.inline)
         // Keyed by server: switching servers while this page is open loads the new one's list.
@@ -102,16 +102,16 @@ struct ModelListDetail: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Models")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     private func row(_ title: String, value: String) -> some View {
         HStack(spacing: 12) {
-            Text(title).font(.system(size: 16)).foregroundStyle(Color.xText)
+            Text(title).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
             Spacer(minLength: 8)
-            Text(value).font(.xMono(14)).foregroundStyle(Color.xText2)
+            Text(value).font(.geistMono(14)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.vertical, 4)
     }
@@ -125,15 +125,15 @@ struct MCPListDetail: View {
     var body: some View {
         List {
             if failed {
-                Text("Could not load MCP servers.").font(.system(size: 14)).foregroundStyle(Color.xText2)
+                Text("Could not load MCP servers.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
             }
             ForEach(servers, id: \.self) { name in
-                Text(name).font(.system(size: 16)).foregroundStyle(Color.xText).padding(.vertical, 4)
+                Text(name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary).padding(.vertical, 4)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("MCP Servers")
         .navigationBarTitleDisplayMode(.inline)
         // Keyed by server: switching servers while this page is open loads the new one's list.
@@ -190,7 +190,7 @@ struct ServerAccessDetail: View {
             } footer: {
                 Text("Phones and browsers you pair can steer agents on \(serverName). Revoke one to sign it out.")
                     .font(.system(size: 15))
-                    .foregroundStyle(Color.xText2)
+                    .foregroundStyle(XumColor.contentSecondary)
                     .textCase(nil)
             }
             Section {
@@ -199,34 +199,34 @@ struct ServerAccessDetail: View {
                     sessionRow(session)
                 }
                 if failed {
-                    Text("Could not load sessions.").font(.system(size: 14)).foregroundStyle(Color.xText2)
-                        .listRowBackground(Color.xCell)
+                    Text("Could not load sessions.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
+                        .listRowBackground(XumColor.surfaceSecondary)
                 }
                 if let revokeError {
-                    Text(revokeError).font(.system(size: 14)).foregroundStyle(Color.xBad)
-                        .listRowBackground(Color.xCell)
+                    Text(revokeError).font(.geist(14)).foregroundStyle(XumColor.destructive)
+                        .listRowBackground(XumColor.surfaceSecondary)
                 }
             } header: {
-                SectionCaption(text: "Sessions · \(sessions.filter { !$0.isCurrent }.count + 1)").textCase(nil)
+                SectionLabel("Sessions · \(sessions.filter { !$0.isCurrent }.count + 1)").textCase(nil)
             }
             Section {
                 LabeledContent("Listen on") {
-                    Text(listen ?? "…").font(.xMono(14)).foregroundStyle(Color.xText2)
+                    Text(listen ?? "…").font(.geistMono(14)).foregroundStyle(XumColor.contentSecondary)
                 }
-                .listRowBackground(Color.xCell)
+                .listRowBackground(XumColor.surfaceSecondary)
                 LabeledContent("Allow LAN connections") {
-                    Text(lan.map { $0 ? "On" : "Off" } ?? "…").foregroundStyle(Color.xText2)
+                    Text(lan.map { $0 ? "On" : "Off" } ?? "…").foregroundStyle(XumColor.contentSecondary)
                 }
-                .listRowBackground(Color.xCell)
+                .listRowBackground(XumColor.surfaceSecondary)
             } header: {
-                SectionCaption(text: "Network").textCase(nil)
+                SectionLabel("Network").textCase(nil)
             } footer: {
-                Text("Change the bind address in Xum on the computer.").font(.system(size: 13)).foregroundStyle(Color.xText3)
+                Text("Change the bind address in Xum on the computer.").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
             }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Server Access")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -243,32 +243,32 @@ struct ServerAccessDetail: View {
         HStack(spacing: 12) {
             SettingsTileIcon(color: SettingsTile.slate, systemImage: "iphone")
             VStack(alignment: .leading, spacing: 2) {
-                Text(UIDevice.current.name).font(.system(size: 16)).foregroundStyle(Color.xText)
-                Text("This device · access token").font(.system(size: 13)).foregroundStyle(Color.xText2)
+                Text(UIDevice.current.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                Text("This device · access token").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
             }
             Spacer(minLength: 8)
-            StatusDot(color: .xOk)
-            Text("Now").font(.system(size: 14)).foregroundStyle(Color.xText2)
+            StatusDot(color: XumColor.success)
+            Text("Now").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.vertical, 4)
-        .listRowBackground(Color.xCell)
+        .listRowBackground(XumColor.surfaceSecondary)
     }
 
     private func sessionRow(_ session: ServerSession) -> some View {
         HStack(spacing: 12) {
             SettingsTileIcon(color: SettingsTile.blue, systemImage: "globe")
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.label).font(.system(size: 16)).foregroundStyle(Color.xText).lineLimit(1)
-                Text("last used \(RelativeTime.short(session.lastUsed))").font(.xMono(12)).foregroundStyle(Color.xText2)
+                Text(session.label).font(.geist(16)).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text("last used \(RelativeTime.short(session.lastUsed))").font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
             }
             Spacer(minLength: 8)
             Button("Revoke") { Task { await revoke(session) } }
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.xBad)
+                .foregroundStyle(XumColor.destructive)
                 .buttonStyle(.glass)
         }
         .padding(.vertical, 4)
-        .listRowBackground(Color.xCell)
+        .listRowBackground(XumColor.surfaceSecondary)
     }
 
     private func load() async {

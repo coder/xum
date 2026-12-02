@@ -41,7 +41,7 @@ struct NewChatView: View {
                     if let error {
                         Text(error)
                             .font(.system(size: 13))
-                            .foregroundStyle(Color.xBad)
+                            .foregroundStyle(XumColor.destructive)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12)
                     }
@@ -51,7 +51,7 @@ struct NewChatView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
-            .background(Color.xBg2.ignoresSafeArea())
+            .background(XumColor.surfacePrimary.ignoresSafeArea())
             .navigationTitle("New Chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -59,7 +59,7 @@ struct NewChatView: View {
                     Button {
                         model.sheet = nil
                     } label: {
-                        Image(systemName: "xmark").foregroundStyle(Color.xText)
+                        Image(systemName: "xmark").foregroundStyle(XumColor.contentPrimary)
                     }
                     .accessibilityLabel("Close")
                 }
@@ -95,16 +95,16 @@ struct NewChatView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(selectedProject?.name ?? "xum")
-                        .font(.xTitle)
-                        .foregroundStyle(Color.xText)
+                        .font(XumTextStyle.title.font)
+                        .foregroundStyle(XumColor.contentPrimary)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Color.xText2)
+                        .foregroundStyle(XumColor.contentSecondary)
                 }
                 Text(projectCaption)
-                    .font(.xMono(13))
+                    .font(.geistMono(13))
                     .lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(Color.xText2)
+                    .foregroundStyle(XumColor.contentSecondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 4)
@@ -128,58 +128,58 @@ struct NewChatView: View {
 
     private var startFromGroup: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SectionCaption(text: "Start from")
+            SectionLabel("Start from")
                 .padding(.leading, 16)
                 .padding(.top, 26)
                 .padding(.bottom, 8)
             VStack(spacing: 0) {
-                startRow(kind: .workspace, tile: Color.xAccentFill, icon: "folder") {
+                startRow(kind: .workspace, tile: XumColor.surfaceInvertPrimary, icon: "folder") {
                     HStack(spacing: 0) {
-                        Text("New workspace").font(.system(size: 16)).foregroundStyle(Color.xText)
+                        Text("New workspace").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                     }
                 } trailing: {
                     if startFrom == .workspace {
-                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.xAccent)
+                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
                     }
                 }
                 separator
                 startRow(kind: .scratch, tile: NewChatTile.slate, icon: "message") {
-                    Text("Scratch chat, no checkout").font(.system(size: 16)).foregroundStyle(Color.xText)
+                    Text("Scratch chat, no checkout").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                 } trailing: {
                     if startFrom == .scratch {
-                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.xAccent)
+                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
                     }
                 }
                 separator
                 startRow(kind: mostRecentWorkspace == nil ? nil : .fork, tile: NewChatTile.forkBlue, icon: "arrow.triangle.branch") {
                     HStack(spacing: 5) {
-                        Text("Fork").font(.system(size: 16)).foregroundStyle(Color.xText)
+                        Text("Fork").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                         if let name = mostRecentWorkspaceName {
-                            Text(name).font(.xMono(14.5, weight: .medium)).foregroundStyle(Color.xText)
+                            Text(name).font(.geistMono(14.5, weight: .medium)).foregroundStyle(XumColor.contentPrimary)
                                 .lineLimit(1).truncationMode(.middle)
                         }
                     }
                 } trailing: {
                     if startFrom == .fork {
-                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.xAccent)
+                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
                     }
                 }
                 separator
                 startRow(kind: nil, tile: NewChatTile.rust, icon: "cpu") {
                     HStack(spacing: 5) {
-                        Text("/orchestrate").font(.xMono(14.5, weight: .medium)).foregroundStyle(Color.xText)
-                        Text("across sub-agents").font(.system(size: 16)).foregroundStyle(Color.xText)
+                        Text("/orchestrate").font(.geistMono(14.5, weight: .medium)).foregroundStyle(XumColor.contentPrimary)
+                        Text("across sub-agents").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                     }
                 } trailing: { EmptyView() }
                 .disabled(true)
                 .opacity(0.55)
             }
-            .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color.xCell))
+            .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(XumColor.surfaceSecondary))
         }
     }
 
     private var separator: some View {
-        Rectangle().fill(Color.xSep).frame(height: 0.5).padding(.leading, 58)
+        Rectangle().fill(XumColor.border).frame(height: 0.5).padding(.leading, 58)
     }
 
     private func startRow<Label: View, Trailing: View>(kind: StartFrom?, tile: Color, icon: String,
@@ -226,9 +226,9 @@ struct NewChatView: View {
             } label: {
                 Chip {
                     HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(Color.xAccent)
+                        Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(XumColor.contentPrimary)
                         Text(runtime.label).fixedSize()
-                        Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(Color.xText2)
+                        Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(XumColor.contentSecondary)
                     }
                 }
             }
@@ -243,16 +243,16 @@ struct NewChatView: View {
             } label: {
                 Chip {
                     HStack(spacing: 6) {
-                        Text("from").foregroundStyle(Color.xText2)
-                        Text(branches.contains(trunk) ? trunk : "default").font(.xMono(14, weight: .medium))
-                        Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(Color.xText2)
+                        Text("from").foregroundStyle(XumColor.contentSecondary)
+                        Text(branches.contains(trunk) ? trunk : "default").font(.geistMono(14, weight: .medium))
+                        Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(XumColor.contentSecondary)
                     }
                 }
             }
             .disabled(branches.isEmpty)
             Chip {
                 HStack(spacing: 6) {
-                    Text("branch").foregroundStyle(Color.xText2)
+                    Text("branch").foregroundStyle(XumColor.contentSecondary)
                     Text("auto")
                 }
             }
@@ -294,8 +294,8 @@ struct NewChatView: View {
         } label: {
             Chip(selected: agentId != model.defaultAgent) {
                 HStack(spacing: 6) {
-                    StatusDot(color: agentId == "plan" ? .xPlan : .xAccentFill, size: 7)
-                    Text(Self.agentLabel(agentId)).foregroundStyle(Color.xAccent)
+                    StatusDot(color: agentId == "plan" ? XumColor.agentPlan : XumColor.surfaceInvertPrimary, size: 7)
+                    Text(Self.agentLabel(agentId)).foregroundStyle(XumColor.contentPrimary)
                 }
             }
         }
@@ -322,7 +322,7 @@ struct NewChatView: View {
             Chip {
                 HStack(spacing: 6) {
                     Text(ModelName.display(modelId))
-                    Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(Color.xText2)
+                    Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(XumColor.contentSecondary)
                 }
             }
         }
@@ -349,16 +349,16 @@ struct NewChatView: View {
         HStack(spacing: 14) {
         Image(systemName: "paperclip")
             .font(.system(size: 17))
-            .foregroundStyle(Color.xText2)
+            .foregroundStyle(XumColor.contentSecondary)
             .accessibilityLabel("Attach")
         Button {
             Task { await send() }
         } label: {
             Image(systemName: "arrow.up")
                 .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(canSend ? Color.white : Color.xText3)
+                .foregroundStyle(canSend ? Color.white : XumColor.contentSecondary)
                 .frame(width: 36, height: 36)
-                .background(Circle().fill(canSend ? Color.xAccentFill : Color.xFill))
+                .background(Circle().fill(canSend ? XumColor.surfaceInvertPrimary : XumColor.surfaceTertiary))
         }
         .buttonStyle(.plain)
         .disabled(!canSend)

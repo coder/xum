@@ -22,7 +22,7 @@ struct SettingsView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(sidebar ? 12 : 20)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(sidebar ? .large : .automatic)
         // Agent discovery needs a project, which a just-switched server lists a moment later.
@@ -38,9 +38,9 @@ struct SettingsView: View {
         content()
             .listRowInsets(EdgeInsets())
             .listRowSeparator(.hidden)
-            .listRowBackground(Color.xCell)
+            .listRowBackground(XumColor.surfaceSecondary)
             .overlay(alignment: .bottom) {
-                if !last { Rectangle().fill(Color.xSep).frame(height: 0.5).padding(.leading, 58) }
+                if !last { Rectangle().fill(XumColor.border).frame(height: 0.5).padding(.leading, 58) }
             }
     }
 
@@ -55,13 +55,13 @@ struct SettingsView: View {
                     model.sheet = .servers
                 } label: {
                     HStack(spacing: 12) {
-                        SettingsTileIcon(color: .xAccentFill, systemImage: "server.rack", size: 40, radius: 12)
+                        SettingsTileIcon(color: XumColor.surfaceInvertPrimary, systemImage: "server.rack", size: 40, radius: 12)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(serverName).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.xText)
+                            Text(serverName).font(.geist(17, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
                             reachabilityLine
                         }
                         Spacer(minLength: 8)
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.xText3)
+                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
                     }
                     .padding(paddedRow)
                     .frame(minHeight: 66)
@@ -75,10 +75,10 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 12) {
                         SettingsTileIcon(color: SettingsTile.slate, systemImage: "server.rack")
-                        Text("All Servers").font(.system(size: 16)).foregroundStyle(Color.xText)
+                        Text("All Servers").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                         Spacer(minLength: 8)
-                        Text("\(model.servers.servers.count)").font(.system(size: 16)).foregroundStyle(Color.xText2)
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.xText3)
+                        Text("\(model.servers.servers.count)").font(.geist(16)).foregroundStyle(XumColor.contentSecondary)
+                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
                     }
                     .padding(paddedRow)
                     .frame(minHeight: 52)
@@ -99,24 +99,24 @@ struct SettingsView: View {
         HStack(spacing: 6) {
             switch state {
             case .online(let ms, let version):
-                StatusDot(color: .xOk)
+                StatusDot(color: XumColor.success)
                 Text("Connected · \(version) · \(ms) ms")
             case .checking:
-                StatusDot(color: .xText3)
+                StatusDot(color: XumColor.contentSecondary)
                 Text("Checking…")
             case .unauthorized:
-                StatusDot(color: .xBad)
+                StatusDot(color: XumColor.destructive)
                 Text("Token rejected")
             case .offline:
-                StatusDot(color: .xBad)
+                StatusDot(color: XumColor.destructive)
                 Text("Offline")
             case .unknown:
-                StatusDot(color: .xText3)
+                StatusDot(color: XumColor.contentSecondary)
                 Text("Not checked")
             }
         }
         .font(.system(size: 13))
-        .foregroundStyle(Color.xText2)
+        .foregroundStyle(XumColor.contentSecondary)
     }
 
     // MARK: This iPhone
@@ -135,11 +135,11 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 12) {
                         SettingsTileIcon(color: SettingsTile.slate, systemImage: "circle.lefthalf.filled")
-                        Text("Appearance").font(.system(size: 16)).foregroundStyle(Color.xText)
+                        Text("Appearance").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                         Spacer(minLength: 8)
                         Text(Appearance(rawValue: appearance)?.label ?? Appearance.system.label)
-                            .font(.system(size: 16)).foregroundStyle(Color.xText2)
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.xText3)
+                            .font(.system(size: 16)).foregroundStyle(XumColor.contentSecondary)
+                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
                     }
                     .padding(paddedRow)
                     .frame(minHeight: 52)
@@ -149,17 +149,17 @@ struct SettingsView: View {
             cellRow(last: true) {
                 HStack(spacing: 12) {
                     SettingsTileIcon(color: SettingsTile.rust, systemImage: "bell")
-                    Text("Notifications").font(.system(size: 16)).foregroundStyle(Color.xText)
+                    Text("Notifications").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
                     Spacer(minLength: 8)
                     if !sidebar {
-                        Text("Done, needs you").font(.system(size: 16)).foregroundStyle(Color.xText2)
+                        Text("Done, needs you").font(.geist(16)).foregroundStyle(XumColor.contentSecondary)
                     }
                 }
                 .padding(paddedRow)
                 .frame(minHeight: 52)
             }
         } header: {
-            SectionCaption(text: "This iPhone").textCase(nil)
+            SectionLabel("This iPhone").textCase(nil)
         }
     }
 
@@ -202,7 +202,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            SectionCaption(text: "On \(serverName)").textCase(nil)
+            SectionLabel("On \(serverName)").textCase(nil)
         }
     }
 
@@ -212,7 +212,7 @@ struct SettingsView: View {
         if sidebar {
             Button { model.settingsPage = page } label: { label() }
                 .buttonStyle(.plain)
-                .listRowBackground(model.settingsPage == page ? Color.xAccentSoft : Color.xCell)
+                .listRowBackground(model.settingsPage == page ? XumColor.surfaceTertiary : XumColor.surfaceSecondary)
         } else {
             NavigationLink { page.view } label: { label() }
         }
@@ -221,10 +221,10 @@ struct SettingsView: View {
     private func detailRow(tile: Color, icon: String, title: String, value: String?) -> some View {
         HStack(spacing: 12) {
             SettingsTileIcon(color: tile, systemImage: icon)
-            Text(title).font(.system(size: 16)).foregroundStyle(Color.xText).lineLimit(1)
+            Text(title).font(.geist(16)).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
             Spacer(minLength: 8)
             if let value {
-                Text(value).font(.system(size: 16)).foregroundStyle(Color.xText2).lineLimit(1)
+                Text(value).font(.geist(16)).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
             }
         }
         .padding(paddedRow)
