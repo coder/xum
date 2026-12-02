@@ -63,6 +63,8 @@ struct NewChatView: View {
                     }
                 }
             }
+            .listSectionSpacing(16)
+            .contentMargins(.top, 4, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .background(XumColor.surfacePrimary.ignoresSafeArea())
             .safeAreaBar(edge: .bottom) {
@@ -114,9 +116,10 @@ struct NewChatView: View {
                 Label("Project", systemImage: "folder")
             }
             .pickerStyle(.menu)
+            .surfaceListRow()
             if startFrom == .fork {
                 if forkSources.isEmpty {
-                    LabeledContent("Fork from", value: "No workspaces to fork")
+                    LabeledContent("Fork from", value: "No workspaces to fork").surfaceListRow()
                 } else {
                     Picker(selection: Binding(get: { forkSource?.id ?? "" }, set: { forkSourceId = $0 })) {
                         ForEach(forkSources) { Text($0.displayName).tag($0.id) }
@@ -124,6 +127,7 @@ struct NewChatView: View {
                         Label("Fork from", systemImage: "arrow.triangle.branch")
                     }
                     .pickerStyle(.menu)
+                    .surfaceListRow()
                 }
             }
         }
@@ -168,7 +172,7 @@ struct NewChatView: View {
             }
             if choice.needsTrunk { branchRow }
         } header: {
-            Text("Where it runs")
+            SectionLabel("Where it runs")
         } footer: {
             Text("Same choices as Xum on desktop. Pairs a project does not support stay visible and say why. The new branch is named for you.")
         }
@@ -190,6 +194,7 @@ struct NewChatView: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel("\(title): \(value)")
+        .surfaceListRow()
     }
 
     private func optionButton(_ title: String, subtitle: String, checked: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -206,6 +211,7 @@ struct NewChatView: View {
                 ForEach(names, id: \.self) { Text($0).tag($0) }
             }
             .pickerStyle(.menu)
+            .surfaceListRow()
         } else if branchNames != nil {
             HStack {
                 Text("Branch from")
@@ -214,8 +220,9 @@ struct NewChatView: View {
                 Button("Retry") { if let p = selectedPath { Task { await loadBranches(p) } } }
                     .buttonStyle(.borderless)
             }
+            .surfaceListRow()
         } else {
-            LabeledContent("Branch from") { ProgressView().controlSize(.small) }
+            LabeledContent("Branch from") { ProgressView().controlSize(.small) }.surfaceListRow()
         }
     }
 
