@@ -1,0 +1,169 @@
+import XCTest
+
+/// The same workspace action must have the same name, order, confirmation and result on every
+/// surface: row swipe, row context menu and the chat's More menu.
+final class ActionsUAT: UATCase {
+    enum Concept: String, CaseIterable { case pin, rename, regenerate, read, fork, archive }
+
+    static func concept(_ label: String) -> Concept? {
+        let l = label.lowercased()
+        if l.contains("archived workspaces") || l.contains("restore") { return nil }
+        if l.contains("archive") { return .archive }
+        if l.hasPrefix("pin") || l.hasPrefix("unpin") { return .pin }
+        if l.contains("unread") || l.contains("mark read") || l.contains("mark as read") { return .read }
+        if l.contains("generate") { return .regenerate }
+        if l.contains("rename") || (l.contains("edit") && l.contains("title")) { return .rename }
+        if l.contains("fork") { return .fork }
+        return nil
+    }
+
+    func testActionsMatchAcrossSurfaces() throws {
+        launch()
+        XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
+        var surfaces: [String: [String]] = [:]
+        let title = "Filler 05"
+        let row = revealCell(title)
+        XCTAssertTrue(row.isHittable, "\(title) not reachable")
+
+        let baseline = buttonLabels()
+        event("swipe trailing")
+        swipe(row, toLeading: false)
+        surfaces["swipe trailing"] = settleLabels(excluding: baseline)
+        attachScreenshot("swipe-trailing")
+        swipe(row, toLeading: true)
+        usleep(500_000)
+
+        event("swipe leading")
+        swipe(row, toLeading: true)
+        surfaces["swipe leading"] = settleLabels(excluding: baseline)
+        attachScreenshot("swipe-leading")
+        swipe(row, toLeading: false)
+        usleep(500_000)
+
+        event("context menu open")
+        row.press(forDuration: 1.2)
+        surfaces["context menu"] = settleLabels(excluding: baseline)
+        attachScreenshot("context-menu")
+        event("context menu close")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        usleep(600_000)
+
+        row.tap()
+        event("chat open")
+        let more = app.buttons["More"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10), "chat More menu not found")
+        let chatBaseline = buttonLabels()
+        event("more menu open")
+        more.tap()
+        surfaces["chat More menu"] = settleLabels(excluding: chatBaseline)
+        attachScreenshot("more-menu")
+        event("more menu close")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+
+        for (k, v) in surfaces { report.notes["labels.\(k)"] = v.joined(separator: " | ") }
+        compare(surfaces)
+    }
+
+    private func compare(_ surfaces: [String: [String]]) {
+        var byConcept: [Concept: [String: String]] = [:]
+        for (surface, labels) in surfaces {
+            for l in labels { if let c = Self.concept(l) { byConcept[c, default: [:]][surface] = l } }
+        }
+        for c in Concept.allCases {
+            guard let seen = byConcept[c], Set(seen.values).count > 1 else { continue }
+            let detail = seen.sorted { $0.key < $1.key }.map { "\($0.key): \"\($0.value)\"" }.joined(separator: ", ")
+            finding("action-consistency", "\(c.rawValue) is named differently: \(detail)")
+        }
+        if let ctx = surfaces["context menu"], let more = surfaces["chat More menu"] {
+            let a = ctx.compactMap(Self.concept).filter { $0 != .read }
+            let b = more.compactMap(Self.concept).filter { $0 != .read }
+            let shared = a.filter(b.contains)
+            if shared != b.filter(a.contains) {
+                finding("action-consistency", "order differs: context menu \(a.map(\.rawValue)) vs More menu \(b.map(\.rawValue))")
+            }
+            let missing = Set(a).symmetricDifference(Set(b))
+            if !missing.isEmpty {
+                report.notes["onlyOnOneMenu"] = missing.map(\.rawValue).sorted().joined(separator: ",")
+            }
+        }
+    }
+
+    /// Archive from each surface on its own row: does it ask, and does the row go away?
+    func testArchiveBehavesTheSameEverywhere() throws {
+        launch()
+        XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
+        var outcome: [String: String] = [:]
+
+        outcome["swipe"] = archive("Filler 22") { row in
+            self.swipe(row, toLeading: false)
+            let b = self.app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Archive'")).firstMatch
+            guard b.waitForExistence(timeout: 2) else { return false }
+            b.tap()
+            return true
+        }
+        outcome["context menu"] = archive("Filler 21") { row in
+            row.press(forDuration: 1.2)
+            let b = self.app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Archive'")).firstMatch
+            guard b.waitForExistence(timeout: 2) else { return false }
+            b.tap()
+            return true
+        }
+        outcome["chat More menu"] = archive("Filler 20") { row in
+            row.tap()
+            let more = self.app.buttons["More"]
+            guard more.waitForExistence(timeout: 10) else { return false }
+            more.tap()
+            let b = self.app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Archive'")).firstMatch
+            guard b.waitForExistence(timeout: 2) else { return false }
+            b.tap()
+            return true
+        }
+        for (k, v) in outcome { report.notes["archive.\(k)"] = v }
+        if Set(outcome.values).count > 1 {
+            finding("action-consistency", "archive differs by surface: " + outcome.sorted { $0.key < $1.key }.map { "\($0.key) -> \($0.value)" }.joined(separator: "; "))
+        }
+    }
+
+    /// Returns "confirm: <dialog buttons>" or "no confirm", plus whether the row went away.
+    private func archive(_ title: String, via trigger: (XCUIElement) -> Bool) -> String {
+        if !app.navigationBars["Workspaces"].exists { app.navigationBars.buttons.firstMatch.tap() }
+        let row = revealCell(title)
+        guard row.exists else { return "row missing" }
+        event("archive \(title)")
+        guard trigger(row) else { return "no archive action" }
+        var result = "no confirm"
+        if app.alerts.firstMatch.waitForExistence(timeout: 1.5) || app.sheets.firstMatch.exists {
+            let dialogButtons = app.alerts.buttons.allElementsBoundByIndex + app.sheets.buttons.allElementsBoundByIndex
+            result = "confirm: " + dialogButtons.map(\.label).joined(separator: "/")
+            dialogButtons.first { $0.label.lowercased().contains("archive") }?.tap()
+        }
+        if app.buttons["More"].exists, app.navigationBars.buttons.firstMatch.exists, !app.navigationBars["Workspaces"].exists {
+            sleep(1)
+            result += app.navigationBars["Workspaces"].exists ? ", chat closed" : ", chat stayed open"
+            if !app.navigationBars["Workspaces"].exists { app.navigationBars.buttons.firstMatch.tap() }
+        }
+        let gone = waitGone(cell(named: title), timeout: 6)
+        return result + (gone ? ", row removed" : ", row stayed")
+    }
+
+    // MARK: Helpers
+
+    /// A partial swipe (40% of the row) that reveals the actions without the full-swipe action.
+    func swipe(_ row: XCUIElement, toLeading: Bool) {
+        let a = row.coordinate(withNormalizedOffset: CGVector(dx: toLeading ? 0.15 : 0.85, dy: 0.5))
+        let b = row.coordinate(withNormalizedOffset: CGVector(dx: toLeading ? 0.55 : 0.45, dy: 0.5))
+        a.press(forDuration: 0.05, thenDragTo: b, withVelocity: 600, thenHoldForDuration: 0.05)
+    }
+
+    func settleLabels(excluding before: Set<String>) -> [String] {
+        var items: [String] = []
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            items = visibleMenuLabels(excluding: before)
+            if !items.isEmpty { break }
+            usleep(150_000)
+        }
+        usleep(300_000)
+        return visibleMenuLabels(excluding: before)
+    }
+}

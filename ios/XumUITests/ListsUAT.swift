@@ -1,0 +1,182 @@
+import XCTest
+
+/// Workspaces, Inbox and Settings: scrolling under the top chrome, pull to refresh, the toolbar
+/// menus and sheets.
+final class ListsUAT: UATCase {
+    private var workspacesChrome: [String: (XCUIElementSnapshot) -> Bool] {
+        [
+            "navBar": Chrome.navBar("Workspaces"),
+            "serverPill": Chrome.serverPill,
+            "filter": Chrome.button("Filter workspaces"),
+            "newChat": Chrome.button("New chat"),
+            "tabBar": Chrome.tabBar,
+        ]
+    }
+
+    func testWorkspacesScrollKeepsChromePinned() throws {
+        launch()
+        XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20), "seeded rows did not load")
+        scrollAndCheck(screen: "Workspaces", chrome: workspacesChrome, pinned: ["serverPill", "filter", "newChat"])
+    }
+
+    func testInboxScrollKeepsChromePinned() throws {
+        launch()
+        openTab("Inbox")
+        XCTAssertTrue(cell(named: "Failed").waitForExistence(timeout: 30), "failed workspaces did not reach the Inbox")
+        scrollAndCheck(screen: "Inbox", chrome: [
+            "navBar": Chrome.navBar("Inbox"), "serverPill": Chrome.serverPill, "tabBar": Chrome.tabBar,
+        ], pinned: ["serverPill"])
+    }
+
+    func testSettingsScrollKeepsChromePinned() throws {
+        launch()
+        openTab("Settings")
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        scrollAndCheck(screen: "Settings", chrome: [
+            "navBar": Chrome.navBar("Settings"), "serverPill": Chrome.serverPill, "tabBar": Chrome.tabBar,
+        ], pinned: ["serverPill"])
+    }
+
+    /// Slow drags with the finger held (exact offsets), fast flings both ways, then pull to refresh.
+    /// A pinned control must keep its frame within 1 pt at every step and the navigation bar must
+    /// come back to its first frame once the list is at the top again.
+    private func scrollAndCheck(screen: String, chrome: [String: (XCUIElementSnapshot) -> Bool], pinned: [String]) {
+        let start = sample("\(screen) top", chrome)
+        if let nav = start.frames["navBar"] { report.stableRegions["\(screen).navBar"] = nav }
+        for key in pinned { if let f = start.frames[key] { report.stableRegions["\(screen).\(key)"] = f } }
+        event("\(screen) slow scroll start")
+        for i in 1...6 {
+            drag(points: 60, velocity: 400)
+            sample("\(screen) slow \(i * 60)pt", chrome)
+        }
+        event("\(screen) slow scroll end")
+        event("\(screen) fast scroll start")
+        for i in 1...3 {
+            app.swipeUp(velocity: .fast)
+            sample("\(screen) fling down \(i)", chrome)
+        }
+        for i in 1...4 {
+            app.swipeDown(velocity: .fast)
+            sample("\(screen) fling up \(i)", chrome)
+        }
+        event("\(screen) fast scroll end")
+        let backAtTop = sample("\(screen) back at top", chrome)
+        event("\(screen) pull to refresh")
+        pullToRefresh()
+        sample("\(screen) refresh held", chrome)
+        sleep(2)
+        let afterRefresh = sample("\(screen) after refresh", chrome)
+        event("\(screen) refresh settled")
+
+        let samples = report.samples.filter { $0.step.hasPrefix(screen) }
+        for key in pinned {
+            let d = ChromeCheck.drift(samples, key: key)
+            report.notes["\(screen).\(key).maxDy"] = String(format: "%.1f", d.maxDy)
+            if d.maxDy > 1 { finding("sticky-chrome", "\(screen): \(key) moved \(String(format: "%.1f", d.maxDy)) pt while the list scrolled") }
+            if !d.missingSteps.isEmpty, start.frames[key] != nil {
+                finding("sticky-chrome", "\(screen): \(key) was gone at \(d.missingSteps.joined(separator: ", "))")
+            }
+        }
+        if start.frames[pinned.first ?? ""] == nil { finding("sticky-chrome", "\(screen): \(pinned.first ?? "") not found at the top") }
+        let nav = ChromeCheck.drift(samples, key: "navBar")
+        report.notes["\(screen).navBar.maxDh"] = String(format: "%.1f", nav.maxDh)
+        for (label, s) in [("back at top", backAtTop), ("after refresh", afterRefresh)] {
+            if let a = start.frames["navBar"], let b = s.frames["navBar"], abs(a.h - b.h) > 1 || abs(a.y - b.y) > 1 {
+                finding("sticky-chrome", "\(screen): navigation bar \(label) is \(Int(b.h)) pt high at y \(Int(b.y)), was \(Int(a.h)) at y \(Int(a.y))")
+            }
+        }
+    }
+
+    // MARK: Menus and sheets
+
+    func testToolbarMenusAndSheetsOpenAndClose() throws {
+        launch()
+        XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
+        let chrome = workspacesChrome
+        let before = sample("menus start", chrome)
+
+        // Server menu.
+        let pill = app.navigationBars["Workspaces"].buttons.matching(NSPredicate(format: "label CONTAINS %@", UATEnv.serverName)).firstMatch
+        XCTAssertTrue(pill.waitForExistence(timeout: 5), "server pill not found")
+        let baseline = buttonLabels()
+        event("server menu open")
+        pill.tap()
+        let serverItems = waitForMenu(excluding: baseline)
+        report.notes["serverMenu"] = serverItems.joined(separator: " | ")
+        event("server menu close")
+        dismissMenu()
+
+        // Filter menu, then Archived Workspaces from it.
+        event("filter menu open")
+        app.buttons["Filter workspaces"].tap()
+        let filterItems = waitForMenu(excluding: baseline)
+        report.notes["filterMenu"] = filterItems.joined(separator: " | ")
+        if let archived = filterItems.first(where: { $0.contains("Archived") }) {
+            event("archived sheet open")
+            app.buttons[archived].firstMatch.tap()
+            closeSheet("archived sheet")
+        } else {
+            dismissMenu()
+        }
+
+        // New chat sheet.
+        event("new chat sheet open")
+        app.buttons["New chat"].tap()
+        closeSheet("new chat sheet")
+
+        // Manage Servers from the server menu.
+        pill.tap()
+        _ = waitForMenu(excluding: baseline)
+        if let manage = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Manage Servers'")).allElementsBoundByIndex.first {
+            event("servers sheet open")
+            manage.tap()
+            closeSheet("servers sheet")
+        } else {
+            dismissMenu()
+        }
+
+        let after = sample("menus end", chrome)
+        for key in ["serverPill", "filter", "newChat", "navBar"] {
+            if let a = before.frames[key], let b = after.frames[key], a != b {
+                finding("sticky-chrome", "\(key) frame changed after the sheets closed: \(a.rect) -> \(b.rect)")
+            }
+        }
+    }
+
+    // MARK: Helpers
+
+    @discardableResult
+    func waitForMenu(excluding before: Set<String>, timeout: TimeInterval = 3) -> [String] {
+        let deadline = Date().addingTimeInterval(timeout)
+        var items: [String] = []
+        while Date() < deadline {
+            items = visibleMenuLabels(excluding: before)
+            if !items.isEmpty { break }
+            usleep(150_000)
+        }
+        event("menu shown: \(items.count) items")
+        return items
+    }
+
+    func dismissMenu() {
+        // A tap in the content area closes a menu without choosing anything.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)).tap()
+        usleep(400_000)
+    }
+
+    /// Closes the top sheet with its own button when it has one, else by dragging it down.
+    func closeSheet(_ name: String) {
+        let appeared = Date()
+        let close = ["Cancel", "Done", "Close"].lazy.map { self.app.navigationBars.buttons[$0] }.first { $0.waitForExistence(timeout: 0.5) }
+        report.notes["\(name).closeControl"] = close?.label ?? "drag"
+        attachScreenshot(name)
+        event("\(name) close")
+        if let close { close.tap() } else {
+            let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+            top.press(forDuration: 0.05, thenDragTo: top.withOffset(CGVector(dx: 0, dy: 600)), withVelocity: 1500, thenHoldForDuration: 0)
+        }
+        report.notes["\(name).visibleSeconds"] = String(format: "%.2f", Date().timeIntervalSince(appeared))
+        usleep(700_000)
+        event("\(name) closed")
+    }
+}
