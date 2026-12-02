@@ -395,7 +395,7 @@ struct ChatView: View {
         }
         let tailId = messages.last?.id
         // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
-        let turnOver = !store.isStreaming && store.caughtUp
+        let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
         for (i, m) in messages.enumerated() {
             let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
                                  showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere)
