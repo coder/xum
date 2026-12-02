@@ -33,7 +33,15 @@ final class WorkspaceListStore {
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
 
+    /// Live alert decisions; see AlertTracker.
+    private var tracker = AlertTracker()
+    /// One chat subscription per streaming workspace, for questions and approvals that arrive
+    /// before the turn ends.
+    private var watchers: [String: Task<Void, Never>] = [:]
+    private static let watcherLimit = 8
+    var onAlert: (LocalAlert) -> Void = { _ in }
     var isOnScreen: (String) -> Bool = { _ in false }
+    var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
 
     init(client: APIClient, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
         self.client = client
@@ -98,6 +106,8 @@ final class WorkspaceListStore {
     func stop() {
         tasks.forEach { $0.cancel() }
         tasks = []
+        watchers.values.forEach { $0.cancel() }
+        watchers = [:]
     }
 
     /// Metadata events counted as they arrive, so a refresh can tell which ones are newer than its
@@ -144,6 +154,7 @@ final class WorkspaceListStore {
                 for (k, v) in snapshot { act[k] = WorkspaceActivity(json: v) }
                 for e in activityLog where e.seq > startActivitySeq { act[e.id] = e.activity }
                 activity = act
+                for (id, a) in act where a.streaming { startWatch(id, live: false) }
             }
             loaded = true
             error = nil
@@ -202,15 +213,19 @@ final class WorkspaceListStore {
             do {
                 for try await ev in client.subscribe("workspace/activity/subscribe") {
                     guard ev["type"]?.string == "activity", let id = ev["workspaceId"]?.string else { continue }
-                    let wasStreaming = activity[id]?.streaming ?? false
+                    let before = activity[id]
+                    let wasStreaming = before?.streaming ?? false
                     let a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
                     activitySeq += 1
                     if refreshing > 0 { activityLog.append((activitySeq, id, a)) }
                     activity[id] = a
-                    if wasStreaming, activity[id]?.streaming != true {
+                    let streaming = activity[id]?.streaming == true
+                    if !wasStreaming, streaming { startWatch(id, live: true) }
+                    if wasStreaming, !streaming {
+                        stopWatch(id)
                         // App.tsx: a turn that completes while its chat is visible counts as read.
                         if isOnScreen(id) { markRead(id) }
-                        await scan(id)
+                        await scan(id, live: true, compaction: before?.isCompaction == true)
                     }
                 }
             } catch {}
@@ -226,6 +241,9 @@ final class WorkspaceListStore {
         let old = activity
         let finished = act.filter { id, a in !a.streaming && (old[id]?.streaming == true || old[id]?.recency != a.recency) }.map(\.key)
         activity = act
+        for id in watchers.keys where act[id]?.streaming != true { stopWatch(id) }
+        for (id, a) in act where a.streaming { startWatch(id, live: false) }
+        // What changed while disconnected is a snapshot: it is not alerted.
         for id in finished { await scan(id) }
     }
 
@@ -247,6 +265,10 @@ final class WorkspaceListStore {
         let gone = workspaces.map(\.id).filter { !ids.contains($0) }
         workspaces = new
         attention = attention.filter { ids.contains($0.key) }
+        for id in gone {
+            stopWatch(id)
+            tracker.forget(id)
+        }
         gone.forEach(onRemoved)
     }
 
@@ -263,7 +285,9 @@ final class WorkspaceListStore {
         }
     }
 
-    func scan(_ id: String) async {
+    /// Replays a chat once to read what it waits for. A `live` scan follows a turn end this
+    /// client saw and may alert; any other scan only records the state.
+    func scan(_ id: String, live: Bool = false, compaction: Bool = false) async {
         // Only workspaces this server lists: a chat of the previous server can still ask on its way out.
         guard let w = workspace(id), !w.isSideChat else { attention[id] = nil; return }
         let store = ChatStore(workspaceId: id, client: client)
@@ -275,18 +299,74 @@ final class WorkspaceListStore {
         } catch { return }
         // Keep the last answer when the replay did not finish, and never revive a removed workspace.
         guard store.caughtUp, workspaces.contains(where: { $0.id == id }) else { return }
-        // An approval blocks a turn that is still streaming, so it comes first.
+        var now = Self.observation(store)
+        now.wasCompaction = now.wasCompaction || compaction
+        attention[id] = now.attention
+        if live { alert(id, now, turnEnded: true) } else { tracker.snapshot(id, now.attention) }
+    }
+
+    /// What a replayed chat waits for. An approval blocks a turn that is still streaming, so it
+    /// comes first.
+    static func observation(_ store: ChatStore) -> WorkspaceObservation {
+        let attention: Attention?
         if let a = store.openApproval {
-            attention[id] = .approval(ChatFormat.firstLine(a.script))
+            attention = .approval(ChatFormat.firstLine(a.script))
         } else if let q = store.pendingQuestion {
-            attention[id] = .question(q.questions.first?.question ?? "")
+            attention = .question(q.questions.first?.question ?? "")
         } else if store.latestPlanToolId != nil, !store.isStreaming {
-            attention[id] = .planReady(store.messages.last?.tools.last(where: { $0.name == "propose_plan" })?.input["title"]?.string ?? "Plan")
+            attention = .planReady(store.messages.last?.tools.last(where: { $0.name == "propose_plan" })?.input["title"]?.string ?? "Plan")
         } else if let e = store.lastError {
-            attention[id] = .error(e)
+            attention = .error(e)
         } else {
-            attention[id] = nil
+            attention = nil
         }
+        let last = store.messages.last(where: { $0.role == .assistant })
+        var compaction = false
+        if case .summary? = last?.compaction { compaction = true }
+        return WorkspaceObservation(attention: attention, finalText: last?.text, wasCompaction: compaction)
+    }
+
+    private func alert(_ id: String, _ now: WorkspaceObservation, turnEnded: Bool) {
+        if let a = tracker.observe(id, now, turnEnded: turnEnded, workspace: workspace(id), onScreen: isOnScreen(id), enabled: enabledAlerts()) {
+            onAlert(a)
+        }
+    }
+
+    /// `live`: the stream started while connected, so the state before it is already recorded
+    /// and the first look counts as a change. Otherwise the first look is a snapshot.
+    private func startWatch(_ id: String, live: Bool) {
+        guard watchers[id] == nil, watchers.count < Self.watcherLimit else { return }
+        watchers[id] = Task { [weak self] in await self?.watch(id, live: live) }
+    }
+
+    private func stopWatch(_ id: String) {
+        watchers.removeValue(forKey: id)?.cancel()
+    }
+
+    private func watch(_ id: String, live: Bool) async {
+        let store = ChatStore(workspaceId: id, client: client)
+        var baselined = live
+        var last: Attention??
+        do {
+            for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]]) {
+                store.apply(ev)
+                // Text and tool deltas never change what the chat waits for.
+                guard store.caughtUp, !(ev["type"]?.string ?? "").hasSuffix("-delta") else { continue }
+                let now = Self.observation(store)
+                // Errors and plans are decided when the turn ends; mid-turn only waits count.
+                let waiting = now.attention?.isWaiting == true ? now.attention : nil
+                guard last != .some(waiting) else { continue }
+                last = .some(waiting)
+                guard workspaces.contains(where: { $0.id == id }) else { continue }
+                if waiting != nil || attention[id]?.isWaiting == true { attention[id] = waiting }
+                if baselined {
+                    alert(id, WorkspaceObservation(attention: waiting), turnEnded: false)
+                } else {
+                    baselined = true
+                    tracker.snapshot(id, waiting)
+                }
+            }
+        } catch {}
     }
 
     /// File names reach `awk` as `./`-prefixed arguments, never as options, assignments or shell

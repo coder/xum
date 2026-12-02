@@ -32,7 +32,7 @@ final class AppModel {
 
     var sheet: AppSheet?
     var tab: AppTab = .workspaces
-    /// The chat on screen (set by ChatView): its turns count as read.
+    /// The chat on screen (set by ChatView): its alerts are not posted and its turns count as read.
     var visibleChatId: String?
     var workspaceDialog: WorkspaceDialog?
     /// Compact layout: the Workspaces tab's navigation path (workspace IDs).
@@ -107,6 +107,13 @@ final class AppModel {
     init() {
         connectCurrent()
         Task { await servers.refreshAll() }
+        LocalNotifications.shared.open = { [weak self] workspaceId, serverId in
+            guard let self else { return }
+            if let serverId, serverId != servers.currentID, servers.servers.contains(where: { $0.id == serverId }) {
+                switchServer(serverId)
+            }
+            open(workspaceId)
+        }
     }
 
     var hasServers: Bool { !servers.servers.isEmpty }
@@ -120,6 +127,8 @@ final class AppModel {
         selectedWorkspaceId = nil
         guard let c = servers.currentClient else { list = nil; return }
         let l = WorkspaceListStore(client: c)
+        let serverId = servers.currentID
+        l.onAlert = { LocalNotifications.shared.post($0, serverId: serverId) }
         l.isOnScreen = { [weak self] id in UIApplication.shared.applicationState == .active && self?.visibleChatId == id }
         // An open chat whose workspace is gone would keep offering sends the server refuses.
         l.onRemoved = { [weak self] id in

@@ -159,6 +159,7 @@ struct WorkspacesView: View {
                 } label: {
                     Label("Archive", systemImage: "archivebox")
                 }
+                .tint(XumColor.destructive)
                 if w.isPinnable {
                     Button {
                         model.perform(.togglePinned, on: w)

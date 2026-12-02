@@ -8,6 +8,7 @@ struct XumApp: App {
     init() {
         XumFonts.register()
         XumFonts.styleNavigationTitles()
+        LocalNotifications.shared.activate()
     }
 
     var body: some Scene {

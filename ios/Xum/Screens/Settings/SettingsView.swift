@@ -7,6 +7,9 @@ struct SettingsView: View {
     @AppStorage("xum.appearance") private var appearance = Appearance.system.rawValue
     @Environment(\.inSidebar) private var sidebar
     @State private var stats = ServerStats()
+    @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
+    @AppStorage(AlertKind.needsYou.settingKey) private var alertNeedsYou = true
+    @AppStorage(AlertKind.failed.settingKey) private var alertFailed = true
 
     var body: some View {
         List {
@@ -110,6 +113,10 @@ struct SettingsView: View {
         model.servers.current?.name ?? "Server"
     }
 
+    private var enabledAlerts: Set<AlertKind> {
+        Set([alertFinished ? .finished : nil, alertNeedsYou ? .needsYou : nil, alertFailed ? .failed : nil].compactMap { $0 })
+    }
+
     @ViewBuilder
     private var reachabilityLine: some View {
         let state = model.servers.currentID.flatMap { model.servers.reachability[$0] } ?? .unknown
@@ -162,8 +169,10 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
             }
             .surfaceListRow(minHeight: Self.rowHeight)
-            Self.rowLabel(icon: "bell", title: "Notifications", value: sidebar ? nil : "Done, needs you")
-                .surfaceListRow(minHeight: Self.rowHeight)
+            pageLink(.notifications) {
+                Self.rowLabel(icon: "bell", title: "Notifications", value: sidebar ? nil : NotificationSettingsView.summary(
+                    enabledAlerts, authorization: LocalNotifications.shared.authorization))
+            }
         } header: {
             SectionLabel("This iPhone").textCase(nil).padding(.horizontal, -16)
         }
@@ -279,7 +288,7 @@ private struct ServerStats {
 
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
 enum SettingsPage: Hashable {
-    case agents, providers, models, mcp, secrets, serverAccess
+    case agents, providers, models, mcp, secrets, serverAccess, notifications
 
     @ViewBuilder var view: some View {
         switch self {
@@ -289,6 +298,7 @@ enum SettingsPage: Hashable {
         case .mcp: MCPListDetail()
         case .secrets: SecretsDetail()
         case .serverAccess: ServerAccessDetail()
+        case .notifications: NotificationSettingsView()
         }
     }
 }
