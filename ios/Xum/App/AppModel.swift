@@ -7,6 +7,7 @@ enum AppSheet: Identifiable, Hashable {
     case servers
     case newChat(projectPath: String?)
     case signIn(serverID: String)
+    case archived
 
     var id: String {
         switch self {
@@ -15,6 +16,7 @@ enum AppSheet: Identifiable, Hashable {
         case .servers: "servers"
         case .newChat: "new"
         case .signIn(let id): "signin-\(id)"
+        case .archived: "archived"
         }
     }
 }
@@ -30,6 +32,9 @@ final class AppModel {
 
     var sheet: AppSheet?
     var tab: AppTab = .workspaces
+    /// The chat on screen (set by ChatView): its turns count as read.
+    var visibleChatId: String?
+    var workspaceDialog: WorkspaceDialog?
     /// Compact layout: the Workspaces tab's navigation path (workspace IDs).
     var path: [String] = []
     /// Regular layout: the selected workspace beside the list.
@@ -115,6 +120,7 @@ final class AppModel {
         selectedWorkspaceId = nil
         guard let c = servers.currentClient else { list = nil; return }
         let l = WorkspaceListStore(client: c)
+        l.isOnScreen = { [weak self] id in UIApplication.shared.applicationState == .active && self?.visibleChatId == id }
         // An open chat whose workspace is gone would keep offering sends the server refuses.
         l.onRemoved = { [weak self] id in
             self?.path.removeAll { $0 == id }
@@ -202,6 +208,17 @@ final class AppModel {
         selectedWorkspaceId = workspaceId
         path = [workspaceId]
         list?.clearAttention(workspaceId)
+        list?.markRead(workspaceId)
+    }
+
+    /// The web's forkWorkspace with no start message: fork, then switch to the new workspace.
+    /// The source's draft is saved first because the server copies it into the fork.
+    func forkAndOpen(_ sourceId: String, sourceMessageId: String? = nil) async throws {
+        guard let list else { throw APIError.unauthorized }
+        await chatStores[sourceId]?.draft.flush()
+        let w = try await list.actions.fork(sourceId, sourceMessageId: sourceMessageId)
+        list.upsert(w)
+        open(w.id)
     }
 
     /// `http(s)://host/?token=…` opens the link sheet prefilled; a `xum://` link never carries a token.

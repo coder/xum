@@ -1,13 +1,11 @@
 import SwiftUI
 
-/// Workspaces tab root: one section per project (plus `Chats` for scratch chats), a filter and
-/// New chat capsule, swipe-to-archive and pull to refresh.
+/// Workspaces tab root: Pinned, one section per project (plus `Chats` for scratch chats), a filter
+/// and New chat capsule, the web's row actions as swipes and a context menu, pull to refresh.
 struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
     @State private var filter: WorkspaceFilter = .all
-    /// An archive the server held back because it would lose untracked files (`confirm-lossy-untracked-files`).
-    @State private var lossyArchive: (workspace: Workspace, confirmation: JSONValue)?
 
     var body: some View {
         Group {
@@ -96,6 +94,8 @@ struct WorkspacesView: View {
                         if f == filter { Label(f.label, systemImage: "checkmark") } else { Text(f.label) }
                     }
                 }
+                Divider()
+                Button { model.sheet = .archived } label: { Label("Archived Workspaces", systemImage: "archivebox") }
             } label: {
                 Image(systemName: "line.3.horizontal.decrease")
             }
@@ -122,9 +122,7 @@ struct WorkspacesView: View {
 
     private func listBody(_ list: WorkspaceListStore) -> some View {
         List {
-            // The project path is unique where titles are not (shared display names, a project named
-            // Chats); scratch chats have no path.
-            ForEach(filteredSections(list), id: \.projectPath) { section in
+            ForEach(filteredSections(list)) { section in
                 Section {
                     ForEach(Array(section.items.enumerated()), id: \.element.id) { i, w in
                         row(w, index: i, count: section.items.count, list: list)
@@ -137,30 +135,12 @@ struct WorkspacesView: View {
         .scrollContentBackground(.hidden)
         .scrollTopFade()
         .refreshable { await list.refresh() }
-        .confirmationDialog(lossyTitle, isPresented: Binding(get: { lossyArchive != nil }, set: { if !$0 { lossyArchive = nil } }),
-                            titleVisibility: .visible, presenting: lossyArchive) { pending in
-            Button("Archive and Lose Files", role: .destructive) {
-                Task { await archive(pending.workspace, in: list, acknowledging: pending.confirmation) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { pending in
-            Text(Self.lossyMessage(pending.confirmation))
-        }
-    }
-
-    private var lossyTitle: String { "Archive \(lossyArchive?.workspace.displayName ?? "workspace")?" }
-
-    static func lossyMessage(_ c: JSONValue) -> String {
-        let paths = (c["paths"]?.array ?? []).compactMap(\.string)
-            + (c["subagents"]?.array ?? []).flatMap { ($0["paths"]?.array ?? []).compactMap(\.string) }
-        let shown = paths.prefix(5).joined(separator: "\n")
-        let more = paths.count > 5 ? "\nand \(paths.count - 5) more" : ""
-        return "Archiving deletes \(paths.count) untracked \(paths.count == 1 ? "file" : "files") that git does not keep:\n\(shown)\(more)"
     }
 
     private func row(_ w: Workspace, index i: Int, count: Int, list: WorkspaceListStore) -> some View {
         let selected = sidebar && model.shownWorkspaceId == w.id
-        return WorkspaceRow(
+        let unread = !selected && list.isUnread(w.id)
+        let rowView = WorkspaceRow(
             workspace: w,
             activity: list.activity[w.id],
             attention: list.attention[w.id],
@@ -168,46 +148,52 @@ struct WorkspacesView: View {
             isLast: i == count - 1,
             selected: selected,
             diff: list.diffStats[w.id],
-            sidebar: sidebar
+            sidebar: sidebar,
+            unread: unread
         )
-        .onTapGesture { model.open(w.id) }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                Task { await archive(w, in: list) }
-            } label: {
-                Label("Archive", systemImage: "archivebox")
+        return rowView
+            .onTapGesture { model.open(w.id) }
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                Button(role: .destructive) {
+                    model.perform(.archive, on: w)
+                } label: {
+                    Label("Archive", systemImage: "archivebox")
+                }
+                if w.isPinnable {
+                    Button {
+                        model.perform(.togglePinned, on: w)
+                    } label: {
+                        Label(w.isPinned ? "Unpin" : "Pin", systemImage: w.isPinned ? "pin.slash" : "pin")
+                    }
+                    .tint(XumColor.warning)
+                }
             }
-        }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if !selected {
+                    Button {
+                        model.perform(unread ? .markRead : .markUnread, on: w)
+                    } label: {
+                        Label(unread ? "Mark read" : "Mark unread", systemImage: unread ? "eye" : "eye.slash")
+                    }
+                    .tint(XumColor.contentLink)
+                }
+            }
+            .contextMenu {
+                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.sidebarGroups(w, unread: unread, selected: selected))
+            } preview: {
+                WorkspaceRow(workspace: w, activity: list.activity[w.id], attention: list.attention[w.id], isFirst: true, isLast: true,
+                             selected: false, diff: list.diffStats[w.id], unread: unread)
+                    .padding(.horizontal, 16)
+                    .frame(width: 360, height: 72)
+                    .background(XumColor.surfaceSecondary)
+            }
     }
 
-    private func filteredSections(_ list: WorkspaceListStore) -> [(title: String, projectPath: String?, items: [Workspace])] {
+    private func filteredSections(_ list: WorkspaceListStore) -> [WorkspaceSection] {
         list.sections.compactMap { section in
             let items = section.items.filter { filter.matches($0, activity: list.activity, attention: list.attention) }
             guard !items.isEmpty else { return nil }
-            return (title: section.title, projectPath: section.projectPath, items: items)
-        }
-    }
-
-    private func archive(_ w: Workspace, in list: WorkspaceListStore, acknowledging confirmation: JSONValue? = nil) async {
-        guard let client = model.servers.currentClient else { return }
-        var body: [String: JSONValue] = ["workspaceId": .string(w.id)]
-        if let confirmation {
-            body["acknowledgedUntrackedPaths"] = confirmation["paths"] ?? []
-            var bySubagent: [String: JSONValue] = [:]
-            for sub in confirmation["subagents"]?.array ?? [] {
-                if let id = sub["workspaceId"]?.string { bySubagent[id] = sub["paths"] ?? [] }
-            }
-            if !bySubagent.isEmpty { body["acknowledgedSubagentUntrackedPaths"] = .object(bySubagent) }
-        }
-        do {
-            let r = try await client.call("workspace/archive", .object(body))
-            if r["data"]?["kind"]?.string == "confirm-lossy-untracked-files", let data = r["data"] {
-                lossyArchive = (w, data)
-                return
-            }
-            await list.refresh()
-        } catch {
-            list.error = error.localizedDescription
+            return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }
     }
 }
@@ -255,6 +241,8 @@ struct WorkspaceRow: View {
     let selected: Bool
     var diff: (added: Int, removed: Int)?
     var sidebar = false
+    /// The web's unread state: activity since this iPhone last showed the chat.
+    var unread = false
 
     private var waiting: Bool { attention?.isWaiting ?? false }
 
@@ -283,7 +271,7 @@ struct WorkspaceRow: View {
                     .textStyle(.caption)
                     .foregroundStyle(XumColor.contentSecondary)
                     .monospacedDigit()
-                if waiting {
+                if waiting || unread {
                     StatusDot(color: XumColor.contentLink)
                 } else if let diff, diff.added + diff.removed > 0 {
                     DiffStatText(additions: diff.added, deletions: diff.removed)

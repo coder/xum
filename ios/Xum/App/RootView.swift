@@ -21,9 +21,11 @@ struct RootView: View {
             case .servers: ServersSheet()
             case .newChat(let path): NewChatView(projectPath: path)
             case .signIn(let id): SignInSheet(serverID: id)
+            case .archived: ArchivedWorkspacesView()
             case .scanner: EmptyView()
             }
         }
+        .modifier(WorkspaceDialogs())
         .fullScreenCover(isPresented: scannerBinding) { ScannerView() }
     }
 

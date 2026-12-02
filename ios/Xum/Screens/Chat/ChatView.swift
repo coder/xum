@@ -62,7 +62,13 @@ struct ChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
         .toolbar(.hidden, for: .tabBar)
-        .onAppear(perform: attach)
+        .onAppear {
+            attach()
+            model.visibleChatId = workspaceId
+            model.list?.markRead(workspaceId)
+        }
+        // useUnreadTracking: the visible chat is read again when the app regains focus.
+        .onChange(of: scenePhase) { if scenePhase == .active { model.list?.markRead(workspaceId) } }
         // Reload on return to the app too: the plan file may have been edited elsewhere.
         .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") { await loadPlanFile() }
         // The server hands back a queued message it did not run (Stop, a refused send): put it
@@ -78,7 +84,13 @@ struct ChatView: View {
             if let info, info.changesLoaded { Task { await info.loadChanges() } }
         }
         // Opening a chat does not answer it: rescan so a question or plan stays in the Inbox.
-        .onDisappear { if let list = model.list { Task { await list.scan(workspaceId) } } }
+        .onDisappear {
+            if model.visibleChatId == workspaceId { model.visibleChatId = nil }
+            if let list = model.list {
+                list.markRead(workspaceId)
+                Task { await list.scan(workspaceId) }
+            }
+        }
         // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
         // beside the chat instead of a modal sheet; tapping another row swaps its content.
         .sheet(item: sizeClass == .regular ? .constant(nil) : selectedToolBinding) { tool in
@@ -501,6 +513,10 @@ struct ChatView: View {
                 .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
                 .accessibilityLabel("Workspace info")
                 Menu {
+                    if let workspace {
+                        WorkspaceActionItems(workspace: workspace, groups: WorkspaceAction.topBarGroups(workspace))
+                        Divider()
+                    }
                     Button("Copy workspace name") {
                         UIPasteboard.general.string = workspace?.displayName ?? workspaceId
                     }

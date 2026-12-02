@@ -1,6 +1,13 @@
 import Foundation
 import Observation
 
+struct WorkspaceSection: Identifiable {
+    let id: String
+    let title: String
+    let projectPath: String?
+    let items: [Workspace]
+}
+
 /// Workspaces, projects and live activity for the current server.
 @Observable
 final class WorkspaceListStore {
@@ -15,29 +22,70 @@ final class WorkspaceListStore {
 
     private(set) var client: APIClient
     private var tasks: [Task<Void, Never>] = []
+    let actions: WorkspaceActions
 
-    init(client: APIClient) { self.client = client }
+    /// The web's per-workspace read marker (`workspaceLastRead:<id>`, epoch ms), kept on this
+    /// iPhone per server like the web keeps it per browser. No marker means read.
+    private(set) var lastRead: [String: Double]
+    private let defaults: UserDefaults
+    private var readKey: String { "xum.lastRead." + client.baseURL.absoluteString }
+
+    /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
+    private(set) var generatingTitle: Set<String> = []
+
+    var isOnScreen: (String) -> Bool = { _ in false }
+
+    init(client: APIClient, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
+        self.client = client
+        self.defaults = defaults
+        self.actions = actions ?? WorkspaceActions(client: client)
+        lastRead = defaults.dictionary(forKey: "xum.lastRead." + client.baseURL.absoluteString) as? [String: Double] ?? [:]
+    }
 
     var runningCount: Int { activity.values.filter(\.streaming).count }
     var waitingCount: Int { attention.count }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
 
-    /// Project sections in server order, each sorted by recency; scratch chats go last.
-    var sections: [(title: String, projectPath: String?, items: [Workspace])] {
-        var out: [(String, String?, [Workspace])] = []
+    /// The flat web sidebar's order: "Pinned" first, then project sections in server order and
+    /// scratch chats last (src/browser/utils/ui/workspaceFiltering.ts sortWorkspaceRows).
+    var sections: [WorkspaceSection] { Self.makeSections(projects: projects, workspaces: workspaces, activity: activity) }
+
+    static func makeSections(projects: [Project], workspaces: [Workspace], activity: [String: WorkspaceActivity]) -> [WorkspaceSection] {
+        var out: [WorkspaceSection] = []
+        let pinned = workspaces.filter(\.isPinned).sorted(by: pinnedOrder)
+        if !pinned.isEmpty { out.append(WorkspaceSection(id: "pinned", title: "Pinned", projectPath: nil, items: pinned)) }
+        let unpinned = workspaces.filter { !$0.isPinned }
         for p in projects {
-            let ws = workspaces.filter { $0.projectPath == p.path && !$0.isScratch && $0.parentWorkspaceId == nil }
+            let ws = unpinned.filter { $0.projectPath == p.path && !$0.isScratch && $0.parentWorkspaceId == nil }
             if ws.isEmpty { continue }
-            out.append((p.name, p.path, sortByRecency(ws)))
+            out.append(WorkspaceSection(id: "project:" + p.path, title: p.name, projectPath: p.path, items: sortByRecency(ws, activity)))
         }
-        let scratch = workspaces.filter(\.isScratch)
-        if !scratch.isEmpty { out.append(("Chats", nil, sortByRecency(scratch))) }
+        let scratch = unpinned.filter(\.isScratch)
+        if !scratch.isEmpty { out.append(WorkspaceSection(id: "scratch", title: "Chats", projectPath: nil, items: sortByRecency(scratch, activity))) }
         return out
     }
 
-    private func sortByRecency(_ ws: [Workspace]) -> [Workspace] {
-        ws.sorted { (activity[$0.id]?.recency ?? $0.createdAt ?? .distantPast) > (activity[$1.id]?.recency ?? $1.createdAt ?? .distantPast) }
+    /// src/common/utils/pin.ts comparePinnedOrder: pinnedAt ascending (new pins append), then id.
+    static func pinnedOrder(_ a: Workspace, _ b: Workspace) -> Bool {
+        let (x, y) = (Workspace.ms(a.pinnedAt), Workspace.ms(b.pinnedAt))
+        return x != y ? x < y : a.id < b.id
+    }
+
+    /// Recency descending, then createdAt descending, name and id (the web's tie-breakers).
+    /// Without activity the web's recency is the creation or unarchive time.
+    static func sortByRecency(_ ws: [Workspace], _ activity: [String: WorkspaceActivity]) -> [Workspace] {
+        func recency(_ w: Workspace) -> Double {
+            activity[w.id]?.recency.map { $0.timeIntervalSince1970 * 1000 }
+                ?? max((w.createdAt?.timeIntervalSince1970 ?? 0) * 1000, Workspace.ms(w.unarchivedAt))
+        }
+        return ws.sorted { a, b in
+            let (ra, rb) = (recency(a), recency(b))
+            if ra != rb { return ra > rb }
+            let (ca, cb) = (a.createdAt ?? .distantPast, b.createdAt ?? .distantPast)
+            if ca != cb { return ca > cb }
+            return a.name != b.name ? a.name < b.name : a.id < b.id
+        }
     }
 
     func start() {
@@ -119,7 +167,8 @@ final class WorkspaceListStore {
                         // A project created while disconnected arrives only as its workspaces' path.
                         workspaces.forEach(addProject(of:))
                     } else if let id = ev["workspaceId"]?.string {
-                        let w = ev["metadata"].flatMap(Workspace.init(json:))
+                        // An archived workspace leaves the list (workspace/list returns live ones only).
+                        let w = ev["metadata"].flatMap(Workspace.init(json:)).flatMap { $0.isArchived ? nil : $0 }
                         if refreshing > 0 { eventLog.append((metadataSeq, id, w)) }
                         if let w {
                             Self.apply(id, w, to: &workspaces)
@@ -158,7 +207,11 @@ final class WorkspaceListStore {
                     activitySeq += 1
                     if refreshing > 0 { activityLog.append((activitySeq, id, a)) }
                     activity[id] = a
-                    if wasStreaming, activity[id]?.streaming != true { await scan(id) }
+                    if wasStreaming, activity[id]?.streaming != true {
+                        // App.tsx: a turn that completes while its chat is visible counts as read.
+                        if isOnScreen(id) { markRead(id) }
+                        await scan(id)
+                    }
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -259,5 +312,69 @@ final class WorkspaceListStore {
     /// chat resolves it (the next scan decides).
     func clearAttention(_ id: String) {
         if case .error? = attention[id] { attention[id] = nil }
+    }
+
+    // MARK: - Read state
+
+    /// useWorkspaceUnread: activity newer than the read marker.
+    func isUnread(_ id: String) -> Bool { Self.isUnread(recency: activity[id]?.recency, lastRead: lastRead[id]) }
+
+    static func isUnread(recency: Date?, lastRead: Double?) -> Bool {
+        guard let lastRead, let recency else { return false }
+        return recency.timeIntervalSince1970 * 1000 > lastRead
+    }
+
+    func markRead(_ id: String, at date: Date = Date()) { setLastRead(id, date.timeIntervalSince1970 * 1000) }
+
+    /// AgentListItem's "Mark unread": the marker goes back to 0, so any activity is unseen.
+    func markUnread(_ id: String) { setLastRead(id, 0) }
+
+    private func setLastRead(_ id: String, _ ms: Double) {
+        lastRead[id] = ms
+        defaults.set(lastRead, forKey: readKey)
+    }
+
+    // MARK: - Actions
+
+    /// WorkspaceTitleEditContext.confirmEdit: trimmed, unchanged titles are not sent.
+    func updateTitle(_ w: Workspace, to input: String) async throws {
+        switch WorkspaceActions.titleEdit(input, current: w.displayName) {
+        case .unchanged: return
+        case .empty: throw APIError.rejected("Title cannot be empty")
+        case .title(let t): try await actions.updateTitle(w.id, t)
+        }
+    }
+
+    /// Pins like WorkspaceContext.setWorkspacePinned: the row moves at once (a new pin goes last,
+    /// after the newest pinnedAt) and moves back if the server refuses.
+    func setPinned(_ id: String, _ pinned: Bool) async throws {
+        guard let i = workspaces.firstIndex(where: { $0.id == id }), workspaces[i].isPinned != pinned else { return }
+        let prior = workspaces[i].pinnedAt
+        if pinned {
+            let newest = workspaces.compactMap { $0.isPinned ? Workspace.ms($0.pinnedAt) : nil }.max() ?? 0
+            let ms = max(Date().timeIntervalSince1970 * 1000, newest + 1)
+            workspaces[i].pinnedAt = ISO8601DateFormatter.xum.string(from: Date(timeIntervalSince1970: ms / 1000))
+        } else {
+            workspaces[i].pinnedAt = nil
+        }
+        do {
+            try await actions.setPinned(id, pinned)
+        } catch {
+            if let j = workspaces.firstIndex(where: { $0.id == id }) { workspaces[j].pinnedAt = prior }
+            throw error
+        }
+    }
+
+    func regenerateTitle(_ id: String) async throws {
+        guard !generatingTitle.contains(id) else { return }
+        generatingTitle.insert(id)
+        defer { generatingTitle.remove(id) }
+        try await actions.regenerateTitle(id)
+    }
+
+    /// Adds a workspace the server just made (a fork) before its metadata event arrives.
+    func upsert(_ w: Workspace) {
+        if let i = workspaces.firstIndex(where: { $0.id == w.id }) { workspaces[i] = w } else { workspaces.append(w) }
+        addProject(of: w)
     }
 }

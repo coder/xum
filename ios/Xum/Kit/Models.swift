@@ -27,6 +27,10 @@ struct Workspace: Identifiable, Hashable, Sendable {
     /// Ephemeral side chat of another workspace: private to its owning flow, never listed.
     var isSideChat = false
     var createdAt: Date?
+    /// The web's pin ordering key (`pinnedAt`, ISO 8601); see `isPinned`.
+    var pinnedAt: String?
+    var archivedAt: String?
+    var unarchivedAt: String?
     var raw: JSONValue
 
     /// What rows and chat titles show: the branch-like name (`feature/docs`) for checkouts, the
@@ -49,7 +53,28 @@ struct Workspace: Identifiable, Hashable, Sendable {
         parentWorkspaceId = json["parentWorkspaceId"]?.string ?? json["sideChatParentWorkspaceId"]?.string
         isSideChat = json["sideChatParentWorkspaceId"]?.string != nil
         createdAt = json["createdAt"]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }
+        pinnedAt = json["pinnedAt"]?.string
+        archivedAt = json["archivedAt"]?.string
+        unarchivedAt = json["unarchivedAt"]?.string
         raw = json
+    }
+
+    /// src/common/utils/archive.ts isWorkspaceArchived: archived unless unarchived later.
+    var isArchived: Bool {
+        guard let a = archivedAt else { return false }
+        guard let u = unarchivedAt else { return true }
+        return Workspace.ms(a) > Workspace.ms(u)
+    }
+
+    /// src/common/utils/pin.ts isWorkspacePinnable: live root chats only.
+    var isPinnable: Bool { parentWorkspaceId == nil && !isArchived }
+    var isPinned: Bool { !(pinnedAt ?? "").isEmpty && isPinnable }
+
+    /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
+    static func ms(_ iso: String?) -> Double {
+        guard let iso else { return 0 }
+        let d = ISO8601DateFormatter.xum.date(from: iso) ?? ISO8601DateFormatter.xumWhole.date(from: iso)
+        return d.map { $0.timeIntervalSince1970 * 1000 } ?? 0
     }
 }
 
@@ -66,6 +91,8 @@ struct WorkspaceActivity: Hashable, Sendable {
     var displayStatus: StatusLine?
     var todoStatus: StatusLine?
     var hasTodos: Bool
+    /// The streaming turn is a compaction (the web does not notify for those).
+    var isCompaction: Bool
 
     init(json: JSONValue) {
         recency = json["recency"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -79,6 +106,7 @@ struct WorkspaceActivity: Hashable, Sendable {
         displayStatus = status(json["displayStatus"])
         todoStatus = status(json["todoStatus"])
         hasTodos = json["hasTodos"]?.bool ?? false
+        isCompaction = json["isCompaction"]?.bool ?? false
     }
 
     var statusLine: StatusLine? { displayStatus ?? todoStatus }
@@ -112,6 +140,11 @@ extension ISO8601DateFormatter {
     nonisolated(unsafe) static let xum: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) static let xumWhole: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
         return f
     }()
 }

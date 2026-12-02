@@ -1,0 +1,142 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// Records each call and answers from `replies` (or fails with `failure`).
+@MainActor
+final class CallRecorder {
+    var calls: [(procedure: String, body: JSONValue?)] = []
+    var replies: [String: JSONValue] = [:]
+    var failure: Error?
+
+    func call(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
+        calls.append((procedure, body))
+        if let failure { throw failure }
+        return replies[procedure] ?? .null
+    }
+
+    var actions: WorkspaceActions { WorkspaceActions(call: { try await self.call($0, $1) }) }
+    func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.procedure == procedure }.compactMap(\.body) }
+}
+
+func workspaceJSON(_ id: String, project: String = "/p/app", pinnedAt: String? = nil, parent: String? = nil,
+                   kind: String? = nil, title: String? = nil, createdAt: String? = nil) -> JSONValue {
+    var o: [String: JSONValue] = ["id": .string(id), "name": .string(id), "projectPath": .string(project), "projectName": "app"]
+    if let pinnedAt { o["pinnedAt"] = .string(pinnedAt) }
+    if let parent { o["parentWorkspaceId"] = .string(parent) }
+    if let kind { o["kind"] = .string(kind) }
+    if let title { o["title"] = .string(title) }
+    if let createdAt { o["createdAt"] = .string(createdAt) }
+    return .object(o)
+}
+
+@MainActor
+struct WorkspaceActionsTests {
+    private let client = APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t")
+
+    private func store(_ server: CallRecorder, _ ws: [JSONValue] = [], defaults: UserDefaults? = nil) -> WorkspaceListStore {
+        let d = defaults ?? UserDefaults(suiteName: "test.\(UUID().uuidString)")!
+        let s = WorkspaceListStore(client: client, defaults: d, actions: server.actions)
+        ws.compactMap(Workspace.init(json:)).forEach(s.upsert)
+        return s
+    }
+
+    @Test func aTitleEditSendsTheTrimmedTitleAndSkipsUnchangedOrEmptyOnes() async throws {
+        let server = CallRecorder()
+        let s = store(server, [workspaceJSON("w1", title: "Old")])
+        let w = try #require(s.workspace("w1"))
+        try await s.updateTitle(w, to: "  New title \n")
+        try await s.updateTitle(w, to: " Old ")
+        await #expect(throws: APIError.rejected("Title cannot be empty")) { try await s.updateTitle(w, to: "   ") }
+        #expect(server.bodies("workspace/updateTitle") == [["workspaceId": "w1", "title": "New title"]])
+    }
+
+    @Test func pinningSendsSetPinnedAndAppendsTheRowToPinnedAtOnce() async throws {
+        let server = CallRecorder()
+        let s = store(server, [workspaceJSON("a", pinnedAt: "2030-01-01T00:00:00.000Z"), workspaceJSON("b")])
+        try await s.setPinned("b", true)
+        #expect(server.bodies("workspace/setPinned") == [["workspaceId": "b", "pinned": true]])
+        // A new pin sorts after every existing pin, even one dated in the future.
+        #expect(s.sections.first?.items.map(\.id) == ["a", "b"])
+        try await s.setPinned("a", false)
+        #expect(server.bodies("workspace/setPinned").last == ["workspaceId": "a", "pinned": false])
+        #expect(s.sections.first?.items.map(\.id) == ["b"])
+    }
+
+    @Test func aRefusedPinPutsTheRowBack() async {
+        let server = CallRecorder()
+        server.failure = APIError.rejected("Sub-agent chats cannot be pinned")
+        let s = store(server, [workspaceJSON("b")])
+        await #expect(throws: APIError.self) { try await s.setPinned("b", true) }
+        #expect(s.workspace("b")?.isPinned == false)
+        #expect(s.sections.map(\.id) == ["project:/p/app"])
+    }
+
+    @Test func generateTitleSendsTheWorkspaceId() async throws {
+        let server = CallRecorder()
+        let s = store(server, [workspaceJSON("w1")])
+        try await s.regenerateTitle("w1")
+        #expect(server.bodies("workspace/regenerateTitle") == [["workspaceId": "w1"]])
+    }
+
+    @Test func archiveAsksFirstAndSendsTheAcknowledgedPathsOnConfirm() async throws {
+        let server = CallRecorder()
+        let confirmation: JSONValue = ["kind": "confirm-lossy-untracked-files", "paths": ["a.txt"],
+                                       "subagents": [["workspaceId": "sub1", "paths": ["b.txt"]]]]
+        server.replies["workspace/archive"] = ["success": true, "data": confirmation]
+        guard case .needsConfirmation(let c) = try await server.actions.archive("w1") else { Issue.record("no confirmation"); return }
+        server.replies["workspace/archive"] = ["success": true, "data": ["kind": "archived"]]
+        guard case .archived = try await server.actions.archive("w1", acknowledging: c) else { Issue.record("not archived"); return }
+        #expect(server.bodies("workspace/archive") == [
+            ["workspaceId": "w1"],
+            ["workspaceId": "w1", "acknowledgedUntrackedPaths": ["a.txt"], "acknowledgedSubagentUntrackedPaths": ["sub1": ["b.txt"]]],
+        ])
+    }
+
+    @Test func unarchiveAndTheArchivedListUseTheWebsInputs() async throws {
+        let server = CallRecorder()
+        server.replies["workspace/list"] = [workspaceJSON("old")]
+        let archived = try await server.actions.listArchived()
+        try await server.actions.unarchive("old")
+        #expect(archived.map(\.id) == ["old"])
+        #expect(server.bodies("workspace/list") == [["archived": true]])
+        #expect(server.bodies("workspace/unarchive") == [["workspaceId": "old"]])
+    }
+
+    @Test func aResponseForkNamesTheMessageAndAWorkspaceForkDoesNot() async throws {
+        let server = CallRecorder()
+        server.replies["workspace/fork"] = ["success": true, "metadata": workspaceJSON("fork1"), "projectPath": "/p/app"]
+        let fork = try await server.actions.fork("w1", sourceMessageId: "msg-7")
+        _ = try await server.actions.fork("w1")
+        #expect(fork.id == "fork1")
+        // chatCommands.forkWorkspace: no newName, and no auto title without a start message.
+        #expect(server.bodies("workspace/fork") == [
+            ["sourceWorkspaceId": "w1", "sourceMessageId": "msg-7", "pendingAutoTitle": false],
+            ["sourceWorkspaceId": "w1", "pendingAutoTitle": false],
+        ])
+    }
+
+    @Test func aRefusedForkReportsTheServersError() async {
+        let server = CallRecorder()
+        server.replies["workspace/fork"] = ["success": false, "error": "Scratch chats cannot be forked"]
+        await #expect(throws: APIError.rejected("Scratch chats cannot be forked")) { try await server.actions.fork("w1") }
+    }
+
+    @Test func unreadFollowsTheWebsReadMarker() {
+        let recency = Date(timeIntervalSince1970: 1_000)
+        // No marker yet means read (useWorkspaceUnread never coerces a missing marker to 0).
+        #expect(!WorkspaceListStore.isUnread(recency: recency, lastRead: nil))
+        #expect(WorkspaceListStore.isUnread(recency: recency, lastRead: 0))
+        #expect(!WorkspaceListStore.isUnread(recency: recency, lastRead: 1_000_000))
+        #expect(!WorkspaceListStore.isUnread(recency: nil, lastRead: 0))
+    }
+
+    @Test func readMarkersPersistPerServer() {
+        let defaults = UserDefaults(suiteName: "test.\(UUID().uuidString)")!
+        let server = CallRecorder()
+        store(server, defaults: defaults).markUnread("w1")
+        #expect(store(server, defaults: defaults).lastRead["w1"] == 0)
+        let other = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://10.0.0.2:3000")!, token: "t"), defaults: defaults)
+        #expect(other.lastRead["w1"] == nil)
+    }
+}
