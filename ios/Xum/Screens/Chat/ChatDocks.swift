@@ -61,7 +61,8 @@ private struct DockCaption: View {
     var color = XumColor.contentSecondary
 
     var body: some View {
-        Text(text).textStyle(.label).foregroundStyle(color).lineLimit(2)
+        Text(text).textStyle(.label).foregroundStyle(color).lineLimit(2).multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -104,6 +105,7 @@ struct ConnectionDock: View {
                         Text(detail(now: ctx.date)).textStyle(.code).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
                     }
                 }
+                .layoutPriority(1)
                 Spacer(minLength: 4)
                 if hidden > 0 { HiddenDocksBadge(count: hidden) }
                 DockButton(title: "Try Now", action: onTryNow)
@@ -160,6 +162,7 @@ struct QueuedDock: View {
                         Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive).lineLimit(2)
                     }
                 }
+                .layoutPriority(1)
                 Spacer(minLength: 4)
                 if hidden > 0 { HiddenDocksBadge(count: hidden) }
                 if canSendNow {
@@ -202,6 +205,7 @@ struct NotSentDock: View {
                             .lineLimit(1)
                     }
                 }
+                .layoutPriority(1)
                 Spacer(minLength: 4)
                 if hidden > 0 { HiddenDocksBadge(count: hidden) }
                 if let onSendAgain { DockButton(title: "Send Again", action: onSendAgain) }

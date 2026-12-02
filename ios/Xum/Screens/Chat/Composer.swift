@@ -80,7 +80,7 @@ struct Composer: View {
                 field
                 HStack(spacing: ComposerMetrics.spacing) {
                     agentChip
-                    modelChip.layoutPriority(-1)
+                    modelChip
                     thinkingChip
                     Spacer(minLength: 0)
                     contextRing
@@ -166,7 +166,7 @@ struct Composer: View {
     private var modelChip: some View {
         Button { showModels = true } label: {
             HStack(spacing: 4) {
-                Text(ModelName.display(modelId)).truncationMode(.tail)
+                Text(ModelName.display(modelId)).lineLimit(1).truncationMode(.tail)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(XumColor.contentSecondary)
@@ -184,7 +184,8 @@ struct Composer: View {
         return Button { showModels = true } label: {
             HStack(spacing: 6) {
                 EffortBars(fraction: EffortBars.fraction(of: level))
-                if width >= 360 || regular { Text(level.shortLabel) }
+                // Stop beside Send needs the label's room on a phone.
+                if regular || (width >= 360 && !(isStreaming && hasContent)) { Text(level.shortLabel) }
             }
             .fixedSize()
             .composerChip(isPresented: showModels)
@@ -196,8 +197,8 @@ struct Composer: View {
     private var contextRing: some View {
         Button { onContext?() } label: {
             ContextRing(fraction: contextFraction ?? 0, color: ContextRing.color(contextFraction ?? 0))
-                .frame(width: ComposerMetrics.roundButton, height: ComposerMetrics.roundButton)
-                .contentShape(ComposerHitShape(outset: 5))
+                .frame(width: ComposerMetrics.ring, height: ComposerMetrics.roundButton)
+                .contentShape(ComposerHitShape(outset: 11))
         }
         .buttonStyle(.plain)
         .disabled(onContext == nil)
