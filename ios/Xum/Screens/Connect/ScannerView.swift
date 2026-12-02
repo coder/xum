@@ -3,39 +3,81 @@ import AVFoundation
 import PhotosUI
 import CoreImage
 
-/// Shared connect-from-scan state for the full-screen scanner and the regular-width welcome panel.
+/// Shared scan state for the full-screen scanner and the regular-width welcome panel (C6).
 @Observable
 final class ConnectScanModel {
-    var link: ConnectionLink?
-    var connecting = false
-
-    /// First QR payload that parses as a Xum link wins; later codes are ignored until reset.
-    func handleCode(_ raw: String) {
-        guard link == nil, let l = ConnectionLink.parse(raw) else { return }
-        link = l
+    struct Scanned: Equatable {
+        var raw: String
+        var input: ServerAddressInput
+        var check: AddressCheck = .checking
     }
 
-    /// Probes `/version` for the saved version label, then hands off to `AppModel.addServer`.
-    func connect(name: String?, model: AppModel) async {
-        guard let link, !connecting else { return }
-        // A plain-HTTP link needs the user's explicit OK, which the link sheet asks for.
-        guard link.isProtectedTransport else {
-            model.sheet = .connectLink(prefill: link.urlString)
+    private(set) var scanned: Scanned?
+    var name = ""
+    var toast: String?
+    var connecting = false
+    var error: String?
+    /// Payloads already found not to be Xum, so the camera does not probe them again each frame.
+    private var rejected: Set<String> = []
+    private var toastTask: Task<Void, Never>?
+
+    /// The first payload that is an http(s) address wins; later codes are ignored until Scan Again.
+    func handleCode(_ raw: String) {
+        guard scanned == nil, !rejected.contains(raw) else { return }
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://"), let input = ServerAddressInput.parse(raw) else {
+            reject(raw, "Not a Xum code")
             return
         }
-        connecting = true
-        defer { connecting = false }
-        var version: String?
-        if let (v, _) = try? await APIClient.probe(link.baseURL) { version = v.short }
-        // Save only a token the server accepts; otherwise the link sheet shows what is wrong
-        // (unreachable or rejected token) and lets the user fix it.
-        do {
-            _ = try await APIClient(baseURL: link.baseURL, token: link.token).call("projects/list")
-        } catch {
-            model.sheet = .connectLink(prefill: link.urlString)
-            return
+        scanned = Scanned(raw: raw, input: input)
+        name = input.suggestedName
+        error = nil
+        Task {
+            let check = await ServerProbe.inspect(input, allowPlainHTTP: false, transport: APIClient.liveTransport)
+            guard scanned?.raw == raw else { return }
+            switch check {
+            case .found: scanned?.check = check
+            default:
+                scanned = nil
+                reject(raw, "Not a Xum code")
+            }
         }
-        model.addServer(link, name: name ?? link.suggestedName, version: version)
+    }
+
+    func showToast(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { toast = nil }
+        }
+    }
+
+    private func reject(_ raw: String, _ text: String) {
+        rejected.insert(raw)
+        showToast(text)
+    }
+
+    func scanAgain() {
+        scanned = nil
+        error = nil
+        rejected = []
+    }
+
+    /// A link whose token the server accepted over a protected transport is saved at once;
+    /// anything else continues on Add Server with the address filled (docs/01 §7.3).
+    func connect(model: AppModel, onAddress: (String) -> Void) -> Bool {
+        guard let scanned, case .found(let found) = scanned.check else { return false }
+        guard let token = scanned.input.token, found.tokenAccepted == true else {
+            onAddress(scanned.raw)
+            return true
+        }
+        let address = ServerAddress(url: found.url, source: .user)
+        if let e = model.finishAdd(address: address, name: name, version: found.version, credential: .token(token)) {
+            error = e.localizedDescription
+            return false
+        }
+        return true
     }
 }
 
@@ -184,45 +226,64 @@ nonisolated struct ScanBracketShape: Shape {
     }
 }
 
-/// Glass card shown over the viewfinder once a Xum link is scanned.
+/// Glass card shown over the viewfinder once a code parses: address, transport, the token
+/// check, an editable Name, Scan Again and Connect.
 struct ScanResultCard: View {
     @Environment(AppModel.self) private var model
-    let link: ConnectionLink
-    var flow: ConnectScanModel
-
-    private var hostDisplay: String {
-        guard let port = link.port, port != 443, port != 80 else { return link.host }
-        return "\(link.host):\(port)"
-    }
+    @Bindable var flow: ConnectScanModel
+    let scanned: ConnectScanModel.Scanned
+    let onAddress: (String) -> Void
+    let onSaved: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            IconTile(systemImage: "server.rack", size: 48)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(link.suggestedName)
-                    .textStyle(.rowTitle, size: 17)
-                    .foregroundStyle(XumColor.contentPrimary)
-                Text(hostDisplay)
-                    .textStyle(.code, size: 12.5)
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 8)
-            Button {
-                Task { await flow.connect(name: nil, model: model) }
-            } label: {
-                Group {
-                    if flow.connecting { ProgressView().controlSize(.regular).tint(XumColor.contentInvert) } else { Text("Connect") }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                IconTile(systemImage: "server.rack", size: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ServerAddress.label(scanned.input.candidates[0]))
+                        .textStyle(.code, size: 14)
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 }
-                .textStyle(.rowTitle)
-                .frame(minWidth: 72)
+                Spacer(minLength: 0)
             }
-            .primaryActionStyle(controlSize: .large)
+            HStack {
+                Text("Name").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                TextField("Name", text: $flow.name).multilineTextAlignment(.trailing)
+            }
+            if let error = flow.error {
+                Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+            }
+            HStack(spacing: 10) {
+                Button("Scan Again") { flow.scanAgain() }
+                    .secondaryActionStyle(controlSize: .large)
+                Button {
+                    if flow.connect(model: model, onAddress: onAddress) { onSaved() }
+                } label: {
+                    Text("Connect").frame(maxWidth: .infinity)
+                }
+                .primaryActionStyle(controlSize: .large)
+                .disabled(!scanned.check.isFound || flow.name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
         }
-        .padding(12)
-        .frame(minHeight: 76)
-        .glassRect(38)
+        .padding(16)
+        .glassRect(32)
+    }
+
+    /// "HTTPS · token accepted · 61 ms".
+    private var detail: String {
+        guard case .found(let found) = scanned.check else { return "Checking…" }
+        var parts = [found.url.scheme == "https" ? "HTTPS" : (ServerAddress.isProtected(found.url) ? "HTTP · this device" : "HTTP, not encrypted")]
+        switch (scanned.input.token, found.tokenAccepted, found.offer) {
+        case (_, _, .notRequired): parts.append("no sign-in required")
+        case (.some, true?, _): parts.append("token accepted")
+        case (.some, false?, _): parts.append("token rejected")
+        default: parts.append("sign in next")
+        }
+        parts.append("\(found.latencyMs) ms")
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -237,6 +298,10 @@ struct ScannerCore: View {
 
     var chrome: ScannerChrome
     var flow: ConnectScanModel
+    /// An address to continue with on Add Server.
+    var onAddress: (String) -> Void
+    /// The server was saved from the scan.
+    var onSaved: () -> Void = {}
 
     @State private var camera = QRCamera()
     @State private var torchOn = false
@@ -247,18 +312,34 @@ struct ScannerCore: View {
         ZStack {
             Color.black
             if !unavailable {
-                CameraPreviewView(session: camera.session)
+                CameraPreviewView(session: camera.session).accessibilityLabel("Live camera preview")
             }
             if unavailable {
                 VStack(spacing: 10) {
                     Image(systemName: "camera.badge.ellipsis").font(.system(size: 30, weight: .light))
                     Text("Camera unavailable").textStyle(.rowTitle, size: 15)
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    }
+                    .secondaryActionStyle()
                 }
                 .foregroundStyle(Color.white.opacity(0.7))
             }
             ScanBrackets().allowsHitTesting(false)
-            if let link = flow.link {
-                ScanResultCard(link: link, flow: flow)
+            if let toast = flow.toast {
+                Text(toast)
+                    .textStyle(.callout)
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 16)
+                    .frame(height: 40)
+                    .background(Color.black.opacity(0.6), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .padding(.top, chrome == .fullscreen ? 120 : 64)
+                    .transition(.opacity)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
+            if let scanned = flow.scanned {
+                ScanResultCard(flow: flow, scanned: scanned, onAddress: onAddress, onSaved: onSaved)
                     .padding(.horizontal, chrome == .fullscreen ? 16 : 14)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                     .padding(.bottom, chrome == .fullscreen ? 264 : 96)
@@ -267,7 +348,8 @@ struct ScannerCore: View {
             chromeOverlay
         }
         .clipShape(RoundedRectangle(cornerRadius: chrome == .embedded ? 28 : 0))
-        .animation(.spring(duration: 0.35), value: flow.link)
+        .animation(.spring(duration: 0.35), value: flow.scanned)
+        .animation(.easeOut(duration: 0.2), value: flow.toast)
         .onAppear(perform: startCamera)
         .onDisappear {
             camera.setTorch(false)
@@ -294,10 +376,11 @@ struct ScannerCore: View {
               let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else { return }
         let codes = detector.features(in: ci).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
-        for code in codes where ConnectionLink.parse(code) != nil {
-            flow.handleCode(code)
-            break
+        guard let code = codes.first else {
+            flow.showToast("No code found in that photo")
+            return
         }
+        flow.handleCode(code)
     }
 
     @ViewBuilder
@@ -315,6 +398,7 @@ struct ScannerCore: View {
                                 .frame(width: 32, height: 32)
                                 .background(XumColor.surfaceSecondary, in: Circle())
                         }
+                        .accessibilityLabel("Close scanner")
                     }
                     .padding(.leading, 16)
                     .padding(.trailing, 6)
@@ -333,21 +417,13 @@ struct ScannerCore: View {
         case .embedded:
             VStack {
                 HStack {
-                    Text("Scan pairing code")
+                    Text("Scan a server's QR code")
                         .textStyle(.label)
                         .foregroundStyle(Color.white.opacity(0.8))
                     Spacer()
                     torchButton
                 }
                 Spacer()
-                HStack(spacing: 8) {
-                    Image(systemName: "qrcode.viewfinder").font(.system(size: 13))
-                    Text("Point at the code in Server Access").textStyle(.callout)
-                }
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 16)
-                .frame(height: 40)
-                .background(Color.white.opacity(0.14), in: Capsule())
             }
             .padding(20)
         }
@@ -361,45 +437,46 @@ struct ScannerCore: View {
                 .frame(width: 44, height: 44)
         }
         .glassCircle()
+        .accessibilityLabel(torchOn ? "Turn torch off" : "Turn torch on")
         .opacity(unavailable ? 0 : 1)
         .disabled(unavailable)
     }
 
     private var bottomPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Scan the pairing code")
-                .textStyle(.heading)
-                .foregroundStyle(XumColor.contentPrimary)
-            Text("On your computer, open Xum › Settings › Server Access and choose Pair device.")
-                .textStyle(.callout)
-                .foregroundStyle(XumColor.contentSecondary)
-                .padding(.top, 6)
-            HStack(spacing: 10) {
-                Button { model.sheet = .connectLink(prefill: nil) } label: {
-                    ActionLabel(title: "Enter connection link", systemImage: "link")
-                }
-                .primaryActionStyle(controlSize: .large)
-                PhotosPicker(selection: $photoItem, matching: .images) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 18))
-                }
-                .secondaryActionStyle(controlSize: .large)
-                .buttonBorderShape(.circle)
-                .accessibilityLabel("Choose a photo of the code")
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Scan a server's QR code")
+                    .textStyle(.heading)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Text("Xum shows one under Add on Another Device. A link from `xum server` also works as a QR code.")
+                    .textStyle(.callout)
+                    .foregroundStyle(XumColor.contentSecondary)
             }
-            .padding(.top, 20)
+            Spacer(minLength: 0)
+            PhotosPicker(selection: $photoItem, matching: .images) {
+                Image(systemName: "photo")
+                    .font(.system(size: 18))
+            }
+            .secondaryActionStyle(controlSize: .large)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("Scan a code from a photo")
         }
-        .padding(EdgeInsets(top: 26, leading: 22, bottom: 28, trailing: 22))
+        .padding(EdgeInsets(top: 24, leading: 22, bottom: 24, trailing: 22))
         .glassRect(42)
     }
 }
 
-/// Connect A: full-screen camera for pairing via QR code.
+/// C6: full-screen camera for a server's QR code.
 struct ScannerView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var flow = ConnectScanModel()
+    var onAddress: (String) -> Void
 
     var body: some View {
-        ScannerCore(chrome: .fullscreen, flow: flow)
-            .ignoresSafeArea()
+        ScannerCore(chrome: .fullscreen, flow: flow, onAddress: { raw in
+            dismiss()
+            onAddress(raw)
+        }, onSaved: { dismiss() })
+        .ignoresSafeArea()
     }
 }

@@ -8,6 +8,8 @@
 	<string>Scan the pairing code shown by Xum on your computer.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Scan a pairing code from a screenshot.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Confirm it is you before an access token goes into a QR code.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<!-- Xum servers are usually plain HTTP on a LAN or tailnet address. The app asks for

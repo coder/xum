@@ -3,39 +3,46 @@ import Observation
 import UIKit
 
 enum ServerLoginError: Error, Equatable, LocalizedError {
-    case denied
+    case notOwner
     case expired
+    case denied
+    /// The flow ended before it finished: the wait request dropped, or the server lost the flow.
+    case interrupted
     case tooManyAttempts
     case notConfigured
-    case cancelled
     case invalidResponse
     case missingSession
+    case keychain
     case server(String)
-    case transport(String)
 
-    var errorDescription: String? {
+    var errorDescription: String? { message(serverName: "the server") }
+
+    func message(serverName name: String) -> String {
         switch self {
-        case .denied: "GitHub authorization was denied."
-        case .expired: "The GitHub code expired before it was entered. Start again."
-        case .tooManyAttempts: "Too many GitHub login attempts. Wait a minute and try again."
-        case .notConfigured: "This server does not have GitHub login turned on."
-        case .cancelled: "The server stopped this GitHub sign-in before it finished. Try again."
-        case .invalidResponse: "Server returned an invalid GitHub login response"
+        case .notOwner: "That GitHub account is not the owner of \(name)."
+        case .expired: "The code expired. Start again."
+        case .denied: "GitHub sign-in was cancelled."
+        case .interrupted: "Sign-in was interrupted. Start again."
+        case .tooManyAttempts: "Too many sign-in attempts on \(name). Try again in a minute."
+        case .notConfigured: "GitHub sign-in is off on \(name)."
+        case .invalidResponse: "The server returned an invalid GitHub sign-in response."
         case .missingSession: "The server did not return a session."
-        case .server(let m), .transport(let m): m
+        case .keychain: "Could not save the sign-in on this \(DeviceNoun.current)."
+        case .server(let m): m
         }
     }
 
-    /// The server reports device-flow failures as `{ error }` text, so the known ones are matched
-    /// on their wording (src/node/services/serverAuthService.ts).
+    /// docs/01 §6.3: the server reports device-flow failures as `{ error }` text, matched on its
+    /// wording (src/node/services/serverAuthService.ts); anything else shows the server's text.
     static func from(status: Int, message: String?) -> ServerLoginError {
         let m = message ?? ""
-        if status == 429 || m.contains("Too many concurrent") { return .tooManyAttempts }
-        if m.contains("was denied") { return .denied }
-        if m.contains("expired") || m.contains("Timed out waiting") { return .expired }
-        if m.contains("not configured") { return .notConfigured }
-        if m.contains("Device flow cancelled") { return .cancelled }
-        return .server(m.isEmpty ? "GitHub login failed (HTTP \(status))" : m)
+        if m.contains("is not authorized for this server") { return .notOwner }
+        if m.contains("Timed out waiting for GitHub authorization") || m.contains("device code expired") { return .expired }
+        if m.contains("GitHub authorization was denied") { return .denied }
+        if m.contains("Device flow cancelled") || m.contains("Device flow not found") { return .interrupted }
+        if status == 429 || m.contains("Too many concurrent GitHub login attempts") { return .tooManyAttempts }
+        if m.contains("GitHub owner login is not configured") || m.contains("no longer configured") { return .notConfigured }
+        return .server(m.isEmpty ? "GitHub sign-in failed (HTTP \(status))" : m)
     }
 }
 
@@ -58,6 +65,8 @@ final class ServerLoginClient: Sendable {
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
         c.httpCookieAcceptPolicy = .never
+        // The server names the new session after this (docs/01 §6.3).
+        c.httpAdditionalHeaders = ["User-Agent": APIClient.userAgent]
         // `wait` answers only once GitHub authorizes or the device code expires (15 minutes).
         c.timeoutIntervalForRequest = 20 * 60
         c.timeoutIntervalForResource = 20 * 60
@@ -73,13 +82,13 @@ final class ServerLoginClient: Sendable {
 
     private func url(_ path: String) -> URL { baseURL.appending(path: "auth/server-login/" + path) }
 
-    /// Whether the server offers GitHub login. Any failure reads as no.
-    func githubEnabled() async -> Bool {
+    /// Whether the server offers GitHub login; nil when the options could not be read.
+    func githubEnabled() async -> Bool? {
         var r = URLRequest(url: url("options"))
         r.timeoutInterval = 15
         guard let (data, response) = try? await session.data(for: r),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
-        return JSONValue.parse(data)?["githubDeviceFlowEnabled"]?.bool == true
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return JSONValue.parse(data)?["githubDeviceFlowEnabled"]?.bool
     }
 
     func start() async throws(ServerLoginError) -> GitHubDeviceCode {
@@ -121,12 +130,10 @@ final class ServerLoginClient: Sendable {
             return (data, http.statusCode, http)
         } catch let e as ServerLoginError {
             throw e
-        } catch let e as URLError where e.code == .cancelled {
-            throw .cancelled
-        } catch is CancellationError {
-            throw .cancelled
         } catch {
-            throw .transport(error.localizedDescription)
+            // A dropped request (Back, a backgrounded app, lost network) ends the flow on the
+            // server; the old flow id is never resumed (docs/01 §6.3).
+            throw .interrupted
         }
     }
 
@@ -153,36 +160,47 @@ final class GitHubSignIn {
     enum Phase: Equatable {
         case idle
         case starting
-        case waiting(GitHubDeviceCode)
+        /// `expiresAt`: the server ends the flow 5 minutes after it starts.
+        case waiting(GitHubDeviceCode, expiresAt: Date)
         case failed(ServerLoginError)
         case done
     }
 
+    static let flowLifetime: TimeInterval = 5 * 60
+
     private(set) var phase: Phase = .idle
-    private let client: ServerLoginClient
+    let client: ServerLoginClient
+    /// The server this sign-in is for, so a screen rebuilt by a fold picks up the same flow.
+    let serverURL: URL
     private var task: Task<Void, Never>?
 
-    init(client: ServerLoginClient) { self.client = client }
+    init(client: ServerLoginClient) {
+        self.client = client
+        serverURL = client.baseURL
+    }
 
-    func start(onSession: @escaping (String) -> Void) {
+    /// `onSession` stores the session; it returns an error when that failed (Keychain).
+    func start(onSession: @escaping (String) -> ServerLoginError?) {
         task?.cancel()
         task = Task { await run(onSession: onSession) }
     }
 
-    func run(onSession: (String) -> Void) async {
+    func run(onSession: (String) -> ServerLoginError?) async {
         phase = .starting
         do {
             let code = try await client.start()
             guard !Task.isCancelled else { return }
-            phase = .waiting(code)
-            // The user enters the code in Safari, which sends this app to the background, and the
-            // server cancels the flow when the waiting request drops. Ask for background time so
-            // the request survives a short trip there.
+            phase = .waiting(code, expiresAt: Date().addingTimeInterval(Self.flowLifetime))
+            // The server cancels the flow when the waiting request drops. Background time keeps
+            // it alive for a short trip out of the app.
             let background = BackgroundTime(name: "GitHub sign-in")
             defer { background.end() }
             let token = try await client.wait(flowId: code.flowId)
             guard !Task.isCancelled else { return }
-            onSession(token)
+            if let error = onSession(token) {
+                phase = .failed(error)
+                return
+            }
             phase = .done
         } catch {
             // Only the user's Cancel cancels this task, and cancel() already went back to idle.

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum APIError: Error, LocalizedError, Equatable {
     case unauthorized
@@ -19,6 +20,26 @@ enum APIError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Sends one request. Tests pass a stub; the app uses its URLSessions.
+struct HTTPTransport: Sendable {
+    let send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    static func session(_ s: URLSession) -> HTTPTransport { HTTPTransport { try await s.data(for: $0) } }
+}
+
+/// "iPhone" or "iPad", for copy and for the User-Agent the server labels sessions from.
+enum DeviceNoun {
+    /// Read from the model identifier rather than `UIDevice` (main-actor only), so error text
+    /// built off the main actor can use it too.
+    nonisolated static let current: String = {
+        var info = utsname()
+        uname(&info)
+        let machine = withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine
+        return model.hasPrefix("iPad") ? "iPad" : "iPhone"
+    }()
+}
+
 /// Talks to one Xum server over its OpenAPI REST surface: `POST /api/<ns>/<proc>` with JSON, and
 /// event-iterator procedures as Server-Sent Events. The app sends no `Origin` header, which the
 /// server's origin check allows for native clients.
@@ -28,11 +49,21 @@ struct APIClient: Sendable {
     let credential: ServerCredential?
     /// Runs on every 401, so the app can offer sign-in wherever the call came from.
     var onUnauthorized: (@MainActor @Sendable () -> Void)?
+    /// `nil`: the shared URLSessions below.
+    var transport: HTTPTransport?
 
-    init(baseURL: URL, credential: ServerCredential?, onUnauthorized: (@MainActor @Sendable () -> Void)? = nil) {
+    init(baseURL: URL, credential: ServerCredential?, transport: HTTPTransport? = nil, onUnauthorized: (@MainActor @Sendable () -> Void)? = nil) {
         self.baseURL = baseURL
         self.credential = credential
+        self.transport = transport
         self.onUnauthorized = onUnauthorized
+    }
+
+    /// The server names a GitHub session after the User-Agent of its sign-in request, so it must
+    /// hold the device noun and must not hold `Safari/` (src/node/services/serverAuthService.ts).
+    static var userAgent: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        return "Xum-iOS/\(version) (\(DeviceNoun.current))"
     }
 
     init(baseURL: URL, token: String) {
@@ -86,6 +117,7 @@ struct APIClient: Sendable {
     func request(_ procedure: String, body: JSONValue?, stream: Bool = false) -> URLRequest {
         var r = URLRequest(url: url(procedure))
         r.httpMethod = "POST"
+        r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         credential?.authorize(&r)
         if stream { r.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         if let body {
@@ -102,7 +134,8 @@ struct APIClient: Sendable {
         let response: URLResponse
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
-            (data, response) = try await session.data(for: request(procedure, body: body))
+            let send = transport?.send ?? { try await session.data(for: $0) }
+            (data, response) = try await send(request(procedure, body: body))
         } catch {
             throw APIError.transport(error.localizedDescription)
         }
@@ -177,17 +210,7 @@ struct APIClient: Sendable {
         try await call("serverAuth/revokeSession", ["sessionId": .string(id)])
     }
 
-    /// `GET /version` with round-trip time, for "Reachable · 38 ms".
-    static func probe(_ baseURL: URL) async throws -> (version: ServerVersion, latencyMs: Int) {
-        var r = URLRequest(url: baseURL.appending(path: "version"))
-        r.timeoutInterval = 6
-        let start = Date()
-        let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: r) } catch { throw APIError.transport(error.localizedDescription) }
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, let v = JSONValue.parse(data) else { throw APIError.decoding }
-        return (ServerVersion(json: v), max(ms, 1))
-    }
+    static let liveTransport = HTTPTransport.session(session)
 }
 
 struct ServerVersion: Codable, Hashable, Sendable {
@@ -196,6 +219,14 @@ struct ServerVersion: Codable, Hashable, Sendable {
     init(json: JSONValue) {
         gitDescribe = json["git_describe"]?.string ?? "unknown"
         gitCommit = json["git_commit"]?.string ?? ""
+    }
+
+    /// Xum's `/version` answers `{ git_commit, git_describe, buildTime, mode }`; anything without a
+    /// `git_describe` string is some other server.
+    init?(xumJSON json: JSONValue?) {
+        guard let d = json?["git_describe"]?.string, !d.isEmpty else { return nil }
+        gitDescribe = d
+        gitCommit = json?["git_commit"]?.string ?? ""
     }
     /// Short label for UI: `v0.32.3` from `v0.32.3-nightly.42-2-g70ab64f4d`.
     var short: String {

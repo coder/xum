@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var model = model
@@ -17,7 +18,6 @@ struct RootView: View {
         }
         .sheet(item: sheetBinding) { sheet in
             switch sheet {
-            case .connectLink(let prefill): ConnectLinkSheet(prefill: prefill)
             case .servers: ServersSheet()
             case .newChat(let path): NewChatView(projectPath: path)
             case .signIn(let id): SignInSheet(serverID: id)
@@ -26,11 +26,24 @@ struct RootView: View {
             }
         }
         .modifier(WorkspaceDialogs())
-        .fullScreenCover(isPresented: scannerBinding) { ScannerView() }
+        .fullScreenCover(isPresented: scannerBinding) {
+            ScannerView { model.openAddServer(prefill: $0) }
+        }
+        // Launch and every return to the foreground probe all servers (docs/01 §5).
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { model.appBecameActive() }
+        }
     }
 
+    /// Closing a server sheet drops the screens pushed in it, so it opens on its root next time.
     private var sheetBinding: Binding<AppSheet?> {
-        Binding(get: { model.sheet == .scanner ? nil : model.sheet }, set: { model.sheet = $0 })
+        Binding(get: { model.sheet == .scanner ? nil : model.sheet }, set: { new in
+            if new == nil {
+                if model.sheet == .servers { model.serversPath = [] }
+                if case .signIn = model.sheet { model.signInSheetPath = [] }
+            }
+            model.sheet = new
+        })
     }
 
     private var scannerBinding: Binding<Bool> {
@@ -46,9 +59,15 @@ struct CompactRootView: View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
             Tab("Workspaces", systemImage: "folder", value: AppTab.workspaces) {
-                NavigationStack(path: $model.path) {
-                    WorkspacesView()
-                        .navigationDestination(for: String.self) { ChatView(workspaceId: $0).id($0) }
+                // A server that needs a sign-in shows it here, with the server pill and the tab
+                // bar still in place (docs/01 §6.1).
+                if let id = model.signInNeededID {
+                    ServerSignInScreen(serverID: id)
+                } else {
+                    NavigationStack(path: $model.path) {
+                        WorkspacesView()
+                            .navigationDestination(for: String.self) { ChatView(workspaceId: $0).id($0) }
+                    }
                 }
             }
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
@@ -113,6 +132,8 @@ struct RegularRootView: View {
     @ViewBuilder private var detail: some View {
         if model.tab == .settings, let page = model.settingsPage {
             NavigationStack { page.view }.id(page)
+        } else if model.tab == .workspaces, let id = model.signInNeededID {
+            ServerSignInScreen(serverID: id)
         } else if let id = model.shownWorkspaceId {
             ChatView(workspaceId: id).id(id)
         } else {

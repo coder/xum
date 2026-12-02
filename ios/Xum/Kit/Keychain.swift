@@ -5,7 +5,9 @@ import Security
 enum Keychain {
     static let service = "xum.server"
 
-    static func save(token: String, for id: String) {
+    /// False when Keychain refused the item; the caller must not act as if it was stored.
+    @discardableResult
+    static func save(token: String, for id: String) -> Bool {
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                    kSecAttrService as String: service,
                                    kSecAttrAccount as String: id]
@@ -13,7 +15,7 @@ enum Keychain {
         var add = base
         add[kSecValueData as String] = Data(token.utf8)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
     static func token(for id: String) -> String? {

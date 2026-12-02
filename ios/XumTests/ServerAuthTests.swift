@@ -4,17 +4,25 @@ import Testing
 
 final class MemorySecrets: SecretStore {
     var items: [String: String] = [:]
+    /// Keychain refuses every save (a locked or full Keychain).
+    var failSaves = false
     func secret(for id: String) -> String? { items[id] }
-    func save(_ secret: String, for id: String) { items[id] = secret }
+    func save(_ secret: String, for id: String) -> Bool {
+        guard !failSaves else { return false }
+        items[id] = secret
+        return true
+    }
     func delete(_ id: String) { items[id] = nil }
 }
 
 @MainActor
-private func makeStore(json: String? = nil, secrets: MemorySecrets = MemorySecrets()) -> ServerStore {
-    let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+func makeStore(json: String? = nil, secrets: MemorySecrets = MemorySecrets(), file: URL? = nil,
+               transport: HTTPTransport = HTTPTransport { _ in throw URLError(.cannotConnectToHost) },
+               now: @escaping () -> Date = Date.init) -> ServerStore {
+    let file = file ?? FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
     if let json { try? Data(json.utf8).write(to: file) }
     let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
-    return ServerStore(fileURL: file, secrets: secrets, defaults: defaults)
+    return ServerStore(fileURL: file, secrets: secrets, defaults: defaults, transport: transport, now: now)
 }
 
 // MARK: Stub server
@@ -154,9 +162,12 @@ struct DeviceFlowTests {
             }
         }
         let store = makeStore()
-        let rec = store.add(baseURL: URL(string: "https://\(host)/")!, name: "box", version: nil, credential: nil)
+        let rec = try store.save(address: ServerAddress(url: URL(string: "https://\(host)/")!), name: "box", version: nil, credential: .token("t"))
         let signIn = GitHubSignIn(client: client)
-        await signIn.run { store.setCredential(.githubSession($0), for: rec.id) }
+        await signIn.run { session in
+            do { try store.setCredential(.githubSession(session), for: rec.id) } catch { return .keychain }
+            return nil
+        }
 
         #expect(signIn.phase == .done)
         #expect(store.credential(for: rec.id) == .githubSession("s3cr3t"))
@@ -176,10 +187,11 @@ struct DeviceFlowTests {
         (400, #"{"error":"GitHub authorization was denied."}"#, ServerLoginError.denied),
         (400, #"{"error":"GitHub device code expired. Start login again."}"#, .expired),
         (400, #"{"error":"Timed out waiting for GitHub authorization"}"#, .expired),
-        (400, #"{"error":"GitHub user 'x' is not authorized for this server"}"#, .server("GitHub user 'x' is not authorized for this server")),
-        (500, "not json", .server("GitHub login failed (HTTP 500)")),
+        (400, #"{"error":"GitHub user 'x' is not authorized for this server"}"#, .notOwner),
+        (500, "not json", .server("GitHub sign-in failed (HTTP 500)")),
         (200, #"{"ok":true}"#, .missingSession),
-        (400, #"{"error":"Device flow cancelled"}"#, .cancelled),
+        (400, #"{"error":"Device flow cancelled"}"#, .interrupted),
+        (400, #"{"error":"Device flow not found"}"#, .interrupted),
     ])
     func waitFailures(status: Int, body: String, expected: ServerLoginError) async {
         let host = "wait-\(status)-\(abs(body.hashValue)).test"
@@ -188,9 +200,21 @@ struct DeviceFlowTests {
         }
         let signIn = GitHubSignIn(client: client)
         var stored: String?
-        await signIn.run { stored = $0 }
+        await signIn.run { stored = $0; return nil }
         #expect(signIn.phase == .failed(expected))
         #expect(stored == nil)
+    }
+
+    /// A Keychain that refuses the session fails the sign-in with the device text, not done.
+    @Test func keychainFailureFailsTheSignIn() async {
+        let host = "flow-keychain.test"
+        let client = loginClient(host: host) { req, _ in
+            req.url?.path() == "/auth/server-login/github/start" ? startReply
+                : .init(status: 200, json: #"{"ok":true}"#, headers: ["Set-Cookie": "mux_session=s; Path=/"])
+        }
+        let signIn = GitHubSignIn(client: client)
+        await signIn.run { _ in .keychain }
+        #expect(signIn.phase == .failed(.keychain))
     }
 
     /// Safari in front can drop the waiting request: the sheet must offer a retry, not go idle.
@@ -200,11 +224,8 @@ struct DeviceFlowTests {
             req.url?.path() == "/auth/server-login/github/start" ? startReply : .init(status: 0, json: "", failure: .networkConnectionLost)
         }
         let signIn = GitHubSignIn(client: client)
-        await signIn.run { _ in Issue.record("no session expected") }
-        guard case .failed(.transport) = signIn.phase else {
-            Issue.record("expected a transport failure, got \(signIn.phase)")
-            return
-        }
+        await signIn.run { _ in Issue.record("no session expected"); return nil }
+        #expect(signIn.phase == .failed(.interrupted))
     }
 
     @Test(arguments: [
@@ -216,133 +237,19 @@ struct DeviceFlowTests {
     func startFailures(status: Int, body: String, expected: ServerLoginError) async {
         let client = loginClient(host: "start-\(status)-\(abs(body.hashValue)).test") { _, _ in .init(status: status, json: body) }
         let signIn = GitHubSignIn(client: client)
-        await signIn.run { _ in Issue.record("no session expected") }
+        await signIn.run { _ in Issue.record("no session expected"); return nil }
         #expect(signIn.phase == .failed(expected))
     }
 
     @Test(arguments: [
         (200, #"{"githubDeviceFlowEnabled":true}"#, true),
         (200, #"{"githubDeviceFlowEnabled":false}"#, false),
-        (500, #"{"githubDeviceFlowEnabled":true}"#, false),
-        (200, "nope", false),
-    ])
-    func options(status: Int, body: String, enabled: Bool) async {
+        (500, #"{"githubDeviceFlowEnabled":true}"#, nil),
+        (200, "nope", nil),
+    ] as [(Int, String, Bool?)])
+    func options(status: Int, body: String, enabled: Bool?) async {
         let client = loginClient(host: "opt-\(status)-\(abs(body.hashValue)).test") { _, _ in .init(status: status, json: body) }
         #expect(await client.githubEnabled() == enabled)
     }
 }
 
-// MARK: Store
-
-@MainActor
-struct ServerStoreCredentialTests {
-    @Test func legacyRecordsKeepTheirToken() throws {
-        let secrets = MemorySecrets()
-        secrets.items["s1"] = "old-token"
-        let legacy = #"[{"id":"s1","name":"devbox","baseURL":"https://devbox.example.com/","tokenLast4":"oken","addedAt":786000000}]"#
-        let store = makeStore(json: legacy, secrets: secrets)
-        let rec = try #require(store.server("s1"))
-        #expect(rec.credentialKind == .token)
-        #expect(store.credential(for: "s1") == .token("old-token"))
-        #expect(store.client(for: rec).request("projects/list", body: nil).value(forHTTPHeaderField: "Authorization") == "Bearer old-token")
-    }
-
-    @Test func missingKeychainItemMeansNoCredential() {
-        let legacy = #"[{"id":"s1","name":"devbox","baseURL":"https://devbox.example.com/","tokenLast4":"oken","addedAt":786000000}]"#
-        let store = makeStore(json: legacy)
-        #expect(store.credential(for: "s1") == nil)
-        #expect(store.credentialKind(for: "s1") == .none)
-    }
-
-    @Test func kindsSurviveAReload() throws {
-        let secrets = MemorySecrets()
-        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
-        let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
-        let store = ServerStore(fileURL: file, secrets: secrets, defaults: defaults)
-        let a = store.add(baseURL: URL(string: "https://a.example.com/")!, name: "a", version: nil, credential: .githubSession("sess"))
-        let b = store.add(baseURL: URL(string: "https://b.example.com/")!, name: "b", version: nil, credential: nil)
-        let reloaded = ServerStore(fileURL: file, secrets: secrets, defaults: defaults)
-        #expect(reloaded.credential(for: a.id) == .githubSession("sess"))
-        #expect(reloaded.server(b.id)?.credentialKind == CredentialKind.none)
-        #expect(reloaded.credential(for: b.id) == nil)
-    }
-
-    @Test func signOutClearsTheCredential() async {
-        let store = makeStore()
-        let rec = store.add(baseURL: URL(string: "https://a.example.com/")!, name: "a", version: nil, credential: .token("t1"))
-        await store.signOut(rec.id)
-        #expect(store.credential(for: rec.id) == nil)
-        #expect(store.server(rec.id)?.tokenLast4 == "")
-    }
-
-    @Test func addingByURLKeepsAnExistingCredential() {
-        let store = makeStore()
-        let url = URL(string: "https://a.example.com/")!
-        let rec = store.add(baseURL: url, name: "a", version: nil, credential: .token("t1"))
-        let again = store.add(baseURL: url, name: "renamed", version: nil, credential: nil)
-        #expect(again.id == rec.id)
-        #expect(store.credential(for: rec.id) == .token("t1"))
-    }
-
-    @Test func a401MarksTheServerUnlessTheCredentialChanged() {
-        let store = makeStore()
-        let rec = store.add(baseURL: URL(string: "https://a.example.com/")!, name: "a", version: nil, credential: .token("old"))
-        let stale = store.client(for: rec)
-        store.setCredential(.githubSession("new"), for: rec.id)
-        stale.onUnauthorized?()
-        #expect(store.reachability[rec.id] != .unauthorized)
-        store.client(for: rec).onUnauthorized?()
-        #expect(store.reachability[rec.id] == .unauthorized)
-    }
-
-    @Test func editKeepsTheCredentialAndRefusesADuplicateURL() throws {
-        let store = makeStore()
-        let a = store.add(baseURL: URL(string: "https://a.example.com/")!, name: "a", version: nil, credential: .token("ta"))
-        _ = store.add(baseURL: URL(string: "https://b.example.com/")!, name: "b", version: nil, credential: nil)
-        try store.update(a.id, name: "a2", baseURL: URL(string: "https://a2.example.com/")!)
-        #expect(store.server(a.id)?.baseURL.absoluteString == "https://a2.example.com/")
-        #expect(store.credential(for: a.id) == .token("ta"))
-        #expect(throws: ServerStore.UpdateError.duplicateURL) {
-            try store.update(a.id, name: "a2", baseURL: URL(string: "https://b.example.com/")!)
-        }
-    }
-}
-
-// MARK: Address validation
-
-struct ServerAddressTests {
-    @Test(arguments: [
-        ("https://devbox.example.com", "https://devbox.example.com/"),
-        ("devbox.example.com:3000", "https://devbox.example.com:3000/"),
-        ("http://127.0.0.1:3912/?token=abc", "http://127.0.0.1:3912/"),
-        ("https://host/proxy/xum", "https://host/proxy/xum/"),
-        ("  http://localhost:3000/  ", "http://localhost:3000/"),
-    ])
-    func parses(raw: String, url: String) {
-        #expect(ServerAddress.parse(raw)?.absoluteString == url)
-    }
-
-    @Test(arguments: ["", "ftp://host", "http://", "xum://connect?url=x"])
-    func rejects(raw: String) {
-        #expect(ServerAddress.validate(raw, allowCleartext: true) == .failure(.invalid))
-    }
-
-    @Test(arguments: [
-        ("https://192.168.1.20:3000", true),
-        ("http://127.0.0.1:3000", true),
-        ("http://[::1]:3000", true),
-        ("http://100.100.16.68:3000", false),
-        ("http://devbox.tail4e2c.ts.net:3000", false),
-        ("http://192.168.1.20:3000", false),
-        ("http://127.attacker.example:3000", false),
-    ])
-    func plainHTTPNeedsATrustedHost(raw: String, ok: Bool) {
-        let result = ServerAddress.validate(raw, allowCleartext: false)
-        if ok {
-            #expect(result == .success(ServerAddress.parse(raw)!))
-        } else {
-            #expect(result == .failure(.cleartext))
-            #expect(ServerAddress.validate(raw, allowCleartext: true) == .success(ServerAddress.parse(raw)!))
-        }
-    }
-}

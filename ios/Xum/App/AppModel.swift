@@ -2,16 +2,16 @@ import SwiftUI
 import Observation
 
 enum AppSheet: Identifiable, Hashable {
-    case connectLink(prefill: String?)
     case scanner
+    /// The Servers sheet; its stack starts at `AppModel.serversPath`.
     case servers
     case newChat(projectPath: String?)
+    /// Sign-in for one server, opened from its page or the server menu.
     case signIn(serverID: String)
     case archived
 
     var id: String {
         switch self {
-        case .connectLink: "link"
         case .scanner: "scanner"
         case .servers: "servers"
         case .newChat: "new"
@@ -19,6 +19,51 @@ enum AppSheet: Identifiable, Hashable {
         case .archived: "archived"
         }
     }
+}
+
+/// Screens pushed inside the server flows' stacks: Welcome, the Servers sheet (docs/01 §7.5),
+/// sign-in in place of Workspaces, and the sign-in sheet.
+enum ServersRoute: Hashable {
+    /// Add Server with the field filled (a pasted link, a Found nearby row, a scanned address).
+    case add(prefill: String?, bonjourName: String?)
+    case detail(serverID: String)
+    case access(serverID: String)
+    case share(serverID: String)
+    case addAddress(serverID: String)
+    case signIn(SignInTarget)
+    case github(SignInTarget)
+    case token(SignInTarget)
+
+    var isGitHub: Bool { if case .github = self { true } else { false } }
+
+    var serverID: String? {
+        switch self {
+        case .add: nil
+        case .detail(let id), .access(let id), .share(let id), .addAddress(let id): id
+        case .signIn(let t), .github(let t), .token(let t): t.serverID
+        }
+    }
+}
+
+/// The stack a server screen was pushed into.
+enum ServersStack: Hashable { case welcome, servers, signIn, signInSheet }
+
+/// What a sign-in screen signs in to: a saved server, or one being added (no record yet).
+struct SignInTarget: Hashable, Sendable {
+    var name: String
+    var address: ServerAddress
+    var version: String?
+    /// nil while adding: the record is created only when sign-in succeeds.
+    var serverID: String?
+    var bonjourName: String?
+    /// nil: the server's options could not be read.
+    var offersGitHub: Bool?
+    var reason: SignInReason?
+    /// A link's token the server rejected, shown in the token form's error state.
+    var rejectedToken: String?
+    var credentialKind: CredentialKind?
+
+    var url: URL { address.url }
 }
 
 enum AppTab: Hashable { case workspaces, inbox, settings, search }
@@ -104,9 +149,165 @@ final class AppModel {
     var defaultAgent = "exec"
     var defaultThinking: ThinkingLevel = .medium
 
+    // MARK: Servers
+
+    var welcomePath: [ServersRoute] = [] { didSet { pathsChanged() } }
+    var serversPath: [ServersRoute] = [] { didSet { pathsChanged() } }
+    /// Sign-in in place of the Workspaces content (S4).
+    var signInPath: [ServersRoute] = [] { didSet { pathsChanged() } }
+    var signInSheetPath: [ServersRoute] = [] { didSet { pathsChanged() } }
+
+    func push(_ route: ServersRoute, in stack: ServersStack) {
+        switch stack {
+        case .welcome: welcomePath.append(route)
+        case .servers: serversPath.append(route)
+        case .signIn: signInPath.append(route)
+        case .signInSheet: signInSheetPath.append(route)
+        }
+    }
+
+    /// Backing out of the GitHub code screen (or closing its sheet) cancels the waiting request,
+    /// which ends the flow on the server (docs/01 §10). A fold rebuilds the screen but keeps the
+    /// path, so it does not cancel.
+    private func pathsChanged() {
+        let showing = (welcomePath + serversPath + signInPath + signInSheetPath).contains(where: \.isGitHub)
+        if !showing, gitHubSignIn != nil {
+            gitHubSignIn?.cancel()
+            gitHubSignIn = nil
+            InAppBrowser.close()
+        }
+    }
+
+    /// The GitHub flow for this server, reused when the code screen is rebuilt.
+    func gitHubFlow(for url: URL) -> GitHubSignIn {
+        if let flow = gitHubSignIn, flow.serverURL == url { return flow }
+        gitHubSignIn?.cancel()
+        let flow = GitHubSignIn(client: ServerLoginClient(baseURL: url))
+        gitHubSignIn = flow
+        return flow
+    }
+
+    func signInTarget(_ id: String) -> SignInTarget? {
+        guard let s = servers.server(id) else { return nil }
+        let url = servers.url(for: s)
+        return SignInTarget(name: s.name, address: s.address(url) ?? s.addresses[0], version: s.lastVersion, serverID: id,
+                            bonjourName: s.bonjourName, offersGitHub: servers.offersGitHub[id],
+                            reason: servers.status[id]?.signInReason, credentialKind: s.credentialKind)
+    }
+
+    /// Stores what a sign-in screen got: creates the record for a server being added, else
+    /// replaces the saved server's credential. Returns the error text on failure.
+    func completeSignIn(_ target: SignInTarget, credential: ServerCredential) -> String? {
+        let error: ServerStore.SaveError?
+        if let id = target.serverID {
+            error = signIn(id, with: credential)
+        } else {
+            error = finishAdd(address: target.address, name: target.name, version: target.version, credential: credential,
+                              bonjourName: target.bonjourName)
+        }
+        return error?.localizedDescription
+    }
+    let nearby = NearbyServers()
+    /// The GitHub sign-in in progress. Held here, not in a screen, so folding the Duo (which
+    /// rebuilds the root) keeps the waiting request and its in-app browser (docs/04 §4).
+    var gitHubSignIn: GitHubSignIn?
+    /// Server screens on screen (Servers list, a server page): every server is probed each 30 s.
+    private(set) var serverScreens = 0
+    /// When the next scheduled probe of an Offline current server runs, for "Trying again in n s".
+    private(set) var nextProbeAt: Date?
+    private var offlineAttempts = 0
+    private var lastAllChecked = Date()
+    private var scheduleTask: Task<Void, Never>?
+
+    func serverScreenAppeared() {
+        serverScreens += 1
+        reschedule()
+    }
+
+    func serverScreenDisappeared() {
+        serverScreens = max(serverScreens - 1, 0)
+        reschedule()
+    }
+
+    /// App launch and every return to the foreground probe all servers.
+    func appBecameActive() {
+        lastAllChecked = Date()
+        Task {
+            await servers.refreshAll()
+            reschedule()
+        }
+    }
+
+    func probeAll() async {
+        lastAllChecked = Date()
+        await servers.refreshAll()
+        reschedule()
+    }
+
+    /// Try Now on the Offline card.
+    func probeCurrentNow() {
+        guard let id = servers.currentID else { return }
+        Task {
+            await servers.refresh(id)
+            reschedule()
+        }
+    }
+
+    private func reschedule() {
+        scheduleTask?.cancel()
+        let offline = servers.currentStatus?.isOffline == true
+        if !offline { offlineAttempts = 0 }
+        guard let next = ProbeSchedule.next(currentOffline: offline, offlineAttempts: offlineAttempts,
+                                            serverScreensOpen: serverScreens > 0,
+                                            sinceAllChecked: Date().timeIntervalSince(lastAllChecked)) else {
+            nextProbeAt = nil
+            return
+        }
+        nextProbeAt = next.target == .current ? Date().addingTimeInterval(next.delay) : nil
+        scheduleTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(next.delay))
+            guard let self, !Task.isCancelled else { return }
+            switch next.target {
+            case .all:
+                lastAllChecked = Date()
+                await servers.refreshAll()
+            case .current:
+                offlineAttempts += 1
+                if let id = servers.currentID { await servers.refresh(id) }
+            }
+            if !Task.isCancelled { reschedule() }
+        }
+    }
+
+    /// A probe changed a server's state. For the current server: a failover to another address
+    /// reconnects the stores to it, and coming back online refreshes the list.
+    private func probeChanged(_ id: String, before: ServerStatus?, activeChanged: Bool) {
+        guard id == servers.currentID else { return }
+        let now = servers.status[id]
+        if activeChanged, before != nil {
+            connectCurrent()
+        } else if now?.isConnected == true, before?.isConnected != true, before != nil {
+            Task { await list?.refresh() }
+        }
+        if before?.isOffline != now?.isOffline { reschedule() }
+        if let now, before != nil, before?.label != now.label, let name = servers.current?.name {
+            UIAccessibility.post(notification: .announcement, argument: "\(name): \(now.label)")
+        }
+    }
+
     init() {
         connectCurrent()
-        Task { await servers.refreshAll() }
+        servers.onProbe = { [weak self] id, before, activeChanged in
+            self?.probeChanged(id, before: before, activeChanged: activeChanged)
+        }
+        nearby.onResolved = { [weak self] service in
+            guard let self, let url = service.url else { return }
+            if let saved = servers.servers.match(url: url) {
+                servers.rememberBonjourName(service.name, for: saved.id)
+            } else if let id = servers.noteNearby(name: service.name, url: url) {
+                addressesChanged(id)
+            }
+        }
         LocalNotifications.shared.open = { [weak self] workspaceId, serverId in
             guard let self else { return }
             if let serverId, serverId != servers.currentID, servers.servers.contains(where: { $0.id == serverId }) {
@@ -117,6 +318,12 @@ final class AppModel {
     }
 
     var hasServers: Bool { !servers.servers.isEmpty }
+
+    /// The current server needs a sign-in: its screen takes the Workspaces content's place.
+    var signInNeededID: String? {
+        guard let id = servers.currentID, servers.currentStatus?.signInReason != nil else { return nil }
+        return id
+    }
 
     func connectCurrent() {
         list?.stop()
@@ -143,53 +350,131 @@ final class AppModel {
     }
 
     func switchServer(_ id: String) {
-        guard id != servers.currentID else { return }
+        guard id != servers.currentID, let target = servers.server(id) else { return }
         servers.currentID = id
+        signInPath = []
         connectCurrent()
-        Task { if let s = servers.current { await servers.refreshReachability(s) } }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        UIAccessibility.post(notification: .announcement, argument: "Switched to \(target.name)")
+        Task {
+            await servers.refresh(id)
+            reschedule()
+        }
     }
 
-    /// Saves a parsed link and makes it current (Connect C confirm, deep links).
-    func addServer(_ link: ConnectionLink, name: String, version: String?) {
-        servers.add(link: link, name: name, version: version)
-        connectCurrent()
-        sheet = nil
-        Task { if let s = servers.current { await servers.refreshReachability(s) } }
+    /// The end of the add flow: sign-in succeeded (or none is needed), so the record is created
+    /// now and becomes current (docs/01 §7.2). Nothing is saved before this.
+    @discardableResult
+    func finishAdd(address: ServerAddress, name: String, version: String?, credential: ServerCredential?,
+                   bonjourName: String? = nil) -> ServerStore.SaveError? {
+        do {
+            let rec = try servers.save(address: address, name: name, version: version, credential: credential, bonjourName: bonjourName)
+            connectCurrent()
+            closeServerFlows()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Task {
+                await servers.refresh(rec.id)
+                reschedule()
+            }
+            return nil
+        } catch {
+            return error
+        }
     }
 
-    /// Saves a server by its URL alone and makes it current; one that answered 401 opens sign-in.
-    func addServer(url: URL, name: String, version: String?, needsSignIn: Bool, credential: ServerCredential? = nil) {
-        let rec = servers.add(baseURL: url, name: name, version: version, credential: credential)
-        connectCurrent()
-        if needsSignIn { servers.reachability[rec.id] = .unauthorized }
-        sheet = needsSignIn ? .signIn(serverID: rec.id) : nil
-        if !needsSignIn { Task { await servers.refreshReachability(rec) } }
+    /// Closes the add and sign-in flows once a server is ready.
+    func closeServerFlows() {
+        switch sheet {
+        case .servers, .signIn, .scanner: sheet = nil
+        default: break
+        }
+        serversPath = []
+        welcomePath = []
+        signInPath = []
+        signInSheetPath = []
     }
 
-    /// After a sign-in stored a new credential: the current server's stores reconnect with it.
+    /// Add Server found a server that is already saved: it gets the address (and a link's accepted
+    /// token) instead of a second record, and becomes current (docs/01 §3, §10).
+    func addToSaved(_ id: String, address: ServerAddress, token: String?, bonjourName: String?) {
+        servers.addAddress(address, to: id)
+        if let bonjourName { servers.rememberBonjourName(bonjourName, for: id) }
+        if let token { try? servers.setCredential(.token(token), for: id) }
+        closeServerFlows()
+        if id == servers.currentID {
+            connectCurrent()
+            Task {
+                await servers.refresh(id)
+                reschedule()
+            }
+        } else {
+            switchServer(id)
+        }
+    }
+
+    /// A saved server signed in again: the stores reconnect with the new credential.
     func signedIn(_ id: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        signInPath = []
+        signInSheetPath = []
+        if case .signIn = sheet { sheet = nil }
+        serversPath.removeAll { if case .signIn = $0 { true } else if case .github = $0 { true } else if case .token = $0 { true } else { false } }
         if id == servers.currentID { connectCurrent() }
-        Task { if let s = servers.server(id) { await servers.refreshReachability(s) } }
+        Task {
+            await servers.refresh(id)
+            reschedule()
+        }
     }
 
-    func updateServer(_ id: String, name: String, baseURL: URL) throws(ServerStore.UpdateError) {
-        let moved = servers.server(id)?.baseURL != baseURL
-        try servers.update(id, name: name, baseURL: baseURL)
-        if moved, id == servers.currentID { connectCurrent() }
-        Task { if let s = servers.server(id) { await servers.refreshReachability(s) } }
+    /// Stores a sign-in for a saved server; nil on success.
+    func signIn(_ id: String, with credential: ServerCredential) -> ServerStore.SaveError? {
+        do {
+            try servers.setCredential(credential, for: id)
+        } catch {
+            return error
+        }
+        signedIn(id)
+        return nil
     }
 
-    func signOut(_ id: String) async {
-        await servers.signOut(id)
+    /// Returns false when the GitHub session could not be revoked on the server.
+    @discardableResult
+    func signOut(_ id: String) async -> Bool {
+        let revoked = await servers.signOut(id)
         if id == servers.currentID { connectCurrent() }
-        if let s = servers.server(id) { await servers.refreshReachability(s) }
+        return revoked
+    }
+
+    /// The address list changed (added, removed, reordered): reconnect when the current server's
+    /// address in use may be gone.
+    func addressesChanged(_ id: String) {
+        if id == servers.currentID, let s = servers.current, servers.url(for: s) != list?.client.baseURL { connectCurrent() }
+        Task { await servers.refresh(id) }
     }
 
     func removeServer(_ id: String) {
         let wasCurrent = id == servers.currentID
         servers.remove(id)
         if wasCurrent { connectCurrent() }
-        if !hasServers { sheet = nil }
+        for path in [\AppModel.serversPath, \AppModel.signInSheetPath] {
+            self[keyPath: path].removeAll { $0.serverID == id }
+        }
+        if !hasServers { closeServerFlows() }
+    }
+
+    /// Opens Add Server in the Servers sheet (or fills Welcome when nothing is saved yet).
+    func openAddServer(prefill: String? = nil, bonjourName: String? = nil) {
+        guard hasServers else {
+            welcomePath = [.add(prefill: prefill, bonjourName: bonjourName)]
+            return
+        }
+        serversPath = [.add(prefill: prefill, bonjourName: bonjourName)]
+        sheet = .servers
+    }
+
+    func openServers(_ route: ServersRoute? = nil) {
+        serversPath = route.map { [$0] } ?? []
+        sheet = .servers
     }
 
     /// Live chats, most recent last. Each holds an SSE stream and a transcript, so only the
@@ -237,18 +522,27 @@ final class AppModel {
             open(id)
             return
         }
-        if url.scheme == "xum", url.host() == "server",
-           let s = servers.servers.first(where: { $0.name == url.lastPathComponent }) {
-            switchServer(s.id)
+        if url.scheme == "xum", url.host() == "server" {
+            // Names are not unique: the id first, then a unique name, else the list.
+            let key = url.lastPathComponent
+            let named = servers.servers.filter { $0.name == key }
+            if let s = servers.server(key) ?? (named.count == 1 ? named[0] : nil) {
+                switchServer(s.id)
+            } else {
+                openServers()
+            }
             return
         }
         if url.scheme == "xum", url.host() == "sheet" {
             switch url.lastPathComponent {
-            case "servers": sheet = .servers
+            case "servers": openServers()
             case "new": sheet = .newChat(projectPath: nil)
             case "scanner": sheet = .scanner
-            case "link": sheet = .connectLink(prefill: nil)
+            case "link", "add": openAddServer()
             case "signin": if let id = servers.currentID { sheet = .signIn(serverID: id) }
+            case "detail": if let id = servers.currentID { openServers(.detail(serverID: id)) }
+            case "access": if let id = servers.currentID { openServers(.access(serverID: id)) }
+            case "share": if let id = servers.currentID { openServers(.share(serverID: id)) }
             default: break
             }
             return
@@ -264,24 +558,21 @@ final class AppModel {
         }
         #if DEBUG
         // Simulator automation: `xum://connect?url=…&token=…&auto=1` saves without the sheet.
-        if url.scheme == "xum", let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-           items.contains(where: { $0.name == "auto" }),
-           let u = items.first(where: { $0.name == "url" })?.value, let t = items.first(where: { $0.name == "token" })?.value,
-           let link = ConnectionLink.parse("\(u)?token=\(t.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? t)") {
-            addServer(link, name: items.first(where: { $0.name == "name" })?.value ?? link.suggestedName, version: nil)
-            return
-        }
-        // `xum://connect?url=…&auto=1` saves by URL alone; `&session=…` adds a GitHub session.
+        // `&session=…` saves a GitHub session instead; with neither, a server without auth.
         if url.scheme == "xum", let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
            items.contains(where: { $0.name == "auto" }),
            let base = items.first(where: { $0.name == "url" })?.value.flatMap(ServerAddress.parse) {
-            let session = items.first(where: { $0.name == "session" })?.value.map(ServerCredential.githubSession)
-            addServer(url: base, name: items.first(where: { $0.name == "name" })?.value ?? ServerAddress.suggestedName(for: base),
-                      version: nil, needsSignIn: false, credential: session)
+            let credential = items.first(where: { $0.name == "token" })?.value.map(ServerCredential.token)
+                ?? items.first(where: { $0.name == "session" })?.value.map(ServerCredential.githubSession)
+            let address = ServerAddress(url: base, source: .user, allowsPlainHTTP: base.scheme == "http")
+            finishAdd(address: address, name: items.first(where: { $0.name == "name" })?.value ?? ServerAddress.suggestedName(for: base),
+                      version: nil, credential: credential)
             return
         }
         #endif
-        if ConnectionLink.parse(raw) != nil { sheet = .connectLink(prefill: raw) }
+        // An http(s) link (with or without `?token=`) opens Add Server filled in; it is checked
+        // there before anything is saved.
+        if url.scheme == "http" || url.scheme == "https", ServerAddressInput.parse(raw) != nil { openAddServer(prefill: raw) }
     }
 
     /// Creates a workspace and starts sending its first message; returns the new ID.
