@@ -72,6 +72,10 @@ struct APIClient: Sendable {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 7 * 24 * 3600
+        // Every stream holds its connection open for good. Over HTTP/1.1 the default per-host
+        // limit (6) is reached by the list's two streams plus a few open chats (each also follows
+        // its draft), and the next chat's replay then waits forever for a free connection.
+        c.httpMaximumConnectionsPerHost = 32
         return URLSession(configuration: c)
     }()
 
