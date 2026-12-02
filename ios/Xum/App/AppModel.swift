@@ -296,6 +296,9 @@ final class AppModel {
     }
 
     init() {
+        #if DEBUG
+        UATLaunch.apply(to: servers)
+        #endif
         connectCurrent()
         servers.onProbe = { [weak self] id, before, activeChanged in
             self?.probeChanged(id, before: before, activeChanged: activeChanged)
