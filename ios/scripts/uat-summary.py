@@ -79,6 +79,13 @@ if VIDEO and os.path.exists(VIDEO) and os.path.exists(ANALYZER) and reports:
     json.dump(inp, open(f"{OUT}/video-input.json", "w"))
     subprocess.run([ANALYZER, VIDEO, f"{OUT}/video-input.json", f"{OUT}/video.json"], check=False)
     video = load(f"{OUT}/video.json")
+    if video:
+        # Blank frames right before a relaunch are the test ending the app, not an app transition.
+        start = inp["recordStart"] + video["offset"]
+        launches = [e["t"] - start for e in events if e["name"] == "launch"]
+        last = max(e["t"] for e in events) - start
+        video["harnessBlankFrames"] = [t for t in video["blankFrames"] if t > last or any(-1 <= l - t <= 6 for l in launches)]
+        video["appBlankFrames"] = [t for t in video["blankFrames"] if t not in video["harnessBlankFrames"]]
 
 findings = [{"test": r["test"], **f} for r in reports for f in r.get("findings", [])]
 summary = {"cases": cases, "findings": findings, "metrics": metrics,
@@ -107,7 +114,8 @@ for t, n in summary["notes"].items():
 if video:
     L += ["", "## Screen recording", "",
           f"{video['frames']} frames, {video['meanFps']:.1f} fps mean, clock offset {video['offset']:.2f} s, "
-          f"{video['segments']} motion segments, {len(video['blankFrames'])} blank frames.", "",
+          f"{video['segments']} motion segments, {len(video['appBlankFrames'])} blank frames outside relaunches "
+          f"({len(video['harnessBlankFrames'])} at relaunches): {', '.join(f'{t:.2f}' for t in video['appBlankFrames'][:12])}", "",
           "| Event | latency s | duration s | blank | flash |", "|---|---|---|---|---|"]
     for t in video["transitions"]:
         lat = "" if t.get("latency") is None else f"{t['latency']:.2f}"

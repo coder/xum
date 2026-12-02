@@ -10,6 +10,7 @@
 import AVFoundation
 import CoreVideo
 import Foundation
+import ImageIO
 
 struct Event: Codable { var t: Double; var name: String }
 struct Region: Codable { var name: String; var start: Double; var end: Double; var x, y, w, h: Double }
@@ -23,6 +24,23 @@ struct Input: Codable {
 }
 
 let args = CommandLine.arguments
+// uatvideo frames <video> <out-dir> <t>...: JPEG stills at video times, for evidence.
+if args.count >= 5, args[1] == "frames" {
+    let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: args[2])))
+    gen.requestedTimeToleranceBefore = .zero
+    gen.requestedTimeToleranceAfter = .zero
+    gen.maximumSize = CGSize(width: 800, height: 800)
+    for t in args[4...] {
+        guard let v = Double(t) else { continue }
+        let (img, _) = try await gen.image(at: CMTime(seconds: v, preferredTimescale: 600))
+        let url = URL(fileURLWithPath: args[3]).appending(path: String(format: "frame-%.3f.jpg", v))
+        let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: 0.5] as CFDictionary)
+        CGImageDestinationFinalize(dest)
+        print(url.path)
+    }
+    exit(0)
+}
 guard args.count == 4 else { fputs("usage: uatvideo <video> <input.json> <output.json>\n", stderr); exit(2) }
 let input = try JSONDecoder().decode(Input.self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
 let W = input.ptWidth, H = input.ptHeight

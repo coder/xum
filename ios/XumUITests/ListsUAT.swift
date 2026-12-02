@@ -9,6 +9,7 @@ final class ListsUAT: UATCase {
             "serverPill": Chrome.serverPill,
             "filter": Chrome.button("Filter workspaces"),
             "newChat": Chrome.button("New chat"),
+            "overflow": Chrome.overflow,
             "tabBar": Chrome.tabBar,
         ]
     }
@@ -16,7 +17,10 @@ final class ListsUAT: UATCase {
     func testWorkspacesScrollKeepsChromePinned() throws {
         launch()
         XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20), "seeded rows did not load")
-        scrollAndCheck(screen: "Workspaces", chrome: workspacesChrome, pinned: ["serverPill", "filter", "newChat"])
+        let top = sample("Workspaces probe", workspacesChrome)
+        let pinned = ["serverPill", "filter", "newChat", "overflow"].filter { top.frames[$0] != nil }
+        report.samples.removeAll()
+        scrollAndCheck(screen: "Workspaces", chrome: workspacesChrome, pinned: pinned)
     }
 
     func testInboxScrollKeepsChromePinned() throws {
@@ -66,7 +70,7 @@ final class ListsUAT: UATCase {
         sample("\(screen) refresh held", chrome)
         sleep(2)
         let afterRefresh = sample("\(screen) after refresh", chrome)
-        event("\(screen) refresh settled")
+        event("\(screen) after pull")
 
         let samples = report.samples.filter { $0.step.hasPrefix(screen) }
         for key in pinned {
@@ -108,7 +112,7 @@ final class ListsUAT: UATCase {
 
         // Filter menu, then Archived Workspaces from it.
         event("filter menu open")
-        app.buttons["Filter workspaces"].tap()
+        let filterDirect = tapToolbar("Filter workspaces")
         let filterItems = waitForMenu(excluding: baseline)
         report.notes["filterMenu"] = filterItems.joined(separator: " | ")
         if let archived = filterItems.first(where: { $0.contains("Archived") }) {
@@ -121,7 +125,10 @@ final class ListsUAT: UATCase {
 
         // New chat sheet.
         event("new chat sheet open")
-        app.buttons["New chat"].tap()
+        let newChatDirect = tapToolbar("New chat")
+        if !filterDirect || !newChatDirect {
+            finding("toolbar-overflow", "on this \(Int(report.screen.w)) pt wide screen \([(!filterDirect ? "Filter workspaces" : nil), (!newChatDirect ? "New chat" : nil)].compactMap { $0 }.joined(separator: " and ")) sit in the toolbar overflow menu, not on the bar")
+        }
         closeSheet("new chat sheet")
 
         // Manage Servers from the server menu.

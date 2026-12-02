@@ -25,7 +25,7 @@ final class ScrollPerfUAT: UATCase {
         XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
         let row = revealCell("Long transcript")
         row.tap()
-        XCTAssertTrue(app.buttons["More"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Workspace info"].waitForExistence(timeout: 10))
         sleep(2)
         event("perf transcript start")
         measure(metrics: [XCTOSSignpostMetric.scrollDecelerationMetric, XCTOSSignpostMetric.scrollDraggingMetric], options: options) {

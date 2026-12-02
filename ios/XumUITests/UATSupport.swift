@@ -122,8 +122,12 @@ class UATCase: XCTestCase {
         var frames: [String: UATFrame] = [:]
         var labels: [String]?
         if let root = snap() {
+            // Toolbar controls are looked up inside the navigation bar so a content row with the
+            // same label (the Settings server card) cannot stand in for them.
+            let nav = root.first(where: Chrome.anyNavBar)
             for (key, match) in pick {
-                if let s = root.first(where: match) { frames[key] = UATFrame(s.frame) }
+                let scope = Chrome.navScoped.contains(key) ? nav : root
+                if let s = scope?.first(where: match) { frames[key] = UATFrame(s.frame) }
             }
             if let band {
                 labels = root.all { $0.elementType == .staticText && band.intersects($0.frame) && !$0.label.isEmpty }.map(\.label)
@@ -168,6 +172,34 @@ class UATCase: XCTestCase {
     }
 
     // MARK: Navigation
+
+    /// A toolbar button, also when the bar moved it into its overflow ("More") menu. Returns
+    /// false when the control is reachable only through the overflow.
+    @discardableResult
+    func tapToolbar(_ label: String) -> Bool {
+        let direct = app.navigationBars.buttons[label]
+        if direct.exists && direct.isHittable { direct.tap(); return true }
+        let overflow = app.navigationBars.buttons["TopOverflowBarButtonItem"]
+        guard overflow.waitForExistence(timeout: 2) else { XCTFail("toolbar button \(label) not found"); attachTree("missing-\(label)"); return false }
+        let before = buttonLabels()
+        overflow.tap()
+        usleep(600_000)
+        let shown = visibleMenuLabels(excluding: before)
+        attachTree("overflow-\(label)")
+        attachScreenshot("overflow-\(label)")
+        report.notes["overflow.\(label)"] = "only in the toolbar overflow menu, which lists: " + shown.joined(separator: " | ")
+        let item = app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
+        if item.exists { item.tap() } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)).tap()
+            usleep(400_000)
+        }
+        return false
+    }
+
+    /// The chat's own More menu (not the system toolbar overflow, which has the same label).
+    var chatMore: XCUIElement {
+        app.navigationBars.buttons.matching(NSPredicate(format: "label == 'More' AND identifier != 'TopOverflowBarButtonItem'")).firstMatch
+    }
 
     func openTab(_ label: String) {
         let b = app.tabBars.buttons[label]
@@ -227,6 +259,7 @@ enum Chrome {
         { $0.elementType == .navigationBar && (title == nil || $0.identifier == title) }
     }
     static let anyNavBar: (XCUIElementSnapshot) -> Bool = { $0.elementType == .navigationBar }
+    static let navScoped: Set<String> = ["serverPill", "filter", "newChat", "overflow", "title", "info", "more"]
     static let tabBar: (XCUIElementSnapshot) -> Bool = { $0.elementType == .tabBar }
     static func button(_ label: String) -> (XCUIElementSnapshot) -> Bool {
         { $0.elementType == .button && $0.label == label }
@@ -238,6 +271,7 @@ enum Chrome {
         { $0.elementType == .staticText && $0.label == label }
     }
     static let serverPill = buttonContaining(UATEnv.serverName)
+    static let overflow: (XCUIElementSnapshot) -> Bool = { $0.elementType == .button && $0.identifier == "TopOverflowBarButtonItem" }
 }
 
 /// Frame analysis over a run of samples: a pinned element must keep its frame.

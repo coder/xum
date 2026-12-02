@@ -50,8 +50,9 @@ final class ActionsUAT: UATCase {
 
         row.tap()
         event("chat open")
-        let more = app.buttons["More"]
-        XCTAssertTrue(more.waitForExistence(timeout: 10), "chat More menu not found")
+        XCTAssertTrue(app.buttons["Workspace info"].waitForExistence(timeout: 10), "chat did not open")
+        let more = chatMore
+        XCTAssertTrue(more.exists, "chat More menu not found")
         let chatBaseline = buttonLabels()
         event("more menu open")
         more.tap()
@@ -110,8 +111,8 @@ final class ActionsUAT: UATCase {
         }
         outcome["chat More menu"] = archive("Filler 20") { row in
             row.tap()
-            let more = self.app.buttons["More"]
-            guard more.waitForExistence(timeout: 10) else { return false }
+            guard self.app.buttons["Workspace info"].waitForExistence(timeout: 10) else { return false }
+            let more = self.chatMore
             more.tap()
             let b = self.app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Archive'")).firstMatch
             guard b.waitForExistence(timeout: 2) else { return false }
@@ -137,7 +138,7 @@ final class ActionsUAT: UATCase {
             result = "confirm: " + dialogButtons.map(\.label).joined(separator: "/")
             dialogButtons.first { $0.label.lowercased().contains("archive") }?.tap()
         }
-        if app.buttons["More"].exists, app.navigationBars.buttons.firstMatch.exists, !app.navigationBars["Workspaces"].exists {
+        if app.buttons["Workspace info"].exists {
             sleep(1)
             result += app.navigationBars["Workspaces"].exists ? ", chat closed" : ", chat stayed open"
             if !app.navigationBars["Workspaces"].exists { app.navigationBars.buttons.firstMatch.tap() }

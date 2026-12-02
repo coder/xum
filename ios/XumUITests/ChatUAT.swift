@@ -3,9 +3,10 @@ import XCTest
 /// The chat: transcript scrolling under the header, send with its status line and docks, Stop,
 /// keyboard, rotation, the info sheet and More menu.
 final class ChatUAT: UATCase {
+    /// The composer is the text input in the lower part of the screen (its placeholder goes
+    /// away once text is typed, so it cannot be the key).
     static let composerMatch: (XCUIElementSnapshot) -> Bool = {
-        let p = $0.placeholderValue ?? ""
-        return ($0.elementType == .textView || $0.elementType == .textField) && (p.hasPrefix("Message") || p.hasPrefix("Queue"))
+        ($0.elementType == .textView || $0.elementType == .textField) && $0.frame.minY > 200
     }
 
     func chrome(_ title: String) -> [String: (XCUIElementSnapshot) -> Bool] {
@@ -13,7 +14,7 @@ final class ChatUAT: UATCase {
             "navBar": Chrome.anyNavBar,
             "title": Chrome.text(title),
             "info": Chrome.button("Workspace info"),
-            "more": Chrome.button("More"),
+            "more": { $0.elementType == .button && $0.label == "More" && $0.identifier != "TopOverflowBarButtonItem" },
             "composer": Self.composerMatch,
             "send": Chrome.button("Send"),
             "stop": Chrome.button("Stop"),
@@ -27,14 +28,13 @@ final class ChatUAT: UATCase {
         XCTAssertTrue(row.exists, "\(title) row not found")
         event("chat open \(title)")
         row.tap()
-        XCTAssertTrue(app.buttons["More"].waitForExistence(timeout: 10), "chat did not open")
+        XCTAssertTrue(app.buttons["Workspace info"].waitForExistence(timeout: 10), "chat did not open")
         sleep(2)
     }
 
     var composer: XCUIElement {
-        let p = NSPredicate(format: "placeholderValue BEGINSWITH 'Message' OR placeholderValue BEGINSWITH 'Queue'")
-        let tv = app.textViews.matching(p).firstMatch
-        return tv.exists ? tv : app.textFields.matching(p).firstMatch
+        let tv = app.textViews.firstMatch
+        return tv.waitForExistence(timeout: 3) ? tv : app.textFields.firstMatch
     }
 
     func testTranscriptScrollKeepsHeaderPinned() throws {
@@ -90,7 +90,7 @@ final class ChatUAT: UATCase {
         while Date().timeIntervalSince(sendTap) < 8 {
             trace.append(sample(String(format: "after send %.2fs", Date().timeIntervalSince(sendTap)), c, labelsIn: band))
         }
-        event("send settled")
+        event("status trace end")
         analyzeComposer(trace, since: sendTap)
         let firstStop = trace.first { $0.frames["stop"] != nil }
         report.notes["send.stopVisibleAfter"] = firstStop.map { String(format: "%.2f", $0.t - sendTap.timeIntervalSince1970) } ?? "never"
@@ -186,7 +186,7 @@ final class ChatUAT: UATCase {
 
         let baseline = buttonLabels()
         event("more menu open")
-        app.buttons["More"].tap()
+        chatMore.tap()
         usleep(800_000)
         report.notes["moreMenu"] = visibleMenuLabels(excluding: baseline).joined(separator: " | ")
         event("more menu close")

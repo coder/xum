@@ -10,7 +10,8 @@
 #
 # The app installs as $XUM_UAT_BUNDLE_ID (default dev.<team>.xum.uat), never over your own
 # install, so its saved servers stay untouched. The mock server binds to --host (default: this
-# Mac's Tailscale address, else its first LAN address) because the phone must reach it.
+# Mac's LAN address) because the phone must reach it. A Tailscale 100.x address does not work
+# over plain HTTP: App Transport Security refuses it (NSAllowsLocalNetworking covers LAN only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -46,8 +47,7 @@ fi
 if [ -n "$SIM" ]; then DEST="platform=iOS Simulator,id=$SIM"; else DEST="platform=iOS,id=$DEVICE"; fi
 
 if [ -z "$HOST" ]; then
-  HOST="$(ifconfig 2>/dev/null | awk '/inet 100\./ {print $2; exit}')"
-  [ -n "$HOST" ] || HOST="$(ipconfig getifaddr en0 2>/dev/null || true)"
+  HOST="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
 fi
 [ -n "$HOST" ] && [ "$HOST" != "127.0.0.1" ] || { echo "no reachable host address; pass --host" >&2; exit 2; }
 lsof -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 && { echo "port $PORT is busy; pass --port" >&2; exit 2; }
@@ -68,7 +68,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Mock server (the env -u keeps a real token in the caller's env away from it).
+# 1. Mock server, on a fresh root so every run sees the same seed.
+rm -rf "$OUT/server-root" "$OUT/repos"
+# Mock server (the env -u keeps a real token in the caller's env away from it).
 [ -f "$ROOT/dist/cli/index.js" ] || (cd "$ROOT" && make build >"$OUT/make-build.log" 2>&1)
 env -u XUM_SERVER_AUTH_TOKEN MUX_SERVER_AUTH_TOKEN="$TOKEN" XUM_ROOT="$OUT/server-root" XUM_MOCK_AI=1 \
   node "$ROOT/dist/cli/index.js" server --host "$HOST" --port "$PORT" >"$OUT/server.log" 2>&1 &
@@ -87,14 +89,18 @@ SIGN=()
 [ -z "$SIM" ] && SIGN=(-allowProvisioningUpdates -allowProvisioningDeviceRegistration "DEVELOPMENT_TEAM=$TEAM_ID")
 T0=$(date +%s)
 xcodebuild build-for-testing -project "$ROOT/ios/Xum.xcodeproj" -scheme XumUAT -destination "$DEST" \
-  -derivedDataPath "$DERIVED" "${SIGN[@]}" "${IDS[@]}" >"$OUT/build.log" 2>&1 ||
+  -derivedDataPath "$DERIVED" "${SIGN[@]+"${SIGN[@]}"}" "${IDS[@]}" >"$OUT/build.log" 2>&1 ||
   { grep -E "error:" "$OUT/build.log" | head -20 >&2; echo "build failed (see $OUT/build.log)" >&2; exit 1; }
 echo "built in $(( $(date +%s) - T0 ))s"
 
 # 4. Record and test.
 if [ "$VIDEO" = 1 ]; then
   if [ -n "$SIM" ]; then
-    xcrun simctl io "$SIM" recordVideo --codec h264 --force "$OUT/screen.mov" >"$OUT/record.log" 2>&1 &
+    # A Duo simulator has two displays; record the primary (cover) one.
+    DISPLAY_ARG=()
+    case "$(xcrun simctl io "$SIM" screenshot "$OUT/probe.png" 2>&1 || true)" in *"Cannot choose between"*) DISPLAY_ARG=(--display=1) ;; esac
+    rm -f "$OUT/probe.png"
+    xcrun simctl io "$SIM" recordVideo "${DISPLAY_ARG[@]+"${DISPLAY_ARG[@]}"}" --codec h264 --force "$OUT/screen.mov" >"$OUT/record.log" 2>&1 &
     VIDEO_FILE="$OUT/screen.mov"
   else
     xcrun devicectl device capture screen-record --device "$DEVICE" --destination "$OUT/screen.mp4" >"$OUT/record.log" 2>&1 &
@@ -111,7 +117,7 @@ T0=$(date +%s)
 set +e
 TEST_RUNNER_XUM_UAT_SERVER_URL="$BASE" TEST_RUNNER_XUM_UAT_TOKEN="$TOKEN" \
   xcodebuild test-without-building -project "$ROOT/ios/Xum.xcodeproj" -scheme XumUAT -destination "$DEST" \
-  -derivedDataPath "$DERIVED" "${SIGN[@]}" "${IDS[@]}" -resultBundlePath "$OUT/UAT.xcresult" \
+  -derivedDataPath "$DERIVED" "${SIGN[@]+"${SIGN[@]}"}" "${IDS[@]}" -resultBundlePath "$OUT/UAT.xcresult" \
   "${FILTER[@]+"${FILTER[@]}"}" >"$OUT/test.log" 2>&1
 TEST_STATUS=$?
 set -e
