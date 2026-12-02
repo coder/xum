@@ -1,0 +1,167 @@
+import Foundation
+import Testing
+@testable import Xum
+
+@MainActor
+struct WorkspaceListTests {
+    private func ws(_ id: String, kind: String? = nil, parent: String? = nil, createdAt: String? = nil) -> Workspace {
+        Workspace(json: workspaceJSON(id, parent: parent, kind: kind, createdAt: createdAt))!
+    }
+
+    private func activity(recency: Double, streaming: Bool = false) -> WorkspaceActivity {
+        WorkspaceActivity(json: ["recency": .number(recency), "streaming": .bool(streaming)])
+    }
+
+    // MARK: Delete
+
+    @Test func removeSendsOptionsOnlyWhenSomethingIsAcknowledged() async throws {
+        let server = CallRecorder()
+        server.replies["workspace/remove"] = ["success": true]
+        _ = try await server.actions.remove("w1")
+        _ = try await server.actions.remove("w1", .init(force: true, acknowledgedDescendantIds: ["s1"], acknowledgedUnknownProcessRecords: ["/r/1"]))
+        #expect(server.bodies("workspace/remove") == [
+            ["workspaceId": "w1"],
+            ["workspaceId": "w1", "options": ["force": true, "acknowledgedDescendantIds": ["s1"], "acknowledgedUnknownProcessRecords": ["/r/1"]]],
+        ])
+    }
+
+    @Test func aRefusedRemoveCarriesItsDescendantsAndProcesses() async throws {
+        let server = CallRecorder()
+        server.replies["workspace/remove"] = [
+            "success": false, "error": "has sub-agents",
+            "descendants": [["workspaceId": "s1", "title": "Sub", "active": true], ["title": "no id"]],
+            "backgroundProcesses": [["recordPath": "/r/1", "state": "unknown", "reason": "gone"]],
+            "warnings": [["description": "careful"]],
+        ]
+        let r = try await server.actions.remove("w1")
+        #expect(!r.success)
+        #expect(r.error == "has sub-agents")
+        #expect(r.descendants == [.init(workspaceId: "s1", title: "Sub", active: true)])
+        #expect(r.unknownProcesses.map(\.recordPath) == ["/r/1"])
+        #expect(r.warnings == ["careful"])
+    }
+
+    @Test func unknownProcessesCannotBeAcknowledgedWhileOneIsRunning() {
+        let r = WorkspaceActions.RemoveResult(json: ["backgroundProcesses": [
+            ["recordPath": "/a", "state": "unknown"], ["recordPath": "/b", "state": "running"],
+        ]])
+        #expect(r.unknownProcesses.isEmpty)
+    }
+
+    // MARK: Archive
+
+    @Test func preflightAsksOnlyForLossyUntrackedFiles() async throws {
+        let server = CallRecorder()
+        let lossy: JSONValue = ["kind": "confirm-lossy-untracked-files", "paths": ["a.txt"]]
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy]
+        #expect(try await server.actions.preflightArchive("w1") == .lossy(lossy))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready"]]
+        #expect(try await server.actions.preflightArchive("w1") == .ready)
+        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"]])
+    }
+
+    @Test func archiveConfirmationCombinesStreamingAndLossyWarnings() {
+        let lossy: JSONValue = ["paths": ["a.txt"], "subagents": [["title": "Sub", "paths": ["b.txt"]]]]
+        let both = ArchiveConfirmText(displayTitle: "Fix", lossy: lossy, isStreaming: true)
+        #expect(both.confirmLabel != ArchiveConfirmText(displayTitle: "Fix", lossy: nil, isStreaming: true).confirmLabel)
+        let paragraphs = both.message.components(separatedBy: "\n\n")
+        #expect(paragraphs.count == 3)
+        #expect(paragraphs.last?.hasSuffix("a.txt, Sub: b.txt") == true)
+
+        let streamingOnly = ArchiveConfirmText(displayTitle: "Fix", lossy: nil, isStreaming: true)
+        #expect(streamingOnly.title.contains("Fix"))
+        #expect(streamingOnly.message.components(separatedBy: "\n\n").count == 2)
+        #expect(!streamingOnly.message.contains("permanently"))
+    }
+
+    @Test func archiveConfirmationListsTenPathsAndCountsTheRest() {
+        let paths = (1...12).map { JSONValue.string("f\($0)") }
+        let t = ArchiveConfirmText(displayTitle: "x", lossy: ["paths": .array(paths)], isStreaming: false)
+        #expect(t.message.hasSuffix("f10 (+2 more)"))
+        #expect(!t.message.contains("f11"))
+    }
+
+    // MARK: Menus
+
+    @Test func menuGroupsFollowTheWorkspaceKindAndSurface() {
+        let plain = ws("w")
+        #expect(WorkspaceAction.groups(plain, surface: .list, unread: true)[1] == [.fork, .markRead, .copyName])
+        #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[1] == [.fork, .markUnread, .copyName])
+        #expect(WorkspaceAction.groups(plain, surface: .chat)[1] == [.fork, .copyName])
+        #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .chat)[1] == [.copyName])
+        #expect(WorkspaceAction.groups(ws("c", parent: "w"), surface: .chat)[0] == [.rename, .generateTitle])
+        #expect(WorkspaceAction.groups(plain, surface: .chat)[0].first == .togglePinned)
+    }
+
+    // MARK: Filter and inbox
+
+    @Test func filtersMatchStreamingAndWaitingRowsOnly() {
+        let w = ws("w")
+        let streaming = ["w": activity(recency: 1, streaming: true)]
+        #expect(WorkspaceFilter.running.matches(w, activity: streaming, attention: [:]))
+        #expect(!WorkspaceFilter.running.matches(w, activity: [:], attention: [:]))
+        #expect(WorkspaceFilter.waitingOnYou.matches(w, activity: [:], attention: ["w": .question("?")]))
+        #expect(!WorkspaceFilter.waitingOnYou.matches(w, activity: [:], attention: ["w": .error("boom")]))
+        #expect(WorkspaceFilter.all.matches(w, activity: [:], attention: [:]))
+    }
+
+    @Test func inboxSortsRowsIntoWaitingStoppedAndFinished() {
+        let rows = ["q", "e", "done", "busy", "read"].map { ws($0) }
+        var act = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($1.id, activity(recency: Double($0))) })
+        act["busy"] = activity(recency: 10, streaming: true)
+        let s = WorkspaceListStore.inboxSections(rows, attention: ["q": .planReady("p"), "e": .error("x")],
+                                                 activity: act, isUnread: { $0 != "read" })
+        #expect(s.waiting.map(\.id) == ["q"])
+        #expect(s.stopped.map(\.id) == ["e"])
+        // A streaming row is not finished yet, and a read one has nothing new.
+        #expect(s.finished.map(\.id) == ["done"])
+    }
+
+    @Test func creatableProjectsSkipSystemSubAndScratchProjects() {
+        let projects = ["/a", "/sys", "/child", "_scratch", "/unknown"].map { Project(path: $0, name: $0) }
+        let configs: [String: JSONValue] = ["/a": [:], "/sys": ["projectKind": "system"], "/child": ["parentProjectPath": "/a"]]
+        #expect(WorkspaceListStore.creatable(projects, configs: configs).map(\.path) == ["/a", "/unknown"])
+    }
+
+    // MARK: Plans
+
+    @Test func planSummaryCountsNumberedStepsElseSections() {
+        let numbered = PlanSummary("# Ship it\n\n1. One\n2) Two\n   3. nested\n## Notes")
+        #expect(numbered.title == "Ship it" && numbered.steps == 2)
+        let sections = PlanSummary("intro\n## A\n## B\n## C")
+        #expect(sections.title == nil && sections.steps == 3)
+        #expect(PlanSummary("#   \n").title == nil)
+    }
+
+    // MARK: New chat
+
+    @Test func isolationChoicesMapToTheWebsRuntimeIds() {
+        #expect(IsolationChoice(runOn: .ssh, isolation: .worktree).runtimeId == "ssh")
+        #expect(IsolationChoice(runOn: .coder, isolation: .worktree).runtimeId == "coder")
+        #expect(IsolationChoice(runOn: .ssh, isolation: .docker).unsupportedReason != nil)
+        #expect(!IsolationChoice(runOn: .ssh, isolation: .none).needsTrunk)
+        #expect(IsolationChoice(runOn: .local, isolation: .docker).needsTrunk)
+    }
+
+    @Test func disabledReasonPrefersUnsupportedThenUnavailableThenNotOnPhone() {
+        let availability: JSONValue = ["worktree": ["available": false, "reason": "Not a git repo"], "ssh": ["available": false]]
+        #expect(IsolationChoice(runOn: .coder, isolation: .none).disabledReason(availability: availability) == "Not yet supported on Coder projects")
+        #expect(IsolationChoice.default.disabledReason(availability: availability) == "Not a git repo")
+        // Coder runs over SSH, so its availability is SSH's.
+        #expect(IsolationChoice(runOn: .coder, isolation: .worktree).disabledReason(availability: availability) == "Unavailable")
+        #expect(IsolationChoice(runOn: .local, isolation: .docker).disabledReason(availability: nil) == IsolationChoice.notOnPhone)
+        #expect(IsolationChoice(runOn: .local, isolation: .none).disabledReason(availability: availability) == nil)
+    }
+
+    @Test func projectDefaultFallsBackToWhatThePhoneCanCreate() {
+        let none = IsolationChoice(runOn: .local, isolation: .none)
+        #expect(IsolationChoice.projectDefault(["defaultIsolation": ["project": "local", "workspace": "none"]]) == none)
+        #expect(IsolationChoice.projectDefault(["defaultIsolation": ["project": "local", "workspace": "docker"]]) == .default)
+        #expect(IsolationChoice.projectDefault(nil, availability: ["worktree": ["available": false]]) == none)
+    }
+
+    @Test func recommendedTrunkComesFirst() {
+        #expect(NewChatView.orderedBranches(["branches": ["a", "main", "b"], "recommendedTrunk": "main"]) == ["main", "a", "b"])
+        #expect(NewChatView.orderedBranches(["branches": [["name": "a"]], "recommendedTrunk": "gone"]) == ["a"])
+    }
+}
