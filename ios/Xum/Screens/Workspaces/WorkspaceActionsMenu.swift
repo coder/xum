@@ -6,18 +6,21 @@ import UIKit
 enum WorkspaceAction: Hashable {
     case togglePinned, rename, generateTitle, fork, markUnread, markRead, copyName, archive, delete
 
+    /// The web's row labels (WorkspaceActionsMenuContent.tsx ACTION_ROWS, UNPIN_ROW): one noun for
+    /// every kind of workspace. Mark read, Copy workspace name and Delete workspace are the phone's
+    /// own rows, named the same way.
     func label(_ w: Workspace) -> String {
         switch self {
-        case .togglePinned: w.isPinned ? "Unpin" : "Pin"
-        case .rename: "Rename"
-        case .generateTitle: "Generate New Title"
-        case .fork: "Fork"
-        case .markUnread: "Mark Unread"
+        case .togglePinned: w.isPinned ? "Unpin workspace" : "Pin workspace"
+        case .rename: "Edit workspace title"
+        case .generateTitle: "Generate new title"
+        case .fork: "Fork workspace"
+        case .markUnread: "Mark unread"
         // The web marks a chat read only by opening it; a swipe needs the inverse action too.
-        case .markRead: "Mark Read"
-        case .copyName: "Copy Name"
-        case .archive: "Archive"
-        case .delete: "Delete"
+        case .markRead: "Mark read"
+        case .copyName: "Copy workspace name"
+        case .archive: "Archive workspace"
+        case .delete: "Delete workspace"
         }
     }
 
@@ -39,15 +42,17 @@ enum WorkspaceAction: Hashable {
 
     enum Surface { case list, chat, info }
 
-    /// workspaceActionItems.ts order: Pin and title; Fork, read state, copy; lifecycle. `unread` is
-    /// nil where the read state does not apply (the open chat, the selected sidebar row).
-    /// Scratch chats have no repository, so no Fork; sub-agents cannot be pinned.
+    /// workspaceActionItems.ts getWorkspaceActionGroups, sidebar order, for every menu: Pin alone,
+    /// title, the row's read state (plus copy), then lifecycle. `unread` is nil where the read state
+    /// does not apply (the open chat, the selected sidebar row). Scratch chats have no repository,
+    /// so no Fork; sub-agents cannot be pinned. Empty groups are dropped.
     static func groups(_ w: Workspace, unread: Bool?) -> [[WorkspaceAction]] {
         [
-            (w.isPinnable ? [.togglePinned] : []) + [.rename, .generateTitle],
-            (w.isScratch ? [] : [.fork]) + (unread.map { $0 ? [.markRead] : [.markUnread] } ?? []) + [.copyName],
-            [.archive, .delete],
-        ]
+            w.isPinnable ? [.togglePinned] : [],
+            [.rename, .generateTitle],
+            (unread.map { $0 ? [.markRead] : [.markUnread] } ?? []) + [.copyName],
+            (w.isScratch ? [] : [.fork]) + [.archive, .delete],
+        ].filter { !$0.isEmpty }
     }
 
     static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
@@ -58,8 +63,6 @@ enum WorkspaceAction: Hashable {
         case .info: [[.copyName] + (w.isScratch ? [] : [.fork]), [.archive]]
         }
     }
-
-    /// The chat's "..." menu (kept for the chat screen's existing call).
 }
 
 /// Dialogs the actions open, presented once at the root so every screen shares them.
@@ -250,7 +253,7 @@ struct WorkspaceDialogs: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .alert("Rename", isPresented: binding { if case .rename = $0 { true } else { false } }, presenting: renaming) { w in
+            .alert("Edit workspace title", isPresented: binding { if case .rename = $0 { true } else { false } }, presenting: renaming) { w in
                 TextField("Title", text: $title)
                 Button("Cancel", role: .cancel) {}
                 Button("Save") { model.rename(w, to: title) }
