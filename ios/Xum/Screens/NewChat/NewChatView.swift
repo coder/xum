@@ -40,7 +40,7 @@ struct NewChatView: View {
                 VStack(spacing: 8) {
                     if let error {
                         Text(error)
-                            .font(.system(size: 13))
+                            .textStyle(.caption)
                             .foregroundStyle(XumColor.destructive)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12)
@@ -95,14 +95,14 @@ struct NewChatView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(selectedProject?.name ?? "xum")
-                        .font(XumTextStyle.title.font)
+                        .textStyle(.title)
                         .foregroundStyle(XumColor.contentPrimary)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(XumColor.contentSecondary)
                 }
                 Text(projectCaption)
-                    .font(.geistMono(13))
+                    .textStyle(.code)
                     .lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(XumColor.contentSecondary)
             }
@@ -129,13 +129,13 @@ struct NewChatView: View {
     private var startFromGroup: some View {
         VStack(alignment: .leading, spacing: 0) {
             SectionLabel("Start from")
-                .padding(.leading, 16)
+                .padding(.leading, 4)
                 .padding(.top, 26)
                 .padding(.bottom, 8)
             VStack(spacing: 0) {
-                startRow(kind: .workspace, tile: XumColor.surfaceInvertPrimary, icon: "folder") {
+                startRow(kind: .workspace, icon: "folder") {
                     HStack(spacing: 0) {
-                        Text("New workspace").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                        Text("New workspace").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
                     }
                 } trailing: {
                     if startFrom == .workspace {
@@ -143,19 +143,19 @@ struct NewChatView: View {
                     }
                 }
                 separator
-                startRow(kind: .scratch, tile: NewChatTile.slate, icon: "message") {
-                    Text("Scratch chat, no checkout").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                startRow(kind: .scratch, icon: "message") {
+                    Text("Scratch chat, no checkout").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
                 } trailing: {
                     if startFrom == .scratch {
                         Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
                     }
                 }
                 separator
-                startRow(kind: mostRecentWorkspace == nil ? nil : .fork, tile: NewChatTile.forkBlue, icon: "arrow.triangle.branch") {
+                startRow(kind: mostRecentWorkspace == nil ? nil : .fork, icon: "arrow.triangle.branch") {
                     HStack(spacing: 5) {
-                        Text("Fork").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                        Text("Fork").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
                         if let name = mostRecentWorkspaceName {
-                            Text(name).font(.geistMono(14.5, weight: .medium)).foregroundStyle(XumColor.contentPrimary)
+                            Text(name).textStyle(.codeTitle, size: 14.5).foregroundStyle(XumColor.contentPrimary)
                                 .lineLimit(1).truncationMode(.middle)
                         }
                     }
@@ -165,37 +165,37 @@ struct NewChatView: View {
                     }
                 }
                 separator
-                startRow(kind: nil, tile: NewChatTile.rust, icon: "cpu") {
+                startRow(kind: nil, icon: "cpu") {
                     HStack(spacing: 5) {
-                        Text("/orchestrate").font(.geistMono(14.5, weight: .medium)).foregroundStyle(XumColor.contentPrimary)
-                        Text("across sub-agents").font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                        Text("/orchestrate").textStyle(.codeTitle, size: 14.5).foregroundStyle(XumColor.contentPrimary)
+                        Text("across sub-agents").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
                     }
                 } trailing: { EmptyView() }
                 .disabled(true)
                 .opacity(0.55)
             }
-            .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(XumColor.surfaceSecondary))
+            .card()
         }
     }
 
     private var separator: some View {
-        Rectangle().fill(XumColor.border).frame(height: 0.5).padding(.leading, 58)
+        Rectangle().fill(XumColor.border).frame(height: 1).padding(.leading, 64)
     }
 
-    private func startRow<Label: View, Trailing: View>(kind: StartFrom?, tile: Color, icon: String,
+    private func startRow<Label: View, Trailing: View>(kind: StartFrom?, icon: String,
                                                        @ViewBuilder label: () -> Label,
                                                        @ViewBuilder trailing: () -> Trailing) -> some View {
         Button {
             if let kind { startFrom = kind }
         } label: {
-            HStack(spacing: 12) {
-                NewChatTileIcon(color: tile, systemImage: icon)
+            HStack(spacing: XumMetrics.space12) {
+                IconTile(systemImage: icon)
                 label()
                 Spacer(minLength: 8)
                 trailing()
             }
             .padding(.horizontal, 16)
-            .frame(minHeight: 52)
+            .frame(minHeight: XumMetrics.rowMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -266,11 +266,11 @@ struct NewChatView: View {
     private var composer: some View {
         VStack(spacing: 10) {
             TextField("Describe the task", text: $message, axis: .vertical)
-                .font(.system(size: 16))
+                .textStyle(.body)
+                .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(2...6)
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-            HStack(spacing: 6) {
+                .padding(.horizontal, 2)
+            HStack(spacing: ComposerMetrics.spacing) {
                 agentChip
                 modelChip
                 thinkingChip
@@ -278,8 +278,8 @@ struct NewChatView: View {
                 sendButton
             }
         }
-        .padding(12)
-        .glassRect(30)
+        .padding(.init(top: 12, leading: 16, bottom: 8, trailing: 10))
+        .glassRect(26)
     }
 
     private var agentChip: some View {
@@ -288,24 +288,16 @@ struct NewChatView: View {
                 Button {
                     agentId = id
                 } label: {
-                    if id == agentId { Label(Self.agentLabel(id), systemImage: "checkmark") } else { Text(Self.agentLabel(id)) }
+                    if id == agentId { Label(AgentOption.label(id), systemImage: "checkmark") } else { Text(AgentOption.label(id)) }
                 }
             }
         } label: {
             Chip(selected: agentId != model.defaultAgent) {
                 HStack(spacing: 6) {
-                    StatusDot(color: agentId == "plan" ? XumColor.agentPlan : XumColor.surfaceInvertPrimary, size: 7)
-                    Text(Self.agentLabel(agentId)).foregroundStyle(XumColor.contentPrimary)
+                    StatusDot(color: AgentOption.color(agentId), size: 8)
+                    Text(AgentOption.label(agentId))
                 }
             }
-        }
-    }
-
-    private static func agentLabel(_ id: String) -> String {
-        switch id {
-        case "plan": "Plan"
-        case "explore": "Explore"
-        default: "Exec"
         }
     }
 
@@ -340,29 +332,30 @@ struct NewChatView: View {
             }
         } label: {
             Chip {
-                Text(thinking.chip)
+                HStack(spacing: 6) {
+                    EffortBars(fraction: EffortBars.fraction(of: thinking))
+                    Text(thinking.chip)
+                }
             }
         }
     }
 
     private var sendButton: some View {
-        HStack(spacing: 14) {
-        Image(systemName: "paperclip")
-            .font(.system(size: 17))
-            .foregroundStyle(XumColor.contentSecondary)
-            .accessibilityLabel("Attach")
-        Button {
-            Task { await send() }
-        } label: {
-            Image(systemName: "arrow.up")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(canSend ? Color.white : XumColor.contentSecondary)
-                .frame(width: 36, height: 36)
-                .background(Circle().fill(canSend ? XumColor.surfaceInvertPrimary : XumColor.surfaceTertiary))
-        }
-        .buttonStyle(.plain)
-        .disabled(!canSend)
-        .accessibilityLabel("Start")
+        HStack(spacing: ComposerMetrics.spacing) {
+            Image(systemName: "paperclip")
+                .composerRoundButton()
+                .opacity(0.5)
+                .accessibilityLabel("Attach")
+            Button {
+                Task { await send() }
+            } label: {
+                Image(systemName: "arrow.up")
+                    .composerRoundButton(prominent: true)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .opacity(canSend ? 1 : 0.32)
+            .accessibilityLabel("Start")
         }
     }
 
@@ -437,28 +430,5 @@ struct NewChatView: View {
         } catch {
             self.error = error.localizedDescription
         }
-    }
-}
-
-/// Fixed tile colours from the mockups (docs/02 §2 "Fixed colours"); no matching token exists.
-enum NewChatTile {
-    static let slate = Color(uiColor: UIColor(hex: 0x2F2D33))
-    static let forkBlue = Color(uiColor: UIColor(hex: 0x4893FC))
-    static let rust = Color(uiColor: UIColor(hex: 0xA13000))
-}
-
-/// 30x30 rounded tile with a white icon, as used by the START FROM rows (docs/02 §5).
-struct NewChatTileIcon: View {
-    let color: Color
-    let systemImage: String
-    var size: CGFloat = 30
-    var radius: CGFloat = 8
-
-    var body: some View {
-        Image(systemName: systemImage)
-            .font(.system(size: size * 0.5, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(color))
     }
 }

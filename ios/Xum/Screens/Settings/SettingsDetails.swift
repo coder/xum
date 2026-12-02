@@ -11,17 +11,18 @@ struct AgentListDetail: View {
     var body: some View {
         List {
             if failed {
-                Text("Could not load agents.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
+                Text("Could not load agents.").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                    .surfaceListRow(minHeight: 50)
             }
             ForEach(agents, id: \.id) { agent in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(agent.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
-                    Text(agent.id).font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
+                    Text(agent.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                    Text(agent.id).textStyle(.code, size: 12).foregroundStyle(XumColor.contentSecondary)
                 }
-                .padding(.vertical, 4)
+                .surfaceListRow(minHeight: 50)
             }
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Agents")
@@ -50,23 +51,24 @@ struct ProviderListDetail: View {
     var body: some View {
         List {
             if failed {
-                Text("Could not load providers.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
+                Text("Could not load providers.").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                    .surfaceListRow(minHeight: 50)
             }
             ForEach(providers, id: \.name) { provider in
                 HStack(spacing: 12) {
-                    Text(provider.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+                    Text(provider.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
                     Spacer(minLength: 8)
                     if provider.configured {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(XumColor.success)
                             .accessibilityLabel("Configured")
                     } else {
-                        Text("Not configured").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
+                        Text("Not configured").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                     }
                 }
-                .padding(.vertical, 4)
+                .surfaceListRow(minHeight: 50)
             }
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Providers")
@@ -100,7 +102,7 @@ struct ModelListDetail: View {
             row("Provider", value: ModelName.provider(model.defaultModel))
             row("Thinking", value: model.defaultThinking.label)
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Models")
@@ -109,11 +111,11 @@ struct ModelListDetail: View {
 
     private func row(_ title: String, value: String) -> some View {
         HStack(spacing: 12) {
-            Text(title).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
+            Text(title).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
             Spacer(minLength: 8)
-            Text(value).font(.geistMono(14)).foregroundStyle(XumColor.contentSecondary)
+            Text(value).textStyle(.code, size: 14).foregroundStyle(XumColor.contentSecondary)
         }
-        .padding(.vertical, 4)
+        .surfaceListRow(minHeight: 50)
     }
 }
 
@@ -125,13 +127,14 @@ struct MCPListDetail: View {
     var body: some View {
         List {
             if failed {
-                Text("Could not load MCP servers.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
+                Text("Could not load MCP servers.").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                    .surfaceListRow(minHeight: 50)
             }
             ForEach(servers, id: \.self) { name in
-                Text(name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary).padding(.vertical, 4)
+                Text(name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).surfaceListRow(minHeight: 50)
             }
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("MCP Servers")
@@ -157,11 +160,13 @@ struct SecretsDetail: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        ContentUnavailableView {
-            Label("Secrets", systemImage: "lock.fill")
-        } description: {
-            Text("Secrets live on \(model.servers.current?.name ?? "the server"). Manage them from the desktop settings.")
-        }
+        EmptyStateView(
+            "Secrets",
+            systemImage: "lock.fill",
+            description: "Secrets live on \(model.servers.current?.name ?? "the server"). Manage them from the desktop settings."
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Secrets")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -189,7 +194,7 @@ struct ServerAccessDetail: View {
             Section {
             } footer: {
                 Text("Phones and browsers you pair can steer agents on \(serverName). Revoke one to sign it out.")
-                    .font(.system(size: 15))
+                    .textStyle(.callout)
                     .foregroundStyle(XumColor.contentSecondary)
                     .textCase(nil)
             }
@@ -199,19 +204,19 @@ struct ServerAccessDetail: View {
                     sessionRow(session)
                 }
                 if failed {
-                    Text("Could not load sessions.").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
+                    Text("Could not load sessions.").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
                         .listRowBackground(XumColor.surfaceSecondary)
                 }
                 if let revokeError {
-                    Text(revokeError).font(.geist(14)).foregroundStyle(XumColor.destructive)
+                    Text(revokeError).textStyle(.callout).foregroundStyle(XumColor.destructive)
                         .listRowBackground(XumColor.surfaceSecondary)
                 }
             } header: {
-                SectionLabel("Sessions · \(sessions.filter { !$0.isCurrent }.count + 1)").textCase(nil)
+                SectionLabel("Sessions · \(sessions.filter { !$0.isCurrent }.count + 1)").textCase(nil).padding(.horizontal, -16)
             }
             Section {
                 LabeledContent("Listen on") {
-                    Text(listen ?? "…").font(.geistMono(14)).foregroundStyle(XumColor.contentSecondary)
+                    Text(listen ?? "…").textStyle(.code, size: 14).foregroundStyle(XumColor.contentSecondary)
                 }
                 .listRowBackground(XumColor.surfaceSecondary)
                 LabeledContent("Allow LAN connections") {
@@ -219,9 +224,9 @@ struct ServerAccessDetail: View {
                 }
                 .listRowBackground(XumColor.surfaceSecondary)
             } header: {
-                SectionLabel("Network").textCase(nil)
+                SectionLabel("Network").textCase(nil).padding(.horizontal, -16)
             } footer: {
-                Text("Change the bind address in Xum on the computer.").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
+                Text("Change the bind address in Xum on the computer.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
             }
         }
         .listStyle(.insetGrouped)
@@ -241,34 +246,32 @@ struct ServerAccessDetail: View {
 
     private var thisDeviceRow: some View {
         HStack(spacing: 12) {
-            SettingsTileIcon(color: SettingsTile.slate, systemImage: "iphone")
+            IconTile(systemImage: "iphone")
             VStack(alignment: .leading, spacing: 2) {
-                Text(UIDevice.current.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
-                Text("This device · access token").font(.geist(13)).foregroundStyle(XumColor.contentSecondary)
+                Text(UIDevice.current.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                Text("This device · access token").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
             }
             Spacer(minLength: 8)
             StatusDot(color: XumColor.success)
-            Text("Now").font(.geist(14)).foregroundStyle(XumColor.contentSecondary)
+            Text("Now").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
         }
-        .padding(.vertical, 4)
-        .listRowBackground(XumColor.surfaceSecondary)
+        .surfaceListRow(minHeight: 60)
     }
 
     private func sessionRow(_ session: ServerSession) -> some View {
         HStack(spacing: 12) {
-            SettingsTileIcon(color: SettingsTile.blue, systemImage: "globe")
+            IconTile(systemImage: "globe")
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.label).font(.geist(16)).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                Text("last used \(RelativeTime.short(session.lastUsed))").font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
+                Text(session.label).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text("last used \(RelativeTime.short(session.lastUsed))").textStyle(.code, size: 12).foregroundStyle(XumColor.contentSecondary)
             }
             Spacer(minLength: 8)
-            Button("Revoke") { Task { await revoke(session) } }
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(XumColor.destructive)
-                .buttonStyle(.glass)
+            Button { Task { await revoke(session) } } label: {
+                Text("Revoke").textStyle(.caption).foregroundStyle(XumColor.destructive)
+            }
+            .outlineActionStyle(minHeight: 32)
         }
-        .padding(.vertical, 4)
-        .listRowBackground(XumColor.surfaceSecondary)
+        .surfaceListRow(minHeight: 60)
     }
 
     private func load() async {

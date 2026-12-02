@@ -24,7 +24,7 @@ extension ServerStore {
     }
 }
 
-/// Switch A: the leading toolbar item on server-backed screens. A glass server pill that opens
+/// Switch A: the leading toolbar item on server-backed screens. A server pill that opens
 /// the switch menu.
 struct ServerMenuButton: View {
     @Environment(AppModel.self) private var model
@@ -77,7 +77,7 @@ struct ServerMenuButton: View {
             HStack(spacing: 8) {
                 StatusDot(color: currentDotColor)
                 Text(currentName)
-                    .font(.system(size: 15, weight: .semibold))
+                    .textStyle(.rowTitle, size: 15)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))

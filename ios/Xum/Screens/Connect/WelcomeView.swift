@@ -43,14 +43,13 @@ struct WelcomeView: View {
         VStack(alignment: .leading, spacing: 0) {
             Wordmark(size: 44)
             Text("Connect to your Xum server")
-                .font(XumTextStyle.title.font)
+                .textStyle(.title)
                 .foregroundStyle(XumColor.contentPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 36)
             Text("Agents run on your computer or dev box. This app steers them over your network, and nothing runs on the phone.")
-                .font(.system(size: 16))
+                .textStyle(.body)
                 .foregroundStyle(XumColor.contentSecondary)
-                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 10)
             steps
@@ -64,12 +63,12 @@ struct WelcomeView: View {
     private var steps: some View {
         VStack(spacing: 0) {
             stepRow("01", step1)
-            Divider().padding(.leading, 58)
+            Rectangle().fill(XumColor.border).frame(height: 1).padding(.leading, 58)
             stepRow("02", Text("Settings › Server Access › Pair device"))
-            Divider().padding(.leading, 58)
+            Rectangle().fill(XumColor.border).frame(height: 1).padding(.leading, 58)
             stepRow("03", step3)
         }
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 26))
+        .card()
     }
 
     private var step1: some View {
@@ -90,11 +89,11 @@ struct WelcomeView: View {
     private func stepRow(_ number: String, _ content: some View) -> some View {
         HStack(spacing: 12) {
             Text(number)
-                .font(.geistMono(13, weight: .medium))
-                .foregroundStyle(XumColor.contentPrimary)
+                .textStyle(.code)
+                .foregroundStyle(XumColor.contentSecondary)
                 .frame(width: 30, alignment: .leading)
             content
-                .font(.system(size: 16))
+                .textStyle(.rowTitle, size: 15)
                 .foregroundStyle(XumColor.contentPrimary)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -108,21 +107,15 @@ struct WelcomeView: View {
     private var buttons: some View {
         VStack(spacing: 12) {
             Button { model.sheet = .scanner } label: {
-                Label("Scan QR Code", systemImage: "qrcode.viewfinder")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 56)
+                ActionLabel(title: "Scan QR Code", systemImage: "qrcode.viewfinder")
             }
-            .buttonStyle(.glassProminent)
+            .primaryActionStyle()
             Button { model.sheet = .connectLink(prefill: nil) } label: {
-                Label("Enter Connection Link", systemImage: "link")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 56)
+                ActionLabel(title: "Enter Connection Link", systemImage: "link")
             }
-            .buttonStyle(.glass)
+            .secondaryActionStyle()
             Text("https://host:3000/?token=…")
-                .font(.geistMono(12))
+                .textStyle(.code, size: 12)
                 .foregroundStyle(XumColor.contentSecondary)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 6)

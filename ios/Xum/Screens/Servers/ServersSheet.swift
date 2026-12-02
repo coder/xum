@@ -23,7 +23,10 @@ struct ServersSheet: View {
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                         // The only way to remove the last server and its Keychain token.
-                        Button("Forget This Server", role: .destructive) { forgettingCurrent = true }
+                        Button(role: .destructive) { forgettingCurrent = true } label: {
+                            Text("Forget This Server").textStyle(.rowTitle).foregroundStyle(XumColor.destructive)
+                        }
+                        .surfaceListRow(minHeight: 50)
                     }
                     .confirmationDialog("Forget \(current.name)?", isPresented: $forgettingCurrent, titleVisibility: .visible) {
                         Button("Forget", role: .destructive) {
@@ -53,24 +56,23 @@ struct ServersSheet: View {
                                 }
                         }
                     } header: {
-                        SectionLabel("Other servers")
+                        SectionLabel("Other servers").padding(.horizontal, -16)
                     }
                 }
                 Section {
-                    addRow("Scan QR Code", systemImage: "qrcode.viewfinder", tinted: true) {
+                    addRow("Scan QR Code", systemImage: "qrcode.viewfinder") {
                         model.sheet = .scanner
                     }
-                    addRow("Enter Connection Link", systemImage: "link", tinted: false) {
+                    addRow("Enter Connection Link", systemImage: "link") {
                         model.sheet = .connectLink(prefill: nil)
                     }
                 } header: {
-                    SectionLabel("Add a server")
+                    SectionLabel("Add a server").padding(.horizontal, -16)
                 }
                 Section {
                     Text("Each server keeps its own token in Keychain. The app follows only the current server: switch to another to see its workspaces and questions.")
-                        .font(.system(size: 13))
+                        .textStyle(.caption)
                         .foregroundStyle(XumColor.contentSecondary)
-                        .lineSpacing(2)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
@@ -88,7 +90,7 @@ struct ServersSheet: View {
                     }
                 }
                 ToolbarItem(placement: .principal) {
-                    Text("Servers").font(.geist(17, weight: .semibold))
+                    Text("Servers").textStyle(.rowTitle, size: 17)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -124,26 +126,24 @@ struct ServersSheet: View {
         Button {
             model.switchServer(server.id)
         } label: {
-            HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(XumColor.surfaceTertiary)
-                    .frame(width: 30, height: 30)
-                    .overlay(Image(systemName: "desktopcomputer").font(.system(size: 13)).foregroundStyle(XumColor.contentPrimary))
+            HStack(spacing: XumMetrics.space12) {
+                LetterTile(server.name)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(server.name).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
-                    Text(server.hostLabel).font(.geistMono(12.5)).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.middle)
+                    Text(server.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                    Text(server.hostLabel).textStyle(.code, size: 12.5).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 6) {
                     StatusDot(color: statusColor(server))
-                    Text(statusText(server)).font(.geist(13))
+                    Text(statusText(server)).textStyle(.meta)
                 }
                 .foregroundStyle(statusColor(server) == XumColor.success ? XumColor.contentSecondary : statusColor(server))
-                Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(XumColor.contentSecondary)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
             }
-            .padding(.vertical, 8)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .surfaceListRow(minHeight: 64)
     }
 
     private func statusColor(_ server: ServerRecord) -> Color {
@@ -157,19 +157,16 @@ struct ServersSheet: View {
         return model.servers.statusLabel(for: server, runningCount: model.list?.runningCount ?? 0)
     }
 
-    private func addRow(_ title: String, systemImage: String, tinted: Bool, action: @escaping () -> Void) -> some View {
+    private func addRow(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(tinted ? XumColor.surfaceInvertPrimary : XumColor.contentSecondary)
-                    .frame(width: 30, height: 30)
-                    .overlay(Image(systemName: systemImage).font(.system(size: 13)).foregroundStyle(Color.white))
-                Text(title).font(.geist(16)).foregroundStyle(XumColor.contentPrimary)
-                Spacer()
-                Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(XumColor.contentSecondary)
+            HStack {
+                SettingsView.rowLabel(icon: systemImage, title: title)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .surfaceListRow(minHeight: 50)
     }
 }
 
@@ -189,17 +186,14 @@ private struct CurrentServerCard: View {
             HStack(spacing: 10) {
                 StatusDot(color: model.servers.dotColor(for: server), size: 10)
                 Text(server.name)
-                    .font(.system(size: 20, weight: .semibold))
+                    .textStyle(.heading, size: 20)
                     .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                Text("CURRENT")
-                    .font(XumTextStyle.meta.font)
-                    .kerning(0.4)
-                    .foregroundStyle(XumColor.contentPrimary)
+                CapsuleBadge("Current")
             }
             Text(version.map { "\(server.hostLabel) · \($0)" } ?? server.hostLabel)
-                .font(.geistMono(13))
+                .textStyle(.code)
                 .foregroundStyle(XumColor.contentSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -220,8 +214,7 @@ private struct CurrentServerCard: View {
             }
             .padding(.top, 14)
         }
-        .padding(18)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(XumColor.contentPrimary, lineWidth: 1.5))
+        .padding(XumMetrics.space16)
+        .card()
     }
 }
