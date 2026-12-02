@@ -1007,6 +1007,16 @@ final class ChatStore {
         }
     }
 
+    /// The plan card's Start Here: useStartHere's appendStartHereBoundary with the plan as the
+    /// summary and the plan file kept (`deletePlanFile` left out, as ProposePlanToolCall does).
+    func startHere(plan: ToolCall, planFile: String?) async throws {
+        let r = try await client.call("workspace/replaceChatHistory", [
+            "workspaceId": .string(workspaceId), "summaryMessage": Self.startHereMessage(plan: plan, planFile: planFile),
+            "mode": "append-compaction-boundary",
+        ])
+        if r["success"]?.bool == false { throw APIError.rejected(r["error"]?.string ?? "Start Here failed") }
+    }
+
     /// The web's Start Here summary (ProposePlanToolCall startHereContent) as an assistant row,
     /// built from the latest plan's file content as the web card reads it.
     static func startHereMessage(plan: ToolCall, planFile: String?) -> JSONValue {
