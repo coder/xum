@@ -63,6 +63,7 @@ echo "destination: $DEST, bundle $BUNDLE_ID, mock server $BASE"
 
 SERVER_PID="" REC_PID=""
 cleanup() {
+  [ -d "${VIDEO_FILE:-}" ] && touch "$VIDEO_FILE/STOP"
   [ -n "$REC_PID" ] && kill -INT "$REC_PID" 2>/dev/null && wait "$REC_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null || true
 }
@@ -107,6 +108,15 @@ if [ "$VIDEO" = 1 ]; then
     VIDEO_FILE="$OUT/screen.mp4"
   fi
   REC_PID=$!
+  sleep 3
+  if [ -z "$SIM" ] && ! kill -0 "$REC_PID" 2>/dev/null; then
+    # Some pairings do not offer screen recording; sample screenshots instead (about 6 fps:
+    # enough for pinned-region stability and blank frames, too coarse for short transitions).
+    echo "screen recording unavailable ($(grep -m1 ERROR "$OUT/record.log" || echo unknown)); sampling screenshots"
+    python3 "$ROOT/ios/scripts/uat-sampler.py" "$DEVICE" "$OUT/frames" 4 >"$OUT/sampler.log" 2>&1 &
+    REC_PID=$!
+    VIDEO_FILE="$OUT/frames"
+  fi
   python3 -c 'import time; print(time.time())' >"$OUT/record-start"
   sleep 2
 fi
@@ -124,6 +134,7 @@ set -e
 echo "tests ran in $(( $(date +%s) - T0 ))s (xcodebuild exit $TEST_STATUS)"
 if [ -n "$REC_PID" ]; then
   sleep 1
+  [ -d "${VIDEO_FILE:-}" ] && touch "$VIDEO_FILE/STOP"
   kill -INT "$REC_PID" 2>/dev/null || true
   wait "$REC_PID" 2>/dev/null || true
   REC_PID=""

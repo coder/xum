@@ -58,6 +58,7 @@ for m in load(f"{OUT}/metrics.json", []) or []:
 # Video analysis.
 video = None
 if VIDEO and os.path.exists(VIDEO) and os.path.exists(ANALYZER) and reports:
+    VIDEO = VIDEO.rstrip("/")
     events = sorted((e for r in reports for e in r["events"]), key=lambda e: e["t"])
     windows = {"Workspaces": ("Workspaces slow scroll start", "Workspaces fast scroll end"),
                "Inbox": ("Inbox slow scroll start", "Inbox fast scroll end"),
@@ -74,8 +75,14 @@ if VIDEO and os.path.exists(VIDEO) and os.path.exists(ANALYZER) and reports:
                                 "x": f["x"], "y": f["y"], "w": f["w"], "h": f["h"]})
     scr = reports[0]["screen"]
     w, h = int(scr["w"]), int(scr["h"])
-    inp = {"recordStart": float(open(f"{OUT}/record-start").read()), "ptWidth": min(w, h), "ptHeight": max(w, h),
-           "offset": None, "events": events, "regions": regions}
+    if os.path.isdir(VIDEO):
+        stamps = sorted(float(n[:-4]) for n in os.listdir(VIDEO) if n.endswith(".png"))
+        # Stills carry host capture times; the device clock is close enough (NTP) at about 6 fps.
+        record_start, offset = (stamps[0] if stamps else 0.0), 0.0
+    else:
+        record_start, offset = float(open(f"{OUT}/record-start").read()), None
+    inp = {"recordStart": record_start, "ptWidth": min(w, h), "ptHeight": max(w, h),
+           "offset": offset, "events": events, "regions": regions}
     json.dump(inp, open(f"{OUT}/video-input.json", "w"))
     subprocess.run([ANALYZER, VIDEO, f"{OUT}/video-input.json", f"{OUT}/video.json"], check=False)
     video = load(f"{OUT}/video.json")

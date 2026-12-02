@@ -47,12 +47,35 @@ let W = input.ptWidth, H = input.ptHeight
 
 // Decode at point resolution so a region in points indexes the grid directly; frames are kept
 // as half-resolution luma. Two passes (stats, then regions) keep memory flat on long runs.
-let asset = AVURLAsset(url: URL(fileURLWithPath: args[1]))
-let track = try await asset.loadTracks(withMediaType: .video).first!
-let natural = try await track.load(.naturalSize)
+// A directory instead of a video holds `<unix seconds>.png` stills from uat-sampler.py; their
+// times are made relative to the first one, which the caller passes as recordStart.
+var isDir: ObjCBool = false
+FileManager.default.fileExists(atPath: args[1], isDirectory: &isDir)
+let stills: [(Double, URL)] = isDir.boolValue ? try FileManager.default.contentsOfDirectory(atPath: args[1])
+    .compactMap { n in n.hasSuffix(".png") ? Double(n.dropLast(4)).map { ($0, URL(fileURLWithPath: args[1]).appending(path: n)) } : nil }
+    .sorted { $0.0 < $1.0 } : []
+let asset = AVURLAsset(url: URL(fileURLWithPath: isDir.boolValue ? "/dev/null" : args[1]))
+let track = isDir.boolValue ? nil : try await asset.loadTracks(withMediaType: .video).first
+let natural = try await track?.load(.naturalSize) ?? .zero
 let hw = W / 2, hh = H / 2
 
+func decodeStills(_ body: (Double, [UInt8]) -> Void) {
+    let t0 = stills.first?.0 ?? 0
+    let space = CGColorSpaceCreateDeviceGray()
+    for (t, url) in stills {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              let ctx = CGContext(data: nil, width: hw, height: hh, bitsPerComponent: 8, bytesPerRow: hw, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { continue }
+        ctx.interpolationQuality = .low
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: hw, height: hh))
+        let ptr = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        body(t - t0, Array(UnsafeBufferPointer(start: ptr, count: hw * hh)))
+    }
+}
+
 func decode(_ body: (Double, [UInt8]) -> Void) throws {
+    if isDir.boolValue { decodeStills(body); return }
+    let track = track!
     let reader = try AVAssetReader(asset: asset)
     let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
         kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
