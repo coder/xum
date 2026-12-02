@@ -9,12 +9,15 @@ struct SignInSheet: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var token = ""
+    @FocusState private var tokenFocused: Bool
     @State private var tokenState: TokenState = .idle
     @State private var githubEnabled: Bool?
     @State private var github: GitHubSignIn?
     @State private var copied = false
-    @State private var webPage: WebPage?
+    /// The in-app browser covers this sheet, which reads as a disappear: the sign-in must go on.
+    @State private var browsing = false
 
     enum TokenState: Equatable { case idle, checking, rejected, failed(String) }
 
@@ -57,10 +60,8 @@ struct SignInSheet: View {
                 }
             }
             .task { await loadOptions() }
-            .onDisappear { github?.cancel() }
-            .sheet(item: $webPage) { page in
-                SafariView(url: page.url) { webPage = nil }.ignoresSafeArea()
-            }
+            .onAppear { browsing = false }
+            .onDisappear { if !browsing { github?.cancel() } }
         }
     }
 
@@ -72,9 +73,13 @@ struct SignInSheet: View {
                 .autocorrectionDisabled()
                 .submitLabel(.go)
                 .onSubmit(connectWithToken)
+                .focused($tokenFocused)
                 .padding(.horizontal, XumMetrics.space16)
                 .frame(minHeight: 48)
                 .card()
+                // The field itself is one text line tall: a tap anywhere on its card focuses it.
+                .contentShape(Rectangle())
+                .onTapGesture { tokenFocused = true }
             switch tokenState {
             case .rejected: errorText("Token rejected")
             case .failed(let m): errorText(m)
@@ -143,7 +148,8 @@ struct SignInSheet: View {
             }
             Button {
                 copy(code.userCode)
-                webPage = WebPage(url: code.verificationURL)
+                browsing = true
+                InAppBrowser.open(code.verificationURL) { openURL($0) }
             } label: {
                 ActionLabel(title: "Copy Code & Open GitHub", systemImage: "safari")
             }
@@ -177,7 +183,6 @@ struct SignInSheet: View {
         github?.start { session in
             model.servers.setCredential(.githubSession(session), for: id)
             model.signedIn(id)
-            webPage = nil
             dismiss()
         }
     }
