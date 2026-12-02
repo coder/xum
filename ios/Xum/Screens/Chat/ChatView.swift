@@ -311,7 +311,7 @@ struct ChatView: View {
                 if !shown.text.isEmpty { UserBubble(text: shown.text) }
                 if !images.isEmpty {
                     ImageThumbnailRow(parts: images)
-                        .frame(maxWidth: 300)
+                        .frame(maxWidth: 300, alignment: .trailing)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }

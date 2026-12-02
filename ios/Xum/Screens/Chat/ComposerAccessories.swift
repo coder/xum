@@ -251,17 +251,24 @@ struct ImageThumbnailRow: View {
     @State private var viewing: FilePart?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
-                    Button { viewing = p } label: { ImageThumbnail(part: p, size: size) }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Opens the image full screen")
-                }
-            }
+        // A scroll view takes all the width it is offered, so a row that fits is shown at its
+        // own width and the caller can align it (user rows sit on the trailing edge).
+        ViewThatFits(in: .horizontal) {
+            thumbnails
+            ScrollView(.horizontal, showsIndicators: false) { thumbnails }
         }
         .fullScreenCover(item: Binding(get: { viewing.map(IdentifiedPart.init) }, set: { viewing = $0?.part })) { p in
             ImageViewer(part: p.part) { viewing = nil }
+        }
+    }
+
+    private var thumbnails: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
+                Button { viewing = p } label: { ImageThumbnail(part: p, size: size) }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens the image full screen")
+            }
         }
     }
 
