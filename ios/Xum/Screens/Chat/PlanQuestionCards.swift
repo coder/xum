@@ -1,6 +1,8 @@
 import SwiftUI
+import UIKit
 
-/// `propose_plan` tool as a plan card with an Implement action (only on the latest plan).
+/// `propose_plan` as the plan card (docs/02 §7, H6): title, first steps, the whole plan in a
+/// reader, Implement and Revise on the latest plan, and a More menu.
 struct PlanCard: View {
     let tool: ToolCall
     let modelName: String?
@@ -10,14 +12,18 @@ struct PlanCard: View {
     /// current calls keep the plan in that file, not in their input or result.
     var fileContent: String?
     var onImplement: () -> Void = {}
+    /// Focuses the composer to ask for changes; the agent stays Plan. Hidden when nil.
+    var onRevise: (() -> Void)?
+    /// The web's Start Here (`workspace.replaceChatHistory`); hidden from the menu when nil.
+    var onStartHere: (() async throws -> Void)?
+    /// A turn is running or the transcript is not caught up (the web's useStartHereGate).
+    var startHereDisabled = false
 
-    private struct Line: Identifiable {
-        enum Kind { case heading, subheading, bullet, ordered, paragraph }
-        let id: Int
-        let kind: Kind
-        let number: Int?
-        let text: String
-    }
+    static let previewSteps = 4
+
+    @State private var readerOpen = false
+    @State private var confirmingStartHere = false
+    @State private var startHereError: String?
 
     private var markdown: String {
         fileContent ?? tool.input["plan"]?.string ?? tool.output?["planContent"]?.string ?? ""
@@ -25,338 +31,501 @@ struct PlanCard: View {
 
     private var planPath: String? { tool.output?["planPath"]?.string }
 
-    private var title: String {
-        if let t = tool.input["title"]?.string, !t.isEmpty { return t }
-        for line in markdown.components(separatedBy: "\n") where line.trimmingCharacters(in: .whitespaces).hasPrefix("# ") {
-            return String(line.drop(while: { $0 == "#" || $0 == " " })).trimmingCharacters(in: .whitespaces)
-        }
-        return planPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Plan"
+    private var plan: PlanSummary {
+        PlanSummary(markdown: markdown, inputTitle: fileContent == nil ? tool.input["title"]?.string : nil, planPath: planPath)
     }
 
     var body: some View {
+        let plan = plan
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                StatusDot(color: XumColor.agentPlan, size: 8)
-                SectionLabel("Plan")
-                Text(metaText).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
-                Spacer(minLength: 0)
-            }
-            Text(title)
-                .textStyle(.heading)
-                .foregroundStyle(XumColor.contentPrimary)
-                .padding(.top, 8)
-            ForEach(lines) { line in
-                lineView(line).padding(.top, line.kind == .heading || line.kind == .subheading ? 12 : 4)
-            }
-            if markdown.isEmpty, let planPath {
-                Text("Plan saved to \(planPath)")
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .padding(.top, 4)
-            }
-            if !markdown.isEmpty { Divider().overlay(XumColor.border).padding(.top, 14) }
-            HStack(alignment: .center, spacing: 10) {
-                Text("Revise in chat, or switch to Exec to implement.")
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                // Implement only a plan the user can read.
-                if canImplement, !markdown.isEmpty {
-                    Button(action: onImplement) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "play.fill").font(.system(size: 10))
-                            Text("Implement").textStyle(.rowTitle, size: 14)
-                        }
-                    }
-                    .outlineActionStyle(minHeight: 36)
+                StatusDot(color: XumColor.agentPlan, size: 9)
+                Text("Plan").textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
+                Spacer(minLength: 8)
+                if let meta = plan.meta {
+                    Text(meta).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.middle)
                 }
             }
-            .padding(.top, 12)
+            .frame(minHeight: 48)
+            .padding(.horizontal, 14)
+            .accessibilityElement(children: .combine)
+            Divider().overlay(XumColor.border)
+            VStack(alignment: .leading, spacing: 10) {
+                Text(plan.title)
+                    .textStyle(.rowTitle, size: 17)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(Array(plan.steps.prefix(Self.previewSteps).enumerated()), id: \.offset) { i, step in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(String(format: "%02d", i + 1)).textStyle(.meta).monospacedDigit().foregroundStyle(XumColor.contentSecondary)
+                        MarkdownInline(text: step, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if markdown.isEmpty, let planPath {
+                    Text("Plan saved to \(planPath)").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                } else if !markdown.isEmpty {
+                    Button("Show the whole plan") { readerOpen = true }
+                        .textStyle(.rowTitle, size: 15)
+                        .foregroundStyle(XumColor.contentLink)
+                        .frame(minHeight: 44)
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            HStack(spacing: 8) {
+                // Implement only a plan the user can read.
+                if canImplement, !markdown.isEmpty {
+                    Button("Implement", action: onImplement).buttonStyle(CardChipStyle(kind: .primary))
+                    if let onRevise { Button("Revise", action: onRevise).buttonStyle(CardChipStyle(kind: .secondary)) }
+                }
+                Spacer(minLength: 0)
+                moreMenu
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
-        .padding(16)
-        .card()
-    }
-
-    private var metaText: String {
-        var parts: [String] = []
-        if let modelName { parts.append(ModelName.display(modelName)) }
-        if let timestamp { parts.append(ChatFormat.time.string(from: timestamp)) }
-        return parts.isEmpty ? "" : "· " + parts.joined(separator: " · ")
-    }
-
-    /// Body rendered line by line: headings, `1.` ordered items, `-` bullets, paragraphs.
-    private var lines: [Line] {
-        var out: [Line] = []
-        // The first `# ` heading is the card title; skip it when the title came from it.
-        var titleIsFirstHeading = tool.input["title"]?.string == nil
-        for raw in markdown.components(separatedBy: "\n") {
-            let t = raw.trimmingCharacters(in: .whitespaces)
-            if t.isEmpty { continue }
-            let id = out.count
-            if t.hasPrefix("## ") || t.hasPrefix("### ") {
-                let text = t.drop { $0 == "#" || $0 == " " }
-                out.append(Line(id: id, kind: .subheading, number: nil, text: String(text)))
-            } else if t.hasPrefix("# ") {
-                if titleIsFirstHeading { titleIsFirstHeading = false; continue }
-                out.append(Line(id: id, kind: .heading, number: nil, text: String(t.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
-            } else if t.hasPrefix("- ") || t.hasPrefix("* ") {
-                out.append(Line(id: id, kind: .bullet, number: nil, text: String(t.dropFirst(2))))
-            } else if let m = t.firstMatch(of: /^([0-9]+)\.\s+(.*)$/) {
-                let n = Int(m.1) ?? 1
-                out.append(Line(id: id, kind: .ordered, number: n, text: String(m.2)))
-            } else {
-                out.append(Line(id: id, kind: .paragraph, number: nil, text: t))
-            }
+        .card(radius: 18, stroke: XumColor.contentLink.opacity(0.4))
+        .fullScreenCover(isPresented: $readerOpen) {
+            PlanReader(title: plan.fileName ?? plan.title, markdown: markdown)
         }
-        return out
+        .alert("Start Here", isPresented: $confirmingStartHere) {
+            Button("Cancel", role: .cancel) {}
+            Button("OK") { startHere() }
+        } message: {
+            Text("This will start a new context from this message and preserve earlier chat history.")
+        }
+        .alert("Something went wrong", isPresented: Binding(get: { startHereError != nil }, set: { if !$0 { startHereError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(startHereError ?? "") }
     }
 
-    @ViewBuilder private func lineView(_ l: Line) -> some View {
-        switch l.kind {
-        case .heading:
-            MarkdownInline(text: l.text, size: 17).font(.geist(17, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-        case .subheading:
-            MarkdownInline(text: l.text, size: 15).font(.geist(15, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-        case .bullet:
-            HStack(alignment: .top, spacing: 8) {
-                Text("•").font(.geist(15)).foregroundStyle(XumColor.contentSecondary)
-                MarkdownInline(text: l.text, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
+    /// ProposePlanToolCall's Copy, Copy file path and Start Here, with the same inputs.
+    private var moreMenu: some View {
+        Menu {
+            Button { UIPasteboard.general.string = markdown } label: { Label("Copy Plan", systemImage: "doc.on.doc") }
+                .disabled(markdown.isEmpty)
+            if let planPath {
+                Button { UIPasteboard.general.string = planPath } label: { Label("Copy File Path", systemImage: "link") }
             }
-        case .ordered:
-            HStack(alignment: .top, spacing: 8) {
-                Text("\(l.number ?? 1).").font(.geist(15)).monospacedDigit().foregroundStyle(XumColor.contentSecondary)
-                MarkdownInline(text: l.text, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
+            if onStartHere != nil {
+                Button { confirmingStartHere = true } label: { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                    .disabled(startHereDisabled)
             }
-        case .paragraph:
-            MarkdownInline(text: l.text, size: 15).font(.geist(15)).foregroundStyle(XumColor.contentPrimary)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(XumColor.contentPrimary)
+                .frame(width: 36, height: 36)
+                .background(XumColor.surfaceTertiary, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("More: copy, copy file path, start a new chat from this plan")
+    }
+
+    private func startHere() {
+        guard let onStartHere else { return }
+        Task {
+            do { try await onStartHere() } catch { startHereError = error.localizedDescription }
         }
     }
 }
 
-/// Replaces the composer while an `ask_user_question` call is open; collects one answer per
-/// question ("" for skipped) and submits them all at the end.
+/// The whole plan, rendered, over the chat.
+struct PlanReader: View {
+    let title: String
+    let markdown: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                AssistantTextView(text: markdown)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                    .textSelection(.enabled)
+            }
+            .background(XumColor.surfacePrimary)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { UIPasteboard.general.string = markdown } label: { Label("Copy Plan", systemImage: "doc.on.doc") }
+                }
+            }
+        }
+    }
+}
+
+/// A 36 pt capsule inside a card, with a 44 pt hit area (docs/05 §4).
+struct CardChipStyle: ButtonStyle {
+    enum Kind { case primary, secondary, ghost }
+    let kind: Kind
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .textStyle(.rowTitle, size: 15)
+            .foregroundStyle(kind == .primary ? XumColor.contentInvert : isEnabled ? XumColor.contentPrimary : XumColor.contentSecondary)
+            .padding(.horizontal, 18)
+            .frame(minHeight: 36)
+            .background {
+                switch kind {
+                case .primary: Capsule().fill(XumColor.surfaceInvertPrimary)
+                case .secondary: Capsule().fill(XumColor.surfaceTertiary)
+                case .ghost: Capsule().strokeBorder(XumColor.borderSecondary)
+                }
+            }
+            .opacity(configuration.isPressed ? 0.7 : isEnabled ? 1 : 0.5)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+/// The transcript's quiet line for answered questions; Show expands them (docs/02 §3.1).
+struct AnsweredQuestionsLine: View {
+    let answered: AnsweredQuestions
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                    Text(answered.summary).textStyle(.caption)
+                    Text(expanded ? "Hide" : "Show").textStyle(.caption).foregroundStyle(XumColor.contentLink)
+                }
+                .foregroundStyle(XumColor.contentSecondary)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(answered.items.enumerated()), id: \.offset) { _, item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            if !item.header.isEmpty { SectionLabel(item.header) }
+                            Text(item.question).textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                            Text(item.answer.isEmpty ? "Skipped" : item.answer)
+                                .textStyle(.callout)
+                                .foregroundStyle(item.answer.isEmpty ? XumColor.contentSecondary : XumColor.contentPrimary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at
+/// first, Back / Skip / Next, Submit on the last page. Docked above the composer on compact
+/// width, where it scrolls inside itself up to 55% of the window; the side panel on regular width.
 struct QuestionCard: View {
     let question: PendingQuestion
-    /// Full-height side panel on the Duo inner display (docs/04 screen 02): larger question, a
-    /// preview of the next one, Skip / Next pinned to the bottom.
+    /// Full-height side panel on the Duo inner display.
     var panel = false
     var onSubmit: (QuestionAnswers) -> Void = { _ in }
 
-    @State private var index = 0
-    /// Question index to chosen option index; -1 = custom text, -2 = skipped.
-    @State private var selections: [Int: Int] = [:]
-    @State private var customText: [Int: String] = [:]
-    /// Chosen option indexes of multi-select questions; the custom row stays in `selections`.
-    @State private var picked: [Int: Set<Int>] = [:]
+    @State private var form = QuestionForm()
+    @State private var windowHeight: CGFloat = 0
+    @State private var bodyHeight: CGFloat = 0
+    @State private var chromeHeight: CGFloat = 0
+    @FocusState private var otherFocused: Bool
 
+    private var index: Int { form.index }
     private var q: PendingQuestion.Question { question.questions[index] }
     private var isLast: Bool { index == question.questions.count - 1 }
 
+    static let maxWindowFraction: CGFloat = 0.55
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                StatusGlyph(appearance: .waiting, size: 14)
-                Text("WAITING ON YOU")
-                    .textStyle(.label)
-                    .foregroundStyle(XumColor.warning)
-                Spacer(minLength: 8)
-                Text("\(index + 1) of \(question.questions.count)")
-                    .textStyle(.meta)
-                    .foregroundStyle(XumColor.contentSecondary)
+            header
+                .padding(.bottom, 10)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chromeHeight = $0 + buttonsHeight }
+            ScrollView {
+                questionBody
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
             }
-            Text(q.question)
-                .textStyle(panel ? .heading : .rowTitle, size: panel ? 22 : 17)
-                .foregroundStyle(XumColor.contentPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, panel ? 12 : 8)
-            VStack(spacing: 8) {
-                ForEach(q.options.indices, id: \.self) { i in
-                    optionRow(i)
-                }
-                customRow
-            }
-            .padding(.top, 12)
-            if panel {
-                if !isLast {
-                    Divider().overlay(XumColor.border).padding(.top, 16)
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        SectionLabel("Next")
-                        Text(question.questions[index + 1].question)
-                            .textStyle(.callout)
-                            .foregroundStyle(XumColor.contentSecondary)
-                    }
-                    .padding(.top, 14)
-                }
-                Spacer(minLength: 16)
-            }
-            HStack(spacing: 10) {
-                Button(action: skip) {
-                    Text("Skip")
-                        .textStyle(.rowTitle)
-                        .padding(.horizontal, 6)
-                }
-                .outlineActionStyle(minHeight: 48)
-                Button(action: advance) {
-                    ActionLabel(title: isLast ? "Submit" : "Next")
-                }
-                .primaryActionStyle(controlSize: .large)
-            }
-            .padding(.top, 14)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: panel ? nil : scrollHeight)
+            .frame(maxHeight: panel ? .infinity : nil)
+            buttons
+                .padding(.top, 10)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { buttonsHeight = $0 }
         }
-        .padding(.init(top: 18, leading: 16, bottom: 14, trailing: 16))
+        .padding(.init(top: 16, leading: 16, bottom: 10, trailing: 16))
         .modifier(QuestionChrome(panel: panel))
+        .background { WindowHeightReader { windowHeight = $0 } }
+        .onChange(of: index) { otherFocused = false }
+    }
+
+    @State private var buttonsHeight: CGFloat = 0
+
+    /// The card is at most 55% of the window (docs/04 §2); what does not fit scrolls.
+    private var scrollHeight: CGFloat {
+        guard windowHeight > 0 else { return bodyHeight }
+        let limit = max(120, windowHeight * Self.maxWindowFraction - chromeHeight - 26)
+        return min(bodyHeight, limit)
     }
 
     private struct QuestionChrome: ViewModifier {
         let panel: Bool
         func body(content: Content) -> some View {
-            if panel { content.frame(maxHeight: .infinity, alignment: .top) } else { content.glassRect(28) }
+            if panel {
+                content.frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                content.card(radius: 24, stroke: XumColor.warning.opacity(0.34))
+            }
         }
     }
 
-    private func defaultSelection(_ i: Int) -> Int {
-        let opts = question.questions[i].options
-        if let rec = opts.firstIndex(where: { $0.label.contains("(Recommended)") }) { return rec }
-        return opts.isEmpty ? -1 : 0
+    private var header: some View {
+        HStack(spacing: 8) {
+            if !q.header.isEmpty {
+                Text(q.header)
+                    .textStyle(.label)
+                    .foregroundStyle(XumColor.warning)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(XumColor.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                Text("Question").textStyle(.label).foregroundStyle(XumColor.warning)
+            }
+            Spacer(minLength: 8)
+            Text("\(index + 1) of \(question.questions.count)")
+                .textStyle(.meta)
+                .monospacedDigit()
+                .foregroundStyle(XumColor.contentSecondary)
+        }
     }
 
-    private var selection: Int { selections[index] ?? defaultSelection(index) }
-
-    private func pickedOptions(_ i: Int) -> Set<Int> {
-        if let set = picked[i] { return set }
-        let d = defaultSelection(i)
-        return d >= 0 ? [d] : []
+    private var questionBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(q.question)
+                .textStyle(.rowTitle, size: panel ? 20 : 17)
+                .fontWeight(.semibold)
+                .foregroundStyle(XumColor.contentPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(q.options.indices, id: \.self) { i in optionRow(i) }
+            otherRow
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func optionRow(_ i: Int) -> some View {
         let option = q.options[i]
-        let selected = q.multiSelect ? pickedOptions(index).contains(i) : selection == i
+        let selected = form.isChosen(index, i)
         return Button {
-            if q.multiSelect {
-                var set = pickedOptions(index)
-                if set.contains(i) { set.remove(i) } else { set.insert(i) }
-                picked[index] = set
-                if selections[index] == -2 { selections[index] = nil }
-            } else {
-                selections[index] = i
-            }
+            form.toggle(index, option: i, multi: q.multiSelect)
         } label: {
-            HStack(alignment: .center, spacing: 12) {
-                radioDot(selected: selected, square: q.multiSelect)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(displayLabel(option.label))
-                            .textStyle(.rowTitle, size: 15)
-                        if option.label.contains("(Recommended)") {
-                            CapsuleBadge("RECOMMENDED")
-                        }
-                    }
-                    if !option.description.isEmpty {
-                        Text(option.description)
-                            .textStyle(.caption)
-                            .foregroundStyle(XumColor.contentSecondary)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous).strokeBorder(XumColor.border))
-            .contentShape(Rectangle())
+            optionLabel(title: QuestionForm.displayLabel(option.label), detail: option.description,
+                        recommended: QuestionForm.isRecommended(option.label), selected: selected)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(XumColor.contentPrimary)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
     }
 
-    @ViewBuilder private var customRow: some View {
-        if selection == -1 {
-            HStack(spacing: 12) {
-                radioDot(selected: true, square: q.multiSelect)
-                TextField("Type your answer…", text: Binding(
-                    get: { customText[index] ?? "" },
-                    set: { customText[index] = $0 }
-                ))
-                .textStyle(.callout)
-            }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 44)
-            .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous).strokeBorder(XumColor.borderControl))
-        } else {
-            Button {
-                selections[index] = -1
-            } label: {
-                HStack(spacing: 12) {
-                    radioDot(selected: false, square: q.multiSelect)
-                    Text("Something else…")
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                    Spacer(minLength: 0)
+    private func optionLabel(title: String, detail: String, recommended: Bool, selected: Bool) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
+                    if recommended {
+                        Text("Recommended").textStyle(.label).foregroundStyle(XumColor.contentSecondary)
+                    }
                 }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous).strokeBorder(XumColor.border))
-                .contentShape(Rectangle())
+                if !detail.isEmpty {
+                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if selected {
+                Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
+            } else if q.multiSelect {
+                RoundedRectangle(cornerRadius: 4).strokeBorder(XumColor.borderControl).frame(width: 16, height: 16)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
+        .contentShape(Rectangle())
+    }
+
+    private var otherRow: some View {
+        let selected = form.otherChosen(index)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                form.toggleOther(index, multi: q.multiSelect)
+                otherFocused = form.otherChosen(index)
+            } label: {
+                optionLabel(title: "Other", detail: "Type your own answer", recommended: false, selected: selected)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
+            if selected {
+                TextField("Your answer", text: Binding(get: { form.otherText[index] ?? "" }, set: { form.setOther(index, $0) }), axis: .vertical)
+                    .textStyle(.callout, size: 15)
+                    .lineLimit(1...4)
+                    .focused($otherFocused)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(XumColor.borderControl))
+            }
         }
     }
 
-    /// A square marks a multi-select option (a checkbox), a circle a single choice.
-    private func radioDot(selected: Bool, square: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: square ? 5 : 10)
-        return ZStack {
-            shape.strokeBorder(XumColor.borderControl, lineWidth: 1)
-            if selected { RoundedRectangle(cornerRadius: square ? 2.5 : 5).fill(XumColor.surfaceInvertPrimary).frame(width: 10, height: 10) }
+    private var buttons: some View {
+        HStack(spacing: 8) {
+            Button("Back") { form.index -= 1 }
+                .buttonStyle(CardChipStyle(kind: .ghost))
+                .disabled(index == 0)
+            Button("Skip") { advance(skipping: true) }
+                .buttonStyle(CardChipStyle(kind: .ghost))
+            Spacer(minLength: 0)
+            Button(isLast ? "Submit" : "Next") { advance(skipping: false) }
+                .buttonStyle(CardChipStyle(kind: .primary))
+                .disabled(!form.canAdvance(index))
         }
-        .frame(width: 20, height: 20)
     }
+
+    private func advance(skipping: Bool) {
+        if skipping { form.skip(index) }
+        if isLast { onSubmit(form.answers(question.questions)) } else { form.index += 1 }
+    }
+}
+
+/// The question card's choices across pages; nothing is chosen until the user picks.
+struct QuestionForm: Equatable {
+    var index = 0
+    var chosen: [Int: Set<Int>] = [:]
+    var other: Set<Int> = []
+    var otherText: [Int: String] = [:]
+    var skipped: Set<Int> = []
+
+    func isChosen(_ q: Int, _ option: Int) -> Bool { chosen[q]?.contains(option) == true }
+    func otherChosen(_ q: Int) -> Bool { other.contains(q) }
+
+    private func typed(_ q: Int) -> String { (otherText[q] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func hasAnswer(_ q: Int) -> Bool { !(chosen[q] ?? []).isEmpty || (other.contains(q) && !typed(q).isEmpty) }
+    func canAdvance(_ q: Int) -> Bool { hasAnswer(q) || skipped.contains(q) }
+
+    mutating func toggle(_ q: Int, option: Int, multi: Bool) {
+        skipped.remove(q)
+        if multi {
+            var set = chosen[q] ?? []
+            if set.contains(option) { set.remove(option) } else { set.insert(option) }
+            chosen[q] = set
+        } else {
+            chosen[q] = [option]
+            other.remove(q)
+        }
+    }
+
+    mutating func toggleOther(_ q: Int, multi: Bool) {
+        skipped.remove(q)
+        if other.contains(q) {
+            other.remove(q)
+        } else {
+            other.insert(q)
+            if !multi { chosen[q] = [] }
+        }
+    }
+
+    mutating func setOther(_ q: Int, _ text: String) {
+        otherText[q] = text
+        if !text.isEmpty { skipped.remove(q) }
+    }
+
+    mutating func skip(_ q: Int) {
+        chosen[q] = []
+        other.remove(q)
+        skipped.insert(q)
+    }
+
+    /// The answers in the web's shape: chosen labels joined with ", ", then the typed text; a
+    /// skipped question answers "".
+    func answers(_ questions: [PendingQuestion.Question]) -> QuestionAnswers {
+        var out = QuestionAnswers()
+        for (i, q) in questions.enumerated() {
+            let picked = (chosen[i] ?? []).sorted().filter(q.options.indices.contains)
+            let typedText = other.contains(i) ? typed(i) : ""
+            var parts = picked.map { q.options[$0].label }
+            if !typedText.isEmpty { parts.append(typedText) }
+            out.answers[q.question] = parts.joined(separator: ", ")
+            out.selections.append(.init(optionNumbers: picked.map { $0 + 1 }, otherText: typedText))
+        }
+        return out
+    }
+
+    static func isRecommended(_ label: String) -> Bool { label.contains("(Recommended)") }
 
     /// `(Recommended)` is a marker, not copy for the answer.
-    private func displayLabel(_ label: String) -> String {
+    static func displayLabel(_ label: String) -> String {
         label
             .replacingOccurrences(of: " (Recommended)", with: "")
             .replacingOccurrences(of: "(Recommended)", with: "")
             .trimmingCharacters(in: .whitespaces)
     }
+}
 
-    private func skip() {
-        selections[index] = -2
-        if isLast { submit() } else { index += 1 }
+/// Reports the hosting window's height, which the docked question card sizes itself against.
+struct WindowHeightReader: UIViewRepresentable {
+    var onChange: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> ReaderView {
+        let v = ReaderView()
+        v.isUserInteractionEnabled = false
+        v.onChange = onChange
+        return v
     }
 
-    private func advance() {
-        if isLast { submit() } else { index += 1 }
-    }
+    func updateUIView(_ uiView: ReaderView, context: Context) { uiView.onChange = onChange }
 
-    private func submit() {
-        var answers = QuestionAnswers()
-        for (i, q) in question.questions.enumerated() {
-            if q.multiSelect, selections[i] != -2 {
-                // Same serialization as the desktop form: chosen labels, then the custom text.
-                let chosen = pickedOptions(i).sorted().filter(q.options.indices.contains)
-                var parts = chosen.map { q.options[$0].label }
-                let other = (selections[i] ?? defaultSelection(i)) == -1 ? customText[i] ?? "" : ""
-                if !other.isEmpty { parts.append(other) }
-                answers.answers[q.question] = parts.joined(separator: ", ")
-                answers.selections.append(.init(optionNumbers: chosen.map { $0 + 1 }, otherText: other))
-                continue
-            }
-            switch selections[i] ?? defaultSelection(i) {
-            case -1:
-                answers.answers[q.question] = customText[i] ?? ""
-                answers.selections.append(.init(optionNumbers: [], otherText: customText[i] ?? ""))
-            case -2:
-                answers.answers[q.question] = ""
-                answers.selections.append(.init(optionNumbers: [], otherText: ""))
-            case let sel:
-                let valid = q.options.indices.contains(sel)
-                answers.answers[q.question] = valid ? q.options[sel].label : ""
-                answers.selections.append(.init(optionNumbers: valid ? [sel + 1] : [], otherText: ""))
-            }
+    final class ReaderView: UIView {
+        var onChange: ((CGFloat) -> Void)?
+        private var last: CGFloat = 0
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            report()
         }
-        onSubmit(answers)
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        private func report() {
+            guard let h = window?.bounds.height, h != last else { return }
+            last = h
+            let callback = onChange
+            DispatchQueue.main.async { callback?(h) }
+        }
     }
 }
 
