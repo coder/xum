@@ -401,7 +401,9 @@ final class WorkspaceListStore {
             attention = .question(q.questions.first?.question ?? "")
         } else if store.latestPlanToolId != nil, !store.isStreaming {
             attention = .planReady(store.messages.last?.tools.last(where: { $0.name == "propose_plan" })?.input["title"]?.string ?? "Plan")
-        } else if let e = store.lastError {
+        } else if let e = store.lastError ?? (store.isStreaming ? nil : store.messages.last?.failure?.message) {
+            // A replayed turn's error rides on its message (`metadata.error`), not in `lastError`:
+            // a chat whose newest row failed ended on an error (docs/03 §2 Stopped).
             attention = .error(e)
         } else {
             attention = nil

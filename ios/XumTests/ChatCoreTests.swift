@@ -152,6 +152,17 @@ struct ChatStoreTurnTests {
         #expect(s.messages[1].failure == StreamFailure(message: "slow down", type: "rate_limit"))
     }
 
+    @Test func aChatWhoseNewestRowFailedIsStoppedUntilANewTurnFollows() {
+        let s = store()
+        s.apply(row("u1", "user", "hi"))
+        s.apply(row("a1", "assistant", "", metadata: ["error": "slow down", "errorType": "rate_limit"]))
+        s.apply(["type": "caught-up"])
+        #expect(WorkspaceListStore.observation(s).attention == .error("slow down"))
+        s.apply(row("u2", "user", "again"))
+        s.apply(row("a2", "assistant", "done"))
+        #expect(WorkspaceListStore.observation(s).attention == nil)
+    }
+
     @Test func liveStreamErrorMarksItsMessageAndEndsTheTurn() {
         let s = store()
         s.apply(["type": "caught-up"])
