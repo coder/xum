@@ -32,6 +32,8 @@ final class WorkspaceListStore {
 
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
+    /// Workspaces with an archive in flight: a second request is ignored (isArchiving on the web).
+    var archiving: Set<String> = []
 
     /// Live alert decisions; see AlertTracker.
     private var tracker = AlertTracker()
@@ -50,8 +52,63 @@ final class WorkspaceListStore {
         lastRead = defaults.dictionary(forKey: "xum.lastRead." + client.baseURL.absoluteString) as? [String: Double] ?? [:]
     }
 
-    var runningCount: Int { activity.values.filter(\.streaming).count }
-    var waitingCount: Int { attention.count }
+    /// The rows the Workspaces tab shows (no sub-agents or side chats). Filter counts, the Inbox
+    /// and its badge all count these, so they agree.
+    var visibleWorkspaces: [Workspace] { workspaces.filter { $0.parentWorkspaceId == nil } }
+
+    var runningCount: Int { visibleWorkspaces.filter { activity[$0.id]?.streaming == true }.count }
+    var waitingCount: Int { visibleWorkspaces.filter { attention[$0.id]?.isWaiting == true }.count }
+    var stoppedCount: Int { visibleWorkspaces.filter { if case .error? = attention[$0.id] { true } else { false } }.count }
+    /// The Inbox badge: Waiting on you plus Stopped.
+    var inboxBadgeCount: Int { waitingCount + stoppedCount }
+
+    /// The project config each `projects/list` pair carries, by path.
+    private(set) var projectConfigs: [String: JSONValue] = [:]
+    private var trustedNow: Set<String> = []
+
+    /// Top-level user projects: the ones a new workspace can start in (ProjectContext.tsx filters
+    /// system projects; sub-projects share their parent's checkout).
+    var creatableProjects: [Project] {
+        projects.filter { p in
+            let c = projectConfigs[p.path]
+            return c?["projectKind"]?.string != "system" && c?["parentProjectPath"]?.string == nil && p.path != "_scratch"
+        }
+    }
+
+    /// nil while the project list has not loaded the project (the server then decides).
+    func isTrusted(_ path: String) -> Bool? {
+        if trustedNow.contains(path) { return true }
+        guard let c = projectConfigs[path] else { return nil }
+        return c["trusted"]?.bool == true
+    }
+
+    /// useCreationWorkspace's trust dialog: `projects.setTrust {projectPath, trusted: true}`, then a
+    /// best-effort project refresh.
+    func trust(_ path: String) async throws {
+        _ = try await client.call("projects/setTrust", ["projectPath": .string(path), "trusted": true])
+        trustedNow.insert(path)
+        if let p = try? await client.call("projects/list") { setProjects(p) }
+    }
+
+    private func setProjects(_ p: JSONValue) {
+        var configs: [String: JSONValue] = [:]
+        projects = (p.array ?? []).compactMap { pair in
+            guard let path = pair[0]?.string else { return nil }
+            configs[path] = pair[1] ?? .null
+            let custom = pair[1]?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
+            return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+        }
+        projectConfigs = configs
+    }
+
+    /// Active sub-agents of a parent row (workspaceFiltering.ts isSidebarSubAgentRunning).
+    func activeSubAgentCount(_ parentId: String) -> Int {
+        workspaces.filter { w in
+            guard w.raw["parentWorkspaceId"]?.string == parentId else { return false }
+            let exec = w.raw["taskExecutionStatus"]?.string, task = w.raw["taskStatus"]?.string
+            return exec == "starting" || exec == "running" || task == "starting" || task == "running" || activity[w.id]?.streaming == true
+        }.count
+    }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
 
@@ -69,7 +126,7 @@ final class WorkspaceListStore {
             if ws.isEmpty { continue }
             out.append(WorkspaceSection(id: "project:" + p.path, title: p.name, projectPath: p.path, items: sortByRecency(ws, activity)))
         }
-        let scratch = unpinned.filter(\.isScratch)
+        let scratch = unpinned.filter { $0.isScratch && $0.parentWorkspaceId == nil }
         if !scratch.isEmpty { out.append(WorkspaceSection(id: "scratch", title: "Chats", projectPath: nil, items: sortByRecency(scratch, activity))) }
         return out
     }
@@ -132,12 +189,7 @@ final class WorkspaceListStore {
         let startSeq = metadataSeq
         let startActivitySeq = activitySeq
         do {
-            let p = try await client.call("projects/list")
-            projects = (p.array ?? []).compactMap { pair in
-                guard let path = pair[0]?.string else { return nil }
-                let custom = pair[1]?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
-                return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
-            }
+            setProjects(try await client.call("projects/list"))
             let w = try await client.call("workspace/list", [:])
             // A metadata snapshot since the request is newer than this list: keep it. Otherwise
             // replay the events that arrived meanwhile on top of the list, so a workspace created or
@@ -265,6 +317,7 @@ final class WorkspaceListStore {
         let gone = workspaces.map(\.id).filter { !ids.contains($0) }
         workspaces = new
         attention = attention.filter { ids.contains($0.key) }
+        scannedRecency = scannedRecency.filter { ids.contains($0.key) }
         for id in gone {
             stopWatch(id)
             tracker.forget(id)
@@ -272,17 +325,36 @@ final class WorkspaceListStore {
         gone.forEach(onRemoved)
     }
 
+    /// Workspaces the current attention pass has not replayed yet, for "Checking n more workspaces".
+    private(set) var scanPending = 0
+    /// A full pass finished since this store started: only then can the Inbox say nothing needs you.
+    private(set) var scanComplete = false
+    /// The activity `recency` (ms, -1 when none) each workspace had when its replay finished: an
+    /// unchanged workspace is not replayed again (docs/03 §2).
+    private var scannedRecency: [String: Double] = [:]
+
+    private func recencyKey(_ id: String) -> Double {
+        activity[id]?.recency.map { $0.timeIntervalSince1970 * 1000 } ?? -1
+    }
+
     func scanAttention() async {
         // Side chats are ephemeral and hidden like in Search: opening one from the Inbox would
-        // skip the discard-on-leave lifecycle the desktop gives them.
-        let ordered = workspaces.filter { !$0.isSideChat }.sorted { (activity[$0.id]?.recency ?? .distantPast) > (activity[$1.id]?.recency ?? .distantPast) }
+        // skip the discard-on-leave lifecycle the desktop gives them. Sub-agent rows are hidden
+        // too; a turn that ends in one is still scanned live.
+        let ordered = visibleWorkspaces
+            .filter { scannedRecency[$0.id] != recencyKey($0.id) }
+            .sorted { (activity[$0.id]?.recency ?? .distantPast) > (activity[$1.id]?.recency ?? .distantPast) }
+        scanPending = ordered.count
         await withTaskGroup(of: Void.self) { g in
             var next = ordered.makeIterator()
             for _ in 0..<4 { if let w = next.next() { g.addTask { await self.scan(w.id) } } }
             while await g.next() != nil {
+                scanPending = max(0, scanPending - 1)
                 if let w = next.next() { g.addTask { await self.scan(w.id) } }
             }
         }
+        scanPending = 0
+        scanComplete = true
     }
 
     /// Replays a chat once to read what it waits for. A `live` scan follows a turn end this
@@ -290,6 +362,7 @@ final class WorkspaceListStore {
     func scan(_ id: String, live: Bool = false, compaction: Bool = false) async {
         // Only workspaces this server lists: a chat of the previous server can still ask on its way out.
         guard let w = workspace(id), !w.isSideChat else { attention[id] = nil; return }
+        let key = recencyKey(id)
         let store = ChatStore(workspaceId: id, client: client)
         do {
             for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]]) {
@@ -302,7 +375,18 @@ final class WorkspaceListStore {
         var now = Self.observation(store)
         now.wasCompaction = now.wasCompaction || compaction
         attention[id] = now.attention
+        scannedRecency[id] = key
         if live { alert(id, now, turnEnded: true) } else { tracker.snapshot(id, now.attention) }
+        if case .planReady? = now.attention { await loadPlanSummary(id) } else { planSummaries[id] = nil }
+    }
+
+    /// The plan file's heading and step count, for the Inbox's "Plan ready · n steps" row.
+    private(set) var planSummaries: [String: PlanSummary] = [:]
+
+    private func loadPlanSummary(_ id: String) async {
+        guard let r = try? await client.call("workspace/getPlanContent", ["workspaceId": .string(id)]),
+              let content = r["data"]?["content"]?.string ?? r["content"]?.string else { return }
+        planSummaries[id] = PlanSummary(content)
     }
 
     /// What a replayed chat waits for. An approval blocks a turn that is still streaming, so it
@@ -392,6 +476,27 @@ final class WorkspaceListStore {
     /// chat resolves it (the next scan decides).
     func clearAttention(_ id: String) {
         if case .error? = attention[id] { attention[id] = nil }
+    }
+
+    /// The Inbox's three sections, newest first, over the visible rows (docs/03 §2).
+    struct InboxSections {
+        var waiting: [Workspace] = []
+        var stopped: [Workspace] = []
+        var finished: [Workspace] = []
+        var isEmpty: Bool { waiting.isEmpty && stopped.isEmpty && finished.isEmpty }
+    }
+
+    var inbox: InboxSections {
+        var out = InboxSections()
+        for w in Self.sortByRecency(visibleWorkspaces, activity) {
+            switch attention[w.id] {
+            case .error?: out.stopped.append(w)
+            case let a? where a.isWaiting: out.waiting.append(w)
+            default:
+                if activity[w.id]?.streaming != true, isUnread(w.id) { out.finished.append(w) }
+            }
+        }
+        return out
     }
 
     // MARK: - Read state

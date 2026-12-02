@@ -1,67 +1,83 @@
 import SwiftUI
+import UIKit
 
-/// The web's "Workspace actions" rows (WorkspaceActionsMenuContent.tsx), with its labels.
+/// Every workspace action, defined once: swipe actions, the row context menu, the chat "..."
+/// menu and workspace info draw their labels, symbols, order and roles from here.
 enum WorkspaceAction: Hashable {
-    case togglePinned, editTitle, generateTitle, markUnread, markRead, fork, archive
+    case togglePinned, rename, generateTitle, fork, markUnread, markRead, copyName, archive, delete
 
-    func label(pinned: Bool) -> String {
+    func label(_ w: Workspace) -> String {
         switch self {
-        case .togglePinned: pinned ? "Unpin workspace" : "Pin workspace"
-        case .editTitle: "Edit workspace title"
-        case .generateTitle: "Generate new title"
-        case .markUnread: "Mark unread"
+        case .togglePinned: w.isPinned ? "Unpin" : "Pin"
+        case .rename: "Rename"
+        case .generateTitle: "Generate New Title"
+        case .fork: "Fork"
+        case .markUnread: "Mark Unread"
         // The web marks a chat read only by opening it; a swipe needs the inverse action too.
-        case .markRead: "Mark read"
-        case .fork: "Fork workspace"
-        case .archive: "Archive workspace"
+        case .markRead: "Mark Read"
+        case .copyName: "Copy Name"
+        case .archive: "Archive"
+        case .delete: "Delete"
         }
     }
 
-    func icon(pinned: Bool) -> String {
+    func icon(_ w: Workspace) -> String {
         switch self {
-        case .togglePinned: pinned ? "pin.slash" : "pin"
-        case .editTitle: "pencil"
+        case .togglePinned: w.isPinned ? "pin.slash" : "pin"
+        case .rename: "pencil"
         case .generateTitle: "sparkles"
-        case .markUnread: "eye.slash"
-        case .markRead: "eye"
         case .fork: "arrow.triangle.branch"
+        case .markUnread: "envelope.badge"
+        case .markRead: "envelope.open"
+        case .copyName: "doc.on.doc"
         case .archive: "archivebox"
+        case .delete: "trash"
         }
     }
 
-    /// workspaceActionItems.ts getWorkspaceActionGroups, sidebar surface: Pin, Title, the row's
-    /// read state, Lifecycle. Scratch chats have no repository, so no Fork.
-    static func sidebarGroups(_ w: Workspace, unread: Bool, selected: Bool) -> [[WorkspaceAction]] {
+    var role: ButtonRole? { self == .archive || self == .delete ? .destructive : nil }
+
+    enum Surface { case list, chat }
+
+    /// workspaceActionItems.ts order: Pin and title; Fork, read state, copy; lifecycle. `unread` is
+    /// nil where the read state does not apply (the open chat, the selected sidebar row).
+    /// Scratch chats have no repository, so no Fork; sub-agents cannot be pinned.
+    static func groups(_ w: Workspace, unread: Bool?) -> [[WorkspaceAction]] {
         [
-            w.isPinnable ? [.togglePinned] : [],
-            [.editTitle, .generateTitle],
-            selected ? [] : [unread ? .markRead : .markUnread],
-            (w.isScratch ? [] : [.fork]) + [.archive],
-        ].filter { !$0.isEmpty }
+            (w.isPinnable ? [.togglePinned] : []) + [.rename, .generateTitle],
+            (w.isScratch ? [] : [.fork]) + (unread.map { $0 ? [.markRead] : [.markUnread] } ?? []) + [.copyName],
+            [.archive, .delete],
+        ]
     }
 
-    /// The top bar surface: Title, Pin, Lifecycle (no read state: the chat is open).
-    static func topBarGroups(_ w: Workspace) -> [[WorkspaceAction]] {
-        [
-            [.editTitle, .generateTitle],
-            w.isPinnable ? [.togglePinned] : [],
-            (w.isScratch ? [] : [.fork]) + [.archive],
-        ].filter { !$0.isEmpty }
+    static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
+        groups(w, unread: surface == .list ? unread : nil)
     }
+
+    /// The chat's "..." menu (kept for the chat screen's existing call).
+    static func topBarGroups(_ w: Workspace) -> [[WorkspaceAction]] { groups(w, unread: nil) }
 }
 
 /// Dialogs the actions open, presented once at the root so every screen shares them.
 enum WorkspaceDialog: Identifiable {
     case rename(Workspace)
-    /// The server held an archive back because it would delete untracked files.
-    case lossyArchive(Workspace, JSONValue)
-    case failure(String)
+    /// useArchiveWorkspaceConfirmation: untracked files the archive would delete, a live stream, or both.
+    case archive(Workspace, lossy: JSONValue?, streaming: Bool)
+    case delete(Workspace)
+    /// ForceDeleteModal: the plain removal failed.
+    case forceDelete(Workspace, WorkspaceActions.RemoveResult)
+    /// confirmAndRemoveWorkspace: records whose commands may still run.
+    case unknownProcesses(Workspace, WorkspaceActions.RemoveOptions, [WorkspaceActions.RemoveResult.Process], forced: Bool)
+    case notice(title: String, message: String)
 
     var id: String {
         switch self {
         case .rename(let w): "rename-\(w.id)"
-        case .lossyArchive(let w, _): "lossy-\(w.id)"
-        case .failure(let m): "failure-\(m)"
+        case .archive(let w, _, _): "archive-\(w.id)"
+        case .delete(let w): "delete-\(w.id)"
+        case .forceDelete(let w, _): "force-\(w.id)"
+        case .unknownProcesses(let w, _, _, let forced): "unknown-\(w.id)-\(forced)"
+        case .notice(let t, let m): "notice-\(t)-\(m)"
         }
     }
 }
@@ -70,26 +86,81 @@ extension AppModel {
     func perform(_ action: WorkspaceAction, on w: Workspace) {
         guard let list else { return }
         switch action {
-        case .editTitle: workspaceDialog = .rename(w)
+        case .rename: workspaceDialog = .rename(w)
         case .markUnread: list.markUnread(w.id)
         case .markRead: list.markRead(w.id)
+        case .copyName: UIPasteboard.general.string = w.displayName
         case .togglePinned: run { try await list.setPinned(w.id, !w.isPinned) }
         case .generateTitle: run { try await list.regenerateTitle(w.id) }
         case .fork: run { try await self.forkAndOpen(w.id) }
-        case .archive: Task { await archive(w) }
+        case .archive: Task { await requestArchive(w) }
+        case .delete: workspaceDialog = .delete(w)
         }
     }
 
-    func archive(_ w: Workspace, acknowledging confirmation: JSONValue? = nil) async {
-        guard let list else { return }
+    /// useArchiveWorkspaceConfirmation.requestArchive: preflight, then archive at once or ask first.
+    func requestArchive(_ w: Workspace) async {
+        guard let list, !list.archiving.contains(w.id) else { return }
+        let streaming = list.activity[w.id]?.streaming == true
         do {
-            switch try await list.actions.archive(w.id, acknowledging: confirmation) {
-            case .needsConfirmation(let data): workspaceDialog = .lossyArchive(w, data)
-            case .archived: await list.refresh()
+            let preflight = try await list.actions.preflightArchive(w.id)
+            if case .lossy(let data) = preflight {
+                workspaceDialog = .archive(w, lossy: data, streaming: streaming)
+            } else if streaming {
+                workspaceDialog = .archive(w, lossy: nil, streaming: true)
+            } else {
+                await performArchive(w)
             }
         } catch {
-            workspaceDialog = .failure(error.localizedDescription)
+            workspaceDialog = .notice(title: "Couldn't archive", message: error.localizedDescription)
         }
+    }
+
+    /// performArchive: archive with the acknowledged paths; a new set of untracked files reopens
+    /// the confirmation.
+    func performArchive(_ w: Workspace, acknowledging confirmation: JSONValue? = nil) async {
+        guard let list else { return }
+        list.archiving.insert(w.id)
+        defer { list.archiving.remove(w.id) }
+        do {
+            switch try await list.actions.archive(w.id, acknowledging: confirmation) {
+            case .needsConfirmation(let data):
+                workspaceDialog = .archive(w, lossy: data, streaming: confirmation == nil && list.activity[w.id]?.streaming == true)
+            case .archived:
+                await list.refresh()
+            }
+        } catch {
+            if case .lossy(let data)? = try? await list.actions.preflightArchive(w.id), data != confirmation {
+                workspaceDialog = .archive(w, lossy: data, streaming: list.activity[w.id]?.streaming == true)
+            } else {
+                workspaceDialog = .notice(title: "Couldn't archive", message: error.localizedDescription)
+            }
+        }
+    }
+
+    /// ArchivedWorkspaces.handleDelete: a plain `workspace.remove`, then the force dialog with
+    /// what the server reported.
+    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init()) async {
+        guard let list else { return }
+        do {
+            let r = try await list.actions.remove(w.id, options)
+            if r.success {
+                if !r.warnings.isEmpty { workspaceDialog = .notice(title: "Deleted with leftovers", message: r.warnings.joined(separator: "\n")) }
+                await list.refresh()
+            } else if options.acknowledgedUnknownProcessRecords == nil, !r.unknownProcesses.isEmpty {
+                workspaceDialog = .unknownProcesses(w, options, r.unknownProcesses, forced: options.force)
+            } else if !options.force {
+                workspaceDialog = .forceDelete(w, r)
+            } else {
+                workspaceDialog = .notice(title: "Couldn't delete", message: r.error ?? "Failed to remove workspace")
+            }
+        } catch {
+            workspaceDialog = .notice(title: "Couldn't delete", message: error.localizedDescription)
+        }
+    }
+
+    func forceDelete(_ w: Workspace, _ r: WorkspaceActions.RemoveResult) async {
+        await delete(w, .init(force: true, acknowledgedDescendantIds: r.descendants.isEmpty ? nil : r.descendants.map(\.workspaceId)))
     }
 
     func rename(_ w: Workspace, to title: String) {
@@ -99,7 +170,7 @@ extension AppModel {
 
     private func run(_ op: @escaping () async throws -> Void) {
         Task {
-            do { try await op() } catch { workspaceDialog = .failure(error.localizedDescription) }
+            do { try await op() } catch { workspaceDialog = .notice(title: "Something went wrong", message: error.localizedDescription) }
         }
     }
 }
@@ -110,67 +181,160 @@ struct WorkspaceActionItems: View {
     let workspace: Workspace
     let groups: [[WorkspaceAction]]
 
+    init(workspace: Workspace, groups: [[WorkspaceAction]]) {
+        self.workspace = workspace
+        self.groups = groups
+    }
+
+    /// The menu for one surface: `.chat` for the open chat, `.list` with the row's unread state.
+    init(workspace: Workspace, surface: WorkspaceAction.Surface, unread: Bool = false) {
+        self.init(workspace: workspace, groups: WorkspaceAction.groups(workspace, surface: surface, unread: unread))
+    }
+
     var body: some View {
         ForEach(Array(groups.enumerated()), id: \.offset) { i, group in
             if i > 0 { Divider() }
             ForEach(group, id: \.self) { action in
-                Button(role: action == .archive ? .destructive : nil) {
-                    model.perform(action, on: workspace)
-                } label: {
-                    Label(action.label(pinned: workspace.isPinned), systemImage: action.icon(pinned: workspace.isPinned))
-                }
-                .disabled(action == .generateTitle && model.list?.generatingTitle.contains(workspace.id) == true)
+                WorkspaceActionButton(action: action, workspace: workspace)
             }
         }
     }
 }
 
-/// Rename alert, lossy archive confirmation and action failures.
+/// One action as a button: the same label, symbol and role on every surface.
+struct WorkspaceActionButton: View {
+    @Environment(AppModel.self) private var model
+    let action: WorkspaceAction
+    let workspace: Workspace
+
+    var body: some View {
+        Button(role: action.role) {
+            model.perform(action, on: workspace)
+        } label: {
+            Label(action.label(workspace), systemImage: action.icon(workspace))
+        }
+        .disabled(disabled)
+    }
+
+    private var disabled: Bool {
+        switch action {
+        case .generateTitle: model.list?.generatingTitle.contains(workspace.id) == true
+        case .archive: model.list?.archiving.contains(workspace.id) == true
+        default: false
+        }
+    }
+}
+
+extension View {
+    /// The list row's swipes: Archive (full swipe) and Pin trailing, the read state leading.
+    func workspaceSwipeActions(_ w: Workspace, unread: Bool?) -> some View {
+        self
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                WorkspaceActionButton(action: .archive, workspace: w).tint(XumColor.destructive)
+                if w.isPinnable { WorkspaceActionButton(action: .togglePinned, workspace: w).tint(XumColor.warning) }
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if let unread { WorkspaceActionButton(action: unread ? .markRead : .markUnread, workspace: w).tint(XumColor.contentLink) }
+            }
+    }
+}
+
+/// Rename, archive and delete confirmations and action failures.
 struct WorkspaceDialogs: ViewModifier {
     @Environment(AppModel.self) private var model
     @State private var title = ""
 
     func body(content: Content) -> some View {
         content
-            .alert("Edit workspace title", isPresented: binding(\.isRename), presenting: renaming) { w in
+            .alert("Rename", isPresented: binding { if case .rename = $0 { true } else { false } }, presenting: renaming) { w in
                 TextField("Title", text: $title)
                 Button("Cancel", role: .cancel) {}
                 Button("Save") { model.rename(w, to: title) }
             }
-            .confirmationDialog(lossyTitle, isPresented: binding(\.isLossy), titleVisibility: .visible, presenting: lossy) { pending in
-                Button("Archive and Lose Files", role: .destructive) {
-                    Task { await model.archive(pending.0, acknowledging: pending.1) }
+            .confirmationDialog(archiveText?.title ?? "", isPresented: binding { if case .archive = $0 { true } else { false } },
+                                titleVisibility: .visible, presenting: archiving) { pending in
+                Button(archiveText?.confirmLabel ?? "Archive", role: .destructive) {
+                    Task { await model.performArchive(pending.0, acknowledging: pending.1) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text(archiveText?.message ?? "")
+            }
+            .confirmationDialog(deleting.map { "Delete \($0.displayName)?" } ?? "", isPresented: binding { if case .delete = $0 { true } else { false } },
+                                titleVisibility: .visible, presenting: deleting) { w in
+                Button("Delete", role: .destructive) { Task { await model.delete(w) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This permanently removes the workspace, its chat history and its local branch.")
+            }
+            .alert(forceTitle, isPresented: binding { if case .forceDelete = $0 { true } else { false } }, presenting: forcing) { pending in
+                if pending.1.descendants.contains(where: \.active) {
+                    Button("Close", role: .cancel) {}
+                } else {
+                    Button(pending.1.descendants.isEmpty ? "Force Delete" : "Delete Workspace and Descendants", role: .destructive) {
+                        Task { await model.forceDelete(pending.0, pending.1) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                }
+            } message: { pending in
+                Text(Self.forceMessage(pending.1))
+            }
+            .alert("Remove workspace with unknown process activity?", isPresented: binding { if case .unknownProcesses = $0 { true } else { false } },
+                   presenting: unknown) { pending in
+                Button("Accept risk and remove workspace", role: .destructive) {
+                    var o = pending.1
+                    o.acknowledgedUnknownProcessRecords = pending.2.map(\.recordPath)
+                    Task { await model.delete(pending.0, o) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { pending in
-                Text(Self.lossyMessage(pending.1))
+                Text("Xum cannot verify whether these background commands stopped.\n\n"
+                     + pending.2.map { "\($0.recordPath): \($0.reason)" }.joined(separator: "\n")
+                     + "\n\nCommands can still run. Deleting this workspace can lose data.")
             }
-            .alert("Something went wrong", isPresented: binding(\.isFailure), presenting: failure) { _ in
+            .alert(notice?.0 ?? "", isPresented: binding { if case .notice = $0 { true } else { false } }, presenting: notice) { _ in
                 Button("OK", role: .cancel) {}
-            } message: { Text($0) }
+            } message: { Text($0.1) }
             .onChange(of: renaming?.id, initial: true) { title = renaming?.displayName ?? "" }
     }
 
     private var renaming: Workspace? { if case .rename(let w)? = model.workspaceDialog { w } else { nil } }
-    private var lossy: (Workspace, JSONValue)? { if case .lossyArchive(let w, let c)? = model.workspaceDialog { (w, c) } else { nil } }
-    private var failure: String? { if case .failure(let m)? = model.workspaceDialog { m } else { nil } }
-    private var lossyTitle: String { "Archive \(lossy?.0.displayName ?? "workspace")?" }
+    private var archiving: (Workspace, JSONValue?)? { if case .archive(let w, let l, _)? = model.workspaceDialog { (w, l) } else { nil } }
+    private var archiveText: ArchiveConfirmText? {
+        guard case .archive(let w, let l, let s)? = model.workspaceDialog else { return nil }
+        return ArchiveConfirmText(displayTitle: w.displayName, lossy: l, isStreaming: s)
+    }
+    private var deleting: Workspace? { if case .delete(let w)? = model.workspaceDialog { w } else { nil } }
+    private var forcing: (Workspace, WorkspaceActions.RemoveResult)? { if case .forceDelete(let w, let r)? = model.workspaceDialog { (w, r) } else { nil } }
+    private var unknown: (Workspace, WorkspaceActions.RemoveOptions, [WorkspaceActions.RemoveResult.Process])? {
+        if case .unknownProcesses(let w, let o, let p, _)? = model.workspaceDialog { (w, o, p) } else { nil }
+    }
+    private var notice: (String, String)? { if case .notice(let t, let m)? = model.workspaceDialog { (t, m) } else { nil } }
 
-    private func binding(_ kind: KeyPath<WorkspaceDialog, Bool>) -> Binding<Bool> {
-        Binding(get: { model.workspaceDialog?[keyPath: kind] == true }, set: { if !$0 { model.workspaceDialog = nil } })
+    private var forceTitle: String {
+        guard let r = forcing?.1 else { return "" }
+        if r.descendants.contains(where: \.active) { return "Cannot Delete Workspace" }
+        return r.descendants.isEmpty ? "Force Delete Workspace?" : "Delete Workspace and Descendants?"
     }
 
-    static func lossyMessage(_ c: JSONValue) -> String {
-        let paths = (c["paths"]?.array ?? []).compactMap(\.string)
-            + (c["subagents"]?.array ?? []).flatMap { ($0["paths"]?.array ?? []).compactMap(\.string) }
-        let shown = paths.prefix(5).joined(separator: "\n")
-        let more = paths.count > 5 ? "\nand \(paths.count - 5) more" : ""
-        return "Archiving deletes \(paths.count) untracked \(paths.count == 1 ? "file" : "files") that git does not keep:\n\(shown)\(more)"
+    /// ForceDeleteModal's body: the error, the descendants, then what force deletion loses.
+    static func forceMessage(_ r: WorkspaceActions.RemoveResult) -> String {
+        var parts = [r.error ?? "The workspace could not be removed normally."]
+        if !r.descendants.isEmpty {
+            parts.append("Deletion includes these descendants, deepest-first:\n"
+                         + r.descendants.map { "\($0.title) (\($0.active ? "Active" : "Inactive"))" }.joined(separator: "\n"))
+        }
+        if r.descendants.contains(where: \.active) {
+            parts.append("Stop the active descendants before deleting this workspace.")
+        } else if !r.descendants.isEmpty {
+            parts.append("Deletion permanently removes this workspace and the listed descendants, including their histories and local branches. Uncommitted work can be lost.")
+        } else {
+            parts.append("Force deletion permanently removes this workspace and its local branch. Uncommitted work and other data can be lost.")
+        }
+        return parts.joined(separator: "\n\n")
     }
-}
 
-private extension WorkspaceDialog {
-    var isRename: Bool { if case .rename = self { true } else { false } }
-    var isLossy: Bool { if case .lossyArchive = self { true } else { false } }
-    var isFailure: Bool { if case .failure = self { true } else { false } }
+    private func binding(_ matches: @escaping (WorkspaceDialog) -> Bool) -> Binding<Bool> {
+        Binding(get: { model.workspaceDialog.map(matches) == true }, set: { if !$0 { model.workspaceDialog = nil } })
+    }
 }

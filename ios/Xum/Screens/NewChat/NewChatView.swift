@@ -1,424 +1,323 @@
 import SwiftUI
 
-/// New chat sheet (docs/03 §12, `NewA.dc.html`): project switcher, START FROM group, runtime and
-/// trunk chips, and a small local composer (the chat composer lives in Chat/, another agent's area).
+/// New chat sheet (W2): Start from, Project, Where it runs or the fork source, and the chat
+/// composer at the foot. Requests follow the web creation flow (useCreationWorkspace.ts).
 struct NewChatView: View {
     var projectPath: String?
 
     @Environment(AppModel.self) private var model
-    @State private var selectedProject: Project?
     @State private var startFrom: StartFrom = .workspace
-    @State private var runtime: RuntimeKind = .worktree
-    @State private var trunk = "main"
-    @State private var branches: [String] = ["main"]
-    /// The project whose branch discovery finished (or failed): until it is the selected one, the
-    /// trunk can still be the placeholder or the previous project's.
-    @State private var branchesProject: String?
+    @State private var selectedPath: String?
+    @State private var choice: IsolationChoice = .default
+    @State private var trunk: String?
+    @State private var branches: Branches = .loading
+    /// `projects.runtimeAvailability` of the selected project, nil until it answers.
+    @State private var availability: JSONValue?
+    @State private var forkSourceId: String?
     @State private var message = ""
-    @State private var agentId = "exec"
+    @State private var agentId = ""
     /// The user's pick; until then the sheet follows the current server's default, which can
     /// change after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var thinking: ThinkingLevel = .medium
     @State private var sending = false
     @State private var error: String?
+    @State private var trustPrompt: Project?
 
-    enum StartFrom: Hashable { case workspace, scratch, fork }
+    enum StartFrom: String, CaseIterable, Hashable {
+        case workspace, scratch, fork
+        var label: String {
+            switch self {
+            case .workspace: "Workspace"
+            case .scratch: "Scratch"
+            case .fork: "Fork"
+            }
+        }
+    }
+
+    enum Branches: Equatable {
+        case loading
+        /// `path` is the project the list belongs to.
+        case loaded(path: String, names: [String])
+        case failed(path: String)
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        projectSwitcher
-                        startFromGroup
+            Form {
+                Section {
+                    Picker("Start from", selection: $startFrom) {
+                        ForEach(StartFrom.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                } footer: {
+                    Text("A workspace gets its own branch and checkout. Scratch has no project. Fork copies a chat onto a new branch.")
                 }
-                .scrollEdgeEffectStyle(.soft, for: .bottom)
-                VStack(spacing: 8) {
-                    if let error {
-                        Text(error)
-                            .textStyle(.caption)
-                            .foregroundStyle(XumColor.destructive)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
+                if startFrom != .scratch { projectSection }
+                if startFrom == .workspace { whereSection }
+                if let error {
+                    Section {
+                        Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
                     }
-                    setupChips
-                    composer
                 }
+            }
+            .scrollContentBackground(.hidden)
+            .background(XumColor.surfacePrimary.ignoresSafeArea())
+            .safeAreaBar(edge: .bottom) {
+                Composer(
+                    text: $message, agent: $agentId, modelId: modelBinding, thinking: $thinking,
+                    placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
+                    ready: ready, onSend: { Task { await send() } }, onStop: {}
+                )
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
-            .background(XumColor.surfacePrimary.ignoresSafeArea())
             .navigationTitle("New Chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        model.sheet = nil
-                    } label: {
-                        Image(systemName: "xmark").foregroundStyle(XumColor.contentPrimary)
-                    }
-                    .accessibilityLabel("Close")
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { model.sheet = nil } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Cancel")
                 }
+            }
+            .confirmationDialog(trustPrompt.map { "Trust \($0.name) on this server?" } ?? "", isPresented: trustBinding,
+                                titleVisibility: .visible, presenting: trustPrompt) { project in
+                Button("Trust and Create") { Task { await trustAndCreate(project) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Creating a workspace will execute repository scripts. Only trust projects from sources you trust.")
             }
         }
         .presentationDetents([.large])
         .onAppear {
             if agentId.isEmpty { agentId = model.defaultAgent }
             thinking = model.defaultThinking
-            if selectedProject == nil {
-                let projects = model.list?.projects ?? []
-                selectedProject = projects.first { $0.path == projectPath } ?? projects.first
+            if selectedPath == nil {
+                let projects = self.projects
+                select(projects.first { $0.path == projectPath }?.path ?? projects.first?.path)
             }
-            if let p = selectedProject { Task { await loadBranches(p.path) } }
         }
     }
 
-    // MARK: Project switcher
+    // MARK: Project and fork source
 
-    private var projectSwitcher: some View {
+    private var projects: [Project] { model.list?.creatableProjects ?? [] }
+    private var selectedProject: Project? { projects.first { $0.path == selectedPath } }
+
+    private var projectSection: some View {
+        Section {
+            Picker(selection: Binding(get: { selectedPath ?? "" }, set: { select($0) })) {
+                ForEach(projects) { Text($0.name).tag($0.path) }
+            } label: {
+                Label("Project", systemImage: "folder")
+            }
+            .pickerStyle(.menu)
+            if startFrom == .fork {
+                if forkSources.isEmpty {
+                    LabeledContent("Fork from", value: "No workspaces to fork")
+                } else {
+                    Picker(selection: Binding(get: { forkSource?.id ?? "" }, set: { forkSourceId = $0 })) {
+                        ForEach(forkSources) { Text($0.displayName).tag($0.id) }
+                    } label: {
+                        Label("Fork from", systemImage: "arrow.triangle.branch")
+                    }
+                    .pickerStyle(.menu)
+                }
+            }
+        }
+    }
+
+    /// The project's checkouts, newest first (scratch chats cannot be forked).
+    private var forkSources: [Workspace] {
+        guard let list = model.list, let path = selectedPath else { return [] }
+        let ws = list.visibleWorkspaces.filter { $0.projectPath == path && !$0.isScratch }
+        return WorkspaceListStore.sortByRecency(ws, list.activity)
+    }
+
+    private var forkSource: Workspace? { forkSources.first { $0.id == forkSourceId } ?? forkSources.first }
+
+    private func select(_ path: String?) {
+        guard let path, !path.isEmpty else { return }
+        selectedPath = path
+        forkSourceId = nil
+        availability = nil
+        choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path])
+        Task { await loadBranches(path) }
+        Task { await loadAvailability(path) }
+    }
+
+    // MARK: Where it runs
+
+    private var whereSection: some View {
+        Section {
+            optionMenu(title: "Run on", subtitle: choice.runOn.subtitle, value: choice.runOn.label) {
+                ForEach(RunOn.allCases, id: \.self) { r in
+                    let c = IsolationChoice(runOn: r, isolation: r == .coder ? .worktree : choice.isolation)
+                    optionButton(r.label, subtitle: c.disabledReason(availability: availability) ?? r.subtitle,
+                                 checked: r == choice.runOn, disabled: c.disabledReason(availability: availability) != nil) { choice = c }
+                }
+            }
+            optionMenu(title: "Isolation", subtitle: choice.isolation.subtitle, value: choice.isolation.label) {
+                ForEach(Isolation.allCases, id: \.self) { i in
+                    let c = IsolationChoice(runOn: choice.runOn, isolation: i)
+                    optionButton(i.label, subtitle: c.disabledReason(availability: availability) ?? i.subtitle,
+                                 checked: i == choice.isolation, disabled: c.disabledReason(availability: availability) != nil) { choice = c }
+                }
+            }
+            if choice.needsTrunk { branchRow }
+        } header: {
+            Text("Where it runs")
+        } footer: {
+            Text("Same choices as Xum on desktop. Pairs a project does not support stay visible and say why. The new branch is named for you.")
+        }
+    }
+
+    private func optionMenu<Items: View>(title: String, subtitle: String, value: String, @ViewBuilder items: () -> Items) -> some View {
         Menu {
-            ForEach(model.list?.projects ?? []) { p in
-                Button {
-                    selectedProject = p
-                    // Fork needs a source in the new project; fall back to a new workspace.
-                    if startFrom == .fork, mostRecentWorkspace == nil { startFrom = .workspace }
-                    Task { await loadBranches(p.path) }
-                } label: {
-                    if p.id == selectedProject?.id { Label(p.name, systemImage: "checkmark") } else { Text(p.name) }
-                }
-            }
+            items()
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(selectedProject?.name ?? "xum")
-                        .textStyle(.title)
-                        .foregroundStyle(XumColor.contentPrimary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(XumColor.contentSecondary)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundStyle(XumColor.contentPrimary)
+                    Text(subtitle).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 }
-                Text(projectCaption)
-                    .textStyle(.code)
-                    .lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(XumColor.contentSecondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 4)
-            .padding(.top, 4)
-            .contentShape(Rectangle())
-        }
-    }
-
-    /// `~/src/xum · devbox`: home dir abbreviated, then the server name.
-    private var projectCaption: String {
-        let path = selectedProject?.path ?? ""
-        // The path is on the server, so abbreviate its home directory, not the phone's.
-        let short = path.replacingOccurrences(of: #"^/(Users|home)/[^/]+"#, with: "~", options: .regularExpression)
-        var parts: [String] = []
-        if !short.isEmpty { parts.append(short) }
-        if let server = model.servers.current?.name, !server.isEmpty { parts.append(server) }
-        return parts.joined(separator: " · ")
-    }
-
-    // MARK: Start from
-
-    private var startFromGroup: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SectionLabel("Start from")
-                .padding(.leading, 4)
-                .padding(.top, 26)
-                .padding(.bottom, 8)
-            VStack(spacing: 0) {
-                startRow(kind: .workspace, icon: "folder") {
-                    HStack(spacing: 0) {
-                        Text("New workspace").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                    }
-                } trailing: {
-                    if startFrom == .workspace {
-                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-                    }
-                }
-                separator
-                startRow(kind: .scratch, icon: "message") {
-                    Text("Scratch chat, no checkout").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                } trailing: {
-                    if startFrom == .scratch {
-                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-                    }
-                }
-                separator
-                startRow(kind: mostRecentWorkspace == nil ? nil : .fork, icon: "arrow.triangle.branch") {
-                    HStack(spacing: 5) {
-                        Text("Fork").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                        if let name = mostRecentWorkspaceName {
-                            Text(name).textStyle(.codeTitle, size: 14.5).foregroundStyle(XumColor.contentPrimary)
-                                .lineLimit(1).truncationMode(.middle)
-                        }
-                    }
-                } trailing: {
-                    if startFrom == .fork {
-                        Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-                    }
-                }
-                separator
-                startRow(kind: nil, icon: "cpu") {
-                    HStack(spacing: 5) {
-                        Text("/orchestrate").textStyle(.codeTitle, size: 14.5).foregroundStyle(XumColor.contentPrimary)
-                        Text("across sub-agents").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                    }
-                } trailing: { EmptyView() }
-                .disabled(true)
-                .opacity(0.55)
-            }
-            .card()
-        }
-    }
-
-    private var separator: some View {
-        Rectangle().fill(XumColor.border).frame(height: 1).padding(.leading, 64)
-    }
-
-    private func startRow<Label: View, Trailing: View>(kind: StartFrom?, icon: String,
-                                                       @ViewBuilder label: () -> Label,
-                                                       @ViewBuilder trailing: () -> Trailing) -> some View {
-        Button {
-            if let kind { startFrom = kind }
-        } label: {
-            HStack(spacing: XumMetrics.space12) {
-                IconTile(systemImage: icon)
-                label()
                 Spacer(minLength: 8)
-                trailing()
+                Text(value).foregroundStyle(XumColor.contentSecondary)
+                Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: XumMetrics.rowMinHeight)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("\(title): \(value)")
     }
 
-    /// Newest checkout of the selected project, for the (disabled) Fork row.
-    private var mostRecentWorkspaceName: String? { mostRecentWorkspace?.displayName }
-
-    private var mostRecentWorkspace: Workspace? {
-        guard let list = model.list, let path = selectedProject?.path else { return nil }
-        return list.workspaces
-            .filter { $0.projectPath == path && !$0.isScratch && $0.parentWorkspaceId == nil }
-            .max { (list.activity[$0.id]?.recency ?? $0.createdAt ?? .distantPast) < (list.activity[$1.id]?.recency ?? $1.createdAt ?? .distantPast) }
-    }
-
-    // MARK: Setup chips
-
-    private var setupChips: some View {
-        HStack(spacing: 8) {
-            Menu {
-                ForEach([RuntimeKind.worktree, .local], id: \.self) { r in
-                    Button {
-                        runtime = r
-                    } label: {
-                        if r == runtime { Label(r.label, systemImage: "checkmark") } else { Text(r.label) }
-                    }
-                }
-            } label: {
-                Chip {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(XumColor.contentPrimary)
-                        Text(runtime.label).fixedSize()
-                        Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(XumColor.contentSecondary)
-                    }
-                }
-            }
-            Menu {
-                ForEach(branches, id: \.self) { b in
-                    Button {
-                        trunk = b
-                    } label: {
-                        if b == trunk { Label(b, systemImage: "checkmark") } else { Text(b) }
-                    }
-                }
-            } label: {
-                Chip {
-                    HStack(spacing: 6) {
-                        Text("from").foregroundStyle(XumColor.contentSecondary)
-                        Text(branches.contains(trunk) ? trunk : "default").font(.geistMono(14, weight: .medium))
-                        Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(XumColor.contentSecondary)
-                    }
-                }
-            }
-            .disabled(branches.isEmpty)
-            Chip {
-                HStack(spacing: 6) {
-                    Text("branch").foregroundStyle(XumColor.contentSecondary)
-                    Text("auto")
-                }
-            }
-            Spacer(minLength: 0)
+    private func optionButton(_ title: String, subtitle: String, checked: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
+            Text(subtitle)
         }
-        .padding(.horizontal, 4)
+        .disabled(disabled)
     }
 
-    // MARK: Composer
-
-    private var composer: some View {
-        VStack(spacing: 10) {
-            TextField("Describe the task", text: $message, axis: .vertical)
-                .textStyle(.body)
-                .foregroundStyle(XumColor.contentPrimary)
-                .lineLimit(2...6)
-                .padding(.horizontal, 2)
-            HStack(spacing: ComposerMetrics.spacing) {
-                agentChip
-                modelChip
-                thinkingChip
-                Spacer(minLength: 0)
-                sendButton
+    @ViewBuilder private var branchRow: some View {
+        if let names = branchNames, !names.isEmpty {
+            Picker("Branch from", selection: Binding(get: { trunk ?? names[0] }, set: { trunk = $0 })) {
+                ForEach(names, id: \.self) { Text($0).tag($0) }
             }
-        }
-        .padding(.init(top: 12, leading: 16, bottom: 8, trailing: 10))
-        .glassRect(26)
-    }
-
-    private var agentChip: some View {
-        Menu {
-            ForEach(["exec", "plan"], id: \.self) { id in
-                Button {
-                    agentId = id
-                } label: {
-                    if id == agentId { Label(AgentOption.label(id), systemImage: "checkmark") } else { Text(AgentOption.label(id)) }
-                }
+            .pickerStyle(.menu)
+        } else if branchNames != nil {
+            HStack {
+                Text("Branch from")
+                Spacer(minLength: 8)
+                Text("No branches found").foregroundStyle(XumColor.warning)
+                Button("Retry") { if let p = selectedPath { Task { await loadBranches(p) } } }
+                    .buttonStyle(.borderless)
             }
-        } label: {
-            Chip(selected: agentId != model.defaultAgent) {
-                HStack(spacing: 6) {
-                    StatusDot(color: AgentOption.color(agentId), size: 8)
-                    Text(AgentOption.label(agentId))
-                }
-            }
+        } else {
+            LabeledContent("Branch from") { ProgressView().controlSize(.small) }
         }
     }
 
-    private var modelChip: some View {
-        Menu {
-            ForEach(model.modelChoices, id: \.self) { id in
-                Button {
-                    pickedModel = id
-                } label: {
-                    if id == modelId { Label(ModelName.display(id), systemImage: "checkmark") } else { Text(ModelName.display(id)) }
-                }
-            }
-        } label: {
-            Chip {
-                HStack(spacing: 6) {
-                    Text(ModelName.display(modelId))
-                    Image(systemName: "chevron.down").font(.system(size: 11)).foregroundStyle(XumColor.contentSecondary)
-                }
-            }
-        }
-    }
+    // MARK: Send
 
-
-    private var thinkingChip: some View {
-        Menu {
-            ForEach(ThinkingLevel.allCases, id: \.self) { level in
-                Button {
-                    thinking = level
-                } label: {
-                    if level == thinking { Label(level.label, systemImage: "checkmark") } else { Text(level.label) }
-                }
-            }
-        } label: {
-            Chip {
-                HStack(spacing: 6) {
-                    EffortBars(fraction: EffortBars.fraction(of: thinking))
-                    Text(thinking.chip)
-                }
-            }
-        }
-    }
-
-    private var sendButton: some View {
-        HStack(spacing: ComposerMetrics.spacing) {
-            Image(systemName: "paperclip")
-                .composerRoundButton()
-                .opacity(0.5)
-                .accessibilityLabel("Attach")
-            Button {
-                Task { await send() }
-            } label: {
-                Image(systemName: "arrow.up")
-                    .composerRoundButton(prominent: true)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
-            .opacity(canSend ? 1 : 0.32)
-            .accessibilityLabel("Start")
-        }
-    }
-
-    private var canSend: Bool {
-        !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !sending && !busy
-            // The previous server's default, or a built-in picked from the fallback list, may not
-            // route here.
-            && model.modelsLoaded
-    }
-
-    /// A workspace start needs a project; scratch chats always work.
-    private var busy: Bool {
-        (startFrom == .workspace && (selectedProject == nil || branchesProject != selectedProject?.path))
-            || (startFrom == .fork && mostRecentWorkspace == nil)
+    private var modelBinding: Binding<String> {
+        Binding(get: { modelId }, set: { pickedModel = $0 })
     }
 
     private var modelId: String {
         pickedModel.flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
     }
 
-    // MARK: Actions
+    private var branchNames: [String]? {
+        if case .loaded(let path, let names) = branches, path == selectedPath { return names }
+        if case .failed(let path) = branches, path == selectedPath { return [] }
+        return nil
+    }
 
-    private func loadBranches(_ path: String) async {
-        guard let client = model.servers.currentClient else { return }
-        do {
-            let res = try await client.call("projects/listBranches", ["projectPath": .string(path)])
-            let loaded = (res["branches"]?.array ?? []).compactMap { b in b.string ?? b["name"]?.string }
-            // The user picked another project while this ran; its own load sets the branches.
-            guard selectedProject?.path == path else { return }
-            branchesProject = path
-            // No branches known: let the server use the project's default trunk.
-            guard !loaded.isEmpty else { branches = []; return }
-            branches = loaded
-            if let recommended = res["recommendedTrunk"]?.string, loaded.contains(recommended) {
-                trunk = recommended
-            } else if !loaded.contains(trunk) {
-                trunk = loaded.first { $0 == "main" } ?? loaded[0]
-            }
-        } catch {
-            // Unknown branches: send no trunk, so the server uses the project's default.
-            guard selectedProject?.path == path else { return }
-            branchesProject = path
-            branches = []
+    /// Everything but the text: the composer adds that. The previous server's default model, or
+    /// a built-in from the fallback list, may not route here until the catalog loads.
+    private var ready: Bool {
+        guard !sending, model.modelsLoaded else { return false }
+        switch startFrom {
+        case .scratch: return true
+        case .fork: return forkSource != nil
+        case .workspace:
+            guard selectedProject != nil, let names = branchNames else { return false }
+            return choice.phoneRuntime != nil && choice.disabledReason(availability: availability) == nil
+                && (!choice.needsTrunk || !names.isEmpty)
         }
     }
 
+    private func loadBranches(_ path: String) async {
+        guard let client = model.servers.currentClient else { return }
+        if case .loaded(let p, _) = branches, p != path { branches = .loading }
+        do {
+            let res = try await client.call("projects/listBranches", ["projectPath": .string(path)])
+            guard selectedPath == path else { return }
+            let names = Self.orderedBranches(res)
+            branches = .loaded(path: path, names: names)
+            if trunk == nil || !names.contains(trunk!) { trunk = names.first }
+        } catch {
+            guard selectedPath == path else { return }
+            branches = .failed(path: path)
+        }
+    }
+
+    /// `recommendedTrunk` first, then the rest in the server's order.
+    static func orderedBranches(_ res: JSONValue) -> [String] {
+        let names = (res["branches"]?.array ?? []).compactMap { $0.string ?? $0["name"]?.string }
+        guard let r = res["recommendedTrunk"]?.string, names.contains(r) else { return names }
+        return [r] + names.filter { $0 != r }
+    }
+
+    private func loadAvailability(_ path: String) async {
+        guard let client = model.servers.currentClient,
+              let res = try? await client.call("projects/runtimeAvailability", ["projectPath": .string(path)]),
+              selectedPath == path else { return }
+        availability = res
+        // An unavailable default falls back to a pair the server can run.
+        if choice.disabledReason(availability: res) != nil {
+            choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], availability: res)
+        }
+    }
+
+    private var trustBinding: Binding<Bool> {
+        Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } })
+    }
+
+    private func trustAndCreate(_ project: Project) async {
+        do {
+            try await model.list?.trust(project.path)
+        } catch {
+            self.error = "Failed to trust project. Please try again."
+            return
+        }
+        await send()
+    }
+
     private func send() async {
-        sending = true
         error = nil
+        // useCreationWorkspace: an untrusted project is confirmed before the create request.
+        if startFrom == .workspace, let p = selectedProject, model.list?.isTrusted(p.path) == false {
+            trustPrompt = p
+            return
+        }
+        sending = true
         defer { sending = false }
         let serverID = model.servers.currentID
         do {
             let id: String
-            if startFrom == .fork {
-                guard let source = mostRecentWorkspace else { return }
+            switch startFrom {
+            case .fork:
+                guard let source = forkSource else { return }
                 id = try await model.fork(source.id, message: message, model: modelId, agentId: agentId, thinking: thinking)
-            } else if startFrom == .scratch {
-                id = try await model.createScratch(projectPath: selectedProject?.path, message: message,
-                                                   model: modelId, agentId: agentId, thinking: thinking)
-            } else {
-                guard let project = selectedProject else { return }
+            case .scratch:
+                id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking)
+            case .workspace:
+                guard let project = selectedProject, let runtime = choice.phoneRuntime else { return }
                 id = try await model.createWorkspace(projectPath: project.path, runtime: runtime,
-                                                     trunk: branches.contains(trunk) ? trunk : nil,
+                                                     trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking)
             }
             message = ""
@@ -428,7 +327,11 @@ struct NewChatView: View {
             guard model.servers.currentID == serverID else { return }
             model.open(id)
         } catch {
-            self.error = error.localizedDescription
+            if startFrom == .workspace, let p = selectedProject, error.localizedDescription.contains("must be trusted") {
+                trustPrompt = p
+            } else {
+                self.error = error.localizedDescription
+            }
         }
     }
 }

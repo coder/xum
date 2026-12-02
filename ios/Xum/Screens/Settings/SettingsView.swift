@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Settings tab (docs/03 §15): server card, This iPhone (device settings) and On <server>
-/// (server settings, fetched live). Detail rows push simple lists.
+/// Settings tab (W4): one Servers row, This iPhone (device settings) and On <server> (server
+/// settings, fetched live). Detail rows push pages with loading, empty and error states.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("xum.appearance") private var appearance = Appearance.system.rawValue
@@ -16,20 +16,14 @@ struct SettingsView: View {
             serverSection
             deviceSection
             serverSettingsSection
-            Section {
-            } footer: {
-                Text("Xum for iOS · v\(Self.appVersion)")
-                    .textStyle(.meta)
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(sidebar ? 12 : 20)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(sidebar ? .large : .automatic)
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar { ListToolbar(newChat: sidebar) }
         // Agent discovery needs a project, which a just-switched server lists a moment later.
         .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
     }
@@ -74,19 +68,18 @@ struct SettingsView: View {
     private var serverSection: some View {
         Section {
             Button {
-                if let id = model.servers.currentID, model.servers.reachability[id] == .unauthorized {
-                    model.sheet = .signIn(serverID: id)
-                } else {
-                    model.sheet = .servers
-                }
+                model.sheet = .servers
             } label: {
-                HStack(spacing: XumMetrics.space12) {
-                    LetterTile(serverName, size: 44)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(serverName)
-                            .textStyle(.rowTitle)
-                            .foregroundStyle(XumColor.contentPrimary)
-                        reachabilityLine
+                HStack {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Servers").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                            Text(Self.serversSummary(saved: model.servers.servers.count, needSignIn: needSignInCount))
+                                .textStyle(.caption)
+                                .foregroundStyle(XumColor.contentSecondary)
+                        }
+                    } icon: {
+                        Image(systemName: "server.rack").foregroundStyle(XumColor.contentSecondary)
                     }
                     Spacer(minLength: 8)
                     Self.chevron
@@ -94,19 +87,17 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .surfaceListRow(minHeight: 68)
-            Button {
-                model.sheet = .servers
-            } label: {
-                HStack {
-                    Self.rowLabel(icon: "server.rack", title: "All Servers", value: "\(model.servers.servers.count)")
-                    Self.chevron
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .surfaceListRow(minHeight: Self.rowHeight)
+            .surfaceListRow(minHeight: 60)
         }
+    }
+
+    private var needSignInCount: Int {
+        model.servers.servers.filter { model.servers.reachability[$0.id] == .unauthorized }.count
+    }
+
+    /// "4 saved · 1 needs sign-in".
+    static func serversSummary(saved: Int, needSignIn: Int) -> String {
+        needSignIn > 0 ? "\(saved) saved · \(needSignIn) \(needSignIn == 1 ? "needs" : "need") sign-in" : "\(saved) saved"
     }
 
     private var serverName: String {
@@ -115,32 +106,6 @@ struct SettingsView: View {
 
     private var enabledAlerts: Set<AlertKind> {
         Set([alertFinished ? .finished : nil, alertNeedsYou ? .needsYou : nil, alertFailed ? .failed : nil].compactMap { $0 })
-    }
-
-    @ViewBuilder
-    private var reachabilityLine: some View {
-        let state = model.servers.currentID.flatMap { model.servers.reachability[$0] } ?? .unknown
-        HStack(spacing: 6) {
-            switch state {
-            case .online(let ms, let version):
-                StatusDot(color: XumColor.success)
-                Text("Connected · \(version) · \(ms) ms")
-            case .checking:
-                StatusDot(color: XumColor.contentSecondary)
-                Text("Checking…")
-            case .unauthorized:
-                StatusDot(color: XumColor.warning)
-                Text("Sign-in required · Tap to sign in")
-            case .offline:
-                StatusDot(color: XumColor.destructive)
-                Text("Offline")
-            case .unknown:
-                StatusDot(color: XumColor.contentSecondary)
-                Text("Not checked")
-            }
-        }
-        .textStyle(.meta)
-        .foregroundStyle(XumColor.contentSecondary)
     }
 
     // MARK: This iPhone
@@ -189,19 +154,20 @@ struct SettingsView: View {
                 Self.rowLabel(icon: "key", title: "Providers", value: stats.configuredProviders.map(String.init))
             }
             pageLink(.models) {
-                Self.rowLabel(icon: "square.stack.3d.up", title: "Models", value: ModelName.display(model.defaultModel))
+                Self.rowLabel(icon: "square.stack.3d.up", title: "Models", value: model.modelsLoaded ? ModelName.display(model.defaultModel) : nil)
             }
             pageLink(.mcp) {
                 Self.rowLabel(icon: "powerplug", title: "MCP Servers", value: stats.mcpCount.map(String.init))
-            }
-            pageLink(.secrets) {
-                Self.rowLabel(icon: "lock", title: "Secrets")
             }
             pageLink(.serverAccess) {
                 Self.rowLabel(icon: "checkmark.shield", title: "Server Access", value: stats.sessionCount.map { "\($0) sessions" })
             }
         } header: {
             SectionLabel("On \(serverName)").textCase(nil).padding(.horizontal, -16)
+        } footer: {
+            Text("Read from \(serverName). Secrets and provider keys are managed in Xum on the computer. Xum for iOS v\(Self.appVersion).")
+                .textStyle(.caption)
+                .foregroundStyle(XumColor.contentSecondary)
         }
     }
 
@@ -288,7 +254,7 @@ private struct ServerStats {
 
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
 enum SettingsPage: Hashable {
-    case agents, providers, models, mcp, secrets, serverAccess, notifications
+    case agents, providers, models, mcp, serverAccess, notifications
 
     @ViewBuilder var view: some View {
         switch self {
@@ -296,7 +262,6 @@ enum SettingsPage: Hashable {
         case .providers: ProviderListDetail()
         case .models: ModelListDetail()
         case .mcp: MCPListDetail()
-        case .secrets: SecretsDetail()
         case .serverAccess: ServerAccessDetail()
         case .notifications: NotificationSettingsView()
         }

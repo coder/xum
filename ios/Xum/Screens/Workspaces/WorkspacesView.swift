@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Workspaces tab root: Pinned, one section per project (plus `Chats` for scratch chats), a filter
-/// and New chat capsule, the web's row actions as swipes and a context menu, pull to refresh.
+/// Workspaces tab root (W1): Pinned, one section per project and `Chats` last, a pinned filter
+/// under the large title, the shared row actions, an Archived row at the foot, pull to refresh.
 struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
@@ -11,44 +11,7 @@ struct WorkspacesView: View {
         Group {
             if let list = model.list {
                 if list.loaded {
-                    Group {
-                        if list.sections.isEmpty { emptyView } else { listView(list) }
-                    }
-                    // A later refresh or archive failure keeps the loaded rows and says so.
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        if let server = unauthorizedServer {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "key")
-                                    .foregroundStyle(XumColor.warning)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("\(server.name) needs you to sign in again.")
-                                        .textStyle(.rowTitle)
-                                        .foregroundStyle(XumColor.contentPrimary)
-                                    Button("Sign In") { model.sheet = .signIn(serverID: server.id) }
-                                        .buttonStyle(.plain)
-                                        .textStyle(.callout)
-                                        .foregroundStyle(XumColor.contentLink)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(12)
-                            .card(stroke: XumColor.borderWarning)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(XumColor.surfacePrimary)
-                        } else if let err = list.error {
-                            ErrorAlertBox(message: err) {
-                                Button("Retry") { Task { await list.refresh() } }
-                                    .buttonStyle(.plain)
-                                    .textStyle(.callout)
-                                    .foregroundStyle(XumColor.contentLink)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(XumColor.surfacePrimary)
-                        }
-                    }
+                    if list.sections.isEmpty { emptyView } else { listView(list) }
                 } else if let server = unauthorizedServer {
                     EmptyStateView(
                         "Sign in to \(server.name)",
@@ -72,41 +35,13 @@ struct WorkspacesView: View {
         }
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
-        .navigationBarTitleDisplayMode(sidebar ? .large : .automatic)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) { ServerMenuButton() }
-            ToolbarItemGroup(placement: .topBarTrailing) { trailingCapsule.foregroundStyle(XumColor.contentPrimary) }
-        }
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar { ListToolbar() }
     }
 
     /// The current server answered 401: its token or session is missing or no longer valid.
     private var unauthorizedServer: ServerRecord? {
         model.servers.current.flatMap { model.servers.reachability[$0.id] == .unauthorized ? $0 : nil }
-    }
-
-    private var trailingCapsule: some View {
-        Group {
-            Menu {
-                ForEach(WorkspaceFilter.allCases, id: \.self) { f in
-                    Button {
-                        filter = f
-                    } label: {
-                        if f == filter { Label(f.label, systemImage: "checkmark") } else { Text(f.label) }
-                    }
-                }
-                Divider()
-                Button { model.sheet = .archived } label: { Label("Archived Workspaces", systemImage: "archivebox") }
-            } label: {
-                Image(systemName: "line.3.horizontal.decrease")
-            }
-            .accessibilityLabel("Filter workspaces")
-            Button {
-                model.sheet = .newChat(projectPath: nil)
-            } label: {
-                Image(systemName: "plus")
-            }
-            .accessibilityLabel("New chat")
-        }
     }
 
     private var emptyView: some View {
@@ -116,77 +51,121 @@ struct WorkspacesView: View {
         }
     }
 
-    @ViewBuilder private func listView(_ list: WorkspaceListStore) -> some View {
-        if sidebar { listBody(list).listStyle(.plain) } else { listBody(list).listStyle(.insetGrouped) }
+    /// Cards above the rows: sign-in needed, a failed refresh, and the Offline card.
+    @ViewBuilder private func statusBanner(_ list: WorkspaceListStore) -> some View {
+        if let server = unauthorizedServer {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "key")
+                    .foregroundStyle(XumColor.warning)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(server.name) needs you to sign in again.")
+                        .textStyle(.rowTitle)
+                        .foregroundStyle(XumColor.contentPrimary)
+                    Button("Sign In") { model.sheet = .signIn(serverID: server.id) }
+                        .buttonStyle(.plain)
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentLink)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .card(stroke: XumColor.borderWarning)
+        } else if let err = list.error {
+            ErrorAlertBox(message: err) {
+                Button("Retry") { Task { await list.refresh() } }
+                    .buttonStyle(.plain)
+                    .textStyle(.callout)
+                    .foregroundStyle(XumColor.contentLink)
+            }
+        }
     }
 
-    private func listBody(_ list: WorkspaceListStore) -> some View {
-        List {
-            ForEach(filteredSections(list)) { section in
+    private var hasBanner: Bool { unauthorizedServer != nil || model.list?.error != nil }
+
+    private func listView(_ list: WorkspaceListStore) -> some View {
+        let sections = filteredSections(list)
+        return List {
+            if hasBanner {
                 Section {
-                    ForEach(Array(section.items.enumerated()), id: \.element.id) { i, w in
-                        row(w, index: i, count: section.items.count, list: list)
-                    }
+                    statusBanner(list)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                        .listRowBackground(Color.clear)
+                }
+            }
+            ForEach(sections) { section in
+                Section {
+                    ForEach(section.items) { w in row(w, list: list) }
                 } header: {
                     SectionLabel("\(section.title) · \(section.items.count)")
                 }
             }
+            if filter == .all {
+                Section {
+                    Button { model.sheet = .archived } label: {
+                        HStack {
+                            Label("Archived", systemImage: "archivebox")
+                                .textStyle(.rowTitle)
+                                .foregroundStyle(XumColor.contentPrimary)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(XumColor.contentSecondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .surfaceListRow(minHeight: 48)
+                }
+            }
         }
+        .modifier(SidebarAwareListStyle(sidebar: sidebar))
         .scrollContentBackground(.hidden)
-        .scrollTopFade()
+        // The filter is a bar under the navigation bar: it stays while rows scroll under it, and
+        // the system's scroll edge effect keeps them from drawing over it.
+        .safeAreaBar(edge: .top) { filterBar(list) }
+        .overlay {
+            if sections.isEmpty, filter != .all {
+                ContentUnavailableView {
+                    Label(filter.emptyText, systemImage: filter == .running ? "circle.dashed" : "checkmark.circle")
+                } actions: {
+                    Button("Show All") { filter = .all }
+                }
+            }
+        }
         .refreshable { await list.refresh() }
     }
 
-    private func row(_ w: Workspace, index i: Int, count: Int, list: WorkspaceListStore) -> some View {
+    private func filterBar(_ list: WorkspaceListStore) -> some View {
+        Picker("Filter", selection: $filter) {
+            ForEach(WorkspaceFilter.allCases, id: \.self) { f in
+                Text(f.label(running: list.runningCount, waiting: list.waitingCount)).tag(f)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Filter")
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    private func row(_ w: Workspace, list: WorkspaceListStore) -> some View {
         let selected = sidebar && model.shownWorkspaceId == w.id
         let unread = !selected && list.isUnread(w.id)
         let rowView = WorkspaceRow(
             workspace: w,
             activity: list.activity[w.id],
             attention: list.attention[w.id],
-            isFirst: i == 0,
-            isLast: i == count - 1,
             selected: selected,
             diff: list.diffStats[w.id],
+            subAgents: list.activeSubAgentCount(w.id),
             sidebar: sidebar,
             unread: unread
         )
-        return rowView
-            .onTapGesture { model.open(w.id) }
-            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                Button(role: .destructive) {
-                    model.perform(.archive, on: w)
-                } label: {
-                    Label("Archive", systemImage: "archivebox")
-                }
-                .tint(XumColor.destructive)
-                if w.isPinnable {
-                    Button {
-                        model.perform(.togglePinned, on: w)
-                    } label: {
-                        Label(w.isPinned ? "Unpin" : "Pin", systemImage: w.isPinned ? "pin.slash" : "pin")
-                    }
-                    .tint(XumColor.warning)
-                }
-            }
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                if !selected {
-                    Button {
-                        model.perform(unread ? .markRead : .markUnread, on: w)
-                    } label: {
-                        Label(unread ? "Mark read" : "Mark unread", systemImage: unread ? "eye" : "eye.slash")
-                    }
-                    .tint(XumColor.contentLink)
-                }
-            }
+        return Button { model.open(w.id) } label: { rowView }
+            .accessibilityLabel(rowView.accessibilityText)
+            .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: w.isScratch ? 52 : 62))
+            .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
-                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.sidebarGroups(w, unread: unread, selected: selected))
-            } preview: {
-                WorkspaceRow(workspace: w, activity: list.activity[w.id], attention: list.attention[w.id], isFirst: true, isLast: true,
-                             selected: false, diff: list.diffStats[w.id], unread: unread)
-                    .padding(.horizontal, 16)
-                    .frame(width: 360, height: 72)
-                    .background(XumColor.surfaceSecondary)
+                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread))
             }
     }
 
@@ -199,90 +178,89 @@ struct WorkspacesView: View {
     }
 }
 
-extension Attention {
-    /// Questions, plans and approvals mean the agent stopped for the user; error rows are
-    /// failures, not waits.
-    var isWaiting: Bool {
-        switch self {
-        case .question, .planReady, .approval: true
-        case .error: false
-        }
+/// Inset grouped on iPhone; plain rows in the regular-width sidebar.
+struct SidebarAwareListStyle: ViewModifier {
+    let sidebar: Bool
+    func body(content: Content) -> some View {
+        if sidebar { content.listStyle(.plain) } else { content.listStyle(.insetGrouped) }
     }
 }
 
-enum WorkspaceFilter: CaseIterable, Hashable {
-    case all, running, waitingOnYou
-
-    var label: String {
-        switch self {
-        case .all: "All"
-        case .running: "Running"
-        case .waitingOnYou: "Waiting on you"
+extension StatusAppearance {
+    /// The list's status marks (docs/03 §1): spinner running, question mark waiting on you,
+    /// triangle stopped with an error, check done, hollow circle idle, speech bubble for chats.
+    static func listMark(streaming: Bool, attention: Attention?, done: Bool, scratch: Bool) -> StatusAppearance {
+        if streaming { return StatusAppearance(label: "Running", glyph: .spinner, color: XumColor.contentLink) }
+        if let attention {
+            return attention.isWaiting
+                ? StatusAppearance(label: "Waiting on you", glyph: .symbol("questionmark.circle"), color: XumColor.warning)
+                : StatusAppearance(label: "Error", glyph: .symbol("exclamationmark.triangle"), color: XumColor.destructive)
         }
-    }
-
-    func matches(_ w: Workspace, activity: [String: WorkspaceActivity], attention: [String: Attention]) -> Bool {
-        switch self {
-        case .all: true
-        case .running: activity[w.id]?.streaming == true
-        case .waitingOnYou: attention[w.id]?.isWaiting == true
-        }
+        if done { return StatusAppearance(label: "Done", glyph: .symbol("checkmark"), color: XumColor.contentSecondary) }
+        return scratch
+            ? StatusAppearance(label: "Chat", glyph: .symbol("bubble.left"), color: XumColor.contentSecondary)
+            : StatusAppearance(label: "Idle", glyph: .symbol("circle"), color: XumColor.contentSecondary)
     }
 }
 
-/// One workspace row (Coder Agents docs/10 row anatomy): the status glyph, the name on one line,
-/// the status line, and a trailing column with the relative time over the unread dot (waiting on
-/// you) or the diff stat.
+/// One workspace row: the status mark, the title, line 2 (runtime prefix, status, sub-agents),
+/// and a trailing column with the relative time over the unread dot or the diff stat.
 struct WorkspaceRow: View {
     let workspace: Workspace
     let activity: WorkspaceActivity?
     let attention: Attention?
-    let isFirst: Bool
-    let isLast: Bool
     let selected: Bool
     var diff: (added: Int, removed: Int)?
+    var subAgents = 0
     var sidebar = false
     /// The web's unread state: activity since this iPhone last showed the chat.
     var unread = false
 
-    private var waiting: Bool { attention?.isWaiting ?? false }
-
-    private var status: StatusAppearance {
-        StatusAppearance(
+    private var mark: StatusAppearance {
+        StatusAppearance.listMark(
             streaming: activity?.streaming == true,
             attention: attention,
-            todosDone: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
+            done: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
             scratch: workspace.isScratch
         )
     }
 
+    private var time: String { RelativeTime.short(activity?.recency ?? workspace.createdAt) }
+
+    /// "<title>, <status>, <project>, <time>" (docs/03 §1).
+    var accessibilityText: String {
+        var parts = [workspace.displayName, mark.label, workspace.isScratch ? "Chats" : workspace.projectName, time]
+        if unread { parts.append("Unread") }
+        return parts.filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
     var body: some View {
         HStack(spacing: XumMetrics.space12) {
-            StatusGlyph(appearance: status)
+            StatusGlyph(appearance: mark)
             VStack(alignment: .leading, spacing: 2) {
                 Text(workspace.displayName)
-                    .textStyle(workspace.isScratch ? .rowTitle : .codeTitle, size: workspace.isScratch ? nil : 15)
+                    .textStyle(.rowTitle)
                     .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
-                statusLine
+                if let line = secondLine { line.textStyle(.caption).lineLimit(1) }
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 5) {
-                Text(RelativeTime.short(activity?.recency ?? workspace.createdAt))
+                Text(time)
                     .textStyle(.caption)
                     .foregroundStyle(XumColor.contentSecondary)
                     .monospacedDigit()
-                if waiting || unread {
-                    StatusDot(color: XumColor.contentLink)
+                if unread {
+                    StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
                 } else if let diff, diff.added + diff.removed > 0 {
                     DiffStatText(additions: diff.added, deletions: diff.removed)
                 }
             }
         }
-        .modifier(RowChrome(sidebar: sidebar, selected: selected, minHeight: workspace.isScratch ? 56 : 64))
+        .contentShape(Rectangle())
     }
 
-    private struct RowChrome: ViewModifier {
+    struct Chrome: ViewModifier {
         let sidebar: Bool
         let selected: Bool
         let minHeight: CGFloat
@@ -301,38 +279,36 @@ struct WorkspaceRow: View {
                             .padding(.horizontal, 8)
                     )
             } else {
-                content
-                    .contentShape(Rectangle())
-                    .surfaceListRow(minHeight: minHeight)
+                content.surfaceListRow(minHeight: minHeight)
             }
         }
     }
 
-    private var statusLine: some View {
-        HStack(spacing: 0) {
-            if let prefix {
-                Text(prefix).foregroundStyle(XumColor.contentLink)
-            }
-            if let attention {
-                Text(attention.line)
-                    .foregroundStyle(attention.isWaiting ? XumColor.warning : XumColor.destructive)
-            } else if let message = activity?.statusLine?.message {
-                Text(message).foregroundStyle(XumColor.contentSecondary)
-            } else {
-                Text("Idle").foregroundStyle(XumColor.contentSecondary)
-            }
+    /// The waiting or error text in its status color; otherwise the server's status message.
+    private var secondLine: Text? {
+        var parts: [Text] = []
+        if let runtimePrefix { parts.append(Text(runtimePrefix).foregroundStyle(XumColor.contentLink)) }
+        switch attention {
+        case .error(let m)?: parts.append(Text("Stopped: \(m)").foregroundStyle(XumColor.destructive))
+        case let a?: parts.append(Text(a.line).foregroundStyle(XumColor.warning))
+        case nil:
+            if let m = activity?.statusLine?.message, !m.isEmpty { parts.append(Text(m).foregroundStyle(XumColor.contentSecondary)) }
         }
-        .textStyle(.caption)
-        .lineLimit(1)
+        if subAgents > 0 { parts.append(Text("\(subAgents) sub-agent\(subAgents == 1 ? "" : "s")").foregroundStyle(XumColor.contentSecondary)) }
+        guard var line = parts.first else { return nil }
+        let separator = Text(" · ").foregroundStyle(XumColor.contentSecondary)
+        for p in parts.dropFirst() { line = Text("\(line)\(separator)\(p)") }
+        return line
     }
 
-    /// `ssh · ` for remote runtimes, in `content-link` (docs/03 §6).
-    private var prefix: String? {
+    /// A Coder workspace is `ssh` with a `coder` object (runtime.ts), so test for that first.
+    private var runtimePrefix: String? {
+        if workspace.runtime == .ssh, let c = workspace.raw["runtimeConfig"]?["coder"], !c.isNull { return "coder" }
         switch workspace.runtime {
-        case .ssh: "ssh · "
-        case .docker: "docker · "
-        case .coder: "coder · "
-        default: nil
+        case .ssh: return "ssh"
+        case .docker: return "docker"
+        case .coder: return "coder"
+        default: return nil
         }
     }
 }

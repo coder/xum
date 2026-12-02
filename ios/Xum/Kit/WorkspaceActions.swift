@@ -4,9 +4,44 @@ import Foundation
 /// inputs (src/browser/contexts/WorkspaceContext.tsx, src/browser/utils/chatCommands.ts).
 struct WorkspaceActions {
     let call: (String, JSONValue?) async throws -> JSONValue
+    /// The same call, but a `{success: false}` body comes back instead of throwing:
+    /// `workspace.remove` puts what to acknowledge next to its error.
+    let callResult: (String, JSONValue?) async throws -> JSONValue
 
-    init(call: @escaping (String, JSONValue?) async throws -> JSONValue) { self.call = call }
-    init(client: APIClient) { call = { try await client.call($0, $1) } }
+    init(call: @escaping (String, JSONValue?) async throws -> JSONValue,
+         callResult: ((String, JSONValue?) async throws -> JSONValue)? = nil) {
+        self.call = call
+        self.callResult = callResult ?? call
+    }
+
+    init(client: APIClient) {
+        call = { try await client.call($0, $1) }
+        callResult = { try await Self.unwrappedCall(client, $0, $1) }
+    }
+
+    private static let resultSession = URLSession(configuration: {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        return c
+    }())
+
+    private static func unwrappedCall(_ client: APIClient, _ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await resultSession.data(for: client.request(procedure, body: body))
+        } catch {
+            throw APIError.transport(error.localizedDescription)
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 {
+            client.onUnauthorized?()
+            throw APIError.unauthorized
+        }
+        guard (200..<300).contains(code) else { throw APIError.http(code, String(decoding: data, as: UTF8.self)) }
+        guard let v = JSONValue.parse(data) else { throw APIError.decoding }
+        return v
+    }
 
     enum TitleEdit: Equatable { case unchanged, empty, title(String) }
 
@@ -46,6 +81,65 @@ struct WorkspaceActions {
         let r = try await call("workspace/archive", .object(body))
         if r["data"]?["kind"]?.string == "confirm-lossy-untracked-files", let data = r["data"] { return .needsConfirmation(data) }
         return .archived
+    }
+
+    enum Preflight: Equatable { case ready, lossy(JSONValue) }
+
+    /// WorkspaceContext.preflightArchiveWorkspace: asks before anything is archived.
+    func preflightArchive(_ workspaceId: String) async throws -> Preflight {
+        let r = try await call("workspace/preflightArchive", ["workspaceId": .string(workspaceId)])
+        if r["data"]?["kind"]?.string == "confirm-lossy-untracked-files", let data = r["data"] { return .lossy(data) }
+        return .ready
+    }
+
+    struct RemoveResult: Equatable {
+        struct Descendant: Equatable { var workspaceId: String; var title: String; var active: Bool }
+        struct Process: Equatable { var recordPath: String; var state: String; var reason: String }
+        var success: Bool
+        var error: String?
+        var descendants: [Descendant]
+        var backgroundProcesses: [Process]
+        var warnings: [String]
+
+        init(json r: JSONValue) {
+            success = r["success"]?.bool == true
+            error = r["error"]?.string
+            descendants = (r["descendants"]?.array ?? []).compactMap { d in
+                d["workspaceId"]?.string.map { Descendant(workspaceId: $0, title: d["title"]?.string ?? $0, active: d["active"]?.bool == true) }
+            }
+            backgroundProcesses = (r["backgroundProcesses"]?.array ?? []).compactMap { p in
+                p["recordPath"]?.string.map { Process(recordPath: $0, state: p["state"]?.string ?? "", reason: p["reason"]?.string ?? "") }
+            }
+            warnings = (r["warnings"]?.array ?? []).compactMap { $0["description"]?.string }
+        }
+
+        /// confirmAndRemoveWorkspace: only records whose state is unknown can be acknowledged, and
+        /// not while any command is known to run.
+        var unknownProcesses: [Process] {
+            if backgroundProcesses.contains(where: { $0.state == "running" }) { return [] }
+            return backgroundProcesses.filter { $0.state == "unknown" }
+        }
+    }
+
+    struct RemoveOptions: Equatable {
+        var force = false
+        var acknowledgedDescendantIds: [String]?
+        var acknowledgedUnknownProcessRecords: [String]?
+
+        var json: JSONValue? {
+            var o: [String: JSONValue] = [:]
+            if force { o["force"] = true }
+            if let ids = acknowledgedDescendantIds { o["acknowledgedDescendantIds"] = .array(ids.map(JSONValue.string)) }
+            if let paths = acknowledgedUnknownProcessRecords { o["acknowledgedUnknownProcessRecords"] = .array(paths.map(JSONValue.string)) }
+            return o.isEmpty ? nil : .object(o)
+        }
+    }
+
+    /// WorkspaceContext.removeWorkspace: `workspace.remove {workspaceId, options}`.
+    func remove(_ workspaceId: String, _ options: RemoveOptions = RemoveOptions()) async throws -> RemoveResult {
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        if let o = options.json { body["options"] = o }
+        return RemoveResult(json: try await callResult("workspace/remove", .object(body)))
     }
 
     func unarchive(_ workspaceId: String) async throws {
