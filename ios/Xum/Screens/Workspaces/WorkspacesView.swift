@@ -34,6 +34,7 @@ struct WorkspacesView: View {
                 EmptyStateView("No server", systemImage: "server.rack")
             }
         }
+        .serverOfflineState()
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
         .navigationBarTitleDisplayMode(.large)
