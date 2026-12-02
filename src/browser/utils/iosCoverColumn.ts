@@ -639,14 +639,18 @@ class CoverColumnViewport implements TakenColumn {
 
   // Laying the page out at device width clamps a pan iOS holds back to 0. iOS applies that only
   // from the next frame it draws, so the size returns two frames later (about 50ms on the
-  // simulator): in the same task the layout never reaches iOS.
+  // simulator): in the same task the layout never reaches iOS. The guard goes for those frames
+  // too, as at device width it would take taps, and comes back with a release box that clears
+  // whatever WebKit sampled meanwhile.
   private healPan(): void {
     if (this.size == null || this.healing) return;
     this.healing = true;
     setViewportSize(this.meta, null);
+    this.showGuard(false);
     afterTwoFrames(() => {
       this.healing = false;
       setViewportSize(this.meta, this.size);
+      this.showGuard(this.size != null);
     });
   }
 

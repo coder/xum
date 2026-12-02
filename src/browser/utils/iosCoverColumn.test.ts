@@ -402,10 +402,13 @@ describe("installIosCoverColumn", () => {
       panPage();
       await frames(2);
       expect(meta.content).toBe(DEVICE_WIDTH_META);
+      // At device width the guard's strip is inside the page, where it would take taps.
+      expect(rightEdgeBoxes()).toEqual([]);
 
       Object.defineProperty(window, "scrollX", { configurable: true, value: 0 });
       await frames(3);
       expect(meta.content).toStartWith("width=466, height=678,");
+      expect(rightEdgeBoxes()).toContain("transparent, takes hits");
     });
 
     test("is scrolled back without a relayout when key repeat reveals the caret every frame", async () => {
