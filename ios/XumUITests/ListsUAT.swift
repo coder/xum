@@ -112,7 +112,7 @@ final class ListsUAT: UATCase {
 
         // Filter menu, then Archived Workspaces from it.
         event("filter menu open")
-        let filterDirect = tapToolbar("Filter workspaces")
+        let filterReach = tapToolbar("Filter workspaces")
         let filterItems = waitForMenu(excluding: baseline)
         report.notes["filterMenu"] = filterItems.joined(separator: " | ")
         if let archived = filterItems.first(where: { $0.contains("Archived") }) {
@@ -125,11 +125,13 @@ final class ListsUAT: UATCase {
 
         // New chat sheet.
         event("new chat sheet open")
-        let newChatDirect = tapToolbar("New chat")
-        if !filterDirect || !newChatDirect {
-            finding("toolbar-overflow", "on this \(Int(report.screen.w)) pt wide screen \([(!filterDirect ? "Filter workspaces" : nil), (!newChatDirect ? "New chat" : nil)].compactMap { $0 }.joined(separator: " and ")) sit in the toolbar overflow menu, not on the bar")
+        let newChatReach = tapToolbar("New chat")
+        report.notes["reach.Filter workspaces"] = "\(filterReach)"
+        report.notes["reach.New chat"] = "\(newChatReach)"
+        for (label, reach) in [("Filter workspaces", filterReach), ("New chat", newChatReach)] where reach != .bar {
+            finding("toolbar-overflow", "on this \(Int(report.screen.w)) pt wide screen \(label) is \(reach == .missing ? "on neither the bar nor its overflow menu" : "only in the toolbar overflow menu")")
         }
-        closeSheet("new chat sheet")
+        if newChatReach != .missing { closeSheet("new chat sheet") }
 
         // Manage Servers from the server menu.
         pill.tap()
@@ -163,12 +165,6 @@ final class ListsUAT: UATCase {
         }
         event("menu shown: \(items.count) items")
         return items
-    }
-
-    func dismissMenu() {
-        // A tap in the content area closes a menu without choosing anything.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)).tap()
-        usleep(400_000)
     }
 
     /// Closes the top sheet with its own button when it has one, else by dragging it down.

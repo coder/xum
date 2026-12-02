@@ -13,7 +13,9 @@ final class ReachabilityUAT: UATCase {
             else if let error { status = "error: \(error.localizedDescription)" }
             done.fulfill()
         }.resume()
-        wait(for: [done], timeout: 15)
+        // On a device the first LAN request asks for Local Network access for the runner itself.
+        let deadline0 = Date().addingTimeInterval(15)
+        while XCTWaiter.wait(for: [done], timeout: 1) != .completed && Date() < deadline0 { dismissSystemAlerts() }
         report.notes["runner./version"] = status + String(format: " in %.2fs", Date().timeIntervalSince(started))
         launch()
         let row = cell(named: "Filler")

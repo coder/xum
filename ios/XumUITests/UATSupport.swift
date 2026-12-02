@@ -43,6 +43,13 @@ class UATCase: XCTestCase {
         report = UATReport(test: name, device: UIDevice.current.name + " " + UIDevice.current.model,
                            screen: UATFrame(CGRect(origin: .zero, size: screenSize)), scale: Double(XCUIScreen.main.screenshot().image.scale))
         XCUIDevice.shared.orientation = .portrait
+        addUIInterruptionMonitor(withDescription: "system alerts") { alert in
+            for label in ["Allow", "OK", "Allow While Using App"] where alert.buttons[label].exists {
+                alert.buttons[label].tap()
+                return true
+            }
+            return false
+        }
     }
 
     override func tearDownWithError() throws {
@@ -173,14 +180,15 @@ class UATCase: XCTestCase {
 
     // MARK: Navigation
 
-    /// A toolbar button, also when the bar moved it into its overflow ("More") menu. Returns
-    /// false when the control is reachable only through the overflow.
+    enum ToolbarReach { case bar, overflow, missing }
+
+    /// A toolbar button, also when the bar moved it into its overflow ("More") menu.
     @discardableResult
-    func tapToolbar(_ label: String) -> Bool {
+    func tapToolbar(_ label: String) -> ToolbarReach {
         let direct = app.navigationBars.buttons[label]
-        if direct.exists && direct.isHittable { direct.tap(); return true }
+        if direct.exists && direct.isHittable { direct.tap(); return .bar }
         let overflow = app.navigationBars.buttons["TopOverflowBarButtonItem"]
-        guard overflow.waitForExistence(timeout: 2) else { XCTFail("toolbar button \(label) not found"); attachTree("missing-\(label)"); return false }
+        guard overflow.waitForExistence(timeout: 2) else { attachTree("missing-\(label)"); return .missing }
         let before = buttonLabels()
         overflow.tap()
         usleep(600_000)
@@ -188,12 +196,19 @@ class UATCase: XCTestCase {
         attachTree("overflow-\(label)")
         attachScreenshot("overflow-\(label)")
         report.notes["overflow.\(label)"] = "only in the toolbar overflow menu, which lists: " + shown.joined(separator: " | ")
-        let item = app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
-        if item.exists { item.tap() } else {
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)).tap()
-            usleep(400_000)
-        }
-        return false
+        // The overflow names an item after its SF Symbol when it has no title ("filter").
+        let firstWord = label.split(separator: " ").first.map(String.init)?.lowercased() ?? label
+        let item = app.buttons.matching(NSPredicate(format: "label == %@ OR label ==[c] %@", label, firstWord)).firstMatch
+        if item.exists { item.tap(); return .overflow }
+        dismissMenu()
+        return .missing
+    }
+
+    /// A tap on the empty end of the large title closes a menu without choosing anything (a tap
+    /// lower down can land on the tab bar or a row).
+    func dismissMenu() {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.19)).tap()
+        usleep(500_000)
     }
 
     /// The chat's own More menu (not the system toolbar overflow, which has the same label).
