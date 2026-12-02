@@ -697,34 +697,3 @@ struct SandboxApprovalCard: View {
         }
     }
 }
-
-/// A message the server returned unsent: put it back in the composer or drop it.
-struct HeldInputRow: View {
-    let held: HeldInput
-    /// Send and Discard, as the web HeldInput banner offers.
-    var onSend: () -> Void
-    var onDiscard: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.uturn.backward.circle").foregroundStyle(XumColor.warning)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Not sent").textStyle(.meta).foregroundStyle(XumColor.warning)
-                Text(held.text.isEmpty ? "No text" : held.text)
-                    .textStyle(.callout).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
-            }
-            Spacer(minLength: 8)
-            Button(action: onDiscard) {
-                Image(systemName: "trash").font(.system(size: 13, weight: .semibold)).frame(width: 32, height: 32)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(XumColor.contentSecondary)
-            .accessibilityLabel("Discard unsent message")
-            Button("Send", action: onSend).textStyle(.rowTitle, size: 14).outlineActionStyle(border: XumColor.borderSecondary, minHeight: 32)
-                .accessibilityLabel("Send unsent message")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .glassRect(20)
-    }
-}

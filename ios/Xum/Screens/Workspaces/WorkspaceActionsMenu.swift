@@ -60,7 +60,6 @@ enum WorkspaceAction: Hashable {
     }
 
     /// The chat's "..." menu (kept for the chat screen's existing call).
-    static func topBarGroups(_ w: Workspace) -> [[WorkspaceAction]] { groups(w, unread: nil) }
 }
 
 /// Dialogs the actions open, presented once at the root so every screen shares them.
