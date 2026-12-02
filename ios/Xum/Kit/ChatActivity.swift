@@ -2,7 +2,7 @@ import Foundation
 
 /// `auto-retry-scheduled` / `-starting` / `-abandoned` (stream.ts AutoRetry*EventSchema), kept as
 /// the web's WorkspaceStore keeps `autoRetryStatus`: a new stream or a clean end clears it.
-enum AutoRetryStatus: Equatable, Sendable {
+enum AutoRetryStatus: Hashable, Sendable {
     case scheduled(attempt: Int, retryAt: Date)
     case starting(attempt: Int)
     case abandoned(reason: String)

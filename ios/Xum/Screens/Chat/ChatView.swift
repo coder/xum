@@ -51,6 +51,20 @@ struct ChatView: View {
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
     @State private var composerFocus = 0
+    /// Replies shown as their markdown source (the footer's More menu).
+    @State private var sourceShown: Set<String> = []
+    /// The reply whose Start Here waits for its confirmation.
+    @State private var startHereTarget: ChatMessage?
+    @State private var startingHere = false
+    /// The transcript's visible height and whether the keyboard is up (the one-dock rule).
+    @State private var transcriptHeight: CGFloat = 1000
+    @State private var keyboardUp = false
+    @State private var windowHeight: CGFloat = 1000
+    /// A send typed while the server is away: it goes once the chat is back.
+    @State private var deferredSend: QueuedMessage.DispatchMode?
+    /// "X is not available on <server>. Using <default>." once per missing pick.
+    @State private var modelNotice: String?
+    @State private var noticedMissingModel: String?
 
     private var workspace: Workspace? { model.list?.workspace(workspaceId) }
     private var pendingQuestion: PendingQuestion? { store?.pendingQuestion }
@@ -87,6 +101,7 @@ struct ChatView: View {
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
         .onChange(of: savedSettings) { if !settingsEdited { seedSettings() } }
+        .modifier(ChatObservers(view: self))
         // The project's review base needs its path, which late metadata brings too.
         .onChange(of: workspace?.projectPath) {
             info?.projectPath = workspace?.projectPath
@@ -163,9 +178,42 @@ struct ChatView: View {
         let options = sendOptions
         Task {
             await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
-                                options: options, keepDraft: true)
+                                options: options, fromComposer: false)
         }
     }
+
+    /// The composer's choices follow the server (agents, effective thinking, missing models), and
+    /// the window's shape feeds the one-dock rule.
+    fileprivate func observing(_ content: some View) -> some View {
+        content
+            // The saved agent may be a custom one, which is selectable only once the list is in.
+            .onChange(of: store?.agents) { if !settingsEdited { seedSettings() } }
+            .task(id: workspace?.projectPath) { await store?.loadAgents(projectPath: workspace?.projectPath) }
+            // The server's effective level (stream-start) updates the chip silently (docs/02 §11).
+            .onChange(of: streamThinkingKey) {
+                guard let st = store?.streamThinking, st.model == nil || st.model == modelId, st.level != thinking else { return }
+                thinking = st.level
+                if settingsEdited { rememberPick() }
+            }
+            .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
+            .onChange(of: pickedModel) { noteMissingModel() }
+            .onChange(of: store?.caughtUp) { sendDeferred() }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
+            // The window's height without the keyboard: the field is shorter on a short window (D1).
+            .background {
+                Color.clear.ignoresSafeArea()
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
+            }
+            .alert("Start Here", isPresented: Binding(get: { startHereTarget != nil }, set: { if !$0 { startHereTarget = nil } }), presenting: startHereTarget) { m in
+                Button("Cancel", role: .cancel) { startHereTarget = nil }
+                Button("OK") { startHere(from: m) }
+            } message: { _ in
+                Text("This will start a new context from this message and preserve earlier chat history.")
+            }
+    }
+
+    private var streamThinkingKey: String? { store?.streamThinking.map { "\($0.model ?? "")|\($0.level.rawValue)" } }
 
     // MARK: - Setup
 
@@ -216,9 +264,27 @@ struct ChatView: View {
     /// Agent/model/thinking start from the workspace's last selected agent (metadata `agentId`)
     /// and its saved per-agent settings, then app defaults.
     private func seedSettings() {
-        let saved = workspace?.raw["agentId"]?.string.flatMap { AgentOption.selectable.contains($0) ? $0 : nil }
-        applySettings(for: saved ?? model.defaultAgent)
+        // A pick made here earlier (this view can be rebuilt) wins over the saved settings.
+        if let pick = ComposerChoiceMemory.picks[workspaceId] {
+            settingsEdited = true
+            agent = pick.agent
+            pickedModel = pick.model
+            thinking = pick.thinking
+            return
+        }
+        let sections = AgentDescriptor.menuSections(store?.agents)
+        let selectable = Set((sections.builtIn + sections.custom).map(\.id))
+        let saved = workspace?.raw["agentId"]?.string.flatMap { selectable.contains($0) ? $0 : nil }
+        applySettings(for: saved ?? (selectable.contains(model.defaultAgent) ? model.defaultAgent : "exec"))
     }
+
+    private func rememberPick() {
+        settingsEdited = true
+        ComposerChoiceMemory.picks[workspaceId] = .init(agent: agent, model: pickedModel, thinking: thinking)
+    }
+
+    /// The thinking level the server accepts for this model (ThinkingPolicy).
+    private var effectiveThinking: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
 
     private func applySettings(for agentId: String) {
         func setting(_ key: String) -> String? {
@@ -242,11 +308,10 @@ struct ChatView: View {
                     .onTapGesture { store.dismissError() }
                     .accessibilityHint("Dismisses the error")
             }
-            if store.autoCompacting {
-                banner("Compacting the conversation to free up context", style: .info, icon: "arrow.down.right.and.arrow.up.left")
-            }
-            if let connection = store.connectionError {
-                banner(connection, style: .warning, icon: "wifi.exclamationmark")
+            if let notice = modelNotice {
+                banner(notice, style: .info, icon: "info.circle")
+                    .onTapGesture { modelNotice = nil }
+                    .accessibilityHint("Dismisses the notice")
             }
             if let notice = store.commandNotice {
                 banner(notice.text, style: .success, icon: "checkmark.circle")
@@ -277,6 +342,16 @@ struct ChatView: View {
         var message: ChatMessage
         var footer: Bool
         var context: RowContext
+        var showSource = false
+        var startHereDisabled = false
+    }
+
+    /// The rows that are not messages: error cards, the Interrupted line, the status line.
+    private enum ExtraRow: Hashable {
+        case error(StreamFailure, retry: AutoRetryStatus?, actionable: Bool, busy: Bool, retryError: String?)
+        case interrupted(canContinue: Bool, busy: Bool, error: String?)
+        case status(phrase: String, startedAt: Date?, model: String?)
+        case replayFailed
     }
 
     /// The chat state that rows read (plan cards, the inspected tool row).
@@ -307,11 +382,36 @@ struct ChatView: View {
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
         var shown: [String: RowValue] = [:]
+        var extras: [String: ExtraRow] = [:]
+        func add(_ id: String, _ row: ExtraRow) {
+            guard extras[id] == nil else { return }
+            extras[id] = row
+            rows.append(TranscriptRow(id: id, value: row))
+        }
+        let tailId = messages.last?.id
+        // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
+        let turnOver = !store.isStreaming && store.caughtUp
         for (i, m) in messages.enumerated() {
-            let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context)
+            let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
+                                 showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere)
             rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
             if shown[m.id] == nil { shown[m.id] = value }
+            let tail = m.id == tailId
+            if let failure = m.failure {
+                add("error." + m.id, .error(failure, retry: tail ? store.autoRetry : nil, actionable: tail && turnOver,
+                                            busy: store.retrying, retryError: tail ? store.retryError : nil))
+            } else if m.isPartial, !m.isStreaming {
+                add("interrupted." + m.id, .interrupted(canContinue: tail && turnOver, busy: store.retrying, error: tail ? store.retryError : nil))
+            }
         }
+        // Stopped before the first token: the tail is the user's message.
+        if let last = messages.last, last.role == .user, !store.isStreaming, store.lifecyclePhase == "interrupted" {
+            add("interrupted.tail", .interrupted(canContinue: turnOver, busy: store.retrying, error: store.retryError))
+        }
+        if let phrase = activity(store).phrase {
+            add("status", .status(phrase: phrase, startedAt: store.turnStartedAt, model: store.streamThinking?.model ?? modelId))
+        }
+        if store.replayFailed { add("replayFailed", .replayFailed) }
         return ZStack {
             TranscriptCollection(
                 rows: rows,
@@ -323,7 +423,9 @@ struct ChatView: View {
                 if id == TranscriptCollection.olderID {
                     AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
                 } else if let value = shown[id] {
-                    AnyView(messageRow(value.message, footer: value.footer, store: store))
+                    AnyView(messageRow(value, store: store))
+                } else if let extra = extras[id] {
+                    AnyView(extraRow(extra, store: store))
                 } else {
                     AnyView(EmptyView())
                 }
@@ -340,11 +442,74 @@ struct ChatView: View {
             }
             // Replaying a long transcript lays out in several passes; showing it only once the
             // server has caught up avoids watching the list jump to the bottom.
-            .opacity(store.caughtUp ? 1 : 0)
-            if !store.caughtUp {
+            // A reconnect keeps the last transcript on screen until the new replay swaps in.
+            .opacity(store.hasLoaded || store.replayFailed ? 1 : 0)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: { transcriptHeight = $0 }
+            if !store.hasLoaded, !store.replayFailed {
                 ProgressView().controlSize(.regular)
             }
         }
+    }
+
+    @ViewBuilder private func extraRow(_ row: ExtraRow, store: ChatStore) -> some View {
+        switch row {
+        case .error(let failure, let retry, let actionable, let busy, let retryError):
+            StreamErrorCard(failure: failure, retry: retry, actionable: actionable, busy: busy, retryError: retryError,
+                            onRetry: { Task { await store.retry(options: sendOptions) } },
+                            onStopRetrying: { Task { await store.stopRetrying() } },
+                            onCompact: {
+                                Task {
+                                    await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "", attachments: [],
+                                                        options: sendOptions, fromComposer: false)
+                                }
+                            })
+        case .interrupted(let canContinue, let busy, let error):
+            InterruptedMarker(canContinue: canContinue, busy: busy, error: error) { continueTurn(store) }
+        case .status(let phrase, let startedAt, let model):
+            StatusLineView(phrase: phrase, startedAt: startedAt, model: model)
+                .accessibilityAddTraits(.updatesFrequently)
+        case .replayFailed:
+            ReplayFailedCard {
+                store.stop()
+                store.start()
+            }
+        }
+    }
+
+    /// InterruptedBarrier's Continue: a system abort retries as RetryBarrier does, a user stop
+    /// resumes (useResumeStream).
+    private func continueTurn(_ store: ChatStore) {
+        Task {
+            if store.lastAbortReason == "system" {
+                await store.retry(options: sendOptions)
+            } else {
+                await store.resume(options: sendOptions)
+            }
+        }
+    }
+
+    /// What the status line says now (docs/02 §4.1).
+    private func activity(_ store: ChatStore) -> ChatActivity {
+        let streaming = store.messages.last(where: \.isStreaming)
+        let runningTool = streaming?.tools.last(where: { $0.state == .running })
+        var a = ChatActivity()
+        a.turnActive = store.isStreaming || store.autoCompacting
+        a.reconnecting = store.reconnectAttempt > 0
+        a.interrupting = store.interrupting
+        a.compacting = store.autoCompacting || streaming?.compaction != nil
+        a.runtimeDetail = store.runtimeDetail
+        a.runningToolName = runningTool.map { $0.name }
+        a.workspaceStatusMessage = model.list?.activity[workspaceId]?.statusLine?.message
+        if let last = streaming?.parts.last {
+            switch last {
+            case .reasoning: a.isReasoning = true
+            case .text: a.isStreamingText = true
+            case .tool: break
+            }
+        }
+        a.waitingForAnswer = store.pendingQuestion != nil && agent == "exec"
+        a.hasOutput = !(streaming?.parts.isEmpty ?? true)
+        return a
     }
 
     private func loadOlder(_ store: ChatStore) {
@@ -353,7 +518,8 @@ struct ChatView: View {
         Task { await store.loadOlder() }
     }
 
-    @ViewBuilder private func messageRow(_ m: ChatMessage, footer: Bool, store: ChatStore) -> some View {
+    @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {
+        let m = value.message
         if case .request(let command)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
@@ -374,11 +540,15 @@ struct ChatView: View {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(bodyElements(m)) { element in
-                    elementView(element, message: m, store: store)
+                    elementView(element, message: m, showSource: value.showSource, store: store)
                 }
-                if footer {
+                if value.footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
-                                  forkDisabled: !store.caughtUp || forking)
+                                  forkDisabled: !store.caughtUp || forking,
+                                  onStartHere: { startHereTarget = m }, startHereDisabled: value.startHereDisabled,
+                                  showSource: Binding(get: { sourceShown.contains(m.id) }, set: { on in
+                                      if on { sourceShown.insert(m.id) } else { sourceShown.remove(m.id) }
+                                  }))
                 }
             }
         }
@@ -450,10 +620,10 @@ struct ChatView: View {
         return out
     }
 
-    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, store: ChatStore) -> some View {
+    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
-            AssistantTextView(text: text)
+            if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
         case .reasoning(let text, let live):
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
@@ -475,8 +645,8 @@ struct ChatView: View {
                 onImplement: {
                     guard modelReady(store) else { return }
                     // The composer moves to Exec with it, so the next message does not go back to Plan.
-                    settingsEdited = true
                     applySettings(for: "exec")
+                    rememberPick()
                     implementing = true
                     let file = planFile?.toolId == tool.id ? planFile?.content : nil
                     Task {
@@ -509,38 +679,38 @@ struct ChatView: View {
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
+    /// The docks present now, in display order (docs/02 §4.2).
+    private func presentDocks(_ store: ChatStore) -> Set<ChatDock> {
+        var docks: Set<ChatDock> = []
+        if store.reconnectAttempt > 0 { docks.insert(.connection) }
+        if store.todos.contains(where: { $0.status != "completed" }) { docks.insert(.todo) }
+        if store.queued != nil { docks.insert(.queued) }
+        if store.notSent != nil || !store.heldInputs.isEmpty { docks.insert(.notSent) }
+        return docks
+    }
+
     @ViewBuilder private func bottomArea(_ store: ChatStore) -> some View {
+        let short = keyboardUp || transcriptHeight < ChatDock.shortTranscript
+        let docks = ChatDock.visible(presentDocks(store), short: short)
         VStack(spacing: 10) {
-            if store.todos.contains(where: { $0.status != "completed" }) {
-                TodoPill(todos: store.todos, isStreaming: store.isStreaming)
-                    .padding(.horizontal, 12)
-            }
-            ForEach(store.heldInputs, id: \.id) { held in
-                HeldInputRow(held: held) {
-                    Task { await store.sendHeld(held.id) }
-                } onDiscard: {
-                    Task { await store.discardHeld([held.id]) }
-                }
+            ForEach(docks.shown, id: \.self) { dock in
+                dockView(dock, store: store, hidden: dock == docks.shown.last ? docks.hidden : 0)
+                    .transition(.opacity)
             }
             if let approval = store.openApproval {
                 SandboxApprovalCard(approval: approval) { approved in
                     try await store.answerSandbox(approval, approved: approved)
                 }
                 .id(approval.toolCallId)
-            } else if let question = store.pendingQuestion, sizeClass != .regular {
-                QuestionCard(question: question) { answers in
-                    guard modelReady(store) else { return }
-                    Task { try? await store.answer(question, answers: answers, options: sendOptions) }
-                }
-                // A new call gets fresh state: the old page index could be out of its range.
-                .id(question.toolCallId)
             } else {
-                if let q = store.queued {
-                    QueuedMessageCard(queued: q, error: store.queuedActionError.flatMap { $0.queuedId == q.id ? $0.message : nil },
-                                      sendingNow: store.sendingQueuedNowId == q.id, canSendNow: store.isStreaming,
-                                      onEdit: { Task { await store.editQueued() } },
-                                      onMode: { mode in Task { await store.setQueueDispatchMode(mode) } },
-                                      onSendNow: { Task { await store.sendQueuedNow() } })
+                let question = sizeClass == .regular ? nil : store.pendingQuestion
+                if let question {
+                    QuestionCard(question: question) { answers in
+                        guard modelReady(store) else { return }
+                        Task { try? await store.answer(question, answers: answers, options: sendOptions) }
+                    }
+                    // A new call gets fresh state: the old page index could be out of its range.
+                    .id(question.toolCallId)
                 }
                 let slash = pickedSlash == store.draft.text ? [] : SlashCommands.suggestions(store.draft.text, skills: store.skills, plugins: store.pluginCommands)
                 if !slash.isEmpty {
@@ -552,29 +722,81 @@ struct ChatView: View {
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     // Each agent has its own saved model and thinking, as Implement applies them.
-                    agent: Binding(get: { agent }, set: { if $0 != agent { settingsEdited = true; applySettings(for: $0) } }),
-                    modelId: Binding(get: { modelId }, set: { settingsEdited = true; pickedModel = $0 }),
-                    thinking: Binding(get: { thinking }, set: { settingsEdited = true; thinking = $0 }),
-                    placeholder: store.isStreaming ? "Queue a follow-up"
-                        : revisingPlan && agent == "plan" ? "Ask for changes to the plan" : "Message \(workspace?.displayName ?? "agent")",
+                    agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; rememberPick() }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; rememberPick() }),
+                    agents: store.agents,
+                    placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
                     contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
-                    ready: canDispatch(store),
+                    ready: canDispatch(store) || canDefer(store),
                     attachments: store.draft.visibleAttachments,
                     processingAttachments: store.processingAttachments,
+                    oneRow: question != nil,
+                    maxLines: windowHeight < 700 ? 3 : 6,
                     onPick: { files in Task { await store.attachFiles(files) } },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
                     focusRequest: composerFocus,
-                    covered: sizeClass != .regular && (showInfo || selectedTool != nil)
+                    covered: sizeClass != .regular && (showInfo || selectedTool != nil),
+                    onContext: { openInfo() }
                 )
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: docks.shown)
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
+    }
+
+    @ViewBuilder private func dockView(_ dock: ChatDock, store: ChatStore, hidden: Int) -> some View {
+        switch dock {
+        case .connection:
+            ConnectionDock(serverName: serverName, attempt: store.reconnectAttempt, nextAttemptAt: store.nextAttemptAt, hidden: hidden) {
+                store.retryConnectionNow()
+            }
+        case .todo:
+            HStack(spacing: 8) {
+                TodoPill(todos: store.todos, isStreaming: store.isStreaming)
+                if hidden > 0 { HiddenDocksBadge(count: hidden) }
+            }
+        case .queued:
+            if let q = store.queued {
+                QueuedDock(queued: q, error: store.queuedActionError.flatMap { $0.queuedId == q.id ? $0.message : nil },
+                           sendingNow: store.sendingQueuedNowId == q.id, canSendNow: store.isStreaming, hidden: hidden,
+                           onSendNow: { Task { await store.sendQueuedNow() } },
+                           onRemove: { Task { await store.removeQueued() } },
+                           onEdit: { Task { await store.editQueued() } },
+                           onMode: { mode in Task { await store.setQueueDispatchMode(mode) } })
+            }
+        case .notSent:
+            if let held = store.heldInputs.first {
+                NotSentDock(reason: store.notSent?.reason, text: held.text, hidden: hidden,
+                            onSendAgain: { Task { await store.sendHeld(held.id) } },
+                            onDiscard: { Task { await store.discardHeld([held.id]) } })
+            } else if let notSent = store.notSent {
+                NotSentDock(reason: notSent.reason, hidden: hidden, onDiscard: { store.dismissNotSent() }, discardLabel: "Dismiss")
+            }
+        }
+    }
+
+    /// The field's placeholder by state (docs/02 §5).
+    private func placeholder(_ store: ChatStore, question: Bool) -> String {
+        if store.reconnectAttempt > 0, store.hasLoaded { return "Message, sent when \(serverName) is back" }
+        if !canDispatch(store) { return "Loading…" }
+        if question { return "Or reply in your own words" }
+        if store.isStreaming { return "Queue a follow-up" }
+        if revisingPlan || (store.latestPlanToolId != nil && agent == "plan") { return "Ask for changes to the plan" }
+        return "Message"
+    }
+
+    private func openInfo() {
+        withAnimation {
+            if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
+            showInfo = true
+        }
     }
 
     private func banner(_ text: String, style: ToastView.Style, icon: String) -> some View {
@@ -588,7 +810,7 @@ struct ChatView: View {
     /// The composer's send options (the web's getSendOptionsFromStorage), for sends that are not
     /// typed: question answers, Implement, resumes.
     private var sendOptions: [String: JSONValue] {
-        ["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(thinking.rawValue)]
+        ["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(effectiveThinking.rawValue)]
     }
 
     /// A send needs the whole transcript (the desktop's transcript barrier: a send on partial
@@ -602,6 +824,37 @@ struct ChatView: View {
         store.report(store.caughtUp && store.draft.loaded ? "This server's models are still loading. Try again in a moment."
                                                           : "The chat is still loading. Try again in a moment.")
         return false
+    }
+
+    /// The server is away but the transcript is on screen: a send waits for it (docs/02 §5).
+    private func canDefer(_ store: ChatStore) -> Bool { store.reconnectAttempt > 0 && store.hasLoaded && store.draft.loaded && model.modelsLoaded }
+
+    private func sendDeferred() {
+        guard let store, let dispatch = deferredSend, canDispatch(store) else { return }
+        deferredSend = nil
+        send(store, dispatch: dispatch)
+    }
+
+    /// A picked model the server no longer offers falls back to its default, said once.
+    private func noteMissingModel() {
+        guard model.modelsLoaded, let picked = pickedModel, !model.modelChoices.contains(picked), noticedMissingModel != picked else { return }
+        noticedMissingModel = picked
+        modelNotice = "\(ModelName.display(picked)) is not available on \(serverName). Using \(ModelName.display(model.defaultModel))."
+    }
+
+    /// StartHereModal's OK (useStartHere.ts).
+    private func startHere(from m: ChatMessage) {
+        guard let store, !startingHere else { return }
+        startHereTarget = nil
+        startingHere = true
+        Task {
+            defer { startingHere = false }
+            do {
+                try await store.startHere(from: m)
+            } catch {
+                store.report("Failed to start here: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// AssistantMessage's "Fork": a new workspace from this response, then switch to it.
@@ -626,12 +879,17 @@ struct ChatView: View {
         let typed = store.draft.text
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
-        guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0, modelReady(store) else { return }
+        guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0 else { return }
+        if canDefer(store) {
+            deferredSend = dispatch
+            return
+        }
+        guard modelReady(store) else { return }
         revisingPlan = false
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
-            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: thinking, dispatch: dispatch) }
+            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch) }
         case .clear(let soft)?:
             if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
                 store.report("This command cannot include staged files. Remove them or send a normal message.")
@@ -649,7 +907,7 @@ struct ChatView: View {
             let metadata = SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments)
             Task {
                 try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
-                                      thinking: thinking, dispatch: dispatch)
+                                      thinking: effectiveThinking, dispatch: dispatch)
             }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
@@ -662,7 +920,8 @@ struct ChatView: View {
         ToolbarItem(placement: .principal) {
             VStack(spacing: 1) {
                 Text(workspace?.displayName ?? workspaceId)
-                    .textStyle(.codeTitle, size: 15)
+                    .textStyle(.rowTitle, size: 15)
+                    .fontWeight(.semibold)
                     .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 subtitle
@@ -671,10 +930,7 @@ struct ChatView: View {
         ToolbarItem(placement: .topBarTrailing) {
             HStack(spacing: 2) {
                 Button {
-                    withAnimation {
-                        if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
-                        showInfo.toggle()
-                    }
+                    if showInfo { withAnimation { showInfo = false } } else { openInfo() }
                 } label: {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 14))
@@ -709,17 +965,40 @@ struct ChatView: View {
         }
     }
 
-    /// `projectName · runtime · serverName`, with the `ssh` runtime word in `content-link`.
-    private var subtitle: some View {
-        let ws = workspace
-        let runtime = ws?.runtime ?? .local
-        let base = XumColor.contentSecondary
-        return HStack(spacing: 0) {
-            Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
-            Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
-            Text(" · \(serverName)").foregroundStyle(base)
-        }
-        .textStyle(.meta)
-        .lineLimit(1)
+    /// What the workspace waits on the user for, in the subtitle (H5, H6).
+    private var waitingOn: String? {
+        guard let store else { return nil }
+        if store.openApproval != nil { return "APPROVAL" }
+        if store.pendingQuestion != nil { return "QUESTION" }
+        if store.latestPlanToolId != nil, !store.isStreaming { return "PLAN READY" }
+        return nil
     }
+
+    /// `projectName · runtime · serverName` in mono, with the `ssh` runtime word in `content-link`,
+    /// or `WAITING ON YOU · …` in the warning color.
+    @ViewBuilder private var subtitle: some View {
+        if let waitingOn {
+            Text("WAITING ON YOU · \(waitingOn)")
+                .textStyle(.code, size: 11)
+                .foregroundStyle(XumColor.warning)
+                .lineLimit(1)
+        } else {
+            let ws = workspace
+            let runtime = ws?.runtime ?? .local
+            let base = XumColor.contentSecondary
+            HStack(spacing: 0) {
+                Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
+                Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
+                Text(" · \(serverName)").foregroundStyle(base)
+            }
+            .textStyle(.code, size: 11)
+            .lineLimit(1)
+        }
+    }
+}
+
+private struct ChatObservers: ViewModifier {
+    let view: ChatView
+
+    func body(content: Content) -> some View { view.observing(content) }
 }

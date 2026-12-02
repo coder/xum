@@ -384,7 +384,7 @@ final class ChatStore {
             reconnectAttempt += 1
             let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
             nextAttemptAt = Date().addingTimeInterval(TimeInterval(delay))
-            let s = Task { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            let s = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
             sleeper = s
             await s.value
             nextAttemptAt = nil
