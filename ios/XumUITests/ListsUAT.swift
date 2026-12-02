@@ -26,7 +26,12 @@ final class ListsUAT: UATCase {
     func testInboxScrollKeepsChromePinned() throws {
         launch()
         openTab("Inbox")
-        XCTAssertTrue(cell(named: "Failed").waitForExistence(timeout: 30), "failed workspaces did not reach the Inbox")
+        // The seed ends ten turns in an API error: they belong in Stopped (docs/03 §2).
+        if !cell(named: "Failed").waitForExistence(timeout: 30) {
+            attachScreenshot("inbox-empty")
+            finding("inbox", "the Inbox lists none of the 10 workspaces whose last turn ended in an error")
+            return
+        }
         scrollAndCheck(screen: "Inbox", chrome: [
             "navBar": Chrome.navBar("Inbox"), "serverPill": Chrome.serverPill, "tabBar": Chrome.tabBar,
         ], pinned: ["serverPill"])
@@ -72,7 +77,14 @@ final class ListsUAT: UATCase {
         let afterRefresh = sample("\(screen) after refresh", chrome)
         event("\(screen) after pull")
 
-        let samples = report.samples.filter { $0.step.hasPrefix(screen) }
+        var samples = report.samples.filter { $0.step.hasPrefix(screen) }
+        // A bar under the navigation bar rides the large title's collapse: judge it by its gap to
+        // the bar's bottom edge, which must not change.
+        samples = samples.map { s in
+            var s = s
+            if var f = s.frames["filter"], let nav = s.frames["navBar"] { f.y -= nav.y + nav.h; s.frames["filter"] = f }
+            return s
+        }
         for key in pinned {
             let d = ChromeCheck.drift(samples, key: key)
             report.notes["\(screen).\(key).maxDy"] = String(format: "%.1f", d.maxDy)

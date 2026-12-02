@@ -141,8 +141,22 @@ func score(_ off: Double) -> Double {
     }
     return sc
 }
+// Each relaunch blanks the screen right after its "launch" event: the best sync marker.
+var blankRuns: [Double] = []
+for s in stats where s.std < 3 { if let l = blankRuns.last, s.t - l < 1 { continue }; blankRuns.append(s.t) }
+let launches = input.events.filter { $0.name == "launch" }.map { $0.t - input.recordStart }
 var offset = input.offset ?? 0
-if input.offset == nil {
+var synced = false
+if input.offset == nil, launches.count >= 2, blankRuns.count >= 2 {
+    var best = 0, bestOff = 0.0
+    for l in launches { for b in blankRuns {
+        let off = l - b
+        let hits = launches.filter { lt in blankRuns.contains { abs(lt - off - $0) < 1.5 } }.count
+        if hits > best || (hits == best && abs(off) < abs(bestOff)) { best = hits; bestOff = off }
+    } }
+    if best * 2 >= launches.count { offset = bestOff; synced = true }
+}
+if input.offset == nil && !synced {
     var best = -1.0
     for k in stride(from: -2.0, through: 8.0, by: 0.02) {
         let s = score(k)
