@@ -93,17 +93,20 @@ export interface ResolveNodeAgentAiSettingsParams {
 /**
  * The agent's prompt-cache TTL over its resolved inheritance chain (see resolveAgentCacheTtl).
  * A run in a sub-agent workspace is a delegated run, so it reads the "subagent" profile, as its
- * model and thinking did when the task was created or reawakened.
+ * model and thinking did when the task was created or reawakened. A compaction summary is not:
+ * like top-level and continuous-compaction summaries (and like its model, see
+ * agentSession.buildAutoCompactionRequest) it stays on the interactive profile.
  */
 export function resolveChainAgentCacheTtl(
   agentId: string,
   agentAiDefaults: AgentAiDefaults | undefined,
   chain: Parameters<typeof collectDefinitionLayers>[1],
-  options?: { isSubagentWorkspace?: boolean }
+  options?: { isSubagentWorkspace?: boolean; isCompactionRequest?: boolean }
 ): AnthropicCacheTtl | undefined {
+  const delegated = options?.isSubagentWorkspace === true && options.isCompactionRequest !== true;
   return resolveAgentCacheTtl({
     targetAgentId: agentId,
-    profile: options?.isSubagentWorkspace === true ? "subagent" : "interactive",
+    profile: delegated ? "subagent" : "interactive",
     agentAiDefaults,
     ...collectDefinitionLayers(agentId, chain),
   })?.value;

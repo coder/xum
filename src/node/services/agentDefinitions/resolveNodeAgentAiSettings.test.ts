@@ -131,6 +131,13 @@ describe("resolveChainAgentCacheTtl", () => {
     expect(resolveChainAgentCacheTtl("worker", own, chain, delegated)).toBe("5m");
   });
 
+  it("keeps a compaction summary in a sub-agent workspace on the interactive profile", () => {
+    const chain = [{ id: "exec" }];
+    const defaults = { exec: { cacheTtl: "5m" as const, subagent: { cacheTtl: "1h" as const } } };
+    const summary = { isSubagentWorkspace: true, isCompactionRequest: true };
+    expect(resolveChainAgentCacheTtl("exec", defaults, chain, summary)).toBe("5m");
+  });
+
   it("merges same-ID scope refinements closer-first", () => {
     // A project exec.md (base: exec) without a TTL keeps the built-in exec's; with one, it wins.
     expect(

@@ -2397,12 +2397,6 @@ export class TurnRequestBuilder {
       effectiveToolPolicy: agentToolPolicy,
       switchableAgents: resolvedSwitchableAgents,
     } = agentResult.data;
-    agentCacheTtl.value = resolveChainAgentCacheTtl(
-      effectiveAgentId,
-      cfg.agentAiDefaults,
-      agentAiSettingsChain,
-      { isSubagentWorkspace }
-    );
     // Side conversations must not inherit completion requirements for work in the main chat.
     // Grants cap the tools; keep normal enable/disable policy but never require recovery calls.
     const effectiveToolPolicy = isSideChat
@@ -2426,6 +2420,12 @@ export class TurnRequestBuilder {
     // Before any request is sent: compaction prompts never extend the chat's prefix, and
     // the baseline must clear even when the compaction model is not on an Anthropic route.
     if (isCompactionRequest) promptCacheScope.markCompaction();
+    agentCacheTtl.value = resolveChainAgentCacheTtl(
+      effectiveAgentId,
+      cfg.agentAiDefaults,
+      agentAiSettingsChain,
+      { isSubagentWorkspace, isCompactionRequest }
+    );
     // The context the request is built from: a cleared or replaced history starts a new baseline.
     promptCacheScope.setContextEpoch(providerRequestMessages[0]?.id);
     const tokenBudgetEnabled =
