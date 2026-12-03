@@ -857,6 +857,11 @@ export const DesktopWiringLive: Layer.Layer<
     workspaceService.on("analyticsIngest", (event) => {
       ingestWorkspaceAnalytics(event.workspaceId);
     });
+    // A reset or /clear catches its session up at once, so a later search does not find it
+    // pending (and so missing from results) behind larger sessions in its own catch-up.
+    workspaceService.on("history-reset", (event) => {
+      historyIndexService.noteHistoryChanged(event.workspaceId);
+    });
     // Memory consolidation/harvest spend rides the headless-usage sidecar
     // without any chat activity; ingest promptly so background sweeps reach
     // dashboard totals instead of stranding until an unrelated stream-end

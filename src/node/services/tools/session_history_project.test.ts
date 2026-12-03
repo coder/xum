@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { SESSION_HISTORY_MAX_RESULT_BYTES } from "@/common/constants/contextBudget";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import type { ProjectConfig, ProjectsConfig } from "@/common/types/project";
@@ -166,6 +168,35 @@ describe("session_history scope project", () => {
     } finally {
       workspaces.splice(1, 0, ...removed);
     }
+  });
+
+  test("a session the index could not catch up serves none of its old rows", async () => {
+    expect(
+      (await call({ action: "search", scope: "project", query: "boot id" })).hits
+    ).toHaveLength(1);
+    // A reset lands, and the next catch-up of "past" fails (here its chat.jsonl cannot be read;
+    // in production the query budget can run out first). Its stored rows predate the reset.
+    await append(
+      "past",
+      createMuxMessage("reset", "assistant", "", { contextBoundaryKind: "reset" })
+    );
+    const chatPath = path.join(fixture.config.sessionsDir, "past", "chat.jsonl");
+    await fs.promises.rename(chatPath, `${chatPath}.moved`);
+    await fs.promises.mkdir(chatPath);
+    const pending = { sessions: 2, indexed: 1, pending: 1 };
+    const found = await call({ action: "search", scope: "project", query: "boot id" });
+    expect(found).toMatchObject({ coverage: pending, hits: [] });
+    const listed = await call({ action: "list_sessions", scope: "project" });
+    expect(listed.coverage).toEqual(pending);
+    expect(listed.sessions?.map((session) => session.workspace_id)).toEqual(["caller"]);
+    const read = await call({ action: "read", scope: "project", workspace_id: "past" });
+    expect(read).toMatchObject({ coverage: { sessions: 1, indexed: 0, pending: 1 }, parts: [] });
+
+    // Once it catches up, the reset hides the rows before it.
+    await fs.promises.rmdir(chatPath);
+    await fs.promises.rename(`${chatPath}.moved`, chatPath);
+    const after = await call({ action: "search", scope: "project", query: "boot id" });
+    expect(after).toMatchObject({ coverage: { sessions: 2, indexed: 2, pending: 0 }, hits: [] });
   });
 
   test("a part larger than the result budget is clipped and the read still advances", async () => {

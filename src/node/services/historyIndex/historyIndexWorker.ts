@@ -8,7 +8,7 @@ import type {
   HistoryIndexWorkerRequest,
   HistoryIndexWorkerResponse,
 } from "./historyIndexProtocol";
-import { HistoryIndexStore } from "./historyIndexStore";
+import { HistoryIndexStore, type Coverage, type ScopeEntry } from "./historyIndexStore";
 
 /**
  * The only owner of the history index database. Requests run one at a time on this thread, so a
@@ -29,8 +29,17 @@ type Handlers = {
   ) => HistoryIndexRequests[T]["response"];
 };
 
-const ids = (scope: ReadonlyArray<{ workspaceId: string }>) =>
-  scope.map((entry) => entry.workspaceId);
+/**
+ * Catches the request's scope up, then answers from the sessions that are current only: a
+ * session the budget left pending can still hold rows from before its latest reset or /clear.
+ */
+function answerFromCurrent<T>(
+  data: { scope: ScopeEntry[]; budgetMs: number },
+  query: (workspaceIds: string[]) => T
+): T & { coverage: Coverage } {
+  const { coverage, current } = openStore().catchUp(data.scope, data.budgetMs);
+  return { coverage, ...query(current) };
+}
 
 const handlers: Handlers = {
   init: (data) => {
@@ -38,28 +47,25 @@ const handlers: Handlers = {
     store = HistoryIndexStore.open(data.dbPath);
     return null;
   },
-  catchUp: (data) => openStore().catchUp(data.scope, data.budgetMs),
-  search: (data) => {
-    const coverage = openStore().catchUp(data.scope, data.budgetMs);
-    return {
-      coverage,
-      ...searchIndex(openStore(), { ...data.params, workspaceIds: ids(data.scope) }),
-    };
-  },
-  listSessions: (data) => {
-    const coverage = openStore().catchUp(data.scope, data.budgetMs);
-    return {
-      coverage,
-      ...listIndexedSessions(openStore(), { ...data.params, workspaceIds: ids(data.scope) }),
-    };
-  },
+  catchUp: (data) => openStore().catchUp(data.scope, data.budgetMs).coverage,
+  search: (data) =>
+    answerFromCurrent(data, (workspaceIds) =>
+      searchIndex(openStore(), { ...data.params, workspaceIds })
+    ),
+  listSessions: (data) =>
+    answerFromCurrent(data, (workspaceIds) =>
+      listIndexedSessions(openStore(), { ...data.params, workspaceIds })
+    ),
   read: (data) => {
     assert(
       data.scope.some((entry) => entry.workspaceId === data.params.workspaceId),
       "a read targets a workspace in its scope"
     );
-    const coverage = openStore().catchUp(data.scope, data.budgetMs);
-    return { coverage, ...readIndexedParts(openStore(), data.params) };
+    return answerFromCurrent(data, (workspaceIds) =>
+      workspaceIds.includes(data.params.workspaceId)
+        ? readIndexedParts(openStore(), data.params)
+        : { parts: [], hasMore: false }
+    );
   },
   remove: (data) => {
     openStore().remove(data.workspaceIds);

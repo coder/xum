@@ -76,6 +76,16 @@ export interface Coverage {
   pending: number;
 }
 
+export interface CatchUpResult {
+  coverage: Coverage;
+  /**
+   * The sessions of the scope whose index matches their files as this catch-up saw them, in
+   * scope order. A query reads only these: a pending session's rows can predate its latest
+   * reset or /clear.
+   */
+  current: string[];
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS sessions (
   ws_id TEXT PRIMARY KEY,
@@ -298,10 +308,10 @@ export class HistoryIndexStore {
   }
 
   /**
-   * Brings every session in `scope` up to date, newest first, until `budgetMs` runs out.
-   * Sessions whose files did not change cost one stat each.
+   * Brings every session in `scope` up to date, newest first, until `budgetMs` runs out, and
+   * names the sessions that are current. Sessions whose files did not change cost one stat each.
    */
-  catchUp(scope: readonly ScopeEntry[], budgetMs: number): Coverage {
+  catchUp(scope: readonly ScopeEntry[], budgetMs: number): CatchUpResult {
     const deadline = performance.now() + budgetMs;
     this.transaction(() => {
       for (const entry of scope) this.upsertMeta(entry);
@@ -312,12 +322,12 @@ export class HistoryIndexStore {
         return decideCatchUp(this.watermarkOf(entry.workspaceId), observed).kind !== "noop";
       })
       .sort((a, b) => lastModified(b.observed) - lastModified(a.observed));
-    let done = 0;
+    const pending = new Set(stale.map(({ entry }) => entry.workspaceId));
     for (const { entry } of stale) {
       if (performance.now() >= deadline) break;
       try {
         this.catchUpSession(entry.workspaceId, entry.sessionDir);
-        done++;
+        pending.delete(entry.workspaceId);
       } catch (error) {
         // One unreadable session stays pending; it must not fail the request or the others.
         log.warn("[HistoryIndex] Catch-up failed", {
@@ -326,10 +336,10 @@ export class HistoryIndexStore {
         });
       }
     }
+    const current = scope.map((entry) => entry.workspaceId).filter((id) => !pending.has(id));
     return {
-      sessions: scope.length,
-      indexed: scope.length - stale.length + done,
-      pending: stale.length - done,
+      coverage: { sessions: scope.length, indexed: current.length, pending: pending.size },
+      current,
     };
   }
 

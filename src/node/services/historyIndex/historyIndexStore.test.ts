@@ -71,7 +71,8 @@ function search(
   }));
 }
 
-const catchUp = (...workspaceIds: string[]) => store.catchUp(scopeOf(...workspaceIds), 60_000);
+const catchUp = (...workspaceIds: string[]) =>
+  store.catchUp(scopeOf(...workspaceIds), 60_000).coverage;
 const seqOf = (message: MuxMessage) => message.metadata?.historySequence;
 
 describe("HistoryIndexStore catch-up", () => {
@@ -80,7 +81,11 @@ describe("HistoryIndexStore catch-up", () => {
     expect(catchUp("ws")).toEqual({ sessions: 1, indexed: 1, pending: 0 });
     expect(search(["ws"], "server.lock")).toEqual([{ workspaceId: "ws", seq: seqOf(first)! }]);
     // Unchanged files need no work, even with a zero budget.
-    expect(store.catchUp(scopeOf("ws"), 0)).toEqual({ sessions: 1, indexed: 1, pending: 0 });
+    expect(store.catchUp(scopeOf("ws"), 0).coverage).toEqual({
+      sessions: 1,
+      indexed: 1,
+      pending: 0,
+    });
     const second = await say("ws", "m2", "the lock is held by pid 42");
     catchUp("ws");
     expect(search(["ws"], "pid 42")).toEqual([{ workspaceId: "ws", seq: seqOf(second)! }]);
@@ -292,12 +297,42 @@ describe("HistoryIndexStore catch-up", () => {
     await say("a", "a1", "one");
     await say("b", "b1", "two");
     await say("c", "c1", "three");
-    expect(store.catchUp(scopeOf("a", "b", "c"), 0)).toEqual({
+    expect(store.catchUp(scopeOf("a", "b", "c"), 0).coverage).toEqual({
       sessions: 3,
       indexed: 0,
       pending: 3,
     });
     expect(catchUp("a", "b", "c")).toEqual({ sessions: 3, indexed: 3, pending: 0 });
+  });
+});
+
+describe("HistoryIndexStore pending sessions", () => {
+  // A query catches its scope up newest first within a budget, so a session can stay pending
+  // after a change. Its stored rows then predate that change (a reset, a /clear), so a query
+  // must read only the sessions that catchUp names current.
+  const pendingAfter = async (change: () => Promise<void>) => {
+    await say("b", "b1", "pre-change zanzibar plan");
+    await say("c", "c1", "unchanged zanzibar note");
+    catchUp("b", "c");
+    await change();
+    const { coverage, current } = store.catchUp(scopeOf("b", "c"), 0);
+    expect(coverage).toEqual({ sessions: 2, indexed: 1, pending: 1 });
+    expect(search(current, "zanzibar").map((hit) => hit.workspaceId)).toEqual(["c"]);
+    expect(store.catchUp(scopeOf("b", "c"), 60_000).current).toEqual(["b", "c"]);
+  };
+
+  test("a session left pending after a reset is not current", async () => {
+    await pendingAfter(async () => {
+      await append("b", manualReset("reset"));
+    });
+    expect(search(["b"], "zanzibar")).toEqual([]);
+  });
+
+  test("a session left pending after a /clear is not current", async () => {
+    await pendingAfter(async () => {
+      expect((await fixture.historyService.clearHistory("b")).success).toBe(true);
+    });
+    expect(search(["b"], "zanzibar")).toEqual([]);
   });
 });
 
