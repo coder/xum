@@ -57,19 +57,15 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     // sendMessage writes retrySendOptions on every row it persists, agentInitiated only for a
     // send an agent started.
     const sendOptions = { model: "anthropic:claude-opus-5-5", agentId: "exec" };
+    const report = formatSubagentReportEnvelope({
+      taskId: "child",
+      agentType: "explore",
+      status: "completed",
+      title: "Report",
+      reportMarkdown: quoting,
+    });
     const rows = [
-      createMuxMessage(
-        "report",
-        "user",
-        formatSubagentReportEnvelope({
-          taskId: "child",
-          agentType: "explore",
-          status: "completed",
-          title: "Report",
-          reportMarkdown: quoting,
-        }),
-        { synthetic: true, uiVisible: true }
-      ),
+      createMuxMessage("report", "user", report, { synthetic: true, uiVisible: true }),
       createMuxMessage("update", "user", quoting, {
         synthetic: true,
         retrySendOptions: pickStartupRetrySendOptions(sendOptions, true),
@@ -82,13 +78,19 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
         synthetic: true,
         rlmPreservedTailCopy: true,
       }),
+      // A compaction follow-up re-sends what the user typed, and a report the user pasted is
+      // still the user's: the send provenance decides before the report syntax.
+      createMuxMessage("pasted-report-follow-up", "user", report, {
+        synthetic: true,
+        retrySendOptions: pickStartupRetrySendOptions(sendOptions, false),
+      }),
     ];
     const labels = neutralizeAgentEnvelopeLookalikesForProvider(rows).map((row) =>
       ["quoted", "user_pasted"].find((label) =>
         textOf(row).includes(`<${label}_mux_agent_message>`)
       )
     );
-    expect(labels).toEqual(["quoted", "quoted", "user_pasted", "user_pasted"]);
+    expect(labels).toEqual(["quoted", "quoted", "user_pasted", "user_pasted", "user_pasted"]);
   });
 
   test("keeps authentic assistant payload rows byte-for-byte intact", () => {

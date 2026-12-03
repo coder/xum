@@ -117,14 +117,18 @@ function textSourceOf(msg: MuxMessage): AgentEnvelopeLookalikeSource {
 }
 
 /**
- * A user row that carries another agent's bytes: a sub-agent's report (the UI's own test,
- * synthetic plus a report envelope, which survives tail and side-chat copies) or a send an agent
- * started (progress updates, monitor wakes). `synthetic` alone is not enough: a compaction
+ * A user row that carries another agent's bytes: a send an agent started (progress updates,
+ * monitor wakes) or a sub-agent's report (the UI's own test, synthetic plus a report envelope,
+ * which survives tail and side-chat copies). `synthetic` alone is not enough: a compaction
  * follow-up re-sends what the user typed as a synthetic row, and so does a preserved tail copy.
+ * Send provenance decides before report syntax: sendMessage writes retrySendOptions on every row
+ * it persists and a report row is appended without it, so a follow-up that re-sends a report the
+ * user pasted stays the user's. A tail copy keeps neither, so a copied report stays quoted.
  */
 function isAgentSourcedUserRow(msg: MuxMessage): boolean {
   if (msg.metadata?.synthetic !== true) return false;
-  if (msg.metadata.retrySendOptions?.agentInitiated === true) return true;
+  const sendOptions = msg.metadata.retrySendOptions;
+  if (sendOptions != null) return sendOptions.agentInitiated === true;
   return msg.parts.some(
     (part) => part.type === "text" && parseSubagentReportEnvelope(part.text) != null
   );
