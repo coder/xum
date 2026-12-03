@@ -1452,7 +1452,7 @@ export async function createOrpcServer({
 
   // --- MCP OAuth (unauthenticated redirect callback) ---
   // The OAuth provider cannot attach a mux Bearer token during redirects.
-  app.all(MCP_OAUTH_SERVER_CALLBACK_PATH, async (req, res) => {
+  app.all("/auth/mcp-oauth/callback", async (req, res) => {
     // Some providers use 307/308 redirects that preserve POST, or response_mode=form_post.
     if (req.method !== "GET" && req.method !== "POST") {
       res.sendStatus(405);
