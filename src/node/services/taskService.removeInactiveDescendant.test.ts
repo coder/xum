@@ -567,6 +567,21 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     expect(removed.data.warnings?.map((warning) => warning.kind)).toEqual(["leftover"]);
   });
 
+  test("the user's removal warns when it could not check for leftover processes", async () => {
+    const f = await setup();
+    f.setRemoval(() =>
+      Promise.resolve({
+        ...Ok(undefined),
+        processSweep: { processes: [], processCheck: "unavailable" as const },
+      })
+    );
+
+    const removed = await f.taskService.removeSubagentForUser("child", { summary: null, paths: [] });
+
+    if (!removed.success) throw new Error(removed.error);
+    expect(removed.data.warnings?.map((warning) => warning.kind)).toEqual(["leftover"]);
+  });
+
   // The structural mutation gate and the config edits run inside the real WorkspaceService removal.
   test("with a real WorkspaceService the removal nests patch lock, hold, gate and config edits", async () => {
     const config = await createTestConfig(rootDir);

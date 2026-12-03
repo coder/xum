@@ -582,11 +582,12 @@ function processSweepFields(
 
 /**
  * The user's removal reports the processes the sub-agent left running as warnings: one per
- * process still running (the user must stop it), one line for all that removal stopped, and one
- * for those it signalled without listing.
+ * process still running (the user must stop it), one line for all that removal stopped, one for
+ * those it signalled without listing, and one when it could not check at all (no /proc, as on
+ * macOS, or a sweep that failed), so the removal never reads clean when nothing was checked.
  */
 function leftoverProcessWarnings(
-  sweep: Pick<WorkspaceLifecycleResult, "processes" | "processesOmitted">
+  sweep: Pick<WorkspaceLifecycleResult, "processes" | "processesOmitted" | "processCheck">
 ): WorkspaceRemoveWarning[] {
   const processes = sweep.processes ?? [];
   const describe = (process: RemovedProcess) => `${process.pid} (${process.name})`;
@@ -613,6 +614,15 @@ function leftoverProcessWarnings(
           {
             kind: "leftover" as const,
             description: `Sent a stop signal to ${sweep.processesOmitted} more process(es) this sub-agent left running; they are not listed.`,
+          },
+        ]
+      : []),
+    ...(sweep.processCheck === "unavailable"
+      ? [
+          {
+            kind: "leftover" as const,
+            description:
+              "Could not check for processes this sub-agent left running; some may still run.",
           },
         ]
       : []),
