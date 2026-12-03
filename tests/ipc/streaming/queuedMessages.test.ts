@@ -5,12 +5,12 @@ import {
   createStreamCollector,
   waitFor,
   TEST_IMAGES,
-  modelString,
   resolveOrpcClient,
   StreamCollector,
   configureTestRetries,
   HAIKU_MODEL,
 } from "../helpers";
+import { KNOWN_MODELS } from "../../../src/common/constants/knownModels";
 import { isQueuedMessageChanged, isRestoreToInput } from "@/common/orpc/types";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 
@@ -100,7 +100,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
@@ -112,7 +112,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'SECOND' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
         expect(queueResult.success).toBe(true);
 
@@ -155,12 +155,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Count to 10 slowly",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Count to 10 slowly", KNOWN_MODELS.SONNET.id);
 
         const collector = createStreamCollector(env.orpc, workspaceId);
         collector.start();
@@ -171,7 +166,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "This message should be restored",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         // Verify message was queued
@@ -220,12 +215,7 @@ describeIntegration("Queued messages", () => {
         await collector.waitForSubscription(5000);
 
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Count to 10 slowly",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Count to 10 slowly", KNOWN_MODELS.SONNET.id);
 
         await collector.waitForEvent("stream-start", 5000);
 
@@ -234,7 +224,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "This message should be sent immediately",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         // Verify message was queued
@@ -294,7 +284,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         await collector1.waitForEvent("stream-start", 5000);
@@ -343,7 +333,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
@@ -352,7 +342,7 @@ describeIntegration("Queued messages", () => {
 
         // Queue message with image
         await sendMessage(env, workspaceId, "Describe this image", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: KNOWN_MODELS.SONNET.id,
           fileParts: [TEST_IMAGES.RED_PIXEL],
         });
 
@@ -395,7 +385,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
@@ -404,7 +394,7 @@ describeIntegration("Queued messages", () => {
 
         // Queue image-only message (empty text)
         await sendMessage(env, workspaceId, "", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: KNOWN_MODELS.SONNET.id,
           fileParts: [TEST_IMAGES.RED_PIXEL],
         });
 
@@ -444,7 +434,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
@@ -457,7 +447,7 @@ describeIntegration("Queued messages", () => {
           thinkingLevel: "off",
         });
         await sendMessage(env, workspaceId, "Message 2", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: KNOWN_MODELS.SONNET.id,
           thinkingLevel: "high",
         });
 
@@ -467,7 +457,7 @@ describeIntegration("Queued messages", () => {
         // Wait for auto-send stream to start (verifies the second stream began)
         const streamStart = await collector1.waitForEvent("stream-start", 5000);
         if (streamStart && "model" in streamStart) {
-          expect(streamStart.model).toContain("claude-sonnet-4-5");
+          expect(streamStart.model).toContain(KNOWN_MODELS.SONNET.providerModelId);
         }
 
         await collector1.waitForEvent("stream-end", 15000);
@@ -489,7 +479,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          KNOWN_MODELS.SONNET.id
         );
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
@@ -504,7 +494,7 @@ describeIntegration("Queued messages", () => {
         };
 
         await sendMessage(env, workspaceId, "Summarize this conversation into a compact form...", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: KNOWN_MODELS.SONNET.id,
           muxMetadata: compactionMetadata,
         });
 
