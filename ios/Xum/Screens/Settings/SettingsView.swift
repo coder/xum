@@ -268,7 +268,7 @@ enum SettingsPage: Hashable {
         case .agents: AgentListDetail()
         case .providers: ProviderListDetail()
         case .models: ModelListDetail()
-        case .mcp: MCPListDetail()
+        case .mcp: MCPSettingsView()
         case .serverAccess: CurrentServerAccessView()
         case .notifications: NotificationSettingsView()
         }

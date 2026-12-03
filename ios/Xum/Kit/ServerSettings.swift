@@ -233,16 +233,25 @@ final class ServerSettingsStore {
     var saveError: String?
     private(set) var loadedServerID: String?
     private let call: Call
+    private let callResult: Call
     /// Writes run one after another so a quick toggle back cannot land before the toggle it
     /// reverses (the web serializes its config writes the same way).
     private var chain: Task<Void, Never>?
 
-    init(call: @escaping Call) {
+    /// `callResult` returns a `{success: false}` body instead of throwing, for routes whose
+    /// failure carries data (an MCP test's OAuth challenge).
+    init(call: @escaping Call, callResult: Call? = nil) {
         self.call = call
+        self.callResult = callResult ?? call
     }
 
-    convenience init(client: APIClient) {
-        self.init(call: { try await client.call($0, $1) })
+    /// A read or a write outside the config snapshot (lists, tests, sessions).
+    func perform(_ c: SettingsCall) async throws -> JSONValue {
+        try await call(c.procedure, c.body)
+    }
+
+    func performResult(_ c: SettingsCall) async throws -> JSONValue {
+        try await callResult(c.procedure, c.body)
     }
 
     var preferences: JSONValue { config?["userPreferences"] ?? .object([:]) }

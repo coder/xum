@@ -148,15 +148,3 @@ struct ModelListDetail: View {
         .surfaceListRow(minHeight: 50)
     }
 }
-
-struct MCPListDetail: View {
-    var body: some View {
-        ServerDetailList(title: "MCP Servers", emptyTitle: "No MCP servers", systemImage: "powerplug") { client in
-            let res = try await client.call("mcp/list", .object([:]))
-            if let obj = res.object { return obj.keys.sorted().map { NamedItem(id: $0, name: $0) } }
-            return (res.array ?? []).compactMap { ($0["name"]?.string ?? $0["id"]?.string).map { NamedItem(id: $0, name: $0) } }
-        } row: { server in
-            Text(server.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-        }
-    }
-}

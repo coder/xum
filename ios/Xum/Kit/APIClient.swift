@@ -93,7 +93,11 @@ struct APIClient: Sendable {
     /// `sendMessage` and `resumeStream` answer only when the turn ends, with nothing before that.
     /// Their reply is not what decides a send (ComposerDraft asks the backend for the send id), but
     /// a 20-second idle timeout would still cut every longer turn's request.
-    private static let turnProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+    /// OAuth waits likewise answer only once the user finishes signing in in the browser.
+    private static let turnProcedures: Set<String> = [
+        "workspace/sendMessage", "workspace/resumeStream",
+        "mcpOauth/waitForServerFlow", "copilotOauth/waitForDeviceFlow", "codexOauth/waitForDeviceFlow",
+    ]
     private static let turnSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
