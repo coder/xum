@@ -189,13 +189,18 @@ const SOURCED_COMMANDS: ReadonlySet<MemoryCommandInput["command"]> = new Set([
   "insert",
 ]);
 
+/** Whether `command` takes a `sources` input: the commands that write text. */
+export function memoryCommandTakesSources(command: MemoryCommandInput["command"]): boolean {
+  return SOURCED_COMMANDS.has(command);
+}
+
 /**
  * Throws when `input.sources` cannot be used. Fails closed: a caller that did not resolve the
  * input into `addSources` (a run with no source policy) must not drop the citations silently.
  */
 function assertSourcesUsable(input: MemoryCommandInput, options?: MemoryWriteOptions): void {
   if (input.sources == null || input.sources.length === 0) return;
-  if (!SOURCED_COMMANDS.has(input.command)) {
+  if (!memoryCommandTakesSources(input.command)) {
     throw new Error("sources applies only to create, str_replace and insert");
   }
   if (options?.addSources === undefined) {
