@@ -1,11 +1,8 @@
 import { tool } from "ai";
-import { pluginHookContextTexts } from "@/common/utils/messages/pluginHookContext";
 import type { z } from "zod";
 import assert from "@/common/utils/assert";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import type { MuxMessage } from "@/common/types/message";
-import { isMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
-import { isDisplayOnlyFilePart } from "@/common/utils/attachments/displayOnlyFileParts";
 import { HISTORY_PROVENANCE_MAX_RECEIPT_BYTES } from "@/node/services/historyAppendProvenance";
 import {
   SESSION_HISTORY_TOOL_MAX_SCAN_BYTES,
@@ -22,80 +19,14 @@ import {
   SESSION_HISTORY_DEFAULT_READ_CHARS,
   SESSION_HISTORY_MAX_RESULT_BYTES,
 } from "@/common/constants/contextBudget";
-import {
-  getHistoryItemId,
-  isHiddenFromSessionHistory,
-} from "@/common/utils/messages/contextWindows";
+import { getHistoryItemId } from "@/common/utils/messages/contextWindows";
+import { projectHistory } from "@/node/services/historyIndex/projection";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import type { HistoryScanState } from "@/node/services/historyCursor";
 
 export type SessionHistoryArgs = z.infer<typeof TOOL_DEFINITIONS.session_history.schema>;
 export type SessionHistoryResult = z.infer<typeof TOOL_DEFINITIONS.session_history.resultSchema>;
-
-/** Traverse serialized tool payloads too: PTC records can contain nested history
- * calls or media. Do not recursively amplify a previous history-tool response.
- *
- * Tool names are collected from the same traversal so a tool_name filter can
- * only match canonical tool records (top-level parts and nestedCalls entries)
- * that survive sanitization; a `toolName` key inside ordinary input/output
- * JSON or an omitted history response never supplies a match.
- */
-function projectHistory(message: MuxMessage): { text: string; toolNames: Set<string> } {
-  const toolNames = new Set<string>();
-  if (isHiddenFromSessionHistory(message)) return { text: "", toolNames };
-  const sanitize = (
-    value: unknown,
-    depth: number,
-    kind: "json" | "tool" | "calls" | "output"
-  ): unknown => {
-    if (depth > 30) return "[nested data omitted]";
-    if (Array.isArray(value))
-      return value.map((item) => sanitize(item, depth + 1, kind === "calls" ? "tool" : kind));
-    if (!value || typeof value !== "object") return value;
-    const object = value as Record<string, unknown>;
-    if (object.toolName === "session_history") return "[session_history result omitted]";
-    if (object.type === "reasoning") return "[reasoning omitted]";
-    if (kind === "tool" && typeof object.toolName === "string") toolNames.add(object.toolName);
-    // Only canonical tool-output attachments have recursive media semantics.
-    // SDK-looking JSON and data URLs in ordinary tool arguments/results are text.
-    if (kind === "output" && (isMediaPart(value) || isDisplayOnlyFilePart(value)))
-      return "[media omitted]";
-    return Object.fromEntries(
-      Object.entries(object)
-        .filter(
-          ([key]) =>
-            !["providerMetadata", "providerOptions", "reasoning", "reasoningContent"].includes(key)
-        )
-        .map(([key, item]) => [
-          key,
-          sanitize(
-            item,
-            depth + 1,
-            kind === "tool" && key === "output"
-              ? "output"
-              : kind === "tool" && key === "nestedCalls"
-                ? "calls"
-                : kind === "output"
-                  ? "output"
-                  : "json"
-          ),
-        ])
-    );
-  };
-  const text = message.parts
-    .flatMap((part) => {
-      if (!part || typeof part !== "object") return [];
-      if (part.type === "reasoning") return [];
-      if (part.type === "file") return ["[media omitted]"];
-      if (part.type === "text") return typeof part.text === "string" ? [part.text] : [];
-      return [JSON.stringify(sanitize(part, 0, "tool"))];
-    })
-    .join("\n");
-  // A user row's prompt-hook context reached the model inside that row, so search and read_item
-  // return it too (Codex PRRT_kwDOPxxmWM6reh6Z).
-  return { text: [text, ...pluginHookContextTexts(message)].join("\n"), toolNames };
-}
 
 /**
  * Whether a caller row holds a canonical `task` creation receipt for `taskId`: a top-level
