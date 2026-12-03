@@ -101,9 +101,8 @@ describe("HistoryIndexStore catch-up", () => {
         ])
       ).success
     ).toBe(true);
-    expect(fs.existsSync(path.join(fixture.config.sessionsDir, "ws", CHAT_ARCHIVE_FILE_NAME))).toBe(
-      true
-    );
+    // Rotation sealed the first epoch into the archive.
+    await fs.promises.access(path.join(fixture.config.sessionsDir, "ws", CHAT_ARCHIVE_FILE_NAME));
     catchUp("ws");
     expect(search(["ws"], "kubernetes")).toHaveLength(1);
     expect(search(["ws"], "after the boundary")).toHaveLength(1);
@@ -175,7 +174,7 @@ describe("HistoryIndexStore catch-up", () => {
     catchUp("a", "b");
     store.remove(["a"]);
     expect(search(["a", "b"], "workspace text").map((hit) => hit.workspaceId)).toEqual(["b"]);
-    fs.rmSync(path.join(fixture.config.sessionsDir, "b"), { recursive: true });
+    await fs.promises.rm(path.join(fixture.config.sessionsDir, "b"), { recursive: true });
     catchUp("b");
     expect(search(["a", "b"], "workspace text")).toEqual([]);
   });
@@ -209,7 +208,7 @@ describe("HistoryIndexStore catch-up", () => {
     await say("ws", "m1", "derived index row");
     catchUp("ws");
     store.close();
-    fs.rmSync(dbPath);
+    await fs.promises.rm(dbPath);
     store = HistoryIndexStore.open(dbPath);
     catchUp("ws");
     expect(search(["ws"], "derived index")).toHaveLength(1);
@@ -232,11 +231,11 @@ describe("HistoryIndexStore catch-up", () => {
     const row = JSON.stringify(
       createMuxMessage("late", "user", "late archived marmalade", { historySequence: 50 })
     );
-    fs.appendFileSync(archivePath, row.slice(0, 20));
+    await fs.promises.appendFile(archivePath, row.slice(0, 20));
     catchUp("ws");
     expect(search(["ws"], "rotated first")).toHaveLength(1);
     expect(search(["ws"], "marmalade")).toEqual([]);
-    fs.appendFileSync(archivePath, `${row.slice(20)}\n`);
+    await fs.promises.appendFile(archivePath, `${row.slice(20)}\n`);
     catchUp("ws");
     expect(search(["ws"], "marmalade")).toEqual([{ workspaceId: "ws", seq: 50 }]);
     expect(search(["ws"], "rotated first")).toHaveLength(1);
@@ -265,14 +264,14 @@ describe("HistoryIndexStore queries", () => {
   });
 
   test("filters narrow hits and scope excludes other workspaces", async () => {
-    const tool = {
+    const tool: MuxToolPart = {
       type: "dynamic-tool",
       toolCallId: "c1",
       toolName: "bash",
       state: "output-available",
       input: { script: "make widget" },
       output: { output: "widget built" },
-    } as MuxToolPart;
+    };
     await say("a", "a1", "please build the widget", Date.parse("2026-01-10T00:00:00Z"));
     await append(
       "a",

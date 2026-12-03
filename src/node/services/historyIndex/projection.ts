@@ -133,11 +133,19 @@ export function clipWithMarker(text: string, max: number): string {
 function toSearchText(value: unknown): string {
   if (value == null) return "";
   if (typeof value === "string") return value;
-  if (typeof value !== "object") return String(value);
+  if (typeof value !== "object") return scalarText(value);
   if (Array.isArray(value)) return value.map(toSearchText).join("\n");
   return Object.entries(value)
     .map(([key, item]) => `${key}: ${toSearchText(item)}`)
     .join("\n");
+}
+
+/** Numbers and booleans as text; functions and symbols carry no searchable text. */
+function scalarText(value: unknown): string {
+  const type = typeof value;
+  return type === "number" || type === "boolean" || type === "bigint"
+    ? String(value as number | boolean | bigint)
+    : "";
 }
 
 function toolCallText(record: Record<string, unknown>): string {
@@ -193,12 +201,18 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** The row's item ID as a number, or null when it has no valid historySequence. */
+// dry-duplicate-ok: the history item-ID rule, unrelated to the Anthropic replay-point read.
+export function historySequenceOf(message: MuxMessage): number | null {
+  const seq: unknown = message.metadata?.historySequence;
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+}
+
 function rowContext(message: MuxMessage): RowContext | null {
-  const seq = message.metadata?.historySequence;
-  if (!Number.isSafeInteger(seq) || (seq as number) < 0) return null;
-  if (isHiddenFromSessionHistory(message)) return null;
+  const seq = historySequenceOf(message);
+  if (seq == null || isHiddenFromSessionHistory(message)) return null;
   return {
-    seq: seq as number,
+    seq,
     role: message.role,
     human: isHumanMessage(message),
     textKind: isSummaryRow(message.metadata) ? "summary" : "text",

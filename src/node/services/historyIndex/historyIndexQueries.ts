@@ -11,7 +11,11 @@ export const SNIPPET_OPEN = "«";
 export const SNIPPET_CLOSE = "»";
 export const SNIPPET_TOKENS = 32;
 
-const str = (value: unknown): string | null => (value == null ? null : String(value));
+// SQLite hands back text, numbers or null for these columns.
+const str = (value: unknown): string | null => {
+  if (typeof value === "string") return value;
+  return typeof value === "number" || typeof value === "bigint" ? String(value) : null;
+};
 const num = (value: unknown): number | null => (value == null ? null : Number(value));
 
 /** `alias.column op ?` conditions for the filters that are set, with their parameters. */

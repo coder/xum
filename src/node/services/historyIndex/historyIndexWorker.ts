@@ -17,6 +17,7 @@ import { HistoryIndexStore } from "./historyIndexStore";
 
 let store: HistoryIndexStore | null = null;
 
+// dry-duplicate-ok: an init-order guard like analyticsWorker's getConn, over another database.
 function openStore(): HistoryIndexStore {
   assert(store, "history index worker used before init");
   return store;

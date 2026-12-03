@@ -56,7 +56,7 @@ beforeEach(async () => {
     {
       rootDir: fixture.config.rootDir,
       sessionsDir: fixture.config.sessionsDir,
-      loadConfigOrDefault: () => ({ projects }) as ProjectsConfig,
+      loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
     },
     () => true
   );
@@ -123,7 +123,7 @@ describe("HistoryIndexService", () => {
     const match = toFtsMatchQuery("owner") ?? "";
     expect((await service.search(scope, { match, limit: 10 })).hits).toHaveLength(1);
     // Workspace removal deletes the session directory, then emits the hint.
-    fs.rmSync(path.join(fixture.config.sessionsDir, "a2"), { recursive: true });
+    await fs.promises.rm(path.join(fixture.config.sessionsDir, "a2"), { recursive: true });
     service.noteWorkspaceRemoved("a2");
     // Shutdown queues behind the removal on the worker, so the file is final afterwards.
     await service.dispose();

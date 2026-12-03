@@ -7,14 +7,15 @@ import {
 } from "./projection";
 
 function toolPart(toolName: string, input: unknown, output?: unknown): MuxToolPart {
-  return {
+  const part: MuxToolPart = {
     type: "dynamic-tool",
     toolCallId: `call-${toolName}`,
     toolName,
     state: "output-available",
     input,
     output,
-  } as MuxToolPart;
+  };
+  return part;
 }
 
 function userRow(text: string, metadata: MuxMessage["metadata"] = {}): MuxMessage {

@@ -1,3 +1,4 @@
+/* eslint-disable local/no-sync-fs-methods -- this module runs only on the history index worker, which owns its thread: blocking reads keep each catch-up one plain SQLite transaction. */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { isErrnoWithCode } from "@/node/utils/fs";

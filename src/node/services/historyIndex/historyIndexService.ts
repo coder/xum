@@ -22,6 +22,8 @@ export const HISTORY_INDEX_BACKGROUND_SLICE_MS = 3_000;
 
 type Request<T extends HistoryIndexTask> = HistoryIndexRequests[T]["request"];
 type Response<T extends HistoryIndexTask> = HistoryIndexRequests[T]["response"];
+type QueryTask = "search" | "listSessions" | "read";
+type QueryParams<T extends QueryTask> = Request<T>["params"];
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -63,26 +65,30 @@ export class HistoryIndexService {
     return projectScopeOf(this.allEntries(), callerWorkspaceId);
   }
 
-  search(scope: ScopeEntry[], params: Request<"search">["params"]): Promise<Response<"search">> {
-    this.ensureBackfill();
-    return this.dispatch("search", { scope, budgetMs: HISTORY_INDEX_QUERY_BUDGET_MS, params });
+  search(scope: ScopeEntry[], params: QueryParams<"search">): Promise<Response<"search">> {
+    return this.query("search", scope, params);
   }
 
   listSessions(
     scope: ScopeEntry[],
-    params: Request<"listSessions">["params"]
+    params: QueryParams<"listSessions">
   ): Promise<Response<"listSessions">> {
-    this.ensureBackfill();
-    return this.dispatch("listSessions", {
-      scope,
-      budgetMs: HISTORY_INDEX_QUERY_BUDGET_MS,
-      params,
-    });
+    return this.query("listSessions", scope, params);
   }
 
-  read(scope: ScopeEntry[], params: Request<"read">["params"]): Promise<Response<"read">> {
+  read(scope: ScopeEntry[], params: QueryParams<"read">): Promise<Response<"read">> {
+    return this.query("read", scope, params);
+  }
+
+  /** A query catches its own scope up first (pull-based freshness), within the query budget. */
+  private query<T extends QueryTask>(
+    task: T,
+    scope: ScopeEntry[],
+    params: QueryParams<T>
+  ): Promise<Response<T>> {
     this.ensureBackfill();
-    return this.dispatch("read", { scope, budgetMs: HISTORY_INDEX_QUERY_BUDGET_MS, params });
+    const request = { scope, budgetMs: HISTORY_INDEX_QUERY_BUDGET_MS, params };
+    return this.dispatch(task, request as Request<T>);
   }
 
   /** Push hint after a transcript write (stream end): catch that session up in the background. */
@@ -171,7 +177,9 @@ export class HistoryIndexService {
     const worker = new Worker(resolveWorkerScriptPath(__filename, "historyIndexWorker"));
     worker.unref();
     worker.on("message", (response: HistoryIndexWorkerResponse) => this.settle(response));
-    worker.on("error", (error) => this.onWorkerGone(worker, error));
+    worker.on("error", (error: unknown) => {
+      this.onWorkerGone(worker, error instanceof Error ? error : new Error(getErrorMessage(error)));
+    });
     worker.on("exit", (code) => {
       this.onWorkerGone(worker, new Error(`history index worker exited with code ${code}`));
     });

@@ -48,7 +48,7 @@ beforeEach(async () => {
     {
       rootDir: fixture.config.rootDir,
       sessionsDir: fixture.config.sessionsDir,
-      loadConfigOrDefault: () => ({ projects }) as ProjectsConfig,
+      loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
     },
     () => true
   );

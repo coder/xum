@@ -19,7 +19,7 @@ import {
   type SessionWatermark,
 } from "./catchUp";
 import { forEachRow, openIfPresent, readAnchor, statIfPresent } from "./historyFiles";
-import { projectMessageParts, type IndexedPart } from "./projection";
+import { historySequenceOf, projectMessageParts, type IndexedPart } from "./projection";
 import {
   openSqliteDatabase,
   type SqlRow,
@@ -191,6 +191,7 @@ function openAtVersion(dbPath: string): SqliteDatabase {
 class FloorTracker {
   private unreadableRun: Buffer[] = [];
 
+  // dry-duplicate-ok: a two-field parameter-property constructor; any class of that shape matches.
   constructor(
     public floor: number,
     public maxSeq: number
@@ -226,8 +227,7 @@ class FloorTracker {
   }
 
   private accept(message: MuxMessage): void {
-    const seq = message.metadata?.historySequence;
-    const known = Number.isSafeInteger(seq) && (seq as number) >= 0 ? (seq as number) : null;
+    const known = historySequenceOf(message);
     // A repaired reset can reuse an old sequence, so the floor also covers every row read
     // before it.
     if (isManualHistoryReset(message))
@@ -261,6 +261,7 @@ export class HistoryIndexStore {
 
   /** Opens the index at `dbPath`, rebuilding it from nothing when its version or file is bad. */
   static open(dbPath: string): HistoryIndexStore {
+    // eslint-disable-next-line local/no-sync-fs-methods -- runs on the index worker's own thread, which node:sqlite blocks anyway.
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     try {
       return new HistoryIndexStore(openAtVersion(dbPath));
