@@ -66,6 +66,16 @@ describe("getSlashCommandSuggestions", () => {
     const suggestions = getSlashCommandSuggestions("/plan ", { variant: "creation" });
     expect(suggestions).toEqual([]);
   });
+
+  it("finds subcommands by name or by a description word", () => {
+    const byName = getSlashCommandSuggestions("/plan op", { variant: "workspace" });
+    const byDescription = getSlashCommandSuggestions("/plan ext", { variant: "workspace" });
+
+    for (const suggestions of [byName, byDescription]) {
+      expect(suggestions.map((s) => s.replacement)).toEqual(["/plan open"]);
+    }
+    expect(getSlashCommandSuggestions("/plan xyz", { variant: "workspace" })).toEqual([]);
+  });
   it("hides experiment-gated commands when their experiments are disabled", () => {
     const suggestions = getSlashCommandSuggestions("/", {
       isExperimentEnabled: () => false,
