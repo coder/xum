@@ -32,7 +32,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-/** Parse the persisted overrides file contents (shared by the service and CLI reads). */
+/** Parse the persisted overrides file contents. */
 async function readOverridesFile(filePath: string): Promise<Map<ExperimentId, boolean>> {
   const overrides = new Map<ExperimentId, boolean>();
   try {
@@ -86,26 +86,6 @@ function freezeMcpAppsUpgradeDefault(
   if (relevant && !overrides.has(EXPERIMENT_IDS.MCP_APPS)) {
     overrides.set(EXPERIMENT_IDS.MCP_APPS, false);
   }
-}
-
-/**
- * One-shot read of a persisted experiment override for standalone CLIs
- * (debug/workflow) that run without an ExperimentsService instance. Applies
- * the same file format and platform-support semantics as the service.
- */
-export async function readPersistedExperimentEnabled(
-  experimentId: ExperimentId,
-  options?: { xumHome?: string; platform?: NodeJS.Platform }
-): Promise<boolean> {
-  assert(experimentId in EXPERIMENTS, `Unknown experimentId: ${experimentId}`);
-
-  if (!isExperimentSupportedOnPlatform(experimentId, options?.platform ?? process.platform)) {
-    return false;
-  }
-
-  const xumHome = options?.xumHome ?? getXumHome();
-  const overrides = await readOverridesFile(path.join(xumHome, EXPERIMENT_OVERRIDES_FILE_NAME));
-  return overrides.get(experimentId) === true;
 }
 
 /**
@@ -169,7 +149,7 @@ export class ExperimentsService {
 
     await this.withOverridesLock(async (lease) => {
       // Merge the individual mutation into current disk state. A stale sibling
-      // changing an unrelated flag must never restore withdrawn Design consent.
+      // changing an unrelated flag must never restore withdrawn consent.
       const next = await readOverridesFile(this.overridesFilePath);
       const value = this.isExperimentSupported(experimentId) ? enabled : null;
       if (value == null) next.delete(experimentId);

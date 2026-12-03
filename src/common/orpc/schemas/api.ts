@@ -1,9 +1,4 @@
 import { AgentPluginImportedComponentsSchema } from "@/common/config/schemas/agentPluginInstalls";
-import {
-  ClaudeDesignSettingsSchema,
-  ClaudeDesignStatusSchema,
-  ClaudeDesignExperimentSnapshotSchema,
-} from "./claudeDesign";
 import { FlightRecorderStatusSchema } from "./perfFlightRecorder";
 import { ComputerUsePermissionKindSchema, ComputerUseStatusSchema } from "./computerUse";
 import { eventIterator } from "@orpc/server";
@@ -266,10 +261,6 @@ export const computerUse = {
 
 // Experiments
 export const experiments = {
-  onDesignChange: {
-    input: z.void(),
-    output: eventIterator(ClaudeDesignExperimentSnapshotSchema),
-  },
   // Experiment control for the perf flight recorder: pushes the backend-adopted
   // status so every renderer follows toggles made anywhere (Settings, CLI, reload).
   onPerfFlightRecorderChange: {
@@ -1171,7 +1162,6 @@ export const projects = {
  * Global config lives in <xumHome>/mcp.jsonc, with optional repo overrides in <projectPath>/.xum/mcp.jsonc.
  */
 export const mcp = {
-  designStatus: { input: z.void(), output: ClaudeDesignStatusSchema },
   /** OpenAI structured settings of one workspace server (`openai/settings`). */
   settings: {
     read: {
@@ -1205,12 +1195,6 @@ export const mcp = {
       input: MCPSettingsRunToolParamsSchema,
       output: ResultSchema(MCPSettingsOpenAppResultSchema, z.string()),
     },
-  },
-  configureDesign: {
-    input: ClaudeDesignSettingsSchema.pick({ source: true, reuseEnabled: true }).partial({
-      source: true,
-    }),
-    output: ClaudeDesignStatusSchema,
   },
   list: {
     input: MCPListParamsSchema,

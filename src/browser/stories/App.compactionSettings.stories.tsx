@@ -31,15 +31,6 @@ function setupCompactionSettings(mode: "legacy" | "defaults" | "conflict" = "leg
   set.mockImplementation(client.experiments.set);
   client.experiments = {
     set,
-    onDesignChange: () =>
-      Promise.resolve(
-        wrapAsyncIterator(
-          (async function* () {
-            yield await Promise.resolve({ enabled: false, revision: 0 });
-          })(),
-          {}
-        )
-      ),
     // The flight recorder status stream: off, like a fresh profile.
     onPerfFlightRecorderChange: () =>
       Promise.resolve(
