@@ -60,25 +60,6 @@ private struct NamedItem: Identifiable {
     var ok: Bool?
 }
 
-struct AgentListDetail: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        ServerDetailList(title: "Agents", emptyTitle: "No agents", systemImage: "cpu") { client in
-            let res = try await client.call("agents/list", try SettingsView.agentDiscovery(model))
-            return (res.array ?? []).compactMap { item -> NamedItem? in
-                guard let id = item["id"]?.string else { return nil }
-                return NamedItem(id: id, name: item["name"]?.string ?? item["title"]?.string ?? id, detail: id)
-            }
-        } row: { agent in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(agent.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                Text(agent.detail ?? "").textStyle(.code, size: 12).foregroundStyle(XumColor.contentSecondary)
-            }
-        }
-    }
-}
-
 struct ProviderListDetail: View {
     var body: some View {
         ServerDetailList(title: "Providers", emptyTitle: "No providers", systemImage: "key") { client in

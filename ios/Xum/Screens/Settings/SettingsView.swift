@@ -265,7 +265,7 @@ enum SettingsPage: Hashable {
         case .serverAppearance: ServerAppearanceSettingsView()
         case .terminal: TerminalEditorSettingsView()
         case .behavior: BehaviorSettingsView()
-        case .agents: AgentListDetail()
+        case .agents: AgentsSettingsView()
         case .providers: ProviderListDetail()
         case .models: ModelListDetail()
         case .mcp: MCPSettingsView()

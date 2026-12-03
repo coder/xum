@@ -11,6 +11,9 @@ struct AgentDescriptor: Identifiable, Hashable, Sendable {
     var uiSelectable: Bool
     /// `uiColor` when it is a hex color; other CSS values fall back to the agent's default.
     var colorHex: String?
+    var subagentRunnable = false
+    /// The agent whose AI settings this one inherits (`aiSettingsBase`, else `base`).
+    var aiBase: String?
 
     init?(json: JSONValue) {
         guard let id = json["id"]?.string else { return nil }
@@ -20,6 +23,8 @@ struct AgentDescriptor: Identifiable, Hashable, Sendable {
         scope = Scope(rawValue: json["scope"]?.string ?? "") ?? .builtIn
         uiSelectable = json["uiSelectable"]?.bool ?? false
         colorHex = json["uiColor"]?.string.flatMap { $0.wholeMatch(of: /#?[0-9A-Fa-f]{6}/) != nil ? $0 : nil }
+        subagentRunnable = json["subagentRunnable"]?.bool ?? false
+        aiBase = json["aiSettingsBase"]?.string ?? json["base"]?.string
     }
 
     init(id: String, name: String, description: String? = nil, scope: Scope = .builtIn, uiSelectable: Bool = true, colorHex: String? = nil) {
