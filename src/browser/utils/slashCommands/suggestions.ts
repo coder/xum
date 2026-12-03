@@ -6,6 +6,7 @@ import {
   matchesNameBySegmentPrefix,
   matchesTextByWordPrefix,
 } from "@/browser/utils/suggestionMatching";
+import type { InvocableSkill } from "@/common/types/agentSkill";
 import { MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
 import { formatSkillMenuDescription } from "@/common/utils/agentSkills/skillLookupName";
 import { formatModelDisplayName } from "@/common/utils/ai/modelDisplay";
@@ -44,36 +45,35 @@ function selectMatchingSuggestions(
   return [...nameMatches, ...descriptionMatches];
 }
 
-function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidate[] {
-  const commandCandidates = COMMAND_DEFINITIONS.filter((definition) =>
-    isSlashCommandVisible(definition, context)
-  ).map((definition) => {
-    const appendSpace = definition.appendSpace ?? true;
-    return {
-      name: definition.key,
-      suggestion: {
-        id: `command:${definition.key}`,
-        display: `/${definition.key}`,
-        description: definition.description,
-        replacement: `/${definition.key}${appendSpace ? " " : ""}`,
-      },
-    };
-  });
-
-  const formatScopeLabel = (scope: string): string => {
-    if (scope === "global") {
-      return "user";
+function buildCommandCandidates(context: SlashSuggestionContext): SlashCandidate[] {
+  return COMMAND_DEFINITIONS.filter((definition) => isSlashCommandVisible(definition, context)).map(
+    (definition) => {
+      const appendSpace = definition.appendSpace ?? true;
+      return {
+        name: definition.key,
+        suggestion: {
+          id: `command:${definition.key}`,
+          display: `/${definition.key}`,
+          description: definition.description,
+          replacement: `/${definition.key}${appendSpace ? " " : ""}`,
+        },
+      };
     }
-    return scope;
-  };
+  );
+}
 
-  // user-invocable: false skills are hidden from user-facing invocation surfaces
-  // (this covers both the chat slash menu and the command palette skill list).
-  const invocableSkills = (context.agentSkills ?? [])
+const formatScopeLabel = (scope: string): string => (scope === "global" ? "user" : scope);
+
+// user-invocable: false skills are hidden from user-facing invocation surfaces
+// (this covers both the chat slash menu and the command palette skill list).
+function listInvocableSkillsForMenu(context: SlashSuggestionContext): InvocableSkill[] {
+  return (context.agentSkills ?? [])
     .filter((skill) => skill.userInvocable !== false)
     .filter((skill) => !SLASH_COMMAND_DEFINITION_MAP.has(skill.name));
+}
 
-  const skillCandidates = invocableSkills.map((skill) => ({
+function buildSkillCandidates(invocableSkills: readonly InvocableSkill[]): SlashCandidate[] {
+  return invocableSkills.map((skill) => ({
     name: skill.name,
     suggestion: {
       id: `skill:${skill.name}`,
@@ -89,12 +89,16 @@ function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidat
       replacement: `/${skill.name} `,
     },
   }));
+}
 
-  // Agent Plugins: manifest-contributed commands are pure data-driven entries
-  // whose replacement IS the expansion text (no parser/send-path involvement).
-  // Built-in command keys and skill names take precedence on collision.
-  const claimedSkillNames = new Set(invocableSkills.map((skill) => skill.name));
-  const pluginCommandCandidates = (context.pluginCommands ?? [])
+// Agent Plugins: manifest-contributed commands are pure data-driven entries
+// whose replacement IS the expansion text (no parser/send-path involvement).
+// Built-in command keys and skill names take precedence on collision.
+function buildPluginCommandCandidates(
+  context: SlashSuggestionContext,
+  claimedSkillNames: ReadonlySet<string>
+): SlashCandidate[] {
+  return (context.pluginCommands ?? [])
     .filter(
       (command) =>
         !SLASH_COMMAND_DEFINITION_MAP.has(command.name) && !claimedSkillNames.has(command.name)
@@ -108,8 +112,10 @@ function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidat
         replacement: command.expansion,
       },
     }));
+}
 
-  const promptCandidates = (context.mcpPrompts ?? []).map((prompt) => {
+function buildPromptCandidates(context: SlashSuggestionContext): SlashCandidate[] {
+  return (context.mcpPrompts ?? []).map((prompt) => {
     const argumentHint = (prompt.arguments ?? [])
       .map((argument) => `[${argument.name}${argument.required ? "" : "?"}]`)
       .join(" ");
@@ -123,9 +129,11 @@ function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidat
       },
     };
   });
+}
 
-  // Model alias one-shot suggestions (e.g., /haiku, /sonnet, /opus+high).
-  const modelAliasCandidates = Object.entries(MODEL_ABBREVIATIONS).map(([alias, modelId]) => ({
+// Model alias one-shot suggestions (e.g., /haiku, /sonnet, /opus+high).
+function buildModelAliasCandidates(): SlashCandidate[] {
+  return Object.entries(MODEL_ABBREVIATIONS).map(([alias, modelId]) => ({
     name: alias,
     suggestion: {
       id: `model-oneshot:${alias}`,
@@ -134,13 +142,16 @@ function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidat
       replacement: `/${alias} `,
     },
   }));
+}
 
+function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidate[] {
+  const invocableSkills = listInvocableSkillsForMenu(context);
   return [
-    ...commandCandidates,
-    ...skillCandidates,
-    ...pluginCommandCandidates,
-    ...promptCandidates,
-    ...modelAliasCandidates,
+    ...buildCommandCandidates(context),
+    ...buildSkillCandidates(invocableSkills),
+    ...buildPluginCommandCandidates(context, new Set(invocableSkills.map((skill) => skill.name))),
+    ...buildPromptCandidates(context),
+    ...buildModelAliasCandidates(),
   ];
 }
 
