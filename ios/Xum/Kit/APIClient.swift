@@ -98,6 +98,10 @@ struct APIClient: Sendable {
         "workspace/sendMessage", "workspace/resumeStream",
         "mcpOauth/waitForServerFlow", "copilotOauth/waitForDeviceFlow", "codexOauth/waitForDeviceFlow",
         "coderOauth/waitForDesktopFlow",
+        // Plugin previews, installs and update checks clone git repositories, which can stay
+        // silent longer than the default idle timeout.
+        "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
+        "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
     ]
     private static let turnSession: URLSession = {
         let c = configuration()
