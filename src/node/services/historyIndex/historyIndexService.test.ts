@@ -178,7 +178,7 @@ describe("HistoryIndexService", () => {
     // The cut-off request fails, and the disposed service takes no more.
     expect(await busy).toBeInstanceOf(Error);
     await expect(slow.search(a1, { match, limit: 5 })).rejects.toThrow("disposed");
-    // Bun's terminate() lets the running task finish (Node interrupts it, and SQLite rolls the
-    // catch-up back), so the database is not read here: the built-dist check covers that.
+    // dispose() does not wait for terminate() to stop the busy thread, so the database is not
+    // read here; the rollback is checked against the built app under Electron.
   });
 });

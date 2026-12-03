@@ -239,9 +239,9 @@ export class HistoryIndexService {
   }
 
   /**
-   * Asks the worker to close the database after the requests already queued, then terminates
-   * it. An idle worker answers at once. A busy one gets the shutdown grace: a running slice can
-   * take seconds, and a quit must not wait for it.
+   * Asks the worker to close the database after the requests already queued, gives it the
+   * shutdown grace to answer (a running slice can take seconds, and a quit must not wait for
+   * it), then terminates it.
    */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -250,16 +250,14 @@ export class HistoryIndexService {
     await this.started?.catch(() => undefined);
     const worker = this.worker;
     if (worker == null) return;
-    // Every request is pending until the worker answers it, so none pending means idle. The
-    // grace timer is armed only then: under Bun a timer around terminate() can crash the
-    // process, and an idle worker needs no bound.
-    const busy = this.pending.size > 0;
     const closed = this.post(worker, "shutdown", {}).then(
       () => true,
       () => false
     );
-    const graceMs = this.options.shutdownGraceMs ?? HISTORY_INDEX_SHUTDOWN_GRACE_MS;
-    const inTime = busy ? await settlesWithin(closed, graceMs) : await closed;
+    const inTime = await settlesWithin(
+      closed,
+      this.options.shutdownGraceMs ?? HISTORY_INDEX_SHUTDOWN_GRACE_MS
+    );
     // Fails the requests the worker did not answer, and sends later ones to ensureWorker, which
     // refuses them.
     this.onWorkerGone(worker, new Error("history index service is disposed"));
@@ -268,10 +266,9 @@ export class HistoryIndexService {
       await terminated;
       return;
     }
-    // Under Node and Electron, terminate() stops a busy thread at its next return to
-    // JavaScript, and SQLite rolls back the open transaction. It is not awaited: one long native
-    // call (a SQLite statement) holds the thread until it returns, and so does Bun's runtime
-    // until the task ends; a quit must not wait for either.
+    // terminate() stops a busy thread at its next return to JavaScript, and SQLite rolls back
+    // the open transaction. It is not awaited: one long native call (a SQLite statement) holds
+    // the thread until it returns, and a quit must not wait for that.
     terminated.catch((error: unknown) => {
       log.debug("[HistoryIndex] Worker terminate failed", { error: getErrorMessage(error) });
     });
