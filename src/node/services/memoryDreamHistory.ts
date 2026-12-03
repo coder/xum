@@ -98,42 +98,56 @@ function readStatus(
   result: SessionHistoryResult,
   index: DreamHistoryIndex
 ): SourceCheckStatus {
-  if (!result.success) {
-    if (result.error !== "workspace_not_in_project") return "unchecked";
-    return index.projectScope(source.workspaceId) == null ? "workspace_removed" : "out_of_scope";
-  }
+  if (!result.success) return failedReadStatus(source, result.error, index);
   if (result.parts?.some((part) => part.item_id === source.itemId) === true) return "resolved";
   return (result.coverage?.pending ?? 1) > 0 ? "unchecked" : "missing";
 }
 
-function createLedger(statuses: ReadonlyMap<string, SourceCheckStatus>): DreamSourceLedger {
+function failedReadStatus(
+  source: MemorySource,
+  error: string | undefined,
+  index: DreamHistoryIndex
+): SourceCheckStatus {
+  if (error !== "workspace_not_in_project") return "unchecked";
+  return index.projectScope(source.workspaceId) == null ? "workspace_removed" : "out_of_scope";
+}
+
+function resolveReadCitations(
+  statuses: ReadonlyMap<string, SourceCheckStatus>,
+  raw: readonly string[]
+): SourceResolution {
+  const sources = raw.flatMap((entry) => {
+    const source = parseMemorySource(entry);
+    return source && statuses.get(formatMemorySource(source)) === "resolved" ? [source] : [];
+  });
+  if (raw.length <= MEMORY_SOURCES_MAX_PER_FILE && sources.length === raw.length) {
+    return { ok: true, sources };
+  }
   return {
-    resolveCitations(raw) {
-      const sources = raw.flatMap((entry) => {
-        const source = parseMemorySource(entry);
-        return source && statuses.get(formatMemorySource(source)) === "resolved" ? [source] : [];
-      });
-      if (raw.length <= MEMORY_SOURCES_MAX_PER_FILE && sources.length === raw.length) {
-        return { ok: true, sources };
-      }
-      return {
-        ok: false,
-        error: `sources may name only rows this run read and found (source_status resolved), at most ${MEMORY_SOURCES_MAX_PER_FILE}; never cite a row you did not read.`,
-      };
-    },
-    describe(before, after) {
-      const beforeKeys = new Set(before.map(formatMemorySource));
-      const afterKeys = new Set(after.map(formatMemorySource));
-      const keys = [...new Set([...beforeKeys, ...afterKeys])];
-      if (keys.length === 0) return undefined;
-      const parts = keys.map((key) => {
-        const status = statuses.get(key);
-        const change = !afterKeys.has(key) ? " (dropped)" : !beforeKeys.has(key) ? " (added)" : "";
-        return `${key} ${status === undefined ? "not read" : STATUS_LABEL[status]}${change}`;
-      });
-      return `sources: ${parts.join("; ")}`;
-    },
+    ok: false,
+    error: `sources may name only rows this run read and found (source_status resolved), at most ${MEMORY_SOURCES_MAX_PER_FILE}; never cite a row you did not read.`,
   };
+}
+
+function describeCitations(
+  statuses: ReadonlyMap<string, SourceCheckStatus>,
+  before: readonly MemorySource[],
+  after: readonly MemorySource[]
+): string | undefined {
+  const beforeKeys = new Set(before.map(formatMemorySource));
+  const afterKeys = new Set(after.map(formatMemorySource));
+  const keys = [...new Set([...beforeKeys, ...afterKeys])];
+  if (keys.length === 0) return undefined;
+  const parts = keys.map((key) => {
+    const status = statuses.get(key);
+    return `${key} ${status === undefined ? "not read" : STATUS_LABEL[status]}${changeOf(key, beforeKeys, afterKeys)}`;
+  });
+  return `sources: ${parts.join("; ")}`;
+}
+
+function changeOf(key: string, before: ReadonlySet<string>, after: ReadonlySet<string>): string {
+  if (!after.has(key)) return " (dropped)";
+  return before.has(key) ? "" : " (added)";
 }
 
 /** What the history tool adds to one dream run's request; nothing but a prompt line without one. */
@@ -206,7 +220,10 @@ export function createDreamHistory(args: {
   });
   return {
     tool: historyTool,
-    ledger: createLedger(statuses),
+    ledger: {
+      resolveCitations: (raw) => resolveReadCitations(statuses, raw),
+      describe: (before, after) => describeCitations(statuses, before, after),
+    },
     stopWhen: ({ steps }) => steps.length + calls >= args.maxSteps,
   };
 }
