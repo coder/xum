@@ -144,6 +144,7 @@ import {
 } from "@/node/runtime/runtimeHelpers";
 import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
 import { runBackgroundInit } from "@/node/runtime/runtimeFactory";
+import type { WorkspaceProcessSweep } from "@/node/runtime/workspaceProcessSweep";
 import {
   WorkspaceMutationInProgressError,
   workspaceUseLeasesFor,
@@ -295,6 +296,7 @@ import {
   AgentReportInlineToolArgsSchema,
   AgentReportSubmittedReportSchema,
   TaskToolResultSchema,
+  type RemovedProcess,
   type SubagentGitPatchArtifact,
 } from "@/common/utils/tools/toolDefinitions";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
@@ -460,6 +462,12 @@ export interface SubagentRemovalOptions {
    * found under the locks differs, so it never deletes what the confirmation did not list.
    */
   acknowledgedWork?: SubagentRemovalPreview;
+  /**
+   * Stop the processes the sub-agent left running and report them (RemovalCheckoutOptions).
+   * Set by removeInactiveDescendantAgentTask, the entry of task_remove and the user's removal;
+   * the parent removal's cascade does not set it.
+   */
+  stopLeftoverProcesses?: boolean;
 }
 
 export interface SubagentRemovalPreview {
@@ -532,7 +540,10 @@ interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
 
 /** Forwards a successful removal's warnings to the caller and maps the removal result. */
 function reportInactiveTaskRemoval(
-  result: Result<void> & { warnings?: WorkspaceRemoveWarning[] },
+  result: Result<void> & {
+    warnings?: WorkspaceRemoveWarning[];
+    processSweep?: WorkspaceProcessSweep;
+  },
   removal: InactiveTaskRemoval
 ): Result<WorkspaceLifecycleResult, string> {
   if (result.success && result.warnings?.length)
@@ -544,6 +555,7 @@ function reportInactiveTaskRemoval(
           action: "remove",
           ...removal.target,
           ...forcedDeletionFields(removal.forcedDeletion, true, result.warnings),
+          ...processSweepFields(result.processSweep),
         }
       : {
           status: "error",
@@ -554,6 +566,46 @@ function reportInactiveTaskRemoval(
           ...forcedDeletionFields(removal.forcedDeletion, false),
         }
   );
+}
+
+/** The removed result's fields for what the sweep found; none when it found nothing. */
+function processSweepFields(
+  sweep: WorkspaceProcessSweep | undefined
+): Pick<WorkspaceLifecycleResult, "processes" | "processCheck"> {
+  if (sweep == null) return {};
+  return {
+    ...(sweep.processes.length > 0 ? { processes: sweep.processes } : {}),
+    ...(sweep.processCheck != null ? { processCheck: sweep.processCheck } : {}),
+  };
+}
+
+/**
+ * The user's removal reports the processes the sub-agent left running as warnings: one per
+ * process still running (the user must stop it), one line for all that removal stopped.
+ */
+function leftoverProcessWarnings(
+  processes: readonly RemovedProcess[] = []
+): WorkspaceRemoveWarning[] {
+  const describe = (process: RemovedProcess) => `${process.pid} (${process.command})`;
+  const stopped = processes.filter((process) => process.outcome === "stopped");
+  return [
+    ...processes
+      .filter((process) => process.outcome === "still_running")
+      .map(
+        (process): WorkspaceRemoveWarning => ({
+          kind: "leftover",
+          description: `Process ${describe(process)}, started by this sub-agent, is still running; stop it yourself.`,
+        })
+      ),
+    ...(stopped.length > 0
+      ? [
+          {
+            kind: "leftover" as const,
+            description: `Stopped ${stopped.length} process(es) this sub-agent left running: ${stopped.map(describe).join(", ")}.`,
+          },
+        ]
+      : []),
+  ];
 }
 
 /**
@@ -16904,8 +16956,13 @@ export class TaskService implements AgentTaskIntegration {
     assert(ownerWorkspaceId.length > 0, "removeInactiveDescendantAgentTask requires owner");
     assert(taskId.length > 0, "removeInactiveDescendantAgentTask requires taskId");
 
+    // Only a removal someone asked for (task_remove, the user's removal) sweeps the processes the
+    // sub-agent left running; a root workspace's removal cascade calls the locked variant.
     return await this.withTaskTreeLifecycleLock(taskId, () =>
-      this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, options)
+      this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, {
+        ...options,
+        stopLeftoverProcesses: true,
+      })
     );
   }
 
@@ -17142,11 +17199,15 @@ export class TaskService implements AgentTaskIntegration {
     }
     // Bound to the attempt checked inactive above (#4478): another backend can reawaken the task
     // during the awaits since, and the removal must then refuse instead of deleting its checkout.
+    const checkoutOptions = {
+      ...(removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : {}),
+      ...(removal.options?.stopLeftoverProcesses === true ? { stopLeftoverProcesses: true } : {}),
+    };
     const result = await this.workspaceService.removeWhileTaskTreeLocked(
       removal.taskId,
       true,
       { expectedAttemptId: removal.entry.workspace.taskAttemptId },
-      removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : undefined
+      Object.keys(checkoutOptions).length > 0 ? checkoutOptions : undefined
     );
     return reportInactiveTaskRemoval(result, removal);
   }
@@ -17322,6 +17383,7 @@ export class TaskService implements AgentTaskIntegration {
     switch (result.data.status) {
       case "removed":
       case "already_removed":
+        warnings.push(...leftoverProcessWarnings(result.data.processes));
         return Ok(warnings.length > 0 ? { warnings } : {});
       case "active":
         return Err("Stop the sub-agent before removing it.");

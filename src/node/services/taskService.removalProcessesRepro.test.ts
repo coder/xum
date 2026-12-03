@@ -9,7 +9,6 @@ import type { BashToolResult } from "@/common/types/tools";
 import type { Config } from "@/node/config";
 import { getXumEnv } from "@/node/runtime/initHook";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
-import { expectReproFailure } from "@/node/utils/repro.testHarness";
 import { localBgWorkspaceDir } from "./backgroundProcessExecutor";
 import type { BackgroundProcessManager } from "./backgroundProcessManager";
 import { HistoryService } from "./historyService";
@@ -37,10 +36,10 @@ import {
   createWorkspaceServiceForTest,
 } from "./workspaceService.testHarness";
 
-// Repro: `task_remove` removes a sub-agent and leaves processes the sub-agent started running,
-// with no owner and no mention in its result. Each repro wraps its body in expectReproFailure,
-// so it passes only while it fails at its "Target assertion" (a fix makes it fail: then turn it
-// into a plain test that also checks the result lists what removal stopped).
+// Repro: `task_remove` removed a sub-agent and left processes the sub-agent started running,
+// with no owner and no mention in its result. Removal's background cleanup stops only the
+// process groups of running tasks, so a sub-agent removal also sweeps what the sub-agent left
+// outside them (workspaceProcessSweep.ts) and lists it.
 //
 // Real stack: TaskService, WorkspaceService and BackgroundProcessManager, a worktree checkout the
 // removal deletes, and the sub-agent's processes started through the real bash tool with the
@@ -196,10 +195,11 @@ describe("task_remove and the processes its sub-agent started", () => {
       removeChild,
       pidFile,
       checkoutExists,
+      taskService,
     };
   }
 
-  test("a daemon that a finished background task started outlives the removal", async () => {
+  test("removal stops and lists a daemon that a finished background task left running", async () => {
     const s = await setup();
     // A server started the usual way from a background task: the task's script ends at once.
     const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
@@ -215,23 +215,27 @@ describe("task_remove and the processes its sub-agent started", () => {
     expect(isAlive(daemonPid)).toBe(true);
 
     expect(await s.removeChild()).toEqual({
-      results: [{ status: "removed", taskId: s.childId, workspaceId: s.childId }],
+      results: [
+        {
+          status: "removed",
+          taskId: s.childId,
+          workspaceId: s.childId,
+          // The daemon is still in the finished task's process group, so the result names it.
+          processes: [
+            { pid: daemonPid, command: "sleep 300", taskId: started.taskId, outcome: "stopped" },
+          ],
+        },
+      ],
     });
     expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
     expect(await s.checkoutExists()).toBe(false);
-
-    await expectReproFailure(
-      () => {
-        // Target assertion: nothing the removed sub-agent started is still running.
-        expect(isAlive(daemonPid)).toBe(false);
-      },
-      { matcher: "toBe", expected: "false", received: "true" }
-    );
+    // Nothing the removed sub-agent started is still running.
+    expect(isAlive(daemonPid)).toBe(false);
   }, 30_000);
 
   // `setsid` is util-linux; a host without it cannot start this job.
   test.skipIf(Bun.which("setsid") == null)(
-    "a job that a foreground bash call detached with setsid outlives the removal",
+    "removal stops and lists a job that a foreground bash call detached with setsid",
     async () => {
       const s = await setup();
       // The detach recipe agents use for jobs that must outlive the call: the call returns at once.
@@ -245,19 +249,48 @@ describe("task_remove and the processes its sub-agent started", () => {
       expect(isAlive(jobPid)).toBe(true);
 
       expect(await s.removeChild()).toEqual({
-        results: [{ status: "removed", taskId: s.childId, workspaceId: s.childId }],
+        results: [
+          {
+            status: "removed",
+            taskId: s.childId,
+            workspaceId: s.childId,
+            // Xum never tracked this job: no task ID.
+            processes: [{ pid: jobPid, command: "sleep 300", outcome: "stopped" }],
+          },
+        ],
       });
       expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
       expect(await s.checkoutExists()).toBe(false);
-
-      await expectReproFailure(
-        () => {
-          // Target assertion: nothing the removed sub-agent started is still running.
-          expect(isAlive(jobPid)).toBe(false);
-        },
-        { matcher: "toBe", expected: "false", received: "true" }
-      );
+      // Nothing the removed sub-agent started is still running.
+      expect(isAlive(jobPid)).toBe(false);
     },
     30_000
   );
+
+  test("the user's removal stops a leftover daemon and reports it as a warning", async () => {
+    const s = await setup();
+    const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
+    if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
+    const daemonPid = await readPid(s.pidFile);
+    // Exited first: cleanup would otherwise stop the daemon with its running task's group.
+    await waitFor(
+      async () =>
+        (await s.backgroundProcessManager.getProcess(started.backgroundProcessId))?.status ===
+        "exited",
+      "the background task's exit"
+    );
+
+    const removed = await s.taskService.removeSubagentForUser(s.childId, {
+      summary: null,
+      paths: [],
+    });
+
+    expect(removed.success).toBe(true);
+    if (!removed.success) throw new Error(removed.error);
+    // One summary warning for the processes removal stopped; it names the daemon's pid.
+    expect(removed.data.warnings).toHaveLength(1);
+    expect(removed.data.warnings?.[0]?.description).toContain(String(daemonPid));
+    expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
+    expect(isAlive(daemonPid)).toBe(false);
+  }, 30_000);
 });

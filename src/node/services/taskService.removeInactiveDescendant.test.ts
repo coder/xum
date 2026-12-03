@@ -42,6 +42,8 @@ import {
 // refusals one at a time.
 
 const ATTEMPT_ID = "att_00000000000000a1";
+/** The checkout options of every removal through the public entry (task_remove, the user). */
+const SWEEP = { stopLeftoverProcesses: true };
 const HOLD_ERROR = "held by the test";
 const WARNING: WorkspaceRemoveWarning = { kind: "leftover", description: "/leftover/child" };
 /** Matches any message: the tests never assert prose. */
@@ -406,7 +408,7 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     expect(f.hold.mock.calls).toEqual(
       Array.from({ length: 7 }, () => ["child", { ...holdOptions, operation: "remove" }])
     );
-    const removal = ["child", true, { expectedAttemptId: ATTEMPT_ID }, undefined];
+    const removal = ["child", true, { expectedAttemptId: ATTEMPT_ID }, SWEEP];
     expect(f.remove.mock.calls).toEqual([removal, removal]);
     // The checks read the entry and the patch artifact taken before the awaits.
     const workspace: unknown = expect.objectContaining({ id: "child", taskAttemptId: ATTEMPT_ID });
@@ -443,7 +445,7 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
       "patch-unlock",
     ]);
     expect(f.remove.mock.calls).toEqual([
-      ["child", true, { expectedAttemptId: ATTEMPT_ID }, { mutationGateHeld: true }],
+      ["child", true, { expectedAttemptId: ATTEMPT_ID }, { mutationGateHeld: true, ...SWEEP }],
     ]);
   }, 20_000);
 
@@ -482,9 +484,9 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     );
 
     expect(f.remove.mock.calls).toEqual([
-      ["child", true, { expectedAttemptId: ATTEMPT_ID }, undefined],
-      ["child", true, { expectedAttemptId: nextAttemptId }, undefined],
-      ["child", true, { expectedAttemptId: nextAttemptId }, { mutationGateHeld: true }],
+      ["child", true, { expectedAttemptId: ATTEMPT_ID }, SWEEP],
+      ["child", true, { expectedAttemptId: nextAttemptId }, SWEEP],
+      ["child", true, { expectedAttemptId: nextAttemptId }, { mutationGateHeld: true, ...SWEEP }],
     ]);
     // An empty warning list is not forwarded.
     expect(f.onRemovalWarnings).not.toHaveBeenCalled();
@@ -524,7 +526,7 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
       ...["patch-lock", "wait-patch", "tombstone", "remove", "patch-unlock"],
     ]);
     expect(f.remove.mock.calls).toEqual([
-      ["child", true, { expectedAttemptId: ATTEMPT_ID }, undefined],
+      ["child", true, { expectedAttemptId: ATTEMPT_ID }, SWEEP],
     ]);
   });
 

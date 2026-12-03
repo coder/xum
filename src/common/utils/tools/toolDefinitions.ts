@@ -1241,6 +1241,26 @@ export const TaskRemoveToolArgsSchema = z
   })
   .strict();
 
+/** A process a removed sub-agent started that its removal found still running. */
+export const RemovedProcessSchema = z
+  .object({
+    pid: z.number().int(),
+    /** Its command line, truncated. */
+    command: z.string(),
+    /** The background task (bash:<id>) whose process group it was in. */
+    taskId: z.string().optional(),
+    outcome: z.enum(["stopped", "still_running"]),
+  })
+  .strict();
+export type RemovedProcess = z.infer<typeof RemovedProcessSchema>;
+
+/** What a sub-agent removal did to the processes the sub-agent left running. */
+const RemovedProcessesResultFields = {
+  processes: z.array(RemovedProcessSchema).optional(),
+  /** No /proc on the host, or the sweep did not finish: unlisted processes may still run. */
+  processCheck: z.literal("unavailable").optional(),
+};
+
 const TaskRemoveToolBaseResultSchema = z.object({
   taskId: z.string(),
   workspaceId: z.string().optional(),
@@ -1248,6 +1268,7 @@ const TaskRemoveToolBaseResultSchema = z.object({
   paths: z.array(z.string()).optional(),
   /** What a forced removal deleted: the work, the checkout and the branch. */
   deletedWork: z.string().optional(),
+  ...RemovedProcessesResultFields,
   error: z.string().optional(),
 });
 
@@ -1437,6 +1458,8 @@ const TaskWorkspaceLifecycleBaseResultSchema = z.object({
   deletedWork: z.string().optional(),
   activeTaskIds: z.array(z.string()).optional(),
   descendantTaskIds: z.array(z.string()).optional(),
+  // Set only by a sub-agent removal (TaskService.removeInactiveDescendantAgentTask).
+  ...RemovedProcessesResultFields,
   note: z.string().optional(),
   error: z.string().optional(),
 });

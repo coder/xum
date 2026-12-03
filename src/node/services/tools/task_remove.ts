@@ -61,6 +61,9 @@ export const createTaskRemoveTool: ToolFactory = (config: ToolConfiguration) => 
               // Only a forced removal sets these; otherwise they are undefined and leave the JSON.
               deletedWork: data.deletedWork,
               paths: data.paths,
+              // What removal did to the processes the child left running, when it found any.
+              processes: data.processes,
+              processCheck: data.processCheck,
             });
             break;
           case "error":
