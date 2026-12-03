@@ -299,6 +299,58 @@ describe("TaskService", () => {
     expect(explicitChild?.taskAiPins).toEqual({ serviceTier: "default" });
   }, 20_000);
 
+  test("a parent chat's Ultrafast runs its children at Standard; a Settings Ultrafast reaches them", async () => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["aaaaaaaaaa", "cccccccccc"], "bbbbbbbbbb");
+    const projectPath = await createTestProject(rootDir, "repo", { initGit: false });
+    const parentId = "1111111111";
+    const parentSettings = {
+      model: "openai:gpt-5.5",
+      thinkingLevel: "high" as const,
+      serviceTier: "ultrafast" as const,
+    };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        {
+          path: projectPath,
+          id: parentId,
+          name: "parent",
+          createdAt: new Date().toISOString(),
+          runtimeConfig: { type: "local" },
+          aiSettings: parentSettings,
+        },
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+    const inherited = await createAgentTask(taskService, parentId, "inherit the parent's speed");
+    assert(inherited.success);
+    expect(findWorkspaceInConfig(config, inherited.data.taskId)?.aiSettings?.serviceTier).toBe(
+      "default"
+    );
+    expect(sendMessage).toHaveBeenCalledWith(
+      inherited.data.taskId,
+      "inherit the parent's speed",
+      expect.objectContaining({ serviceTier: "default" }),
+      expect.anything()
+    );
+
+    // The user's Settings choice for this sub-agent is consent for its children.
+    await config.editConfig((cfg) => {
+      cfg.agentAiDefaults = { explore: { serviceTier: "ultrafast" } };
+      return cfg;
+    });
+    const granted = await createAgentTask(taskService, parentId, "run at the configured speed");
+    assert(granted.success);
+    expect(findWorkspaceInConfig(config, granted.data.taskId)?.aiSettings?.serviceTier).toBe(
+      "ultrafast"
+    );
+  }, 20_000);
+
   test("grouped children keep an explicit speed through the reservation and the queue", async () => {
     const config = await createTestConfig(rootDir);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
