@@ -91,6 +91,28 @@ describe.skipIf(process.platform !== "linux")("the workspace process sweep scrip
     }
   }, 30_000);
 
+  test("a host without grep cannot be checked, and leaves the process alone", async () => {
+    const workspaceId = `sweep${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const leftover = sleepWithWorkspaceId(workspaceId);
+    const dir = await fsPromises.mkdtemp(`${os.tmpdir()}/sweep-`);
+    try {
+      // An empty PATH leaves bash's builtins only, as on a runtime image without grep.
+      const result = await execBuffered(
+        new LocalRuntime(dir),
+        `env PATH= ${Bun.which("bash") ?? "/bin/bash"} -c ${shellQuote(buildWorkspaceProcessSweepScript(workspaceId))}`,
+        { cwd: dir, timeout: 30 }
+      );
+
+      expect(parseWorkspaceProcessSweep(result.stdout, new Map())).toEqual({
+        processes: [],
+        processCheck: "unavailable",
+      });
+      expect(isAlive(leftover.pid)).toBe(true);
+    } finally {
+      await fsPromises.rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("stops a child that a process starts from its SIGTERM handler", async () => {
     const workspaceId = `sweep${randomUUID().replaceAll("-", "").slice(0, 10)}`;
     const dir = await fsPromises.mkdtemp(`${os.tmpdir()}/sweep-`);
