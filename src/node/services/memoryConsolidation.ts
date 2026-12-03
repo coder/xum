@@ -414,6 +414,20 @@ function sourcesRejection(
   return resolved.ok ? null : resolved.error;
 }
 
+/**
+ * The rails a run's dry run and its write both hand to MemoryService, so a preview refuses what
+ * the write would. The secret pre-check (staticRejection) sees only the new text; this one sees
+ * the file the write would leave. The run may cite only rows it read and found, in the `sources`
+ * input and in the text alike; a run without a ledger (harvest, refine) adds no citation.
+ */
+function writeRails(rails: MutationRails, input: MemoryCommandInput): MemoryWriteOptions {
+  return {
+    rejectSecretLike: rails.rejectSecretLike,
+    sources: input.sources,
+    checkSources: rails.sourceLedger?.resolveCitations,
+  };
+}
+
 /** A memory file's citations as it stands, [] when it cannot be read (missing, a directory). */
 async function citationsOf(rails: MutationRails, virtualPath: string): Promise<MemorySource[]> {
   const read = await rails.memoryService.readFileWithSha(rails.ctx, virtualPath);
@@ -714,11 +728,12 @@ export function createConsolidationMemoryTool(args: {
         // invalid/oversized proposal be staged, rendered in full into chat,
         // and only rejected by the real handler at /refine apply AFTER the
         // user approved, consuming the staged set as a silent no-op.
-        const invalid = await validateMutationForStaging(memoryService, ctx, input, {
-          rejectSecretLike: args.rejectSecretLike,
-          sources: input.sources,
-          checkSources: rails.sourceLedger?.resolveCitations,
-        });
+        const invalid = await validateMutationForStaging(
+          memoryService,
+          ctx,
+          input,
+          writeRails(rails, input)
+        );
         // Stored like every other row (persistedTarget, persistedNote): a redacting dry run (the
         // debug CLI's --dry-run) must not keep a credential that names a file, and the refusal
         // note quotes the path.
@@ -737,14 +752,10 @@ export function createConsolidationMemoryTool(args: {
 
       const { result, note } = await runWithSourcesNote(rails, target, () =>
         executeMemoryCommand(memoryService, ctx, input, () => null, toolCallId, {
+          ...writeRails(rails, input),
           expectedTargetFingerprint: args.expectedTargetFingerprints?.get(toolCallId),
           abortSignal: args.abortSignal,
           rejectPinned: true,
-          // The pre-check above sees only the new text; this one sees the file the write would leave.
-          rejectSecretLike: args.rejectSecretLike,
-          // The run may cite only rows it read and found, in the input and in the text alike;
-          // a run without a ledger (harvest, refine) adds no citation.
-          checkSources: rails.sourceLedger?.resolveCitations,
         })
       );
       journal.push({ ...persistedTarget(rails, target), applied: result.success, note });
