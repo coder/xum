@@ -228,6 +228,28 @@ describe("session_history scope project", () => {
     expect(any.hits?.map((hit) => hit.item_id).sort()).toEqual(["0", "1"]);
   });
 
+  // Models passed match: "any" as an input (9 of 14 project-search errors in an eval), so it is one.
+  test('match "any" skips the all-terms pass; the default keeps it', async () => {
+    const hitsOf = (result: Awaited<ReturnType<typeof call>>) =>
+      result.hits?.map((hit) => `${hit.workspace_id}:${hit.item_id}`).sort();
+    const query = "lock stale";
+    const all = await call({ action: "search", scope: "project", query });
+    expect([all.match, hitsOf(all)]).toEqual(["all", ["past:0"]]);
+    const any = await call({ action: "search", scope: "project", query, match: "any" });
+    expect([any.match, hitsOf(any)]).toEqual(["any", ["caller:0", "past:0"]]);
+    expect(await call({ action: "search", scope: "project", query, match: "all" })).toEqual(all);
+    // One term has no OR form, so "any" answers as "all".
+    const one = await call({ action: "search", scope: "project", query: "stale", match: "any" });
+    expect([one.match, hitsOf(one)]).toEqual(["all", ["past:0"]]);
+    expect(await call({ action: "search", query: "lock", match: "any" })).toEqual({
+      success: false,
+      error: "filters_unsupported",
+    });
+    expect(
+      await call({ action: "read", scope: "project", workspace_id: "past", match: "any" })
+    ).toEqual({ success: false, error: "filters_unsupported", unsupported_args: ["match"] });
+  });
+
   test("a control character in a query is not an index failure", async () => {
     const result = await call({ action: "search", scope: "project", query: "\u0000boot id" });
     expect(result).toMatchObject({ success: true, match: "all" });

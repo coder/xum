@@ -61,6 +61,7 @@ const PROJECT_ARGS: Record<ProjectAction, ReadonlySet<ArgName>> = {
     "action",
     "scope",
     "query",
+    "match",
     "role",
     "tool_name",
     "human_only",
@@ -84,6 +85,7 @@ const PROJECT_ARGS: Record<ProjectAction, ReadonlySet<ArgName>> = {
 
 // Arguments only scope "project" reads; the own-workspace actions reject them.
 const PROJECT_ONLY_ARGS: readonly ArgName[] = [
+  "match",
   "workspace_id",
   "human_only",
   "since",
@@ -296,6 +298,7 @@ async function search(
   const found = await index.search(searchScope, {
     match,
     anyMatch: toFtsAnyTermQuery(args.query),
+    matchMode: args.match,
     role: args.role,
     toolName: args.tool_name,
     humanOnly: args.human_only,

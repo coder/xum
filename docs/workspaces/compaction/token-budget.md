@@ -56,7 +56,7 @@ The boundary, lead-in, and triggering message or continuation are saved as one a
 With **Agent Memory** on (Token Budget is not required), `session_history` also takes `scope: "project"`. The agent can then list, search and read the transcripts of every workspace in its project, archived and sub-agent workspaces included. It cannot read workspaces of other projects.
 
 - `list_sessions` lists the project's workspaces by last activity, newest first.
-- `search` ranks full-text matches of every word in the query. When no message part holds every word, it returns the parts that hold any of them and says so (`match: "any"`). Punctuation is safe, so `server.lock` works as typed. Use quotes for an exact phrase and a trailing `*` for a prefix. Filters narrow by role, tool, workspace, messages a person typed, and date.
+- `search` ranks full-text matches of every word in the query. When no message part holds every word, it returns the parts that hold any of them and says so (`match: "any"`). Passing `match: "any"` asks for any word at once. Punctuation is safe, so `server.lock` works as typed. Use quotes for an exact phrase and a trailing `*` for a prefix. Filters narrow by role, tool, workspace, messages a person typed, and date.
 - `read` returns a workspace's transcript parts in order, from one item ID to another.
 
 Each workspace's privacy floor still applies: nothing before its latest manual reset (`/clear --soft`) is searchable. Secret-like values are redacted before they reach the index, and results carry no instructions.

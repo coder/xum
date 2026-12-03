@@ -35,6 +35,8 @@ export interface SearchParams {
   match: string;
   /** Asked when `match` finds nothing: the same terms ORed (toFtsAnyTermQuery). */
   anyMatch?: string | null;
+  /** The tool's `match` input: "any" asks `anyMatch` at once, without `match` first. */
+  matchMode?: "all" | "any" | null;
   workspaceIds: readonly string[];
   role?: string | null;
   toolName?: string | null;
@@ -57,16 +59,19 @@ export interface SearchHit {
 }
 
 /**
- * Best bm25 matches of `match` first, or of `anyMatch` when `match` finds nothing; `match` in
- * the result says which one answered.
+ * Best bm25 matches of `match` first, or of `anyMatch` when `match` finds nothing or
+ * `matchMode` is "any"; `match` in the result says which one answered.
  */
 export function searchIndex(
   reader: IndexReader,
   params: SearchParams
 ): { hits: SearchHit[]; hasMore: boolean; match: "all" | "any" } {
-  const all = searchMatching(reader, params, params.match);
-  if (all.hits.length > 0 || params.anyMatch == null) return { ...all, match: "all" };
-  return { ...searchMatching(reader, params, params.anyMatch), match: "any" };
+  const { anyMatch } = params;
+  if (params.matchMode !== "any" || anyMatch == null) {
+    const all = searchMatching(reader, params, params.match);
+    if (all.hits.length > 0 || anyMatch == null) return { ...all, match: "all" };
+  }
+  return { ...searchMatching(reader, params, anyMatch), match: "any" };
 }
 
 /** One MATCH expression's hits within the filters. Fetches one extra row to report has_more. */
