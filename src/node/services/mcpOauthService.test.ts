@@ -18,7 +18,13 @@ import {
   type OAuthDiscoveryState,
 } from "@modelcontextprotocol/client";
 import { Ok } from "@/common/types/result";
-import { XUM_MCP_OAUTH_CLIENT_ID } from "@/common/constants/mcpOauthClientMetadata";
+import {
+  SELF_HOSTED_CLIENT_METADATA_PATH,
+  XUM_MCP_OAUTH_CLIENT_ID,
+  XUM_MCP_OAUTH_CLIENT_METADATA,
+  redirectUriMatches,
+  selfHostedClientMetadataDocument,
+} from "@/common/constants/mcpOauthClientMetadata";
 import superblinkMetadata from "./__fixtures__/superblinkAuthorizationServerMetadata.json";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import type { Result } from "@/common/types/result";
@@ -2502,6 +2508,45 @@ describe("McpOauthService OAuth flows", () => {
     }
   });
 
+  /** How the fake authorization server fetches a client ID metadata document. */
+  type FetchClientDocument = (url: string) => Promise<{ status: number; body?: unknown }>;
+
+  /** The shared document as the docs site serves it once deployed. Others 404. */
+  const fetchHostedDocument: FetchClientDocument = (url) =>
+    Promise.resolve(
+      url === XUM_MCP_OAUTH_CLIENT_ID
+        ? { status: 200, body: XUM_MCP_OAUTH_CLIENT_METADATA }
+        : { status: 404 }
+    );
+
+  /** Every document 404s, as the shared URL does before the docs site deploys it. */
+  const refuseAllDocuments: FetchClientDocument = () => Promise.resolve({ status: 404 });
+
+  /**
+   * A fetch that reaches this Xum server's document route through a TLS-terminating proxy
+   * (server.test.ts runs the route itself through createOrpcServer).
+   */
+  function fetchFromXumServer(xum: McpOauthService): FetchClientDocument {
+    return (url) => {
+      const { host, pathname, protocol } = new URL(url);
+      const document =
+        pathname === SELF_HOSTED_CLIENT_METADATA_PATH
+          ? xum.serveClientMetadataDocument({ host, "x-forwarded-proto": protocol.slice(0, -1) })
+          : undefined;
+      return Promise.resolve(document ? { status: 200, body: document } : { status: 404 });
+    };
+  }
+
+  interface CimdFixture {
+    serverUrl: string;
+    paths: string[];
+    tokenRequests: Array<{ params: URLSearchParams; authorization?: string }>;
+    /** Each authorization request the server answered, with its status. */
+    authorizeRequests: Array<{ params: URLSearchParams; status: number }>;
+    /** Each document the server fetched, with what it got back. */
+    documentFetches: Array<{ url: string; status: number; body?: unknown }>;
+  }
+
   /**
    * An MCP server (401 at /mcp) that is its own authorization server and answers discovery
    * with Superblink's metadata (coder/faucet, a server that wants a client ID metadata
@@ -2509,43 +2554,94 @@ describe("McpOauthService OAuth flows", () => {
    * https://superblink.coderite.app/.well-known/oauth-authorization-server. Only the origin
    * is rewritten, to this local server. `overrides` replaces fields; undefined drops one.
    * Registration answers client ID "dcr-client-id".
+   *
+   * Its authorization endpoint acts as faucet was observed to: for a URL client_id it first
+   * fetches the document (through `fetchDocument`), answers 400 when the fetch fails, the
+   * document names another client_id or it lists no matching redirect URI, and otherwise
+   * redirects (303) to its consent page. Other client IDs are registered ones (200).
    */
   async function withCimdAuthServer(
-    overrides: Record<string, unknown>,
-    run: (fixture: {
-      serverUrl: string;
-      paths: string[];
-      tokenRequests: Array<{ params: URLSearchParams; authorization?: string }>;
-    }) => Promise<void>
+    options: {
+      overrides?: Record<string, unknown>;
+      fetchDocument?: FetchClientDocument;
+      /** Serve protected resource metadata for /mcp with these scopes_supported. */
+      resourceScopes?: string[];
+    },
+    run: (fixture: CimdFixture) => Promise<void>
   ): Promise<void> {
-    const paths: string[] = [];
-    const tokenRequests: Array<{ params: URLSearchParams; authorization?: string }> = [];
+    const fetchDocument = options.fetchDocument ?? fetchHostedDocument;
+    const fixture: Omit<CimdFixture, "serverUrl"> = {
+      paths: [],
+      tokenRequests: [],
+      authorizeRequests: [],
+      documentFetches: [],
+    };
+
+    async function authorizeStatus(params: URLSearchParams): Promise<number> {
+      const clientId = params.get("client_id") ?? "";
+      if (!clientId.startsWith("https://")) return 200;
+      const fetched = await fetchDocument(clientId);
+      fixture.documentFetches.push({ url: clientId, ...fetched });
+      const document = fetched.body as { client_id?: unknown; redirect_uris?: unknown } | undefined;
+      if (fetched.status !== 200 || document?.client_id !== clientId) return 400;
+      const redirectUris = Array.isArray(document.redirect_uris) ? document.redirect_uris : [];
+      const redirectUri = params.get("redirect_uri") ?? "";
+      return redirectUris.some(
+        (registered) =>
+          typeof registered === "string" && redirectUriMatches(registered, redirectUri)
+      )
+        ? 303
+        : 400;
+    }
+
     const server = createServer((req, res) => {
       void (async () => {
         let body = "";
         for await (const chunk of req) body += Buffer.from(chunk as Uint8Array).toString("utf-8");
-        const pathname = (req.url ?? "/").split("?")[0];
-        paths.push(pathname);
-        if (pathname === "/.well-known/oauth-authorization-server") {
+        const url = new URL(req.url ?? "/", "http://fixture");
+        fixture.paths.push(url.pathname);
+        if (url.pathname === "/.well-known/oauth-authorization-server") {
           const recorded = JSON.stringify(superblinkMetadata).replaceAll(
             "https://superblink.coderite.app",
             `http://${req.headers.host ?? ""}`
           );
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ...(JSON.parse(recorded) as object), ...overrides }));
+          res.end(JSON.stringify({ ...(JSON.parse(recorded) as object), ...options.overrides }));
           return;
         }
-        if (pathname === "/oauth/register") {
+        if (
+          url.pathname === "/.well-known/oauth-protected-resource/mcp" &&
+          options.resourceScopes !== undefined
+        ) {
+          const origin = `http://${req.headers.host ?? ""}`;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              resource: `${origin}/mcp`,
+              authorization_servers: [origin],
+              scopes_supported: options.resourceScopes,
+            })
+          );
+          return;
+        }
+        if (url.pathname === "/oauth/authorize") {
+          const status = await authorizeStatus(url.searchParams);
+          fixture.authorizeRequests.push({ params: url.searchParams, status });
+          res.writeHead(status, status === 303 ? { location: "/oauth/consent/pending" } : {});
+          res.end();
+          return;
+        }
+        if (url.pathname === "/oauth/register") {
           res.writeHead(201, { "content-type": "application/json" });
           res.end(JSON.stringify({ ...(JSON.parse(body) as object), client_id: "dcr-client-id" }));
           return;
         }
-        if (pathname === "/oauth/token") {
-          tokenRequests.push({
+        if (url.pathname === "/oauth/token") {
+          fixture.tokenRequests.push({
             params: new URLSearchParams(body),
             authorization: req.headers.authorization,
           });
-          const n = tokenRequests.length;
+          const n = fixture.tokenRequests.length;
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -2556,7 +2652,7 @@ describe("McpOauthService OAuth flows", () => {
           );
           return;
         }
-        res.statusCode = pathname === "/mcp" ? 401 : 404;
+        res.statusCode = url.pathname === "/mcp" ? 401 : 404;
         res.end();
       })();
     });
@@ -2564,7 +2660,7 @@ describe("McpOauthService OAuth flows", () => {
     try {
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("Failed to bind");
-      await run({ serverUrl: `http://127.0.0.1:${address.port}/mcp`, paths, tokenRequests });
+      await run({ serverUrl: `http://127.0.0.1:${address.port}/mcp`, ...fixture });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -2580,8 +2676,12 @@ describe("McpOauthService OAuth flows", () => {
     expect(added).toEqual({ success: true, data: undefined });
   }
 
-  test("a desktop sign-in to a CIMD server signs in and refreshes as Xum's metadata document, without DCR (#8183)", async () => {
-    await withCimdAuthServer({}, async ({ serverUrl, paths, tokenRequests }) => {
+  function registrations(paths: string[]): number {
+    return paths.filter((pathname) => pathname === "/oauth/register").length;
+  }
+
+  test("a desktop sign-in to a server that accepts Xum's metadata document signs in and refreshes as it, without DCR (#8183)", async () => {
+    await withCimdAuthServer({}, async ({ serverUrl, paths, tokenRequests, authorizeRequests }) => {
       await addCimdServer(serverUrl);
       const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
       if (!start.success) throw new Error(start.error);
@@ -2589,6 +2689,9 @@ describe("McpOauthService OAuth flows", () => {
       expect(authorizeUrl.searchParams.get("client_id")).toBe(XUM_MCP_OAUTH_CLIENT_ID);
       expect(authorizeUrl.searchParams.get("redirect_uri")).toBe(start.data.redirectUri);
       expect(start.data.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+      // One probe, which did not follow the server's redirect to its consent page.
+      expect(authorizeRequests.map((request) => request.status)).toEqual([303]);
+      expect(paths).not.toContain("/oauth/consent/pending");
 
       // The recorded metadata advertises RFC 9207, so the callback carries the issuer.
       const callbackUrl = new URL(start.data.redirectUri);
@@ -2600,6 +2703,8 @@ describe("McpOauthService OAuth flows", () => {
         success: true,
         data: undefined,
       });
+      // The callback leg reuses the client: no second probe.
+      expect(authorizeRequests).toHaveLength(1);
       // A public client: the client ID in the body, no secret, no Basic auth.
       expect(tokenRequests).toHaveLength(1);
       expect(tokenRequests[0].params.get("grant_type")).toBe("authorization_code");
@@ -2622,31 +2727,94 @@ describe("McpOauthService OAuth flows", () => {
       expect(tokenRequests[1].params.get("refresh_token")).toBe("rt-1");
       expect(tokenRequests[1].params.get("client_id")).toBe(XUM_MCP_OAUTH_CLIENT_ID);
       // Registration is advertised but never used.
-      expect(paths).not.toContain("/oauth/register");
+      expect(registrations(paths)).toBe(0);
     });
   });
 
-  test.each([
-    ["does not advertise", { client_id_metadata_document_supported: undefined }],
-    ["refuses", { client_id_metadata_document_supported: false }],
-  ] as const)(
-    "a desktop sign-in to a server that %s client ID metadata documents registers a client (#8183)",
-    async (_name, overrides) => {
-      await withCimdAuthServer(overrides, async ({ serverUrl, paths }) => {
+  test("the probe sends the authorization request the browser opens, with its own state and PKCE (#8183)", async () => {
+    await withCimdAuthServer(
+      {
+        overrides: { scopes_supported: ["chat", "offline_access"] },
+        resourceScopes: ["chat"],
+      },
+      async ({ serverUrl, authorizeRequests }) => {
+        await addCimdServer(serverUrl);
+        const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
+        if (!start.success) throw new Error(start.error);
+        const opened = new URL(start.data.authorizeUrl).searchParams;
+        // auth() derived these from the resource metadata and the server's scopes.
+        expect(opened.get("scope")).toBe("chat offline_access");
+        expect(opened.get("resource")).toBe(serverUrl);
+        expect(authorizeRequests).toHaveLength(1);
+        const probe = authorizeRequests[0].params;
+        const sharedParams = (params: URLSearchParams) =>
+          [...params].filter(([name]) => name !== "state" && name !== "code_challenge").sort();
+        expect(sharedParams(probe)).toEqual(sharedParams(opened));
+        expect(probe.get("state")).not.toBe(opened.get("state"));
+        expect(probe.get("code_challenge")).not.toBe(opened.get("code_challenge"));
+        await service.cancelDesktopFlow(start.data.flowId);
+      }
+    );
+  });
+
+  // Superblink today: the shared document is not deployed, so the server refuses it.
+  test("a desktop sign-in to a server that refuses Xum's metadata document registers a client instead (#8183)", async () => {
+    await withCimdAuthServer(
+      { fetchDocument: refuseAllDocuments },
+      async ({ serverUrl, paths, authorizeRequests, documentFetches }) => {
         await addCimdServer(serverUrl);
         const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
         if (!start.success) throw new Error(start.error);
         expect(new URL(start.data.authorizeUrl).searchParams.get("client_id")).toBe(
           "dcr-client-id"
         );
-        expect(paths).toContain("/oauth/register");
+        expect(documentFetches.map((fetched) => fetched.url)).toEqual([XUM_MCP_OAUTH_CLIENT_ID]);
+        expect(authorizeRequests.map((request) => request.status)).toEqual([400]);
+        expect(registrations(paths)).toBe(1);
+        await service.cancelDesktopFlow(start.data.flowId);
+      }
+    );
+  });
+
+  test("a desktop sign-in to a server that supports only metadata documents uses Xum's without a probe (#8183)", async () => {
+    await withCimdAuthServer(
+      { overrides: { registration_endpoint: undefined }, fetchDocument: refuseAllDocuments },
+      async ({ serverUrl, paths, authorizeRequests }) => {
+        await addCimdServer(serverUrl);
+        const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
+        if (!start.success) throw new Error(start.error);
+        expect(new URL(start.data.authorizeUrl).searchParams.get("client_id")).toBe(
+          XUM_MCP_OAUTH_CLIENT_ID
+        );
+        expect(authorizeRequests).toEqual([]);
+        expect(registrations(paths)).toBe(0);
+        await service.cancelDesktopFlow(start.data.flowId);
+      }
+    );
+  });
+
+  test.each([
+    ["does not advertise", { client_id_metadata_document_supported: undefined }],
+    ["refuses", { client_id_metadata_document_supported: false }],
+  ] as const)(
+    "a desktop sign-in to a server that %s client ID metadata documents registers a client without a probe (#8183)",
+    async (_name, overrides) => {
+      await withCimdAuthServer({ overrides }, async ({ serverUrl, paths, authorizeRequests }) => {
+        await addCimdServer(serverUrl);
+        const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
+        if (!start.success) throw new Error(start.error);
+        expect(new URL(start.data.authorizeUrl).searchParams.get("client_id")).toBe(
+          "dcr-client-id"
+        );
+        expect(authorizeRequests).toEqual([]);
+        expect(registrations(paths)).toBe(1);
         await service.cancelDesktopFlow(start.data.flowId);
       });
     }
   );
 
-  test("a plugin's provided client wins over the metadata document on a CIMD server (#8183)", async () => {
-    await withCimdAuthServer({}, async ({ serverUrl, paths }) => {
+  test("a plugin's provided client wins over the metadata document on a CIMD server, without a probe (#8183)", async () => {
+    await withCimdAuthServer({}, async ({ serverUrl, paths, authorizeRequests }) => {
       spyOn(mcpConfigService, "listServers").mockResolvedValue({
         [cimdServerName]: {
           transport: "http",
@@ -2658,28 +2826,21 @@ describe("McpOauthService OAuth flows", () => {
       const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
       if (!start.success) throw new Error(start.error);
       expect(new URL(start.data.authorizeUrl).searchParams.get("client_id")).toBe("provided-id");
-      expect(paths).not.toContain("/oauth/register");
+      expect(authorizeRequests).toEqual([]);
+      expect(registrations(paths)).toBe(0);
       await service.cancelDesktopFlow(start.data.flowId);
     });
   });
 
-  // Remote server mode would need a document that lists its origin, so it keeps DCR.
   test.each([
-    ["a remote https origin", "https://xum.example/auth/mcp-oauth/callback", "dcr-client-id"],
-    [
-      "a loopback IP origin",
-      "http://127.0.0.1:3000/auth/mcp-oauth/callback",
-      XUM_MCP_OAUTH_CLIENT_ID,
-    ],
-    [
-      "a localhost origin",
-      "http://localhost:5173/auth/mcp-oauth/callback",
-      XUM_MCP_OAUTH_CLIENT_ID,
-    ],
+    ["a loopback IP origin", "http://127.0.0.1:3000/auth/mcp-oauth/callback", 1],
+    ["a localhost origin", "http://localhost:5173/auth/mcp-oauth/callback", 1],
+    // No document lists a remote http origin.
+    ["a remote http origin", "http://xum.example/auth/mcp-oauth/callback", 0],
   ] as const)(
-    "a server-mode sign-in from %s on a CIMD server uses the right client (#8183)",
-    async (_name, redirectUri, clientId) => {
-      await withCimdAuthServer({}, async ({ serverUrl, paths }) => {
+    "a server-mode sign-in from %s on a CIMD server uses the shared document when it can (#8183)",
+    async (_name, redirectUri, probes) => {
+      await withCimdAuthServer({}, async ({ serverUrl, paths, authorizeRequests }) => {
         await addCimdServer(serverUrl);
         const start = await service.startServerFlow({
           projectPath,
@@ -2688,12 +2849,93 @@ describe("McpOauthService OAuth flows", () => {
         });
         if (!start.success) throw new Error(start.error);
         const authorizeUrl = new URL(start.data.authorizeUrl);
-        expect(authorizeUrl.searchParams.get("client_id")).toBe(clientId);
+        expect(authorizeUrl.searchParams.get("client_id")).toBe(
+          probes === 1 ? XUM_MCP_OAUTH_CLIENT_ID : "dcr-client-id"
+        );
         expect(authorizeUrl.searchParams.get("redirect_uri")).toBe(redirectUri);
-        expect(paths.includes("/oauth/register")).toBe(clientId === "dcr-client-id");
+        expect(authorizeRequests).toHaveLength(probes);
+        expect(registrations(paths)).toBe(1 - probes);
       });
     }
   );
+
+  describe("a server-mode sign-in from a remote https origin (#8183)", () => {
+    const xumOrigin = "https://xum.example";
+    const redirectUri = `${xumOrigin}/auth/mcp-oauth/callback`;
+    const documentUrl = `${xumOrigin}/oauth/client-metadata.json`;
+
+    async function startRemoteFlow(serverUrl: string) {
+      await addCimdServer(serverUrl);
+      const start = await service.startServerFlow({
+        projectPath,
+        serverName: cimdServerName,
+        redirectUri,
+      });
+      if (!start.success) throw new Error(start.error);
+      return start.data;
+    }
+
+    test("signs in as the document this Xum server serves when the server fetched it", async () => {
+      await withCimdAuthServer(
+        { fetchDocument: fetchFromXumServer(service) },
+        async ({ serverUrl, paths, tokenRequests, authorizeRequests, documentFetches }) => {
+          const start = await startRemoteFlow(serverUrl);
+          expect(new URL(start.authorizeUrl).searchParams.get("client_id")).toBe(documentUrl);
+          expect(authorizeRequests.map((request) => request.status)).toEqual([303]);
+          expect(documentFetches).toEqual([
+            {
+              url: documentUrl,
+              status: 200,
+              body: expect.objectContaining({
+                client_id: documentUrl,
+                client_uri: xumOrigin,
+                redirect_uris: [redirectUri],
+                token_endpoint_auth_method: "none",
+              }) as unknown,
+            },
+          ]);
+          expect(registrations(paths)).toBe(0);
+
+          const signedIn = await service.handleServerCallbackAndExchange({
+            state: start.flowId,
+            code: "the-code",
+            iss: new URL(serverUrl).origin,
+            error: null,
+          });
+          expect(signedIn).toEqual({ success: true, data: undefined });
+          expect(authorizeRequests).toHaveLength(1);
+          expect(tokenRequests.map((request) => request.params.get("client_id"))).toEqual([
+            documentUrl,
+          ]);
+        }
+      );
+    });
+
+    test.each([
+      // An accepted request alone does not prove the document: a server that cached it, or
+      // that answers before it reads the client, fetches nothing from this Xum server.
+      [
+        "accepts the request without fetching from this Xum server",
+        () => Promise.resolve({ status: 200, body: selfHostedClientMetadataDocument(xumOrigin) }),
+        303,
+      ],
+      ["refuses the document", refuseAllDocuments, 400],
+    ] as const)(
+      "registers a client when the server %s",
+      async (_name, fetchDocument, probeStatus) => {
+        await withCimdAuthServer(
+          { fetchDocument },
+          async ({ serverUrl, paths, authorizeRequests }) => {
+            const start = await startRemoteFlow(serverUrl);
+            expect(new URL(start.authorizeUrl).searchParams.get("client_id")).toBe("dcr-client-id");
+            expect(authorizeRequests.map((request) => request.status)).toEqual([probeStatus]);
+            expect(authorizeRequests[0].params.get("client_id")).toBe(documentUrl);
+            expect(registrations(paths)).toBe(1);
+          }
+        );
+      }
+    );
+  });
 
   /**
    * Resource server + separate authorization server fixture. The AS metadata

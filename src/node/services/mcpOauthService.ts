@@ -28,11 +28,19 @@ import { roundToBase2 } from "@/common/telemetry/utils";
 import type { MCPServerOAuthConfig } from "@/common/types/mcp";
 import {
   MCP_OAUTH_SERVER_CALLBACK_PATH,
-  XUM_MCP_OAUTH_CLIENT_ID,
-  clientMetadataDocumentAllows,
+  clientDocumentCandidate,
   selfHostedClientMetadataDocument,
+  type ClientDocumentCandidate,
   type ClientMetadataDocument,
 } from "@/common/constants/mcpOauthClientMetadata";
+import {
+  chooseFlowClient,
+  probeClientDocument,
+  serverClientFacts,
+  type ClientDocumentProbe,
+  type FlowClientChoice,
+  type FlowClientFacts,
+} from "@/node/services/mcpOauthClientChoice";
 import { readPluginClientSecret } from "@/node/services/agentPlugins/openaiMcpAuth";
 import type {
   MCPOAuthAuthStatus,
@@ -314,20 +322,6 @@ function pluginClient(
       ? { token_endpoint_auth_method: config.tokenEndpointAuthMethod }
       : {}),
   };
-}
-
-/**
- * Xum's client ID metadata document as an interactive flow's clientMetadataUrl, when the
- * document lists the flow's redirect URI. CIMD-only servers refuse DCR (#8183). The SDK keeps
- * the spec's order: a plugin client first, then the document when the server supports it,
- * then DCR. A remote server-mode origin is not listed, so it keeps DCR.
- */
-function clientMetadataUrlFields(
-  redirectUri: string
-): Pick<OAuthClientProvider, "clientMetadataUrl"> {
-  return clientMetadataDocumentAllows(redirectUri)
-    ? { clientMetadataUrl: XUM_MCP_OAUTH_CLIENT_ID }
-    : {};
 }
 
 // Keyed by instance instead of a `#raw` field: Bun (through 1.4.3) emits a `#private` field
@@ -1274,6 +1268,12 @@ export class McpOauthService {
   private readonly preCancelledFlowIds = new Map<string, number>();
   /** Caller flow IDs of starts that run but have not registered a flow yet. */
   private readonly startingFlowIds = new Set<string>();
+  /**
+   * Self-hosted document URLs that running probes wait for (probeFlowClientDocument), not a
+   * count of every serve: the document route is unauthenticated, so requests with made-up Host
+   * headers must not grow this.
+   */
+  private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   private readonly telemetryService?: TelemetryService;
 
   constructor(
@@ -1355,7 +1355,11 @@ export class McpOauthService {
    */
   serveClientMetadataDocument(headers: IncomingHttpHeaders): ClientMetadataDocument | undefined {
     const origin = requestOrigin(headers);
-    return origin === undefined ? undefined : selfHostedClientMetadataDocument(origin);
+    const document = origin === undefined ? undefined : selfHostedClientMetadataDocument(origin);
+    for (const watcher of this.documentServeWatchers) {
+      if (watcher.url === document?.client_id) watcher.served = true;
+    }
+    return document;
   }
 
   async getProjectAuthStatus(input: {
@@ -2174,6 +2178,7 @@ export class McpOauthService {
   }
 
   private createFlowProvider(flow: OAuthFlowBase): OAuthClientProvider {
+    let resource: string | undefined;
     return {
       tokens: () => Promise.resolve(undefined),
       saveTokens: async (tokens) => {
@@ -2230,18 +2235,13 @@ export class McpOauthService {
           scope: flow.scope,
         };
       },
-      clientInformation: () => {
-        // We intentionally register an OAuth client per interactive flow because the
-        // redirect URI may vary between environments (desktop loopback ports, proxied
-        // server origins, etc.). A plugin-provided client skips registration.
-        return Promise.resolve(
-          flow.clientInformation ??
-            pluginClient(flow.plugin?.config, flow.plugin?.clientSecret) ??
-            undefined
-        );
+      // auth() saves the resource before it reads the client, so the probe can send it.
+      saveResourceUrl: (resourceUrl) => {
+        resource = resourceUrl;
       },
-      // Xum's client ID metadata document, for CIMD-only servers (#8183).
-      ...clientMetadataUrlFields(flow.redirectUri),
+      // The callback leg reuses the client the start chose, so only the start chooses.
+      clientInformation: async () =>
+        flow.clientInformation ?? (await this.chooseFlowClient(flow, resource)),
       ...(flow.plugin?.config.resource !== undefined
         ? { validateResourceURL: pluginResourceValidator(flow.plugin.config.resource) }
         : {}),
@@ -2260,6 +2260,71 @@ export class McpOauthService {
       },
       state: () => Promise.resolve(flow.flowId),
     };
+  }
+
+  /**
+   * The client a flow's start signs in with (see mcpOauthClientChoice): a plugin's client, a
+   * client ID metadata document, or undefined, which makes auth() register one (DCR). A client
+   * is registered per flow because the redirect URI varies (desktop loopback ports, proxied
+   * server origins). auth() calls this after it saved the discovery state.
+   */
+  private async chooseFlowClient(
+    flow: OAuthFlowBase,
+    resource: string | undefined
+  ): Promise<MCPOAuthClientInformation | undefined> {
+    const plugin = pluginClient(flow.plugin?.config, flow.plugin?.clientSecret);
+    const candidate = clientDocumentCandidate(flow.redirectUri);
+    const facts: FlowClientFacts = {
+      hasPluginClient: plugin !== undefined,
+      candidate: candidate?.kind,
+      ...serverClientFacts(flow.discoveryState?.authorizationServerMetadata),
+    };
+    let choice = chooseFlowClient(facts);
+    if (choice === "probe") {
+      const probe = await this.probeFlowClientDocument(flow, candidate, resource);
+      choice = chooseFlowClient({ ...facts, probe });
+    }
+    log.debug("[MCP OAuth] Chose the sign-in client", {
+      flowId: flow.flowId,
+      candidate: facts.candidate,
+      choice,
+    });
+    const clients: Record<FlowClientChoice, MCPOAuthClientInformation | undefined> = {
+      plugin,
+      document: candidate && { client_id: candidate.url },
+      dcr: undefined,
+    };
+    return clients[choice];
+  }
+
+  /**
+   * Probes the flow's candidate document and watches whether this server serves it meanwhile
+   * (serveClientMetadataDocument). Two sign-ins from one origin probe the same document, so
+   * one can count the other's fetch as its own. That matters only when the server accepted
+   * this probe without fetching: the sign-in then uses the document and can fail in the browser.
+   */
+  private async probeFlowClientDocument(
+    flow: OAuthFlowBase,
+    candidate: ClientDocumentCandidate | undefined,
+    resource: string | undefined
+  ): Promise<ClientDocumentProbe> {
+    const discoveryState = flow.discoveryState;
+    assert(candidate && discoveryState, "chooseFlowClient probes only a discovered candidate");
+    const watcher = { url: candidate.url, served: false };
+    this.documentServeWatchers.add(watcher);
+    try {
+      const outcome = await probeClientDocument({
+        discoveryState,
+        documentUrl: candidate.url,
+        redirectUri: flow.redirectUri,
+        scope: flow.scope,
+        resource,
+        fetchFn: abortableFetch(flow.startAbort.signal),
+      });
+      return { outcome, documentServed: watcher.served };
+    } finally {
+      this.documentServeWatchers.delete(watcher);
+    }
   }
 
   /** The stored tokens when they may serve this server (storedClientMatches). */
