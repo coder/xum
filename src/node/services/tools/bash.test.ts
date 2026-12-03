@@ -2202,6 +2202,28 @@ describe("xumEnv environment variables", () => {
 
     expect(result).toMatchObject({ success: true, output: "SCRATCH:/xum/scratch|/xum/scratch" });
   });
+
+  it("keeps Xum's workspace ID when a secret has its name", async () => {
+    using tempDir = new TestTempDir("test-mux-env-workspace-id");
+    const config = createTestToolConfig(process.cwd());
+    config.runtimeTempDir = tempDir.path;
+    config.xumEnv = { XUM_WORKSPACE_ID: "ws-real" };
+    // Removal finds the workspace's leftover processes by this entry, so this would hide them.
+    config.secrets = { XUM_WORKSPACE_ID: "ws-other" };
+    const tool = createBashTool(config);
+
+    const result = (await tool.execute!(
+      {
+        script: 'echo "ID:$XUM_WORKSPACE_ID"',
+        timeout_secs: 5,
+        run_in_background: false,
+        display_name: "test",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    expect(result).toMatchObject({ success: true, output: "ID:ws-real" });
+  });
 });
 
 describe("SSH runtime redundant cd detection", () => {

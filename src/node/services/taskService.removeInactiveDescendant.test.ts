@@ -6,6 +6,7 @@ import * as path from "path";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { WorkspaceRemoveWarning } from "@/common/types/workspace";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import { HistoryService } from "@/node/services/historyService";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
@@ -42,6 +43,8 @@ import {
 // refusals one at a time.
 
 const ATTEMPT_ID = "att_00000000000000a1";
+/** The checkout options of every removal through the public entry (task_remove, the user). */
+const LEFTOVER_CHECK = { checkLeftoverProcesses: true };
 const HOLD_ERROR = "held by the test";
 const WARNING: WorkspaceRemoveWarning = { kind: "leftover", description: "/leftover/child" };
 /** Matches any message: the tests never assert prose. */
@@ -175,8 +178,9 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     await saveWorkspaces(config, projectPath, rows, testTaskSettings());
     const trace: string[] = [];
     const flags = { streaming: false, bash: false, holdRefused: false, externalApp: false };
-    let removal: () => Promise<Result<void> & { warnings?: WorkspaceRemoveWarning[] }> = () =>
-      Promise.resolve(Ok(undefined));
+    let removal: () => Promise<
+      Result<void> & { warnings?: WorkspaceRemoveWarning[]; leftoverProcesses?: LeftoverProcesses }
+    > = () => Promise.resolve(Ok(undefined));
     const remove = mock((..._args: unknown[]) => {
       trace.push("remove");
       return removal();
@@ -406,7 +410,7 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     expect(f.hold.mock.calls).toEqual(
       Array.from({ length: 7 }, () => ["child", { ...holdOptions, operation: "remove" }])
     );
-    const removal = ["child", true, { expectedAttemptId: ATTEMPT_ID }, undefined];
+    const removal = ["child", true, { expectedAttemptId: ATTEMPT_ID }, LEFTOVER_CHECK];
     expect(f.remove.mock.calls).toEqual([removal, removal]);
     // The checks read the entry and the patch artifact taken before the awaits.
     const workspace: unknown = expect.objectContaining({ id: "child", taskAttemptId: ATTEMPT_ID });
@@ -443,7 +447,12 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
       "patch-unlock",
     ]);
     expect(f.remove.mock.calls).toEqual([
-      ["child", true, { expectedAttemptId: ATTEMPT_ID }, { mutationGateHeld: true }],
+      [
+        "child",
+        true,
+        { expectedAttemptId: ATTEMPT_ID },
+        { mutationGateHeld: true, ...LEFTOVER_CHECK },
+      ],
     ]);
   }, 20_000);
 
@@ -482,9 +491,14 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     );
 
     expect(f.remove.mock.calls).toEqual([
-      ["child", true, { expectedAttemptId: ATTEMPT_ID }, undefined],
-      ["child", true, { expectedAttemptId: nextAttemptId }, undefined],
-      ["child", true, { expectedAttemptId: nextAttemptId }, { mutationGateHeld: true }],
+      ["child", true, { expectedAttemptId: ATTEMPT_ID }, LEFTOVER_CHECK],
+      ["child", true, { expectedAttemptId: nextAttemptId }, LEFTOVER_CHECK],
+      [
+        "child",
+        true,
+        { expectedAttemptId: nextAttemptId },
+        { mutationGateHeld: true, ...LEFTOVER_CHECK },
+      ],
     ]);
     // An empty warning list is not forwarded.
     expect(f.onRemovalWarnings).not.toHaveBeenCalled();
@@ -524,7 +538,7 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
       ...["patch-lock", "wait-patch", "tombstone", "remove", "patch-unlock"],
     ]);
     expect(f.remove.mock.calls).toEqual([
-      ["child", true, { expectedAttemptId: ATTEMPT_ID }, undefined],
+      ["child", true, { expectedAttemptId: ATTEMPT_ID }, LEFTOVER_CHECK],
     ]);
   });
 
@@ -545,6 +559,45 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     // The tree lock and the patch lock are free again: the retry runs to the end.
     f.setRemoval(() => Promise.resolve(Ok(undefined)));
     expect(await removeAsModel()).toEqual(Ok({ status: "removed", ...target }));
+  });
+
+  test("the user's removal warns once about the leftover processes, listed or not", async () => {
+    const f = await setup();
+    const removeForUser = () =>
+      f.taskService.removeSubagentForUser("child", { summary: null, paths: [] });
+
+    f.setRemoval(() => Promise.resolve({ ...Ok(undefined), leftoverProcesses: { processes: [] } }));
+    expect(await removeForUser()).toEqual(Ok({}));
+
+    f.setRemoval(() =>
+      Promise.resolve({
+        ...Ok(undefined),
+        leftoverProcesses: { processes: [{ pid: 41 }, { pid: 52 }], processesOmitted: 3 },
+      })
+    );
+    const removed = await removeForUser();
+    if (!removed.success) throw new Error(removed.error);
+    expect(removed.data.warnings?.map((warning) => warning.kind)).toEqual(["leftover"]);
+    // The user must know which processes to stop.
+    expect(removed.data.warnings?.[0]?.description).toContain("52");
+  });
+
+  test("the user's removal warns when it could not check for leftover processes", async () => {
+    const f = await setup();
+    f.setRemoval(() =>
+      Promise.resolve({
+        ...Ok(undefined),
+        leftoverProcesses: { processes: [], processCheck: "unavailable" as const },
+      })
+    );
+
+    const removed = await f.taskService.removeSubagentForUser("child", {
+      summary: null,
+      paths: [],
+    });
+
+    if (!removed.success) throw new Error(removed.error);
+    expect(removed.data.warnings?.map((warning) => warning.kind)).toEqual(["leftover"]);
   });
 
   // The structural mutation gate and the config edits run inside the real WorkspaceService removal.

@@ -144,6 +144,7 @@ import {
 } from "@/node/runtime/runtimeHelpers";
 import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
 import { runBackgroundInit } from "@/node/runtime/runtimeFactory";
+import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import {
   WorkspaceMutationInProgressError,
   workspaceUseLeasesFor,
@@ -460,6 +461,13 @@ export interface SubagentRemovalOptions {
    * found under the locks differs, so it never deletes what the confirmation did not list.
    */
   acknowledgedWork?: SubagentRemovalPreview;
+  /**
+   * List the processes the sub-agent left running, without stopping them
+   * (RemovalCheckoutOptions).
+   * Set by removeInactiveDescendantAgentTask, the entry of task_remove and the user's removal;
+   * the parent removal's cascade does not set it.
+   */
+  checkLeftoverProcesses?: boolean;
 }
 
 export interface SubagentRemovalPreview {
@@ -532,7 +540,10 @@ interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
 
 /** Forwards a successful removal's warnings to the caller and maps the removal result. */
 function reportInactiveTaskRemoval(
-  result: Result<void> & { warnings?: WorkspaceRemoveWarning[] },
+  result: Result<void> & {
+    warnings?: WorkspaceRemoveWarning[];
+    leftoverProcesses?: LeftoverProcesses;
+  },
   removal: InactiveTaskRemoval
 ): Result<WorkspaceLifecycleResult, string> {
   if (result.success && result.warnings?.length)
@@ -544,6 +555,7 @@ function reportInactiveTaskRemoval(
           action: "remove",
           ...removal.target,
           ...forcedDeletionFields(removal.forcedDeletion, true, result.warnings),
+          ...leftoverProcessFields(result.leftoverProcesses),
         }
       : {
           status: "error",
@@ -554,6 +566,53 @@ function reportInactiveTaskRemoval(
           ...forcedDeletionFields(removal.forcedDeletion, false),
         }
   );
+}
+
+type LeftoverProcessFields = Pick<
+  WorkspaceLifecycleResult,
+  "processes" | "processesOmitted" | "processCheck"
+>;
+
+/**
+ * What a sub-agent removal found, in words: one sentence with the count and the pids of the
+ * processes the sub-agent left running, which removal did not stop, and one when it could not
+ * check (no /proc, as on macOS, or a check that failed), so a removal never reads clean when
+ * nothing was checked. The model reads them in the result's processNote, the user as warnings.
+ */
+function leftoverProcessNotes(fields: LeftoverProcessFields): string[] {
+  const pids = (fields.processes ?? []).map((process) => process.pid).join(", ");
+  const omitted = fields.processesOmitted ?? 0;
+  const count = (fields.processes?.length ?? 0) + omitted;
+  const more = omitted > 0 ? ` and ${omitted} more` : "";
+  return [
+    ...(count > 0
+      ? [
+          `${count} process(es) this sub-agent started are still running (pids ${pids}${more}); removal did not stop them.`,
+        ]
+      : []),
+    ...(fields.processCheck === "unavailable"
+      ? ["Could not check for processes this sub-agent left running; some may still be running."]
+      : []),
+  ];
+}
+
+/** The removed result's fields for the leftover processes; none when it found none. */
+function leftoverProcessFields(
+  leftovers: LeftoverProcesses | undefined
+): LeftoverProcessFields & Pick<WorkspaceLifecycleResult, "processNote"> {
+  if (leftovers == null) return {};
+  const fields: LeftoverProcessFields = {
+    ...(leftovers.processes.length > 0 ? { processes: leftovers.processes } : {}),
+    ...(leftovers.processesOmitted != null ? { processesOmitted: leftovers.processesOmitted } : {}),
+    ...(leftovers.processCheck != null ? { processCheck: leftovers.processCheck } : {}),
+  };
+  const notes = leftoverProcessNotes(fields);
+  return { ...fields, ...(notes.length > 0 ? { processNote: notes.join(" ") } : {}) };
+}
+
+/** The user's removal gives each of leftoverProcessNotes as a warning. */
+function leftoverProcessWarnings(fields: LeftoverProcessFields): WorkspaceRemoveWarning[] {
+  return leftoverProcessNotes(fields).map((description) => ({ kind: "leftover", description }));
 }
 
 /**
@@ -16904,8 +16963,13 @@ export class TaskService implements AgentTaskIntegration {
     assert(ownerWorkspaceId.length > 0, "removeInactiveDescendantAgentTask requires owner");
     assert(taskId.length > 0, "removeInactiveDescendantAgentTask requires taskId");
 
+    // Only a removal someone asked for (task_remove, the user's removal) lists the processes the
+    // sub-agent left running; a root workspace's removal cascade calls the locked variant.
     return await this.withTaskTreeLifecycleLock(taskId, () =>
-      this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, options)
+      this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, {
+        ...options,
+        checkLeftoverProcesses: true,
+      })
     );
   }
 
@@ -17142,11 +17206,15 @@ export class TaskService implements AgentTaskIntegration {
     }
     // Bound to the attempt checked inactive above (#4478): another backend can reawaken the task
     // during the awaits since, and the removal must then refuse instead of deleting its checkout.
+    const checkoutOptions = {
+      ...(removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : {}),
+      ...(removal.options?.checkLeftoverProcesses === true ? { checkLeftoverProcesses: true } : {}),
+    };
     const result = await this.workspaceService.removeWhileTaskTreeLocked(
       removal.taskId,
       true,
       { expectedAttemptId: removal.entry.workspace.taskAttemptId },
-      removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : undefined
+      Object.keys(checkoutOptions).length > 0 ? checkoutOptions : undefined
     );
     return reportInactiveTaskRemoval(result, removal);
   }
@@ -17322,6 +17390,7 @@ export class TaskService implements AgentTaskIntegration {
     switch (result.data.status) {
       case "removed":
       case "already_removed":
+        warnings.push(...leftoverProcessWarnings(result.data));
         return Ok(warnings.length > 0 ? { warnings } : {});
       case "active":
         return Err("Stop the sub-agent before removing it.");

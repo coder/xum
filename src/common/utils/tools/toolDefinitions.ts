@@ -1241,6 +1241,31 @@ export const TaskRemoveToolArgsSchema = z
   })
   .strict();
 
+/**
+ * A process a removed sub-agent started that is still running after its removal. Removal does not
+ * stop it (leftoverProcesses.ts says why), and the entry holds no name or command line: argv can
+ * hold the project's secrets, and this result goes to the model and to disk.
+ */
+export const LeftoverProcessSchema = z
+  .object({
+    pid: z.number().int(),
+    /** The background task (bash:<id>) whose process group it is in. */
+    taskId: z.string().optional(),
+  })
+  .strict();
+export type LeftoverProcess = z.infer<typeof LeftoverProcessSchema>;
+
+/** The processes a removed sub-agent left running, which its removal did not stop. */
+const LeftoverProcessesResultFields = {
+  processes: z.array(LeftoverProcessSchema).optional(),
+  /** How many more are still running than `processes` lists (TASK_REMOVE_MAX_LISTED_PROCESSES). */
+  processesOmitted: z.number().int().optional(),
+  /** The check could not run or finish (no /proc, for one): unlisted processes may still run. */
+  processCheck: z.literal("unavailable").optional(),
+  /** The fields above in words, so the reader knows removal did not stop these processes. */
+  processNote: z.string().optional(),
+};
+
 const TaskRemoveToolBaseResultSchema = z.object({
   taskId: z.string(),
   workspaceId: z.string().optional(),
@@ -1248,6 +1273,7 @@ const TaskRemoveToolBaseResultSchema = z.object({
   paths: z.array(z.string()).optional(),
   /** What a forced removal deleted: the work, the checkout and the branch. */
   deletedWork: z.string().optional(),
+  ...LeftoverProcessesResultFields,
   error: z.string().optional(),
 });
 
@@ -1437,6 +1463,8 @@ const TaskWorkspaceLifecycleBaseResultSchema = z.object({
   deletedWork: z.string().optional(),
   activeTaskIds: z.array(z.string()).optional(),
   descendantTaskIds: z.array(z.string()).optional(),
+  // Set only by a sub-agent removal (TaskService.removeInactiveDescendantAgentTask).
+  ...LeftoverProcessesResultFields,
   note: z.string().optional(),
   error: z.string().optional(),
 });
