@@ -237,8 +237,13 @@ function toolEntry(part: MuxToolPart, index: number, row: RowContext): IndexedPa
   };
 }
 
-function partEntry(part: MuxMessage["parts"][number], index: number, row: RowContext) {
-  if (!isPlainObject(part)) return null;
+function partEntry(
+  part: MuxMessage["parts"][number],
+  index: number,
+  row: RowContext
+): IndexedPart | null {
+  // Persisted rows are untrusted: a null or non-object part is skipped, not dereferenced.
+  if (typeof part !== "object" || part === null) return null;
   if (part.type === "text") return textEntry(part, index, row);
   if (part.type === "dynamic-tool") return toolEntry(part, index, row);
   return null;

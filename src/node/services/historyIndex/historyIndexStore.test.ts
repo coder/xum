@@ -1,0 +1,330 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { CHAT_ARCHIVE_FILE_NAME } from "@/common/constants/paths";
+import { createMuxMessage, type MuxMessage, type MuxToolPart } from "@/common/types/message";
+import { createRolloverPrefix } from "@/node/services/contextWindowRollover";
+import { createTestHistoryService } from "@/node/services/testHistoryService";
+import { toFtsMatchQuery } from "./ftsQuery";
+import {
+  listIndexedSessions,
+  readIndexedParts,
+  searchIndex,
+  type SearchParams,
+} from "./historyIndexQueries";
+import { HistoryIndexStore, type ScopeEntry } from "./historyIndexStore";
+import { openSqliteDatabase } from "./sqliteDriver";
+
+let fixture: Awaited<ReturnType<typeof createTestHistoryService>>;
+let dbPath: string;
+let store: HistoryIndexStore;
+
+beforeEach(async () => {
+  fixture = await createTestHistoryService();
+  dbPath = path.join(fixture.tempDir, "index", "history.sqlite");
+  store = HistoryIndexStore.open(dbPath);
+});
+
+afterEach(async () => {
+  store.close();
+  await fixture.cleanup();
+});
+
+function scopeOf(...workspaceIds: string[]): ScopeEntry[] {
+  return workspaceIds.map((workspaceId) => ({
+    workspaceId,
+    sessionDir: path.join(fixture.config.sessionsDir, workspaceId),
+    meta: {
+      projectPath: "/repo",
+      title: `Title of ${workspaceId}`,
+      name: workspaceId,
+      agentId: null,
+      parentWorkspaceId: null,
+      createdAt: null,
+      archivedAt: null,
+    },
+  }));
+}
+
+async function append(workspaceId: string, message: MuxMessage): Promise<MuxMessage> {
+  expect((await fixture.historyService.appendToHistory(workspaceId, message)).success).toBe(true);
+  return message;
+}
+
+const say = (workspaceId: string, id: string, text: string, timestamp?: number) =>
+  append(workspaceId, createMuxMessage(id, "user", text, timestamp ? { timestamp } : undefined));
+
+const manualReset = (id: string) =>
+  createMuxMessage(id, "assistant", "", { contextBoundaryKind: "reset" });
+
+/** Item IDs (historySequence) that match `text` within `workspaceIds`, best first. */
+function search(
+  workspaceIds: string[],
+  text: string,
+  filters: Partial<SearchParams> = {}
+): Array<{ workspaceId: string; seq: number }> {
+  const match = toFtsMatchQuery(text);
+  if (match == null) throw new Error("unsearchable test query");
+  return searchIndex(store, { match, workspaceIds, limit: 25, ...filters }).hits.map((hit) => ({
+    workspaceId: hit.workspaceId,
+    seq: hit.seq,
+  }));
+}
+
+const catchUp = (...workspaceIds: string[]) => store.catchUp(scopeOf(...workspaceIds), 60_000);
+const seqOf = (message: MuxMessage) => message.metadata?.historySequence;
+
+describe("HistoryIndexStore catch-up", () => {
+  test("indexes appended rows and skips unchanged sessions", async () => {
+    const first = await say("ws", "m1", "the server.lock file was stale");
+    expect(catchUp("ws")).toEqual({ sessions: 1, indexed: 1, pending: 0 });
+    expect(search(["ws"], "server.lock")).toEqual([{ workspaceId: "ws", seq: seqOf(first)! }]);
+    // Unchanged files need no work, even with a zero budget.
+    expect(store.catchUp(scopeOf("ws"), 0)).toEqual({ sessions: 1, indexed: 1, pending: 0 });
+    const second = await say("ws", "m2", "the lock is held by pid 42");
+    catchUp("ws");
+    expect(search(["ws"], "pid 42")).toEqual([{ workspaceId: "ws", seq: seqOf(second)! }]);
+  });
+
+  test("archive rotation keeps every row exactly once", async () => {
+    await say("ws", "m1", "rotated row about kubernetes");
+    catchUp("ws");
+    expect(
+      (
+        await fixture.historyService.appendManyToHistory("ws", [
+          createMuxMessage("summary", "assistant", "Summary of the epoch", {
+            compactionBoundary: true,
+            compacted: "user",
+            compactionEpoch: 1,
+          }),
+          createMuxMessage("m2", "user", "after the boundary"),
+        ])
+      ).success
+    ).toBe(true);
+    expect(fs.existsSync(path.join(fixture.config.sessionsDir, "ws", CHAT_ARCHIVE_FILE_NAME))).toBe(
+      true
+    );
+    catchUp("ws");
+    expect(search(["ws"], "kubernetes")).toHaveLength(1);
+    expect(search(["ws"], "after the boundary")).toHaveLength(1);
+  });
+
+  test("a /clear rewrite drops the old rows", async () => {
+    await say("ws", "m1", "cleared conversation about redis");
+    catchUp("ws");
+    expect((await fixture.historyService.clearHistory("ws")).success).toBe(true);
+    await say("ws", "m2", "fresh start about postgres");
+    catchUp("ws");
+    expect(search(["ws"], "redis")).toEqual([]);
+    expect(search(["ws"], "postgres")).toHaveLength(1);
+  });
+
+  test("a truncate drops the removed rows", async () => {
+    await say("ws", "m1", "kept question about caching");
+    await say("ws", "m2", "dropped question about sharding");
+    catchUp("ws");
+    expect((await fixture.historyService.truncateAfterMessage("ws", "m2")).success).toBe(true);
+    catchUp("ws");
+    expect(search(["ws"], "sharding")).toEqual([]);
+    expect(search(["ws"], "caching")).toHaveLength(1);
+  });
+
+  test("a manual reset hides earlier rows; a rollover does not", async () => {
+    await say("ws", "m1", "secret plan before the reset");
+    catchUp("ws");
+    expect(search(["ws"], "secret plan")).toHaveLength(1);
+    await append("ws", manualReset("reset"));
+    await say("ws", "m2", "public notes after the reset");
+    catchUp("ws");
+    expect(search(["ws"], "secret plan")).toEqual([]);
+    expect(search(["ws"], "public notes")).toHaveLength(1);
+
+    await say("other", "o1", "context before the rollover");
+    expect(
+      (
+        await fixture.historyService.appendManyToHistory(
+          "other",
+          createRolloverPrefix({
+            type: "context-window-rollover",
+            rolloverId: "roll",
+            reason: "on-send",
+            previousWindowId: "w:0",
+            flushOpportunity: false,
+            contextTokens: 5000,
+            maxTokens: 6000,
+          })
+        )
+      ).success
+    ).toBe(true);
+    catchUp("other");
+    expect(search(["other"], "before the rollover")).toHaveLength(1);
+  });
+
+  test("a reset already in the archive hides rows on a first index", async () => {
+    await say("ws", "m1", "archived secret");
+    await append("ws", manualReset("reset"));
+    await say("ws", "m2", "visible after");
+    catchUp("ws");
+    expect(search(["ws"], "archived secret")).toEqual([]);
+    expect(search(["ws"], "visible after")).toHaveLength(1);
+  });
+
+  test("removal and deleted files both drop a workspace", async () => {
+    await say("a", "a1", "alpha workspace text");
+    await say("b", "b1", "beta workspace text");
+    catchUp("a", "b");
+    store.remove(["a"]);
+    expect(search(["a", "b"], "workspace text").map((hit) => hit.workspaceId)).toEqual(["b"]);
+    fs.rmSync(path.join(fixture.config.sessionsDir, "b"), { recursive: true });
+    catchUp("b");
+    expect(search(["a", "b"], "workspace text")).toEqual([]);
+  });
+
+  test("retain drops workspaces config no longer lists", async () => {
+    await say("a", "a1", "alpha text");
+    await say("b", "b1", "beta text");
+    catchUp("a", "b");
+    store.retain(["b"]);
+    expect(
+      listIndexedSessions(store, { workspaceIds: ["a", "b"], limit: 10 }).sessions.map(
+        (s) => s.workspaceId
+      )
+    ).toEqual(["b"]);
+  });
+
+  test("a schema version bump rebuilds the index from the transcripts", async () => {
+    await say("ws", "m1", "survives the rebuild");
+    catchUp("ws");
+    store.close();
+    const raw = openSqliteDatabase(dbPath);
+    raw.exec("PRAGMA user_version = 999");
+    raw.close();
+    store = HistoryIndexStore.open(dbPath);
+    expect(search(["ws"], "survives")).toEqual([]);
+    catchUp("ws");
+    expect(search(["ws"], "survives")).toHaveLength(1);
+  });
+
+  test("a deleted database file is rebuilt", async () => {
+    await say("ws", "m1", "derived index row");
+    catchUp("ws");
+    store.close();
+    fs.rmSync(dbPath);
+    store = HistoryIndexStore.open(dbPath);
+    catchUp("ws");
+    expect(search(["ws"], "derived index")).toHaveLength(1);
+  });
+
+  test("a torn archive tail is indexed once its row completes", async () => {
+    await say("ws", "m1", "rotated first row");
+    expect(
+      (
+        await fixture.historyService.appendManyToHistory("ws", [
+          createMuxMessage("summary", "assistant", "Summary", {
+            compactionBoundary: true,
+            compacted: "user",
+            compactionEpoch: 1,
+          }),
+        ])
+      ).success
+    ).toBe(true);
+    const archivePath = path.join(fixture.config.sessionsDir, "ws", CHAT_ARCHIVE_FILE_NAME);
+    const row = JSON.stringify(
+      createMuxMessage("late", "user", "late archived marmalade", { historySequence: 50 })
+    );
+    fs.appendFileSync(archivePath, row.slice(0, 20));
+    catchUp("ws");
+    expect(search(["ws"], "rotated first")).toHaveLength(1);
+    expect(search(["ws"], "marmalade")).toEqual([]);
+    fs.appendFileSync(archivePath, `${row.slice(20)}\n`);
+    catchUp("ws");
+    expect(search(["ws"], "marmalade")).toEqual([{ workspaceId: "ws", seq: 50 }]);
+    expect(search(["ws"], "rotated first")).toHaveLength(1);
+  });
+
+  test("coverage reports sessions the budget did not reach", async () => {
+    await say("a", "a1", "one");
+    await say("b", "b1", "two");
+    await say("c", "c1", "three");
+    expect(store.catchUp(scopeOf("a", "b", "c"), 0)).toEqual({
+      sessions: 3,
+      indexed: 0,
+      pending: 3,
+    });
+    expect(catchUp("a", "b", "c")).toEqual({ sessions: 3, indexed: 3, pending: 0 });
+  });
+});
+
+describe("HistoryIndexStore queries", () => {
+  test("ranking puts the session that is about the query first", async () => {
+    await say("a", "a1", "ingress timeout on the gateway");
+    await say("a", "a2", "the ingress timeout came back after the ingress change");
+    await say("b", "b1", "a long note about a gateway and many other topics, with a timeout too");
+    catchUp("a", "b");
+    expect(search(["a", "b"], "ingress timeout")[0]?.workspaceId).toBe("a");
+  });
+
+  test("filters narrow hits and scope excludes other workspaces", async () => {
+    const tool = {
+      type: "dynamic-tool",
+      toolCallId: "c1",
+      toolName: "bash",
+      state: "output-available",
+      input: { script: "make widget" },
+      output: { output: "widget built" },
+    } as MuxToolPart;
+    await say("a", "a1", "please build the widget", Date.parse("2026-01-10T00:00:00Z"));
+    await append(
+      "a",
+      createMuxMessage("a2", "assistant", "", { timestamp: Date.parse("2026-02-10T00:00:00Z") }, [
+        tool,
+      ])
+    );
+    await append(
+      "a",
+      createMuxMessage("a3", "user", "widget follow-up from an agent", {
+        synthetic: true,
+        uiVisible: true,
+      })
+    );
+    await say("other-project", "x1", "widget elsewhere");
+    catchUp("a", "other-project");
+    expect(search(["a"], "widget")).toHaveLength(3);
+    expect(search(["a"], "widget", { toolName: "bash" }).map((hit) => hit.seq)).toEqual([1]);
+    expect(search(["a"], "widget", { role: "user" })).toHaveLength(2);
+    expect(search(["a"], "widget", { humanOnly: true }).map((hit) => hit.seq)).toEqual([0]);
+    expect(
+      search(["a"], "widget", { sinceMs: Date.parse("2026-02-01T00:00:00Z") }).map((hit) => hit.seq)
+    ).toEqual([1]);
+    expect(
+      search(["a"], "widget", { untilMs: Date.parse("2026-01-31T00:00:00Z") }).map((hit) => hit.seq)
+    ).toEqual([0]);
+    expect(search(["a"], "elsewhere")).toEqual([]);
+  });
+
+  test("list_sessions pages newest first and read returns parts in order", async () => {
+    await say("old", "o1", "old question", Date.parse("2026-01-01T00:00:00Z"));
+    await say("new", "n1", "new question", Date.parse("2026-03-01T00:00:00Z"));
+    await say("new", "n2", "second new question", Date.parse("2026-03-02T00:00:00Z"));
+    catchUp("old", "new");
+    const page = listIndexedSessions(store, { workspaceIds: ["old", "new"], limit: 1 });
+    expect(
+      page.sessions.map((s) => [s.workspaceId, s.partCount, s.humanCount, s.firstAsk])
+    ).toEqual([["new", 2, 2, "new question"]]);
+    expect(page.next).not.toBeNull();
+    const rest = listIndexedSessions(store, {
+      workspaceIds: ["old", "new"],
+      limit: 1,
+      after: page.next,
+    });
+    expect(rest.sessions.map((s) => s.workspaceId)).toEqual(["old"]);
+    expect(rest.next).toBeNull();
+    const read = readIndexedParts(store, {
+      workspaceId: "new",
+      from: { seq: 0, part: 0 },
+      limit: 1,
+    });
+    expect(read.parts.map((p) => p.content)).toEqual(["new question"]);
+    expect(read.hasMore).toBe(true);
+  });
+});
