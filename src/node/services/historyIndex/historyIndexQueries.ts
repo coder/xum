@@ -33,6 +33,8 @@ function filters(
 export interface SearchParams {
   /** An FTS5 MATCH expression (toFtsMatchQuery). */
   match: string;
+  /** Asked when `match` finds nothing: the same terms ORed (toFtsAnyTermQuery). */
+  anyMatch?: string | null;
   workspaceIds: readonly string[];
   role?: string | null;
   toolName?: string | null;
@@ -54,10 +56,24 @@ export interface SearchHit {
   snippet: string;
 }
 
-/** Best bm25 matches first. Fetches one extra row to report has_more. */
+/**
+ * Best bm25 matches of `match` first, or of `anyMatch` when `match` finds nothing; `match` in
+ * the result says which one answered.
+ */
 export function searchIndex(
   reader: IndexReader,
   params: SearchParams
+): { hits: SearchHit[]; hasMore: boolean; match: "all" | "any" } {
+  const all = searchMatching(reader, params, params.match);
+  if (all.hits.length > 0 || params.anyMatch == null) return { ...all, match: "all" };
+  return { ...searchMatching(reader, params, params.anyMatch), match: "any" };
+}
+
+/** One MATCH expression's hits within the filters. Fetches one extra row to report has_more. */
+function searchMatching(
+  reader: IndexReader,
+  params: SearchParams,
+  match: string
 ): { hits: SearchHit[]; hasMore: boolean } {
   const where = filters(
     (name) => `e.${name}`,
@@ -78,7 +94,7 @@ export function searchIndex(
     [
       SNIPPET_OPEN,
       SNIPPET_CLOSE,
-      params.match,
+      match,
       JSON.stringify(params.workspaceIds),
       ...where.params,
       params.limit + 1,

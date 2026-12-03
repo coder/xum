@@ -5,7 +5,7 @@ import { CHAT_ARCHIVE_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage, type MuxMessage, type MuxToolPart } from "@/common/types/message";
 import { createRolloverPrefix } from "@/node/services/contextWindowRollover";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
-import { toFtsMatchQuery } from "./ftsQuery";
+import { toFtsAnyTermQuery, toFtsMatchQuery } from "./ftsQuery";
 import {
   listIndexedSessions,
   readIndexedParts,
@@ -381,6 +381,25 @@ describe("HistoryIndexStore pending sessions", () => {
 });
 
 describe("HistoryIndexStore queries", () => {
+  test("a query no single part satisfies falls back to any of its terms", async () => {
+    await say("a", "a1", "the walrus ate the fish");
+    await say("a", "a2", "the narwhal swam away");
+    catchUp("a");
+    const run = (text: string) =>
+      searchIndex(store, {
+        match: toFtsMatchQuery(text) ?? "",
+        anyMatch: toFtsAnyTermQuery(text),
+        workspaceIds: ["a"],
+        limit: 5,
+      });
+    const all = run("walrus fish");
+    expect([all.match, all.hits.map((hit) => hit.seq)]).toEqual(["all", [0]]);
+    const any = run("walrus narwhal");
+    expect(any.match).toBe("any");
+    expect(any.hits.map((hit) => hit.seq).sort()).toEqual([0, 1]);
+    expect(run("walrus unicorn").hits.map((hit) => hit.seq)).toEqual([0]);
+  });
+
   test("ranking puts the session that is about the query first", async () => {
     await say("a", "a1", "ingress timeout on the gateway");
     await say("a", "a2", "the ingress timeout came back after the ingress change");

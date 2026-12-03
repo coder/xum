@@ -220,6 +220,20 @@ describe("session_history scope project", () => {
     expect(after.parts?.map((part) => part.text)).toEqual(["after the big part"]);
   });
 
+  test("search falls back to any term when no part holds them all", async () => {
+    const all = await call({ action: "search", scope: "project", query: "judgeHolder boot" });
+    expect([all.match, all.hits?.length]).toEqual(["all", 1]);
+    const any = await call({ action: "search", scope: "project", query: "judgeHolder stale" });
+    expect(any.match).toBe("any");
+    expect(any.hits?.map((hit) => hit.item_id).sort()).toEqual(["0", "1"]);
+  });
+
+  test("a control character in a query is not an index failure", async () => {
+    const result = await call({ action: "search", scope: "project", query: "\u0000boot id" });
+    expect(result).toMatchObject({ success: true, match: "all" });
+    expect(result.hits).toHaveLength(1);
+  });
+
   test("each scope rejects the other scope's actions and arguments", async () => {
     expect(await call({ action: "list_sessions" })).toEqual({
       success: false,

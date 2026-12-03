@@ -6,6 +6,23 @@ function quote(term: string): string {
   return `"${term.replaceAll('"', '""')}"`;
 }
 
+// Control characters split terms. A NUL ended the MATCH string early ("unterminated string").
+const CONTROL = /\p{Cc}/gu;
+
+/** Each term of `text` as a quoted FTS5 phrase (a trailing `*` kept as a prefix search). */
+function ftsTerms(text: string): string[] {
+  const terms: string[] = [];
+  for (const match of text.replace(CONTROL, " ").matchAll(/"([^"]*)"|(\S+)/gu)) {
+    const quoted = match[1];
+    const bare = match[2] ?? "";
+    const word = quoted ?? bare.replace(/\*+$/u, "");
+    if (!SEARCHABLE.test(word)) continue;
+    const prefix = quoted == null && word.length < bare.length;
+    terms.push(prefix ? `${quote(word)}*` : quote(word));
+  }
+  return terms;
+}
+
 /**
  * What an agent types, as an FTS5 MATCH expression that cannot fail to parse, or null when it
  * holds no searchable term. FTS5 reads `.`, `-`, `:`, parentheses and bare AND/OR/NOT as syntax
@@ -14,14 +31,15 @@ function quote(term: string): string {
  * phrase, and a trailing `*` stays a prefix search. Terms are ANDed (FTS5's implicit operator).
  */
 export function toFtsMatchQuery(text: string): string | null {
-  const terms: string[] = [];
-  for (const match of text.matchAll(/"([^"]*)"|(\S+)/gu)) {
-    const quoted = match[1];
-    const bare = match[2] ?? "";
-    const word = quoted ?? bare.replace(/\*+$/u, "");
-    if (!SEARCHABLE.test(word)) continue;
-    const prefix = quoted == null && word.length < bare.length;
-    terms.push(prefix ? `${quote(word)}*` : quote(word));
-  }
+  const terms = ftsTerms(text);
   return terms.length > 0 ? terms.join(" ") : null;
+}
+
+/**
+ * The same terms ORed: the fallback when no row holds every term (each part is its own row, so a
+ * question whose words span two parts finds nothing ANDed). Null for fewer than two terms.
+ */
+export function toFtsAnyTermQuery(text: string): string | null {
+  const terms = ftsTerms(text);
+  return terms.length > 1 ? terms.join(" OR ") : null;
 }

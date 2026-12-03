@@ -23,7 +23,7 @@ export interface HistoryIndexRequests {
   catchUp: { request: ScopedRequest; response: Coverage };
   search: {
     request: ScopedRequest & { params: Omit<SearchParams, "workspaceIds"> };
-    response: { coverage: Coverage; hits: SearchHit[]; hasMore: boolean };
+    response: { coverage: Coverage; hits: SearchHit[]; hasMore: boolean; match: "all" | "any" };
   };
   listSessions: {
     request: ScopedRequest & {

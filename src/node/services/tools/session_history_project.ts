@@ -7,7 +7,7 @@ import {
 } from "@/common/constants/contextBudget";
 import { getErrorMessage } from "@/common/utils/errors";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
-import { toFtsMatchQuery } from "@/node/services/historyIndex/ftsQuery";
+import { toFtsAnyTermQuery, toFtsMatchQuery } from "@/node/services/historyIndex/ftsQuery";
 import type {
   IndexedPartRow,
   SearchHit,
@@ -238,6 +238,7 @@ async function search(
   if (searchScope == null) return fail("workspace_not_in_project");
   const found = await index.search(searchScope, {
     match,
+    anyMatch: toFtsAnyTermQuery(args.query),
     role: args.role,
     toolName: args.tool_name,
     humanOnly: args.human_only,
@@ -249,6 +250,7 @@ async function search(
     success: true,
     notice: PROJECT_HISTORY_NOTICE,
     coverage: found.coverage,
+    match: found.match,
     hits,
   };
   const cut = fillWithinBudget(result, hits, found.hits.map(hitRow));

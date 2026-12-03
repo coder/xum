@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { toFtsMatchQuery } from "./ftsQuery";
+import { toFtsAnyTermQuery, toFtsMatchQuery } from "./ftsQuery";
 import { openSqliteDatabase } from "./sqliteDriver";
 
 // The query builder's contract is behavior against real FTS5: whatever an agent types either
@@ -24,9 +24,20 @@ for (const [id, content] of docs) {
 const match = db.prepare("SELECT rowid AS id FROM docs_fts WHERE docs_fts MATCH ? ORDER BY rowid");
 afterAll(() => db.close());
 
-function search(text: string): number[] | null {
-  const query = toFtsMatchQuery(text);
+function search(text: string, build = toFtsMatchQuery): number[] | null {
+  const query = build(text);
   return query == null ? null : match.all(query).map((row) => Number(row.id));
+}
+
+/** Deterministic pseudo-random numbers in [0, 1) (mulberry32). */
+function seededRandom(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 describe("toFtsMatchQuery", () => {
@@ -58,5 +69,42 @@ describe("toFtsMatchQuery", () => {
   test("text without a searchable term yields no query", () => {
     expect(toFtsMatchQuery("  ... -- ** ")).toBeNull();
     expect(toFtsMatchQuery("")).toBeNull();
+  });
+
+  test("control characters split terms instead of breaking the query", () => {
+    // A NUL ended the MATCH string early in SQLite ("unterminated string").
+    expect(search("\u0000crash")).toEqual([1]);
+    expect(search("stale\u0000crash")).toEqual([1]);
+    expect(search('"file\u0007was stale"')).toEqual([1]);
+    expect(toFtsMatchQuery("\u0000\u001f")).toBeNull();
+  });
+
+  test("no typed text raises an FTS5 error", () => {
+    const fixed = ["server.lock", "a OR b", '"unbalanced', 'un"bal"anced"', "NEAR(", "NEAR(a b"];
+    const extra = ["*", "-x", "^x", "col:val", "content:x", "(", "{a b}", '""', "a* *b", "café"];
+    const chars = ` .\"'*()-^:+{}[]ANDORNEARnot\u00e9aXyz09_\\\u0000\u0301`;
+    const random = seededRandom(8_127);
+    const fuzz = Array.from({ length: 2_000 }, () =>
+      Array.from({ length: 1 + Math.floor(random() * 20) }, () =>
+        chars.charAt(Math.floor(random() * chars.length))
+      ).join("")
+    );
+    const failures = [...fixed, ...extra, ...fuzz].filter((text) => {
+      try {
+        search(text);
+        search(text, toFtsAnyTermQuery);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    expect(failures).toEqual([]);
+  });
+});
+
+describe("toFtsAnyTermQuery", () => {
+  test("matches rows that hold any of two or more terms", () => {
+    expect(search("crash contention", toFtsAnyTermQuery)).toEqual([1, 2]);
+    expect(toFtsAnyTermQuery("crash")).toBeNull();
   });
 });
