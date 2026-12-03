@@ -2,7 +2,7 @@ import { useCopyToClipboard } from "@/browser/hooks/useCopyToClipboard";
 import { useStartHere } from "@/browser/hooks/useStartHere";
 import { usePopoverError } from "@/browser/hooks/usePopoverError";
 import type { DisplayedMessage } from "@/common/types/message";
-import { containsAgentMessageWrapper } from "@/common/utils/agentMessageEnvelope";
+import { containsAgentMessageTag } from "@/common/utils/agentMessageEnvelope";
 import { copyToClipboard } from "@/browser/utils/clipboard";
 import {
   Clipboard,
@@ -42,7 +42,7 @@ import { runWithCatch } from "@/browser/utils/compilerSafeControlFlow";
  */
 function UndeliveredEnvelopeFlag(props: { message: AssistantMessageProps["message"] }) {
   if (props.message.isFamilyMessagePayload === true) return null;
-  if (!containsAgentMessageWrapper(props.message.content)) return null;
+  if (!containsAgentMessageTag(props.message.content)) return null;
   return (
     <div className="text-warning mb-1 flex items-start gap-1 text-[11px]">
       <MessageSquareWarning aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />

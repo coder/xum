@@ -172,12 +172,18 @@ export function neutralizeAgentEnvelopeLookalikes(
   return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
 }
 
+/** An opening reserved tag: the wrapper or any label, as RESERVED_TAG_PATTERN lists them. */
+const RESERVED_OPEN_TAG_PATTERN = new RegExp(
+  `<(?:${[ROOT_TAG, ...Object.values(LOOKALIKE_TAG_BY_SOURCE)].join("|")})>`
+);
+
 /**
- * True when text holds the exact wrapper. Only the send path writes it into a payload row, so
- * anywhere else (an assistant reply, for one) it is text the agent wrote, not a delivery.
+ * True when text holds the wrapper or a label tag. Only the send path writes the wrapper into a
+ * payload row, so anywhere else (an assistant reply, for one) it is text the agent wrote, not a
+ * delivery, including a label the model echoed from an earlier request.
  */
-export function containsAgentMessageWrapper(text: string): boolean {
-  return text.includes(ROOT_OPEN);
+export function containsAgentMessageTag(text: string): boolean {
+  return RESERVED_OPEN_TAG_PATTERN.test(text);
 }
 
 export function parseAgentMessageEnvelope(content: string): AgentMessageEnvelope | null {
