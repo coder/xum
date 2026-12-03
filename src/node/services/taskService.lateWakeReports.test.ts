@@ -37,6 +37,7 @@ const PARENT = "parent-late-wake";
 const CHILD = "child-late-wake";
 const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background.";
 const LATE_REPORT = "The deploy log monitor matched: build 42 finished.";
+const LATER_REPORT = "The deploy log monitor exited: build 43 failed.";
 
 let rootDir: string;
 beforeEach(async () => {
@@ -103,6 +104,14 @@ async function endChildTurn(
   await flushTerminalAttentionDrains(taskService);
 }
 
+/** When the child's final report landed: a late report names this time. */
+function reportedAtOfChild(config: Awaited<ReturnType<typeof createTestConfig>>): string {
+  const child = findWorkspaceInConfig(config, CHILD);
+  expect(child?.taskStatus).toBe("reported");
+  assert(child?.reportedAt != null, "the final report must stamp reportedAt");
+  return child.reportedAt;
+}
+
 /** The child's own monitor fires after its final report and reawakens it. */
 async function wakeChildFromItsMonitor(
   config: Awaited<ReturnType<typeof createTestConfig>>,
@@ -142,23 +151,32 @@ describe("TaskService late monitor-wake reports", () => {
     const { config, historyService, taskService } = await setUp();
 
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
-    expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("reported");
+    const finalReportedAt = reportedAtOfChild(config);
 
     const continuation = await wakeChildFromItsMonitor(config, taskService);
     await endChildTurn(taskService, "child-late", LATE_REPORT, continuation);
+    // A second wake still follows the same final report.
+    const secondContinuation = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-later", LATER_REPORT, secondContinuation);
 
     const reports = await childReportsInParentHistory(historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_REPORT]);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([
+      FINAL_REPORT,
+      LATE_REPORT,
+      LATER_REPORT,
+    ]);
     // The final report is the reply the parent waited for; it is not late.
-    expect(reports[0]).not.toMatchObject({ late: true });
-    // The monitor's turn started after that reply, and the parent never asked for it.
-    expect(reports[1]).toMatchObject({ status: "completed", late: true });
+    expect(reports[0]).not.toHaveProperty("lateAfter");
+    // The monitor's turns started after that reply, and the parent never asked for them.
+    expect(reports[1]).toMatchObject({ status: "completed", lateAfter: finalReportedAt });
+    expect(reports[2]).toMatchObject({ status: "completed", lateAfter: finalReportedAt });
   });
 
   test("task_await on the child returns the monitor wake's report marked late", async () => {
     const { config, taskService } = await setUp();
 
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const finalReportedAt = reportedAtOfChild(config);
     const continuation = await wakeChildFromItsMonitor(config, taskService);
     await endChildTurn(taskService, "child-late", LATE_REPORT, continuation);
 
@@ -177,7 +195,7 @@ describe("TaskService late monitor-wake reports", () => {
       taskId: CHILD,
       status: "completed",
       reportMarkdown: LATE_REPORT,
-      late: true,
+      lateAfter: finalReportedAt,
     });
   });
 
@@ -204,6 +222,6 @@ describe("TaskService late monitor-wake reports", () => {
     const reports = await childReportsInParentHistory(historyService);
     expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_REPORT]);
     // The parent asked for this reply: it answers the follow-up and is not late.
-    expect(reports[1]).not.toMatchObject({ late: true });
+    expect(reports[1]).not.toHaveProperty("lateAfter");
   });
 });
