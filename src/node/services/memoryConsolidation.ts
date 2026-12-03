@@ -3,7 +3,9 @@
  *
  * Deep module: given a model + scope context, runs a headless agent loop
  * (direct streamText, same seam as workspaceTitleGenerator — no StreamManager,
- * no chat history, no UI events) whose only tool is a guarded memory tool.
+ * no chat history, no UI events) whose tools are a guarded memory tool and, for a
+ * run with a project, a read-only history tool (memoryDreamHistory.ts) that checks
+ * the transcript rows memory files cite.
  *
  * Rails live HERE in code, not in the agent prompt:
  * - scope restriction: by default consolidates workspace + global, plus project
