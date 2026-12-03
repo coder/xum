@@ -5,7 +5,7 @@ import {
   createStreamCollector,
   waitFor,
   TEST_IMAGES,
-  modelString,
+  SONNET_MODEL,
   resolveOrpcClient,
   StreamCollector,
   configureTestRetries,
@@ -96,12 +96,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start initial stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Say 'FIRST' and nothing else", SONNET_MODEL);
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
         collector1.start();
@@ -112,7 +107,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "Say 'SECOND' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
+          SONNET_MODEL
         );
         expect(queueResult.success).toBe(true);
 
@@ -155,12 +150,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Count to 10 slowly",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Count to 10 slowly", SONNET_MODEL);
 
         const collector = createStreamCollector(env.orpc, workspaceId);
         collector.start();
@@ -171,7 +161,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "This message should be restored",
-          modelString("anthropic", "claude-sonnet-4-5")
+          SONNET_MODEL
         );
 
         // Verify message was queued
@@ -220,12 +210,7 @@ describeIntegration("Queued messages", () => {
         await collector.waitForSubscription(5000);
 
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Count to 10 slowly",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Count to 10 slowly", SONNET_MODEL);
 
         await collector.waitForEvent("stream-start", 5000);
 
@@ -234,7 +219,7 @@ describeIntegration("Queued messages", () => {
           env,
           workspaceId,
           "This message should be sent immediately",
-          modelString("anthropic", "claude-sonnet-4-5")
+          SONNET_MODEL
         );
 
         // Verify message was queued
@@ -290,12 +275,7 @@ describeIntegration("Queued messages", () => {
         await collector1.waitForSubscription(5000);
 
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Say 'FIRST' and nothing else", SONNET_MODEL);
 
         await collector1.waitForEvent("stream-start", 5000);
 
@@ -339,12 +319,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Say 'FIRST' and nothing else", SONNET_MODEL);
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
         collector1.start();
@@ -352,7 +327,7 @@ describeIntegration("Queued messages", () => {
 
         // Queue message with image
         await sendMessage(env, workspaceId, "Describe this image", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: SONNET_MODEL,
           fileParts: [TEST_IMAGES.RED_PIXEL],
         });
 
@@ -391,12 +366,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Say 'FIRST' and nothing else", SONNET_MODEL);
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
         collector1.start();
@@ -404,7 +374,7 @@ describeIntegration("Queued messages", () => {
 
         // Queue image-only message (empty text)
         await sendMessage(env, workspaceId, "", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: SONNET_MODEL,
           fileParts: [TEST_IMAGES.RED_PIXEL],
         });
 
@@ -440,12 +410,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Say 'FIRST' and nothing else", SONNET_MODEL);
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
         collector1.start();
@@ -457,7 +422,7 @@ describeIntegration("Queued messages", () => {
           thinkingLevel: "off",
         });
         await sendMessage(env, workspaceId, "Message 2", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: SONNET_MODEL,
           thinkingLevel: "high",
         });
 
@@ -467,7 +432,7 @@ describeIntegration("Queued messages", () => {
         // Wait for auto-send stream to start (verifies the second stream began)
         const streamStart = await collector1.waitForEvent("stream-start", 5000);
         if (streamStart && "model" in streamStart) {
-          expect(streamStart.model).toContain("claude-sonnet-4-5");
+          expect(streamStart.model).toBe(SONNET_MODEL);
         }
 
         await collector1.waitForEvent("stream-end", 15000);
@@ -485,12 +450,7 @@ describeIntegration("Queued messages", () => {
       const { env, workspaceId, cleanup } = await setupWorkspace("anthropic");
       try {
         // Start a stream
-        void sendMessageWithModel(
-          env,
-          workspaceId,
-          "Say 'FIRST' and nothing else",
-          modelString("anthropic", "claude-sonnet-4-5")
-        );
+        void sendMessageWithModel(env, workspaceId, "Say 'FIRST' and nothing else", SONNET_MODEL);
 
         const collector1 = createStreamCollector(env.orpc, workspaceId);
         collector1.start();
@@ -504,7 +464,7 @@ describeIntegration("Queued messages", () => {
         };
 
         await sendMessage(env, workspaceId, "Summarize this conversation into a compact form...", {
-          model: "anthropic:claude-sonnet-4-5",
+          model: SONNET_MODEL,
           muxMetadata: compactionMetadata,
         });
 

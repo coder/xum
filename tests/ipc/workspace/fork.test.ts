@@ -13,7 +13,7 @@ import {
   assertStreamSuccess,
   configureTestRetries,
   waitFor,
-  modelString,
+  SONNET_MODEL,
   resolveOrpcClient,
   createWorkspaceWithInit,
   TEST_TIMEOUT_SSH_MS,
@@ -182,7 +182,7 @@ describeIntegration("Workspace fork", () => {
               env,
               forkedWorkspaceId,
               "What is 2+2? Answer with just the number.",
-              modelString("anthropic", "claude-sonnet-4-5")
+              SONNET_MODEL
             );
             expect(sendResult).toEqual(expect.objectContaining({ success: true }));
 
@@ -304,13 +304,13 @@ describeIntegration("Workspace fork", () => {
                 env,
                 sourceWorkspaceId,
                 "What is 5+5? Answer with just the number.",
-                modelString("anthropic", "claude-sonnet-4-5")
+                SONNET_MODEL
               ),
               sendMessageWithModel(
                 env,
                 forkedWorkspaceId,
                 "What is 3+3? Answer with just the number.",
-                modelString("anthropic", "claude-sonnet-4-5")
+                SONNET_MODEL
               ),
             ]);
 
@@ -361,7 +361,7 @@ describeIntegration("Workspace fork", () => {
               env,
               sourceWorkspaceId,
               'Count from 1 to 25, one number per line, and include the word "alpha" after each number.',
-              modelString("anthropic", "claude-sonnet-4-5")
+              SONNET_MODEL
             );
             expect(sendResult.success).toBe(true);
 
@@ -432,7 +432,7 @@ describeIntegration("Workspace fork", () => {
               env,
               forkedWorkspaceId,
               "What is 7+3? Answer with just the number.",
-              modelString("anthropic", "claude-sonnet-4-5")
+              SONNET_MODEL
             );
             expect(forkedSendResult.success).toBe(true);
 

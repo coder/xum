@@ -33,6 +33,7 @@ import { INTEGRATION_TEST_MODEL, shouldRunIntegrationTests } from "../testUtils"
 import type { ToolPolicy } from "../../src/common/utils/tools/toolPolicy";
 import type { WorkspaceSendMessageOutput } from "@/common/orpc/schemas";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
+import { KNOWN_MODELS } from "@/common/constants/knownModels";
 
 const execAsync = promisify(exec);
 import { ORPCError } from "@orpc/client";
@@ -42,6 +43,9 @@ import { ValidationError } from "@orpc/server";
 export const INIT_HOOK_WAIT_MS = 1500; // Wait for async init hook completion (local runtime)
 export const SSH_INIT_WAIT_MS = 15000; // SSH init includes bundle sync + base repo setup + worktree add + hook
 export const HAIKU_MODEL = "anthropic:claude-haiku-4-5"; // Fast model for tests
+// Tracks the registry's current Sonnet so a retired hardcoded ID cannot 404 live tests again
+// (claude-sonnet-4-5 was retired 2026-11-30).
+export const SONNET_MODEL = KNOWN_MODELS.SONNET.id;
 export const TEST_TIMEOUT_LOCAL_MS = 25000; // Recommended timeout for local runtime tests
 export const TEST_TIMEOUT_SSH_MS = 120000; // Recommended timeout for SSH runtime tests (init + operations can take 60-90s under concurrent load)
 export const STREAM_TIMEOUT_LOCAL_MS = 15000; // Stream timeout for local runtime
