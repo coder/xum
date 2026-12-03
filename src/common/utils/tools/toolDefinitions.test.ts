@@ -36,6 +36,15 @@ describe("TOOL_DEFINITIONS", () => {
     );
   });
 
+  it("lets an agent ask for Fast children but never Ultrafast ones", () => {
+    const withSpeed = (speed: string) =>
+      TaskToolArgsSchema.safeParse({ agentId: "explore", prompt: "p", title: "T", speed }).success;
+    expect(withSpeed("fast")).toBe(true);
+    expect(withSpeed("standard")).toBe(true);
+    // Ultrafast (about 6x Standard) stays a user choice: content an agent reads must not pick it.
+    expect(withSpeed("ultrafast")).toBe(false);
+  });
+
   it("leaves n unset for task tool calls when omitted", () => {
     const parsed = TaskToolArgsSchema.safeParse({
       subagent_type: "explore",
