@@ -1,6 +1,7 @@
 import {
   AGENT_MESSAGE_DELIVERY_TOOL_NAME,
   getValidAgentPeerMessageMeta,
+  isFamilyMessagePayloadRow,
   neutralizeAgentEnvelopeLookalikes,
   parseAgentMessageEnvelope,
   type AgentEnvelopeLookalikeSource,
@@ -222,15 +223,6 @@ function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null 
   const sender = parseFamilyMessageSender(part.text);
   if (sender == null) return null;
   return { from: sender.senderWorkspaceId, relationship: sender.relationship, message: part.text };
-}
-
-// dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
-function isFamilyMessagePayloadRow(msg: MuxMessage): boolean {
-  return (
-    msg.role === "assistant" &&
-    msg.metadata?.synthetic === true &&
-    msg.metadata.muxMetadata?.type === "family-message"
-  );
 }
 
 /**

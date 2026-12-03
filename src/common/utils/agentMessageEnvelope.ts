@@ -112,6 +112,24 @@ export function getValidAgentPeerTriggerMeta(value: unknown): AgentPeerMessageMe
 }
 
 /**
+ * A family-message payload row (task_message_parent, task_message_sibling): another agent's
+ * bytes that the server writes as a synthetic assistant row. The model can write neither marker,
+ * so the provider request labels its text quoted and the transcript does not flag it as the
+ * agent's own writing.
+ */
+// dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
+export function isFamilyMessagePayloadRow(msg: {
+  role: string;
+  metadata?: { synthetic?: boolean; muxMetadata?: { type: string } };
+}): boolean {
+  return (
+    msg.role === "assistant" &&
+    msg.metadata?.synthetic === true &&
+    msg.metadata.muxMetadata?.type === "family-message"
+  );
+}
+
+/**
  * Who wrote text that holds a lookalike wrapper. Request building renames the wrapper to a tag
  * that says so, because the tag is the only provenance the model reads:
  * - `user`: the user typed or pasted it, so it keeps user authority.

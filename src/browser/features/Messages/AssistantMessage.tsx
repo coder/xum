@@ -37,10 +37,12 @@ import { runWithCatch } from "@/browser/utils/compilerSafeControlFlow";
 
 /**
  * A model can write an agent-message envelope in its own reply, and its text reads like a
- * delivery. Real deliveries never get here: MessageRenderer shows them as a peer card.
+ * delivery. Real peer deliveries never get here: MessageRenderer shows them as a peer card. A
+ * family message does, and an envelope it quotes is another agent's text, not this agent's.
  */
-function UndeliveredEnvelopeFlag(props: { content: string }) {
-  if (!containsAgentMessageWrapper(props.content)) return null;
+function UndeliveredEnvelopeFlag(props: { message: AssistantMessageProps["message"] }) {
+  if (props.message.isFamilyMessagePayload === true) return null;
+  if (!containsAgentMessageWrapper(props.message.content)) return null;
   return (
     <div className="text-warning mb-1 flex items-start gap-1 text-[11px]">
       <MessageSquareWarning aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
@@ -270,7 +272,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
       className={className}
       backgroundEffect={isStreamingCompaction ? <CompactionBackground /> : undefined}
     >
-      <UndeliveredEnvelopeFlag content={content} />
+      <UndeliveredEnvelopeFlag message={message} />
       {renderContent()}
     </MessageWindow>
   );

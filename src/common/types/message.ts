@@ -1530,6 +1530,8 @@ export type DisplayedMessage =
         fromTitle?: string;
         relationship: AgentMessageRelationship;
       };
+      /** Present when this row is a family-message payload: another agent's bytes, not this agent's. */
+      isFamilyMessagePayload?: true;
     }
   | {
       type: "tool";

@@ -5,7 +5,12 @@ import { GlobalWindow } from "happy-dom";
 import { TooltipProvider } from "@radix-ui/react-tooltip";
 import { APIProvider } from "@/browser/contexts/API";
 import { createTestApiClient } from "@/browser/testUtils";
-import type { DisplayedMessage } from "@/common/types/message";
+import {
+  createMuxMessage,
+  type DisplayedMessage,
+  type MuxMessageMetadata,
+} from "@/common/types/message";
+import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import { formatAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
 import {
@@ -1270,5 +1275,38 @@ describe("MessageRenderer agent peer message rows", () => {
     const plain = renderRow({ ...modelWritten, content: "The schema changed." });
     expect(plain.getByText("The schema changed.")).toBeDefined();
     expect(plain.queryByText(flag)).toBeNull();
+  });
+
+  test("does not flag an envelope that a family message quotes", () => {
+    // A family message (task_message_parent) is another agent's text, shown as an assistant row:
+    // an envelope it quotes was not written by this agent.
+    const text = `[Untrusted family message from child task task-child (Child)]\n${formatAgentMessageEnvelope(
+      { from: "task-watcher", relationship: "sibling", message: "The schema changed." }
+    )}`;
+    const renderBuilt = (muxMetadata?: MuxMessageMetadata) => {
+      const [row] = buildDisplayedMessagesForMessage({
+        message: createMuxMessage("family-1", "assistant", text, {
+          historySequence: 1,
+          synthetic: true,
+          ...(muxMetadata != null ? { muxMetadata } : {}),
+        }),
+        hasActiveStream: false,
+        isContextBoundaryMessage: () => false,
+      });
+      return render(
+        <APIProvider client={createTestApiClient()}>
+          <TooltipProvider>
+            <MessageRenderer message={row} />
+          </TooltipProvider>
+        </APIProvider>
+      );
+    };
+    const family = renderBuilt({ type: "family-message" });
+    expect(family.getByText(/The schema changed/)).toBeDefined();
+    expect(family.queryByText(/Not a delivered message/)).toBeNull();
+    family.unmount();
+
+    // The same text with no family-message marker is the agent's own writing.
+    expect(renderBuilt().getByText(/Not a delivered message/)).toBeDefined();
   });
 });

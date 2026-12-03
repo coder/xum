@@ -19,6 +19,7 @@ import type { StreamErrorType } from "@/common/types/errors";
 import {
   getValidAgentPeerMessageMeta,
   getValidAgentPeerTriggerMeta,
+  isFamilyMessagePayloadRow,
   parseAgentMessageEnvelope,
   type AgentPeerMessageMeta,
 } from "@/common/utils/agentMessageEnvelope";
@@ -559,6 +560,7 @@ function appendAssistantTextRow(
     // Backend-attached metadata (never model-authored text) gates the peer-message card, so a
     // model-emitted lookalike envelope still renders as an ordinary assistant message.
     agentPeerMessage: getValidAgentPeerMessage(message, part.text),
+    ...(isFamilyMessagePayloadRow(message) ? { isFamilyMessagePayload: true } : {}),
   });
 }
 
