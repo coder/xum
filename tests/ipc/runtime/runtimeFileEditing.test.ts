@@ -43,6 +43,9 @@ import { ssh2ConnectionPool } from "../../../src/node/runtime/SSH2ConnectionPool
 import type { ToolPolicy } from "../../../src/common/utils/tools/toolPolicy";
 
 // Tool policy: Only allow file tools (disable bash to isolate file tool issues)
+// Create prompts name file_edit_insert: with bash removed from its tools, Haiku 5.5 still
+// often calls bash to write the file (or mkdir its directory) and stops when that call
+// fails, so the file never exists and the later edit/read steps fail.
 const FILE_TOOLS_ONLY: ToolPolicy = [
   { regex_match: "file_.*", action: "enable" },
   { regex_match: "bash", action: "disable" },
@@ -155,7 +158,7 @@ describeIntegration("Runtime File Editing Tools", () => {
               const createEvents = await sendMessageAndWait(
                 env,
                 workspaceId,
-                `Create a file called ${testFileName} with the content: "Hello from mux file tools!"`,
+                `Use file_edit_insert to create a file called ${testFileName} with the content: "Hello from mux file tools!"`,
                 HAIKU_MODEL,
                 FILE_TOOLS_ONLY,
                 streamTimeout
@@ -236,7 +239,7 @@ describeIntegration("Runtime File Editing Tools", () => {
               const createEvents = await sendMessageAndWait(
                 env,
                 workspaceId,
-                `Create a file called ${testFileName} with the content: "The quick brown fox jumps over the lazy dog."`,
+                `Use file_edit_insert to create a file called ${testFileName} with the content: "The quick brown fox jumps over the lazy dog."`,
                 HAIKU_MODEL,
                 FILE_TOOLS_ONLY,
                 streamTimeout
@@ -321,7 +324,7 @@ describeIntegration("Runtime File Editing Tools", () => {
               const createEvents = await sendMessageAndWait(
                 env,
                 workspaceId,
-                `Create a file called ${testFileName} with two lines: "Line 1" and "Line 3".`,
+                `Use file_edit_insert to create a file called ${testFileName} with two lines: "Line 1" and "Line 3".`,
                 HAIKU_MODEL,
                 FILE_TOOLS_ONLY,
                 streamTimeout
@@ -410,7 +413,8 @@ describeIntegration("Runtime File Editing Tools", () => {
               const createEvents = await sendMessageAndWait(
                 env,
                 workspaceId,
-                `Create a file at path "${relativeTestFile}" with content: "Original content"`,
+                // file_edit_insert creates the missing subdirectory itself.
+                `Use file_edit_insert to create a file at path "${relativeTestFile}" with content: "Original content"`,
                 HAIKU_MODEL,
                 FILE_TOOLS_ONLY,
                 streamTimeout

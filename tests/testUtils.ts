@@ -9,6 +9,7 @@
 
 import { config } from "dotenv";
 import * as path from "path";
+import { KNOWN_MODELS } from "../src/common/constants/knownModels";
 
 // Load .env from project root on module import
 // This runs once when the module is first imported
@@ -17,8 +18,10 @@ config({ path: path.resolve(__dirname, "../.env"), quiet: true });
 /**
  * Default provider-backed integration coverage to Haiku so the suite runs faster
  * and cheaper unless a test explicitly pins a larger or provider-specific model.
+ * It follows the registry's current Haiku, so a retired hardcoded ID cannot 404
+ * the suite (claude-sonnet-4-5's retirement on 2026-11-30 broke the Sonnet pins).
  */
-export const INTEGRATION_TEST_MODEL = "anthropic:claude-haiku-4-5";
+export const INTEGRATION_TEST_MODEL = KNOWN_MODELS.HAIKU.id;
 
 /**
  * Check if integration tests should run
