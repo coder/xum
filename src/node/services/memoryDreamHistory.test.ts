@@ -102,6 +102,25 @@ describe("dream history tool", () => {
     expect((await readRow(tool, "gone", "0")).source_status).toBe("workspace_removed");
   });
 
+  it("lets the run cite every row a range or cursor read returned", async () => {
+    const { tool, ledger } = dreamHistory();
+    const later = `a1:${newerSeq}`;
+    expect(ledger.resolveCitations([later]).ok).toBe(false);
+    const read = (await tool.execute!(
+      {
+        action: "read",
+        workspace_id: "a1",
+        from_item: String(staleSeq),
+        to_item: String(newerSeq),
+      },
+      mockToolCallOptions
+    )) as { success: boolean };
+    expect(read.success).toBe(true);
+    expect(ledger.resolveCitations([later, `a1:${staleSeq}`]).ok).toBe(true);
+    // A row the read did not return stays uncitable.
+    expect(ledger.resolveCitations(["a1:999"]).ok).toBe(false);
+  });
+
   it("is absent for a run without a project of its own", () => {
     expect(
       createDreamHistory({ index, workspaceId: "a1", projectPath: "", maxSteps: 32 })

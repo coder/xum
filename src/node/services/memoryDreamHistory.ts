@@ -90,6 +90,22 @@ function sourceCheckOf(
 }
 
 /**
+ * Each row a successful read returned, as read and found: a range or cursor read shows the model
+ * every row in it, so it may cite any of them, not only `from_item`.
+ */
+function recordReturnedRows(
+  statuses: Map<string, SourceCheckStatus>,
+  args: SessionHistoryArgs,
+  result: SessionHistoryResult
+): void {
+  if (args.action !== "read" || !result.success) return;
+  for (const part of result.parts ?? []) {
+    const source = parseMemorySource(`${args.workspace_id ?? ""}:${part.item_id}`);
+    if (source) statuses.set(formatMemorySource(source), "resolved");
+  }
+}
+
+/**
  * A row is missing only when the index is caught up for its workspace and has no part of it (a
  * context reset hid it); a workspace no longer in config was deleted. Otherwise it is unknown.
  */
@@ -212,6 +228,7 @@ export function createDreamHistory(args: {
         { signal: args.abortSignal }
       );
       if (raced.kind !== "ok") return { success: false, error: "cancelled" };
+      recordReturnedRows(statuses, request, raced.value);
       const check = sourceCheckOf(request, raced.value, index);
       if (check == null) return raced.value;
       statuses.set(formatMemorySource(check.source), check.status);

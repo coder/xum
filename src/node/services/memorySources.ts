@@ -99,8 +99,9 @@ function sourcesSpan(yaml: string): { start: number; end: number } | null {
   if (!pair?.key.range) return null;
   const start = pair.key.range[0];
   const end = YAML.isNode(pair.value) && pair.value.range ? pair.value.range[1] : pair.key.range[1];
-  // A block list's range takes in the newline after its last item; the line keeps it.
-  return { start, end: start + yaml.slice(start, end).replace(/[\r\n]+$/, "").length };
+  // A block list's range takes in the newline after its last item, and an empty value's range
+  // the space before a comment (`sources: # note`): the file keeps both.
+  return { start, end: start + yaml.slice(start, end).trimEnd().length };
 }
 
 /** The top-level `sources` pair of frontmatter `yaml`; null when it does not parse or has none. */
