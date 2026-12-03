@@ -358,11 +358,11 @@ The internal **Status Page** agent (the [status page agent](/workspaces/artifact
 
 ### Prompt cache duration
 
-Each agent can set how long Anthropic keeps its prompt cache: 5 minutes or 1 hour. Set it with the **Prompt cache** control on the agent's card in **Settings → Agents**, or with `ai.cacheTtl` in the agent's frontmatter. It applies to the agent's interactive and delegated runs alike, and only to Anthropic models (direct, custom Anthropic providers and Coder Anthropic routes).
+Each agent can set how long Anthropic keeps its prompt cache: 5 minutes or 1 hour. Set it with the **Prompt cache** control on the agent's card in **Settings → Agents**, or with `ai.cacheTtl` in the agent's frontmatter. It applies to the agent's interactive and delegated runs, and only to Anthropic models (direct, custom Anthropic providers and Coder Anthropic routes). Exec is the exception: the **Exec** card under **Sub-agents** has its own **Prompt cache** control for Exec runs spawned with `task`, so delegated Exec can use a different duration than the Exec you chat with. A compaction inside a delegated run uses the interactive value.
 
 The first source that sets a duration wins:
 
-1. The agent's **Prompt cache** value in **Settings → Agents**.
+1. The agent's **Prompt cache** value in **Settings → Agents**. A delegated Exec run reads the **Sub-agents** Exec card first, then the UI Exec card.
 2. The agent's own frontmatter `ai.cacheTtl` (a project `exec.md` with `base: exec` refines the built-in one).
 3. Each declared `base` agent, child to root: its Settings value, then its frontmatter. With `ai.settingsBase`, Xum walks the settings-base agent and its bases instead.
 4. The global **Prompt cache TTL** for Anthropic in **Settings → Providers** (`cacheTtl` in `providers.jsonc`).
