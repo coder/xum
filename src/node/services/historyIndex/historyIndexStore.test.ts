@@ -316,6 +316,23 @@ describe("HistoryIndexStore catch-up", () => {
     expect(search(["ws"], "otter")).toHaveLength(1);
   });
 
+  // A second backend on the same XUM_ROOT opens the index while this one writes it.
+  test("an index another connection is writing opens as it is and is not deleted", async () => {
+    await say("ws", "m1", "live index row");
+    catchUp("ws");
+    const inode = (await fs.promises.stat(dbPath)).ino;
+    const writer = openSqliteDatabase(dbPath);
+    writer.exec("BEGIN IMMEDIATE");
+    try {
+      HistoryIndexStore.open(dbPath).close();
+    } finally {
+      writer.exec("ROLLBACK");
+      writer.close();
+    }
+    expect((await fs.promises.stat(dbPath)).ino).toBe(inode);
+    expect(search(["ws"], "live index")).toHaveLength(1);
+  });
+
   test("a deleted database file is rebuilt", async () => {
     await say("ws", "m1", "derived index row");
     catchUp("ws");

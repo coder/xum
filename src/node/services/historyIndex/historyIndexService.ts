@@ -191,7 +191,15 @@ export class HistoryIndexService {
       this.onWorkerGone(worker, new Error(`history index worker exited with code ${code}`));
     });
     this.worker = worker;
-    await this.post(worker, "init", { dbPath: this.dbPath });
+    try {
+      await this.post(worker, "init", { dbPath: this.dbPath });
+    } catch (error) {
+      // A failed open (a lock another backend held, a file it could not open) is not kept: the
+      // worker goes, so the next request starts a fresh one and opens the index again.
+      this.onWorkerGone(worker, error instanceof Error ? error : new Error(getErrorMessage(error)));
+      await worker.terminate();
+      throw error;
+    }
   }
 
   /** A crashed worker fails its pending requests; the next request starts a fresh one. */

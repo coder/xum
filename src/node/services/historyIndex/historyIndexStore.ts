@@ -31,6 +31,7 @@ import {
 import { historySequenceOf, projectMessageParts, type IndexedPart } from "./projection";
 import {
   openSqliteDatabase,
+  sqliteResultCode,
   type SqlRow,
   type SqlValue,
   type SqliteDatabase,
@@ -206,6 +207,12 @@ function rowToWatermark(row: SqlRow): StoredWatermark {
   };
 }
 
+// How long a statement waits for a lock another connection holds (a second backend on the same
+// XUM_ROOT writing one session's catch-up) before it fails with SQLITE_BUSY.
+const BUSY_TIMEOUT_MS = 5_000;
+// SQLITE_CORRUPT and SQLITE_NOTADB: the file itself is bad, so the derived index is rebuilt.
+const CORRUPT_RESULT_CODES: ReadonlySet<number> = new Set([11, 26]);
+
 function removeDatabaseFiles(dbPath: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"])
     fs.rmSync(dbPath + suffix, { force: true });
@@ -214,6 +221,7 @@ function removeDatabaseFiles(dbPath: string): void {
 function openAtVersion(dbPath: string): SqliteDatabase {
   const db = openSqliteDatabase(dbPath);
   try {
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
     const empty = db.prepare("SELECT count(*) AS n FROM sqlite_master").get()?.n === 0;
     if (!empty && version !== HISTORY_INDEX_SCHEMA_VERSION) {
@@ -223,7 +231,11 @@ function openAtVersion(dbPath: string): SqliteDatabase {
     }
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
     db.exec(SCHEMA_SQL);
-    db.exec(`PRAGMA user_version = ${HISTORY_INDEX_SCHEMA_VERSION}`);
+    // The only write an open of a current index would make: skipped, so the open takes no write
+    // lock and never waits for another connection's catch-up.
+    if (version !== HISTORY_INDEX_SCHEMA_VERSION) {
+      db.exec(`PRAGMA user_version = ${HISTORY_INDEX_SCHEMA_VERSION}`);
+    }
     return db;
   } catch (error) {
     db.close();
@@ -306,13 +318,20 @@ export class HistoryIndexStore {
     this.selectWatermark = db.prepare("SELECT * FROM watermarks WHERE ws_id = ?");
   }
 
-  /** Opens the index at `dbPath`, rebuilding it from nothing when its version or file is bad. */
+  /**
+   * Opens the index at `dbPath`, rebuilding it from nothing when its version is old or its file
+   * is corrupt. Any other failure (a lock held past the busy timeout, a file it cannot open)
+   * throws and keeps the files, which another backend may be using: the query answers
+   * index_unavailable and the next one opens again.
+   */
   static open(dbPath: string): HistoryIndexStore {
     // eslint-disable-next-line local/no-sync-fs-methods -- runs on the index worker's own thread, which node:sqlite blocks anyway.
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     try {
       return new HistoryIndexStore(openAtVersion(dbPath));
-    } catch {
+    } catch (error) {
+      const code = sqliteResultCode(error);
+      if (code == null || !CORRUPT_RESULT_CODES.has(code)) throw error;
       // The index is derived: a corrupt file is deleted and rebuilt rather than repaired.
       removeDatabaseFiles(dbPath);
       return new HistoryIndexStore(openAtVersion(dbPath));

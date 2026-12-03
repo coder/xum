@@ -45,6 +45,21 @@ function loadDatabaseClass(): RuntimeDatabaseClass {
   return (requireBuiltin("node:sqlite") as { DatabaseSync: RuntimeDatabaseClass }).DatabaseSync;
 }
 
+/**
+ * The primary SQLite result code (SQLITE_BUSY is 5) of an error either driver threw, or null for
+ * any other error. bun:sqlite sets `code` to the code's name and `errno` to its number;
+ * node:sqlite sets `code` to ERR_SQLITE_ERROR and `errcode`. Either number can be an extended
+ * code, whose low byte is the primary one.
+ */
+export function sqliteResultCode(error: unknown): number | null {
+  if (!(error instanceof Error)) return null;
+  const fields = error as Error & { code?: unknown; errcode?: unknown; errno?: unknown };
+  const isNode = fields.code === "ERR_SQLITE_ERROR";
+  const isBun = typeof fields.code === "string" && fields.code.startsWith("SQLITE_");
+  const value = isNode ? fields.errcode : isBun ? fields.errno : null;
+  return typeof value === "number" ? value & 0xff : null;
+}
+
 /** Opens (creating when missing) the database at `path`. Throws when the runtime has no SQLite. */
 export function openSqliteDatabase(path: string): SqliteDatabase {
   const db = new (loadDatabaseClass())(path);

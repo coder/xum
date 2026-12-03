@@ -250,6 +250,17 @@ describe("session_history scope project", () => {
     ).toEqual({ success: false, error: "filters_unsupported", unsupported_args: ["match"] });
   });
 
+  // An open that fails for a reason other than a corrupt file keeps the files and is retried.
+  test("an index that cannot be opened answers index_unavailable until it can", async () => {
+    const dbPath = path.join(fixture.config.rootDir, "index", "history.sqlite");
+    await fs.promises.mkdir(dbPath, { recursive: true });
+    const search = { action: "search", scope: "project", query: "boot id" } as const;
+    expect(await call(search)).toEqual({ success: false, error: "index_unavailable" });
+    expect((await fs.promises.stat(dbPath)).isDirectory()).toBe(true);
+    await fs.promises.rm(dbPath, { recursive: true });
+    expect(await call(search)).toMatchObject({ success: true, hits: [{ workspace_id: "past" }] });
+  });
+
   test("a control character in a query is not an index failure", async () => {
     const result = await call({ action: "search", scope: "project", query: "\u0000boot id" });
     expect(result).toMatchObject({ success: true, match: "all" });
