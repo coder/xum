@@ -54,6 +54,10 @@ import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { closeServer, createDeferred, renderOAuthCallbackHtml } from "@/node/utils/oauthUtils";
 import { getErrorMessage } from "@/common/utils/errors";
 import { hasErrorCode } from "@/node/services/tools/skillFileUtils";
+import {
+  pinnedHttpsStatusProbe,
+  type PinnedHttpsStatusProbe,
+} from "@/node/utils/network/pinnedHttpsFetch";
 
 const DEFAULT_DESKTOP_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_SERVER_TIMEOUT_MS = 10 * 60 * 1000;
@@ -1275,15 +1279,25 @@ export class McpOauthService {
    */
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   private readonly telemetryService?: TelemetryService;
+  /** Sends the client document probe (probeClientDocument). */
+  private readonly probeStatus: PinnedHttpsStatusProbe;
 
   constructor(
     private readonly config: Config,
     private readonly mcpConfigService: MCPConfigService,
     private readonly windowService?: WindowService,
-    telemetryService?: TelemetryService
+    telemetryService?: TelemetryService,
+    options: {
+      /**
+       * Test seam for the loopback http fixture servers, which the production probe refuses.
+       * Production keeps the default, the SSRF-guarded pinnedHttpsStatusProbe.
+       */
+      probeStatus?: PinnedHttpsStatusProbe;
+    } = {}
   ) {
     this.telemetryService = telemetryService;
     this.storeFilePath = path.join(config.rootDir, STORE_FILE_NAME);
+    this.probeStatus = options.probeStatus ?? pinnedHttpsStatusProbe;
   }
 
   async dispose(): Promise<void> {
@@ -2320,7 +2334,8 @@ export class McpOauthService {
         redirectUri: flow.redirectUri,
         scope: flow.scope,
         resource,
-        fetchFn: abortableFetch(flow.startAbort.signal),
+        probeStatus: this.probeStatus,
+        signal: flow.startAbort.signal,
       });
       return { outcome, documentServed: watcher.served };
     } finally {

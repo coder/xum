@@ -1,11 +1,8 @@
 import * as crypto from "crypto";
-import {
-  startAuthorization,
-  type FetchLike,
-  type OAuthDiscoveryState,
-} from "@modelcontextprotocol/client";
+import { startAuthorization, type OAuthDiscoveryState } from "@modelcontextprotocol/client";
 import type { ClientDocumentCandidate } from "@/common/constants/mcpOauthClientMetadata";
 import { log } from "@/node/services/log";
+import type { PinnedHttpsStatusProbe } from "@/node/utils/network/pinnedHttpsFetch";
 
 /*
  * Which client an interactive MCP OAuth sign-in uses (#8183).
@@ -109,9 +106,16 @@ const PROBE_TIMEOUT_MS = 5_000;
 /**
  * Sends the authorization request that the sign-in is about to open in the browser, with the
  * candidate document as client_id, and reports whether the server accepted it. 200-399 (a
- * consent or login page, or a redirect) accepts. Any other status, a network error or the
- * timeout refuses. The probe never follows a redirect and sends no cookies, and its state and
- * PKCE pair are thrown away: the browser's request gets its own.
+ * consent or login page, or a redirect) accepts. Any other status refuses, and so does null
+ * (probeStatus refused the target, or a network error, the timeout or `signal` ended it): the
+ * sign-in then registers a client (DCR). The probe never follows a redirect and sends no
+ * cookies, and its state and PKCE pair are thrown away: the browser's request gets its own.
+ *
+ * The authorization endpoint comes from untrusted discovery metadata and this request runs on
+ * the Xum backend, so production passes pinnedHttpsStatusProbe, which reaches only public https
+ * targets: no blind SSRF into loopback, private or metadata addresses. The MCP spec (2025-11-25,
+ * Communication Security) already requires https for every authorization server endpoint, so
+ * only an http or private-network authorization server loses the probe, and it gets DCR.
  */
 export async function probeClientDocument(input: {
   discoveryState: OAuthDiscoveryState;
@@ -119,7 +123,9 @@ export async function probeClientDocument(input: {
   redirectUri: string;
   scope: string | undefined;
   resource: string | undefined;
-  fetchFn: FetchLike;
+  probeStatus: PinnedHttpsStatusProbe;
+  /** Ends the probe early, for example when the sign-in's start is cancelled. */
+  signal: AbortSignal;
 }): Promise<ProbeOutcome> {
   const { authorizationUrl } = await startAuthorization(
     input.discoveryState.authorizationServerUrl,
@@ -132,20 +138,11 @@ export async function probeClientDocument(input: {
       resource: input.resource,
     }
   );
-  try {
-    const response = await input.fetchFn(authorizationUrl, {
-      redirect: "manual",
-      credentials: "omit",
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-    });
-    await response.body?.cancel().catch(() => undefined);
-    // The status only: the URL's query names the client and the redirect.
-    log.debug("[MCP OAuth] Client document probe answered", { status: response.status });
-    return response.status >= 200 && response.status < 400 ? "accepted" : "refused";
-  } catch (error) {
-    log.debug("[MCP OAuth] Client document probe failed", {
-      error: error instanceof Error ? error.name : typeof error,
-    });
-    return "refused";
-  }
+  const status = await input.probeStatus(
+    authorizationUrl,
+    AbortSignal.any([input.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)])
+  );
+  // The status only: the URL's query names the client and the redirect. null: refused or failed.
+  log.debug("[MCP OAuth] Client document probe answered", { status });
+  return status !== null && status >= 200 && status < 400 ? "accepted" : "refused";
 }

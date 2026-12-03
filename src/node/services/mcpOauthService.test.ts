@@ -34,6 +34,7 @@ import type {
   MCPOAuthStoredCredentials,
   MCPOAuthTokens,
 } from "@/common/types/mcpOauth";
+import type { PinnedHttpsStatusProbe } from "@/node/utils/network/pinnedHttpsFetch";
 
 interface StoreSnapshot {
   version: 2;
@@ -704,6 +705,20 @@ async function withAuthServer(run: (base: string) => Promise<void>): Promise<voi
   }
 }
 
+/**
+ * The client document probe without the production SSRF guard, which refuses these tests'
+ * http loopback fixture servers: a plain fetch that never follows a redirect.
+ */
+const loopbackStatusProbe: PinnedHttpsStatusProbe = async (url, signal) => {
+  try {
+    const response = await fetch(url, { redirect: "manual", signal });
+    await response.body?.cancel();
+    return response.status;
+  } catch {
+    return null;
+  }
+};
+
 describe("McpOauthService OAuth flows", () => {
   let xumHome: string;
   let projectPath: string;
@@ -717,7 +732,9 @@ describe("McpOauthService OAuth flows", () => {
 
     config = new Config(xumHome);
     mcpConfigService = new MCPConfigService(config);
-    service = new McpOauthService(config, mcpConfigService);
+    service = new McpOauthService(config, mcpConfigService, undefined, undefined, {
+      probeStatus: loopbackStatusProbe,
+    });
   });
 
   afterEach(async () => {
@@ -2774,6 +2791,28 @@ describe("McpOauthService OAuth flows", () => {
         await service.cancelDesktopFlow(start.data.flowId);
       }
     );
+  });
+
+  // The authorization endpoint comes from untrusted discovery metadata, so the backend's probe
+  // must not reach a loopback, private or metadata address (blind SSRF): the production probe
+  // refuses this http loopback server, which would have accepted the document, before any request.
+  test("the default probe sends no request to an http loopback authorization server, which then gets DCR (#8183)", async () => {
+    const guarded = new McpOauthService(config, mcpConfigService);
+    try {
+      await withCimdAuthServer({}, async ({ serverUrl, paths }) => {
+        await addCimdServer(serverUrl);
+        const start = await guarded.startDesktopFlow({ projectPath, serverName: cimdServerName });
+        if (!start.success) throw new Error(start.error);
+        expect(new URL(start.data.authorizeUrl).searchParams.get("client_id")).toBe(
+          "dcr-client-id"
+        );
+        expect(paths).not.toContain("/oauth/authorize");
+        expect(registrations(paths)).toBe(1);
+        await guarded.cancelDesktopFlow(start.data.flowId);
+      });
+    } finally {
+      await guarded.dispose();
+    }
   });
 
   test("a desktop sign-in to a server that supports only metadata documents uses Xum's without a probe (#8183)", async () => {

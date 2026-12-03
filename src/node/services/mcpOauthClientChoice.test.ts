@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import type { FetchLike, OAuthDiscoveryState } from "@modelcontextprotocol/client";
+import type { OAuthDiscoveryState } from "@modelcontextprotocol/client";
+import type { PinnedHttpsStatusProbe } from "@/node/utils/network/pinnedHttpsFetch";
 import { log } from "./log";
 import {
   chooseFlowClient,
@@ -133,19 +134,20 @@ describe("probeClientDocument", () => {
   };
   const redirectUri = "http://127.0.0.1:49152/callback";
 
-  function probeWith(fetchFn: FetchLike) {
+  function probeWith(probeStatus: PinnedHttpsStatusProbe, signal = new AbortController().signal) {
     return probeClientDocument({
       discoveryState,
       documentUrl: "https://xum.example/oauth/client-metadata.json",
       redirectUri,
       scope: "chat",
       resource: "https://mcp.example/mcp",
-      fetchFn,
+      probeStatus,
+      signal,
     });
   }
 
-  function answering(status: number): FetchLike {
-    return () => Promise.resolve(new Response(null, { status }));
+  function answering(status: number | null): PinnedHttpsStatusProbe {
+    return () => Promise.resolve(status);
   }
 
   test.each([
@@ -161,8 +163,25 @@ describe("probeClientDocument", () => {
     expect(await probeWith(answering(status))).toBe(outcome);
   });
 
-  test("a network error reads as refused", async () => {
-    expect(await probeWith(() => Promise.reject(new TypeError("fetch failed")))).toBe("refused");
+  test("a refused target or a failed request (null) reads as refused", async () => {
+    expect(await probeWith(answering(null))).toBe("refused");
+  });
+
+  test("the caller's signal ends the probe", async () => {
+    const controller = new AbortController();
+    let probing!: (signal: AbortSignal) => void;
+    const probeSignal = new Promise<AbortSignal>((resolve) => (probing = resolve));
+    const outcome = probeWith((_url, signal) => {
+      probing(signal);
+      return new Promise((resolve) =>
+        signal.addEventListener("abort", () => resolve(null), { once: true })
+      );
+    }, controller.signal);
+    const signal = await probeSignal;
+    expect(signal.aborted).toBe(false);
+    controller.abort();
+    expect(await outcome).toBe("refused");
+    expect(signal.aborted).toBe(true);
   });
 
   test("logs neither the request URL nor its query", async () => {
@@ -171,9 +190,8 @@ describe("probeClientDocument", () => {
       let requested = "";
       await probeWith((url) => {
         requested = String(url);
-        return Promise.resolve(new Response(null, { status: 303 }));
+        return Promise.resolve(303);
       });
-      await probeWith(() => Promise.reject(new TypeError(`fetch failed: ${requested}`)));
       expect(new URL(requested).searchParams.get("redirect_uri")).toBe(redirectUri);
       const logged = JSON.stringify(debug.mock.calls);
       expect(logged).not.toContain("as.example");
