@@ -8232,7 +8232,7 @@ export class WorkspaceService
           workspaceId,
           stopLeftoverProcesses,
           metadata: undefined,
-          workspacePath: persistedWorkspace?.workspacePath,
+          workspacePath: undefined,
         });
       }
 
