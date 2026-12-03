@@ -1,4 +1,3 @@
-import { useClaudeDesign } from "@/browser/hooks/useClaudeDesign";
 import { SettingsMark } from "../Components/SettingsLayout";
 import { publishGlobalMcpEnablementChanged } from "@/browser/utils/workspaceMcpMutations";
 import {
@@ -8,8 +7,6 @@ import {
   useMcpAppViewDomains,
 } from "./McpAppViewDomains";
 import { getOwn } from "@/common/utils/getOwn";
-import { ClaudeDesignCard } from "./ClaudeDesignCard";
-import { CLAUDE_DESIGN_SERVER_NAME } from "@/common/constants/claudeDesign";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useAPI, useLiveAPI } from "@/browser/contexts/API";
 import { useGlobalSecretKeys } from "./SecretsSection";
@@ -960,7 +957,6 @@ function useInsufficientScopeTicks(
 }
 
 export const MCPSettingsSection: React.FC = () => {
-  const design = useClaudeDesign();
   const refreshRequest = useRef({ id: 0 });
   const { api } = useAPI();
   const [servers, setServers] = useState<Record<string, MCPServerInfo>>({});
@@ -1038,13 +1034,12 @@ export const MCPSettingsSection: React.FC = () => {
   }, [api]);
 
   useEffect(() => {
-    // A sibling can change reuse/server settings while the experiment stays enabled.
     const requests = refreshRequest.current;
     refresh().catch(() => undefined);
     return () => {
       requests.id++;
     };
-  }, [refresh, design.enabled, design.revision]);
+  }, [refresh]);
 
   // Clear new-server test result when transport/value/headers change
   useEffect(() => {
@@ -1430,20 +1425,6 @@ export const MCPSettingsSection: React.FC = () => {
         <ToolSearchSetting />
       </div>
 
-      {design.enabled && (
-        <div>
-          <SettingsMark id="claude-design" />
-          <ClaudeDesignCard
-            onChange={refresh}
-            conflict={Boolean(
-              servers[CLAUDE_DESIGN_SERVER_NAME] &&
-              (servers[CLAUDE_DESIGN_SERVER_NAME].transport === "stdio" ||
-                !("managed" in servers[CLAUDE_DESIGN_SERVER_NAME]))
-            )}
-          />
-        </div>
-      )}
-
       {/* MCP Servers */}
       <div>
         <SettingsMark id="mcp-servers" />
@@ -1477,7 +1458,6 @@ export const MCPSettingsSection: React.FC = () => {
               // Plugin definitions remain read-only (no edit/remove/allowlist).
               // Global enablement persists only their keys in enabledPluginServers.
               const isPluginEntry = entry.plugin !== undefined;
-              const isDesignEntry = remoteEntry?.managed === "claude-design";
               const displayName = entry.plugin
                 ? `${entry.plugin.pluginName}/${entry.plugin.serverName}`
                 : name;
@@ -1656,7 +1636,7 @@ export const MCPSettingsSection: React.FC = () => {
                             <TooltipContent side="top">Test connection</TooltipContent>
                           </Tooltip>
                           {/* Plugin entries are read-only: no edit/remove. */}
-                          {!isPluginEntry && !isDesignEntry && (
+                          {!isPluginEntry && (
                             <>
                               <Tooltip>
                                 <TooltipTrigger asChild>
@@ -1696,7 +1676,7 @@ export const MCPSettingsSection: React.FC = () => {
                         </>
                       )}
                     </div>
-                    {!isEditing && remoteEntry && !isDesignEntry && (
+                    {!isEditing && remoteEntry && (
                       <div
                         className={cn("col-start-2 col-span-2 min-w-0", !isEnabled && "opacity-50")}
                       >
@@ -1723,7 +1703,7 @@ export const MCPSettingsSection: React.FC = () => {
                         <span>{cached.result.error}</span>
                       </div>
 
-                      {cached.result.oauthChallenge && !isDesignEntry && (
+                      {cached.result.oauthChallenge && (
                         <div className="mt-2">
                           <MCPOAuthRequiredCallout
                             serverName={name}

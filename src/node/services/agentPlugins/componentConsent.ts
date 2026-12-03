@@ -60,7 +60,6 @@ const HTTP_FIELDS: Record<keyof MCPHttpServerInfo, FieldRule> = {
   url: "include",
   headers: "include",
   oauth: "include",
-  managed: "include",
   disabled: "exclude",
   toolAllowlist: "exclude",
   plugin: "exclude", // per field: PROVENANCE_FIELDS

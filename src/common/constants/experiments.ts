@@ -17,7 +17,6 @@ export const EXPERIMENT_IDS = {
   MEMORY: "memory",
   MEMORY_CONSOLIDATION: "memory-consolidation",
   CLAUDE_SKILLS_COMPAT: "claude-skills-compat",
-  CLAUDE_DESIGN_MCP: "claude-design-mcp",
   SKILL_DYNAMIC_CONTEXT: "skill-dynamic-context",
   ARTIFACTS: "artifacts",
   ARTIFACTS_AGENT_INTERFACE: "artifacts-agent-interface",
@@ -79,14 +78,6 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     enabledByDefault: false,
     // Configured together with Continuous Compaction in Settings → General.
     showInSettings: false,
-  },
-  [EXPERIMENT_IDS.CLAUDE_DESIGN_MCP]: {
-    id: EXPERIMENT_IDS.CLAUDE_DESIGN_MCP,
-    name: "Claude Design MCP",
-    description:
-      "Optionally reuse Claude Code credentials read-only for Claude Design. Configure credential access separately in MCP settings; Claude Code owns login, consent, and refresh.",
-    enabledByDefault: false,
-    showInSettings: true,
   },
   [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: {
     id: EXPERIMENT_IDS.CONTINUOUS_COMPACTION,
