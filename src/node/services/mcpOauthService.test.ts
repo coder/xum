@@ -2911,30 +2911,37 @@ describe("McpOauthService OAuth flows", () => {
       );
     });
 
-    test.each([
+    test.each<[string, (xum: McpOauthService) => FetchClientDocument, number]>([
       // An accepted request alone does not prove the document: a server that cached it, or
       // that answers before it reads the client, fetches nothing from this Xum server.
       [
         "accepts the request without fetching from this Xum server",
-        () => Promise.resolve({ status: 200, body: selfHostedClientMetadataDocument(xumOrigin) }),
+        () => () =>
+          Promise.resolve({ status: 200, body: selfHostedClientMetadataDocument(xumOrigin) }),
         303,
       ],
-      ["refuses the document", refuseAllDocuments, 400],
-    ] as const)(
-      "registers a client when the server %s",
-      async (_name, fetchDocument, probeStatus) => {
-        await withCimdAuthServer(
-          { fetchDocument },
-          async ({ serverUrl, paths, authorizeRequests }) => {
-            const start = await startRemoteFlow(serverUrl);
-            expect(new URL(start.authorizeUrl).searchParams.get("client_id")).toBe("dcr-client-id");
-            expect(authorizeRequests.map((request) => request.status)).toEqual([probeStatus]);
-            expect(authorizeRequests[0].params.get("client_id")).toBe(documentUrl);
-            expect(registrations(paths)).toBe(1);
-          }
-        );
-      }
-    );
+      ["cannot fetch the document", () => refuseAllDocuments, 400],
+      // A fetch alone does not prove it either, for example behind a host allowlist.
+      [
+        "refuses the document it fetched from this Xum server",
+        (xum) => async (url) => {
+          await fetchFromXumServer(xum)(url);
+          return { status: 403 };
+        },
+        400,
+      ],
+    ])("registers a client when the server %s", async (_name, fetchDocumentFrom, probeStatus) => {
+      await withCimdAuthServer(
+        { fetchDocument: fetchDocumentFrom(service) },
+        async ({ serverUrl, paths, authorizeRequests }) => {
+          const start = await startRemoteFlow(serverUrl);
+          expect(new URL(start.authorizeUrl).searchParams.get("client_id")).toBe("dcr-client-id");
+          expect(authorizeRequests.map((request) => request.status)).toEqual([probeStatus]);
+          expect(authorizeRequests[0].params.get("client_id")).toBe(documentUrl);
+          expect(registrations(paths)).toBe(1);
+        }
+      );
+    });
   });
 
   /**
