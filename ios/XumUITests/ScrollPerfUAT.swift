@@ -13,9 +13,10 @@ final class ScrollPerfUAT: UATCase {
         launch()
         XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
         event("perf workspaces start")
+        let list = workspaceList
         measure(metrics: [XCTOSSignpostMetric.scrollDecelerationMetric, XCTOSSignpostMetric.scrollDraggingMetric], options: options) {
-            app.swipeUp(velocity: .fast)
-            app.swipeDown(velocity: .fast)
+            list.swipeUp(velocity: .fast)
+            list.swipeDown(velocity: .fast)
         }
         event("perf workspaces end")
     }
