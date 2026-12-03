@@ -1,0 +1,209 @@
+// A sub-agent's final report ends its task for the parent. A background bash monitor the child
+// armed can still fire (or its process can settle) afterwards: the wake reawakens the child under
+// a parent-owned continuation, and that turn's text reaches the parent as another report. The
+// parent did not ask for it, so the parent's copy must say it came late; otherwise the parent acts
+// on it as if it were the reply it was waiting for.
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import assert from "node:assert";
+import * as path from "path";
+import { Ok } from "@/common/types/result";
+import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
+import type { HistoryService } from "@/node/services/historyService";
+import type { TaskService } from "@/node/services/taskService";
+import {
+  collectFullHistory,
+  createTaskServiceHarness,
+  createTaskServiceTestRoot,
+  flushTerminalAttentionDrains,
+  removeTaskServiceTestRoot,
+} from "@/node/services/taskService.shared.testHarness";
+import {
+  createTestConfig,
+  createWorkspaceServiceMocks,
+  findWorkspaceInConfig,
+  projectWorkspace,
+  saveWorkspaces,
+  streamEnd,
+  testTaskSettings,
+  workspaceTurnManagerFor,
+  workspaceTurnMuxMetadata,
+  workspaceTurnSnapshot,
+} from "@/node/services/taskService.testHarness";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import { createTaskAwaitTool } from "@/node/services/tools/task_await";
+import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools/testHelpers";
+
+const PARENT = "parent-late-wake";
+const CHILD = "child-late-wake";
+const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background.";
+const LATE_REPORT = "The deploy log monitor matched: build 42 finished.";
+
+let rootDir: string;
+beforeEach(async () => {
+  rootDir = await createTaskServiceTestRoot();
+});
+afterEach(async () => {
+  await removeTaskServiceTestRoot(rootDir);
+});
+
+async function setUp() {
+  const config = await createTestConfig(rootDir);
+  const projectPath = path.join(rootDir, "repo");
+  await saveWorkspaces(
+    config,
+    projectPath,
+    [
+      projectWorkspace(projectPath, "parent", PARENT),
+      projectWorkspace(projectPath, "child", CHILD, {
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId: PARENT,
+        agentId: "explore",
+        agentType: "explore",
+        taskStatus: "running",
+        title: "Deploy Watcher",
+      }),
+    ],
+    testTaskSettings()
+  );
+  const sendMessage = mock(async (...args: Parameters<WorkspaceHost["sendMessage"]>) => {
+    await args[3]?.onAccepted?.();
+    return Ok(undefined);
+  });
+  const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
+  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  return { config, historyService, taskService };
+}
+
+/** A child turn that ends with plain text reports that text (a continuation's turn included). */
+async function endChildTurn(
+  taskService: TaskService,
+  messageId: string,
+  text: string,
+  continuation?: { handleId: string; turnId: string }
+): Promise<void> {
+  await streamEnd(taskService, {
+    type: "stream-end",
+    workspaceId: CHILD,
+    messageId,
+    metadata: {
+      model: "anthropic:claude-sonnet-4-6",
+      finishReason: "stop",
+      ...(continuation != null
+        ? {
+            muxMetadata: workspaceTurnMuxMetadata(
+              PARENT,
+              continuation.handleId,
+              continuation.turnId
+            ),
+          }
+        : {}),
+    },
+    parts: [{ type: "text", text }],
+  });
+  await flushTerminalAttentionDrains(taskService);
+}
+
+/** The child's own monitor fires after its final report and reawakens it. */
+async function wakeChildFromItsMonitor(
+  config: Awaited<ReturnType<typeof createTestConfig>>,
+  taskService: TaskService
+): Promise<{ handleId: string; turnId: string }> {
+  const wakeSend = mock(async (...args: Parameters<WorkspaceHost["sendMessage"]>) => {
+    await args[3]?.onAccepted?.();
+    return Ok(undefined);
+  });
+  const woken = await taskService.reactivateInactiveAgentTaskFromBashMonitorWake(
+    CHILD,
+    "A background bash monitor matched output.",
+    wakeSend
+  );
+  expect(woken).toEqual(Ok(undefined));
+  const handleId = findWorkspaceInConfig(config, CHILD)?.taskExecutionId;
+  assert(handleId != null, "the monitor wake must start a continuation");
+  const record = await workspaceTurnSnapshot(taskService, PARENT, handleId);
+  assert(record != null, "the continuation's handle must exist");
+  return { handleId, turnId: record.turnId };
+}
+
+async function childReportsInParentHistory(historyService: HistoryService) {
+  const history = await collectFullHistory(historyService, PARENT);
+  return history.flatMap((message) => {
+    if (message.role !== "user" || message.metadata?.synthetic !== true) return [];
+    const text = message.parts
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("\n");
+    const report = parseSubagentReportEnvelope(text);
+    return report?.taskId === CHILD ? [report] : [];
+  });
+}
+
+describe("TaskService late monitor-wake reports", () => {
+  test("a report from a monitor wake after the final report reaches the parent marked late", async () => {
+    const { config, historyService, taskService } = await setUp();
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("reported");
+
+    const continuation = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-late", LATE_REPORT, continuation);
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_REPORT]);
+    // The final report is the reply the parent waited for; it is not late.
+    expect(reports[0]).not.toMatchObject({ late: true });
+    // The monitor's turn started after that reply, and the parent never asked for it.
+    expect(reports[1]).toMatchObject({ status: "completed", late: true });
+  });
+
+  test("task_await on the child returns the monitor wake's report marked late", async () => {
+    const { config, taskService } = await setUp();
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const continuation = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-late", LATE_REPORT, continuation);
+
+    const awaitTool = createTaskAwaitTool({
+      ...createTestToolConfig(rootDir, { workspaceId: PARENT }),
+      taskService,
+      workspaceTurnManager: workspaceTurnManagerFor(taskService),
+    });
+    const awaited = (await awaitTool.execute!(
+      { task_ids: [CHILD], timeout_secs: 0 },
+      mockToolCallOptions
+    )) as { results: Array<Record<string, unknown>> };
+
+    expect(awaited.results).toHaveLength(1);
+    expect(awaited.results[0]).toMatchObject({
+      taskId: CHILD,
+      status: "completed",
+      reportMarkdown: LATE_REPORT,
+      late: true,
+    });
+  });
+
+  test("a parent's follow-up message reawakens the child and its reply is not late", async () => {
+    const { config, historyService, taskService } = await setUp();
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const sent = await taskService.sendMessageToDescendantAgentTask(
+      PARENT,
+      CHILD,
+      "Which build did you watch?",
+      "tool-end"
+    );
+    assert(sent.success, "the parent's follow-up must reawaken the child");
+    const handleId = findWorkspaceInConfig(config, CHILD)?.taskExecutionId;
+    assert(handleId != null, "the follow-up must start a continuation");
+    const record = await workspaceTurnSnapshot(taskService, PARENT, handleId);
+    assert(record != null, "the continuation's handle must exist");
+    await endChildTurn(taskService, "child-reply", LATE_REPORT, {
+      handleId,
+      turnId: record.turnId,
+    });
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_REPORT]);
+    // The parent asked for this reply: it answers the follow-up and is not late.
+    expect(reports[1]).not.toMatchObject({ late: true });
+  });
+});
