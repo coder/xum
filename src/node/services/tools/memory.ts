@@ -149,9 +149,12 @@ export const createMemoryTool: ToolFactory = (config: ToolConfiguration) => {
     description: buildMemoryDescription(config),
     inputSchema: TOOL_DEFINITIONS.memory.schema,
     execute: async (input, { toolCallId, abortSignal }): Promise<MemoryToolResult> => {
-      // A stopped stream must not commit a late write.
+      // A stopped stream must not commit a late write. Project and global memory reach other
+      // workspaces' models, and an agent copies tool output into memory as readily as harvest and
+      // dream do, so this tool refuses credential-like text with the same guard they use.
       return executeMemoryCommand(memoryService, ctx, input, checkWriteAccess, toolCallId, {
         abortSignal,
+        rejectSecretLike: true,
       });
     },
   });

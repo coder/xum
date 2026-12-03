@@ -191,6 +191,38 @@ describe("memory tool", () => {
     expect(workspace.success).toBe(true);
   });
 
+  // Every memory scope reaches other models (project and global ones across workspaces), so the
+  // interactive tool refuses a credential the same way harvest and dream writes do.
+  it("refuses a write that would store a credential-like value", async () => {
+    using fixture = await createFixture();
+    const token = `ghp_${"a1B2".repeat(9)}`;
+    const notesPath = path.join(fixture.xumHome, "memory", "global", "notes.md");
+
+    const created = await run(fixture.tool, {
+      command: "create",
+      path: "/memories/global/keys.md",
+      file_text: `deploy token: ${token}\n`,
+    });
+    expect(created.success).toBe(false);
+    expect(await pathExists(path.join(fixture.xumHome, "memory", "global", "keys.md"))).toBe(false);
+
+    expect(
+      await run(fixture.tool, {
+        command: "create",
+        path: "/memories/global/notes.md",
+        file_text: "deploy token lives in the vault\n",
+      })
+    ).toMatchObject({ success: true });
+    for (const edit of [
+      { command: "str_replace", old_str: "the vault", new_str: token },
+      { command: "insert", insert_line: 1, insert_text: token },
+    ]) {
+      const result = await run(fixture.tool, { path: "/memories/global/notes.md", ...edit });
+      expect(result.success).toBe(false);
+    }
+    expect(await fsPromises.readFile(notesPath, "utf-8")).toBe("deploy token lives in the vault\n");
+  });
+
   describe("command dispatch", () => {
     it("creates, views, edits, renames and deletes through the tool surface", async () => {
       using fixture = await createFixture();
