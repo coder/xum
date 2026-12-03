@@ -257,8 +257,8 @@ import {
 } from "@/common/types/thinking";
 import {
   targetWorkspaceBucketToLayer,
+  delegatedServiceTier,
   type AgentAiSettingsLayerValues,
-  type AiSettingTier,
   type ResolvedAgentAiSettings,
   type TaskAiPins,
 } from "@/common/types/agentAiSettings";
@@ -1270,28 +1270,6 @@ export interface StreamEndDecision {
  * this object and the child's first send reads its thinking, reasoning and speed from it.
  */
 type TaskChildAiSettings = NonNullable<WorkspaceConfigEntry["aiSettings"]>;
-
-/** Tiers that carry the calling chat's own choice rather than one made for its children. */
-const PARENT_CHOICE_AI_TIERS: ReadonlySet<AiSettingTier> = new Set([
-  "parent-workspace-exec",
-  "parent-runtime",
-  "fallback",
-]);
-
-/**
- * A new child's speed. Ultrafast (about 6x Standard) reaches a child only when the user chose it
- * for sub-agents (Settings) or the caller passed it explicitly (never the task tool, whose
- * schema refuses it). A calling chat's own Ultrafast runs its children at Standard, so a
- * prompt-injected `task` call cannot multiply that cost across up to 20 children.
- */
-function childServiceTier(resolved: ResolvedAgentAiSettings): ServiceTier | undefined {
-  const source = resolved.sources.serviceTier?.tier;
-  return resolved.selected.serviceTier === "ultrafast" &&
-    source != null &&
-    PARENT_CHOICE_AI_TIERS.has(source)
-    ? "default"
-    : resolved.selected.serviceTier;
-}
 
 /** The fields explicit task arguments set: pinned, so an ancestor's later reawakening keeps them. */
 function explicitTaskAiPins(resolved: ResolvedAgentAiSettings): TaskAiPins {
@@ -5343,7 +5321,7 @@ export class TaskService implements AgentTaskIntegration {
         model: resolved.effective.model,
         thinkingLevel: resolved.effective.thinkingLevel,
         reasoningMode: resolved.selected.reasoningMode,
-        serviceTier: childServiceTier(resolved),
+        serviceTier: delegatedServiceTier(resolved),
       },
       pins: explicitTaskAiPins(resolved),
     };
