@@ -290,7 +290,7 @@ private struct ServerStats {
 enum SettingsPage: Hashable {
     case agents, providers, models, mcp, serverAccess, notifications
     case serverAppearance, terminal, behavior, heartbeat, instructions, memory
-    case runtimes, sandbox, projectTrust, secrets, experiments
+    case runtimes, sandbox, projectTrust, secrets, experiments, backup
 
     @ViewBuilder var view: some View {
         switch self {
@@ -306,6 +306,7 @@ enum SettingsPage: Hashable {
         case .projectTrust: ProjectTrustSettingsView()
         case .secrets: SecretsSettingsView()
         case .experiments: ExperimentsSettingsView()
+        case .backup: BackupSettingsView()
         case .providers: ProvidersSettingsView()
         case .models: ModelsSettingsView()
         case .mcp: MCPSettingsView()
