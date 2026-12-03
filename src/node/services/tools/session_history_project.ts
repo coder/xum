@@ -1,5 +1,6 @@
 import {
   SESSION_HISTORY_DEFAULT_LIMIT,
+  SESSION_HISTORY_MAX_READ_CHARS,
   SESSION_HISTORY_MAX_RESULT_BYTES,
   SESSION_HISTORY_MAX_SEARCH_LIMIT,
   SESSION_HISTORY_MAX_WINDOW_LIMIT,
@@ -43,9 +44,19 @@ export const FIRST_ASK_CHARS = 160;
 const PAYLOAD_BUDGET = SESSION_HISTORY_MAX_RESULT_BYTES - SESSION_HISTORY_RESULT_ENVELOPE_BYTES;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// What each project action accepts; anything else set is filters_unsupported.
+// What each project action accepts; anything else set is filters_unsupported, which names it.
+// max_chars_per_item is the per-item cap of scope "self" too, and models carry it over (26 of
+// 103 project calls failed on it in the recall eval), so every action takes it.
 const PROJECT_ARGS: Record<ProjectAction, ReadonlySet<ArgName>> = {
-  list_sessions: new Set(["action", "scope", "since", "until", "cursor", "limit"]),
+  list_sessions: new Set([
+    "action",
+    "scope",
+    "since",
+    "until",
+    "cursor",
+    "limit",
+    "max_chars_per_item",
+  ]),
   search: new Set([
     "action",
     "scope",
@@ -57,8 +68,18 @@ const PROJECT_ARGS: Record<ProjectAction, ReadonlySet<ArgName>> = {
     "until",
     "workspace_id",
     "limit",
+    "max_chars_per_item",
   ]),
-  read: new Set(["action", "scope", "workspace_id", "from_item", "to_item", "cursor", "limit"]),
+  read: new Set([
+    "action",
+    "scope",
+    "workspace_id",
+    "from_item",
+    "to_item",
+    "cursor",
+    "limit",
+    "max_chars_per_item",
+  ]),
 };
 
 // Arguments only scope "project" reads; the own-workspace actions reject them.
@@ -82,10 +103,27 @@ export function projectOnlyArgsError(args: SessionHistoryArgs): string | null {
   return PROJECT_ONLY_ARGS.some((name) => args[name] != null) ? "filters_unsupported" : null;
 }
 
-function unsupportedArg(action: ProjectAction, args: SessionHistoryArgs): boolean {
+/** The arguments set that `action` does not take, in the order the call gave them. */
+function unsupportedArgs(action: ProjectAction, args: SessionHistoryArgs): ArgName[] {
   const accepted = PROJECT_ARGS[action];
-  return (Object.keys(args) as ArgName[]).some((name) => args[name] != null && !accepted.has(name));
+  return (Object.keys(args) as ArgName[]).filter(
+    (name) => args[name] != null && !accepted.has(name)
+  );
 }
+
+/**
+ * The per-item character cap: max_chars_per_item within the action's own limit (`limit`, or
+ * none). Null leaves items as they are.
+ */
+function itemCap(args: SessionHistoryArgs, limit: number | null): number | null {
+  const asked = args.max_chars_per_item;
+  if (asked == null) return limit;
+  // clipWithMarker keeps at least two units.
+  return Math.max(2, limit == null ? asked : Math.min(asked, limit));
+}
+
+const clipTo = (text: string, cap: number | null): string =>
+  cap == null ? text : clipWithMarker(text, cap);
 
 const fail = (error: string): Failure => ({ success: false, error });
 
@@ -140,7 +178,8 @@ function parsePartCursor(value: string): { seq: number; part: number } | null {
 }
 
 function sessionRow(
-  session: SessionSummary
+  session: SessionSummary,
+  firstAskChars: number | null
 ): NonNullable<SessionHistoryResult["sessions"]>[number] {
   return {
     workspace_id: session.workspaceId,
@@ -153,8 +192,7 @@ function sessionRow(
     parent: session.parentWorkspaceId ?? undefined,
     parts: session.partCount,
     human_parts: session.humanCount,
-    first_ask:
-      session.firstAsk == null ? undefined : clipWithMarker(session.firstAsk, FIRST_ASK_CHARS),
+    first_ask: session.firstAsk == null ? undefined : clipTo(session.firstAsk, firstAskChars),
   };
 }
 
@@ -197,13 +235,18 @@ async function listSessions(
     coverage: page.coverage,
     sessions,
   };
-  const cut = fillWithinBudget(result, sessions, page.sessions.map(sessionRow));
+  const firstAskChars = itemCap(args, FIRST_ASK_CHARS);
+  const rows = page.sessions.map((session) => sessionRow(session, firstAskChars));
+  const cut = fillWithinBudget(result, sessions, rows);
   result.next_cursor = nextSessionCursor(page, sessions.length, cut);
   result.has_more = result.next_cursor != null;
   return result;
 }
 
-function hitRow(hit: SearchHit): NonNullable<SessionHistoryResult["hits"]>[number] {
+function hitRow(
+  hit: SearchHit,
+  snippetChars: number | null
+): NonNullable<SessionHistoryResult["hits"]>[number] {
   return {
     workspace_id: hit.workspaceId,
     title: hit.title ?? undefined,
@@ -213,7 +256,7 @@ function hitRow(hit: SearchHit): NonNullable<SessionHistoryResult["hits"]>[numbe
     role: hit.role,
     kind: hit.kind,
     tool: hit.toolName ?? undefined,
-    snippet: hit.snippet,
+    snippet: clipTo(hit.snippet, snippetChars),
   };
 }
 
@@ -253,12 +296,21 @@ async function search(
     match: found.match,
     hits,
   };
-  const cut = fillWithinBudget(result, hits, found.hits.map(hitRow));
+  // A snippet is already a window of SNIPPET_TOKENS tokens, so only a smaller cap changes it.
+  const snippetChars = itemCap(args, null);
+  const cut = fillWithinBudget(
+    result,
+    hits,
+    found.hits.map((hit) => hitRow(hit, snippetChars))
+  );
   result.has_more = cut || found.hasMore;
   return result;
 }
 
-function partRow(part: IndexedPartRow): NonNullable<SessionHistoryResult["parts"]>[number] {
+function partRow(
+  part: IndexedPartRow,
+  textChars: number | null
+): NonNullable<SessionHistoryResult["parts"]>[number] {
   return {
     item_id: String(part.seq),
     part: part.part,
@@ -266,7 +318,7 @@ function partRow(part: IndexedPartRow): NonNullable<SessionHistoryResult["parts"
     role: part.role,
     kind: part.kind,
     tool: part.toolName ?? undefined,
-    text: part.content,
+    text: clipTo(part.content, textChars),
   };
 }
 
@@ -359,7 +411,12 @@ async function read(
     coverage: page.coverage,
     parts,
   };
-  const cut = fillParts(result, parts, page.parts.map(partRow));
+  const textChars = itemCap(args, SESSION_HISTORY_MAX_READ_CHARS);
+  const cut = fillParts(
+    result,
+    parts,
+    page.parts.map((part) => partRow(part, args.max_chars_per_item == null ? null : textChars))
+  );
   result.next_cursor = nextPartCursor(page, parts.length, cut);
   result.has_more = result.next_cursor != null;
   return result;
@@ -375,7 +432,9 @@ export async function runProjectHistory(
   args: SessionHistoryArgs
 ): Promise<SessionHistoryResult> {
   if (!isProjectAction(args.action)) return fail("scope_unsupported");
-  if (unsupportedArg(args.action, args)) return fail("filters_unsupported");
+  const unsupported = unsupportedArgs(args.action, args);
+  if (unsupported.length > 0)
+    return { ...fail("filters_unsupported"), unsupported_args: unsupported };
   const index = config.historyIndexService;
   const scope = index && config.workspaceId ? index.projectScope(config.workspaceId) : null;
   if (index == null || scope == null) return fail("project_scope_unavailable");

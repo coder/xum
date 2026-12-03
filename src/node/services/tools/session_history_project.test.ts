@@ -234,6 +234,61 @@ describe("session_history scope project", () => {
     expect(result.hits).toHaveLength(1);
   });
 
+  // Models carry max_chars_per_item over from scope "self" (26 of 103 project calls in the
+  // recall eval failed on it), so every project action takes it as its per-item cap.
+  test("max_chars_per_item caps each snippet, part and first ask", async () => {
+    const found = await call({
+      action: "search",
+      scope: "project",
+      query: "boot id",
+      max_chars_per_item: 12,
+    });
+    expect(found.hits?.[0]?.snippet).toMatch(/^.{12}… \[clipped \d+ chars\]$/u);
+    const read = await call({
+      action: "read",
+      scope: "project",
+      workspace_id: "past",
+      max_chars_per_item: 10,
+    });
+    expect(read.parts?.map((part) => part.text)).toEqual([
+      expect.stringMatching(/^the server… \[clipped \d+ chars\]$/u),
+      expect.stringMatching(/^judgeHolde… \[clipped \d+ chars\]$/u),
+    ]);
+    const listed = await call({ action: "list_sessions", scope: "project", max_chars_per_item: 8 });
+    expect(listed.sessions?.find((session) => session.workspace_id === "past")?.first_ask).toMatch(
+      /^the serv… \[clipped \d+ chars\]$/u
+    );
+    // A cap above an action's own limit leaves that limit in place.
+    const wide = await call({
+      action: "search",
+      scope: "project",
+      query: "boot id",
+      max_chars_per_item: 16_000,
+    });
+    expect(wide.hits?.[0]?.snippet).toBe(
+      (await call({ action: "search", scope: "project", query: "boot id" })).hits?.[0]?.snippet
+    );
+  });
+
+  test("an argument a project action cannot take is named in its error", async () => {
+    expect(
+      await call({ action: "search", scope: "project", query: "lock", window_id: "w:0" })
+    ).toEqual({ success: false, error: "filters_unsupported", unsupported_args: ["window_id"] });
+    expect(
+      await call({
+        action: "read",
+        scope: "project",
+        workspace_id: "past",
+        offset_chars: 10,
+        limit_chars: 20,
+      })
+    ).toEqual({
+      success: false,
+      error: "filters_unsupported",
+      unsupported_args: ["offset_chars", "limit_chars"],
+    });
+  });
+
   test("each scope rejects the other scope's actions and arguments", async () => {
     expect(await call({ action: "list_sessions" })).toEqual({
       success: false,
@@ -250,6 +305,7 @@ describe("session_history scope project", () => {
     expect(await call({ action: "list_sessions", scope: "project", query: "lock" })).toEqual({
       success: false,
       error: "filters_unsupported",
+      unsupported_args: ["query"],
     });
     expect(await call({ action: "search", scope: "project", query: "--" })).toEqual({
       success: false,

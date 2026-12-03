@@ -102,8 +102,8 @@ const FILTERS_UNSUPPORTED_MESSAGES: Record<SessionHistoryAction, string> = {
   read_item: "read_item does not accept role, tool_name, max_chars_per_item or recent_first.",
   list_items: "list_items rejected one of the requested filters.",
   search: "search rejected one of the requested filters.",
-  list_sessions: "list_sessions accepts since, until, cursor and limit.",
-  read: "read accepts workspace_id, from_item, to_item, cursor and limit.",
+  list_sessions: "list_sessions accepts since, until, cursor, limit and max_chars_per_item.",
+  read: "read accepts workspace_id, from_item, to_item, cursor, limit and max_chars_per_item.",
 };
 
 const WARNING_MESSAGES: Record<SessionHistoryWarning, string> = {

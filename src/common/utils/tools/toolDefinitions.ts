@@ -2459,7 +2459,7 @@ export const TOOL_DEFINITIONS = {
       "Only list_items and search take role and tool_name (exact, includes nested calls; AND-combined) and max_chars_per_item (per-snippet cap). Lists are oldest-first; recent_first reverses them (IDs unchanged). " +
       "task_id reads a descendant sub-agent spawned in an earlier, settled turn, from its latest manual reset. " +
       "has_more means more matches: narrow by window_id, filters, or a smaller limit instead of paging. Retry history_changed; narrow and retry history_timeout; search again when an item_id stops resolving. " +
-      'scope "project" reads every workspace of this project (archived and sub-agent ones too) from a full-text index: list_sessions (newest first; since/until ISO dates; cursor), search (ranked terms or "quoted phrases", all in one part; with no such part, any term: match "any"; role, tool_name, human_only, since, until, workspace_id), read (workspace_id, from_item..to_item; cursor). ' +
+      'scope "project" reads every workspace of this project (archived and sub-agent ones too) from a full-text index: list_sessions (newest first; since/until ISO dates; cursor; max_chars_per_item caps first_ask), search (ranked terms or "quoted phrases", all in one part; with no such part, any term: match "any"; role, tool_name, human_only, since, until, workspace_id, max_chars_per_item), read (workspace_id, from_item..to_item; cursor; max_chars_per_item caps each part). ' +
       "Project results name each row's workspace_id and report coverage: pending > 0 means some sessions were not indexed yet, so retry for complete results.",
     schema: z
       .object({
@@ -2502,6 +2502,8 @@ export const TOOL_DEFINITIONS = {
       // query_required | item_id_required | filters_unsupported | task_not_found |
       // session_unavailable | item_not_found | history_changed | history_timeout | history_unavailable
       error: z.string().optional(),
+      // filters_unsupported in scope "project": the arguments the action does not take.
+      unsupported_args: z.array(z.string()).optional(),
       notice: z.string().optional(),
       // list_windows / list_items / search only: at least one further matching window/row exists
       // beyond this response (limit reached or the response budget filled). Absent for read_item.
