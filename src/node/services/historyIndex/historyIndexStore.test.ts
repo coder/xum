@@ -290,6 +290,22 @@ describe("HistoryIndexStore catch-up", () => {
     expect(search(["ws"], "partitioning")).toHaveLength(1);
   });
 
+  test("an index whose stored mtimes keep the sub-millisecond fraction stays current", async () => {
+    await say("ws", "m1", "indexed under another runtime");
+    catchUp("ws");
+    store.close();
+    // Node keeps the fraction that Bun's statSync drops; this index was written by Node.
+    const raw = openSqliteDatabase(dbPath);
+    raw.exec("UPDATE watermarks SET chat_mtime = chat_mtime + 0.4");
+    raw.close();
+    store = HistoryIndexStore.open(dbPath);
+    expect(store.catchUp(scopeOf("ws"), 0).coverage).toEqual({
+      sessions: 1,
+      indexed: 1,
+      pending: 0,
+    });
+  });
+
   test("a database file that is not SQLite is replaced and rebuilt", async () => {
     await say("ws", "m1", "survivor otter");
     catchUp("ws");

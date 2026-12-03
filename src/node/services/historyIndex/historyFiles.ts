@@ -12,7 +12,7 @@ import { ARCHIVE_ANCHOR_BYTES, type FileStat } from "./catchUp";
 const READ_CHUNK_BYTES = 1024 * 1024;
 
 function toFileStat(stat: fs.Stats): FileStat {
-  return { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
+  return { ino: stat.ino, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) };
 }
 
 function isMissing(error: unknown): boolean {

@@ -13,6 +13,7 @@
 export interface FileStat {
   ino: number;
   size: number;
+  /** Compared and stored in whole milliseconds: Bun's statSync drops the fraction Node keeps. */
   mtimeMs: number;
 }
 
@@ -61,7 +62,8 @@ export const ARCHIVE_ANCHOR_BYTES = 64;
 
 function sameStat(a: FileStat | null | undefined, b: FileStat | null | undefined): boolean {
   if (a == null || b == null) return a == null && b == null;
-  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+  // Whole milliseconds, so an index written under one runtime is current under the other.
+  return a.ino === b.ino && a.size === b.size && Math.floor(a.mtimeMs) === Math.floor(b.mtimeMs);
 }
 
 /** Whether decideCatchUp needs the current archive's anchor digest to judge an append. */

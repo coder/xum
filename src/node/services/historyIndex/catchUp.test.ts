@@ -101,6 +101,14 @@ const cases: Array<[string, SessionWatermark | undefined, SessionObservation, Ca
   ],
   ["archive deleted", indexed, { chat }, { kind: "rebuild" }],
   [
+    // Bun's statSync reports whole milliseconds and Node's keeps the fraction, so an index one
+    // runtime wrote must not look stale to the other.
+    "the same files seen with and without the sub-millisecond mtime",
+    { ...indexed, archive: stat(7, 1_000, 1_700_000_000_123.456), chat: stat(8, 300, 42.9) },
+    { archive: stat(7, 1_000, 1_700_000_000_123), chat: stat(8, 300, 42) },
+    { kind: "noop" },
+  ],
+  [
     "first rotation creates the archive",
     { ...noArchive, chat, chatBytes: 0, chatDigest: "" },
     { archive: stat(12, 400), chat: stat(13, 50) },
