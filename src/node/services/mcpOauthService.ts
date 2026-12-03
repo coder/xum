@@ -300,9 +300,9 @@ function forwardedOrigin(headers: IncomingHttpHeaders | undefined): string | und
 
 /**
  * The public origin of a request to this Xum server: its Origin header, else forwardedOrigin.
- * A server-mode sign-in's redirect URI and the self-hosted client ID metadata document both
- * derive from it, so the document's client_id is the URL that a sign-in from the same origin
- * sends, byte for byte.
+ * A server-mode sign-in's redirect URI derives from it. The self-hosted client ID metadata
+ * document uses forwardedOrigin, which gives the same origin when the browser's Origin matches
+ * the proxy's headers; when they differ, no document matches and the sign-in keeps DCR.
  */
 function requestOrigin(headers: IncomingHttpHeaders | undefined): string | undefined {
   const origin = typeof headers?.origin === "string" ? headers.origin.trim() : "";
@@ -1351,10 +1351,11 @@ export class McpOauthService {
    * SELF_HOSTED_CLIENT_METADATA_PATH for the request's public origin, or undefined (404) when
    * a sign-in from that origin has no self-hosted document. An authorization server fetches
    * it, without a Xum token, while it checks a server-mode sign-in's authorization request.
-   * It holds no secret. The origin comes from requestOrigin, as the sign-in's redirect does.
+   * It holds no secret. The origin is the one this request was sent to (Host or the proxy's
+   * headers): an authorization server may send its own Origin header, which names it, not Xum.
    */
   serveClientMetadataDocument(headers: IncomingHttpHeaders): ClientMetadataDocument | undefined {
-    const origin = requestOrigin(headers);
+    const origin = forwardedOrigin(headers);
     const document = origin === undefined ? undefined : selfHostedClientMetadataDocument(origin);
     for (const watcher of this.documentServeWatchers) {
       if (watcher.url === document?.client_id) watcher.served = true;

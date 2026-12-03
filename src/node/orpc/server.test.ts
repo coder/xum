@@ -1882,6 +1882,22 @@ describe("createOrpcServer", () => {
       });
     });
 
+    test("serves the document for the host it was sent to, not the fetcher's Origin", async () => {
+      await withMcpOauthServer(async (server) => {
+        const response = await rawRequest(server.baseUrl, "/oauth/client-metadata.json", {
+          headers: {
+            "x-forwarded-host": "xum.example",
+            "x-forwarded-proto": "https",
+            origin: "https://authorization-server.example",
+          },
+        });
+        expect(response.status).toBe(200);
+        expect((JSON.parse(response.body) as { client_id: string }).client_id).toBe(
+          "https://xum.example/oauth/client-metadata.json"
+        );
+      });
+    });
+
     test.each([
       ["an http origin", { "x-forwarded-host": "xum.example" }],
       ["a loopback origin, which the shared document covers", {}],
