@@ -36,8 +36,9 @@ export interface AgentMessageEnvelope {
   message: string;
 }
 
-const ROOT_OPEN = "<mux_agent_message>";
-const ROOT_CLOSE = "</mux_agent_message>";
+const ROOT_TAG = "mux_agent_message";
+const ROOT_OPEN = `<${ROOT_TAG}>`;
+const ROOT_CLOSE = `</${ROOT_TAG}>`;
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -127,18 +128,30 @@ const LOOKALIKE_TAG_BY_SOURCE: Record<AgentEnvelopeLookalikeSource, string> = {
 };
 
 /**
+ * The wrapper and every label tag, open or close. All of them are reserved: a model can echo a
+ * label it read (the user-pasted one, say) into its own reply, and tool output can forge one, so
+ * a label is provenance only once every reserved tag carries the label of the text's own source.
+ */
+const RESERVED_TAG_PATTERN = new RegExp(
+  `<(/?)(?:${[ROOT_TAG, ...Object.values(LOOKALIKE_TAG_BY_SOURCE)].join("|")})>`,
+  "g"
+);
+
+/**
  * Anti-spoof provenance for the model request: every wrapper that did not come from the
- * peer-message send path is renamed by its source, so the exact wrapper a provider sees is server
- * provenance. Renamed rather than stripped so the model still sees the text. Deterministic and
- * idempotent: no rename target contains the exact wrapper, so a replayed prefix stays the same.
+ * peer-message send path, and every label tag, is renamed to the label of its source, so the
+ * exact wrapper a provider sees is server provenance and each label names who wrote the text.
+ * Renamed rather than stripped so the model still sees the text. Deterministic and idempotent:
+ * a second pass with the same source maps each label to itself, so a replayed prefix stays the
+ * same.
  */
 export function neutralizeAgentEnvelopeLookalikes(
   text: string,
   source: AgentEnvelopeLookalikeSource
 ): string {
-  if (!text.includes("mux_agent_message")) return text;
-  const tag = LOOKALIKE_TAG_BY_SOURCE[source];
-  return text.replaceAll(ROOT_OPEN, `<${tag}>`).replaceAll(ROOT_CLOSE, `</${tag}>`);
+  // Every reserved tag ends with the wrapper's name.
+  if (!text.includes(ROOT_TAG)) return text;
+  return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
 }
 
 /**
