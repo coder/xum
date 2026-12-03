@@ -1396,6 +1396,36 @@ describe("TasksSection prompt cache TTL", () => {
     );
   });
 
+  test("the sub-agent Exec card keeps its own TTL apart from UI Exec's", async () => {
+    setGlobalCacheTtl("5m");
+    const view = renderTasksSection({ agentAiDefaults: { exec: { cacheTtl: "1h" } } });
+    await view.findByRole("group", { name: "Exec defaults" });
+    const subagentSelect = () => cacheSelect(view, "exec sub-agent");
+
+    // Without its own value a delegated Exec run takes UI Exec's, not the global 5m.
+    expect(selectedOptionText(subagentSelect())).toBe("Inherit (1 hour)");
+
+    fireEvent.change(subagentSelect()!, { target: { value: "5m" } });
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toEqual({
+        cacheTtl: "1h",
+        subagent: { cacheTtl: "5m" },
+      })
+    );
+    expect(selectedOptionText(cacheSelect(view, "exec"))).toBe("1 hour");
+
+    fireEvent.change(subagentSelect()!, { target: { value: "__inherit__" } });
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toEqual({
+        cacheTtl: "1h",
+      })
+    );
+
+    // Inherit follows a later UI Exec change.
+    fireEvent.change(cacheSelect(view, "exec")!, { target: { value: "5m" } });
+    await waitFor(() => expect(selectedOptionText(subagentSelect())).toBe("Inherit (5 minutes)"));
+  });
+
   test("an unknown agent's stale value shows and resets to Inherit", async () => {
     const view = renderTasksSection({ agentAiDefaults: { mystery: { cacheTtl: "1h" } } });
     await view.findAllByText("Plan");
@@ -1544,15 +1574,17 @@ describe("TasksSection prompt cache TTL", () => {
     );
   });
 
-  test("is absent on the delegated Exec card and on headless agents", async () => {
+  test("is absent on headless agents, and the delegated Exec card has its own", async () => {
     experimentsEnabledByDefault = true; // shows the Dream and Status Page cards
     const view = renderTasksSection();
     await view.findByText("Dream");
 
     expect(cacheSelect(view, "exec")).toBeTruthy();
     expect(
-      within(getExecSubagentRow(view)).queryByRole("combobox", { name: /prompt cache/ })
-    ).toBeNull();
+      within(getExecSubagentRow(view))
+        .getAllByRole("combobox", { name: /prompt cache/ })
+        .map((select) => select.getAttribute("aria-label"))
+    ).toEqual(["exec sub-agent prompt cache duration"]);
     for (const agentId of ["dream", "name_workspace", "status_page"]) {
       expect(cacheSelect(view, agentId)).toBeNull();
     }

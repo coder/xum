@@ -80,6 +80,21 @@ describe("normalizeAgentAiDefaults nested subagent profiles", () => {
     expect(result.exec?.subagent).toEqual(profile);
   });
 
+  test("keeps a nested profile that only sets cacheTtl, and drops an invalid one", () => {
+    expect(normalizeAgentAiDefaults({ exec: { subagent: { cacheTtl: "1h" } } })).toEqual({
+      exec: { subagent: { cacheTtl: "1h" } },
+    });
+    expect(normalizeAgentAiDefaults({ exec: { subagent: { cacheTtl: "2h" } } })).toEqual({});
+  });
+
+  test("prunes a non-Exec nested cacheTtl equal to the base, but keeps an Exec one", () => {
+    const entry = { cacheTtl: "1h", subagent: { cacheTtl: "1h" } };
+    expect(normalizeAgentAiDefaults({ explore: entry, exec: entry })).toEqual({
+      explore: { cacheTtl: "1h" },
+      exec: { cacheTtl: "1h", subagent: { cacheTtl: "1h" } },
+    });
+  });
+
   test("drops an empty nested subagent object", () => {
     const result = normalizeAgentAiDefaults({
       exec: { modelString: "openai:gpt-5.6-sol", subagent: {} },

@@ -198,7 +198,6 @@ export const SETTINGS_SECTION_META: readonly SettingsSectionMeta[] = [
       "tool search",
       "oauth",
       "stdio",
-      "claude design",
       "tools",
     ],
   },
@@ -769,13 +768,6 @@ export const SETTING_DEFINITIONS = {
     label: "Add MCP server",
     description: "Name, transport (stdio, HTTP, SSE), command or URL, headers.",
     keywords: ["stdio", "http", "sse", "transport", "headers", "command", "url"],
-  },
-  "claude-design": {
-    section: "mcp",
-    label: "Claude Design",
-    description: "Reuse Claude Code credentials read-only for Claude Design.",
-    keywords: ["keychain", "credentials"],
-    experiment: EXPERIMENT_IDS.CLAUDE_DESIGN_MCP,
   },
   "plugins-installed": {
     section: "plugins",

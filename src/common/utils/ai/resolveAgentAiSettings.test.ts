@@ -590,11 +590,81 @@ describe("resolveAgentCacheTtl precedence", () => {
       },
       expected: { value: "1h", source: { tier: "definition", agentId: "worker" } },
     },
+    {
+      name: "a delegated run reads the agent's sub-agent value before its base value",
+      input: {
+        targetAgentId: "exec",
+        profile: "subagent",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: { value: "1h", source: { tier: "config-subagent", agentId: "exec" } },
+    },
+    {
+      name: "an interactive run ignores the sub-agent value",
+      input: {
+        targetAgentId: "exec",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: { value: "5m", source: { tier: "config", agentId: "exec" } },
+    },
+    {
+      name: "a delegated run without a sub-agent value falls back to the base value",
+      input: {
+        targetAgentId: "exec",
+        profile: "subagent",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { modelString: MODEL_A } } },
+      },
+      expected: { value: "5m", source: { tier: "config", agentId: "exec" } },
+    },
+    {
+      name: "a delegated Exec-based agent's own frontmatter beats Exec's sub-agent value",
+      input: {
+        targetAgentId: "worker",
+        profile: "subagent",
+        agentAiDefaults: { exec: { subagent: { cacheTtl: "1h" } } },
+        targetDefinitionAiDefaults: { cacheTtl: "5m" },
+        ancestors: [{ agentId: "exec" }],
+      },
+      expected: { value: "5m", source: { tier: "definition", agentId: "worker" } },
+    },
+    {
+      name: "a delegated agent without a declared base gets no implicit Exec sub-agent value",
+      input: {
+        targetAgentId: "worker",
+        profile: "subagent",
+        agentAiDefaults: { exec: { subagent: { cacheTtl: "1h" } } },
+      },
+      expected: undefined,
+    },
   ];
 
   for (const testCase of cases) {
     it(testCase.name, () => {
       expect(resolveAgentCacheTtl(testCase.input)).toEqual(testCase.expected);
+    });
+  }
+
+  // The TTL walk must stay the model walk: an Exec-based agent takes both from the same layer.
+  for (const profile of ["interactive", "subagent"] as const) {
+    it(`a ${profile} Exec-based agent takes its TTL from the layer that sets its model`, () => {
+      const input = {
+        targetAgentId: "worker",
+        profile,
+        agentAiDefaults: {
+          exec: {
+            modelString: MODEL_A,
+            cacheTtl: "5m" as const,
+            subagent: { modelString: MODEL_B, cacheTtl: "1h" as const },
+          },
+        },
+        ancestors: [{ agentId: "exec" }],
+      };
+      const resolved = resolveAgentAiSettings(input);
+      expect(resolved.selected.model).toBe(profile === "subagent" ? MODEL_B : MODEL_A);
+      expect(resolveAgentCacheTtl(input)).toEqual({
+        value: profile === "subagent" ? "1h" : "5m",
+        source: resolved.sources.model,
+      });
     });
   }
 });

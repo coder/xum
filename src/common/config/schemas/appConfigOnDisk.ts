@@ -41,6 +41,8 @@ export const AgentAiSubagentProfileSchema = z.object({
   reasoningMode: OpenAIReasoningModeSchema.optional(),
   // Delegated speed (Fast = "priority"); absent inherits. Interactive runs never read it.
   serviceTier: ServiceTierSchema.optional(),
+  // Lets delegated runs keep a different Anthropic prompt-cache TTL than interactive ones.
+  cacheTtl: CacheTtlSchema.optional(),
 });
 
 export const AgentAiDefaultsEntrySchema = z.object({
@@ -56,8 +58,8 @@ export const AgentAiDefaultsEntrySchema = z.object({
   autoModelRouting: z.boolean().optional(),
   autoThinkingLevel: z.boolean().optional(),
   enabled: z.boolean().optional(),
-  // Anthropic prompt-cache TTL for this agent's runs (interactive and delegated alike);
-  // absent inherits the base chain, then the global providers.jsonc anthropic.cacheTtl.
+  // Anthropic prompt-cache TTL for this agent's runs; delegated runs read subagent.cacheTtl
+  // first. Absent inherits the base chain, then the global providers.jsonc anthropic.cacheTtl.
   cacheTtl: CacheTtlSchema.optional(),
   subagent: AgentAiSubagentProfileSchema.optional(),
 });

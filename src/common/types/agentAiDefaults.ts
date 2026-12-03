@@ -11,11 +11,12 @@ import { coerceOpenAIReasoningMode, coerceThinkingLevel, type ThinkingLevel } fr
 
 export type { AgentAiDefaults, AgentAiDefaultsEntry, AgentAiSubagentProfile };
 
-/** The fields of a sparse delegated (`subagent`) profile. */
+/** The fields of the nested delegated `subagent` profile, which the base entry also carries. */
 export const AGENT_AI_SUBAGENT_PROFILE_FIELDS = [
   "modelString",
   "thinkingLevel",
   "reasoningMode",
+  "cacheTtl",
   "serviceTier",
 ] as const;
 
@@ -27,19 +28,12 @@ function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagent
 
   const thinkingLevel: ThinkingLevel | undefined = coerceThinkingLevel(entry.thinkingLevel);
   const reasoningMode = coerceOpenAIReasoningMode(entry.reasoningMode);
+  // An invalid persisted TTL is dropped so the agent inherits instead (self-healing).
+  const cacheTtl = CacheTtlSchema.safeParse(entry.cacheTtl).data;
   // An invalid persisted speed is dropped so the run inherits instead (self-healing).
   const serviceTier = ServiceTierSchema.safeParse(entry.serviceTier).data;
 
-  return { modelString, thinkingLevel, reasoningMode, serviceTier };
-}
-
-/** The legacy-map copy of a profile: older builds read only these fields from that map. */
-function legacyProfileOf(profile: AgentAiSubagentProfile | undefined): AgentAiSubagentProfile {
-  return {
-    modelString: profile?.modelString,
-    thinkingLevel: profile?.thinkingLevel,
-    reasoningMode: profile?.reasoningMode,
-  };
+  return { modelString, thinkingLevel, reasoningMode, cacheTtl, serviceTier };
 }
 
 /** The entry fields other than the nested delegated `subagent` profile. */
@@ -48,10 +42,10 @@ export const AGENT_AI_DEFAULTS_SCALAR_FIELDS = [
   "autoModelRouting",
   "autoThinkingLevel",
   "enabled",
-  "cacheTtl",
 ] as const;
 
-function isEmptyProfile(profile: AgentAiSubagentProfile): boolean {
+/** A delegated profile that sets nothing; callers drop it to keep the entry sparse. */
+export function isEmptyAgentAiSubagentProfile(profile: AgentAiSubagentProfile): boolean {
   return AGENT_AI_SUBAGENT_PROFILE_FIELDS.every((field) => profile[field] === undefined);
 }
 
@@ -81,7 +75,7 @@ function pruneSubagentProfile(
       delete pruned[field];
     }
   }
-  return isEmptyProfile(pruned) ? undefined : pruned;
+  return isEmptyAgentAiSubagentProfile(pruned) ? undefined : pruned;
 }
 
 export function normalizeAgentAiDefaults(raw: unknown): AgentAiDefaults {
@@ -102,15 +96,12 @@ export function normalizeAgentAiDefaults(raw: unknown): AgentAiDefaults {
 
     const autoModelRouting = entry.autoModelRouting === true ? true : undefined;
     const autoThinkingLevel = entry.autoThinkingLevel === true ? true : undefined;
-    // An invalid persisted TTL is dropped so the agent inherits instead (self-healing).
-    const cacheTtl = CacheTtlSchema.safeParse(entry.cacheTtl).data;
 
     const normalized: AgentAiDefaultsEntry = {
       ...base,
       autoModelRouting,
       autoThinkingLevel,
       enabled,
-      cacheTtl,
     };
 
     if (entry.subagent && typeof entry.subagent === "object" && !Array.isArray(entry.subagent)) {
@@ -146,7 +137,7 @@ function normalizeLegacySubagentAiDefaults(raw: unknown): SubagentAiDefaults {
     if (!entryRaw || typeof entryRaw !== "object") continue;
 
     const profile = normalizeProfileFields(entryRaw as Record<string, unknown>);
-    if (isEmptyProfile(profile)) continue;
+    if (isEmptyAgentAiSubagentProfile(profile)) continue;
     result[agentId] = profile;
   }
   return result;
@@ -209,21 +200,26 @@ export function deriveLegacySubagentAiDefaultsProjection(
       // Parity with older builds, which never mirrored these into the legacy map.
       continue;
     }
-    if (agentId === "exec") {
-      const legacyExec = legacyProfileOf(entry.subagent);
-      if (!isEmptyProfile(legacyExec)) {
-        projection.exec = legacyExec;
-      }
-      continue;
-    }
-    const effective: AgentAiSubagentProfile = {
-      modelString: entry.subagent?.modelString ?? entry.modelString,
-      thinkingLevel: entry.subagent?.thinkingLevel ?? entry.thinkingLevel,
-      reasoningMode: entry.subagent?.reasoningMode ?? entry.reasoningMode,
-    };
-    if (!isEmptyProfile(effective)) {
-      projection[agentId] = effective;
+    // Exec projects only its sparse overrides, every other agent its effective profile.
+    const legacy = toLegacySubagentProfile(entry.subagent ?? {}, agentId === "exec" ? {} : entry);
+    if (!isEmptyAgentAiSubagentProfile(legacy)) {
+      projection[agentId] = legacy;
     }
   }
   return projection;
+}
+
+/**
+ * A delegated profile in the legacy map's shape, with fallback filling its gaps. Older builds
+ * read no delegated cacheTtl or serviceTier, so the projection carries only the fields they read.
+ */
+function toLegacySubagentProfile(
+  profile: AgentAiSubagentProfile,
+  fallback: AgentAiSubagentProfile
+): AgentAiSubagentProfile {
+  return {
+    modelString: profile.modelString ?? fallback.modelString,
+    thinkingLevel: profile.thinkingLevel ?? fallback.thinkingLevel,
+    reasoningMode: profile.reasoningMode ?? fallback.reasoningMode,
+  };
 }

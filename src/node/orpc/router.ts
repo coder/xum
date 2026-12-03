@@ -147,7 +147,6 @@ import {
   subscribeMemoryChanges,
   subscribeMetadata,
   subscribeOpenSettings,
-  subscribeDesignExperiment,
   subscribeMcpInsufficientScope,
   subscribePerfFlightRecorderStatus,
   subscribeComputerUseStatus,
@@ -1310,14 +1309,6 @@ export const router = (authToken?: string) => {
             )
           ),
       },
-      designStatus: t
-        .input(schemas.mcp.designStatus.input)
-        .output(schemas.mcp.designStatus.output)
-        .handler(({ context }) => context.mcpConfigService.claudeDesign.getStatus()),
-      configureDesign: t
-        .input(schemas.mcp.configureDesign.input)
-        .output(schemas.mcp.configureDesign.output)
-        .handler(({ context, input }) => context.mcpConfigService.claudeDesign.configure(input)),
       list: t
         .input(schemas.mcp.list.input)
         .output(schemas.mcp.list.output)
@@ -2896,10 +2887,6 @@ export const router = (authToken?: string) => {
         .handler(async ({ context, input }) => context.voiceService.transcribe(input.audioBase64)),
     },
     experiments: {
-      onDesignChange: t
-        .input(schemas.experiments.onDesignChange.input)
-        .output(schemas.experiments.onDesignChange.output)
-        .handler(({ context, signal }) => subscribeDesignExperiment(context, signal)),
       onPerfFlightRecorderChange: t
         .input(schemas.experiments.onPerfFlightRecorderChange.input)
         .output(schemas.experiments.onPerfFlightRecorderChange.output)
@@ -2911,9 +2898,6 @@ export const router = (authToken?: string) => {
           await context.experimentsService.setOverride(input.experimentId, input.enabled);
           // Any override write adopts the merged disk state, which can flip this flag too.
           syncPerfFlightRecorder(context);
-          if (input.experimentId === EXPERIMENT_IDS.CLAUDE_DESIGN_MCP) {
-            await context.mcpConfigService.claudeDesign.getStatus();
-          }
         }),
     },
     computerUse: {

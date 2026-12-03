@@ -26,6 +26,10 @@ import type { Result } from "@/common/types/result";
 import { Err, Ok } from "@/common/types/result";
 import { roundToBase2 } from "@/common/telemetry/utils";
 import type { MCPServerOAuthConfig } from "@/common/types/mcp";
+import {
+  XUM_MCP_OAUTH_CLIENT_ID,
+  clientMetadataDocumentAllows,
+} from "@/common/constants/mcpOauthClientMetadata";
 import { readPluginClientSecret } from "@/node/services/agentPlugins/openaiMcpAuth";
 import type {
   MCPOAuthAuthStatus,
@@ -282,6 +286,27 @@ function pluginClient(
       ? { token_endpoint_auth_method: config.tokenEndpointAuthMethod }
       : {}),
   };
+}
+
+/**
+ * Xum's client ID metadata document as an interactive flow's client, for a server that takes
+ * documents and offers no DCR: CIMD-only servers refuse DCR (#8183). A server that also offers
+ * DCR keeps it, because it refuses the document on its own page in the browser (not hosted
+ * yet, an allowlist, unreachable) and Xum never hears of it. The document must list the
+ * flow's redirect URI, so a remote server-mode origin keeps DCR. auth() saves the discovery
+ * state before it reads the client.
+ */
+function documentClient(
+  redirectUri: string,
+  discoveryState: OAuthDiscoveryState | undefined
+): MCPOAuthClientInformation | undefined {
+  const metadata = discoveryState?.authorizationServerMetadata;
+  const documentsOnly =
+    metadata?.client_id_metadata_document_supported === true &&
+    metadata.registration_endpoint === undefined;
+  return documentsOnly && clientMetadataDocumentAllows(redirectUri)
+    ? { client_id: XUM_MCP_OAUTH_CLIENT_ID }
+    : undefined;
 }
 
 // Keyed by instance instead of a `#raw` field: Bun (through 1.4.3) emits a `#private` field
@@ -2189,11 +2214,12 @@ export class McpOauthService {
       clientInformation: () => {
         // We intentionally register an OAuth client per interactive flow because the
         // redirect URI may vary between environments (desktop loopback ports, proxied
-        // server origins, etc.). A plugin-provided client skips registration.
+        // server origins, etc.). A plugin-provided client skips registration, and so does
+        // Xum's metadata document on a CIMD-only server (#8183).
         return Promise.resolve(
           flow.clientInformation ??
             pluginClient(flow.plugin?.config, flow.plugin?.clientSecret) ??
-            undefined
+            documentClient(flow.redirectUri, flow.discoveryState)
         );
       },
       ...(flow.plugin?.config.resource !== undefined

@@ -66,6 +66,16 @@ describe("getSlashCommandSuggestions", () => {
     const suggestions = getSlashCommandSuggestions("/plan ", { variant: "creation" });
     expect(suggestions).toEqual([]);
   });
+
+  it("finds subcommands by name or by a description word", () => {
+    const byName = getSlashCommandSuggestions("/plan op", { variant: "workspace" });
+    const byDescription = getSlashCommandSuggestions("/plan ext", { variant: "workspace" });
+
+    for (const suggestions of [byName, byDescription]) {
+      expect(suggestions.map((s) => s.replacement)).toEqual(["/plan open"]);
+    }
+    expect(getSlashCommandSuggestions("/plan xyz", { variant: "workspace" })).toEqual([]);
+  });
   it("hides experiment-gated commands when their experiments are disabled", () => {
     const suggestions = getSlashCommandSuggestions("/", {
       isExperimentEnabled: () => false,
@@ -254,9 +264,87 @@ describe("getSlashCommandSuggestions", () => {
   });
 
   it("filters top level commands by partial input", () => {
-    const suggestions = getSlashCommandSuggestions("/cl");
+    // `/deb` prefixes only `/debug-llm-request` and no description word, so
+    // every other command must be filtered out.
+    const suggestions = getSlashCommandSuggestions("/deb");
     expect(suggestions).toHaveLength(1);
-    expect(suggestions[0].replacement).toBe("/clear");
+    expect(suggestions[0].replacement).toBe("/debug-llm-request");
+  });
+
+  describe("description matching", () => {
+    const skill = (name: string, description: string) => ({
+      name,
+      description,
+      scope: "project" as const,
+    });
+    const skillDisplays = (input: string, agentSkills: Array<ReturnType<typeof skill>>) =>
+      getSlashCommandSuggestions(input, { agentSkills })
+        .filter((suggestion) => suggestion.kind === "skill")
+        .map((suggestion) => suggestion.display);
+
+    it("lists a skill found only by a description word after the name matches", () => {
+      expect(
+        skillDisplays("/screenshot", [
+          skill("github-image-upload", "Upload screenshots to GitHub"),
+          skill("generate-readme-screenshots", "Regenerate README images"),
+        ])
+      ).toEqual(["/generate-readme-screenshots", "/github-image-upload"]);
+    });
+
+    it("ranks name matches before description matches across groups", () => {
+      // `/clear` is a built-in command, listed before skills in source order,
+      // and its description mentions `--soft`.
+      const ids = getSlashCommandSuggestions("/soft", {
+        agentSkills: [skill("soft-reset", "Reset the workspace")],
+      }).map((suggestion) => suggestion.id);
+
+      expect(ids.indexOf("skill:soft-reset")).toBe(0);
+      expect(ids).toContain("command:clear");
+    });
+
+    it("requires every word of a multi-word partial", () => {
+      expect(
+        skillDisplays("/upload-screenshot", [
+          skill("github-image-upload", "Upload screenshots to GitHub"),
+          skill("page-capture", "Take a screenshot of the page"),
+          skill("file-sync", "Upload files"),
+        ])
+      ).toEqual(["/github-image-upload"]);
+    });
+
+    it("matches description words only at their start", () => {
+      const skills = [skill("image-tools", "Takes screenshots")];
+      expect(skillDisplays("/screen", skills)).toEqual(["/image-tools"]);
+      expect(skillDisplays("/shots", skills)).toEqual([]);
+    });
+
+    it("keeps source order for an empty partial", () => {
+      const groups = getSlashCommandSuggestions("/", {
+        agentSkills: [skill("my-skill", "A skill")],
+        pluginCommands: [
+          {
+            name: "greet",
+            description: "Say hello",
+            expansion: "Please greet the user warmly.",
+            pluginName: "my-plugin",
+            scope: "global",
+          },
+        ],
+        mcpPrompts: [
+          {
+            commandKey: "mcp__coder__review",
+            stableKey: "mcp__coder__review_11111111",
+            serverName: "coder",
+            promptName: "review",
+            description: "Review code",
+          },
+        ],
+      })
+        .map((suggestion) => suggestion.id.split(":")[0])
+        .filter((group, index, all) => group !== all[index - 1]);
+
+      expect(groups).toEqual(["command", "skill", "plugin-command", "mcp-prompt", "model-oneshot"]);
+    });
   });
 
   it("suggests model abbreviations after /model", () => {

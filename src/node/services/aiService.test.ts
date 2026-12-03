@@ -7427,6 +7427,10 @@ describe("per-agent prompt cache TTL", () => {
     modelString?: string;
     /** Project agent definitions by agent ID. */
     projectAgents?: Record<string, string>;
+    /** Run the turn in a sub-agent workspace (a delegated task run) of this agent. */
+    delegatedAgentId?: string;
+    /** Send the turn's user row as a /compact request. */
+    compactionRequest?: boolean;
   }
 
   /**
@@ -7441,7 +7445,13 @@ describe("per-agent prompt cache TTL", () => {
       await fs.writeFile(path.join(agentsDir, `${agentId}.md`), source);
     }
     const workspaceId = "workspace-agent-cache-ttl";
-    const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath);
+    const metadata = createLocalWorkspaceMetadata(
+      workspaceId,
+      projectPath,
+      input.delegatedAgentId != null
+        ? { parentWorkspaceId: "workspace-parent", agentType: input.delegatedAgentId }
+        : undefined
+    );
     const {
       config,
       historyService,
@@ -7522,7 +7532,16 @@ describe("per-agent prompt cache TTL", () => {
 
     {
       const result = await service.streamMessage({
-        messages: [createMuxMessage("user-message", "user", "hello")],
+        messages: [
+          createMuxMessage(
+            "user-message",
+            "user",
+            "hello",
+            input.compactionRequest === true
+              ? { muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} } }
+              : {}
+          ),
+        ],
         workspaceId,
         modelString,
         thinkingLevel: "off",
@@ -7612,6 +7631,33 @@ describe("per-agent prompt cache TTL", () => {
           "ci-watcher":
             "---\nname: ci-watcher\nbase: exec\nai:\n  settingsBase: explore\n---\nWatch CI.\n",
         },
+      },
+      expected: "5m",
+    },
+    {
+      name: "a delegated Exec run takes Exec's sub-agent value over its interactive one",
+      input: {
+        agentId: "exec",
+        delegatedAgentId: "exec",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: "1h",
+    },
+    {
+      name: "a /compact summary in a sub-agent workspace ignores Exec's sub-agent value",
+      input: {
+        agentId: "exec",
+        delegatedAgentId: "exec",
+        compactionRequest: true,
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: "5m",
+    },
+    {
+      name: "an interactive Exec run ignores Exec's sub-agent value",
+      input: {
+        agentId: "exec",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
       },
       expected: "5m",
     },

@@ -116,6 +116,7 @@ function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
           thinkingLevel: entry.subagent.thinkingLevel,
           reasoningMode: entry.subagent.reasoningMode,
           serviceTier: entry.subagent.serviceTier,
+          cacheTtl: entry.subagent.cacheTtl,
         },
         source: { tier: "config-subagent", agentId },
         reasoningOnly,
@@ -226,17 +227,18 @@ function coerceModel(raw: unknown): string | undefined {
  * The agent's Anthropic prompt-cache TTL from its Settings value, its frontmatter, then each
  * declared base (Settings, then frontmatter), on the same walk as model/thinking. Undefined
  * when no layer sets one: the caller then uses the global providers.jsonc TTL and the
- * legacy request-level fallbacks. Per agent for every run kind, so the delegated profile and
- * the implicit exec fallback contribute nothing.
+ * legacy request-level fallbacks. The "subagent" profile reads each agent's delegated
+ * `subagent.cacheTtl` before its base value, as for model/thinking; the implicit exec fallback
+ * contributes nothing.
  */
 export function resolveAgentCacheTtl(
   input: Pick<
     ResolveAgentAiSettingsInput,
     "targetAgentId" | "agentAiDefaults" | "targetDefinitionAiDefaults" | "ancestors"
-  >
+  > & { profile?: AgentAiProfile }
 ): { value: AnthropicCacheTtl; source: AiSettingSource } | undefined {
   return pickField(
-    buildCandidates({ ...input, profile: "interactive" }),
+    buildCandidates({ ...input, profile: input.profile ?? "interactive" }),
     "cacheTtl",
     (raw) => CacheTtlSchema.safeParse(raw).data,
     []
