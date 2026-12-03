@@ -32,6 +32,7 @@ import {
   workspaceTurnWakeReplacedByStop,
   type WorkspaceTurnCreateArgs,
   type WorkspaceTurnManager,
+  type WorkspaceTurnSnapshot,
 } from "@/node/services/workspaceTurnManager";
 import {
   TASK_RECOVERY_FALLBACK_AGENT_ID,
@@ -504,7 +505,7 @@ function formatAgentProgressUpdate(
   childWorkspaceId: string,
   child: WorkspaceConfigEntry,
   report: { reportMarkdown: string; title?: string; structuredOutput?: unknown },
-  activeExecution: WorkspaceTurnTaskHandleRecord | null
+  lateAfter: string | undefined
 ): string {
   const agentType = coerceNonEmptyString(child.agentType) ?? "agent";
   return formatSubagentReportUserMessage({
@@ -515,7 +516,7 @@ function formatAgentProgressUpdate(
     status: "in_progress",
     // An update from a turn the child's own monitor started after its final report is late
     // too, like that turn's completed report.
-    ...(activeExecution?.lateAfter != null ? { lateAfter: activeExecution.lateAfter } : {}),
+    ...(lateAfter != null ? { lateAfter } : {}),
     ...(child.taskModelString != null ? { model: child.taskModelString } : {}),
     ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
     ...(report.structuredOutput !== undefined ? { structuredOutput: report.structuredOutput } : {}),
@@ -15760,7 +15761,9 @@ export class TaskService implements AgentTaskIntegration {
         childWorkspaceId,
         childEntry.workspace,
         report,
-        activeExecution
+        activeExecution != null
+          ? this.getWorkspaceTurnManager().getWorkspaceTurnLateAfter(activeExecution.handleId)
+          : undefined
       );
       // A progress report is itself the wake-up message. Unlike terminal attention, it must be
       // allowed through while this child is still active so review findings and other incremental
@@ -16675,7 +16678,7 @@ export class TaskService implements AgentTaskIntegration {
     options: { consumingWorkspaceId?: string } = {}
   ): Promise<{
     ownerWorkspaceId: string;
-    record: WorkspaceTurnTaskHandleRecord;
+    record: WorkspaceTurnSnapshot;
   } | null> {
     assert(
       ancestorWorkspaceId.length > 0,

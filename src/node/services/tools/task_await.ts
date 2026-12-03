@@ -43,6 +43,7 @@ import {
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
+import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
 
 const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
@@ -656,7 +657,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           // several await paths (immediate snapshot, task-signal abort race, timeout
           // race, and generic wait rejection). Build the shared shape once so those
           // paths cannot drift on the reported fields or fallback copy.
-          const completedWorkspaceTurnResult = (record: WorkspaceTurnTaskHandleRecord) => ({
+          const completedWorkspaceTurnResult = (record: WorkspaceTurnSnapshot) => ({
             status: "completed" as const,
             taskId,
             ...workspaceTurnIdentityFields(record.workspaceId),

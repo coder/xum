@@ -232,29 +232,13 @@ function sameExecutionMirror(a: ExecutionMirror, b: ExecutionMirror): boolean {
   return a.taskExecutionId === b.taskExecutionId && a.taskExecutionStatus === b.taskExecutionStatus;
 }
 
-/** How a new handle's owner is told about the turn, from its create args. */
-function workspaceTurnOwnerAttentionFields(
-  args: Pick<WorkspaceTurnCreateArgs, "attentionPolicy" | "lateAfter">,
-  validationFailed: boolean
-): Pick<WorkspaceTurnTaskHandleRecord, "attentionPolicy" | "lateAfter"> {
-  return {
-    // A synchronous validation failure returns the error directly to the caller, so never
-    // persist notify_on_terminal for it: settleWorkspaceTurn derives the terminal wake from the
-    // PERSISTED record's attentionPolicy, which would enqueue a duplicate notification on top of
-    // the synchronous Err.
-    ...(args.attentionPolicy != null && !validationFailed
-      ? { attentionPolicy: args.attentionPolicy }
-      : {}),
-    ...(args.lateAfter != null ? { lateAfter: args.lateAfter } : {}),
-  };
-}
-
 /** The direct parent's report row for a completed sub-agent continuation. */
 function formatCompletedContinuationReport(
   record: WorkspaceTurnTaskHandleRecord,
   child: WorkspaceConfigEntry,
   agentType: string,
-  deliveryVersion: string
+  deliveryVersion: string,
+  lateAfter: string | undefined
 ): string {
   return formatSubagentReportUserMessage({
     executionVersion: deliveryVersion,
@@ -268,7 +252,7 @@ function formatCompletedContinuationReport(
       "Subagent report",
     reportMarkdown: record.reportMarkdown ?? "Workspace turn completed without final text output.",
     status: "completed",
-    ...(record.lateAfter != null ? { lateAfter: record.lateAfter } : {}),
+    ...(lateAfter != null ? { lateAfter } : {}),
     ...(record.modelString != null ? { model: record.modelString } : {}),
     ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
   });
@@ -456,9 +440,18 @@ export interface WorkspaceTurnCreateArgs {
    */
   sendIdentities?: SendIdentity[];
   /**
-   * Internal-only: a reported sub-agent's own background monitor started this turn. Persisted as
-   * the handle's lateAfter, so the turn's report reaches the parent marked late.
+   * Internal-only: a reported sub-agent's own background monitor started this turn, after the
+   * final report at this time. The turn's reports reach the parent marked late.
    */
+  lateAfter?: string;
+}
+
+/**
+ * A handle record plus what this process keeps about the turn in memory only (lateAfter). The
+ * record keeps the previous release's fields: that release parses records with a strict schema,
+ * and an unknown field makes it read the record as missing and drop an in-flight continuation.
+ */
+export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
   lateAfter?: string;
 }
 
@@ -862,6 +855,12 @@ function agentLookupFailure(error: unknown, agentId: string): string {
 
 export class WorkspaceTurnManager {
   private readonly workspaceTurnSettlementLocks = new MutexMap<string>();
+  /**
+   * WorkspaceTurnCreateArgs.lateAfter by handle, in memory only (see WorkspaceTurnSnapshot). A
+   * restart loses it; the restart also ends the turn, so only a later task_await of a completed
+   * late turn reads it unmarked. One short entry per late monitor wake, kept for task_await.
+   */
+  private readonly lateAfterByHandleId = new Map<string, string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
@@ -2148,8 +2147,15 @@ export class WorkspaceTurnManager {
       prompt,
       modelString: model,
       ...(thinkingLevel != null ? { thinkingLevel } : {}),
-      ...workspaceTurnOwnerAttentionFields(args, agentValidationError != null),
+      // Synchronous validation failure below returns the error directly to the caller, so
+      // never persist notify_on_terminal for it: settleWorkspaceTurn derives the terminal
+      // wake from the PERSISTED record's attentionPolicy, which would enqueue a duplicate
+      // notification on top of the synchronous Err.
+      ...(args.attentionPolicy != null && agentValidationError == null
+        ? { attentionPolicy: args.attentionPolicy }
+        : {}),
     };
+    this.rememberLateAfter(handleId, args.lateAfter);
     // Serialize handle persistence with owned-workspace lifecycle mutations: archive holds the
     // same per-workspace locks for its active-turn check + archive call, so either this handle
     // is visible to that check (archive refuses/interrupts explicitly) or the archive completed
@@ -2660,8 +2666,22 @@ export class WorkspaceTurnManager {
       title: record.title,
       messageId: record.messageId,
       finalMessageRef: record.finalMessageRef,
-      ...(record.lateAfter != null ? { lateAfter: record.lateAfter } : {}),
+      ...this.lateAfterFields(record.handleId),
     };
+  }
+
+  /** The turn's lateAfter (WorkspaceTurnCreateArgs.lateAfter), or undefined when it is not late. */
+  getWorkspaceTurnLateAfter(handleId: string): string | undefined {
+    return this.lateAfterByHandleId.get(handleId);
+  }
+
+  private rememberLateAfter(handleId: string, lateAfter: string | undefined): void {
+    if (lateAfter != null) this.lateAfterByHandleId.set(handleId, lateAfter);
+  }
+
+  private lateAfterFields(handleId: string): { lateAfter?: string } {
+    const lateAfter = this.lateAfterByHandleId.get(handleId);
+    return lateAfter != null ? { lateAfter } : {};
   }
 
   /** Settle pending workspace-turn waiters and return the workspaces that consumed the result. */
@@ -3000,7 +3020,8 @@ export class WorkspaceTurnManager {
             record,
             childEntry.workspace,
             agentType,
-            deliveryVersion
+            deliveryVersion,
+            this.lateAfterByHandleId.get(record.handleId)
           )
         : formatSubagentFailureUserMessage({
             childWorkspaceId: record.workspaceId,
@@ -3986,7 +4007,7 @@ export class WorkspaceTurnManager {
     ownerWorkspaceId: string,
     handleId: string,
     options: { consumingWorkspaceId?: string } = {}
-  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+  ): Promise<WorkspaceTurnSnapshot | null> {
     if (!isWorkspaceTurnTaskId(handleId)) {
       return null;
     }
@@ -4005,10 +4026,13 @@ export class WorkspaceTurnManager {
     }
     // Snapshot reads back task_await, which must report the child's live state even when
     // a stale settlement (interrupted/error) was later corrected by a self-healed retry.
-    return await this.normalizeWorkspaceTurnRecord(record, {
+    const normalized = await this.normalizeWorkspaceTurnRecord(record, {
       repairSettledTurnsFromHistory: true,
       consumingWorkspaceId: options.consumingWorkspaceId,
     });
+    return normalized != null
+      ? { ...normalized, ...this.lateAfterFields(normalized.handleId) }
+      : null;
   }
 
   async listWorkspaceTurnTasks(
