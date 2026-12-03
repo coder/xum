@@ -147,6 +147,9 @@ struct SettingsView: View {
 
     private var serverSettingsSection: some View {
         Section {
+            pageLink(.serverAppearance) { Self.rowLabel(icon: "paintpalette", title: "Appearance") }
+            pageLink(.terminal) { Self.rowLabel(icon: "apple.terminal", title: "Terminal & editor") }
+            pageLink(.behavior) { Self.rowLabel(icon: "slider.horizontal.3", title: "Behavior") }
             pageLink(.agents) {
                 Self.rowLabel(icon: "cpu", title: "Agents", value: stats.agentCount.map(String.init))
             }
@@ -255,9 +258,13 @@ private struct ServerStats {
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
 enum SettingsPage: Hashable {
     case agents, providers, models, mcp, serverAccess, notifications
+    case serverAppearance, terminal, behavior
 
     @ViewBuilder var view: some View {
         switch self {
+        case .serverAppearance: ServerAppearanceSettingsView()
+        case .terminal: TerminalEditorSettingsView()
+        case .behavior: BehaviorSettingsView()
         case .agents: AgentListDetail()
         case .providers: ProviderListDetail()
         case .models: ModelListDetail()
