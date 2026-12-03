@@ -33,7 +33,7 @@ const LOOPBACK_ORIGINS = ["http://127.0.0.1", "http://[::1]", "http://localhost"
 /**
  * Whether an authorization server accepts `requested` for the `registered` redirect URI:
  * the same string, or, for an http loopback URI, the same string with a port added
- * (RFC 8252 §7.3, CIMD draft-03 §4.2). Compares bytes, not parsed URLs, as the server does.
+ * (RFC 8252 §7.3, CIMD draft-03 §4.2). Compares strings: a URI that only parses equal fails.
  */
 export function redirectUriMatches(registered: string, requested: string): boolean {
   if (requested === registered) return true;
