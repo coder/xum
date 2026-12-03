@@ -137,4 +137,48 @@ describe("HistoryIndexService", () => {
       store.close();
     }
   });
+
+  test("dispose settles within its grace while a slow catch-up runs", async () => {
+    const graceMs = 100;
+    const slow = new HistoryIndexService(
+      {
+        rootDir: fixture.config.rootDir,
+        sessionsDir: fixture.config.sessionsDir,
+        loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
+      },
+      () => false,
+      { shutdownGraceMs: graceMs }
+    );
+    // b1's chat.jsonl is large enough that its first catch-up takes seconds.
+    const words = Array.from({ length: 6_000 }, (_, i) => `word${i}`).join(" ");
+    const rows = Array.from(
+      { length: 400 },
+      (_, seq) =>
+        JSON.stringify({
+          id: `big-${seq}`,
+          role: "assistant",
+          parts: [{ type: "text", text: `${seq} ${words}` }],
+          metadata: { historySequence: seq + 1 },
+        }) + "\n"
+    );
+    await fs.promises.appendFile(
+      path.join(fixture.config.sessionsDir, "b1", "chat.jsonl"),
+      rows.join("")
+    );
+    const a1 = service.projectScope("a1") ?? [];
+    const b1 = service.projectScope("b1") ?? [];
+    const match = toFtsMatchQuery("server.lock") ?? "";
+    // The worker is idle after this, so the next request starts at once.
+    expect((await slow.search(a1, { match, limit: 5 })).hits.length).toBeGreaterThan(0);
+    const busy = slow.search(b1, { match, limit: 5 }).catch((error: unknown) => error);
+    const started = performance.now();
+    await slow.dispose();
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(graceMs + 900);
+    // The cut-off request fails, and the disposed service takes no more.
+    expect(await busy).toBeInstanceOf(Error);
+    await expect(slow.search(a1, { match, limit: 5 })).rejects.toThrow("disposed");
+    // Bun's terminate() lets the running task finish (Node interrupts it, and SQLite rolls the
+    // catch-up back), so the database is not read here: the built-dist check covers that.
+  });
 });

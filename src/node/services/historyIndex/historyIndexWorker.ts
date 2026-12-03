@@ -101,4 +101,7 @@ assert(parentPort, "historyIndexWorker must run in a worker thread");
 const port = parentPort;
 port.on("message", (request: HistoryIndexWorkerRequest) => {
   port.postMessage(handle(request));
+  // The thread ends once the database is closed; the parent waits for this exit, and
+  // terminates a thread still busy when its shutdown grace runs out.
+  if (request.task === "shutdown") process.exit(0);
 });

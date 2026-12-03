@@ -19,6 +19,9 @@ import type { ScopeEntry } from "./historyIndexStore";
 export const HISTORY_INDEX_QUERY_BUDGET_MS = 3_000;
 // Background catch-up runs in slices this long, so queries queue behind at most one slice.
 export const HISTORY_INDEX_BACKGROUND_SLICE_MS = 3_000;
+// At dispose (app quit) the worker gets this long to finish its queue and close the database,
+// then it is terminated: SQLite rolls back the cut-off catch-up, which the next one redoes.
+export const HISTORY_INDEX_SHUTDOWN_GRACE_MS = 1_000;
 
 type Request<T extends HistoryIndexTask> = HistoryIndexRequests[T]["request"];
 type Response<T extends HistoryIndexTask> = HistoryIndexRequests[T]["response"];
@@ -49,7 +52,8 @@ export class HistoryIndexService {
 
   constructor(
     private readonly config: Pick<Config, "rootDir" | "sessionsDir" | "loadConfigOrDefault">,
-    private readonly isEnabled: () => boolean
+    private readonly isEnabled: () => boolean,
+    private readonly options: { shutdownGraceMs?: number } = {}
   ) {}
 
   private get dbPath(): string {
@@ -234,18 +238,53 @@ export class HistoryIndexService {
     });
   }
 
+  /**
+   * Asks the worker to close the database after the requests already queued, and waits for it
+   * to exit for at most the shutdown grace: a running slice can take seconds, and a quit must not
+   * wait for it. A worker still busy then is terminated.
+   */
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // A worker still starting is disposed like a running one.
+    await this.started?.catch(() => undefined);
     const worker = this.worker;
     if (worker == null) return;
-    try {
-      // Close the database on its own thread first, after any request already queued.
-      await this.post(worker, "shutdown", {});
-    } catch (error) {
-      log.debug("[HistoryIndex] Worker shutdown failed", { error: getErrorMessage(error) });
-    }
-    this.worker = null;
-    await worker.terminate();
+    const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
+    // Not tracked as pending: the reply does not matter, the exit does.
+    const shutdown: HistoryIndexWorkerRequest<"shutdown"> = {
+      messageId: this.nextMessageId++,
+      task: "shutdown",
+      data: {},
+    };
+    worker.postMessage(shutdown);
+    const late = await exitsWithin(
+      exited,
+      this.options.shutdownGraceMs ?? HISTORY_INDEX_SHUTDOWN_GRACE_MS
+    );
+    // Fails the requests the worker did not answer, and sends later ones to ensureWorker, which
+    // refuses them.
+    this.onWorkerGone(worker, new Error("history index service is disposed"));
+    if (!late) return;
+    // Under Node and Electron, terminate() stops the thread at its next return to JavaScript,
+    // and SQLite rolls back the open transaction. It is not awaited: one long native call (a
+    // SQLite statement) holds the thread until it returns, and so does Bun's runtime until the
+    // task ends; a quit must not wait for either.
+    worker.terminate().catch((error: unknown) => {
+      log.debug("[HistoryIndex] Worker terminate failed", { error: getErrorMessage(error) });
+    });
+  }
+}
+
+/** True when `exited` did not settle within `graceMs`. */
+async function exitsWithin(exited: Promise<void>, graceMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(true), graceMs);
+  });
+  try {
+    return await Promise.race([exited.then(() => false), timedOut]);
+  } finally {
+    clearTimeout(timer);
   }
 }
