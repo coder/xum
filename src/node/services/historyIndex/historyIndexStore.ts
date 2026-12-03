@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
+import { redactSecretLike } from "@/node/services/memorySecretRedaction";
 import { CHAT_ARCHIVE_FILE_NAME, CHAT_FILE_NAME } from "@/common/constants/paths";
 import type { MuxMessage } from "@/common/types/message";
 import { isManualHistoryReset } from "@/common/utils/messages/contextWindows";
@@ -38,10 +39,14 @@ import {
  * Privacy floor: nothing before a session's latest manual reset is readable (as in
  * session_history). Each catch-up computes the floor in the same transaction that writes rows,
  * never inserts a row below a floor it already knows, and deletes the rows below the final one.
+ *
+ * Secrets: every stored string is redacted once on its way in (projectMessageParts, upsertMeta),
+ * so none reaches history.sqlite and readers do not redact again.
  */
 
 // Bump to drop and rebuild every index on the next open (schema or projection change).
-export const HISTORY_INDEX_SCHEMA_VERSION = 1;
+// 2: content, titles and names are redacted when written.
+export const HISTORY_INDEX_SCHEMA_VERSION = 2;
 // Rows above this are not parsed: they count as unreadable, and an unreadable row that may be a
 // reset hides everything before it (fail closed).
 export const HISTORY_INDEX_MAX_ROW_BYTES = 32 * 1024 * 1024;
@@ -330,11 +335,12 @@ export class HistoryIndexStore {
 
   private upsertMeta(entry: ScopeEntry): void {
     const meta = entry.meta;
+    const redacted = (text: string | null) => (text == null ? null : redactSecretLike(text));
     this.upsertSession.run(
       entry.workspaceId,
       meta.projectPath,
-      meta.title,
-      meta.name,
+      redacted(meta.title),
+      redacted(meta.name),
       meta.agentId,
       meta.parentWorkspaceId,
       meta.createdAt,

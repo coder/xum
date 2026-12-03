@@ -92,6 +92,19 @@ describe("session_history scope project", () => {
     expect(snippet).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
   });
 
+  // A query that matches the token itself put snippet marks inside it (`ghp_«abc…»`), where
+  // output-time redaction no longer recognized it.
+  for (const query of ["abcdefghijklmnopqrstuvwxyz0123456789", "ghp", "token"]) {
+    test(`search "${query}" never shows the token body`, async () => {
+      // A bare token: no `KEY=` before it for the key-value pattern to catch.
+      const text = "the token is ghp_abcdefghijklmnopqrstuvwxyz0123456789 ok";
+      await append("past", createMuxMessage("p3", "user", text));
+      const result = await call({ action: "search", scope: "project", query });
+      const shown = JSON.stringify(result).replaceAll("«", "").replaceAll("»", "");
+      expect(shown).not.toContain("uvwxyz0123456789");
+    });
+  }
+
   test("list_sessions and read walk the project's transcripts", async () => {
     // Newest first: the caller's row has no timestamp, so its file time (now) is its activity.
     const listed = await call({ action: "list_sessions", scope: "project", limit: 1 });

@@ -17,13 +17,14 @@ import type {
 import type { ScopeEntry } from "@/node/services/historyIndex/historyIndexStore";
 import { clipWithMarker } from "@/node/services/historyIndex/projection";
 import { log } from "@/node/services/log";
-import { redactSecretLike } from "@/node/services/memorySecretRedaction";
 import type { SessionHistoryArgs, SessionHistoryResult } from "./session_history";
 
 /**
  * session_history with scope "project": list, search and read the transcripts of every workspace
- * in the caller's project through the history index. Every string that comes from the index is
- * redacted here, at the tool boundary, and every result stays under the shared 16 KiB cap.
+ * in the caller's project through the history index. The index redacts every string once when it
+ * writes it (historyIndexStore.ts), so nothing here redacts again: a snippet's match marks can sit
+ * inside a token, where a second redaction no longer recognizes it. Every result stays under the
+ * shared 16 KiB cap.
  */
 
 type ProjectAction = "list_sessions" | "search" | "read";
@@ -108,8 +109,6 @@ function dateRange(
 
 const isoOf = (ms: number | null): string | undefined =>
   ms == null ? undefined : new Date(ms).toISOString();
-const redacted = (text: string | null): string | undefined =>
-  text == null ? undefined : redactSecretLike(text);
 
 /**
  * Appends rows to `list` while the whole result fits the payload budget, and reports whether a
@@ -145,8 +144,8 @@ function sessionRow(
 ): NonNullable<SessionHistoryResult["sessions"]>[number] {
   return {
     workspace_id: session.workspaceId,
-    title: redacted(session.title),
-    name: redacted(session.name),
+    title: session.title ?? undefined,
+    name: session.name ?? undefined,
     created: session.createdAt ?? undefined,
     last_active: isoOf(session.lastTs),
     archived: session.archivedAt != null,
@@ -155,9 +154,7 @@ function sessionRow(
     parts: session.partCount,
     human_parts: session.humanCount,
     first_ask:
-      session.firstAsk == null
-        ? undefined
-        : redactSecretLike(clipWithMarker(session.firstAsk, FIRST_ASK_CHARS)),
+      session.firstAsk == null ? undefined : clipWithMarker(session.firstAsk, FIRST_ASK_CHARS),
   };
 }
 
@@ -209,14 +206,14 @@ async function listSessions(
 function hitRow(hit: SearchHit): NonNullable<SessionHistoryResult["hits"]>[number] {
   return {
     workspace_id: hit.workspaceId,
-    title: redacted(hit.title),
+    title: hit.title ?? undefined,
     item_id: String(hit.seq),
     part: hit.part,
     ts: isoOf(hit.ts),
     role: hit.role,
     kind: hit.kind,
     tool: hit.toolName ?? undefined,
-    snippet: redactSecretLike(hit.snippet),
+    snippet: hit.snippet,
   };
 }
 
@@ -267,7 +264,7 @@ function partRow(part: IndexedPartRow): NonNullable<SessionHistoryResult["parts"
     role: part.role,
     kind: part.kind,
     tool: part.toolName ?? undefined,
-    text: redactSecretLike(part.content),
+    text: part.content,
   };
 }
 

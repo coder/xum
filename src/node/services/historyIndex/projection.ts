@@ -6,6 +6,11 @@ import { isMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
 import { pluginHookContextTexts } from "@/common/utils/messages/pluginHookContext";
 import { isHiddenFromSessionHistory } from "@/common/utils/messages/contextWindows";
 import { pageToolText } from "@/common/utils/tools/pageToolText";
+import {
+  REDACTION_LOOKAHEAD_CHARS,
+  redactSecretLike,
+  redactWithinCap,
+} from "@/node/services/memorySecretRedaction";
 
 /**
  * How a persisted history row becomes text for an agent. session_history's own-workspace actions
@@ -111,6 +116,7 @@ export interface IndexedPart {
   human: boolean;
   kind: IndexedPartKind;
   toolName: string | null;
+  /** Redacted (redactSecretLike) here, once: no secret reaches the index file. */
   content: string;
 }
 
@@ -124,6 +130,19 @@ export function clipWithMarker(text: string, max: number): string {
   const page = pageToolText(text, 0, max);
   if (page.nextCharOffset == null) return text;
   return `${page.text}… [clipped ${text.length - page.nextCharOffset} chars]`;
+}
+
+/**
+ * `text` redacted, then cut to `max` with a visible marker. The redaction reads a lookahead past
+ * the cut, so a secret that crosses it is matched whole instead of kept as a readable prefix
+ * (redactWithinCap). Nothing redacts this output again: a second pass over redaction output can
+ * redact differently (#8126).
+ */
+function redactedClip(text: string, max: number): string {
+  if (text.length <= max) return redactSecretLike(text);
+  const window = text.slice(0, max + REDACTION_LOOKAHEAD_CHARS);
+  const redacted = redactWithinCap(window, max, { cut: window.length < text.length });
+  return `${pageToolText(redacted, 0, max).text}… [clipped ${text.length - max} chars]`;
 }
 
 /**
@@ -148,18 +167,28 @@ function scalarText(value: unknown): string {
     : "";
 }
 
-function toolCallText(record: Record<string, unknown>): string {
-  const name = typeof record.toolName === "string" ? record.toolName : "tool";
-  const input = clipWithMarker(toSearchText(record.input), INDEX_TOOL_INPUT_MAX_CHARS);
+const toolNameOf = (record: Record<string, unknown>): string =>
+  typeof record.toolName === "string" ? record.toolName : "tool";
+
+/** A call's output and its nested calls, unredacted and whole; toolCallText cuts it once. */
+function rawOutputText(record: Record<string, unknown>): string {
   const nested = Array.isArray(record.nestedCalls) ? record.nestedCalls : [];
-  const outputs = [
+  return [
     toSearchText(record.output),
-    ...nested.map((call) =>
-      isPlainObject(call) ? `[nested ${toolCallText(call)}]` : toSearchText(call)
-    ),
-  ].filter((text) => text.length > 0);
-  const output = clipWithMarker(outputs.join("\n"), INDEX_TOOL_OUTPUT_MAX_CHARS);
-  return output.length > 0 ? `[${name}] ${input} => ${output}` : `[${name}] ${input}`;
+    ...nested.map((call) => {
+      if (!isPlainObject(call)) return toSearchText(call);
+      return `[nested ${toolNameOf(call)}] ${toSearchText(call.input)} => ${rawOutputText(call)}`;
+    }),
+  ]
+    .filter((text) => text.length > 0)
+    .join("\n");
+}
+
+function toolCallText(record: Record<string, unknown>): string {
+  const input = redactedClip(toSearchText(record.input), INDEX_TOOL_INPUT_MAX_CHARS);
+  const output = redactedClip(rawOutputText(record), INDEX_TOOL_OUTPUT_MAX_CHARS);
+  const head = `[${toolNameOf(record)}] ${input}`;
+  return output.length > 0 ? `${head} => ${output}` : head;
 }
 
 /**
@@ -230,7 +259,7 @@ function textEntry(part: MuxTextPart, index: number, row: RowContext): IndexedPa
     human: row.human,
     kind: row.textKind,
     toolName: null,
-    content: part.text,
+    content: redactSecretLike(part.text),
   };
 }
 
@@ -264,7 +293,7 @@ function partEntry(
 }
 
 /**
- * The index entries of one history row: text parts verbatim, tool calls as
+ * The index entries of one history row, redacted: text parts whole, tool calls as
  * `[toolName] <input> => <output>` with each side clipped, prompt-hook context after the parts.
  * Reasoning, media, session_history's own results and rows session_history hides yield nothing.
  * A row without a historySequence has no item ID, so it yields nothing either.
@@ -282,7 +311,7 @@ export function projectMessageParts(message: MuxMessage): IndexedPart[] {
       human: false,
       kind: "text",
       toolName: null,
-      content,
+      content: redactSecretLike(content),
     })
   );
   return [...entries, ...hookContext];
