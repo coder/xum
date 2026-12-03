@@ -112,31 +112,42 @@ export type SourceResolution = { ok: true; sources: MemorySource[] } | { ok: fal
 const quoted = (raw: string): string =>
   JSON.stringify(raw.length > QUOTE_MAX_CHARS ? `${raw.slice(0, QUOTE_MAX_CHARS)}…` : raw);
 
+interface SourceCaller {
+  workspaceId: string | undefined;
+  readableWorkspaceIds: () => ReadonlySet<string> | null;
+}
+
+/** One `sources` entry as a citation, `self:<n>` naming `selfId`; null when malformed. */
+function parseSourceEntry(entry: string, selfId: string | undefined): MemorySource | null {
+  const trimmed = entry.trim();
+  const self = selfId !== undefined && selfId !== "" && trimmed.startsWith(`${SELF_PREFIX}:`);
+  return parseMemorySource(self ? `${selfId}${trimmed.slice(SELF_PREFIX.length)}` : trimmed);
+}
+
+/** The first citation of another workspace that the caller may not read. */
+function firstUnreadable(
+  sources: readonly MemorySource[],
+  caller: SourceCaller
+): MemorySource | undefined {
+  const foreign = sources.filter((source) => source.workspaceId !== caller.workspaceId);
+  if (foreign.length === 0) return undefined;
+  const readable = caller.readableWorkspaceIds();
+  return foreign.find((source) => readable?.has(source.workspaceId) !== true);
+}
+
 /**
  * The memory tool's `sources` input as citations, or the error the caller returns. `self:<n>`
  * names the caller's own transcript; any other workspace must be one the caller may read
  * (`readableWorkspaceIds`, asked only when one is cited; null when the caller has no project
  * history). Format and count are checked first, so a bad entry never reaches the scope lookup.
  */
-export function resolveSourceInput(
-  raw: readonly string[],
-  caller: {
-    workspaceId: string | undefined;
-    readableWorkspaceIds: () => ReadonlySet<string> | null;
-  }
-): SourceResolution {
+export function resolveSourceInput(raw: readonly string[], caller: SourceCaller): SourceResolution {
   if (raw.length > MEMORY_SOURCES_MAX_PER_FILE) {
     return { ok: false, error: `sources takes at most ${MEMORY_SOURCES_MAX_PER_FILE} entries.` };
   }
   const sources: MemorySource[] = [];
   for (const entry of raw) {
-    const trimmed = entry.trim();
-    const self = trimmed.startsWith(`${SELF_PREFIX}:`);
-    const source = parseMemorySource(
-      self && caller.workspaceId
-        ? `${caller.workspaceId}${trimmed.slice(SELF_PREFIX.length)}`
-        : trimmed
-    );
+    const source = parseSourceEntry(entry, caller.workspaceId);
     if (source == null) {
       return {
         ok: false,
@@ -145,10 +156,7 @@ export function resolveSourceInput(
     }
     sources.push(source);
   }
-  const foreign = sources.filter((source) => source.workspaceId !== caller.workspaceId);
-  if (foreign.length === 0) return { ok: true, sources };
-  const readable = caller.readableWorkspaceIds();
-  const outside = foreign.find((source) => readable?.has(source.workspaceId) !== true);
+  const outside = firstUnreadable(sources, caller);
   if (outside !== undefined) {
     return {
       ok: false,
