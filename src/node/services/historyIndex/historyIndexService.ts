@@ -149,7 +149,9 @@ export class HistoryIndexService {
         indexed = coverage.indexed;
       }
     } catch (error) {
-      log.warn("[HistoryIndex] Background backfill stopped", { error: getErrorMessage(error) });
+      // dispose() fails the slice it cut off; that is the quit, not a fault.
+      if (!this.disposed)
+        log.warn("[HistoryIndex] Background backfill stopped", { error: getErrorMessage(error) });
     }
   }
 
@@ -163,7 +165,8 @@ export class HistoryIndexService {
         await this.dispatch("catchUp", { scope, budgetMs: HISTORY_INDEX_BACKGROUND_SLICE_MS });
       }
     } catch (error) {
-      log.warn("[HistoryIndex] Background catch-up failed", { error: getErrorMessage(error) });
+      if (!this.disposed)
+        log.warn("[HistoryIndex] Background catch-up failed", { error: getErrorMessage(error) });
     }
   }
 
