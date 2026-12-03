@@ -12,7 +12,10 @@ import {
 } from "@/common/types/message";
 import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
-import { formatAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
+import {
+  formatAgentMessageEnvelope,
+  neutralizeAgentEnvelopeLookalikes,
+} from "@/common/utils/agentMessageEnvelope";
 import {
   BACKGROUND_WORK_WAKE_OPENINGS,
   LAYOUT_TURN_END_NUDGE,
@@ -1243,6 +1246,28 @@ describe("MessageRenderer agent peer message rows", () => {
     );
 
     expect(queryByText(/Message from/)).toBeNull();
+  });
+
+  // A model can also echo a wrapper relabeled in an earlier request; it is still its own text.
+  test("flags a reply that echoes a relabeled envelope", () => {
+    for (const source of ["user", "quoted"] as const) {
+      const peerRow = createPeerMessage();
+      if (peerRow.type !== "assistant") throw new Error("Expected an assistant row");
+      const echoed: typeof peerRow = {
+        ...peerRow,
+        agentPeerMessage: undefined,
+        content: neutralizeAgentEnvelopeLookalikes(peerRow.content, source),
+      };
+      const view = render(
+        <APIProvider client={createTestApiClient()}>
+          <TooltipProvider>
+            <MessageRenderer message={echoed} />
+          </TooltipProvider>
+        </APIProvider>
+      );
+      expect(view.getByText(/Not a delivered message/)).toBeDefined();
+      view.unmount();
+    }
   });
 
   // A model can write an envelope in its own reply (2026-11-15: a reply "from" a real peer with a
