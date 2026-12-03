@@ -20,7 +20,7 @@ import { log } from "@/node/services/log";
 import { Config } from "@/node/config";
 import { MCPConfigService } from "@/node/services/mcpConfigService";
 import { McpOauthService } from "@/node/services/mcpOauthService";
-import { clientDocumentCandidate } from "@/common/constants/mcpOauthClientMetadata";
+import { clientDocumentCandidates } from "@/common/constants/mcpOauthClientMetadata";
 import type { ORPCContext } from "./context";
 import { orpcContextFromDoubles, type OrpcContextDoubles } from "./orpcContextDoubles.testHarness";
 import type { AppRouter } from "./router";
@@ -1873,9 +1873,10 @@ describe("createOrpcServer", () => {
         });
         await service.startServerFlowForApi({ serverName: "server" }, headers);
         const redirectUri = startServerFlow.mock.calls[0]?.[0].redirectUri ?? "";
-        expect(clientDocumentCandidate(redirectUri)).toEqual({
+        expect(clientDocumentCandidates(redirectUri)[0]).toEqual({
           kind: "self-hosted",
           url: document.client_id,
+          redirectUri,
           origin: new URL(document.client_id).origin,
         });
         expect(document.redirect_uris).toEqual([redirectUri]);

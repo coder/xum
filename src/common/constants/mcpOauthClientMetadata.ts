@@ -5,7 +5,7 @@
  * a document's URL as `client_id` and fetches the document instead of asking Xum to
  * register a client (DCR). Some servers support only CIMD. The docs site serves the documents
  * in XUM_HOSTED_CLIENT_METADATA_DOCUMENTS under docs/oauth/, each equal to its constant here.
- * A remote Xum server serves its own document (clientDocumentCandidate).
+ * A remote Xum server serves its own document (clientDocumentCandidates).
  *
  * The URL is the docs site's final host: mux.coder.com and xum.coder.com redirect to it,
  * and an authorization server refuses a document behind a redirect.
@@ -121,10 +121,15 @@ export function clientMetadataDocumentAllows(redirectUri: string): boolean {
   );
 }
 
-/** The document a sign-in can offer as its client_id, before the server has accepted it. */
+/**
+ * A document a sign-in can offer as its client_id, before the server has accepted it, and the
+ * redirect URI that the sign-in then sends.
+ */
 export type ClientDocumentCandidate =
-  | { kind: "shared"; url: string }
-  | { kind: "self-hosted"; url: string; origin: string };
+  | { kind: "shared"; url: string; redirectUri: string }
+  | { kind: "self-hosted"; url: string; redirectUri: string; origin: string }
+  // `origin` is the Xum server's, which the relay state names (relayState).
+  | { kind: "relay"; url: string; redirectUri: string; origin: string };
 
 /**
  * The origin of a server-mode callback on a remote https origin: the Xum server there can
@@ -141,18 +146,33 @@ function selfHostedOrigin(redirectUri: string): string | undefined {
 }
 
 /**
- * The client ID metadata document a sign-in with this redirect URI can use: Xum's shared
- * document when it lists the redirect (the desktop loopback flow, local server mode), else
- * the document a remote Xum server serves for its https origin. Any other redirect (http on
- * a remote host) has none and registers a client (DCR).
+ * The client ID metadata documents a sign-in whose callback is `callbackUri` can offer, the
+ * preferred first (chooseFlowClient tries them in this order). Xum's shared document, when it
+ * lists the callback (the desktop loopback flow, local server mode). On a remote https origin,
+ * the document the Xum server there serves, and then the relay client's through the relay page,
+ * which works when no authorization server can reach that Xum server (behind a login, or on a
+ * private network). Any other callback (http on a remote host) has none and registers a client.
  */
-export function clientDocumentCandidate(redirectUri: string): ClientDocumentCandidate | undefined {
-  if (clientMetadataDocumentAllows(redirectUri)) {
-    return { kind: "shared", url: XUM_MCP_OAUTH_CLIENT_ID };
+export function clientDocumentCandidates(callbackUri: string): ClientDocumentCandidate[] {
+  if (clientMetadataDocumentAllows(callbackUri)) {
+    return [{ kind: "shared", url: XUM_MCP_OAUTH_CLIENT_ID, redirectUri: callbackUri }];
   }
-  const origin = selfHostedOrigin(redirectUri);
-  if (origin === undefined) return undefined;
-  return { kind: "self-hosted", url: `${origin}${SELF_HOSTED_CLIENT_METADATA_PATH}`, origin };
+  const origin = selfHostedOrigin(callbackUri);
+  if (origin === undefined) return [];
+  return [
+    {
+      kind: "self-hosted",
+      url: `${origin}${SELF_HOSTED_CLIENT_METADATA_PATH}`,
+      redirectUri: callbackUri,
+      origin,
+    },
+    {
+      kind: "relay",
+      url: XUM_MCP_OAUTH_RELAY_CLIENT_ID,
+      redirectUri: XUM_MCP_OAUTH_RELAY_URL,
+      origin,
+    },
+  ];
 }
 
 /**
@@ -163,9 +183,8 @@ export function clientDocumentCandidate(redirectUri: string): ClientDocumentCand
 export function selfHostedClientMetadataDocument(
   origin: string
 ): ClientMetadataDocument | undefined {
-  const redirectUri = `${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}`;
-  const candidate = clientDocumentCandidate(redirectUri);
-  return candidate?.kind === "self-hosted"
-    ? clientMetadataDocument(candidate.url, "Xum", [redirectUri])
-    : undefined;
+  const candidate = clientDocumentCandidates(`${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}`).find(
+    (offered) => offered.kind === "self-hosted"
+  );
+  return candidate && clientMetadataDocument(candidate.url, "Xum", [candidate.redirectUri]);
 }

@@ -20,11 +20,15 @@ import {
 import { Ok } from "@/common/types/result";
 import {
   SELF_HOSTED_CLIENT_METADATA_PATH,
+  XUM_HOSTED_CLIENT_METADATA_DOCUMENTS,
   XUM_MCP_OAUTH_CLIENT_ID,
-  XUM_MCP_OAUTH_CLIENT_METADATA,
+  XUM_MCP_OAUTH_RELAY_CLIENT_ID,
+  XUM_MCP_OAUTH_RELAY_URL,
   redirectUriMatches,
   selfHostedClientMetadataDocument,
 } from "@/common/constants/mcpOauthClientMetadata";
+// The relay page's own code (https://xum.cdr.dev/oauth/relay), as the docs site runs it.
+import { relayTarget } from "../../../docs/snippets/oauth-relay.jsx";
 import superblinkMetadata from "./__fixtures__/superblinkAuthorizationServerMetadata.json";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import type { Result } from "@/common/types/result";
@@ -2528,13 +2532,13 @@ describe("McpOauthService OAuth flows", () => {
   /** How the fake authorization server fetches a client ID metadata document. */
   type FetchClientDocument = (url: string) => Promise<{ status: number; body?: unknown }>;
 
-  /** The shared document as the docs site serves it once deployed. Others 404. */
-  const fetchHostedDocument: FetchClientDocument = (url) =>
-    Promise.resolve(
-      url === XUM_MCP_OAUTH_CLIENT_ID
-        ? { status: 200, body: XUM_MCP_OAUTH_CLIENT_METADATA }
-        : { status: 404 }
+  /** The documents the docs site serves once deployed (the shared one, the relay's). Others 404. */
+  const fetchHostedDocument: FetchClientDocument = (url) => {
+    const hosted = XUM_HOSTED_CLIENT_METADATA_DOCUMENTS.find(
+      (document) => document.client_id === url
     );
+    return Promise.resolve(hosted ? { status: 200, body: hosted } : { status: 404 });
+  };
 
   /** Every document 404s, as the shared URL does before the docs site deploys it. */
   const refuseAllDocuments: FetchClientDocument = () => Promise.resolve({ status: 404 });
@@ -2914,13 +2918,27 @@ describe("McpOauthService OAuth flows", () => {
       return start.data;
     }
 
+    /** Each probe's client ID, redirect URI and the status the server answered it with. */
+    function probes(authorizeRequests: CimdFixture["authorizeRequests"]) {
+      return authorizeRequests.map((request) => [
+        request.params.get("client_id"),
+        request.params.get("redirect_uri"),
+        request.status,
+      ]);
+    }
+
     test("signs in as the document this Xum server serves when the server fetched it", async () => {
       await withCimdAuthServer(
         { fetchDocument: fetchFromXumServer(service) },
         async ({ serverUrl, paths, tokenRequests, authorizeRequests, documentFetches }) => {
           const start = await startRemoteFlow(serverUrl);
-          expect(new URL(start.authorizeUrl).searchParams.get("client_id")).toBe(documentUrl);
-          expect(authorizeRequests.map((request) => request.status)).toEqual([303]);
+          const opened = new URL(start.authorizeUrl).searchParams;
+          expect(opened.get("client_id")).toBe(documentUrl);
+          // This server's own callback and state: the relay page is not involved.
+          expect(opened.get("redirect_uri")).toBe(redirectUri);
+          expect(opened.get("state")).toBe(start.flowId);
+          // The relay is not probed once this server's document is proven.
+          expect(probes(authorizeRequests)).toEqual([[documentUrl, redirectUri, 303]]);
           expect(documentFetches).toEqual([
             {
               url: documentUrl,
@@ -2969,17 +2987,130 @@ describe("McpOauthService OAuth flows", () => {
         },
         400,
       ],
-    ])("registers a client when the server %s", async (_name, fetchDocumentFrom, probeStatus) => {
+    ])(
+      "registers a client when the server %s and refuses the relay",
+      async (_name, fetchDocumentFrom, probeStatus) => {
+        await withCimdAuthServer(
+          { fetchDocument: fetchDocumentFrom(service) },
+          async ({ serverUrl, paths, authorizeRequests }) => {
+            const start = await startRemoteFlow(serverUrl);
+            const opened = new URL(start.authorizeUrl).searchParams;
+            expect(opened.get("client_id")).toBe("dcr-client-id");
+            expect(opened.get("redirect_uri")).toBe(redirectUri);
+            expect(opened.get("state")).toBe(start.flowId);
+            // This server's document, then the shared one through the relay page.
+            expect(probes(authorizeRequests)).toEqual([
+              [documentUrl, redirectUri, probeStatus],
+              [XUM_MCP_OAUTH_RELAY_CLIENT_ID, XUM_MCP_OAUTH_RELAY_URL, 400],
+            ]);
+            expect(registrations(paths)).toBe(1);
+          }
+        );
+      }
+    );
+
+    /**
+     * The browser's way back through the relay page: the authorization server redirects to the
+     * relay with `params`, the user continues, and this server's callback route handles the
+     * query it gets (src/node/orpc/server.ts).
+     */
+    async function continueThroughRelay(params: Record<string, string>) {
+      const relay = new URL(XUM_MCP_OAUTH_RELAY_URL);
+      for (const [name, value] of Object.entries(params)) relay.searchParams.set(name, value);
+      const target = relayTarget(relay.href);
+      if (target === null) throw new Error("The relay page offered no link");
+      expect(target.origin).toBe(xumOrigin);
+      const callback = new URL(target.continueUrl);
+      expect(`${callback.origin}${callback.pathname}`).toBe(redirectUri);
+      return service.handleServerCallbackAndExchange({
+        state: callback.searchParams.get("state"),
+        code: callback.searchParams.get("code"),
+        iss: callback.searchParams.get("iss"),
+        error: callback.searchParams.get("error"),
+      });
+    }
+
+    // <flow ID>.<base64url(origin)>: the relay page reads this server's origin from it.
+    const relayStateOf = (flowId: string, origin = xumOrigin) =>
+      `${flowId}.${Buffer.from(origin).toString("base64url")}`;
+
+    // A Xum server behind a login (a Coder workspace app) or on a private network (#8220).
+    test("signs in through the relay page when the server cannot fetch this Xum server's document", async () => {
       await withCimdAuthServer(
-        { fetchDocument: fetchDocumentFrom(service) },
-        async ({ serverUrl, paths, authorizeRequests }) => {
+        {},
+        async ({ serverUrl, paths, tokenRequests, authorizeRequests }) => {
           const start = await startRemoteFlow(serverUrl);
-          expect(new URL(start.authorizeUrl).searchParams.get("client_id")).toBe("dcr-client-id");
-          expect(authorizeRequests.map((request) => request.status)).toEqual([probeStatus]);
-          expect(authorizeRequests[0].params.get("client_id")).toBe(documentUrl);
-          expect(registrations(paths)).toBe(1);
+          expect(start.redirectUri).toBe(XUM_MCP_OAUTH_RELAY_URL);
+          const opened = new URL(start.authorizeUrl).searchParams;
+          expect(opened.get("client_id")).toBe(XUM_MCP_OAUTH_RELAY_CLIENT_ID);
+          expect(opened.get("redirect_uri")).toBe(XUM_MCP_OAUTH_RELAY_URL);
+          expect(opened.get("state")).toBe(relayStateOf(start.flowId));
+          expect(probes(authorizeRequests)).toEqual([
+            [documentUrl, redirectUri, 400],
+            [XUM_MCP_OAUTH_RELAY_CLIENT_ID, XUM_MCP_OAUTH_RELAY_URL, 303],
+          ]);
+          expect(registrations(paths)).toBe(0);
+
+          const signedIn = await continueThroughRelay({
+            code: "the-code",
+            state: opened.get("state") ?? "",
+            iss: new URL(serverUrl).origin,
+          });
+          expect(signedIn).toEqual({ success: true, data: undefined });
+          // The code exchange repeats the authorization request's redirect URI.
+          expect(
+            tokenRequests.map((request) => [
+              request.params.get("client_id"),
+              request.params.get("redirect_uri"),
+            ])
+          ).toEqual([[XUM_MCP_OAUTH_RELAY_CLIENT_ID, XUM_MCP_OAUTH_RELAY_URL]]);
+          const store = JSON.parse(
+            await fs.readFile(getStoreFilePath(xumHome), "utf-8")
+          ) as StoreSnapshot;
+          expect(
+            Object.values(store.entries).map((entry) => [
+              entry.clientInformation?.client_id,
+              entry.tokens?.access_token,
+            ])
+          ).toEqual([[XUM_MCP_OAUTH_RELAY_CLIENT_ID, "at-1"]]);
         }
       );
+    });
+
+    test("a server that supports only metadata documents signs in through the relay page without probing it", async () => {
+      await withCimdAuthServer(
+        { overrides: { registration_endpoint: undefined } },
+        async ({ serverUrl, paths, authorizeRequests }) => {
+          const start = await startRemoteFlow(serverUrl);
+          const opened = new URL(start.authorizeUrl).searchParams;
+          expect(opened.get("client_id")).toBe(XUM_MCP_OAUTH_RELAY_CLIENT_ID);
+          expect(opened.get("redirect_uri")).toBe(XUM_MCP_OAUTH_RELAY_URL);
+          expect(opened.get("state")).toBe(relayStateOf(start.flowId));
+          // Only this server's document is probed: a proven one would save the relay's click.
+          expect(probes(authorizeRequests)).toEqual([[documentUrl, redirectUri, 400]]);
+          expect(registrations(paths)).toBe(0);
+        }
+      );
+    });
+
+    test("refuses a relayed callback whose state names another origin or no origin", async () => {
+      await withCimdAuthServer({}, async ({ serverUrl, tokenRequests }) => {
+        const start = await startRemoteFlow(serverUrl);
+        const callback = { code: "the-code", iss: new URL(serverUrl).origin, error: null };
+        for (const state of [relayStateOf(start.flowId, "https://evil.example"), start.flowId]) {
+          expect(await service.handleServerCallbackAndExchange({ ...callback, state })).toEqual({
+            success: false,
+            error: "Unknown OAuth state",
+          });
+        }
+        expect(tokenRequests).toEqual([]);
+        // The refused callbacks left the sign-in running.
+        const state = new URL(start.authorizeUrl).searchParams.get("state") ?? "";
+        expect(await continueThroughRelay({ code: "the-code", state, iss: callback.iss })).toEqual({
+          success: true,
+          data: undefined,
+        });
+      });
     });
   });
 
