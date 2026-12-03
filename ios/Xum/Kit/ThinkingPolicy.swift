@@ -56,6 +56,49 @@ enum ThinkingPolicy {
         openaiSupportsNativeMaxEffort(stripPrefixes(modelString))
     }
 
+    /// policy.ts hasExplicitThinkingPolicy over an already-resolved metadata model.
+    static func hasExplicitPolicy(_ modelId: String) -> Bool { explicitPolicy(modelId) != nil }
+
+    /// policy.ts getDefaultMinimumThinkingLevel over an already-resolved metadata model.
+    static func defaultMinimum(_ modelId: String) -> ThinkingLevel {
+        let policy = allowedLevels(for: modelId)
+        if policy.count == 2, policy[0] == .off { return .off }
+        if policy[0] == .off, matches("(?:^|\\.)claude-haiku-", in: stripPrefixes(modelId)) { return .off }
+        return hasExplicitPolicy(modelId) ? .medium : .off
+    }
+
+    /// policy.ts getAvailableThinkingLevels: the capability at or above `minimum`, else its
+    /// highest level.
+    static func available(_ modelId: String, minimum: ThinkingLevel?) -> [ThinkingLevel] {
+        let capability = allowedLevels(for: modelId)
+        guard let minimum else { return capability }
+        let filtered = capability.filter { index($0) >= index(minimum) }
+        if !filtered.isEmpty { return filtered }
+        return capability.max { index($0) < index($1) }.map { [$0] } ?? capability
+    }
+
+    /// thinking.ts getThinkingOptionLabel: xhigh and max read as "xhigh" only where the model
+    /// has a native xhigh effort distinct from max; otherwise both read as "max".
+    static func optionLabel(_ level: ThinkingLevel, model: String) -> String {
+        guard level == .xhigh || level == .max else { return level.label }
+        let bare = stripPrefixes(model)
+        let lower = model.trimmingCharacters(in: .whitespaces).lowercased()
+        let isOpenAI = lower.hasPrefix("openai:")
+            || lower.replacingOccurrences(of: "^[a-z0-9_-]+:\\s*", with: "", options: .regularExpression).hasPrefix("openai/")
+        let xhigh: Bool
+        if openaiSupportsNativeMaxEffort(bare) {
+            xhigh = level == .xhigh
+        } else if isOpenAI {
+            xhigh = true
+        } else {
+            xhigh = level == .xhigh && (anthropicSupportsNativeXhigh(bare)
+                || matches("^grok-4\\.[67](?:$|-)", in: bare)
+                || matches("^muse-wonder-\\d+(?:\\.\\d+)*$", in: bare)
+                || matches("^gemini-4-(?:neon|hydrogen)(?:$|-)", in: bare))
+        }
+        return xhigh ? ThinkingLevel.xhigh.label : ThinkingLevel.max.label
+    }
+
     private static func index(_ level: ThinkingLevel) -> Int {
         allLevels.firstIndex(of: level) ?? 0
     }

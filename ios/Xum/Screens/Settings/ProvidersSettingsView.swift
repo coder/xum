@@ -805,6 +805,7 @@ struct TypeSafeKeyView: View {
     }
 }
 
-private extension String {
+extension String {
+    /// The string without surrounding whitespace and newlines.
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
