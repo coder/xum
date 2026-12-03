@@ -69,6 +69,47 @@ describe("SessionHistoryToolCall", () => {
     expect(view.getByText("3 windows")).toBeTruthy();
   });
 
+  test("project list_sessions rows show role, title over name, and the first ask", () => {
+    const session = { parts: 2, human_parts: 1 };
+    const view = renderWithProviders(
+      <SessionHistoryToolCall
+        args={{ action: "list_sessions", scope: "project" }}
+        status="completed"
+        defaultExpanded
+        result={{
+          success: true,
+          sessions: [
+            {
+              ...session,
+              workspace_id: "ws-a",
+              title: "Fix lock",
+              name: "lock-fix",
+              archived: true,
+            },
+            {
+              ...session,
+              workspace_id: "ws-b",
+              name: "probe",
+              agent_id: "explore",
+              archived: false,
+            },
+            { ...session, workspace_id: "ws-c", first_ask: "Where is X?", archived: false },
+          ],
+        }}
+      />
+    );
+    const rows = [...view.container.querySelectorAll(ITEM_ROW)].map((row) => row.textContent);
+    expect(rows).toHaveLength(3);
+    // An archived session reads as archived even when it was a sub-agent's.
+    expect(rows[0]).toContain("archived");
+    expect(rows[0]).toContain("Fix lock");
+    expect(rows[0]).not.toContain("lock-fix");
+    expect(rows[1]).toContain("explore");
+    expect(rows[1]).toContain("probe");
+    expect(rows[2]).toContain("chat");
+    expect(rows[2]).toContain("Where is X?");
+  });
+
   test("search highlights every case-insensitive literal occurrence, not regex matches", () => {
     const view = renderWithProviders(
       <SessionHistoryToolCall

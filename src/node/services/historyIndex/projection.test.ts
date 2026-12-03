@@ -73,6 +73,18 @@ describe("projectMessageParts", () => {
     expect(output.length).toBeLessThan(INDEX_TOOL_OUTPUT_MAX_CHARS + 100);
   });
 
+  test("indexes a tool output's numbers and booleans, not its functions", () => {
+    const [entry] = projectMessageParts(
+      createMuxMessage("a", "assistant", "", { historySequence: 1 }, [
+        toolPart("bash", { script: "ls" }, { exitCode: 42, ok: false, bytes: 7n, fn: () => 1 }),
+      ])
+    );
+    expect(entry.content).toContain("exitCode: 42");
+    expect(entry.content).toContain("ok: false");
+    expect(entry.content).toContain("bytes: 7");
+    expect(entry.content).not.toContain("=> 1");
+  });
+
   test("yields nothing for hidden rows and rows without an item ID", () => {
     expect(projectMessageParts(userRow("x", { synthetic: true }))).toEqual([]);
     expect(projectMessageParts(userRow("x", { contextBudgetRejected: true }))).toEqual([]);
