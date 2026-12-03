@@ -26,6 +26,10 @@ import type { Result } from "@/common/types/result";
 import { Err, Ok } from "@/common/types/result";
 import { roundToBase2 } from "@/common/telemetry/utils";
 import type { MCPServerOAuthConfig } from "@/common/types/mcp";
+import {
+  XUM_MCP_OAUTH_CLIENT_ID,
+  clientMetadataDocumentAllows,
+} from "@/common/constants/mcpOauthClientMetadata";
 import { readPluginClientSecret } from "@/node/services/agentPlugins/openaiMcpAuth";
 import type {
   MCPOAuthAuthStatus,
@@ -2196,6 +2200,12 @@ export class McpOauthService {
             undefined
         );
       },
+      // CIMD-only servers refuse DCR (#8183). The SDK keeps the spec's order: a plugin
+      // client first, then this document when the server supports it, then DCR. Only a
+      // redirect the document lists may use it, so a remote server-mode origin keeps DCR.
+      ...(clientMetadataDocumentAllows(flow.redirectUri)
+        ? { clientMetadataUrl: XUM_MCP_OAUTH_CLIENT_ID }
+        : {}),
       ...(flow.plugin?.config.resource !== undefined
         ? { validateResourceURL: pluginResourceValidator(flow.plugin.config.resource) }
         : {}),
