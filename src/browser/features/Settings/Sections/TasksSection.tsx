@@ -466,6 +466,24 @@ function inheritedSubagentSpeed(
   return undefined;
 }
 
+/**
+ * The picker's Fast props for a card: none without a speed control. A card shows its own value,
+ * else what its bases give it, never the provider's default speed: unset reads as off, so
+ * turning Fast off returns the card to inherit.
+ */
+function fastModeSelectorProps(speed: SubagentSpeedControlProps | undefined): {
+  allowFastMode: boolean;
+  serviceTier: ServiceTier;
+  onServiceTierChange?: (tier: ServiceTier) => void;
+} {
+  if (speed == null) return { allowFastMode: false, serviceTier: "default" };
+  return {
+    allowFastMode: true,
+    serviceTier: speed.value ?? speed.inheritedValue ?? "default",
+    onServiceTierChange: speed.onChange,
+  };
+}
+
 /** A card's Fast control over the speed stored on `target` (its entry or delegated profile). */
 function speedControlOf(
   target: { serviceTier?: ServiceTier } | undefined,
@@ -608,11 +626,7 @@ function ReasoningDefaultsControl(props: AiDefaultsControlsProps & { inheritLabe
           reasoningModeInherited={props.reasoningModeInherited}
           onReasoningModeChange={props.onReasoningModeChange}
           allowReasoningModes={props.allowReasoningModes}
-          allowFastMode={props.speed != null}
-          // The card shows only its own value, never the provider's default speed: unset
-          // reads as off, so turning Fast off always returns the card to inherit.
-          serviceTier={props.speed?.value ?? props.speed?.inheritedValue ?? "default"}
-          onServiceTierChange={props.speed?.onChange}
+          {...fastModeSelectorProps(props.speed)}
           variant="box"
           inheritOption={{
             label: props.inheritLabel,
