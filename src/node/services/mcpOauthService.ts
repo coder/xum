@@ -288,6 +288,20 @@ function pluginClient(
   };
 }
 
+/**
+ * Xum's client ID metadata document as an interactive flow's clientMetadataUrl, when the
+ * document lists the flow's redirect URI. CIMD-only servers refuse DCR (#8183). The SDK keeps
+ * the spec's order: a plugin client first, then the document when the server supports it,
+ * then DCR. A remote server-mode origin is not listed, so it keeps DCR.
+ */
+function clientMetadataUrlFields(
+  redirectUri: string
+): Pick<OAuthClientProvider, "clientMetadataUrl"> {
+  return clientMetadataDocumentAllows(redirectUri)
+    ? { clientMetadataUrl: XUM_MCP_OAUTH_CLIENT_ID }
+    : {};
+}
+
 // Keyed by instance instead of a `#raw` field: Bun (through 1.4.3) emits a `#private` field
 // natively, and any class with one makes Bun's coverage read every line of this file as hit
 // (oven-sh/bun#41528). A WeakMap keeps the value off the object like the field did.
@@ -2200,12 +2214,8 @@ export class McpOauthService {
             undefined
         );
       },
-      // CIMD-only servers refuse DCR (#8183). The SDK keeps the spec's order: a plugin
-      // client first, then this document when the server supports it, then DCR. Only a
-      // redirect the document lists may use it, so a remote server-mode origin keeps DCR.
-      ...(clientMetadataDocumentAllows(flow.redirectUri)
-        ? { clientMetadataUrl: XUM_MCP_OAUTH_CLIENT_ID }
-        : {}),
+      // Xum's client ID metadata document, for CIMD-only servers (#8183).
+      ...clientMetadataUrlFields(flow.redirectUri),
       ...(flow.plugin?.config.resource !== undefined
         ? { validateResourceURL: pluginResourceValidator(flow.plugin.config.resource) }
         : {}),
