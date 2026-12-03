@@ -274,7 +274,7 @@ describe("TaskService reserved launch: exits, cancellations and refusals", () =>
           parentRuntimeConfig: { type: "local" },
           configProjectPath: projectPath,
           taskModelString: "openai:gpt-5.2",
-          canonicalModel: "openai:gpt-5.2",
+          childAiSettings: { model: "openai:gpt-5.2" },
           skipInitHook: true,
           ...(abortSignal != null ? { abortSignal } : {}),
         });
