@@ -2580,8 +2580,11 @@ describe("McpOauthService OAuth flows", () => {
     expect(added).toEqual({ success: true, data: undefined });
   }
 
-  test("a desktop sign-in to a CIMD server signs in and refreshes as Xum's metadata document, without DCR (#8183)", async () => {
-    await withCimdAuthServer({}, async ({ serverUrl, paths, tokenRequests }) => {
+  // A CIMD-only server: coder/faucet before it added DCR (the case in #8183).
+  const documentsOnly = { registration_endpoint: undefined };
+
+  test("a desktop sign-in to a CIMD-only server signs in and refreshes as Xum's metadata document (#8183)", async () => {
+    await withCimdAuthServer(documentsOnly, async ({ serverUrl, paths, tokenRequests }) => {
       await addCimdServer(serverUrl);
       const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
       if (!start.success) throw new Error(start.error);
@@ -2621,7 +2624,6 @@ describe("McpOauthService OAuth flows", () => {
       expect(tokenRequests[1].params.get("grant_type")).toBe("refresh_token");
       expect(tokenRequests[1].params.get("refresh_token")).toBe("rt-1");
       expect(tokenRequests[1].params.get("client_id")).toBe(XUM_MCP_OAUTH_CLIENT_ID);
-      // Registration is advertised but never used.
       expect(paths).not.toContain("/oauth/register");
     });
   });
@@ -2629,6 +2631,8 @@ describe("McpOauthService OAuth flows", () => {
   test.each([
     ["does not advertise", { client_id_metadata_document_supported: undefined }],
     ["refuses", { client_id_metadata_document_supported: false }],
+    // It could refuse the document in the browser, where Xum never hears of it.
+    ["offers DCR beside", {}],
   ] as const)(
     "a desktop sign-in to a server that %s client ID metadata documents registers a client (#8183)",
     async (_name, overrides) => {
@@ -2679,7 +2683,9 @@ describe("McpOauthService OAuth flows", () => {
   ] as const)(
     "a server-mode sign-in from %s on a CIMD server uses the right client (#8183)",
     async (_name, redirectUri, clientId) => {
-      await withCimdAuthServer({}, async ({ serverUrl, paths }) => {
+      // The remote origin has no document to offer, so its server must offer DCR.
+      const overrides = clientId === "dcr-client-id" ? {} : documentsOnly;
+      await withCimdAuthServer(overrides, async ({ serverUrl, paths }) => {
         await addCimdServer(serverUrl);
         const start = await service.startServerFlow({
           projectPath,
