@@ -68,6 +68,16 @@ export const MEMORY_INDEX_DESCRIPTION_MAX_CHARS = 200;
  */
 export const MEMORY_INDEX_DESCRIPTION_PREFIX_BYTES = 4 * 1024;
 
+/**
+ * Most transcript citations one memory file keeps in its frontmatter `sources:` line. A merge that
+ * goes past it keeps the newest ones (the last cited). 16 references of up to
+ * MEMORY_SOURCE_WORKSPACE_ID_MAX_CHARS each stay well inside the index's description prefix
+ * (MEMORY_INDEX_DESCRIPTION_PREFIX_BYTES), so the line can never push `description:` out of it.
+ */
+export const MEMORY_SOURCES_MAX_PER_FILE = 16;
+/** Longest workspace id a citation may name; real ids are 10 hex characters. */
+export const MEMORY_SOURCE_WORKSPACE_ID_MAX_CHARS = 128;
+
 /** Directory listing depth for `view` on a directory (per Anthropic memory-tool semantics). */
 export const MEMORY_VIEW_MAX_DEPTH = 2;
 
