@@ -135,6 +135,26 @@ describe("session_history scope project", () => {
     expect(found.hits).toEqual([]);
   });
 
+  test("a workspace removed from config leaves search, list_sessions and read", async () => {
+    expect(JSON.stringify(await call({ action: "list_sessions", scope: "project" }))).toContain(
+      '"past"'
+    );
+    const workspaces = projects.get("/repo")?.workspaces ?? [];
+    const removed = workspaces.splice(1, 1);
+    try {
+      const listed = await call({ action: "list_sessions", scope: "project" });
+      expect(listed.sessions?.map((session) => session.workspace_id)).toEqual(["caller"]);
+      const found = await call({ action: "search", scope: "project", query: "server.lock" });
+      expect(found.hits).toEqual([]);
+      expect(await call({ action: "read", scope: "project", workspace_id: "past" })).toMatchObject({
+        success: false,
+        error: "workspace_not_in_project",
+      });
+    } finally {
+      workspaces.splice(1, 0, ...removed);
+    }
+  });
+
   test("a part larger than the result budget is clipped and the read still advances", async () => {
     await append("past", createMuxMessage("p3", "assistant", "big ".repeat(20_000)));
     await append("past", createMuxMessage("p4", "assistant", "after the big part"));

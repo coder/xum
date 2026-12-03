@@ -204,6 +204,53 @@ describe("HistoryIndexStore catch-up", () => {
     expect(search(["ws"], "survives")).toHaveLength(1);
   });
 
+  test("a reset, later turns and a rotation keep the floor and index each row once", async () => {
+    await say("ws", "m1", "hidden pelican");
+    await append("ws", manualReset("reset"));
+    await say("ws", "m2", "visible heron");
+    catchUp("ws");
+    expect(
+      (
+        await fixture.historyService.appendManyToHistory("ws", [
+          createMuxMessage("summary", "assistant", "Summary heron", {
+            compactionBoundary: true,
+            compacted: "user",
+            compactionEpoch: 1,
+          }),
+          createMuxMessage("m3", "user", "post rotation ibis"),
+        ])
+      ).success
+    ).toBe(true);
+    catchUp("ws");
+    expect(search(["ws"], "pelican")).toEqual([]);
+    expect(search(["ws"], "heron")).toHaveLength(2);
+    expect(search(["ws"], "ibis")).toHaveLength(1);
+    const keysOf = () =>
+      readIndexedParts(store, {
+        workspaceId: "ws",
+        from: { seq: 0, part: 0 },
+        limit: 100,
+      }).parts.map((part) => `${part.seq}:${part.part}`);
+    const keys = keysOf();
+    expect(new Set(keys).size).toBe(keys.length);
+    // A rebuild from nothing gives the same rows as the incremental catch-ups did.
+    store.close();
+    await fs.promises.rm(dbPath);
+    store = HistoryIndexStore.open(dbPath);
+    catchUp("ws");
+    expect(keysOf()).toEqual(keys);
+  });
+
+  test("a database file that is not SQLite is replaced and rebuilt", async () => {
+    await say("ws", "m1", "survivor otter");
+    catchUp("ws");
+    store.close();
+    await fs.promises.writeFile(dbPath, "this is not sqlite".repeat(100));
+    store = HistoryIndexStore.open(dbPath);
+    catchUp("ws");
+    expect(search(["ws"], "otter")).toHaveLength(1);
+  });
+
   test("a deleted database file is rebuilt", async () => {
     await say("ws", "m1", "derived index row");
     catchUp("ws");
