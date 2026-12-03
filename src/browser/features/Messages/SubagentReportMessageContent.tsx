@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from "react";
-import { Bot, Braces, ChevronRight, CircleCheck, Radio } from "lucide-react";
+import { Bot, Braces, ChevronRight, CircleCheck, Radio, type LucideIcon } from "lucide-react";
 
 import { cn } from "@/common/lib/utils";
 import type { SubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
@@ -12,6 +12,24 @@ export function formatSubagentStructuredOutput(report: SubagentReportEnvelope): 
   if (report.structuredOutput === undefined) return undefined;
   if (typeof report.structuredOutput === "string") return report.structuredOutput;
   return JSON.stringify(report.structuredOutput, null, 2);
+}
+
+type SubagentReportDisplayStatus = "in_progress" | "late" | "completed";
+
+const REPORT_STATUS_DISPLAY: Record<
+  SubagentReportDisplayStatus,
+  { label: string; Icon: LucideIcon; className: string }
+> = {
+  in_progress: { label: "In progress", Icon: Radio, className: "text-backgrounded" },
+  late: { label: "Late", Icon: CircleCheck, className: "text-success-text" },
+  completed: { label: "Completed", Icon: CircleCheck, className: "text-success-text" },
+};
+
+// A late report (the child's own monitor woke it after its final report) must not read as the
+// reply the parent was waiting for.
+function subagentReportDisplayStatus(report: SubagentReportEnvelope): SubagentReportDisplayStatus {
+  if (report.status === "in_progress") return "in_progress";
+  return report.lateAfter != null ? "late" : "completed";
 }
 
 interface SubagentReportMessageContentProps {
@@ -29,9 +47,8 @@ export function SubagentReportMessageContent(
   const [reportExpanded, setReportExpanded] = useState(false);
   const [structuredOutputExpanded, setStructuredOutputExpanded] = useState(false);
   const structuredOutputJson = formatSubagentStructuredOutput(props.report);
-  const isInProgress = props.report.status === "in_progress";
-  const StatusIcon = isInProgress ? Radio : CircleCheck;
-  const statusLabel = isInProgress ? "In progress" : "Completed";
+  const status = REPORT_STATUS_DISPLAY[subagentReportDisplayStatus(props.report)];
+  const StatusIcon = status.Icon;
 
   return (
     <div className="min-w-0">
@@ -70,14 +87,9 @@ export function SubagentReportMessageContent(
               </>
             )}
             <span aria-hidden="true">·</span>
-            <span
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1",
-                isInProgress ? "text-backgrounded" : "text-success-text"
-              )}
-            >
+            <span className={cn("inline-flex shrink-0 items-center gap-1", status.className)}>
               <StatusIcon aria-hidden="true" className="size-3" />
-              {statusLabel}
+              {status.label}
             </span>
           </div>
         </div>

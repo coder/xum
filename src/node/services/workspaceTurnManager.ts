@@ -232,6 +232,48 @@ function sameExecutionMirror(a: ExecutionMirror, b: ExecutionMirror): boolean {
   return a.taskExecutionId === b.taskExecutionId && a.taskExecutionStatus === b.taskExecutionStatus;
 }
 
+/** How a new handle's owner is told about the turn, from its create args. */
+function workspaceTurnOwnerAttentionFields(
+  args: Pick<WorkspaceTurnCreateArgs, "attentionPolicy" | "lateAfter">,
+  validationFailed: boolean
+): Pick<WorkspaceTurnTaskHandleRecord, "attentionPolicy" | "lateAfter"> {
+  return {
+    // A synchronous validation failure returns the error directly to the caller, so never
+    // persist notify_on_terminal for it: settleWorkspaceTurn derives the terminal wake from the
+    // PERSISTED record's attentionPolicy, which would enqueue a duplicate notification on top of
+    // the synchronous Err.
+    ...(args.attentionPolicy != null && !validationFailed
+      ? { attentionPolicy: args.attentionPolicy }
+      : {}),
+    ...(args.lateAfter != null ? { lateAfter: args.lateAfter } : {}),
+  };
+}
+
+/** The direct parent's report row for a completed sub-agent continuation. */
+function formatCompletedContinuationReport(
+  record: WorkspaceTurnTaskHandleRecord,
+  child: WorkspaceConfigEntry,
+  agentType: string,
+  deliveryVersion: string
+): string {
+  return formatSubagentReportUserMessage({
+    executionVersion: deliveryVersion,
+    executionId: record.handleId,
+    childWorkspaceId: record.workspaceId,
+    agentType,
+    title:
+      coerceNonEmptyString(child.title) ??
+      coerceNonEmptyString(child.name) ??
+      record.title ??
+      "Subagent report",
+    reportMarkdown: record.reportMarkdown ?? "Workspace turn completed without final text output.",
+    status: "completed",
+    ...(record.lateAfter != null ? { lateAfter: record.lateAfter } : {}),
+    ...(record.modelString != null ? { model: record.modelString } : {}),
+    ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
+  });
+}
+
 function parseTerminalSubagentExecutionVersion(content: string): string | null {
   const report = parseSubagentReportEnvelope(content);
   if (report?.executionVersion != null) return report.executionVersion;
@@ -413,6 +455,11 @@ export interface WorkspaceTurnCreateArgs {
    * fold the prompt into a follow-up dispatched later without these ids.
    */
   sendIdentities?: SendIdentity[];
+  /**
+   * Internal-only: a reported sub-agent's own background monitor started this turn. Persisted as
+   * the handle's lateAfter, so the turn's report reaches the parent marked late.
+   */
+  lateAfter?: string;
 }
 
 export interface WorkspaceTurnCreateResult {
@@ -436,6 +483,7 @@ export interface WorkspaceTurnWaitResult {
   title?: string;
   messageId?: string;
   finalMessageRef?: WorkspaceTurnFinalMessageRef;
+  lateAfter?: string;
 }
 
 type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
@@ -2100,13 +2148,7 @@ export class WorkspaceTurnManager {
       prompt,
       modelString: model,
       ...(thinkingLevel != null ? { thinkingLevel } : {}),
-      // Synchronous validation failure below returns the error directly to the caller, so
-      // never persist notify_on_terminal for it: settleWorkspaceTurn derives the terminal
-      // wake from the PERSISTED record's attentionPolicy, which would enqueue a duplicate
-      // notification on top of the synchronous Err.
-      ...(args.attentionPolicy != null && agentValidationError == null
-        ? { attentionPolicy: args.attentionPolicy }
-        : {}),
+      ...workspaceTurnOwnerAttentionFields(args, agentValidationError != null),
     };
     // Serialize handle persistence with owned-workspace lifecycle mutations: archive holds the
     // same per-workspace locks for its active-turn check + archive call, so either this handle
@@ -2618,6 +2660,7 @@ export class WorkspaceTurnManager {
       title: record.title,
       messageId: record.messageId,
       finalMessageRef: record.finalMessageRef,
+      ...(record.lateAfter != null ? { lateAfter: record.lateAfter } : {}),
     };
   }
 
@@ -2953,24 +2996,12 @@ export class WorkspaceTurnManager {
     const agentType = coerceNonEmptyString(childEntry.workspace.agentType) ?? "agent";
     const content =
       record.status === "completed"
-        ? formatSubagentReportUserMessage({
-            executionVersion: deliveryVersion,
-            executionId: record.handleId,
-            childWorkspaceId: record.workspaceId,
+        ? formatCompletedContinuationReport(
+            record,
+            childEntry.workspace,
             agentType,
-            title:
-              coerceNonEmptyString(childEntry.workspace.title) ??
-              coerceNonEmptyString(childEntry.workspace.name) ??
-              record.title ??
-              "Subagent report",
-            reportMarkdown:
-              record.reportMarkdown ?? "Workspace turn completed without final text output.",
-            status: "completed",
-            ...(record.modelString != null ? { model: record.modelString } : {}),
-            ...(childEntry.workspace.taskThinkingLevel != null
-              ? { thinkingLevel: childEntry.workspace.taskThinkingLevel }
-              : {}),
-          })
+            deliveryVersion
+          )
         : formatSubagentFailureUserMessage({
             childWorkspaceId: record.workspaceId,
             agentType,

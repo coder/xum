@@ -467,6 +467,31 @@ The responsive presentation is ready.
     expect(getByText(/"mobileVerified": true/)).toBeDefined();
   });
 
+  test("labels a late report Late and keeps its model-facing note out of the card", () => {
+    const message = createReportMessage(
+      formatSubagentReportEnvelope({
+        taskId: "task-late",
+        agentType: "explore",
+        status: "completed",
+        title: "Deploy log matched",
+        reportMarkdown: "Build 42 finished.",
+        lateAfter: "2026-12-03T11:19:26.677Z",
+      })
+    );
+
+    const { getByRole, getByText, queryByText } = render(
+      <TooltipProvider>
+        <MessageRenderer message={message} />
+      </TooltipProvider>
+    );
+
+    expect(getByText("Late")).toBeDefined();
+    expect(queryByText("Completed")).toBeNull();
+    fireEvent.click(getByRole("button", { name: "Show subagent report details" }));
+    expect(getByText("Build 42 finished.")).toBeDefined();
+    expect(queryByText(/Late report:/)).toBeNull();
+  });
+
   test("keeps malformed and user-authored lookalikes on the ordinary message path", () => {
     const malformed = createReportMessage(`<mux_subagent_report>
 <task_id>task-malformed</task_id>

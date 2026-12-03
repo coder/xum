@@ -89,6 +89,12 @@ export interface WorkspaceTurnTaskHandleRecord {
    */
   attentionPolicy?: BackgroundWorkAttentionPolicy;
   /**
+   * Set only on a sub-agent continuation its own background monitor started after its final
+   * report: that report's ISO time (the child's first reportedAt). The turn's report reaches the
+   * parent marked late (SubagentReportEnvelope.lateAfter).
+   */
+  lateAfter?: string;
+  /**
    * ISO timestamp set only after a terminal `notify_on_terminal` wake-up was
    * accepted/sent for this handle. Restart-safe one-shot dedupe: a present marker
    * prevents a duplicate wake-up during stale recovery or duplicate settlement.
@@ -130,6 +136,7 @@ const WorkspaceTurnTaskHandleRecordSchema = z
     deferredMessageIds: z.array(z.string().min(1)).optional(),
     error: z.string().optional(),
     attentionPolicy: BackgroundWorkAttentionPolicySchema.optional(),
+    lateAfter: z.string().min(1).optional(),
     directParentResultDeliveryRequiredAt: z.string().optional(),
     directParentResultDeliveredAt: z.string().optional(),
     terminalAttentionNotifiedAt: z.string().optional(),

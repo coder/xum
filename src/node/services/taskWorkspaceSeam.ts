@@ -142,6 +142,7 @@ export function formatSubagentReportUserMessage(params: {
   title: string;
   reportMarkdown: string;
   status: "in_progress" | "completed";
+  lateAfter?: string;
   executionVersion?: string;
   executionId?: string;
   model?: string;
@@ -159,6 +160,7 @@ export function formatSubagentReportUserMessage(params: {
     status: params.status,
     title: params.title,
     reportMarkdown: params.reportMarkdown,
+    ...(params.lateAfter != null ? { lateAfter: params.lateAfter } : {}),
     ...(params.executionVersion != null ? { executionVersion: params.executionVersion } : {}),
     ...(params.executionId != null ? { executionId: params.executionId } : {}),
     ...(params.model != null ? { model: params.model } : {}),

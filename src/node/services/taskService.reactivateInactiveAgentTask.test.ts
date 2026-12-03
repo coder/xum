@@ -617,8 +617,9 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
   });
 
   // A bash-monitor wake holds only the event lock, has no Stop fence and no kept-brief prepend
-  // (the row's brief send id stays), and sends through the wake's own send. The title falls back
-  // to the name, then a default.
+  // (the row's brief send id stays), and sends through the wake's own send. The row already
+  // reported, so the turn is marked late after that report. The title falls back to the name,
+  // then a default.
   test.each([
     { row: { title: "Child" }, title: "Child" },
     { row: { title: "" }, title: "child" },
@@ -644,8 +645,18 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
       sendMessage: h.wakeSend,
+      lateAfter: AT,
     });
     expect(h.row()?.taskPromptSendId).toBe("srv-kept");
+  });
+
+  test("a bash-monitor wake of an interrupted child is not marked late", async () => {
+    // Only a reported child gave the parent its final report; this row's reportedAt is a
+    // leftover the next report replaces.
+    const h = await setup({ taskStatus: "interrupted", reportedAt: AT });
+    expect(await h.wake()).toStrictEqual(Ok(undefined));
+    expect(h.turns).toHaveLength(1);
+    expect(h.turns[0].args).not.toHaveProperty("lateAfter");
   });
 
   // Under the mutex the refusals run in this order: the stop latch, a completed Stop (the fence's

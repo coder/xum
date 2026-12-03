@@ -489,6 +489,16 @@ interface InactiveTaskRemovalUnderPatchLock extends InactiveTaskRemoval {
   readonly patchArtifact: SubagentGitPatchArtifact | null;
 }
 
+/**
+ * The lateAfter of a bash-monitor wake's turn. A reported child already gave the parent its final
+ * report, so the wake's report is one the parent never asked for: late after that report
+ * (reportedAt, which later continuations keep). A wake of an interrupted child stays unmarked:
+ * its report can be the first the parent gets.
+ */
+function monitorWakeLateAfter(child: WorkspaceConfigEntry): string | undefined {
+  return child.taskStatus === "reported" ? child.reportedAt : undefined;
+}
+
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
 interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
   readonly guardLiveWriters: boolean;
@@ -10564,6 +10574,8 @@ export class TaskService implements AgentTaskIntegration {
      * Stop overlapping the reawakening does not invalidate it (bash-monitor wakes).
      */
     stopFence: ReadonlyMap<string, number> | null;
+    /** Bash-monitor wakes of a reported child only: the turn's report reaches the parent late. */
+    lateAfter?: string;
   }): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { taskId } = params;
     assert(
@@ -10917,6 +10929,7 @@ export class TaskService implements AgentTaskIntegration {
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
+      ...(params.lateAfter != null ? { lateAfter: params.lateAfter } : {}),
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
       ...(keptBrief != null && briefSendId != null
         ? {
@@ -11045,6 +11058,7 @@ export class TaskService implements AgentTaskIntegration {
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
         // a Stop instead of sending it plainly.
         stopFence: null,
+        lateAfter: monitorWakeLateAfter(entry.workspace),
       });
       if (result.success) {
         return Ok(undefined);
