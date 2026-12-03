@@ -177,7 +177,11 @@ describe("HistoryIndexService", () => {
     expect(elapsed).toBeLessThan(graceMs + 900);
     // The cut-off request fails, and the disposed service takes no more.
     expect(await busy).toBeInstanceOf(Error);
-    await expect(slow.search(a1, { match, limit: 5 })).rejects.toThrow("disposed");
+    const afterDispose = await slow
+      .search(a1, { match, limit: 5 })
+      .catch((error: unknown) => error);
+    expect(afterDispose).toBeInstanceOf(Error);
+    expect((afterDispose as Error).message).toContain("disposed");
     // dispose() does not wait for terminate() to stop the busy thread, so the database is not
     // read here; the rollback is checked against the built app under Electron.
   });

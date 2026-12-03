@@ -82,7 +82,7 @@ describe("history index redaction", () => {
       const [hit] = hits("token");
       expect(hit?.snippet).toContain("[redacted]");
       const session = listIndexedSessions(store, { workspaceIds: ["ws"], limit: 1 }).sessions[0];
-      expect(`${session?.title} ${session?.firstAsk}`).not.toContain(body);
+      expect(`${session?.title ?? ""} ${session?.firstAsk ?? ""}`).not.toContain(body);
       store.close();
       expect(await databaseText()).not.toContain(body);
       store = HistoryIndexStore.open(dbPath);
