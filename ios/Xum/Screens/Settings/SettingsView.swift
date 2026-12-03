@@ -194,6 +194,7 @@ struct SettingsView: View {
         }
         Section {
             pageLink(.experiments) { Self.rowLabel(icon: "flask", title: "Experiments") }
+            pageLink(.backup) { Self.rowLabel(icon: "archivebox", title: "Backup") }
         } header: {
             SectionLabel("Advanced").textCase(nil).padding(.horizontal, -16)
         } footer: {
