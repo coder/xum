@@ -243,6 +243,25 @@ async function listSessions(
   return result;
 }
 
+/** The fields a hit and a part share: where the indexed part sits and what it is. */
+function partFields(row: {
+  seq: number;
+  part: number;
+  ts: number | null;
+  role: string;
+  kind: string;
+  toolName: string | null;
+}) {
+  return {
+    item_id: String(row.seq),
+    part: row.part,
+    ts: isoOf(row.ts),
+    role: row.role,
+    kind: row.kind,
+    tool: row.toolName ?? undefined,
+  };
+}
+
 function hitRow(
   hit: SearchHit,
   snippetChars: number | null
@@ -250,12 +269,7 @@ function hitRow(
   return {
     workspace_id: hit.workspaceId,
     title: hit.title ?? undefined,
-    item_id: String(hit.seq),
-    part: hit.part,
-    ts: isoOf(hit.ts),
-    role: hit.role,
-    kind: hit.kind,
-    tool: hit.toolName ?? undefined,
+    ...partFields(hit),
     snippet: clipTo(hit.snippet, snippetChars),
   };
 }
@@ -311,15 +325,7 @@ function partRow(
   part: IndexedPartRow,
   textChars: number | null
 ): NonNullable<SessionHistoryResult["parts"]>[number] {
-  return {
-    item_id: String(part.seq),
-    part: part.part,
-    ts: isoOf(part.ts),
-    role: part.role,
-    kind: part.kind,
-    tool: part.toolName ?? undefined,
-    text: clipTo(part.content, textChars),
-  };
+  return { ...partFields(part), text: clipTo(part.content, textChars) };
 }
 
 /** Where a read starts: its cursor, else from_item, else the first readable row. */

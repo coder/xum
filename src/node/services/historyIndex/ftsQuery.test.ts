@@ -82,7 +82,7 @@ describe("toFtsMatchQuery", () => {
   test("no typed text raises an FTS5 error", () => {
     const fixed = ["server.lock", "a OR b", '"unbalanced', 'un"bal"anced"', "NEAR(", "NEAR(a b"];
     const extra = ["*", "-x", "^x", "col:val", "content:x", "(", "{a b}", '""', "a* *b", "café"];
-    const chars = ` .\"'*()-^:+{}[]ANDORNEARnot\u00e9aXyz09_\\\u0000\u0301`;
+    const chars = ` ."'*()-^:+{}[]ANDORNEARnot\u00e9aXyz09_\\\u0000\u0301`;
     const random = seededRandom(8_127);
     const fuzz = Array.from({ length: 2_000 }, () =>
       Array.from({ length: 1 + Math.floor(random() * 20) }, () =>

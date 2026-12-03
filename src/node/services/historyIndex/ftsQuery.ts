@@ -23,6 +23,12 @@ function ftsTerms(text: string): string[] {
   return terms;
 }
 
+/** The terms of `text` joined by `separator`, or null with fewer than `minTerms` of them. */
+function joinTerms(text: string, separator: string, minTerms: number): string | null {
+  const terms = ftsTerms(text);
+  return terms.length >= minTerms ? terms.join(separator) : null;
+}
+
 /**
  * What an agent types, as an FTS5 MATCH expression that cannot fail to parse, or null when it
  * holds no searchable term. FTS5 reads `.`, `-`, `:`, parentheses and bare AND/OR/NOT as syntax
@@ -31,8 +37,7 @@ function ftsTerms(text: string): string[] {
  * phrase, and a trailing `*` stays a prefix search. Terms are ANDed (FTS5's implicit operator).
  */
 export function toFtsMatchQuery(text: string): string | null {
-  const terms = ftsTerms(text);
-  return terms.length > 0 ? terms.join(" ") : null;
+  return joinTerms(text, " ", 1);
 }
 
 /**
@@ -40,6 +45,5 @@ export function toFtsMatchQuery(text: string): string | null {
  * question whose words span two parts finds nothing ANDed). Null for fewer than two terms.
  */
 export function toFtsAnyTermQuery(text: string): string | null {
-  const terms = ftsTerms(text);
-  return terms.length > 1 ? terms.join(" OR ") : null;
+  return joinTerms(text, " OR ", 2);
 }

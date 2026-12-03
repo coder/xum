@@ -59,10 +59,11 @@ function scopeOf(workspaceId: string, title: string | null = null): ScopeEntry[]
 }
 
 /** Every byte SQLite wrote for the index (the database and its write-ahead log), as text. */
-function databaseText(): string {
-  return ["", "-wal"]
-    .map((suffix) => (fs.existsSync(dbPath + suffix) ? fs.readFileSync(dbPath + suffix) : ""))
-    .join("");
+async function databaseText(): Promise<string> {
+  const files = await Promise.all(
+    ["", "-wal"].map((suffix) => fs.promises.readFile(dbPath + suffix).catch(() => Buffer.alloc(0)))
+  );
+  return files.map((bytes) => bytes.toString()).join("");
 }
 
 const hits = (query: string) =>
@@ -83,7 +84,7 @@ describe("history index redaction", () => {
       const session = listIndexedSessions(store, { workspaceIds: ["ws"], limit: 1 }).sessions[0];
       expect(`${session?.title} ${session?.firstAsk}`).not.toContain(body);
       store.close();
-      expect(databaseText()).not.toContain(body);
+      expect(await databaseText()).not.toContain(body);
       store = HistoryIndexStore.open(dbPath);
     });
   }
