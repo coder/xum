@@ -79,7 +79,7 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
         let partChanged = false;
         const overrides: Record<string, unknown> = {};
         for (const key of ["input", "output", "errorText"] as const) {
-          const neutralized = neutralizeStringsDeep(record[key]);
+          const neutralized = neutralizeStringsDeep(record[key], toolFieldSource(key));
           if (neutralized !== record[key]) {
             overrides[key] = neutralized;
             partChanged = true;
@@ -196,7 +196,7 @@ export function replayAgentMessagePayloadsAsToolResults(messages: MuxMessage[]):
       toolName: AGENT_MESSAGE_DELIVERY_TOOL_NAME,
       state: "output-available",
       input: { message_id: msg.id },
-      output: neutralizeStringsDeep(delivery),
+      output: neutralizeStringsDeep(delivery, "quoted"),
     };
     return { ...msg, parts: [toolPart] };
   });
@@ -285,7 +285,7 @@ function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () =
   }
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
-    const input = neutralizeStringsDeep(call.input);
+    const input = neutralizeStringsDeep(call.input, toolFieldSource("input"));
     if (input === call.input) return part;
     onChange();
     return { ...part, input };
@@ -294,7 +294,7 @@ function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () =
     const toolResult = part as P & ToolResultPart;
     // Covers every output variant (text/json/error-text/error-json/content); media `data`
     // is base64 and never contains the wrapper, so those items keep their identity.
-    const output = neutralizeStringsDeep(toolResult.output);
+    const output = neutralizeStringsDeep(toolResult.output, toolFieldSource("output"));
     if (output === toolResult.output) return part;
     onChange();
     return { ...part, output: output as ToolResultPart["output"] };
@@ -308,11 +308,17 @@ function toRecord(value: unknown): Record<string, unknown> {
 }
 
 /**
- * Tool payloads and delivered messages quote text that neither the user nor the model wrote.
- * Both neutralizers return the same reference when their tag is absent.
+ * The model writes a tool call's input; its output and error text, like a delivered message,
+ * quote text that neither the user nor the model wrote. Both passes use this, so a call keeps
+ * its bytes from one step to the next.
  */
-function neutralizeString(value: string): string {
-  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value, "quoted"));
+function toolFieldSource(field: "input" | "output" | "errorText"): AgentEnvelopeLookalikeSource {
+  return field === "input" ? "self" : "quoted";
+}
+
+/** Both neutralizers return the same reference when their tag is absent. */
+function neutralizeString(value: string, source: AgentEnvelopeLookalikeSource): string {
+  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value, source));
 }
 
 /**
@@ -326,8 +332,8 @@ function neutralizeString(value: string): string {
  * the attachment extractor's walk; repeated references are processed once and cycles are not
  * descended twice.
  */
-function neutralizeStringsDeep(value: unknown): unknown {
-  if (typeof value === "string") return neutralizeString(value);
+function neutralizeStringsDeep(value: unknown, source: AgentEnvelopeLookalikeSource): unknown {
+  if (typeof value === "string") return neutralizeString(value, source);
   if (typeof value !== "object" || value === null) return value;
 
   /** Rebuilt replacement per changed node; nodes without changes keep their identity. */
@@ -361,7 +367,7 @@ function neutralizeStringsDeep(value: unknown): unknown {
     let changed = false;
     const rewrite = (child: unknown): unknown => {
       if (typeof child === "string") {
-        const out = neutralizeString(child);
+        const out = neutralizeString(child, source);
         if (out !== child) changed = true;
         return out;
       }
@@ -383,10 +389,10 @@ function neutralizeStringsDeep(value: unknown): unknown {
       const entries: Array<[string, unknown]> = [];
       const taken = new Set<string>();
       for (const [key, child] of Object.entries(frame.node as Record<string, unknown>)) {
-        let nextKey = neutralizeString(key);
+        let nextKey = neutralizeString(key, source);
         if (nextKey !== key) changed = true;
         for (let n = 2; taken.has(nextKey); n++) {
-          nextKey = `${neutralizeString(key)} (${n})`;
+          nextKey = `${neutralizeString(key, source)} (${n})`;
           changed = true;
         }
         taken.add(nextKey);

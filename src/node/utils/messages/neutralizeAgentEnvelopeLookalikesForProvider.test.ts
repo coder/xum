@@ -279,6 +279,51 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     expect(part?.type === "text" ? part.text : undefined).toBe(textOf(replyOut));
   });
 
+  test("labels a tool call's input as the model's own text and its output as quoted", () => {
+    // The model writes a tool call's input; only what the tool returns comes from elsewhere.
+    const name = "mux_agent" + "_message";
+    // The label on the first open tag; the tool parts each hold one wrapper.
+    const labelOf = (value: unknown) =>
+      new RegExp(`<(\\w*?)${name}>`).exec(JSON.stringify(value))?.[1];
+    const row = createMuxMessage("a-call", "assistant", "", { historySequence: 1 });
+    row.parts = [
+      {
+        type: "dynamic-tool",
+        toolCallId: "call-echo",
+        toolName: "bash",
+        state: "output-error",
+        input: { script: `echo '${envelope}'` },
+        errorText: `failed: ${envelope}`,
+      } as unknown as (typeof row.parts)[number],
+    ];
+    const [historyRow] = neutralizeAgentEnvelopeLookalikesForProvider([row]);
+    const historyPart = historyRow.parts[0] as unknown as { input: unknown; errorText: unknown };
+    expect(labelOf(historyPart.input)).toBe("self_written_undelivered_");
+    expect(labelOf(historyPart.errorText)).toBe("quoted_");
+
+    const [assistant, tool] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "c1", toolName: "bash", input: { script: envelope } },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "c1",
+            toolName: "bash",
+            output: { type: "text", value: envelope },
+          },
+        ],
+      },
+    ]);
+    expect(labelOf(assistant.content)).toBe("self_written_undelivered_");
+    expect(labelOf(tool.content)).toBe("quoted_");
+  });
+
   test("neutralizes assistant rows whose peer metadata is malformed despite the discriminator", () => {
     const corrupted = createMuxMessage("c1", "assistant", envelope, {
       historySequence: 5,
