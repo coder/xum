@@ -7374,11 +7374,13 @@ export class WorkspaceService
    * sub-agent left outside them (workspaceProcessSweep.ts), while its checkout still exists. A
    * cleanup that throws fails the removal (#5477); the sweep never does: one that cannot check
    * says so in its result. Without the sweep, cleanup starts in the caller's tick, as before.
+   * Without metadata (the phantom-cleanup path) cleanup still runs, as it needs only the id, but
+   * there is no runtime to sweep with, so the sweep reads "unavailable".
    */
   private async stopBackgroundProcessesBeforeDeletion(removal: {
     workspaceId: string;
     stopLeftoverProcesses: boolean | undefined;
-    metadata: { runtimeConfig: RuntimeConfig; projectPath: string; name: string };
+    metadata: { runtimeConfig: RuntimeConfig; projectPath: string; name: string } | undefined;
     workspacePath: string | undefined;
   }): Promise<{ processSweep?: WorkspaceProcessSweep }> {
     const { workspaceId, metadata } = removal;
@@ -7390,6 +7392,7 @@ export class WorkspaceService
         : undefined;
     await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
     if (tasks == null) return {};
+    if (metadata == null) return { processSweep: { processes: [], processCheck: "unavailable" } };
     const taskIdByProcessGroup = new Map(
       tasks.map((proc) => [proc.pid, toBashTaskId(proc.id)] as const)
     );
@@ -8221,6 +8224,16 @@ export class WorkspaceService
         await this.markRemotePlanMigratedForRemoval(workspaceId, metadata);
       } else {
         log.error(`Could not find metadata for workspace ${workspaceId}, creating phantom cleanup`);
+        // The row still goes, so stop its background processes first: the session disposal below
+        // does so only for a live session that did not keep them. Without metadata there is no
+        // runtime to sweep with, so a sub-agent removal's result says the check was unavailable
+        // instead of reading clean.
+        leftoverProcesses = await this.stopBackgroundProcessesBeforeDeletion({
+          workspaceId,
+          stopLeftoverProcesses,
+          metadata: undefined,
+          workspacePath: persistedWorkspace?.workspacePath,
+        });
       }
 
       // Avoid leaking init waiters/logs after workspace deletion.

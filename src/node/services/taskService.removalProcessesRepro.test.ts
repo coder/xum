@@ -111,7 +111,7 @@ describe("task_remove and the processes its sub-agent started", () => {
    * A reported (inactive) worktree sub-agent of ROOT, its bash tool as a turn wires it, and
    * ROOT's task_remove tool. The child's id is unique per run: background records live in /tmp.
    */
-  async function setup() {
+  async function setup(options: { metadataFails?: boolean } = {}) {
     const config = await createTestConfig(rootDir);
     configs.push(config);
     const historyService = new HistoryService(config);
@@ -141,6 +141,7 @@ describe("task_remove and the processes its sub-agent started", () => {
     // Metadata is answered from the Config, as AIService does, so the removal deletes the checkout.
     const aiService = createMockAIService({
       getWorkspaceMetadata: mock(async (id: string) => {
+        if (options.metadataFails === true) return Err(`metadata unreadable for ${id}`);
         const metadata = await config.getWorkspaceMetadataById(id);
         return metadata ? Ok(metadata) : Err(`no metadata for ${id}`);
       }),
@@ -266,6 +267,32 @@ describe("task_remove and the processes its sub-agent started", () => {
     },
     30_000
   );
+
+  test("removal without metadata says it could not sweep the sub-agent's processes", async () => {
+    const s = await setup({ metadataFails: true });
+    const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
+    if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
+    await readPid(s.pidFile);
+    await waitFor(
+      async () =>
+        (await s.backgroundProcessManager.getProcess(started.backgroundProcessId))?.status ===
+        "exited",
+      "the background task's exit"
+    );
+
+    expect(await s.removeChild()).toEqual({
+      results: [
+        {
+          status: "removed",
+          taskId: s.childId,
+          workspaceId: s.childId,
+          // No metadata, so no runtime to sweep the daemon with: the result must not read clean.
+          processCheck: "unavailable",
+        },
+      ],
+    });
+    expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
+  }, 30_000);
 
   test("the user's removal stops a leftover daemon and reports it as a warning", async () => {
     const s = await setup();
