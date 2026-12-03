@@ -27,10 +27,13 @@ import {
 import { CUSTOM_EVENTS, createCustomEvent } from "@/common/constants/events";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
 import type { AgentDefinitionDescriptor } from "@/common/types/agentDefinition";
+import type { AgentAiProfile } from "@/common/types/agentAiSettings";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import {
   AGENT_AI_DEFAULTS_SCALAR_FIELDS,
+  AGENT_AI_SUBAGENT_PROFILE_FIELDS,
   isEmptyAgentAiDefaultsEntry,
+  isEmptyAgentAiSubagentProfile,
   normalizeAgentAiDefaults,
   type AgentAiDefaults,
   type AgentAiDefaultsEntry,
@@ -153,11 +156,7 @@ function updateAgentSubagentProfile(
       profile.thinkingLevel = enforceThinkingPolicy(profile.modelString, profile.thinkingLevel);
     }
 
-    if (
-      profile.modelString === undefined &&
-      profile.thinkingLevel === undefined &&
-      profile.reasoningMode === undefined
-    ) {
+    if (isEmptyAgentAiSubagentProfile(profile)) {
       delete entry.subagent;
     } else {
       entry.subagent = profile;
@@ -343,10 +342,8 @@ function areSubagentProfilesEqual(
   a: AgentAiSubagentProfile | undefined,
   b: AgentAiSubagentProfile | undefined
 ): boolean {
-  return (
-    (a?.modelString ?? undefined) === (b?.modelString ?? undefined) &&
-    (a?.thinkingLevel ?? undefined) === (b?.thinkingLevel ?? undefined) &&
-    (a?.reasoningMode ?? undefined) === (b?.reasoningMode ?? undefined)
+  return AGENT_AI_SUBAGENT_PROFILE_FIELDS.every(
+    (field) => (a?.[field] ?? undefined) === (b?.[field] ?? undefined)
   );
 }
 
@@ -413,7 +410,7 @@ interface AiDefaultsControlsProps {
   showThinkingResetButton?: boolean;
   modelAutoRouting?: { active: boolean; onSelect: () => void };
   thinkingAutoRouting?: { active: boolean; onSelect: () => void };
-  /** Absent hides the Prompt cache control (delegated Exec card, headless agents). */
+  /** Absent hides the Prompt cache control (headless agents). */
   cacheTtl?: PromptCacheTtlControlProps;
   onModelChange: (value: string) => void;
   onThinkingChange: (value: string) => void;
@@ -421,8 +418,9 @@ interface AiDefaultsControlsProps {
 }
 
 interface PromptCacheTtlControlProps {
-  agentId: string;
-  /** The agent's own Settings value; undefined inherits. */
+  /** Distinct per card: the UI Exec and delegated Exec cards both show one. */
+  ariaLabel: string;
+  /** The agent's own Settings value for this kind of run; undefined inherits. */
   value: AnthropicCacheTtl | undefined;
   /** What Inherit resolves to, shown in its label. */
   inheritedValue: AnthropicCacheTtl;
@@ -437,10 +435,7 @@ function PromptCacheTtlControl(props: PromptCacheTtlControlProps) {
         value={props.value ?? INHERIT}
         onValueChange={(next) => props.onChange(CacheTtlSchema.safeParse(next).data)}
       >
-        <SelectTrigger
-          className="bg-modal-bg h-9 w-full max-w-60"
-          aria-label={`${props.agentId} prompt cache duration`}
-        >
+        <SelectTrigger className="bg-modal-bg h-9 w-full max-w-60" aria-label={props.ariaLabel}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -456,27 +451,58 @@ function PromptCacheTtlControl(props: PromptCacheTtlControlProps) {
   );
 }
 
+/**
+ * Where each kind of run keeps an agent's own prompt-cache TTL: interactive runs in its entry,
+ * delegated runs in its `subagent` profile, so delegated Exec can differ from UI Exec.
+ */
+const CACHE_TTL_SLOTS: Record<
+  AgentAiProfile,
+  {
+    ariaLabel: (agentId: string) => string;
+    read: (entry: AgentAiDefaultsEntry | undefined) => AnthropicCacheTtl | undefined;
+    update: (
+      previous: AgentAiDefaults,
+      agentId: string,
+      update: (target: { cacheTtl?: AnthropicCacheTtl }) => void
+    ) => AgentAiDefaults;
+  }
+> = {
+  interactive: {
+    ariaLabel: (agentId) => `${agentId} prompt cache duration`,
+    read: (entry) => entry?.cacheTtl,
+    update: updateAgentDefaultEntry,
+  },
+  subagent: {
+    ariaLabel: (agentId) => `${agentId} sub-agent prompt cache duration`,
+    read: (entry) => entry?.subagent?.cacheTtl,
+    update: updateAgentSubagentProfile,
+  },
+};
+
 function withAgentCacheTtl(
   previous: AgentAiDefaults,
   agentId: string,
+  profile: AgentAiProfile,
   value: AnthropicCacheTtl | undefined
 ): AgentAiDefaults {
-  return updateAgentDefaultEntry(previous, agentId, (updated) => {
+  return CACHE_TTL_SLOTS[profile].update(previous, agentId, (target) => {
     if (value === undefined) {
-      delete updated.cacheTtl;
+      delete target.cacheTtl;
     } else {
-      updated.cacheTtl = value;
+      target.cacheTtl = value;
     }
   });
 }
 
 /**
  * The Prompt cache control of one agent card, or undefined where a TTL does nothing. Inherit
- * shows what the backend resolves without the agent's own Settings value: the shared per-agent
- * walk (its frontmatter, then each declared base), then the global Anthropic TTL.
+ * shows what the backend resolves for this kind of run without the agent's own value: the
+ * shared per-agent walk (a delegated run first reads the agent's interactive value; then its
+ * frontmatter and each declared base), then the global Anthropic TTL.
  */
 function buildPromptCacheTtlProps(input: {
   agentId: string;
+  profile: AgentAiProfile;
   definition: AgentDefinitionDescriptor | undefined;
   listedAgents: readonly AgentDefinitionDescriptor[];
   agentAiDefaults: AgentAiDefaults;
@@ -505,18 +531,21 @@ function buildPromptCacheTtlProps(input: {
       )
     ),
   };
-  const ownEntry = input.agentAiDefaults[input.agentId];
+  const slot = CACHE_TTL_SLOTS[input.profile];
   const inherited = resolveAgentCacheTtl({
     targetAgentId: input.agentId,
-    agentAiDefaults: {
-      ...input.agentAiDefaults,
-      [input.agentId]: { ...ownEntry, cacheTtl: undefined },
-    },
+    profile: input.profile,
+    agentAiDefaults: withAgentCacheTtl(
+      input.agentAiDefaults,
+      input.agentId,
+      input.profile,
+      undefined
+    ),
     ...layers,
   });
   return {
-    agentId: input.agentId,
-    value: ownEntry?.cacheTtl,
+    ariaLabel: slot.ariaLabel(input.agentId),
+    value: slot.read(input.agentAiDefaults[input.agentId]),
     inheritedValue: inherited?.value ?? input.providersConfig?.anthropic?.cacheTtl ?? "5m",
     onChange: input.onChange,
   };
@@ -1054,14 +1083,20 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     );
   };
 
-  const getCacheTtlProps = (agentId: string, definition: AgentDefinitionDescriptor | undefined) =>
+  const getCacheTtlProps = (
+    agentId: string,
+    definition: AgentDefinitionDescriptor | undefined,
+    profile: AgentAiProfile = "interactive"
+  ) =>
     buildPromptCacheTtlProps({
       agentId,
+      profile,
       definition,
       listedAgents,
       agentAiDefaults,
       providersConfig,
-      onChange: (value) => setAgentAiDefaults((prev) => withAgentCacheTtl(prev, agentId, value)),
+      onChange: (value) =>
+        setAgentAiDefaults((prev) => withAgentCacheTtl(prev, agentId, profile, value)),
     });
 
   const resetAgentEnabled = (agentId: string) => {
@@ -1303,6 +1338,7 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           hiddenModelsForSelector={hiddenModelsForSelector}
           inheritLabel="Use calling chat’s Exec"
           showThinkingResetButton
+          cacheTtl={getCacheTtlProps("exec", agent, "subagent")}
           onModelChange={(value) => setSubagentModel("exec", value)}
           onThinkingChange={(value) => setSubagentThinking("exec", value)}
           onReasoningModeChange={(mode) => setSubagentReasoningMode("exec", mode)}
