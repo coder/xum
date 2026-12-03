@@ -50,6 +50,12 @@ enum ThinkingPolicy {
         }
     }
 
+    /// thinking.ts openaiSupportsProMode: every GPT tier and the GPT-5.6 family serve
+    /// `reasoning.mode: "pro"`, the same set that has the native max effort.
+    static func openaiSupportsProMode(_ modelString: String) -> Bool {
+        openaiSupportsNativeMaxEffort(stripPrefixes(modelString))
+    }
+
     private static func index(_ level: ThinkingLevel) -> Int {
         allLevels.firstIndex(of: level) ?? 0
     }

@@ -19,7 +19,7 @@ struct AgentsSettingsView: View {
                 Section {
                     if execSubagents {
                         NavigationLink {
-                            SubagentDefaultsView()
+                            SubagentDefaultsView(providers: providers)
                         } label: {
                             SettingTitle(title: "Exec sub-agents", detail: "Model and reasoning for tasks Exec starts")
                         }
@@ -105,6 +105,9 @@ struct AgentDefaultsDetailView: View {
         let e = AgentDefaults.entry(defaults, agentId)
         let autoOn = s.experiment(Experiment.autoModelRouting) && (agent?.uiSelectable ?? true)
         let model = e["modelString"]?.string
+        let effective = AgentDefaults.effectiveModel(defaults, agentId: agentId, agent: agent, bases: bases,
+                                                     defaultModel: self.model.defaultModel)
+        let modes = AgentDefaults.reasoningModes(model: effective, routing: ProviderRouting(providers: providers, config: s.config))
         List {
             if let agent, let description = agent.description {
                 Section { SettingsFooter(description) }
@@ -128,14 +131,15 @@ struct AgentDefaultsDetailView: View {
                     await save(AgentDefaults.setModel(defaults, agentId, v))
                 }
                 if agentId != "status_page" {
-                    SettingPicker(title: "Reasoning", options: thinkingOptions(auto: autoOn, model: model),
+                    SettingPicker(title: "Reasoning", options: thinkingOptions(auto: autoOn, model: effective),
                                   selection: e["autoThinkingLevel"]?.bool == true ? AgentDefaults.auto : e["thinkingLevel"]?.string ?? AgentDefaults.inherit) { v in
                         await save(AgentDefaults.setThinking(defaults, agentId, v))
                     }
-                    let mode = e["reasoningMode"]?.string
-                    if !AgentDefaults.headless.contains(agentId), e["thinkingLevel"] != nil,
-                       AgentDefaults.proAvailable(model, providers: providers) || (mode != nil && mode != "standard") {
-                        SettingPicker(title: "Mode", options: modeOptions(mode, model: model), selection: mode ?? "standard") { v in
+                    // TasksSection.tsx:1255 reasoningModeValue; an unavailable mode reads as Standard.
+                    let mode = e["reasoningMode"]?.string ?? AgentDefaults.baseChainValue(defaults, agentId, "reasoningMode", bases: bases)
+                    if !AgentDefaults.headless.contains(agentId), modes.pro || modes.cyber {
+                        SettingPicker(title: "Mode", options: Self.modeOptions(modes),
+                                      selection: (mode == "pro" && modes.pro) || (mode == "cyber" && modes.cyber) ? mode! : "standard") { v in
                             await save(AgentDefaults.setReasoningMode(defaults, agentId, v,
                                                                       baseSuppliesNonStandard: AgentDefaults.baseSuppliesNonStandard(defaults, agentId, bases: bases)))
                         }
@@ -161,13 +165,10 @@ struct AgentDefaultsDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func modeOptions(_ current: String?, model: String?) -> [SettingOption] {
-        var o = [SettingOption(value: "standard", label: "Standard")]
-        if AgentDefaults.proAvailable(model, providers: providers) || current == "pro" {
-            o.append(SettingOption(value: "pro", label: "Pro"))
-        }
-        if current == "cyber" { o.append(SettingOption(value: "cyber", label: "Cyber")) }
-        return o
+    static func modeOptions(_ modes: (pro: Bool, cyber: Bool)) -> [SettingOption] {
+        [SettingOption(value: "standard", label: "Standard")]
+            + (modes.pro ? [SettingOption(value: "pro", label: "Pro")] : [])
+            + (modes.cyber ? [SettingOption(value: "cyber", label: "Cyber")] : [])
     }
 
     private func modelOptions(auto: Bool, current: String?) -> [SettingOption] {
@@ -188,6 +189,7 @@ struct AgentDefaultsDetailView: View {
 /// Exec's delegated-run profile (TasksSection.tsx:1012).
 struct SubagentDefaultsView: View {
     @Environment(AppModel.self) private var model
+    let providers: JSONValue?
     private var s: ServerSettingsStore { model.serverSettings }
 
     var body: some View {
@@ -205,12 +207,18 @@ struct SubagentDefaultsView: View {
                               selection: p?["thinkingLevel"]?.string ?? AgentDefaults.inherit) { v in
                     await save(AgentDefaults.setSubagent(defaults, "exec", field: "thinkingLevel", v))
                 }
-                SettingPicker(title: "Mode", options: [
-                    SettingOption(value: AgentDefaults.inherit, label: "Inherit"), SettingOption(value: "standard", label: "Standard"),
-                    SettingOption(value: "pro", label: "Pro"),
-                ] + (p?["reasoningMode"]?.string == "cyber" ? [SettingOption(value: "cyber", label: "Cyber")] : []),
-                              selection: p?["reasoningMode"]?.string ?? AgentDefaults.inherit) { v in
-                    await save(AgentDefaults.setSubagent(defaults, "exec", field: "reasoningMode", v))
+                // An unset model defers capabilities to launch (TasksSection.tsx:1300).
+                let modes = AgentDefaults.reasoningModes(model: p?["modelString"]?.string,
+                                                         routing: ProviderRouting(providers: providers, config: s.config))
+                let mode = p?["reasoningMode"]?.string
+                if modes.pro || modes.cyber {
+                    SettingPicker(title: "Mode",
+                                  options: [SettingOption(value: AgentDefaults.inherit, label: "Use calling chat's Exec")]
+                                      + AgentDefaultsDetailView.modeOptions(modes),
+                                  selection: mode == nil ? AgentDefaults.inherit
+                                      : (mode == "pro" && modes.pro) || (mode == "cyber" && modes.cyber) ? mode! : "standard") { v in
+                        await save(AgentDefaults.setSubagent(defaults, "exec", field: "reasoningMode", v))
+                    }
                 }
             } footer: {
                 SettingsFooter(s.saveError ?? "Inherit follows the calling chat's Exec settings.")

@@ -92,25 +92,62 @@ enum AgentDefaults {
     }
 
     /// The closest base that sets the reasoning mode supplies a non-standard one
-    /// (TasksSection.tsx `resolveBaseChainDefaults`).
+    /// (TasksSection.tsx `baseChainSuppliesNonStandardMode`).
     static func baseSuppliesNonStandard(_ defaults: JSONValue?, _ agentId: String, bases: [String: String]) -> Bool {
+        baseChainValue(defaults, agentId, "reasoningMode", bases: bases).map { $0 != "standard" } ?? false
+    }
+
+    /// TasksSection.tsx `resolveBaseChainDefaults`: one field from the closest base that sets it.
+    static func baseChainValue(_ defaults: JSONValue?, _ agentId: String, _ field: String, bases: [String: String]) -> String? {
         var visited: Set<String> = [agentId]
         var cursor = agentId
         while true {
             let base = bases[cursor] ?? (cursor == "plan" ? "plan" : "exec")
-            if base == cursor || visited.contains(base) { return false }
-            if let mode = defaults?[base]?["reasoningMode"]?.string { return mode != "standard" }
+            if base == cursor || visited.contains(base) { return nil }
+            if let v = defaults?[base]?[field]?.string { return v }
             visited.insert(base)
             cursor = base
         }
     }
 
-    /// `openaiSupportsProMode` on a direct OpenAI route with the Responses wire format.
-    static func proAvailable(_ model: String?, providers: JSONValue?) -> Bool {
-        guard let model, model.hasPrefix("openai:") else { return false }
-        if providers?["openai"]?["wireFormat"]?.string == "chatCompletions" { return false }
-        let bare = model.dropFirst("openai:".count)
-        return bare.hasPrefix("gpt-6") || bare.hasPrefix("gpt-5.6")
+    /// The model an agent card gates its levels and modes on (TasksSection.tsx:1152): its own
+    /// model, else what a run inherits (definition and base layers), else the default model.
+    static func effectiveModel(_ defaults: JSONValue?, agentId: String, agent: AgentDescriptor?,
+                               bases: [String: String], defaultModel: String) -> String {
+        if let own = defaults?[agentId]?["modelString"]?.string { return own }
+        let inherited: String?
+        if let layers = agent?.aiLayers {
+            inherited = inheritedLayerModel(defaults, agentId: agentId, layers: layers)
+        } else {
+            inherited = ModelIdentity.normalizeModelInput(agent?.definitionModel)
+                ?? baseChainValue(defaults, agentId, "modelString", bases: bases)
+        }
+        return inherited ?? defaultModel
+    }
+
+    /// workspaceModeAi.ts resolveInheritedLayerModel over resolveAgentAiSettings' model tiers,
+    /// the agent's own Settings model left out: its definition, then each base's Settings and
+    /// definition, child to root. A repeated base's Settings rank only at its first hop.
+    static func inheritedLayerModel(_ defaults: JSONValue?, agentId: String, layers: AgentDescriptor.AILayers) -> String? {
+        var candidates: [String?] = [layers.targetModel]
+        var chain: Set<String> = [agentId]
+        for ancestor in layers.ancestors {
+            if chain.insert(ancestor.agentId).inserted { candidates.append(defaults?[ancestor.agentId]?["modelString"]?.string) }
+            candidates.append(ancestor.model)
+        }
+        for case let raw? in candidates {
+            if let model = ModelIdentity.normalizeModelInput(raw) { return model }
+        }
+        return nil
+    }
+
+    /// The Pro and Cyber choices the composer picker offers for a model (ThinkingSelector.tsx).
+    /// A deferred model (an Exec sub-agent card without its own model) allows Pro but never
+    /// Cyber, which needs the exact model and route.
+    static func reasoningModes(model: String?, routing: ProviderRouting) -> (pro: Bool, cyber: Bool) {
+        guard let model else { return (true, false) }
+        return (ReasoningModes.proAvailable(model, routing: routing),
+                ReasoningModes.cyberAccessProgram(model, routing: routing) != nil)
     }
 
     static func modelOptions(_ catalog: [String], auto: Bool, current: String?) -> [SettingOption] {
