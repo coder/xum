@@ -48,6 +48,14 @@ struct PluginGitSource: Equatable {
     let refType: String
     let subpath: String?
 
+    init(type: String, url: String, ref: String, refType: String, subpath: String?) {
+        self.type = type
+        self.url = url
+        self.ref = ref
+        self.refType = refType
+        self.subpath = subpath
+    }
+
     init?(json: JSONValue?) {
         guard let url = json?["url"]?.string, let ref = json?["ref"]?.string else { return nil }
         type = json?["type"]?.string ?? "git"
@@ -657,9 +665,10 @@ enum PluginCalls {
         SettingsCall("agentPlugins/skillsCliCommand", ["source": .string(source), "skills": .array(skills.map(JSONValue.string))])
     }
 
-    static func install(_ preview: PluginInstallPreview, selected: PluginImports) -> SettingsCall {
+    /// `source` differs from the preview's only for a backed-up plugin (`installSource`).
+    static func install(_ preview: PluginInstallPreview, selected: PluginImports, source: PluginGitSource? = nil) -> SettingsCall {
         SettingsCall("agentPlugins/install", [
-            "source": preview.source.json,
+            "source": (source ?? preview.source).json,
             "method": preview.method.json,
             "expectedSha": .string(preview.lockedSha),
             "expectedConsentDigest": .string(preview.consentDigest),

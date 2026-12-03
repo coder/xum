@@ -446,6 +446,18 @@ final class PluginAddModel {
     /// The marketplace entry of the current preview. Its plugin can live in another repository
     /// than the typed source, which the Skills CLI would install from, so it offers no CLI choice.
     private(set) var previewedEntry: String?
+    /// A plugin a settings backup lists: it fills the form, and its pinned commit is previewed
+    /// when the panel opens.
+    private var backupSeed: PluginBackupSeed
+    private var seedPreviewed = false
+
+    init(seed: PluginBackupEntry? = nil) {
+        backupSeed = PluginBackupSeed(seed)
+        let form = PluginBackupReview.seededForm(seed)
+        input = form.input
+        ref = form.ref
+        subpath = form.subpath
+    }
 
     var canPreview: Bool { !busy && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -460,8 +472,27 @@ final class PluginAddModel {
         busy = true
         error = nil
         defer { busy = false }
+        await fetch(PluginCalls.preview(input: input, ref: ref, subpath: subpath, method: method), method: method, s)
+    }
+
+    /// A backed-up plugin previews itself once; its fields stay editable, so a preview that fails
+    /// (a repository that moved, a host that is down) can be fixed by hand.
+    func previewBackedUp(_ s: ServerSettingsStore) async {
+        guard let entry = backupSeed.entry, !seedPreviewed else { return }
+        seedPreviewed = true
+        guard let request = PluginBackupReview.previewRequest(entry) else {
+            error = PluginBackupReview.notPreviewedMessage(entry)
+            return
+        }
+        busy = true
+        error = nil
+        defer { busy = false }
+        await fetch(request.call, method: request.method, s)
+    }
+
+    private func fetch(_ call: SettingsCall, method: PluginInstallMethod?, _ s: ServerSettingsStore) async {
         do {
-            switch try await outcome(s, PluginCalls.preview(input: input, ref: ref, subpath: subpath, method: method)) {
+            switch try await outcome(s, call) {
             case .refused(let message):
                 error = message
             case .ok(let r):
@@ -472,7 +503,7 @@ final class PluginAddModel {
                     preview = next
                     previewedEntry = method?.entry
                     // An accepted preview starts a new consent decision; a failed one keeps the choices.
-                    selected = next.allComponents
+                    selected = PluginBackupReview.selectedComponents(next, backupSeed.seed(for: next))
                 case nil:
                     throw APIError.decoding
                 }
@@ -519,7 +550,8 @@ final class PluginAddModel {
         error = nil
         defer { busy = false }
         do {
-            switch try await outcome(s, PluginCalls.install(preview, selected: selected)) {
+            let source = PluginBackupReview.installSource(preview, backupSeed.seed(for: preview))
+            switch try await outcome(s, PluginCalls.install(preview, selected: selected, source: source)) {
             case .ok: return true
             case .refused(let message): error = message
             }

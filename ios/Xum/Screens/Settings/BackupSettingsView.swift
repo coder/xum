@@ -16,6 +16,16 @@ struct BackupSettingsView: View {
     @State private var saveError: String?
     @State private var flow = BackupFlow()
     @State private var confirmRestore = false
+    @State private var pluginReview: PluginReviewHandoff?
+
+    /// The missing plugins handed to Settings > Plugins, where each one gets its install review.
+    private struct PluginReviewHandoff: Hashable {
+        let id = UUID()
+        let entries: [JSONValue]
+
+        static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+        func hash(into h: inout Hasher) { h.combine(id) }
+    }
 
     enum Action { case save, validate, preview, push, restore }
 
@@ -32,6 +42,7 @@ struct BackupSettingsView: View {
                 Section { Text("Loading backup settings...").textStyle(.callout).foregroundStyle(XumColor.contentSecondary) }
             }
         }
+        .navigationDestination(item: $pluginReview) { PluginsSettingsView(backup: $0.entries) }
         .alert("Restore settings backup?", isPresented: $confirmRestore) {
             Button("Cancel", role: .cancel) {}
             Button("Restore settings", role: .destructive) { Task { await restore() } }
@@ -268,8 +279,22 @@ struct BackupSettingsView: View {
                 if report.rows.contains(where: \.addedByHand) {
                     note("A plugin marked “Add it yourself” has a source that a review does not preview: a non-https source with no https address, such as http or git, or an https URL that is not plain (one with a user, a query, an escape, or a host on this machine). To reinstall it, add its repository yourself in Settings → Plugins.")
                 }
+                let missing = BackupSettings.pluginsToReview(report)
+                if !missing.isEmpty {
+                    // Nothing installs here: the Plugins page previews each plugin and the user
+                    // confirms each install (a backup never carries consent).
+                    Button("Review and install (\(missing.count))") { reviewPlugins(missing) }
+                        .disabled(busy)
+                        .keyboardShortcut("y", modifiers: [.control, .option])
+                }
             } header: { SettingsHeader("Plugins in this backup") }
         }
+    }
+
+    /// Not while a backup action runs, so a shortcut cannot leave the page mid-restore.
+    private func reviewPlugins(_ missing: [JSONValue]) {
+        guard !busy, !missing.isEmpty else { return }
+        pluginReview = PluginReviewHandoff(entries: missing)
     }
 
     private func pluginRow(_ plugin: BackupSettings.PluginRow) -> some View {

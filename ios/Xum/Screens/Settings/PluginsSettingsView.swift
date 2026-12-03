@@ -7,7 +7,38 @@ import UIKit
 struct PluginsSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var plugins = PluginsSettingsModel()
-    @State private var adding = false
+    @State private var addPanel: AddPanel?
+    /// The plugins Settings > Backup handed over, reviewed once the page shows.
+    @State private var pendingBackup: [PluginBackupEntry]
+
+    /// The open Add plugin sheet: the plain form, or the install reviews of a backup's plugins.
+    /// A new id starts a backup reinstall from its first plugin.
+    private enum AddPanel: Identifiable {
+        case plain(UUID)
+        case backup(UUID, [PluginBackupEntry])
+
+        var id: UUID {
+            switch self {
+            case .plain(let id), .backup(let id, _): id
+            }
+        }
+    }
+
+    /// `backup`: the BackupPluginEntry rows of Settings > Backup's "Review and install".
+    init(backup: [JSONValue] = []) {
+        _pendingBackup = State(initialValue: backup.compactMap(PluginBackupEntry.init(json:)))
+    }
+
+    private func openAddPanel(_ backup: [PluginBackupEntry]? = nil) {
+        // Feedback belongs to the completed install, not the next attempt from any entry point.
+        plugins.addPanelOpened()
+        addPanel = backup.map { .backup(UUID(), $0) } ?? .plain(UUID())
+    }
+
+    private func addPanelClosed(installed: Bool) {
+        addPanel = nil
+        if installed { Task { await plugins.installed(model.serverSettings) } }
+    }
 
     var body: some View {
         ServerSettingsPage(title: "Plugins", load: { await plugins.load(model.serverSettings) }) { s in
@@ -30,10 +61,7 @@ struct PluginsSettingsView: View {
                 }
                 .disabled(plugins.checkingUpdates)
                 .surfaceListRow()
-                Button {
-                    plugins.addPanelOpened()
-                    adding = true
-                } label: { Label("Add plugin", systemImage: "plus") }
+                Button { openAddPanel() } label: { Label("Add plugin", systemImage: "plus") }
                     .surfaceListRow()
             } header: { SettingsHeader("Installed plugins") }
             PluginOpenReviewSections(plugins: plugins, itemID: nil)
@@ -59,13 +87,20 @@ struct PluginsSettingsView: View {
                 }
             }
         }
-        .sheet(isPresented: $adding) {
+        .sheet(item: $addPanel) { panel in
             NavigationStack {
-                AddPluginView {
-                    adding = false
-                    Task { await plugins.installed(model.serverSettings) }
+                switch panel {
+                case .plain:
+                    AddPluginView { addPanelClosed(installed: true) }
+                case .backup(_, let entries):
+                    PluginBackupQueueView(entries: entries) { addPanelClosed(installed: $0) }
                 }
             }
+        }
+        .onAppear {
+            guard !pendingBackup.isEmpty else { return }
+            openAddPanel(pendingBackup)
+            pendingBackup = []
         }
         // A background pass (the backend retries every 30 s) can clear or change the record
         // without any action here, so the page re-lists while the notice shows.
@@ -719,14 +754,40 @@ private struct PluginComponentChooser: View {
 
 /// Add plugin: source, then the consent preview (or a marketplace's entries), then Install.
 struct AddPluginView: View {
+    /// The backup queue's line above the form, with its Skip.
+    struct QueueHeader {
+        let text: String
+        let name: String
+        let onSkip: () -> Void
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var add = PluginAddModel()
-    let onInstalled: () -> Void
+    @State private var add: PluginAddModel
+    private let queueHeader: QueueHeader?
+    private let onCancel: (() -> Void)?
+    private let onInstalled: () -> Void
+
+    init(seed: PluginBackupEntry? = nil, queueHeader: QueueHeader? = nil, onCancel: (() -> Void)? = nil, onInstalled: @escaping () -> Void) {
+        _add = State(initialValue: PluginAddModel(seed: seed))
+        self.queueHeader = queueHeader
+        self.onCancel = onCancel
+        self.onInstalled = onInstalled
+    }
 
     var body: some View {
         let s = model.serverSettings
         List {
+            if let header = queueHeader {
+                Section {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("\(header.text)\(Text(header.name).foregroundStyle(XumColor.contentPrimary))")
+                            .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                        Spacer()
+                        Button("Skip", action: header.onSkip).buttonStyle(.borderless).disabled(add.busy)
+                    }
+                }
+            }
             if add.preview == nil, let listing = add.marketplace {
                 PluginMarketplaceSections(add: add, listing: listing, initialEntry: add.previewedEntry)
             } else if let preview = add.preview {
@@ -750,10 +811,12 @@ struct AddPluginView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }.disabled(add.busy)
+                Button("Cancel") { if let onCancel { onCancel() } else { dismiss() } }.disabled(add.busy)
             }
         }
-        .interactiveDismissDisabled(add.busy)
+        // A backup queue ends only through Cancel, so installs it made are still reported.
+        .interactiveDismissDisabled(add.busy || queueHeader != nil)
+        .task { await add.previewBackedUp(s) }
     }
 
     @ViewBuilder private func sourceForm(_ s: ServerSettingsStore) -> some View {
@@ -791,6 +854,35 @@ struct AddPluginView: View {
                 .disabled(add.busy)
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// Reinstalls the plugins of a settings backup, one install review at a time (BackupInstallQueue
+/// in PluginsSettingsSection.tsx). Each plugin gets its own Add plugin form (a new id resets it),
+/// and nothing installs until the user confirms that plugin's preview.
+private struct PluginBackupQueueView: View {
+    @State private var queue: PluginBackupQueue
+    let onFinish: (_ installedAny: Bool) -> Void
+
+    init(entries: [PluginBackupEntry], onFinish: @escaping (_ installedAny: Bool) -> Void) {
+        _queue = State(initialValue: PluginBackupQueue(entries))
+        self.onFinish = onFinish
+    }
+
+    var body: some View {
+        if let entry = queue.current {
+            AddPluginView(seed: entry,
+                          queueHeader: .init(text: queue.header, name: entry.name, onSkip: { leave(installed: false) }),
+                          onCancel: { finish(queue.close) },
+                          onInstalled: { leave(installed: true) })
+                .id(queue.index)
+        }
+    }
+
+    private func leave(installed: Bool) { finish(queue.next(installed: installed)) }
+
+    private func finish(_ step: PluginBackupQueue.Step) {
+        if case .finished(let installedAny) = step { onFinish(installedAny) }
     }
 }
 
