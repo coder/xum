@@ -499,6 +499,29 @@ function monitorWakeLateAfter(child: WorkspaceConfigEntry): string | undefined {
   return child.taskStatus === "reported" ? child.reportedAt : undefined;
 }
 
+/** The parent's row for a sub-agent's agent_report progress update (status in_progress). */
+function formatAgentProgressUpdate(
+  childWorkspaceId: string,
+  child: WorkspaceConfigEntry,
+  report: { reportMarkdown: string; title?: string; structuredOutput?: unknown },
+  activeExecution: WorkspaceTurnTaskHandleRecord | null
+): string {
+  const agentType = coerceNonEmptyString(child.agentType) ?? "agent";
+  return formatSubagentReportUserMessage({
+    childWorkspaceId,
+    agentType,
+    title: coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType),
+    reportMarkdown: report.reportMarkdown,
+    status: "in_progress",
+    // An update from a turn the child's own monitor started after its final report is late
+    // too, like that turn's completed report.
+    ...(activeExecution?.lateAfter != null ? { lateAfter: activeExecution.lateAfter } : {}),
+    ...(child.taskModelString != null ? { model: child.taskModelString } : {}),
+    ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
+    ...(report.structuredOutput !== undefined ? { structuredOutput: report.structuredOutput } : {}),
+  });
+}
+
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
 interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
   readonly guardLiveWriters: boolean;
@@ -15733,27 +15756,12 @@ export class TaskService implements AgentTaskIntegration {
         );
       }
 
-      const agentType = coerceNonEmptyString(childEntry.workspace.agentType) ?? "agent";
-      const title = coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType);
-      const reportContent = formatSubagentReportUserMessage({
+      const reportContent = formatAgentProgressUpdate(
         childWorkspaceId,
-        agentType,
-        title,
-        reportMarkdown: report.reportMarkdown,
-        status: "in_progress",
-        // An update from a turn the child's own monitor started after its final report is late
-        // too, like that turn's completed report.
-        ...(activeExecution?.lateAfter != null ? { lateAfter: activeExecution.lateAfter } : {}),
-        ...(childEntry.workspace.taskModelString != null
-          ? { model: childEntry.workspace.taskModelString }
-          : {}),
-        ...(childEntry.workspace.taskThinkingLevel != null
-          ? { thinkingLevel: childEntry.workspace.taskThinkingLevel }
-          : {}),
-        ...(report.structuredOutput !== undefined
-          ? { structuredOutput: report.structuredOutput }
-          : {}),
-      });
+        childEntry.workspace,
+        report,
+        activeExecution
+      );
       // A progress report is itself the wake-up message. Unlike terminal attention, it must be
       // allowed through while this child is still active so review findings and other incremental
       // results can immediately background a foreground wait or queue behind a busy parent turn.
