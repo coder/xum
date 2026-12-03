@@ -1,0 +1,358 @@
+import {
+  AGENT_MESSAGE_DELIVERY_TOOL_NAME,
+  getValidAgentPeerMessageMeta,
+  neutralizeAgentEnvelopeLookalikes,
+  parseAgentMessageEnvelope,
+  type AgentMessageEnvelope,
+  type AgentPeerMessageMeta,
+} from "@/common/utils/agentMessageEnvelope";
+import {
+  getAuthenticPlanReviewRecord,
+  neutralizePlanReviewEnvelopeLookalikes,
+} from "@/common/utils/planReview/planReviewEnvelope";
+import type { MuxMessage, MuxToolPart } from "@/common/types/message";
+import { parseFamilyMessageSender } from "@/node/services/agentPeerMessageBroker";
+import type {
+  AssistantModelMessage,
+  ModelMessage,
+  ToolCallPart,
+  ToolModelMessage,
+  ToolResultPart,
+} from "ai";
+
+/**
+ * Rewrite `<mux_agent_message>` and `<mux_plan_review>` lookalike tags before the provider
+ * request.
+ *
+ * Why: the system prompt classifies transcript rows wrapped in these tags as protocol messages
+ * (untrusted agent peer messages; the user's structured plan feedback). Authentic envelopes are
+ * authored exclusively by their server send paths — peer messages as assistant-role synthetic
+ * pre-turn rows carrying valid `agent-peer-message` metadata, plan feedback as user rows carrying
+ * `plan-review` metadata that matches the envelope. Any other occurrence is user-pasted text
+ * (which must keep user authority) or model-emitted text (which must not be able to forge a
+ * protocol message into its own later context). Rewriting every non-authentic row makes the
+ * exact wrapper server-controlled provenance.
+ *
+ * Notes:
+ * - Request-only: does not mutate persisted history/UI.
+ * - Scope: text parts of user and assistant rows that are not authentic payload rows, plus
+ *   string-bearing tool parts (input/output/errorText). Tool results carry attacker-controlled
+ *   repository content (file_read, bash, ...), so a wrapper inside them must be neutralized too
+ *   or repository text could masquerade as a protocol message in provider tool content.
+ */
+export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessage[]): MuxMessage[] {
+  let didChange = false;
+
+  const result = messages.map((msg) => {
+    if (msg.role !== "user" && msg.role !== "assistant") {
+      return msg;
+    }
+    const isAuthenticPeerRow = isAuthenticAgentPeerPayloadRow(msg);
+
+    // Plan feedback is authentic only when the row's `plan-review` metadata and its single
+    // envelope text part describe the same record (getAuthenticPlanReviewRecord); a row that
+    // fails that cross-check is treated like any pasted text.
+    const isAuthenticPlanReviewRow = getAuthenticPlanReviewRecord(msg) !== null;
+
+    let msgChanged = false;
+    const nextParts = msg.parts.map((part) => {
+      if (part.type === "text") {
+        let text = part.text;
+        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text);
+        if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text);
+        if (text === part.text) {
+          return part;
+        }
+        msgChanged = true;
+        return { ...part, text };
+      }
+      if (part.type === "dynamic-tool" || part.type.startsWith("tool-")) {
+        // Tool parts are treated as an opaque record here: the string-bearing payload fields are
+        // provider-bound JSON whose precise shape varies per tool state, so read them through an
+        // unknown-first boundary instead of asserting across unrelated part shapes.
+        const record: Record<string, unknown> = toRecord(part);
+        let partChanged = false;
+        const overrides: Record<string, unknown> = {};
+        for (const key of ["input", "output", "errorText"] as const) {
+          const neutralized = neutralizeStringsDeep(record[key]);
+          if (neutralized !== record[key]) {
+            overrides[key] = neutralized;
+            partChanged = true;
+          }
+        }
+        if (!partChanged) {
+          return part;
+        }
+        msgChanged = true;
+        // Merge in record space, then narrow back through the same unknown-first boundary the
+        // reads used: only string contents changed, so the part keeps its runtime shape.
+        const merged: Record<string, unknown> = { ...record, ...overrides };
+        return merged as typeof part;
+      }
+      return part;
+    });
+
+    if (!msgChanged) {
+      return msg;
+    }
+    didChange = true;
+    return { ...msg, parts: nextParts };
+  });
+
+  return didChange ? result : messages;
+}
+
+/**
+ * True only for a row the peer send path could have authored: assistant role, SYNTHETIC
+ * provenance (the send path persists payload rows exclusively as synthetic pre-turn rows —
+ * ordinary model output can carry corrupted-but-valid-looking metadata, never this marker),
+ * VALID peer metadata, AND a single text part that is exactly a well-formed envelope whose
+ * sender fields MATCH the metadata (the send path writes both from the same values). A corrupted
+ * row carrying just the discriminator, lookalike text, or an inconsistent metadata/envelope pair
+ * — where the UI would attribute one sender while the provider reads another — must not
+ * smuggle the exact wrapper past neutralization. Any other part shape is corrupted too: the
+ * tool-result replay keeps exactly one part, so extra parts would be dropped silently.
+ */
+function isAuthenticAgentPeerPayloadRow(msg: MuxMessage): boolean {
+  if (msg.role !== "assistant" || msg.metadata?.synthetic !== true) return false;
+  const meta = getValidAgentPeerMessageMeta(msg.metadata.muxMetadata);
+  const [part, ...rest] = msg.parts;
+  return (
+    meta != null &&
+    rest.length === 0 &&
+    part?.type === "text" &&
+    isEnvelopeFromSender(part.text, meta)
+  );
+}
+
+function isEnvelopeFromSender(text: string, meta: AgentPeerMessageMeta): boolean {
+  const parsed = parseAgentMessageEnvelope(text);
+  return (
+    parsed != null &&
+    parsed.from === meta.fromWorkspaceId &&
+    parsed.relationship === meta.relationship &&
+    parsed.fromTitle === meta.fromTitle
+  );
+}
+
+/**
+ * Replay authentic agent-message payload rows (peer and family messages) to the model as the
+ * result of a `receive_agent_message` call that Xum makes. Request-only: the persisted row, the
+ * transcript card and the fixed zero-peer-byte trigger stay as they are.
+ *
+ * Why: as assistant text, the model reads another agent's message as text it wrote itself and
+ * continues that pattern: a sender waiting for replies wrote the next reply as its own envelope
+ * (GLM-5.3-Flash: 5 of 8 runs; a line saying Xum inserted the row did not help, 4 of 8, and the
+ * model copied the line too), which the user then read as a delivery. The user role stops that
+ * but gives the sender's bytes the user's authority. A tool result is the channel models are
+ * trained to read as external data they did not write, with no user authority (0 of 8). The
+ * model cannot produce one: calling the tool itself only gets the SDK's unavailable-tool error,
+ * after which the model reported that it was still waiting (16 of 16).
+ *
+ * The result is a JSON object, not the wrapper text: the role and tool name mark provenance, and
+ * the same-turn neutralizer (neutralizeAgentEnvelopeLookalikesInModelToolParts) rewrites the
+ * wrapper in every tool result before each later step, which would change the replayed prefix.
+ * Neutralizing the fields here keeps them identical across steps.
+ */
+export function replayAgentMessagePayloadsAsToolResults(messages: MuxMessage[]): MuxMessage[] {
+  let didChange = false;
+  const result = messages.map((msg) => {
+    const delivery = readAgentMessageDelivery(msg);
+    if (delivery == null) return msg;
+    didChange = true;
+    const toolPart: MuxToolPart = {
+      type: "dynamic-tool",
+      // Provider tool-call IDs allow only [A-Za-z0-9_-] (Anthropic); row IDs are generated but
+      // come from persisted history.
+      toolCallId: `agent-message-${msg.id.replace(/[^A-Za-z0-9_-]/g, "_")}`,
+      toolName: AGENT_MESSAGE_DELIVERY_TOOL_NAME,
+      state: "output-available",
+      input: { message_id: msg.id },
+      output: neutralizeStringsDeep(delivery),
+    };
+    return { ...msg, parts: [toolPart] };
+  });
+  return didChange ? result : messages;
+}
+
+/** The delivery an authentic payload row carries; null for every other row. */
+function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null {
+  if (isAuthenticAgentPeerPayloadRow(msg)) {
+    const [part] = msg.parts;
+    return part.type === "text" ? parseAgentMessageEnvelope(part.text) : null;
+  }
+  // Family-message rows (task_message_parent, task_message_sibling) have no envelope: the
+  // sender comes from the header the server writes before the sender's bytes. A row whose
+  // header does not parse stays an assistant row.
+  if (!isFamilyMessagePayloadRow(msg) || msg.parts.length !== 1) return null;
+  const [part] = msg.parts;
+  if (part.type !== "text") return null;
+  const sender = parseFamilyMessageSender(part.text);
+  if (sender == null) return null;
+  return { from: sender.senderWorkspaceId, relationship: sender.relationship, message: part.text };
+}
+
+// dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
+function isFamilyMessagePayloadRow(msg: MuxMessage): boolean {
+  return (
+    msg.role === "assistant" &&
+    msg.metadata?.synthetic === true &&
+    msg.metadata.muxMetadata?.type === "family-message"
+  );
+}
+
+/**
+ * Same-turn counterpart for streamText's internal steps.
+ *
+ * The MuxMessage neutralizer above only sees the request built from persisted history. Tool
+ * calls executed DURING a turn never reach it: the SDK feeds their inputs and results straight
+ * into the next step, so repository text returned by bash/file_read in step N arrived at the
+ * provider with the exact wrapper in step N+1 (the history path only caught it on the NEXT turn).
+ *
+ * Scope is deliberately tool-call `input` and tool-result `output` ONLY. Text parts are left
+ * alone: at this seam the row metadata that proves a feedback/peer envelope authentic is gone,
+ * and the history path has already neutralized every non-authentic text row, so rewriting text
+ * here could only damage authentic envelopes. Returns the same array when nothing changed.
+ */
+export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
+  messages: ModelMessage[]
+): ModelMessage[] {
+  let didChange = false;
+
+  const result = messages.map((message): ModelMessage => {
+    let changedMessage = false;
+    const onChange = () => {
+      didChange = true;
+      changedMessage = true;
+    };
+    if (message.role === "tool") {
+      const content: ToolModelMessage["content"] = message.content.map((part) =>
+        neutralizeModelToolPart(part, onChange)
+      );
+      return changedMessage ? { ...message, content } : message;
+    }
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      const content: Exclude<AssistantModelMessage["content"], string> = message.content.map(
+        (part) => neutralizeModelToolPart(part, onChange)
+      );
+      return changedMessage ? { ...message, content } : message;
+    }
+    return message;
+  });
+
+  return didChange ? result : messages;
+}
+
+function neutralizeModelToolPart<P extends { type: string }>(part: P, onChange: () => void): P {
+  if (part.type === "tool-call") {
+    const call = part as P & ToolCallPart;
+    const input = neutralizeStringsDeep(call.input);
+    if (input === call.input) return part;
+    onChange();
+    return { ...part, input };
+  }
+  if (part.type === "tool-result") {
+    const toolResult = part as P & ToolResultPart;
+    // Covers every output variant (text/json/error-text/error-json/content); media `data`
+    // is base64 and never contains the wrapper, so those items keep their identity.
+    const output = neutralizeStringsDeep(toolResult.output);
+    if (output === toolResult.output) return part;
+    onChange();
+    return { ...part, output: output as ToolResultPart["output"] };
+  }
+  return part;
+}
+
+/** Unknown-first widening so tool-part payload fields can be read without cross-shape casts. */
+function toRecord(value: unknown): Record<string, unknown> {
+  return value as Record<string, unknown>;
+}
+
+/** Both neutralizers return the same reference when their tag is absent. */
+function neutralizeString(value: string): string {
+  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value));
+}
+
+/**
+ * Shape-preserving deep neutralization for JSON-serializable tool payloads. Returns the SAME
+ * reference when nothing contains the lookalike tag so unchanged parts/messages keep identity
+ * (binary leaves such as media byte arrays are never rebuilt because their entries never change).
+ *
+ * Iterative on purpose: tool results are arbitrary JSON from MCP/code-execution tools, and
+ * JSON.parse accepts nesting far deeper than a recursive walk survives — a RangeError here
+ * would fail the turn inside prepareStep. Post-order rebuild over an explicit stack, mirroring
+ * the attachment extractor's walk; repeated references are processed once and cycles are not
+ * descended twice.
+ */
+function neutralizeStringsDeep(value: unknown): unknown {
+  if (typeof value === "string") return neutralizeString(value);
+  if (typeof value !== "object" || value === null) return value;
+
+  /** Rebuilt replacement per changed node; nodes without changes keep their identity. */
+  const rebuilt = new Map<object, unknown>();
+  const processed = new Set<object>();
+  const visiting = new Set<object>();
+  const stack: Array<{ node: object; entered: boolean }> = [{ node: value, entered: false }];
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (!frame.entered) {
+      if (processed.has(frame.node) || visiting.has(frame.node)) {
+        stack.pop();
+        continue;
+      }
+      frame.entered = true;
+      visiting.add(frame.node);
+      const children: unknown[] = Array.isArray(frame.node)
+        ? frame.node
+        : Object.values(frame.node);
+      for (const child of children) {
+        if (typeof child !== "object" || child === null) continue;
+        if (processed.has(child) || visiting.has(child)) continue;
+        stack.push({ node: child, entered: false });
+      }
+      continue;
+    }
+    stack.pop();
+    visiting.delete(frame.node);
+    processed.add(frame.node);
+    let changed = false;
+    const rewrite = (child: unknown): unknown => {
+      if (typeof child === "string") {
+        const out = neutralizeString(child);
+        if (out !== child) changed = true;
+        return out;
+      }
+      if (typeof child === "object" && child !== null && rebuilt.has(child)) {
+        changed = true;
+        return rebuilt.get(child);
+      }
+      return child;
+    };
+    let next: unknown;
+    if (Array.isArray(frame.node)) {
+      next = frame.node.map(rewrite);
+    } else {
+      // Property KEYS are provider-bound text too: tool outputs are JSON.stringify'd into
+      // tool_result content and tool-call inputs travel as request JSON, so a wrapper tag
+      // hidden in a key would reach the model verbatim. Neutralize keys with the same rule as
+      // values and keep every entry on a collision (first-seen keeps the plain name, later ones
+      // get a stable " (n)" suffix) so nothing is dropped and output is a pure function of input.
+      const entries: Array<[string, unknown]> = [];
+      const taken = new Set<string>();
+      for (const [key, child] of Object.entries(frame.node as Record<string, unknown>)) {
+        let nextKey = neutralizeString(key);
+        if (nextKey !== key) changed = true;
+        for (let n = 2; taken.has(nextKey); n++) {
+          nextKey = `${neutralizeString(key)} (${n})`;
+          changed = true;
+        }
+        taken.add(nextKey);
+        entries.push([nextKey, rewrite(child)]);
+      }
+      next = Object.fromEntries(entries);
+    }
+    if (changed) rebuilt.set(frame.node, next);
+  }
+  return rebuilt.has(value) ? rebuilt.get(value) : value;
+}

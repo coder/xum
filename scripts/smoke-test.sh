@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Smoke test for the canonical @coder/xum npm package and legacy mux binary alias.
+# Tests that the package can be installed and the server starts correctly.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+# Logging functions
+log_info() {
+  echo -e "${GREEN}[INFO]${NC} $*"
+}
+
+log_error() {
+  echo -e "${RED}[ERROR]${NC} $*" >&2
+}
+
+log_warning() {
+  echo -e "${YELLOW}[WARNING]${NC} $*"
+}
+
+# Cleanup function
+cleanup() {
+  local exit_code=$?
+  log_info "Cleaning up..."
+
+  # Kill server if it's running
+  if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    log_info "Stopping server (PID: $SERVER_PID)..."
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+
+  # Remove test directory
+  if [[ -n "${TEST_DIR:-}" ]] && [[ -d "$TEST_DIR" ]]; then
+    log_info "Removing test directory: $TEST_DIR"
+    rm -rf "$TEST_DIR"
+  fi
+
+  if [[ $exit_code -eq 0 ]]; then
+    log_info "✅ Smoke test completed successfully"
+  else
+    log_error "❌ Smoke test failed with exit code $exit_code"
+  fi
+
+  exit $exit_code
+}
+
+trap cleanup EXIT INT TERM
+
+# Configuration
+PACKAGE_TARBALL="${PACKAGE_TARBALL:-}"
+SERVER_PORT="${SERVER_PORT:-3000}"
+SERVER_HOST="${SERVER_HOST:-localhost}"
+STARTUP_TIMEOUT="${STARTUP_TIMEOUT:-30}"
+HEALTHCHECK_TIMEOUT="${HEALTHCHECK_TIMEOUT:-10}"
+AUTH_TOKEN="smoke-test-token-$(date +%s)"
+# When set to "1", install without npm-shrinkwrap.json, resolving every dependency afresh.
+# This simulates package managers like `bun x` that ignore shrinkwrap, catching
+# dependency resolution issues that the lockfile would otherwise mask.
+SKIP_SHRINKWRAP="${SKIP_SHRINKWRAP:-0}"
+
+# Validate required arguments
+if [[ -z "$PACKAGE_TARBALL" ]]; then
+  log_error "PACKAGE_TARBALL environment variable must be set"
+  log_error "Usage: PACKAGE_TARBALL=/path/to/package.tgz $0"
+  exit 1
+fi
+
+if [[ ! -f "$PACKAGE_TARBALL" ]]; then
+  log_error "Package tarball not found: $PACKAGE_TARBALL"
+  exit 1
+fi
+
+# Convert to absolute path before changing directories
+PACKAGE_TARBALL=$(realpath "$PACKAGE_TARBALL")
+
+log_info "Starting smoke test for package: $PACKAGE_TARBALL"
+
+# Create temporary test directory
+TEST_DIR=$(mktemp -d)
+log_info "Created test directory: $TEST_DIR"
+
+cd "$TEST_DIR"
+
+# npm ignores the shrinkwrap of a tarball file, so `npm install <tarball>` would resolve every
+# dependency afresh. By default, install the way npm installs the published package from the
+# registry: exactly its npm-shrinkwrap.json, nested under node_modules/@coder/xum. `npm ci` fails
+# if the shrinkwrap leaves anything to resolve.
+log_info "Installing package..."
+if [[ "$SKIP_SHRINKWRAP" == "1" ]]; then
+  log_warning "SKIP_SHRINKWRAP=1: resolving dependencies without npm-shrinkwrap.json (simulating bun x)"
+  echo '{"name":"xum-smoke-test","version":"1.0.0","private":true}' >package.json
+  # Publish waves (e.g. AWS SDK) can transiently request sibling versions not yet visible on the registry.
+  if ! "$SCRIPT_DIR/retry.sh" 5 60 npm install --no-save "$PACKAGE_TARBALL"; then
+    log_error "Failed to install package"
+    exit 1
+  fi
+else
+  bun "$SCRIPT_DIR/generate-npm-shrinkwrap.ts" --tarball-install "$TEST_DIR" "$PACKAGE_TARBALL"
+  if ! "$SCRIPT_DIR/retry.sh" 3 30 npm ci --no-audit --no-fund; then
+    log_error "Failed to install package from its npm-shrinkwrap.json"
+    exit 1
+  fi
+fi
+
+log_info "✅ Package installed successfully"
+
+# Bun-managed servers stage updates by installing the downloaded tarball with this command
+# (installCommand in src/node/services/serverUpdate/staging.ts), and bun honors manifest fields npm
+# ignores. bun also ignores npm-shrinkwrap.json, so the no-shrinkwrap pass would only repeat this.
+if [[ "$SKIP_SHRINKWRAP" != "1" ]]; then
+  log_info "Installing package with bun like the server updater..."
+  BUN_INSTALL_DIR="$TEST_DIR/bun-install"
+  mkdir "$BUN_INSTALL_DIR"
+  echo '{"private":true}' >"$BUN_INSTALL_DIR/package.json"
+  if ! (cd "$BUN_INSTALL_DIR" && "$SCRIPT_DIR/retry.sh" 5 60 bun add --ignore-scripts --save-text-lockfile \
+    "$PACKAGE_TARBALL" --registry "${npm_config_registry:-https://registry.npmjs.org}"); then
+    log_error "bun failed to install the package the way the server updater does"
+    exit 1
+  fi
+  log_info "✅ Package installed with bun"
+fi
+
+# Verify both the canonical binary and downgrade-compatible alias are available.
+for binary in xum mux; do
+  if [[ ! -f "node_modules/.bin/$binary" ]]; then
+    log_error "$binary binary not found in node_modules/.bin/"
+    exit 1
+  fi
+done
+
+log_info "✅ xum and mux binaries found"
+
+# Test the canonical command and the legacy alias against the same ESM bundle.
+log_info "Testing xum api subcommand and mux compatibility alias..."
+if ! node_modules/.bin/xum api --help >/dev/null 2>&1; then
+  log_error "xum api --help failed - ESM bundle (api.mjs) may be missing from package"
+  exit 1
+fi
+if ! node_modules/.bin/mux --help >/dev/null 2>&1; then
+  log_error "legacy mux --help alias failed"
+  exit 1
+fi
+
+log_info "✅ canonical and legacy CLI entry points work"
+
+# Start the server in background
+log_info "Starting xum server on $SERVER_HOST:$SERVER_PORT..."
+node_modules/.bin/xum server --host "$SERVER_HOST" --port "$SERVER_PORT" --auth-token "$AUTH_TOKEN" >server.log 2>&1 &
+SERVER_PID=$!
+
+log_info "Server started with PID: $SERVER_PID"
+
+# Wait for server to start
+log_info "Waiting for server to start (timeout: ${STARTUP_TIMEOUT}s)..."
+ELAPSED=0
+while [[ $ELAPSED -lt $STARTUP_TIMEOUT ]]; do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    log_error "Server process died unexpectedly"
+    log_error "Server log:"
+    cat server.log
+    exit 1
+  fi
+
+  # Try to connect to the server
+  if curl -sf "http://${SERVER_HOST}:${SERVER_PORT}/health" >/dev/null 2>&1; then
+    log_info "✅ Server is responding"
+    break
+  fi
+
+  sleep 1
+  ELAPSED=$((ELAPSED + 1))
+done
+
+if [[ $ELAPSED -ge $STARTUP_TIMEOUT ]]; then
+  log_error "Server failed to start within ${STARTUP_TIMEOUT}s"
+  log_error "Server log:"
+  cat server.log
+  exit 1
+fi
+
+# Test healthcheck endpoint
+log_info "Testing healthcheck endpoint..."
+HEALTH_RESPONSE=$(curl -sf "http://${SERVER_HOST}:${SERVER_PORT}/health" || true)
+
+if [[ -z "$HEALTH_RESPONSE" ]]; then
+  log_error "Healthcheck returned empty response"
+  exit 1
+fi
+
+log_info "Healthcheck response: $HEALTH_RESPONSE"
+
+# Verify healthcheck response format
+if ! echo "$HEALTH_RESPONSE" | jq -e '.status == "ok"' >/dev/null 2>&1; then
+  log_error "Healthcheck response does not contain expected 'status: ok'"
+  log_error "Response: $HEALTH_RESPONSE"
+  exit 1
+fi
+
+log_info "✅ Healthcheck endpoint returned valid response"
+
+# Test that server is actually serving content
+log_info "Testing root endpoint..."
+if ! curl -sf "http://${SERVER_HOST}:${SERVER_PORT}/" >/dev/null 2>&1; then
+  log_error "Failed to fetch root endpoint"
+  exit 1
+fi
+
+log_info "✅ Root endpoint is accessible"
+
+# Test oRPC functionality - this exercises MockBrowserWindow methods like isDestroyed()
+# Uses Node.js with @orpc/client since oRPC uses its own RPC protocol (not simple REST)
+log_info "Testing oRPC endpoints via HTTP and WebSocket..."
+
+# Create a temporary git repo for the test project
+PROJECT_DIR=$(mktemp -d)
+git init -b main "$PROJECT_DIR" >/dev/null 2>&1
+git -C "$PROJECT_DIR" config user.email "test@example.com"
+git -C "$PROJECT_DIR" config commit.gpgSign false
+git -C "$PROJECT_DIR" config user.name "Test User"
+touch "$PROJECT_DIR/README.md"
+git -C "$PROJECT_DIR" add .
+git -C "$PROJECT_DIR" commit -m "Initial commit" >/dev/null 2>&1
+
+# Run oRPC tests via Node.js using the installed xum package's dependencies, resolved from the
+# package's folder because npm nests them there. The xum package includes @orpc/client.
+(cd node_modules/@coder/xum && node -e "
+const { RPCLink } = require('@orpc/client/fetch');
+const { createORPCClient } = require('@orpc/client');
+const WebSocket = require('ws');
+
+const ORPC_ORIGIN = 'http://${SERVER_HOST}:${SERVER_PORT}';
+const WS_URL = 'ws://${SERVER_HOST}:${SERVER_PORT}/orpc/ws';
+const PROJECT_DIR = '$PROJECT_DIR';
+
+async function runTests() {
+  // Test 1: HTTP oRPC client - create project
+  console.log('Testing oRPC project creation via HTTP...');
+  // oRPC >=1.14 splits the request URL into origin + path-only url.
+  const httpLink = new RPCLink({
+    origin: ORPC_ORIGIN,
+    url: '/orpc',
+    headers: { 'Authorization': 'Bearer ${AUTH_TOKEN}' }
+  });
+  const client = createORPCClient(httpLink);
+
+  const projectResult = await client.projects.create({ projectPath: PROJECT_DIR });
+  if (!projectResult.success) {
+    throw new Error('Project creation failed: ' + JSON.stringify(projectResult));
+  }
+  console.log('✅ Project created via oRPC HTTP');
+
+  // Trust the project so workspace creation succeeds (backend rejects untrusted projects)
+  await client.projects.setTrust({ projectPath: PROJECT_DIR, trusted: true });
+  console.log('✅ Project trusted via oRPC HTTP');
+
+  // Test 2: HTTP oRPC client - create workspace
+  console.log('Testing oRPC workspace creation via HTTP...');
+  const workspaceResult = await client.workspace.create({
+    projectPath: PROJECT_DIR,
+    branchName: 'smoke-test-branch',
+    trunkBranch: 'main'
+  });
+  if (!workspaceResult.success) {
+    throw new Error('Workspace creation failed: ' + JSON.stringify(workspaceResult));
+  }
+  console.log('✅ Workspace created via oRPC HTTP (id: ' + workspaceResult.metadata.id + ')');
+
+  // Test 3: WebSocket connection
+  console.log('Testing oRPC WebSocket connection...');
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(WS_URL, { headers: { 'Authorization': 'Bearer ${AUTH_TOKEN}' } });
+    const timeout = setTimeout(() => {
+      ws.close();
+      reject(new Error('WebSocket connection timed out'));
+    }, 5000);
+
+    ws.on('open', () => {
+      console.log('✅ WebSocket connected successfully');
+      clearTimeout(timeout);
+      ws.close();
+      resolve();
+    });
+
+    ws.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(new Error('WebSocket error: ' + err.message));
+    });
+  });
+
+  console.log('🎉 All oRPC tests passed!');
+}
+
+runTests().catch(err => {
+  console.error('oRPC test failed:', err.message);
+  process.exit(1);
+});
+") 2>&1
+
+ORPC_EXIT_CODE=$?
+if [[ $ORPC_EXIT_CODE -ne 0 ]]; then
+  log_error "oRPC tests failed"
+  rm -rf "$PROJECT_DIR"
+  exit 1
+fi
+
+log_info "✅ oRPC HTTP and WebSocket tests passed"
+
+# Cleanup test project
+rm -rf "$PROJECT_DIR"
+
+# All tests passed
+log_info "🎉 All smoke tests passed!"

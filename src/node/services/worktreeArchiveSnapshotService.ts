@@ -1,0 +1,1213 @@
+import assert from "node:assert/strict";
+import * as fsPromises from "node:fs/promises";
+import * as path from "node:path";
+
+import { Err, Ok, type Result } from "@/common/types/result";
+import type { ArchiveLossyUntrackedFilesConfirmation } from "@/common/orpc/schemas/api";
+import type { WorkspaceMetadata } from "@/common/types/workspace";
+import { getSrcBaseDir, isWorktreeRuntime } from "@/common/types/runtime";
+import { getErrorMessage } from "@/common/utils/errors";
+import type {
+  WorktreeArchiveSnapshot,
+  WorktreeArchiveSnapshotProject,
+} from "@/common/schemas/project";
+import type { Config } from "@/node/config";
+import { detectDefaultTrunkBranch } from "@/node/git";
+import { ContainerManager } from "@/node/multiProject/containerManager";
+import { isGitRepository } from "@/node/utils/pathUtils";
+import { createRuntime } from "@/node/runtime/runtimeFactory";
+import type { InitLogger } from "@/node/runtime/Runtime";
+import { coerceNonEmptyString, findWorkspaceEntry } from "@/node/services/taskUtils";
+import { getWorkspaceProjectRepos } from "@/node/services/workspaceProjectRepos";
+import { log } from "@/node/services/log";
+import { execFileAsync } from "@/node/utils/disposableExec";
+import { GIT_NO_HOOKS_ENV } from "@/node/utils/gitNoHooksEnv";
+import { isPathInsideDir } from "@/node/utils/pathUtils";
+import { STAGED_ATTACHMENT_DIRS } from "@/common/constants/stagedAttachments";
+import { stagedAttachmentMirrorMatchesCheckout } from "@/node/utils/attachments/stageWorkspaceAttachment";
+import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
+
+const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_DIR_NAME = "archive-state";
+const SNAPSHOT_METADATA_FILE_NAME = "metadata.json";
+const NOOP_INIT_LOGGER: InitLogger = {
+  logStep: () => undefined,
+  logStdout: () => undefined,
+  logStderr: () => undefined,
+  logComplete: () => undefined,
+  enterHookPhase: () => undefined,
+};
+
+type CaptureSnapshotForArchiveError = string | ArchiveLossyUntrackedFilesConfirmation;
+
+interface CreatedRestoreWorkspace {
+  projectPath: string;
+  projectName: string;
+  workspacePath: string;
+}
+
+function getPersistedWorkspaceName(workspace: { name?: string; path: string }): string | undefined {
+  const explicitName = coerceNonEmptyString(workspace.name);
+  if (explicitName) {
+    return explicitName;
+  }
+
+  const pathBasename = path.basename(workspace.path.trim());
+  return pathBasename.length > 0 ? pathBasename : undefined;
+}
+
+function findWorkspaceEntryByIdOrPath(
+  config: Config,
+  configSnapshot: ReturnType<Config["loadConfigOrDefault"]>,
+  workspaceId: string
+): ReturnType<typeof findWorkspaceEntry> {
+  const directMatch = findWorkspaceEntry(configSnapshot, workspaceId);
+  if (directMatch) {
+    return directMatch;
+  }
+
+  const locatedWorkspace = config.findWorkspace(workspaceId);
+  if (!locatedWorkspace) {
+    return null;
+  }
+
+  const projectConfig = configSnapshot.projects.get(locatedWorkspace.projectPath);
+  const workspace = projectConfig?.workspaces.find(
+    (entry) => entry.path === locatedWorkspace.workspacePath
+  );
+  if (!workspace) {
+    return null;
+  }
+
+  return {
+    projectPath: locatedWorkspace.projectPath,
+    workspace,
+  };
+}
+
+/**
+ * Staged attachments a snapshot archive would lose (#4895). The staging dirs are git-ignored, so
+ * git lists them at best as part of an untracked `.xum/` directory, and not at all when the repo
+ * tracks files under `.xum/` or `.mux/`. A staged file survives only through its session-dir
+ * mirror copy (restored after unarchive), so list every entry without a valid one: legacy `.mux`
+ * uploads (never mirrored), non-canonical names, symlinks and special files, and files whose
+ * mirror is missing or holds different bytes. Draft-only uploads that were never staged into the
+ * checkout are invisible here (they live in renderer storage).
+ * Never follows symlinks; an unreadable directory is listed itself (fail closed).
+ */
+async function listUnmirroredStagedAttachments(
+  workspacePath: string,
+  sessionDir: string
+): Promise<string[]> {
+  const lossy: string[] = [];
+  const isRealDir = async (absolute: string): Promise<boolean> => {
+    try {
+      return (await fsPromises.lstat(absolute)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  // Staged uploads are `<stagingDir>/<uuid>/<name>`; anything deeper is listed, not walked.
+  const visit = async (relative: string, depth: number): Promise<void> => {
+    let entries;
+    try {
+      entries = await fsPromises.readdir(path.join(workspacePath, relative), {
+        withFileTypes: true,
+      });
+    } catch {
+      lossy.push(`${relative}/`);
+      return;
+    }
+    for (const entry of entries) {
+      const entryPath = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (depth === 0) await visit(entryPath, 1);
+        else lossy.push(`${entryPath}/`);
+      } else if (!entry.isFile() || !(await hasValidMirror(entryPath))) {
+        lossy.push(entryPath);
+      }
+    }
+  };
+  const hasValidMirror = (stagedPath: string): Promise<boolean> =>
+    stagedAttachmentMirrorMatchesCheckout({ workspacePath, sessionDir, stagedPath });
+  for (const stagingDir of STAGED_ATTACHMENT_DIRS) {
+    // Only a real directory chain (no symlinked `.xum` or staging dir) holds staged uploads.
+    const [metadataDir] = stagingDir.split("/");
+    if (
+      !(await isRealDir(path.join(workspacePath, metadataDir))) ||
+      !(await isRealDir(path.join(workspacePath, stagingDir)))
+    ) {
+      continue;
+    }
+    await visit(stagingDir, 0);
+  }
+  return lossy;
+}
+
+export class WorktreeArchiveSnapshotService {
+  constructor(private readonly config: Config) {}
+
+  async preflightSnapshotForArchive(args: {
+    workspaceId: string;
+    workspaceMetadata: WorkspaceMetadata;
+  }): Promise<Result<void>> {
+    assert(
+      args.workspaceId.trim().length > 0,
+      "preflightSnapshotForArchive: workspaceId must be non-empty"
+    );
+
+    if (!isWorktreeRuntime(args.workspaceMetadata.runtimeConfig)) {
+      return Err("Archive snapshots are only supported for worktree runtimes");
+    }
+
+    const configSnapshot = this.config.loadConfigOrDefault();
+    const workspaceEntry = findWorkspaceEntryByIdOrPath(
+      this.config,
+      configSnapshot,
+      args.workspaceId
+    );
+    if (!workspaceEntry) {
+      return Err("Workspace not found in config");
+    }
+
+    const workspaceName = getPersistedWorkspaceName(workspaceEntry.workspace);
+    if (!workspaceName) {
+      return Err("Workspace is missing its persisted branch name");
+    }
+
+    const projectRepos = getWorkspaceProjectRepos({
+      // Outside the agent loop: the host's runtimes.
+      runtimeFactory: nodeRuntimeFactory,
+      workspaceId: args.workspaceId,
+      workspaceName,
+      workspacePath: workspaceEntry.workspace.path,
+      runtimeConfig: args.workspaceMetadata.runtimeConfig,
+      projectPath: args.workspaceMetadata.projectPath,
+      projectName: args.workspaceMetadata.projectName,
+      projects: workspaceEntry.workspace.projects,
+    });
+    assert(
+      projectRepos.length > 0,
+      "preflightSnapshotForArchive: expected at least one project repo"
+    );
+
+    try {
+      for (const projectRepo of projectRepos) {
+        await this.ensureNoUnsupportedUntrackedFiles(
+          projectRepo.repoCwd,
+          path.join(this.config.sessionsDir, args.workspaceId)
+        );
+        await this.ensureNoDirtySubmodules(projectRepo.repoCwd);
+      }
+      return Ok(undefined);
+    } catch (error) {
+      return Err(`Failed to capture archive snapshot: ${getErrorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Collect all unsupported untracked file paths across every project repo in the workspace.
+   * Returns a flat sorted array of relative paths (each prefixed with the project name for
+   * multi-project workspaces). Does not throw on untracked files — callers decide the policy.
+   *
+   * Other blockers (missing workspace, wrong runtime, dirty submodules) still produce `Err()`.
+   */
+  async getUnsupportedUntrackedPaths(args: {
+    workspaceId: string;
+    workspaceMetadata: WorkspaceMetadata;
+  }): Promise<Result<string[]>> {
+    assert(
+      args.workspaceId.trim().length > 0,
+      "getUnsupportedUntrackedPaths: workspaceId must be non-empty"
+    );
+
+    if (!isWorktreeRuntime(args.workspaceMetadata.runtimeConfig)) {
+      return Err("Archive snapshots are only supported for worktree runtimes");
+    }
+
+    const configSnapshot = this.config.loadConfigOrDefault();
+    const workspaceEntry = findWorkspaceEntryByIdOrPath(
+      this.config,
+      configSnapshot,
+      args.workspaceId
+    );
+    if (!workspaceEntry) {
+      return Err("Workspace not found in config");
+    }
+
+    const workspaceName = getPersistedWorkspaceName(workspaceEntry.workspace);
+    if (!workspaceName) {
+      return Err("Workspace is missing its persisted branch name");
+    }
+
+    const projectRepos = getWorkspaceProjectRepos({
+      // Outside the agent loop: the host's runtimes.
+      runtimeFactory: nodeRuntimeFactory,
+      workspaceId: args.workspaceId,
+      workspaceName,
+      workspacePath: workspaceEntry.workspace.path,
+      runtimeConfig: args.workspaceMetadata.runtimeConfig,
+      projectPath: args.workspaceMetadata.projectPath,
+      projectName: args.workspaceMetadata.projectName,
+      projects: workspaceEntry.workspace.projects,
+    });
+    assert(
+      projectRepos.length > 0,
+      "getUnsupportedUntrackedPaths: expected at least one project repo"
+    );
+
+    try {
+      // Dirty submodules are still a hard blocker — check them first.
+      for (const projectRepo of projectRepos) {
+        await this.ensureNoDirtySubmodules(projectRepo.repoCwd);
+      }
+
+      const allUntrackedPaths: string[] = [];
+      for (const projectRepo of projectRepos) {
+        const paths = await this.listUnsupportedUntrackedFiles(
+          projectRepo.repoCwd,
+          path.join(this.config.sessionsDir, args.workspaceId)
+        );
+        if (projectRepos.length > 1) {
+          // Prefix with project name for disambiguation in multi-project workspaces.
+          for (const p of paths) {
+            allUntrackedPaths.push(`${projectRepo.projectName}/${p}`);
+          }
+        } else {
+          allUntrackedPaths.push(...paths);
+        }
+      }
+
+      return Ok(allUntrackedPaths.sort());
+    } catch (error) {
+      return Err(`Failed to check archive readiness: ${getErrorMessage(error)}`);
+    }
+  }
+
+  async captureSnapshotForArchive(args: {
+    workspaceId: string;
+    workspaceMetadata: WorkspaceMetadata;
+    /**
+     * When provided, the capture re-verifies the current untracked-file set against these
+     * acknowledged paths instead of throwing unconditionally. If the sets still match,
+     * capture proceeds (lossy). If they diverge, capture fails safely.
+     * When omitted, any untracked files cause the default strict failure.
+     */
+    acknowledgedUntrackedPaths?: string[];
+  }): Promise<Result<WorktreeArchiveSnapshot, CaptureSnapshotForArchiveError>> {
+    assert(
+      args.workspaceId.trim().length > 0,
+      "captureSnapshotForArchive: workspaceId must be non-empty"
+    );
+
+    if (!isWorktreeRuntime(args.workspaceMetadata.runtimeConfig)) {
+      return Err("Archive snapshots are only supported for worktree runtimes");
+    }
+
+    const configSnapshot = this.config.loadConfigOrDefault();
+    const workspaceEntry = findWorkspaceEntryByIdOrPath(
+      this.config,
+      configSnapshot,
+      args.workspaceId
+    );
+    if (!workspaceEntry) {
+      return Err("Workspace not found in config");
+    }
+
+    const workspaceName = getPersistedWorkspaceName(workspaceEntry.workspace);
+    if (!workspaceName) {
+      return Err("Workspace is missing its persisted branch name");
+    }
+
+    const sessionDir = path.join(this.config.sessionsDir, args.workspaceId);
+    const stateDir = path.join(sessionDir, SNAPSHOT_DIR_NAME);
+    const tempStateDir = path.join(
+      sessionDir,
+      `${SNAPSHOT_DIR_NAME}.tmp-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    );
+
+    await fsPromises.mkdir(sessionDir, { recursive: true });
+    await fsPromises.rm(tempStateDir, { recursive: true, force: true });
+    await fsPromises.mkdir(tempStateDir, { recursive: true });
+
+    try {
+      const projectRepos = getWorkspaceProjectRepos({
+        // Outside the agent loop: the host's runtimes.
+        runtimeFactory: nodeRuntimeFactory,
+        workspaceId: args.workspaceId,
+        workspaceName,
+        workspacePath: workspaceEntry.workspace.path,
+        runtimeConfig: args.workspaceMetadata.runtimeConfig,
+        projectPath: args.workspaceMetadata.projectPath,
+        projectName: args.workspaceMetadata.projectName,
+        projects: workspaceEntry.workspace.projects,
+      });
+      assert(
+        projectRepos.length > 0,
+        "captureSnapshotForArchive: expected at least one project repo"
+      );
+
+      const taskBaseCommitShaByProjectPath = this.buildTaskBaseCommitShaByProjectPath({
+        primaryProjectPath: args.workspaceMetadata.projectPath,
+        taskBaseCommitSha: workspaceEntry.workspace.taskBaseCommitSha,
+        taskBaseCommitShaByProjectPath: workspaceEntry.workspace.taskBaseCommitShaByProjectPath,
+      });
+
+      const projectSnapshots: WorktreeArchiveSnapshotProject[] = [];
+      for (const projectRepo of projectRepos) {
+        const currentUntracked = await this.listUnsupportedUntrackedFiles(
+          projectRepo.repoCwd,
+          sessionDir
+        );
+        if (args.acknowledgedUntrackedPaths != null) {
+          // Re-verify untracked files at capture time to close the race window between
+          // the preflight check and actual snapshot capture. Any files created after the
+          // user reviewed the dialog are caught here.
+          // Paths the user acknowledged but that no longer exist are harmless — only
+          // new (unacknowledged) paths are dangerous.
+          const acknowledgedSet = new Set(args.acknowledgedUntrackedPaths);
+          const newPaths = currentUntracked.filter((p) => !acknowledgedSet.has(p));
+          if (newPaths.length > 0) {
+            return this.buildUntrackedConfirmationErr({
+              workspaceId: args.workspaceId,
+              workspaceMetadata: args.workspaceMetadata,
+            });
+          }
+        } else if (currentUntracked.length > 0) {
+          return this.buildUntrackedConfirmationErr({
+            workspaceId: args.workspaceId,
+            workspaceMetadata: args.workspaceMetadata,
+          });
+        }
+        await this.ensureNoDirtySubmodules(projectRepo.repoCwd);
+
+        const trunkBranch = await this.resolveTrunkBranch({
+          taskTrunkBranch: workspaceEntry.workspace.taskTrunkBranch,
+          projectPath: projectRepo.projectPath,
+        });
+        const branchName = await this.resolveSnapshotBranchName(projectRepo.repoCwd, workspaceName);
+        const headSha = await this.gitStdout(projectRepo.repoCwd, ["rev-parse", "HEAD"]);
+        const baseSha =
+          taskBaseCommitShaByProjectPath[projectRepo.projectPath] ||
+          (await this.gitStdout(projectRepo.repoCwd, ["merge-base", trunkBranch, "HEAD"]));
+
+        const commitCount = Number(
+          await this.gitStdout(projectRepo.repoCwd, [
+            "rev-list",
+            "--count",
+            `${baseSha}..${headSha}`,
+          ])
+        );
+        assert(
+          Number.isFinite(commitCount) && commitCount >= 0,
+          "captureSnapshotForArchive: invalid commit count"
+        );
+
+        let committedPatchPath: string | undefined;
+        const committedPatch =
+          commitCount > 0
+            ? await this.runGitCommand(projectRepo.repoCwd, [
+                "format-patch",
+                "--stdout",
+                "--binary",
+                `${baseSha}..${headSha}`,
+              ])
+            : "";
+        if (committedPatch.trim().length > 0) {
+          committedPatchPath = await this.writeArtifact({
+            sessionDir,
+            stateDir: tempStateDir,
+            fileName: `${projectRepo.storageKey}.series.mbox`,
+            contents: committedPatch,
+          });
+        }
+
+        const stagedPatch = await this.runGitCommand(projectRepo.repoCwd, [
+          "diff",
+          "--cached",
+          "--binary",
+        ]);
+        const stagedPatchPath =
+          stagedPatch.trim().length > 0
+            ? await this.writeArtifact({
+                sessionDir,
+                stateDir: tempStateDir,
+                fileName: `${projectRepo.storageKey}.staged.patch`,
+                contents: stagedPatch,
+              })
+            : undefined;
+
+        const unstagedPatch = await this.runGitCommand(projectRepo.repoCwd, ["diff", "--binary"]);
+        const unstagedPatchPath =
+          unstagedPatch.trim().length > 0
+            ? await this.writeArtifact({
+                sessionDir,
+                stateDir: tempStateDir,
+                fileName: `${projectRepo.storageKey}.unstaged.patch`,
+                contents: unstagedPatch,
+              })
+            : undefined;
+
+        projectSnapshots.push({
+          projectPath: projectRepo.projectPath,
+          projectName: projectRepo.projectName,
+          storageKey: projectRepo.storageKey,
+          branchName,
+          trunkBranch,
+          baseSha,
+          headSha,
+          committedPatchPath,
+          stagedPatchPath,
+          unstagedPatchPath,
+        });
+      }
+
+      const snapshot: WorktreeArchiveSnapshot = {
+        version: SNAPSHOT_VERSION,
+        capturedAt: new Date().toISOString(),
+        stateDirPath: SNAPSHOT_DIR_NAME,
+        projects: projectSnapshots,
+      };
+
+      await fsPromises.writeFile(
+        path.join(tempStateDir, SNAPSHOT_METADATA_FILE_NAME),
+        JSON.stringify(snapshot, null, 2),
+        "utf-8"
+      );
+      await fsPromises.rm(stateDir, { recursive: true, force: true });
+      await fsPromises.rename(tempStateDir, stateDir);
+
+      return Ok(snapshot);
+    } catch (error) {
+      return Err(`Failed to capture archive snapshot: ${getErrorMessage(error)}`);
+    } finally {
+      await fsPromises.rm(tempStateDir, { recursive: true, force: true });
+    }
+  }
+
+  async restoreSnapshotAfterUnarchive(args: {
+    workspaceId: string;
+    workspaceMetadata: WorkspaceMetadata;
+  }): Promise<Result<"restored" | "skipped">> {
+    assert(
+      args.workspaceId.trim().length > 0,
+      "restoreSnapshotAfterUnarchive: workspaceId must be non-empty"
+    );
+
+    const configSnapshot = this.config.loadConfigOrDefault();
+    const workspaceEntry = findWorkspaceEntryByIdOrPath(
+      this.config,
+      configSnapshot,
+      args.workspaceId
+    );
+    if (!workspaceEntry) {
+      return Err("Workspace not found in config");
+    }
+
+    const snapshot = workspaceEntry.workspace.worktreeArchiveSnapshot;
+    if (!snapshot) {
+      return Ok("skipped");
+    }
+
+    if (!isWorktreeRuntime(args.workspaceMetadata.runtimeConfig)) {
+      return Err("Archive snapshot restore is only supported for worktree runtimes");
+    }
+
+    const persistedWorkspacePath = workspaceEntry.workspace.path;
+    const workspaceName = getPersistedWorkspaceName(workspaceEntry.workspace);
+    if (!workspaceName) {
+      return Err("Workspace is missing its persisted branch name");
+    }
+
+    const createdWorkspaces: CreatedRestoreWorkspace[] = [];
+    let containerCreated = false;
+    let restoredCheckoutReadyForWriteback = false;
+
+    try {
+      if (await this.pathExists(persistedWorkspacePath)) {
+        const existingProjectSnapshot =
+          snapshot.projects.length === 1 ? snapshot.projects[0] : undefined;
+        if (
+          existingProjectSnapshot &&
+          (await this.existingCheckoutMatchesSnapshot({
+            workspaceId: args.workspaceId,
+            workspaceName,
+            workspacePath: persistedWorkspacePath,
+            projectSnapshot: existingProjectSnapshot,
+          }))
+        ) {
+          await this.clearSnapshotState(args.workspaceId, snapshot);
+          return Ok("skipped");
+        }
+
+        throw new Error(
+          "Persisted workspace path already exists; snapshot restore will not discard saved recovery data until the checkout is reconciled manually."
+        );
+      }
+      for (const projectSnapshot of snapshot.projects) {
+        const restoreBranchName = await this.resolveRestoreBranchName({
+          projectPath: projectSnapshot.projectPath,
+          workspaceName,
+          snapshotBranchName: projectSnapshot.branchName,
+          snapshotHeadSha: projectSnapshot.headSha,
+        });
+        const branchRefSha = await this.tryGitStdout(projectSnapshot.projectPath, [
+          "rev-parse",
+          `refs/heads/${restoreBranchName}`,
+        ]);
+        if (branchRefSha && branchRefSha !== projectSnapshot.headSha) {
+          throw new Error(
+            `Refusing to restore ${projectSnapshot.projectName}: local branch ${restoreBranchName} no longer matches the archived snapshot.`
+          );
+        }
+
+        const headShaAvailable = await this.gitCommitExists(
+          projectSnapshot.projectPath,
+          projectSnapshot.headSha
+        );
+        const startPoint = branchRefSha
+          ? undefined
+          : headShaAvailable
+            ? projectSnapshot.headSha
+            : projectSnapshot.baseSha;
+
+        const trusted = configSnapshot.projects.get(projectSnapshot.projectPath)?.trusted === true;
+        const runtime = createRuntime(args.workspaceMetadata.runtimeConfig, {
+          projectPath: projectSnapshot.projectPath,
+          workspaceName,
+        });
+        const restoreResult = await runtime.createWorkspace({
+          projectPath: projectSnapshot.projectPath,
+          branchName: restoreBranchName,
+          trunkBranch: projectSnapshot.trunkBranch,
+          directoryName: workspaceName,
+          startPoint,
+          skipRemoteSync: true,
+          workspacePathOverride:
+            snapshot.projects.length === 1 ? persistedWorkspacePath : undefined,
+          initLogger: NOOP_INIT_LOGGER,
+          trusted,
+        });
+        if (!restoreResult.success || !restoreResult.workspacePath) {
+          throw new Error(
+            `Failed to recreate ${projectSnapshot.projectName}: ${
+              restoreResult.error ?? "runtime did not return a workspace path"
+            }`
+          );
+        }
+
+        createdWorkspaces.push({
+          projectPath: projectSnapshot.projectPath,
+          projectName: projectSnapshot.projectName,
+          workspacePath: restoreResult.workspacePath,
+        });
+
+        if (!headShaAvailable) {
+          const committedPatchPath = projectSnapshot.committedPatchPath
+            ? this.resolveSessionRelativePath(
+                path.join(this.config.sessionsDir, args.workspaceId),
+                projectSnapshot.committedPatchPath
+              )
+            : undefined;
+          const committedPatchAvailable =
+            committedPatchPath !== undefined && (await this.pathExists(committedPatchPath));
+          const committedHistoryWasCaptured = projectSnapshot.baseSha !== projectSnapshot.headSha;
+          if (committedHistoryWasCaptured && !committedPatchAvailable) {
+            throw new Error(
+              `Failed to restore ${projectSnapshot.projectName}: archived committed history is unavailable.`
+            );
+          }
+          if (committedPatchAvailable && committedPatchPath) {
+            await this.runGitCommand(restoreResult.workspacePath, [
+              "am",
+              "--3way",
+              committedPatchPath,
+            ]);
+          }
+        }
+
+        if (projectSnapshot.stagedPatchPath) {
+          const stagedPatchPath = this.resolveSessionRelativePath(
+            path.join(this.config.sessionsDir, args.workspaceId),
+            projectSnapshot.stagedPatchPath
+          );
+          if (!(await this.pathExists(stagedPatchPath))) {
+            throw new Error(
+              `Failed to restore ${projectSnapshot.projectName}: staged patch artifact is unavailable.`
+            );
+          }
+          await this.runGitCommand(restoreResult.workspacePath, [
+            "apply",
+            "--index",
+            "--binary",
+            stagedPatchPath,
+          ]);
+        }
+
+        if (projectSnapshot.unstagedPatchPath) {
+          const unstagedPatchPath = this.resolveSessionRelativePath(
+            path.join(this.config.sessionsDir, args.workspaceId),
+            projectSnapshot.unstagedPatchPath
+          );
+          if (!(await this.pathExists(unstagedPatchPath))) {
+            throw new Error(
+              `Failed to restore ${projectSnapshot.projectName}: unstaged patch artifact is unavailable.`
+            );
+          }
+          await this.runGitCommand(restoreResult.workspacePath, [
+            "apply",
+            "--binary",
+            unstagedPatchPath,
+          ]);
+        }
+      }
+
+      if (snapshot.projects.length > 1) {
+        const srcBaseDir =
+          getSrcBaseDir(args.workspaceMetadata.runtimeConfig) ?? this.config.srcDir;
+        const containerManager = new ContainerManager(srcBaseDir);
+        await containerManager.createContainer(
+          workspaceName,
+          createdWorkspaces.map((workspace) => ({
+            projectName: workspace.projectName,
+            workspacePath: workspace.workspacePath,
+          }))
+        );
+        containerCreated = true;
+      }
+
+      restoredCheckoutReadyForWriteback = true;
+      await this.clearSnapshotState(args.workspaceId, snapshot);
+      return Ok("restored");
+    } catch (error) {
+      log.debug("Failed to restore worktree archive snapshot", {
+        workspaceId: args.workspaceId,
+        error: getErrorMessage(error),
+      });
+      if (!restoredCheckoutReadyForWriteback) {
+        await this.cleanupFailedRestore({
+          workspaceName,
+          runtimeConfig: args.workspaceMetadata.runtimeConfig,
+          createdWorkspaces,
+          containerCreated,
+        });
+        return Err(`Failed to restore archive snapshot: ${getErrorMessage(error)}`);
+      }
+
+      log.debug("Keeping restored worktree despite snapshot cleanup/writeback failure", {
+        workspaceId: args.workspaceId,
+        error: getErrorMessage(error),
+      });
+      return Ok("restored");
+    }
+  }
+
+  private buildTaskBaseCommitShaByProjectPath(args: {
+    primaryProjectPath: string;
+    taskBaseCommitSha?: string;
+    taskBaseCommitShaByProjectPath?: Record<string, string>;
+  }): Record<string, string> {
+    const baseCommitShaByProjectPath: Record<string, string> = {};
+    for (const [projectPath, value] of Object.entries(args.taskBaseCommitShaByProjectPath ?? {})) {
+      const sha = value.trim();
+      if (sha.length > 0) {
+        baseCommitShaByProjectPath[projectPath] = sha;
+      }
+    }
+
+    const primaryBaseSha = args.taskBaseCommitSha?.trim();
+    if (primaryBaseSha) {
+      baseCommitShaByProjectPath[args.primaryProjectPath] = primaryBaseSha;
+    }
+
+    return baseCommitShaByProjectPath;
+  }
+
+  private async resolveTrunkBranch(args: {
+    taskTrunkBranch?: string;
+    projectPath: string;
+  }): Promise<string> {
+    const configuredTrunkBranch = args.taskTrunkBranch?.trim();
+    if (configuredTrunkBranch) {
+      return configuredTrunkBranch;
+    }
+
+    return detectDefaultTrunkBranch(args.projectPath);
+  }
+
+  /**
+   * Fetch the current untracked-file set for a workspace and return an
+   * `Err` asking the user to re-confirm. Used by `captureSnapshotForArchive`
+   * when untracked files are detected that the user hasn't acknowledged.
+   */
+  private async buildUntrackedConfirmationErr(args: {
+    workspaceId: string;
+    workspaceMetadata: WorkspaceMetadata;
+  }): Promise<Result<never, CaptureSnapshotForArchiveError>> {
+    const latestUntrackedResult = await this.getUnsupportedUntrackedPaths({
+      workspaceId: args.workspaceId,
+      workspaceMetadata: args.workspaceMetadata,
+    });
+    if (!latestUntrackedResult.success) {
+      return Err(latestUntrackedResult.error);
+    }
+    assert(
+      latestUntrackedResult.data.length > 0,
+      "captureSnapshotForArchive: expected current untracked paths when confirmation is required"
+    );
+    return Err({
+      kind: "confirm-lossy-untracked-files",
+      paths: latestUntrackedResult.data,
+    });
+  }
+
+  /**
+   * List untracked files/directories in a repo that archive snapshots cannot preserve.
+   * Returns a sorted, normalized array of relative paths.
+   */
+  private async listUnsupportedUntrackedFiles(
+    repoCwd: string,
+    sessionDir: string
+  ): Promise<string[]> {
+    const untrackedOutput = await this.gitStdout(repoCwd, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "--directory",
+    ]);
+    const gitPaths = untrackedOutput
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    // A staged path under a directory git already lists is covered by that entry.
+    const stagedPaths = (await listUnmirroredStagedAttachments(repoCwd, sessionDir)).filter(
+      (stagedPath) =>
+        !gitPaths.some((gitPath) => gitPath.endsWith("/") && stagedPath.startsWith(gitPath))
+    );
+    return [...new Set([...gitPaths, ...stagedPaths])].sort();
+  }
+
+  private async ensureNoUnsupportedUntrackedFiles(
+    repoCwd: string,
+    sessionDir: string
+  ): Promise<void> {
+    const untrackedPaths = await this.listUnsupportedUntrackedFiles(repoCwd, sessionDir);
+    if (untrackedPaths.length > 0) {
+      throw new Error(
+        `Archive snapshot does not yet support untracked files: ${untrackedPaths.join(", ")}`
+      );
+    }
+  }
+
+  private async ensureNoDirtySubmodules(repoCwd: string): Promise<void> {
+    const submoduleStatus = await this.tryGitStdout(repoCwd, [
+      "submodule",
+      "status",
+      "--recursive",
+    ]);
+    if (!submoduleStatus) {
+      return;
+    }
+
+    const submodulePaths = submoduleStatus
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .map((line) => line.split(/\s+/)[1])
+      .filter((submodulePath): submodulePath is string => typeof submodulePath === "string");
+
+    for (const submodulePath of submodulePaths) {
+      const absoluteSubmodulePath = path.join(repoCwd, submodulePath);
+      const dirtyOutput = await this.tryGitStdout(absoluteSubmodulePath, [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+      ]);
+      if (dirtyOutput && dirtyOutput.trim().length > 0) {
+        throw new Error(`Archive snapshot does not support dirty submodules yet: ${submodulePath}`);
+      }
+    }
+  }
+
+  private async resolveSnapshotBranchName(
+    repoPath: string,
+    fallbackWorkspaceName: string
+  ): Promise<string> {
+    assert(
+      fallbackWorkspaceName.trim().length > 0,
+      "resolveSnapshotBranchName: fallbackWorkspaceName must be non-empty"
+    );
+
+    const currentBranch = await this.tryGitStdout(repoPath, [
+      "symbolic-ref",
+      "--quiet",
+      "--short",
+      "HEAD",
+    ]);
+    const trimmedCurrentBranch = currentBranch?.trim();
+    if (trimmedCurrentBranch) {
+      return trimmedCurrentBranch;
+    }
+
+    return fallbackWorkspaceName;
+  }
+
+  private async resolveRestoreBranchName(args: {
+    projectPath: string;
+    workspaceName: string;
+    snapshotBranchName: string;
+    snapshotHeadSha: string;
+  }): Promise<string> {
+    if (args.snapshotBranchName !== args.workspaceName) {
+      return args.snapshotBranchName;
+    }
+
+    const snapshotBranchSha = await this.tryGitStdout(args.projectPath, [
+      "rev-parse",
+      `refs/heads/${args.snapshotBranchName}`,
+    ]);
+    if (snapshotBranchSha === args.snapshotHeadSha) {
+      return args.snapshotBranchName;
+    }
+
+    // Older snapshot captures stored the workspace name instead of the actual checked-out branch.
+    // When a renamed workspace preserved its original branch, recover via the persisted mapping so
+    // those already-archived workspaces remain restorable after upgrading.
+    const mappedBranchName = await this.getPersistedWorkspaceBranchName(
+      args.projectPath,
+      args.workspaceName
+    );
+    if (!mappedBranchName || mappedBranchName === args.snapshotBranchName) {
+      return args.snapshotBranchName;
+    }
+
+    const mappedBranchSha = await this.tryGitStdout(args.projectPath, [
+      "rev-parse",
+      `refs/heads/${mappedBranchName}`,
+    ]);
+    if (mappedBranchSha === args.snapshotHeadSha) {
+      return mappedBranchName;
+    }
+
+    return args.snapshotBranchName;
+  }
+
+  private async getPersistedWorkspaceBranchName(
+    projectPath: string,
+    workspaceName: string
+  ): Promise<string | null> {
+    const branchName = (await this.readWorkspaceBranchMap(projectPath))[workspaceName]?.trim();
+    return branchName || null;
+  }
+
+  private async readWorkspaceBranchMap(projectPath: string): Promise<Record<string, string>> {
+    try {
+      const contents = await fsPromises.readFile(
+        await this.getWorkspaceBranchMapPath(projectPath),
+        "utf8"
+      );
+      const parsed: unknown = JSON.parse(contents);
+      if (typeof parsed !== "object" || parsed === null) {
+        return {};
+      }
+      return Object.fromEntries(
+        Object.entries(parsed).filter(([workspaceName, branchName]) => {
+          return (
+            workspaceName.trim().length > 0 &&
+            typeof branchName === "string" &&
+            branchName.trim().length > 0
+          );
+        })
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  private async getWorkspaceBranchMapPath(projectPath: string): Promise<string> {
+    const gitPath = path.join(projectPath, ".git");
+
+    try {
+      const gitPathStat = await fsPromises.stat(gitPath);
+      if (gitPathStat.isDirectory()) {
+        return path.join(gitPath, "mux-workspace-branches.json");
+      }
+
+      const gitDirRef = await fsPromises.readFile(gitPath, "utf8");
+      const gitDirPrefix = "gitdir:";
+      const gitDirLine = gitDirRef.trim();
+      if (gitDirLine.startsWith(gitDirPrefix)) {
+        return path.join(
+          path.resolve(projectPath, gitDirLine.slice(gitDirPrefix.length).trim()),
+          "mux-workspace-branches.json"
+        );
+      }
+    } catch {
+      // Fall through to the default .git path when git metadata is unavailable.
+    }
+
+    return path.join(gitPath, "mux-workspace-branches.json");
+  }
+
+  private async gitCommitExists(repoPath: string, sha: string): Promise<boolean> {
+    return (await this.tryGitStdout(repoPath, ["cat-file", "-e", `${sha}^{commit}`])) !== undefined;
+  }
+
+  private async gitStdout(repoPath: string, args: string[]): Promise<string> {
+    const trimmed = (await this.runGitCommand(repoPath, args)).trimEnd();
+    return trimmed;
+  }
+
+  private async tryGitStdout(repoPath: string, args: string[]): Promise<string | undefined> {
+    try {
+      return await this.gitStdout(repoPath, args);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async runGitCommand(repoPath: string, args: string[]): Promise<string> {
+    const gitEnv =
+      args[0] === "am"
+        ? {
+            ...GIT_NO_HOOKS_ENV,
+            GIT_COMMITTER_NAME: "Xum Archive Restore",
+            GIT_COMMITTER_EMAIL: "mux-archive-restore@local",
+          }
+        : GIT_NO_HOOKS_ENV;
+    using proc = execFileAsync("git", ["-C", repoPath, ...args], { env: gitEnv });
+    const { stdout } = await proc.result;
+    return stdout;
+  }
+
+  private resolveSessionRelativePath(sessionDir: string, relativePath: string): string {
+    assert(
+      relativePath.trim().length > 0,
+      "resolveSessionRelativePath: relativePath must be non-empty"
+    );
+    const absolutePath = path.resolve(sessionDir, relativePath);
+    const isStrictChildPath =
+      isPathInsideDir(sessionDir, absolutePath) && absolutePath !== sessionDir;
+    assert(isStrictChildPath, `resolveSessionRelativePath: refusing to escape ${sessionDir}`);
+    return absolutePath;
+  }
+
+  private async writeArtifact(args: {
+    sessionDir: string;
+    stateDir: string;
+    fileName: string;
+    contents: string;
+  }): Promise<string> {
+    const artifactPath = path.join(args.stateDir, args.fileName);
+    await fsPromises.writeFile(artifactPath, args.contents, "utf-8");
+
+    assert(
+      isPathInsideDir(args.sessionDir, artifactPath),
+      `writeArtifact: artifact path escaped session dir (${artifactPath})`
+    );
+
+    const relativePath = path.join(SNAPSHOT_DIR_NAME, args.fileName);
+    assert(!path.isAbsolute(relativePath), "writeArtifact: relativePath must stay relative");
+    return relativePath;
+  }
+
+  private async clearSnapshotState(
+    workspaceId: string,
+    snapshot: WorktreeArchiveSnapshot
+  ): Promise<void> {
+    const sessionDir = path.join(this.config.sessionsDir, workspaceId);
+    const stateDir = this.resolveSessionRelativePath(sessionDir, snapshot.stateDirPath);
+
+    // Clear the pointer before deleting the artifacts (#4746): a rejected write must keep
+    // both, so config never points at a deleted snapshot. A failed delete afterwards only
+    // orphans the directory inside the session dir, which workspace removal deletes.
+    await this.config.editConfig((config) => {
+      const workspaceEntry = findWorkspaceEntryByIdOrPath(this.config, config, workspaceId);
+      if (workspaceEntry) {
+        delete workspaceEntry.workspace.worktreeArchiveSnapshot;
+      }
+      return config;
+    });
+
+    try {
+      await fsPromises.rm(stateDir, { recursive: true, force: true });
+    } catch (error) {
+      log.warn("Failed to delete worktree archive snapshot state; leaving it orphaned", {
+        workspaceId,
+        stateDir,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  private async cleanupFailedRestore(args: {
+    workspaceName: string;
+    runtimeConfig: WorkspaceMetadata["runtimeConfig"];
+    createdWorkspaces: CreatedRestoreWorkspace[];
+    containerCreated: boolean;
+  }): Promise<void> {
+    if (args.containerCreated) {
+      const srcBaseDir = getSrcBaseDir(args.runtimeConfig) ?? this.config.srcDir;
+      await new ContainerManager(srcBaseDir)
+        .removeContainer(args.workspaceName)
+        .catch(() => undefined);
+    }
+
+    for (const createdWorkspace of [...args.createdWorkspaces].reverse()) {
+      try {
+        await this.removeRestoredWorktreePath(
+          createdWorkspace.projectPath,
+          createdWorkspace.workspacePath
+        );
+      } catch (error) {
+        log.debug("Failed to clean up partially restored worktree snapshot", {
+          projectPath: createdWorkspace.projectPath,
+          workspacePath: createdWorkspace.workspacePath,
+          error: getErrorMessage(error),
+        });
+      }
+    }
+  }
+
+  private async existingCheckoutMatchesSnapshot(args: {
+    workspaceId: string;
+    workspaceName: string;
+    workspacePath: string;
+    projectSnapshot: WorktreeArchiveSnapshotProject;
+  }): Promise<boolean> {
+    const checkoutIsGitRepo = await isGitRepository(args.workspacePath);
+    if (!checkoutIsGitRepo) {
+      return false;
+    }
+
+    const expectedBranchName = await this.resolveRestoreBranchName({
+      projectPath: args.projectSnapshot.projectPath,
+      workspaceName: args.workspaceName,
+      snapshotBranchName: args.projectSnapshot.branchName,
+      snapshotHeadSha: args.projectSnapshot.headSha,
+    });
+    const checkoutBranch = await this.tryGitStdout(args.workspacePath, [
+      "rev-parse",
+      "--abbrev-ref",
+      "HEAD",
+    ]);
+    if (checkoutBranch !== expectedBranchName) {
+      return false;
+    }
+
+    const checkoutHeadSha = await this.tryGitStdout(args.workspacePath, ["rev-parse", "HEAD"]);
+    if (checkoutHeadSha !== args.projectSnapshot.headSha) {
+      return false;
+    }
+
+    const checkoutCommonDir = await this.tryGitStdout(args.workspacePath, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ]);
+    const expectedCommonDir = path.resolve(args.projectSnapshot.projectPath, ".git");
+    if (!checkoutCommonDir || path.resolve(checkoutCommonDir) !== expectedCommonDir) {
+      return false;
+    }
+
+    const expectedStagedPatch = await this.readSnapshotPatchArtifact({
+      workspaceId: args.workspaceId,
+      artifactPath: args.projectSnapshot.stagedPatchPath,
+    });
+    const expectedUnstagedPatch = await this.readSnapshotPatchArtifact({
+      workspaceId: args.workspaceId,
+      artifactPath: args.projectSnapshot.unstagedPatchPath,
+    });
+
+    const stagedArtifactMissing =
+      args.projectSnapshot.stagedPatchPath != null && expectedStagedPatch == null;
+    const unstagedArtifactMissing =
+      args.projectSnapshot.unstagedPatchPath != null && expectedUnstagedPatch == null;
+    const hasTrackedArtifactReference =
+      args.projectSnapshot.stagedPatchPath != null ||
+      args.projectSnapshot.unstagedPatchPath != null;
+    const allReferencedTrackedArtifactsMissing =
+      hasTrackedArtifactReference &&
+      (args.projectSnapshot.stagedPatchPath == null || stagedArtifactMissing) &&
+      (args.projectSnapshot.unstagedPatchPath == null || unstagedArtifactMissing);
+    if (allReferencedTrackedArtifactsMissing) {
+      // A prior restore may have already deleted every tracked patch artifact before snapshot-state
+      // writeback failed. Once the branch/head/common-dir checks pass, there is no remaining
+      // recovery payload to preserve, so treat the checkout as reconciled and let retry clear
+      // the stale snapshot metadata.
+      return true;
+    }
+
+    const currentStagedPatch = await this.runGitCommand(args.workspacePath, [
+      "diff",
+      "--cached",
+      "--binary",
+    ]);
+    const currentUnstagedPatch = await this.runGitCommand(args.workspacePath, ["diff", "--binary"]);
+
+    const stagedMatches = stagedArtifactMissing
+      ? true
+      : currentStagedPatch === (expectedStagedPatch ?? "");
+    const unstagedMatches = unstagedArtifactMissing
+      ? true
+      : currentUnstagedPatch === (expectedUnstagedPatch ?? "");
+    return stagedMatches && unstagedMatches;
+  }
+
+  private async readSnapshotPatchArtifact(args: {
+    workspaceId: string;
+    artifactPath?: string;
+  }): Promise<string | null> {
+    if (!args.artifactPath) {
+      return "";
+    }
+
+    try {
+      return await fsPromises.readFile(
+        this.resolveSessionRelativePath(
+          path.join(this.config.sessionsDir, args.workspaceId),
+          args.artifactPath
+        ),
+        "utf-8"
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  private async removeRestoredWorktreePath(
+    projectPath: string,
+    workspacePath: string
+  ): Promise<void> {
+    try {
+      using removeProc = execFileAsync(
+        "git",
+        ["-C", projectPath, "worktree", "remove", "--force", workspacePath],
+        { env: GIT_NO_HOOKS_ENV }
+      );
+      await removeProc.result;
+      return;
+    } catch {
+      try {
+        using pruneProc = execFileAsync("git", ["-C", projectPath, "worktree", "prune"], {
+          env: GIT_NO_HOOKS_ENV,
+        });
+        await pruneProc.result;
+      } catch {
+        // Best-effort prune only; fall through to filesystem cleanup.
+      }
+    }
+
+    await fsPromises.rm(workspacePath, { recursive: true, force: true });
+  }
+
+  private async pathExists(targetPath: string): Promise<boolean> {
+    return fsPromises
+      .access(targetPath)
+      .then(() => true)
+      .catch(() => false);
+  }
+}

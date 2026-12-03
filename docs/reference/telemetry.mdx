@@ -1,0 +1,54 @@
+---
+title: Telemetry
+description: What Xum collects, what it doesn’t, and how to disable it
+---
+
+Xum collects anonymous usage telemetry to help improve the product.
+
+## Privacy policy
+
+- **No personal information**: Xum does not collect usernames, project names, file paths, or code content.
+- **Random IDs only**: Only randomly generated workspace IDs are sent.
+- **No hashing**: Hashing is vulnerable to rainbow table attacks.
+- **Transparent payload**: See exactly what is sent in [`src/common/telemetry/payload.ts`](https://github.com/coder/mux/blob/main/src/common/telemetry/payload.ts).
+
+## What Xum tracks
+
+All telemetry events include basic system information:
+
+- Application version
+- Operating system platform (`darwin`, `win32`, `linux`)
+- Electron version
+
+### Specific events
+
+- **App started**: When the app launches (includes a first-launch flag)
+- **Workspace creation**: When a new workspace is created (workspace ID only)
+- **Workspace switching**: When you switch between workspaces (workspace IDs only)
+- **Message sending**: When messages are sent (model, mode, message length rounded to base-2)
+- **Errors**: Error types and context (no sensitive data)
+
+### What Xum does _not_ track
+
+- Your messages or code
+- Project names or file paths
+- API keys or credentials
+- Usernames or email addresses
+- Any personally identifiable information
+
+## Disabling telemetry
+
+To disable telemetry, set `XUM_DISABLE_TELEMETRY` before starting the app:
+
+```bash
+XUM_DISABLE_TELEMETRY=1 xum
+```
+
+This disables telemetry collection at the backend level.
+
+## Source code
+
+- **Payload definitions**: [`src/common/telemetry/payload.ts`](https://github.com/coder/mux/blob/main/src/common/telemetry/payload.ts)
+- **Backend service**: [`src/node/services/telemetryService.ts`](https://github.com/coder/mux/blob/main/src/node/services/telemetryService.ts)
+- **Frontend client**: [`src/common/telemetry/client.ts`](https://github.com/coder/mux/blob/main/src/common/telemetry/client.ts)
+- **Privacy utilities**: [`src/common/telemetry/utils.ts`](https://github.com/coder/mux/blob/main/src/common/telemetry/utils.ts)

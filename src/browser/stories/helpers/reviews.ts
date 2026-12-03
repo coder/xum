@@ -1,0 +1,33 @@
+import type { Review } from "@/common/types/review";
+import { seedMockReviewState } from "@/browser/stories/mocks/reviewState";
+
+/**
+ * Set hunk first-seen timestamps for a workspace (for storybook). Seeds the mock backend's
+ * review state, so call it before creating the story's mock client.
+ */
+export function setHunkFirstSeen(workspaceId: string, firstSeen: Record<string, number>): void {
+  seedMockReviewState(workspaceId, { firstSeen });
+}
+
+/** Create a sample review for stories */
+export function createReview(
+  id: string,
+  filePath: string,
+  lineRange: string,
+  note: string,
+  status: "pending" | "attached" | "checked" = "pending",
+  createdAt?: number
+): Review {
+  return {
+    id,
+    data: {
+      filePath,
+      lineRange,
+      selectedCode: "// sample code",
+      userNote: note,
+    },
+    status,
+    createdAt: createdAt ?? Date.now(),
+    statusChangedAt: status === "checked" ? Date.now() : undefined,
+  };
+}

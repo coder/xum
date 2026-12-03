@@ -1,0 +1,9 @@
+{
+  "client_id": "https://xum.cdr.dev/oauth/relay-client-metadata.json",
+  "client_name": "Xum (remote server)",
+  "client_uri": "https://xum.cdr.dev",
+  "redirect_uris": ["https://xum.cdr.dev/oauth/relay"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}

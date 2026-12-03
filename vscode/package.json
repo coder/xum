@@ -1,0 +1,109 @@
+{
+  "name": "mux",
+  "displayName": "Xum",
+  "description": "Open xum workspaces directly from VS Code",
+  "version": "0.1.0",
+  "publisher": "coder",
+  "icon": "icon.png",
+  "extensionKind": [
+    "ui"
+  ],
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "xum",
+    "mux",
+    "workspace",
+    "remote",
+    "ssh",
+    "development"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:mux.chatView",
+    "onCommand:mux.openWorkspace",
+    "onCommand:mux.configureConnection",
+    "onCommand:mux.debugConnection"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "mux.openWorkspace",
+        "title": "xum: Open Workspace"
+      },
+      {
+        "command": "mux.configureConnection",
+        "title": "xum: Configure Connection"
+      },
+      {
+        "command": "mux.debugConnection",
+        "title": "xum: Debug Connection"
+      }
+    ],
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "muxSecondary",
+          "title": "xum",
+          "icon": "icon.png"
+        }
+      ]
+    },
+    "views": {
+      "muxSecondary": [
+        {
+          "id": "mux.chatView",
+          "name": "Chat (Preview)",
+          "type": "webview"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "xum",
+      "properties": {
+        "mux.connectionMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "server-only",
+            "file-only"
+          ],
+          "default": "auto",
+          "scope": "machine",
+          "description": "How the xum VS Code extension connects to xum (prefer server, require server, or use local files)."
+        },
+        "mux.serverUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Override the xum server URL (leave empty to auto-discover). Example: http://127.0.0.1:3000"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "bun run compile",
+    "compile": "node esbuild.config.js",
+    "watch": "node esbuild.config.js --watch",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.106.0",
+    "@vscode/vsce": "^2.22.0",
+    "esbuild": "^0.27.7",
+    "typescript": "^5.3.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/coder/mux.git",
+    "directory": "vscode"
+  },
+  "license": "AGPL-3.0-only",
+  "packageManager": "bun@1.4.3"
+}

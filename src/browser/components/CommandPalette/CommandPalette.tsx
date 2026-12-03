@@ -1,0 +1,682 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { getErrorMessage } from "@/common/utils/errors";
+import { Command } from "cmdk";
+import { useCommandRegistry } from "@/browser/contexts/CommandRegistryContext";
+import { useExperimentValue } from "@/browser/hooks/useExperiments";
+import { getAgentSkillsStore, useInvocableSkills } from "@/browser/stores/AgentSkillsStore";
+import type { CommandAction } from "@/browser/contexts/CommandRegistryContext";
+import {
+  formatKeybind,
+  KEYBINDS,
+  isEditableElement,
+  isDesktopViewportFocused,
+  matchesKeybind,
+} from "@/browser/utils/ui/keybinds";
+import { stopKeyboardPropagation } from "@/browser/utils/events";
+import { paletteSlashCommands } from "./LazyCommandPalette";
+import { CUSTOM_EVENTS, createCustomEvent } from "@/common/constants/events";
+import {
+  COMMAND_PALETTE_INPUT_CLASSES,
+  COMMAND_PALETTE_OVERLAY_CLASSES,
+  COMMAND_PALETTE_PANEL_CLASSES,
+  COMMAND_PALETTE_PLACEHOLDER,
+} from "./commandPaletteChrome";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { filterCommandsByPrefix } from "@/browser/utils/commandPaletteFiltering";
+import { rankByPaletteQuery } from "@/browser/utils/commandPaletteRanking";
+
+const { getSlashCommandSuggestions, resolveSlashCommandExperimentValue } = paletteSlashCommands;
+
+interface CommandPaletteProps {
+  getSlashContext?: () => { workspaceId?: string };
+  /** Focus to restore on close, captured before the first open's loading input took focus. */
+  openOrigin?: HTMLElement | null;
+  /** Enter was pressed in the first open's loading input. Read once, at mount. */
+  enterPressedWhileLoading?: boolean;
+}
+
+type PromptDef = NonNullable<NonNullable<CommandAction["prompt"]>>;
+type PromptField = PromptDef["fields"][number];
+
+function getCommandInputPlaceholder(field: PromptField | null): string {
+  if (!field) {
+    return COMMAND_PALETTE_PLACEHOLDER;
+  }
+
+  if (field.type === "text") {
+    return field.placeholder ?? "Type value…";
+  }
+
+  return field.placeholder ?? "Search options…";
+}
+
+interface PromptPaletteItem {
+  id: string;
+  title: string;
+  section: string;
+  keywords?: string[];
+  subtitle?: string;
+  shortcutHint?: string;
+  run: () => void;
+}
+
+type PaletteItem = CommandAction | PromptPaletteItem;
+
+interface PaletteGroup {
+  name: string;
+  items: PaletteItem[];
+}
+
+/**
+ * What a select prompt shows instead of options; undefined when it has results. `alert` marks a
+ * failed load, which screen readers announce: it appears after the prompt opened.
+ */
+function selectPromptEmptyText(state: {
+  isLoadingOptions: boolean;
+  resultCount: number;
+  optionCount: number;
+  optionsError: string | null;
+}): { text: string | undefined; alert: boolean } {
+  if (state.isLoadingOptions) return { text: "Loading options...", alert: false };
+  if (state.resultCount > 0) return { text: undefined, alert: false };
+  if (state.optionCount > 0) return { text: "No results", alert: false };
+  return state.optionsError != null
+    ? { text: `Could not load options: ${state.optionsError}`, alert: true }
+    : { text: "No options", alert: false };
+}
+
+function PaletteEmptyText(props: { text: string | undefined; alert: boolean }) {
+  return (
+    <div
+      role={props.alert ? "alert" : undefined}
+      className="p-4 text-[13px] text-[var(--color-command-subdued)]"
+    >
+      {props.text ?? "No results"}
+    </div>
+  );
+}
+
+/**
+ * #6997: the first open shows a plain input until this chunk arrives, and a quick paste + Enter
+ * lands there. On mount, run that Enter as Enter runs in the palette: on the first option, which
+ * cmdk selects. An effect, because only this chunk knows the options. The ref keeps it to the
+ * open that pressed it.
+ */
+function useEnterPressedWhileLoading(
+  enterPressed: boolean | undefined,
+  groupsWithItems: PaletteGroup[],
+  selectItem: (item: PaletteItem) => void
+) {
+  const enterPendingRef = useRef(enterPressed);
+  useEffect(() => {
+    if (!enterPendingRef.current) return;
+    enterPendingRef.current = false;
+    const firstItem = groupsWithItems[0]?.items[0];
+    if (firstItem) selectItem(firstItem);
+  });
+}
+
+export const CommandPalette: React.FC<CommandPaletteProps> = ({
+  getSlashContext,
+  openOrigin,
+  enterPressedWhileLoading,
+}) => {
+  const memoryExperimentEnabled = useExperimentValue(EXPERIMENT_IDS.MEMORY);
+  const memoryConsolidationExperimentEnabled = useExperimentValue(
+    EXPERIMENT_IDS.MEMORY_CONSOLIDATION
+  );
+  const rlmExperimentEnabled = useExperimentValue(EXPERIMENT_IDS.RLM);
+  const ptcExperimentEnabled = useExperimentValue(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
+  const slashContext = getSlashContext?.();
+  const slashWorkspaceId = slashContext?.workspaceId;
+
+  const commandPanelRef = useRef<HTMLDivElement | null>(null);
+  const paletteOpenOriginRef = useRef<HTMLElement | null>(openOrigin ?? null);
+  const { isOpen, initialQuery, close, getActions, addRecent, recent } = useCommandRegistry();
+  const agentSkills = useInvocableSkills(
+    isOpen && slashWorkspaceId
+      ? { workspaceId: slashWorkspaceId, disableWorkspaceAgents: false }
+      : null
+  );
+  // Starts at the open's query, so the mount below selects from the same options it renders.
+  const [query, setQuery] = useState(initialQuery);
+  const [activePrompt, setActivePrompt] = useState<null | {
+    title?: string;
+    fields: PromptDef["fields"];
+    onSubmit: PromptDef["onSubmit"];
+    idx: number;
+    values: Record<string, string>;
+  }>(null);
+  const [promptError, setPromptError] = useState<string | null>(null);
+
+  const resetPaletteState = useCallback(() => {
+    setActivePrompt(null);
+    setPromptError(null);
+    setQuery("");
+  }, []);
+
+  const restorePaletteOpenFocus = useCallback(() => {
+    paletteOpenOriginRef.current?.focus();
+    paletteOpenOriginRef.current = null;
+  }, []);
+
+  const dismissPalette = useCallback(() => {
+    resetPaletteState();
+    close();
+    restorePaletteOpenFocus();
+  }, [close, resetPaletteState, restorePaletteOpenFocus]);
+
+  // Close palette with Escape
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isDesktopViewportFocused(e.target)) return;
+      if (matchesKeybind(e, KEYBINDS.CANCEL) && isOpen) {
+        // Intercept Escape in capture phase so it doesn't reach global bubble handlers
+        // (e.g., stream interrupt).
+        e.preventDefault();
+        e.stopPropagation();
+        dismissPalette();
+      }
+    };
+    window.addEventListener("keydown", onKey, { capture: true });
+    return () => window.removeEventListener("keydown", onKey, { capture: true });
+  }, [isOpen, dismissPalette]);
+
+  // useLayoutEffect fires after DOM commit but before browser paint —
+  // ensures ">" appears in the input on the very first visible frame
+  // when opening via F1, with no flash.
+  useLayoutEffect(() => {
+    if (isOpen) {
+      setQuery(initialQuery);
+    } else {
+      resetPaletteState();
+      paletteOpenOriginRef.current = null;
+    }
+  }, [isOpen, initialQuery, resetPaletteState]);
+
+  const rawActions = getActions();
+
+  const recentIndex = useMemo(() => {
+    const idx = new Map<string, number>();
+    recent.forEach((id, i) => idx.set(id, i));
+    return idx;
+  }, [recent]);
+
+  const startPrompt = useCallback((action: CommandAction) => {
+    if (!action.prompt) return;
+    setPromptError(null);
+    setQuery("");
+    setActivePrompt({
+      title: action.prompt.title ?? action.title,
+      fields: action.prompt.fields,
+      onSubmit: action.prompt.onSubmit,
+      idx: 0,
+      values: {},
+    });
+  }, []);
+
+  const handlePromptValue = useCallback(
+    (value: string) => {
+      let nextInitial: string | null = null;
+      setPromptError(null);
+      setActivePrompt((current) => {
+        if (!current) return current;
+        const field = current.fields[current.idx];
+        if (!field) return current;
+        const nextValues = { ...current.values, [field.name]: value };
+        const nextIdx = current.idx + 1;
+        if (nextIdx < current.fields.length) {
+          const nextField = current.fields[nextIdx];
+          if (nextField.type === "text") {
+            nextInitial = nextField.getInitialValue?.(nextValues) ?? nextField.initialValue ?? "";
+          } else {
+            nextInitial = "";
+          }
+          return {
+            ...current,
+            idx: nextIdx,
+            values: nextValues,
+          };
+        }
+        const submit = current.onSubmit;
+        setTimeout(() => void submit(nextValues), 0);
+        close();
+        setQuery("");
+        return null;
+      });
+      if (nextInitial !== null) {
+        const valueToSet = nextInitial;
+        setTimeout(() => setQuery(valueToSet), 0);
+      }
+    },
+    [close]
+  );
+
+  const handlePromptTextSubmit = useCallback(() => {
+    if (!activePrompt) return;
+    const field = activePrompt.fields[activePrompt.idx];
+    if (field?.type !== "text") return;
+    const trimmed = query.trim();
+    const err = field.validate?.(trimmed) ?? null;
+    if (err) {
+      setPromptError(err);
+      return;
+    }
+    handlePromptValue(trimmed);
+  }, [activePrompt, query, handlePromptValue]);
+
+  const handleQueryChange = useCallback(
+    (value: string) => {
+      // The list may be shared with the skills hat; entering slash mode asks
+      // again if it missed a source, as typing `/` in the composer does.
+      if (slashWorkspaceId && value.trim().startsWith("/") && !query.trim().startsWith("/")) {
+        getAgentSkillsStore().ensureFresh({
+          workspaceId: slashWorkspaceId,
+          disableWorkspaceAgents: false,
+        });
+      }
+      setQuery(value);
+      if (activePrompt) {
+        setPromptError(null);
+      }
+    },
+    [activePrompt, query, slashWorkspaceId]
+  );
+
+  const generalResults = useMemo(() => {
+    const q = query.trim();
+
+    if (q.startsWith("/")) {
+      const ctx = getSlashContext?.() ?? {};
+      const suggestions = getSlashCommandSuggestions(q, {
+        agentSkills,
+        variant: ctx.workspaceId ? "workspace" : "creation",
+        isExperimentEnabled: (experimentId) =>
+          resolveSlashCommandExperimentValue(experimentId, {
+            memory: memoryExperimentEnabled,
+            memoryConsolidation: memoryConsolidationExperimentEnabled,
+            rlm: rlmExperimentEnabled,
+            programmaticToolCalling: ptcExperimentEnabled,
+          }),
+      });
+      const section = "Slash Commands";
+      const groups: PaletteGroup[] = [
+        {
+          name: section,
+          items: suggestions.map((s) => ({
+            id: `slash:${s.id}`,
+            title: s.display,
+            subtitle: s.description,
+            section,
+            shortcutHint: `${formatKeybind(KEYBINDS.SEND_MESSAGE)} to insert`,
+            run: () => {
+              const text = s.replacement;
+              window.dispatchEvent(
+                createCustomEvent(CUSTOM_EVENTS.UPDATE_CHAT_INPUT, {
+                  text,
+                  mode: "append",
+                })
+              );
+            },
+          })),
+        },
+      ];
+      return {
+        groups,
+        emptyText: suggestions.length ? undefined : "No command suggestions",
+      } satisfies { groups: PaletteGroup[]; emptyText: string | undefined };
+    }
+
+    // Filter actions based on prefix (extracted to utility for testing)
+    const actionsToShow = filterCommandsByPrefix(q, rawActions);
+
+    // Derive search text: strip ">" prefix for command mode, use raw query for workspace mode.
+    const searchText = q.startsWith(">") ? q.slice(1).trim() : q;
+
+    const filtered = rankByPaletteQuery({
+      items: actionsToShow,
+      query: searchText,
+      toSearchDoc: (action) => ({
+        primaryText: action.title,
+        secondaryText: [...(action.keywords ?? []), ...(action.subtitle ? [action.subtitle] : [])],
+      }),
+      tieBreak: (a, b) => {
+        const ai = recentIndex.get(a.id) ?? 9999;
+        const bi = recentIndex.get(b.id) ?? 9999;
+        return ai - bi || a.title.localeCompare(b.title);
+      },
+    });
+
+    const bySection = new Map<string, CommandAction[]>();
+    for (const action of filtered) {
+      const sec = action.section || "Other";
+      const list = bySection.get(sec) ?? [];
+      list.push(action);
+      bySection.set(sec, list);
+    }
+
+    const groups: PaletteGroup[] = Array.from(bySection.entries()).map(([name, items]) => ({
+      name,
+      items,
+    }));
+
+    return {
+      groups,
+      emptyText: filtered.length ? undefined : "No results",
+    } satisfies { groups: PaletteGroup[]; emptyText: string | undefined };
+  }, [
+    query,
+    rawActions,
+    recentIndex,
+    getSlashContext,
+    agentSkills,
+    memoryExperimentEnabled,
+    memoryConsolidationExperimentEnabled,
+    rlmExperimentEnabled,
+    ptcExperimentEnabled,
+  ]);
+
+  useEffect(() => {
+    if (!activePrompt) return;
+    const field = activePrompt.fields[activePrompt.idx];
+    if (!field) return;
+    if (field.type === "text") {
+      const initial = field.getInitialValue?.(activePrompt.values) ?? field.initialValue ?? "";
+      setQuery(initial);
+    } else {
+      setQuery("");
+    }
+  }, [activePrompt]);
+
+  const [selectOptions, setSelectOptions] = useState<
+    Array<{ id: string; label: string; keywords?: string[] }>
+  >([]);
+  const [isLoadingOptions, setIsLoadingOptions] = useState(false);
+  // Why the current select prompt has no options: shown in the open palette, where a toast would
+  // render under the overlay.
+  const [optionsError, setOptionsError] = useState<string | null>(null);
+
+  const currentField: PromptField | null = activePrompt
+    ? (activePrompt.fields[activePrompt.idx] ?? null)
+    : null;
+
+  const trapPromptFocus = useCallback(
+    (event: React.KeyboardEvent) => {
+      if (!currentField || event.key !== "Tab") {
+        return;
+      }
+
+      const panel = commandPanelRef.current;
+      if (!panel) {
+        return;
+      }
+
+      const focusable = Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (focusable.length === 0) {
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const activeElement = document.activeElement;
+      if (event.shiftKey && activeElement === first) {
+        event.preventDefault();
+        stopKeyboardPropagation(event);
+        last.focus();
+        return;
+      }
+
+      if (!event.shiftKey && activeElement === last) {
+        event.preventDefault();
+        stopKeyboardPropagation(event);
+        first.focus();
+      }
+    },
+    [currentField]
+  );
+
+  useEffect(() => {
+    // Select prompts can return options synchronously or as a promise. This effect normalizes
+    // both flows, keeps the loading state in sync, and bails out early if the prompt switches
+    // while a request is in flight.
+    let cancelled = false;
+
+    const resetState = () => {
+      if (cancelled) return;
+      setSelectOptions([]);
+      setIsLoadingOptions(false);
+    };
+
+    const hydrateSelectOptions = async () => {
+      if (currentField?.type !== "select") {
+        resetState();
+        return;
+      }
+
+      setIsLoadingOptions(true);
+      setOptionsError(null);
+      try {
+        const rawOptions = await Promise.resolve(
+          currentField.getOptions(activePrompt?.values ?? {})
+        );
+
+        if (!Array.isArray(rawOptions)) {
+          throw new Error("Prompt select options must resolve to an array");
+        }
+
+        if (!cancelled) {
+          setSelectOptions(rawOptions);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Failed to resolve prompt select options", error);
+          setSelectOptions([]);
+          setOptionsError(getErrorMessage(error));
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingOptions(false);
+        }
+      }
+    };
+
+    void hydrateSelectOptions();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentField, activePrompt]);
+
+  let groups: PaletteGroup[] = generalResults.groups;
+  let emptyText: string | undefined = generalResults.emptyText;
+  let emptyIsAlert = false;
+
+  if (currentField) {
+    const promptTitle = activePrompt?.title ?? currentField.label ?? "Provide details";
+    if (currentField.type === "select") {
+      const searchQuery = query.trim();
+      const rankedOptions = rankByPaletteQuery({
+        items: selectOptions.map((opt, idx) => ({ ...opt, _originalIdx: idx })),
+        query: searchQuery,
+        toSearchDoc: (opt) => ({
+          primaryText: opt.label,
+          secondaryText: opt.keywords,
+        }),
+        tieBreak: (a, b) => a._originalIdx - b._originalIdx,
+      });
+      groups = [
+        {
+          name: promptTitle,
+          items: rankedOptions.map((opt) => ({
+            id: `prompt-select:${currentField.name}:${opt.id}`,
+            title: opt.label,
+            section: promptTitle,
+            keywords: opt.keywords,
+            run: () => handlePromptValue(opt.id),
+          })),
+        },
+      ];
+      ({ text: emptyText, alert: emptyIsAlert } = selectPromptEmptyText({
+        isLoadingOptions,
+        resultCount: rankedOptions.length,
+        optionCount: selectOptions.length,
+        optionsError,
+      }));
+    } else {
+      const typed = query.trim();
+      const fallbackHint = currentField.placeholder ?? "Type value and press Enter";
+      const hint =
+        promptError ?? (typed.length > 0 ? `Press Enter to use “${typed}”` : fallbackHint);
+      groups = [
+        {
+          name: promptTitle,
+          items: [
+            {
+              id: `prompt-text:${currentField.name}`,
+              title: hint,
+              section: promptTitle,
+              run: handlePromptTextSubmit,
+            },
+          ],
+        },
+      ];
+      emptyText = undefined;
+    }
+  }
+
+  const groupsWithItems = groups.filter((group) => group.items.length > 0);
+
+  // What Enter (or a click) on an item runs.
+  const selectItem = (item: PaletteItem) => {
+    if ("prompt" in item && item.prompt) {
+      addRecent(item.id);
+      startPrompt(item);
+      return;
+    }
+
+    if (currentField) {
+      void item.run();
+      return;
+    }
+
+    addRecent(item.id);
+    close();
+    setTimeout(() => {
+      void item.run();
+    }, 0);
+  };
+
+  useEnterPressedWhileLoading(enterPressedWhileLoading, groupsWithItems, selectItem);
+
+  // Capture during render before Command.Input autoFocus moves focus into the palette.
+  if (isOpen && !paletteOpenOriginRef.current) {
+    paletteOpenOriginRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+
+  if (!isOpen) return null;
+
+  const hasAnyItems = groupsWithItems.length > 0;
+
+  return (
+    <div className={COMMAND_PALETTE_OVERLAY_CLASSES} onMouseDown={dismissPalette}>
+      <Command
+        label={currentField?.label ?? "Command palette"}
+        ref={commandPanelRef}
+        className={COMMAND_PALETTE_PANEL_CLASSES}
+        onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
+        onKeyDown={trapPromptFocus}
+        shouldFilter={false}
+      >
+        <Command.Input
+          className={COMMAND_PALETTE_INPUT_CLASSES}
+          value={query}
+          onValueChange={handleQueryChange}
+          placeholder={getCommandInputPlaceholder(currentField)}
+          aria-label={currentField?.label ?? "Command palette"}
+          autoFocus
+          onKeyDown={(e: React.KeyboardEvent) => {
+            if (!currentField && isEditableElement(e.target)) return;
+
+            if (currentField) {
+              if (e.key === "Enter" && currentField.type === "text") {
+                e.preventDefault();
+                stopKeyboardPropagation(e);
+                handlePromptTextSubmit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                stopKeyboardPropagation(e);
+                dismissPalette();
+              }
+              return;
+            }
+          }}
+        />
+        <Command.List className="max-h-[420px] overflow-auto">
+          {groupsWithItems.map((group) => (
+            <Command.Group
+              key={group.name}
+              heading={
+                <div className="px-2.5 py-1 text-[11px] tracking-[0.08em] text-[var(--color-command-subdued)] uppercase">
+                  {group.name}
+                </div>
+              }
+              className="px-1.5 py-2"
+            >
+              {group.items.map((item) => {
+                // Always include subtitle in keywords so searches can match secondary
+                // info (e.g. workspace "streaming" status).
+                const itemKeywords = (() => {
+                  const keywords = [
+                    ...(item.keywords ?? []),
+                    ...(item.subtitle ? [item.subtitle] : []),
+                  ]
+                    .map((k) => k.trim())
+                    .filter((k) => k.length > 0);
+
+                  if (keywords.length === 0) {
+                    return undefined;
+                  }
+
+                  return Array.from(new Set(keywords));
+                })();
+                return (
+                  <Command.Item
+                    key={item.id}
+                    value={item.title}
+                    keywords={itemKeywords}
+                    aria-label={item.title}
+                    className="hover:bg-hover aria-selected:bg-hover mx-1 my-0.5 grid cursor-pointer grid-cols-[1fr_auto] items-center gap-2 rounded-md px-3 py-2 text-[13px] aria-selected:text-[var(--color-command-foreground)]"
+                    onSelect={() => selectItem(item)}
+                  >
+                    <div>
+                      {item.title}
+                      {"subtitle" in item && item.subtitle && (
+                        <>
+                          <br />
+                          <span className="text-xs text-[var(--color-command-subdued)]">
+                            {item.subtitle}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {"shortcutHint" in item && item.shortcutHint && (
+                      <span className="mobile-hide-shortcut-hints font-monospace text-[11px] text-[var(--color-command-subdued)]">
+                        {item.shortcutHint}
+                      </span>
+                    )}
+                  </Command.Item>
+                );
+              })}
+            </Command.Group>
+          ))}
+          {!hasAnyItems && <PaletteEmptyText text={emptyText} alert={emptyIsAlert} />}
+        </Command.List>
+      </Command>
+    </div>
+  );
+};

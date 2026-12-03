@@ -1,0 +1,170 @@
+# Vim swap files
+*.swp
+*.swo
+*~
+# Font files (copied from node_modules during build)
+public/fonts/
+
+# OSX
+.DS_Store
+
+# Xcode
+build/
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+xcuserdata
+*.xccheckout
+*.moved-aside
+DerivedData
+*.hmap
+*.ipa
+*.xcuserstate
+ios/.xcode.env.local
+
+# Android/IntelliJ
+build/
+.idea
+.gradle
+local.properties
+*.iml
+*.hprof
+.cxx/
+
+# node.js
+.log/*
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# fastlane
+*/fastlane/report.xml
+*/fastlane/Preview.html
+*/fastlane/screenshots
+*/fastlane/test_output
+
+# Bundle artifacts
+*.jsbundle
+
+# Ruby / CocoaPods
+/ios/Pods/
+/vendor/bundle/
+
+# Temporary files created by Metro to check the health of the file watcher
+.metro-health-check*
+
+# testing
+/coverage
+
+# ESLint cache for faster incremental lints
+.eslintcache
+
+# Bun
+bun.lockb
+dist
+
+# Electron build output
+release
+build/
+!build/entitlements.mac.plist
+
+# Documentation
+ai-sdk-docs/
+docs/book/
+docs/mermaid-init.js
+docs/mermaid.min.js
+
+# Secrets
+.env
+
+# AI SDK DevTools (local dev only)
+.devtools
+
+# Nix
+.envrc
+.direnv
+
+# Profiling
+**.cpuprofile
+profile.txt
+src/version.ts
+OPENAI_FIX_SUMMARY.md
+docs/vercel/
+TESTING.md
+FEATURE_SUMMARY.md
+CODE_CHANGES.md
+README_COMPACT_HERE.md
+artifacts/
+tests/e2e/tmp/
+# e2e bug-bash output (reports, videos, unredacted app logs)
+tests/bugbash/.e2e/
+tests/stories/.e2e/
+# The story replay-cache seed (tests/bugbash/sandbox/cacheSeed.ts): ignored, so no `git add -A`
+# commits recorded cache entries.
+tests/stories/.e2e-cache-seed/
+
+# Test temporary directories
+src/test-temp-*/
+tests/**/test-temp-*/
+
+runs/
+
+# Python
+__pycache__
+# ruff format (fmt.mk) drops its cache at the repo root
+.ruff_cache/
+# uv run installs pyproject.toml's dependency groups here
+/.venv/
+
+tmpfork
+.mux-agent-cli
+storybook-static/
+storybook-flakes/
+*.tgz
+src/test-workspaces/
+terminal-bench-results/
+nodemon.json
+test_hot_reload.sh
+
+# TypeDoc
+.typedoc/
+
+# mdBook auto-generated assets
+docs/theme/pagetoc.css
+
+# Build-time generated files
+*.generated.ts
+!src/node/services/workflows/builtInWorkflowActionContent.generated.ts
+!src/node/services/workflows/workflowRuntimeSources.generated.ts
+!src/common/staticWorkspaceView/phoneChrome.generated.ts
+!src/node/services/layoutAudit/layoutAuditPageScript.generated.ts
+docs/theme/pagetoc.js
+.xum/mcp.jsonc
+.mux/mcp.jsonc
+# Removed mobile/ Expo prototype: upgraded checkouts keep untracked leftovers
+# (node_modules, .expo, ios, android) that its deleted nested .gitignore used
+# to hide. Ignore the whole dead path so git status stays clean.
+mobile/
+# Terminal-Bench leaderboard cache
+benchmarks/terminal_bench/.leaderboard_cache/
+# Terminal-Bench job output
+jobs/
+
+dogfood-output/
+.design-sync/sb-reference/
+.design-sync/learnings/
+.design-sync/.cache/
+.design-sync/node_modules
+.ds-sync/
+ds-bundle/
+
+# CRAP score snapshots (make crap)
+.metrics/
+
+# Written from bun.lock at pack time (scripts/generate-npm-shrinkwrap.ts)
+/npm-shrinkwrap.json
