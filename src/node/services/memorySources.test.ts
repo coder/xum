@@ -99,6 +99,16 @@ describe("checkWriteSources", () => {
       "---\nsources: [ws0:1, ws0:2, ws1:12]\ndescription: d\n---\nfact\n",
     ],
     [
+      "replaces a multi-line flow list through its closing bracket",
+      "---\nsources: [ws0:1,\n  ws0:2\n]\ndescription: d\n---\nfact\n",
+      "---\nsources: [ws0:1, ws0:2, ws1:12]\ndescription: d\n---\nfact\n",
+    ],
+    [
+      "replaces a CRLF block list and keeps the next key",
+      "---\r\nsources:\r\n  - ws0:1\r\ndescription: d\r\n---\r\nfact\r\n",
+      "---\r\nsources: [ws0:1, ws1:12]\r\ndescription: d\r\n---\r\nfact\r\n",
+    ],
+    [
       "keeps CRLF line ends",
       "---\r\ndescription: d\r\n---\r\nfact\r\n",
       "---\r\ndescription: d\r\nsources: [ws1:12]\r\n---\r\nfact\r\n",

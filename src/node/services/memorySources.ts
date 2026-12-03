@@ -90,9 +90,35 @@ export function mergeMemorySources(
 }
 
 /**
+ * The span of the top-level `sources` key and its value in frontmatter `yaml`, from the key to the
+ * value's last character, or null when `yaml` does not parse or has no such key. A multi-line flow
+ * list ends at its `]` wherever that stands, so only the parser knows where the value ends.
+ */
+function sourcesSpan(yaml: string): { start: number; end: number } | null {
+  const pair = sourcesPair(yaml);
+  if (!pair?.key.range) return null;
+  const start = pair.key.range[0];
+  const end = YAML.isNode(pair.value) && pair.value.range ? pair.value.range[1] : pair.key.range[1];
+  // A block list's range takes in the newline after its last item; the line keeps it.
+  return { start, end: start + yaml.slice(start, end).replace(/[\r\n]+$/, "").length };
+}
+
+/** The top-level `sources` pair of frontmatter `yaml`; null when it does not parse or has none. */
+function sourcesPair(yaml: string): { key: YAML.Scalar; value: unknown } | null {
+  const doc = YAML.parseDocument(yaml);
+  if (doc.errors.length > 0 || !YAML.isMap(doc.contents)) return null;
+  for (const item of doc.contents.items) {
+    if (YAML.isScalar(item.key) && item.key.value === "sources") {
+      return { key: item.key, value: item.value };
+    }
+  }
+  return null;
+}
+
+/**
  * `content` with its `sources:` line set to `sources`. The line replaces an existing `sources` key
- * (a hand-written block list included) where it stands, or ends the frontmatter; a file without
- * frontmatter gets one. Every other byte stays as it was.
+ * (a hand-written block or multi-line flow list included) where it stands, or ends the
+ * frontmatter; a file without frontmatter gets one. Every other byte stays as it was.
  */
 function withSourcesLine(content: string, sources: readonly MemorySource[]): string {
   const line = `sources: [${sources.map(formatMemorySource).join(", ")}]`;
@@ -100,6 +126,12 @@ function withSourcesLine(content: string, sources: readonly MemorySource[]): str
   if (!match) return `---\n${line}\n---\n${content}`;
   const eol = match[0].includes("\r\n") ? "\r\n" : "\n";
   const yamlStart = content.indexOf("\n") + 1;
+  const yamlEnd = yamlStart + match[1].length;
+  const span = sourcesSpan(match[1]);
+  if (span) {
+    return `${content.slice(0, yamlStart + span.start)}${line}${content.slice(yamlStart + span.end)}`;
+  }
+  // Frontmatter YAML cannot parse: replace the key's line and its indented continuation lines.
   const lines = match[1].split(/\r?\n/);
   const at = lines.findIndex((candidate) => SOURCES_KEY_LINE.test(candidate));
   if (at === -1) {
@@ -109,7 +141,7 @@ function withSourcesLine(content: string, sources: readonly MemorySource[]): str
     while (end < lines.length && CONTINUATION_LINE.test(lines[end])) end++;
     lines.splice(at, end - at, line);
   }
-  return `${content.slice(0, yamlStart)}${lines.join(eol)}${content.slice(yamlStart + match[1].length)}`;
+  return `${content.slice(0, yamlStart)}${lines.join(eol)}${content.slice(yamlEnd)}`;
 }
 
 export type SourceResolution = { ok: true; sources: MemorySource[] } | { ok: false; error: string };
