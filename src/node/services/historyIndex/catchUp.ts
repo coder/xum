@@ -4,8 +4,10 @@
  * - chat-archive.jsonl is append-only sealed history. Growth on the same inode is new rows after
  *   the indexed offset; any other change (a shrink, a new inode from an atomic rewrite, changed
  *   bytes before the offset) means a truncate or recovery rewrote it, so the session is rebuilt.
- * - chat.jsonl is the active epoch and is rewritten at every stream end, so any change re-reads
- *   it whole.
+ * - chat.jsonl is the active epoch. Typing appends to it, and every stream end replaces it by temp
+ *   file + rename (updateHistory) with the rows before the changed one copied byte for byte. So a
+ *   new inode does not mean new content: when the bytes before the indexed offset still hash to
+ *   the stored digest, only the rows after it are read. Any other change re-reads it whole.
  */
 
 export interface FileStat {
@@ -25,6 +27,14 @@ export interface SessionWatermark {
    */
   archiveAnchor: string;
   chat: FileStat | null;
+  /**
+   * chat.jsonl bytes the index holds: through the last row that yielded index entries. Rows after
+   * it yield none (the empty placeholder a stream end replaces, a reset row), so they are read
+   * again next time and a stream end that replaces the placeholder leaves this prefix intact.
+   */
+  chatBytes: number;
+  /** sha256 of chat.jsonl's [0, chatBytes): the proof that the prefix is intact on any inode. */
+  chatDigest: string;
 }
 
 /** The session's files now. A missing file is absent. */
@@ -33,13 +43,19 @@ export interface SessionObservation {
   /** Digest of the current archive's bytes at the watermark's anchor range (see needsArchiveAnchor). */
   archiveAnchor?: string | null;
   chat?: FileStat;
+  /** Digest of the current chat.jsonl's [0, chatBytes) of the watermark (see needsChatDigest). */
+  chatDigest?: string | null;
 }
 
+/**
+ * Where to read each file from: null leaves its rows as they are; 0 drops them and reads it
+ * whole; a later offset reads only the rows after it.
+ */
 export type CatchUpPlan =
   | { kind: "noop" }
   | { kind: "remove" }
   | { kind: "rebuild" }
-  | { kind: "incremental"; archiveFromByte: number | null; reparseChat: boolean };
+  | { kind: "incremental"; archiveFromByte: number | null; chatFromByte: number | null };
 
 export const ARCHIVE_ANCHOR_BYTES = 64;
 
@@ -56,6 +72,23 @@ export function needsArchiveAnchor(prev: SessionWatermark | undefined, archive: 
     prev.archive.ino === archive.ino &&
     archive.size >= prev.archiveBytes &&
     !sameStat(prev.archive, archive)
+  );
+}
+
+/**
+ * Whether decideCatchUp needs the current chat.jsonl's prefix digest to judge a resume: its
+ * indexed bytes are still there, and the archive, whose rows come first, did not change.
+ */
+export function needsChatDigest(
+  prev: SessionWatermark | undefined,
+  now: { archive?: FileStat; chat: FileStat }
+): boolean {
+  return (
+    prev?.chat != null &&
+    prev.chatBytes > 0 &&
+    now.chat.size >= prev.chatBytes &&
+    !sameStat(prev.chat, now.chat) &&
+    sameStat(prev.archive, now.archive)
   );
 }
 
@@ -83,17 +116,20 @@ export function decideCatchUp(
   if (prev == null) return { kind: "rebuild" };
   const archive = decideArchive(prev, now);
   if (archive.kind === "rebuild") return archive;
-  return planIncremental(archive, !sameStat(prev.chat, now.chat));
-}
-
-function planIncremental(
-  archive: Exclude<ArchiveStep, { kind: "rebuild" }>,
-  reparseChat: boolean
-): CatchUpPlan {
-  if (archive.kind === "unchanged" && !reparseChat) return { kind: "noop" };
+  const chatFromByte = decideChat(prev, now);
+  if (archive.kind === "unchanged" && chatFromByte == null) return { kind: "noop" };
   return {
     kind: "incremental",
     archiveFromByte: archive.kind === "append" ? archive.from : null,
-    reparseChat,
+    chatFromByte,
   };
+}
+
+function decideChat(prev: SessionWatermark, now: SessionObservation): number | null {
+  if (sameStat(prev.chat, now.chat)) return null;
+  const resumes =
+    now.chat != null &&
+    needsChatDigest(prev, { archive: now.archive, chat: now.chat }) &&
+    now.chatDigest === prev.chatDigest;
+  return resumes ? prev.chatBytes : 0;
 }

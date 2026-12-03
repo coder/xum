@@ -246,6 +246,50 @@ describe("HistoryIndexStore catch-up", () => {
     expect(keysOf()).toEqual(keys);
   });
 
+  test("a stream end re-reads only the rows after the indexed prefix", async () => {
+    await say("ws", "m1", "first question about walrus");
+    catchUp("ws");
+    // A turn as HistoryService writes it: the user row and an empty assistant placeholder are
+    // appended, a catch-up runs mid-stream, then the stream end replaces the placeholder by
+    // temp file + rename.
+    await say("ws", "m2", "second question about narwhal");
+    const placeholder = await append("ws", createMuxMessage("a2", "assistant", ""));
+    catchUp("ws");
+    // Rows of another session take the next row ids, so a re-read of "ws" would get new ones.
+    await say("other", "o1", "another session");
+    catchUp("other");
+    const chatPath = path.join(fixture.config.sessionsDir, "ws", "chat.jsonl");
+    const inodeBefore = (await fs.promises.stat(chatPath)).ino;
+    const final = createMuxMessage("a2", "assistant", "final answer about narwhal", {
+      historySequence: seqOf(placeholder),
+    });
+    expect((await fixture.historyService.updateHistory("ws", final)).success).toBe(true);
+    expect((await fs.promises.stat(chatPath)).ino).not.toBe(inodeBefore);
+    const idsOf = () =>
+      store
+        .query("SELECT id FROM events WHERE ws_id = ? ORDER BY seq, part", ["ws"])
+        .map((row) => Number(row.id));
+    const kept = idsOf();
+    catchUp("ws");
+    expect(search(["ws"], "final answer")).toEqual([{ workspaceId: "ws", seq: seqOf(final)! }]);
+    // The rows before the placeholder keep their index entries: they were not read again.
+    expect(idsOf().slice(0, kept.length)).toEqual(kept);
+    expect(idsOf()).toHaveLength(3);
+  });
+
+  test("a rewrite that changes rows before the indexed bytes re-reads the whole file", async () => {
+    await say("ws", "m1", "kept question about caching");
+    await say("ws", "m2", "dropped question about sharding");
+    catchUp("ws");
+    expect((await fixture.historyService.truncateAfterMessage("ws", "m2")).success).toBe(true);
+    // Grow the file past the old indexed bytes, so only the digest can tell the prefix changed.
+    await say("ws", "m3", `replacement question about ${"partitioning ".repeat(20)}`);
+    catchUp("ws");
+    expect(search(["ws"], "sharding")).toEqual([]);
+    expect(search(["ws"], "caching")).toHaveLength(1);
+    expect(search(["ws"], "partitioning")).toHaveLength(1);
+  });
+
   test("a database file that is not SQLite is replaced and rebuilt", async () => {
     await say("ws", "m1", "survivor otter");
     catchUp("ws");

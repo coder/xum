@@ -15,11 +15,19 @@ import {
 import {
   decideCatchUp,
   needsArchiveAnchor,
+  needsChatDigest,
   type FileStat,
   type SessionObservation,
   type SessionWatermark,
 } from "./catchUp";
-import { forEachRow, openIfPresent, readAnchor, statIfPresent } from "./historyFiles";
+import {
+  forEachRow,
+  openIfPresent,
+  PrefixDigest,
+  readAnchor,
+  statIfPresent,
+  type OpenHistoryFile,
+} from "./historyFiles";
 import { historySequenceOf, projectMessageParts, type IndexedPart } from "./projection";
 import {
   openSqliteDatabase,
@@ -45,8 +53,8 @@ import {
  */
 
 // Bump to drop and rebuild every index on the next open (schema or projection change).
-// 2: content, titles and names are redacted when written.
-export const HISTORY_INDEX_SCHEMA_VERSION = 2;
+// 2: content, titles and names are redacted when written. 3: chat.jsonl resumes (chat_bytes).
+export const HISTORY_INDEX_SCHEMA_VERSION = 3;
 // Rows above this are not parsed: they count as unreadable, and an unreadable row that may be a
 // reset hides everything before it (fail closed).
 export const HISTORY_INDEX_MAX_ROW_BYTES = 32 * 1024 * 1024;
@@ -137,15 +145,30 @@ CREATE TABLE IF NOT EXISTS watermarks (
   chat_ino INTEGER,
   chat_size INTEGER,
   chat_mtime REAL,
-  chat_floor INTEGER NOT NULL
+  chat_floor INTEGER NOT NULL,
+  chat_bytes INTEGER NOT NULL,
+  chat_digest TEXT NOT NULL,
+  chat_resume_floor INTEGER NOT NULL,
+  chat_resume_max_seq INTEGER NOT NULL
 );
 `;
+
+/** Where a read of chat.jsonl resumes: an offset and the floor state after the rows before it. */
+interface ResumePoint {
+  bytes: number;
+  floor: number;
+  maxSeq: number;
+}
 
 /** A watermark plus the floor state the next incremental catch-up resumes from. */
 interface StoredWatermark extends SessionWatermark {
   archiveFloor: number;
   archiveMaxSeq: number;
+  /** The floor after every chat row read (what finishSession applies). */
   chatFloor: number;
+  /** The floor state at chatBytes, where the next chat read resumes. */
+  chatResumeFloor: number;
+  chatResumeMaxSeq: number;
 }
 
 const EMPTY_WATERMARK: StoredWatermark = {
@@ -153,9 +176,13 @@ const EMPTY_WATERMARK: StoredWatermark = {
   archiveBytes: 0,
   archiveAnchor: "",
   chat: null,
+  chatBytes: 0,
+  chatDigest: "",
   archiveFloor: 0,
   archiveMaxSeq: -1,
   chatFloor: 0,
+  chatResumeFloor: 0,
+  chatResumeMaxSeq: -1,
 };
 
 function toFileStat(ino: unknown, size: unknown, mtimeMs: unknown): FileStat | null {
@@ -168,9 +195,13 @@ function rowToWatermark(row: SqlRow): StoredWatermark {
     archiveBytes: Number(row.archive_bytes),
     archiveAnchor: String(row.archive_anchor),
     chat: toFileStat(row.chat_ino, row.chat_size, row.chat_mtime),
+    chatBytes: Number(row.chat_bytes),
+    chatDigest: String(row.chat_digest),
     archiveFloor: Number(row.archive_floor),
     archiveMaxSeq: Number(row.archive_max_seq),
     chatFloor: Number(row.chat_floor),
+    chatResumeFloor: Number(row.chat_resume_floor),
+    chatResumeMaxSeq: Number(row.chat_resume_max_seq),
   };
 }
 
@@ -362,7 +393,8 @@ export class HistoryIndexStore {
   private catchUpSession(workspaceId: string, sessionDir: string): void {
     using archive = openIfPresent(path.join(sessionDir, CHAT_ARCHIVE_FILE_NAME));
     using chat = openIfPresent(path.join(sessionDir, CHAT_FILE_NAME));
-    const files: SessionFiles = { archive, chat };
+    const chatPrefix = chat == null ? undefined : new PrefixDigest(chat.fd);
+    const files: SessionFiles = { archive, chat, chatPrefix };
     this.transaction(() => {
       const prev = this.watermarkOf(workspaceId);
       const plan = decideCatchUp(prev, observeFiles(files, prev));
@@ -402,7 +434,7 @@ export class HistoryIndexStore {
     this.clearSession(workspaceId);
     this.applyIncremental(workspaceId, files, EMPTY_WATERMARK, {
       archiveFromByte: 0,
-      reparseChat: true,
+      chatFromByte: 0,
     });
   }
 
@@ -410,12 +442,12 @@ export class HistoryIndexStore {
     workspaceId: string,
     files: SessionFiles,
     prev: StoredWatermark,
-    plan: { archiveFromByte: number | null; reparseChat: boolean }
+    plan: { archiveFromByte: number | null; chatFromByte: number | null }
   ): StoredWatermark {
     const next: StoredWatermark = { ...prev, chat: files.chat?.stat ?? null };
     // Never insert below the floor the index already knows, even one this catch-up may lower.
     const knownFloor = this.floorOf(workspaceId);
-    if (plan.reparseChat)
+    if (plan.chatFromByte === 0)
       this.db.prepare("DELETE FROM events WHERE ws_id = ? AND source = 'chat'").run(workspaceId);
     if (plan.archiveFromByte != null && files.archive != null) {
       const tracker = new FloorTracker(prev.archiveFloor, prev.archiveMaxSeq);
@@ -423,38 +455,77 @@ export class HistoryIndexStore {
         source: "archive",
         tracker,
         knownFloor,
-      });
+      }).end;
       next.archive = files.archive.stat;
       next.archiveAnchor = readAnchor(files.archive.fd, next.archiveBytes);
       next.archiveFloor = tracker.floor;
       next.archiveMaxSeq = tracker.maxSeq;
     }
-    if (plan.reparseChat) {
-      const tracker = new FloorTracker(next.archiveFloor, next.archiveMaxSeq);
-      if (files.chat != null)
-        this.ingest(workspaceId, files.chat, 0, { source: "chat", tracker, knownFloor });
-      next.chatFloor = tracker.floor;
-    }
+    if (plan.chatFromByte != null)
+      this.ingestChat(workspaceId, files, plan.chatFromByte, next, knownFloor);
     this.finishSession(workspaceId, next);
     return next;
   }
 
+  /**
+   * Reads chat.jsonl from `from` (0: whole, on top of the archive's floor state; else from the
+   * stored resume point) and records where the next read resumes, with the digest that proves
+   * the bytes before it intact.
+   */
+  private ingestChat(
+    workspaceId: string,
+    files: SessionFiles,
+    from: number,
+    next: StoredWatermark,
+    knownFloor: number
+  ): void {
+    let resume: ResumePoint =
+      from > 0
+        ? { bytes: from, floor: next.chatResumeFloor, maxSeq: next.chatResumeMaxSeq }
+        : { bytes: 0, floor: next.archiveFloor, maxSeq: next.archiveMaxSeq };
+    const tracker = new FloorTracker(resume.floor, resume.maxSeq);
+    if (files.chat != null) {
+      const pass = { source: "chat" as const, tracker, knownFloor };
+      resume = this.ingest(workspaceId, files.chat, from, pass).resume ?? resume;
+    }
+    next.chatFloor = tracker.floor;
+    next.chatBytes = resume.bytes;
+    next.chatResumeFloor = resume.floor;
+    next.chatResumeMaxSeq = resume.maxSeq;
+    next.chatDigest = files.chatPrefix?.through(resume.bytes) ?? "";
+  }
+
+  /**
+   * Indexes the rows in [from, end of file) and returns the offset after the last complete row,
+   * and the resume point after the last row that yielded entries (null when none did).
+   */
   private ingest(
     workspaceId: string,
-    file: { fd: number; stat: FileStat },
+    file: OpenHistoryFile,
     from: number,
     pass: { source: Source; tracker: FloorTracker; knownFloor: number }
-  ): number {
-    const end = forEachRow(file.fd, from, file.stat.size, HISTORY_INDEX_MAX_ROW_BYTES, (row) => {
-      const message = pass.tracker.read(row);
-      if (message == null) return;
-      const floor = Math.max(pass.tracker.floor, pass.knownFloor);
-      for (const entry of projectMessageParts(message)) {
-        if (entry.seq >= floor) this.insert(workspaceId, entry, pass.source);
+  ): { end: number; resume: ResumePoint | null } {
+    const read: { resume: ResumePoint | null } = { resume: null };
+    const end = forEachRow(
+      file.fd,
+      from,
+      file.stat.size,
+      HISTORY_INDEX_MAX_ROW_BYTES,
+      (row, rowEnd) => {
+        const message = pass.tracker.read(row);
+        if (message == null) return;
+        const entries = projectMessageParts(message);
+        if (entries.length === 0) return;
+        const floor = Math.max(pass.tracker.floor, pass.knownFloor);
+        for (const entry of entries) {
+          if (entry.seq >= floor) this.insert(workspaceId, entry, pass.source);
+        }
+        // A readable row ended any unreadable run, so the tracker holds no unsettled state here.
+        read.resume = { bytes: rowEnd, floor: pass.tracker.floor, maxSeq: pass.tracker.maxSeq };
       }
-    });
+    );
     pass.tracker.settle(false);
-    return end;
+    return { end, resume: read.resume };
   }
 
   private insert(workspaceId: string, entry: IndexedPart, source: Source): void {
@@ -498,8 +569,9 @@ export class HistoryIndexStore {
     this.db
       .prepare(
         "INSERT OR REPLACE INTO watermarks (ws_id, archive_ino, archive_size, archive_mtime, archive_bytes, " +
-          "archive_anchor, archive_floor, archive_max_seq, chat_ino, chat_size, chat_mtime, chat_floor) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          "archive_anchor, archive_floor, archive_max_seq, chat_ino, chat_size, chat_mtime, chat_floor, " +
+          "chat_bytes, chat_digest, chat_resume_floor, chat_resume_max_seq) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       )
       .run(
         workspaceId,
@@ -509,7 +581,11 @@ export class HistoryIndexStore {
         next.archiveFloor,
         next.archiveMaxSeq,
         ...statParams(next.chat),
-        next.chatFloor
+        next.chatFloor,
+        next.chatBytes,
+        next.chatDigest,
+        next.chatResumeFloor,
+        next.chatResumeMaxSeq
       );
   }
 
@@ -540,8 +616,10 @@ export class HistoryIndexStore {
 }
 
 interface SessionFiles {
-  archive: { fd: number; stat: FileStat } | undefined;
-  chat: { fd: number; stat: FileStat } | undefined;
+  archive: OpenHistoryFile | undefined;
+  chat: OpenHistoryFile | undefined;
+  /** Hashes the chat descriptor once for both the resume check and the next digest. */
+  chatPrefix: PrefixDigest | undefined;
 }
 
 function observeStats(sessionDir: string): SessionObservation {
@@ -552,12 +630,18 @@ function observeStats(sessionDir: string): SessionObservation {
 }
 
 function observeFiles(files: SessionFiles, prev: SessionWatermark | undefined): SessionObservation {
-  const archive = files.archive;
+  const { archive, chat } = files;
   const anchor =
     archive != null && prev != null && needsArchiveAnchor(prev, archive.stat)
       ? readAnchor(archive.fd, prev.archiveBytes)
       : undefined;
-  return { archive: archive?.stat, archiveAnchor: anchor, chat: files.chat?.stat };
+  const chatDigest =
+    chat != null &&
+    prev != null &&
+    needsChatDigest(prev, { archive: archive?.stat, chat: chat.stat })
+      ? files.chatPrefix?.through(prev.chatBytes)
+      : undefined;
+  return { archive: archive?.stat, archiveAnchor: anchor, chat: chat?.stat, chatDigest };
 }
 
 function lastModified(files: { archive?: FileStat | null; chat?: FileStat | null }): number {

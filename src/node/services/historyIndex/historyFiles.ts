@@ -61,6 +61,39 @@ export function readAnchor(fd: number, end: number): string {
   return createHash("sha256").update(bytes.subarray(0, read)).digest("hex");
 }
 
+/**
+ * sha256 of an open file's first bytes, kept running: each call reads only the bytes past the
+ * last one, so checking a stored digest and then computing the next one read the file once.
+ */
+export class PrefixDigest {
+  private hash = createHash("sha256");
+  private hashed = 0;
+
+  constructor(private readonly fd: number) {}
+
+  /** The digest of [0, end). */
+  through(end: number): string {
+    if (end < this.hashed) {
+      this.hash = createHash("sha256");
+      this.hashed = 0;
+    }
+    const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, Math.max(1, end - this.hashed)));
+    while (this.hashed < end) {
+      const read = fs.readSync(
+        this.fd,
+        chunk,
+        0,
+        Math.min(chunk.length, end - this.hashed),
+        this.hashed
+      );
+      if (read === 0) throw new Error("history file ended inside its indexed bytes");
+      this.hash.update(chunk.subarray(0, read));
+      this.hashed += read;
+    }
+    return this.hash.copy().digest("hex");
+  }
+}
+
 /** Joins read chunks into rows. A row longer than maxRowBytes is reported as null, unkept. */
 class RowAssembler {
   private pending: Buffer[] = [];
@@ -68,26 +101,26 @@ class RowAssembler {
 
   constructor(
     private readonly maxRowBytes: number,
-    private readonly onRow: (row: Buffer | null) => void
+    private readonly onRow: (row: Buffer | null, end: number) => void
   ) {}
 
-  /** Consumes `view` and returns how many of its bytes ended complete rows. */
-  push(view: Buffer): number {
+  /** Consumes `view`, read at file offset `at`; returns how many of its bytes ended rows. */
+  push(view: Buffer, at: number): number {
     let start = 0;
     for (let newline = view.indexOf(10); newline !== -1; newline = view.indexOf(10, start)) {
-      this.emit(view.subarray(start, newline));
+      this.emit(view.subarray(start, newline), at + newline + 1);
       start = newline + 1;
     }
     this.keep(view.subarray(start));
     return start;
   }
 
-  private emit(tail: Buffer): void {
+  private emit(tail: Buffer, end: number): void {
     const oversized = this.pendingBytes + tail.length > this.maxRowBytes;
     const row = this.pending.length === 0 ? tail : Buffer.concat([...this.pending, tail]);
     this.pending = [];
     this.pendingBytes = 0;
-    this.onRow(oversized ? null : row);
+    this.onRow(oversized ? null : row, end);
   }
 
   private keep(rest: Buffer): void {
@@ -98,17 +131,17 @@ class RowAssembler {
 }
 
 /**
- * Calls `onRow` for each complete row in [from, to) (without its newline) and returns the
- * offset just after the last newline. A final row with no newline is a torn write in progress,
- * left for a later read. A row longer than `maxRowBytes` is passed as null, unread. The buffer
- * passed to `onRow` is valid only during the call.
+ * Calls `onRow` for each complete row in [from, to) (without its newline, with the offset just
+ * after it) and returns the offset just after the last newline. A final row with no newline is a
+ * torn write in progress, left for a later read. A row longer than `maxRowBytes` is passed as
+ * null, unread. The buffer passed to `onRow` is valid only during the call.
  */
 export function forEachRow(
   fd: number,
   from: number,
   to: number,
   maxRowBytes: number,
-  onRow: (row: Buffer | null) => void
+  onRow: (row: Buffer | null, end: number) => void
 ): number {
   const chunk = Buffer.alloc(READ_CHUNK_BYTES);
   const rows = new RowAssembler(maxRowBytes, onRow);
@@ -117,7 +150,7 @@ export function forEachRow(
   while (position < to) {
     const read = fs.readSync(fd, chunk, 0, Math.min(chunk.length, to - position), position);
     if (read === 0) break;
-    const complete = rows.push(chunk.subarray(0, read));
+    const complete = rows.push(chunk.subarray(0, read), position);
     if (complete > 0) consumed = position + complete;
     position += read;
   }
