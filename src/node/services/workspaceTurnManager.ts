@@ -2675,6 +2675,11 @@ export class WorkspaceTurnManager {
     return this.lateAfterByHandleId.get(handleId);
   }
 
+  /** The owner's own message joined the turn, which now answers it: the turn is not late. */
+  clearWorkspaceTurnLateAfter(handleId: string): void {
+    this.lateAfterByHandleId.delete(handleId);
+  }
+
   private rememberLateAfter(handleId: string, lateAfter: string | undefined): void {
     if (lateAfter != null) this.lateAfterByHandleId.set(handleId, lateAfter);
   }

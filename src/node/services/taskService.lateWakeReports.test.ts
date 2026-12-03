@@ -35,6 +35,7 @@ import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools
 
 const PARENT = "parent-late-wake";
 const CHILD = "child-late-wake";
+const SIBLING = "sibling-late-wake";
 const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background.";
 const LATE_REPORT = "The deploy log monitor matched: build 42 finished.";
 const LATER_REPORT = "The deploy log monitor exited: build 43 failed.";
@@ -63,6 +64,13 @@ async function setUp() {
         agentType: "explore",
         taskStatus: "running",
         title: "Deploy Watcher",
+      }),
+      projectWorkspace(projectPath, "sibling", SIBLING, {
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId: PARENT,
+        agentId: "explore",
+        agentType: "explore",
+        taskStatus: "running",
       }),
     ],
     testTaskSettings()
@@ -221,6 +229,56 @@ describe("TaskService late monitor-wake reports", () => {
     expect(progressUpdatesSentToParent(sendMessage)).toMatchObject([
       { reportMarkdown: LATE_REPORT, lateAfter: finalReportedAt },
     ]);
+  });
+
+  test("a parent's guidance into the late turn makes the turn's later reports not late", async () => {
+    const { config, historyService, sendMessage, taskService } = await setUp();
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const continuation = await wakeChildFromItsMonitor(config, taskService);
+    // The parent reads the late turn's first update and asks about it: its guidance joins the
+    // running turn instead of starting a new one.
+    await taskService.reportAgentProgress(CHILD, "early-progress", { reportMarkdown: "Matched." });
+    const sent = await taskService.sendMessageToDescendantAgentTask(
+      PARENT,
+      CHILD,
+      "Which build did you watch?",
+      "tool-end"
+    );
+    assert(sent.success, "the parent's guidance must reach the child");
+    expect(findWorkspaceInConfig(config, CHILD)?.taskExecutionId).toBe(continuation.handleId);
+    await taskService.reportAgentProgress(CHILD, "progress-call", { reportMarkdown: "Checking." });
+    await endChildTurn(taskService, "child-reply", LATE_REPORT, continuation);
+
+    const [early, update] = progressUpdatesSentToParent(sendMessage);
+    // Before the guidance the parent had not asked: that update stays late.
+    expect(early).toHaveProperty("lateAfter");
+    // After it, the turn answers the parent: neither its update nor its reply is late.
+    expect(update?.reportMarkdown).toBe("Checking.");
+    expect(update).not.toHaveProperty("lateAfter");
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_REPORT]);
+    expect(reports[1]).not.toHaveProperty("lateAfter");
+  });
+
+  test("a sibling's message into the late turn leaves the turn's reports late", async () => {
+    const { config, historyService, taskService } = await setUp();
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const finalReportedAt = reportedAtOfChild(config);
+    const continuation = await wakeChildFromItsMonitor(config, taskService);
+    const sent = await taskService.sendMessageToSiblingAgentTask(
+      SIBLING,
+      CHILD,
+      "Did build 42 pass?",
+      "tool-end"
+    );
+    assert(sent.success, "the sibling's message must reach the child");
+    await endChildTurn(taskService, "child-reply", LATE_REPORT, continuation);
+
+    // The sibling asked, not the parent: the parent still gets a report it did not ask for.
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports[1]).toMatchObject({ reportMarkdown: LATE_REPORT, lateAfter: finalReportedAt });
   });
 
   test("a parent's follow-up message reawakens the child and its reply is not late", async () => {

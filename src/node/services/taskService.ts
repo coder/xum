@@ -11523,6 +11523,7 @@ export class TaskService implements AgentTaskIntegration {
         onAccepted: async () => {
           await guidance.onAccepted();
           accepted = true;
+          this.endLateTurnOnOwnerGuidance(deferral, workspaceTurnMuxMetadata);
         },
       }
     );
@@ -11536,6 +11537,26 @@ export class TaskService implements AgentTaskIntegration {
     }
 
     return Ok(accepted ? { delivery: "accepted" } : { delivery: "queued", queueDispatchMode });
+  }
+
+  /**
+   * Guidance the continuation's owner sent joined the turn: the turn now answers the owner, so
+   * its later reports are not late (WorkspaceTurnCreateArgs.lateAfter). A sibling's message or
+   * another ancestor's leaves the owner's late marker as it is: the owner still did not ask.
+   */
+  private endLateTurnOnOwnerGuidance(
+    deferral: DescendantMessageDeferral,
+    continuation: Awaited<
+      ReturnType<WorkspaceTurnManager["getActiveWorkspaceTurnMuxMetadataForWorkspace"]>
+    >
+  ): void {
+    if (
+      continuation != null &&
+      deferral.sender === "ancestor" &&
+      deferral.ancestorWorkspaceId === continuation.ownerWorkspaceId
+    ) {
+      this.getWorkspaceTurnManager().clearWorkspaceTurnLateAfter(continuation.taskHandleId);
+    }
   }
 
   /** A failed guidance send: drop the reservation, then settle the continuation it rode, if any. */
