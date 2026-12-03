@@ -27,6 +27,7 @@ import { Err, Ok } from "@/common/types/result";
 import { roundToBase2 } from "@/common/telemetry/utils";
 import type { MCPServerOAuthConfig } from "@/common/types/mcp";
 import {
+  MCP_OAUTH_SERVER_CALLBACK_PATH,
   XUM_MCP_OAUTH_CLIENT_ID,
   clientMetadataDocumentAllows,
 } from "@/common/constants/mcpOauthClientMetadata";
@@ -271,6 +272,31 @@ function abortableFetch(signal: AbortSignal): FetchLike {
       ...init,
       signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
     });
+}
+
+/** The first value of a comma-separated proxy header, trimmed ("" when absent). */
+function firstHeaderValue(value: string | string[] | undefined): string {
+  return typeof value === "string" ? (value.split(",")[0]?.trim() ?? "") : "";
+}
+
+/** The origin a proxy (or the client) names: X-Forwarded-Proto (default http), X-Forwarded-Host or Host. */
+function forwardedOrigin(headers: IncomingHttpHeaders | undefined): string | undefined {
+  const host = firstHeaderValue(headers?.["x-forwarded-host"] ?? headers?.host);
+  if (!host) return undefined;
+  const raw = `${firstHeaderValue(headers?.["x-forwarded-proto"]) || "http"}://${host}`;
+  // An unparseable host stays raw, so the flow start reports an invalid redirect URI.
+  return URL.canParse(raw) ? new URL(raw).origin : raw;
+}
+
+/**
+ * The public origin of a request to this Xum server: its Origin header, else forwardedOrigin.
+ * A server-mode sign-in's redirect URI and the self-hosted client ID metadata document both
+ * derive from it, so the document's client_id is the URL that a sign-in from the same origin
+ * sends, byte for byte.
+ */
+function requestOrigin(headers: IncomingHttpHeaders | undefined): string | undefined {
+  const origin = typeof headers?.origin === "string" ? headers.origin.trim() : "";
+  return URL.canParse(origin) ? new URL(origin).origin : forwardedOrigin(headers);
 }
 
 /** A plugin's registered client (skips DCR). The SDK sends client_secret to the token endpoint only. */
@@ -1310,25 +1336,11 @@ export class McpOauthService {
     headers?: IncomingHttpHeaders
   ): Promise<Result<{ flowId: string; authorizeUrl: string; redirectUri: string }, string>> {
     const projectPath = input.projectPath ?? this.config.rootDir;
-    const origin = typeof headers?.origin === "string" ? headers.origin.trim() : "";
-    if (origin) {
-      try {
-        const redirectUri = new URL("/auth/mcp-oauth/callback", origin).toString();
-        return this.startServerFlow({ ...input, projectPath, redirectUri });
-      } catch {
-        // Fall back to Host header.
-      }
-    }
-
-    const hostHeader = headers?.["x-forwarded-host"] ?? headers?.host;
-    const host = typeof hostHeader === "string" ? hostHeader.split(",")[0]?.trim() : "";
-    if (!host) {
+    const origin = requestOrigin(headers);
+    if (origin === undefined) {
       return Err("Missing Host header");
     }
-    const protoHeader = headers?.["x-forwarded-proto"];
-    const forwardedProto = typeof protoHeader === "string" ? protoHeader.split(",")[0]?.trim() : "";
-    const proto = forwardedProto.length ? forwardedProto : "http";
-    const redirectUri = `${proto}://${host}/auth/mcp-oauth/callback`;
+    const redirectUri = `${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}`;
     return this.startServerFlow({ ...input, projectPath, redirectUri });
   }
 
