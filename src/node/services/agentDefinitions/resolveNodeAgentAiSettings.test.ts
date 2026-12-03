@@ -120,6 +120,17 @@ describe("resolveChainAgentCacheTtl", () => {
     expect(resolveChainAgentCacheTtl("scout", { helper: { cacheTtl: "5m" } }, chain)).toBe("5m");
   });
 
+  it("reads the delegated profile's TTL only in a sub-agent workspace", () => {
+    const chain = [{ id: "worker" }, { id: "exec" }];
+    const defaults = { exec: { cacheTtl: "5m" as const, subagent: { cacheTtl: "1h" as const } } };
+    const delegated = { isSubagentWorkspace: true };
+    expect(resolveChainAgentCacheTtl("worker", defaults, chain, delegated)).toBe("1h");
+    expect(resolveChainAgentCacheTtl("worker", defaults, chain)).toBe("5m");
+    // The agent's own Settings value outranks its base's delegated one, as for the model.
+    const own = { ...defaults, worker: { cacheTtl: "5m" as const } };
+    expect(resolveChainAgentCacheTtl("worker", own, chain, delegated)).toBe("5m");
+  });
+
   it("merges same-ID scope refinements closer-first", () => {
     // A project exec.md (base: exec) without a TTL keeps the built-in exec's; with one, it wins.
     expect(

@@ -6008,6 +6008,24 @@ describe("Config", () => {
       expect(raw.subagentAiDefaults).toBeUndefined();
     });
 
+    it("round-trips a delegated prompt cache TTL without projecting it to older builds", async () => {
+      const agentAiDefaults = {
+        exec: {
+          cacheTtl: "5m" as const,
+          subagent: { modelString: "openai:gpt-5.3-codex", cacheTtl: "1h" as const },
+        },
+        worker: { subagent: { cacheTtl: "1h" as const } },
+      };
+      await config.updateAgentAiDefaults(agentAiDefaults);
+
+      expect(new Config(tempDir).loadConfigOrDefault().agentAiDefaults).toEqual(agentAiDefaults);
+      const raw = JSON.parse(fs.readFileSync(path.join(tempDir, "config.json"), "utf-8")) as {
+        subagentAiDefaults?: unknown;
+      };
+      // Older builds read subagentAiDefaults.exec as the delegated Exec profile, which has no TTL.
+      expect(raw.subagentAiDefaults).toEqual({ exec: { modelString: "openai:gpt-5.3-codex" } });
+    });
+
     it("preserves explicit gateway-scoped model strings in nested AI defaults", async () => {
       await config.editConfig((cfg) => {
         cfg.agentAiDefaults = {

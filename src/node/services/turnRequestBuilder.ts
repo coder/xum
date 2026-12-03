@@ -2400,7 +2400,8 @@ export class TurnRequestBuilder {
     agentCacheTtl.value = resolveChainAgentCacheTtl(
       effectiveAgentId,
       cfg.agentAiDefaults,
-      agentAiSettingsChain
+      agentAiSettingsChain,
+      { isSubagentWorkspace }
     );
     // Side conversations must not inherit completion requirements for work in the main chat.
     // Grants cap the tools; keep normal enable/disable policy but never require recovery calls.

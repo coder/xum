@@ -90,14 +90,20 @@ export interface ResolveNodeAgentAiSettingsParams {
   definitionContext?: NodeAgentDefinitionContext;
 }
 
-/** The agent's prompt-cache TTL over its resolved inheritance chain (see resolveAgentCacheTtl). */
+/**
+ * The agent's prompt-cache TTL over its resolved inheritance chain (see resolveAgentCacheTtl).
+ * A run in a sub-agent workspace is a delegated run, so it reads the "subagent" profile, as its
+ * model and thinking did when the task was created or reawakened.
+ */
 export function resolveChainAgentCacheTtl(
   agentId: string,
   agentAiDefaults: AgentAiDefaults | undefined,
-  chain: Parameters<typeof collectDefinitionLayers>[1]
+  chain: Parameters<typeof collectDefinitionLayers>[1],
+  options?: { isSubagentWorkspace?: boolean }
 ): AnthropicCacheTtl | undefined {
   return resolveAgentCacheTtl({
     targetAgentId: agentId,
+    profile: options?.isSubagentWorkspace === true ? "subagent" : "interactive",
     agentAiDefaults,
     ...collectDefinitionLayers(agentId, chain),
   })?.value;
