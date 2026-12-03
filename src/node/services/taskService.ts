@@ -258,6 +258,7 @@ import {
 import {
   targetWorkspaceBucketToLayer,
   type AgentAiSettingsLayerValues,
+  type ResolvedAgentAiSettings,
   type TaskAiPins,
 } from "@/common/types/agentAiSettings";
 import {
@@ -1262,6 +1263,27 @@ export interface StreamEndDecision {
   turn: symbol | undefined;
 }
 
+/**
+ * A new child's persisted aiSettings (canonical model, effective thinking level, selected
+ * reasoning mode and speed), built once by resolveTaskAISettings. Every creation site persists
+ * this object and the child's first send reads its thinking, reasoning and speed from it.
+ */
+type TaskChildAiSettings = NonNullable<WorkspaceConfigEntry["aiSettings"]>;
+
+/** The fields explicit task arguments set: pinned, so an ancestor's later reawakening keeps them. */
+function explicitTaskAiPins(resolved: ResolvedAgentAiSettings): TaskAiPins {
+  const { selected, sources } = resolved;
+  // The resolver reports a source only for a field it resolved, so an explicit source has a value.
+  return {
+    ...(sources.model.tier === "explicit" ? { model: selected.model } : {}),
+    ...(sources.thinkingLevel.tier === "explicit" ? { thinkingLevel: selected.thinkingLevel } : {}),
+    ...(sources.reasoningMode?.tier === "explicit"
+      ? { reasoningMode: selected.reasoningMode }
+      : {}),
+    ...(sources.serviceTier?.tier === "explicit" ? { serviceTier: selected.serviceTier } : {}),
+  };
+}
+
 interface TaskLaunchPlan {
   taskId: string;
   parentWorkspaceId: string;
@@ -1277,9 +1299,12 @@ interface TaskLaunchPlan {
   configProjectPath: string;
   workspaceKind?: "scratch";
   taskModelString: string;
-  canonicalModel: string;
-  effectiveThinkingLevel?: ThinkingLevel;
-  effectiveReasoningMode?: OpenAIReasoningMode;
+  /**
+   * The child's AI settings: what its first send runs with and, for a new reservation, what its
+   * row persists as aiSettings. A queued relaunch rebuilds them from the queued row, whose
+   * thinking level a legacy row may lack.
+   */
+  childAiSettings: ResolvedWorkspaceAiSettings;
   /** New reservations only (always an object); relaunches of existing entries keep theirs. */
   taskAiPins?: TaskAiPins;
   skipInitHook: boolean;
@@ -1367,9 +1392,7 @@ interface TaskCreatePlan extends TaskCreatePlacement {
   readonly parentBranchName: string | undefined;
   readonly skipInitHook: boolean;
   readonly taskModelString: string;
-  readonly canonicalModel: string;
-  readonly effectiveThinkingLevel: ThinkingLevel;
-  readonly effectiveReasoningMode: OpenAIReasoningMode | undefined;
+  readonly childAiSettings: TaskChildAiSettings;
   readonly taskAiPins: TaskAiPins;
   readonly createdAt: string;
 }
@@ -1484,7 +1507,7 @@ function launchedTaskCreateResult(plan: TaskCreatePlan): Result<TaskCreateResult
     kind: "agent",
     status: "running",
     modelString: plan.taskModelString,
-    thinkingLevel: plan.effectiveThinkingLevel,
+    thinkingLevel: plan.childAiSettings.thinkingLevel,
     desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? plan.taskId,
   });
 }
@@ -1911,9 +1934,7 @@ interface PreparedTaskReservation {
   definitionSource: string | undefined;
   frontmatter: string;
   taskModelString: string;
-  canonicalModel: string;
-  effectiveThinkingLevel: ThinkingLevel;
-  effectiveReasoningMode: OpenAIReasoningMode | undefined;
+  childAiSettings: TaskChildAiSettings;
   taskAiPins: TaskAiPins;
   inputs: string;
   /** pinParentMetaForReservation(parentMeta) at preparation time. */
@@ -1976,6 +1997,8 @@ interface ReservationAgentDefinition
 
 /** A plan createMany reserved, with the status it was reserved in. */
 type ReservationLaunchPlan = TaskLaunchPlan & {
+  /** Resolved at creation, so the thinking level is always set. */
+  childAiSettings: TaskChildAiSettings;
   status: "queued" | "starting";
   // sharedWorkspacePath is set for honored isolation: "none" plans; the entry is persisted
   // pointing at the parent's checkout and startReservedAgentTask reuses it without fork/init.
@@ -5257,14 +5280,13 @@ export class TaskService implements AgentTaskIntegration {
     agentId: string;
     modelString?: string;
     thinkingLevel?: ParsedThinkingInput;
+    serviceTier?: ServiceTier;
     parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
     /** Checkout for definition/base-chain tiers; omit to use the implicit fallback chain. */
     definitionContext?: NodeAgentDefinitionContext;
   }): Promise<{
     taskModelString: string;
-    canonicalModel: string;
-    effectiveThinkingLevel: ThinkingLevel;
-    effectiveReasoningMode?: OpenAIReasoningMode;
+    childAiSettings: TaskChildAiSettings;
     /** Fields set by explicit arguments; persisted as taskAiPins (always an object). */
     pins: TaskAiPins;
   }> {
@@ -5277,6 +5299,7 @@ export class TaskService implements AgentTaskIntegration {
       explicit: {
         model: coerceNonEmptyString(params.modelString) ?? undefined,
         thinkingLevel: params.thinkingLevel ?? undefined,
+        serviceTier: params.serviceTier,
       },
       parentWorkspaceExecSettings: resolveParentWorkspaceExecSettings(parent),
       parentRuntime: params.parentRuntimeAiSettings
@@ -5289,26 +5312,17 @@ export class TaskService implements AgentTaskIntegration {
       definitionContext: params.definitionContext,
     });
 
-    // Explicit task arguments stay pinned when an ancestor later reawakens the task.
-    const pins: TaskAiPins = {
-      ...(resolved.sources.model.tier === "explicit" ? { model: resolved.selected.model } : {}),
-      ...(resolved.sources.thinkingLevel.tier === "explicit"
-        ? { thinkingLevel: resolved.selected.thinkingLevel }
-        : {}),
-      ...(resolved.sources.reasoningMode?.tier === "explicit" &&
-      resolved.selected.reasoningMode != null
-        ? { reasoningMode: resolved.selected.reasoningMode }
-        : {}),
-    };
-
     return {
       taskModelString: resolved.selected.model,
-      canonicalModel: resolved.effective.model,
-      effectiveThinkingLevel: resolved.effective.thinkingLevel,
-      ...(resolved.selected.reasoningMode != null
-        ? { effectiveReasoningMode: resolved.selected.reasoningMode }
-        : {}),
-      pins,
+      // Saved on the child, so a Fast choice inherited from the parent or Settings survives
+      // queueing, restarts and resumes, which rebuild send options from the row.
+      childAiSettings: {
+        model: resolved.effective.model,
+        thinkingLevel: resolved.effective.thinkingLevel,
+        reasoningMode: resolved.selected.reasoningMode,
+        serviceTier: resolved.selected.serviceTier,
+      },
+      pins: explicitTaskAiPins(resolved),
     };
   }
 
@@ -7182,9 +7196,7 @@ export class TaskService implements AgentTaskIntegration {
       frontmatter: frontmatterJson,
     } = reservation;
     let taskModelString: string;
-    let canonicalModel: string;
-    let effectiveThinkingLevel: ThinkingLevel;
-    let effectiveReasoningMode: OpenAIReasoningMode | undefined;
+    let childAiSettings: TaskChildAiSettings;
     let taskAiPins: TaskAiPins;
     try {
       const aiSettingsRead = await this.readCancellable(
@@ -7195,6 +7207,7 @@ export class TaskService implements AgentTaskIntegration {
           agentId,
           modelString: args.modelString,
           thinkingLevel: args.thinkingLevel,
+          serviceTier: args.serviceTier,
           parentRuntimeAiSettings: args.parentRuntimeAiSettings,
           definitionContext: {
             runtime,
@@ -7207,13 +7220,7 @@ export class TaskService implements AgentTaskIntegration {
         signal
       );
       if (aiSettingsRead.kind !== "ok") return Err(progress.interruptedError());
-      ({
-        taskModelString,
-        canonicalModel,
-        effectiveThinkingLevel,
-        effectiveReasoningMode,
-        pins: taskAiPins,
-      } = aiSettingsRead.value);
+      ({ taskModelString, childAiSettings, pins: taskAiPins } = aiSettingsRead.value);
     } catch (error) {
       if (error instanceof InvalidExplicitAiSettingError) {
         return Err(`Task.createMany: ${error.message}`);
@@ -7246,9 +7253,7 @@ export class TaskService implements AgentTaskIntegration {
       definitionSource,
       frontmatter: frontmatterJson,
       taskModelString,
-      canonicalModel,
-      effectiveThinkingLevel,
-      effectiveReasoningMode,
+      childAiSettings,
       taskAiPins,
       inputs: this.snapshotReservationInputs(
         cfg,
@@ -7462,7 +7467,7 @@ export class TaskService implements AgentTaskIntegration {
       kind: "agent",
       status,
       modelString: plan.taskModelString,
-      thinkingLevel: plan.effectiveThinkingLevel,
+      thinkingLevel: plan.childAiSettings.thinkingLevel,
       desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? taskId,
     });
     return Ok(undefined);
@@ -7493,9 +7498,7 @@ export class TaskService implements AgentTaskIntegration {
       configProjectPath: plan.configProjectPath,
       workspaceKind: plan.parentIsScratch ? "scratch" : undefined,
       taskModelString: plan.taskModelString,
-      canonicalModel: plan.canonicalModel,
-      effectiveThinkingLevel: plan.effectiveThinkingLevel,
-      effectiveReasoningMode: plan.effectiveReasoningMode,
+      childAiSettings: plan.childAiSettings,
       taskAiPins: plan.taskAiPins,
       skipInitHook: plan.skipInitHook,
       workflowTask: plan.args.workflowTask,
@@ -7747,9 +7750,7 @@ export class TaskService implements AgentTaskIntegration {
 
   /** The reservation's owned config write (see createManyUnderTaskTreeLifecycleLocks). */
   private async commitReservations(
-    plans: ReadonlyArray<
-      TaskLaunchPlan & { status: "queued" | "starting"; sharedWorkspacePath?: string }
-    >,
+    plans: readonly ReservationLaunchPlan[],
     signal: AbortSignal | undefined,
     onCanceledInsideCommit: () => void,
     retires?: ReadonlyArray<TaskRetiresClaim | undefined>
@@ -7827,16 +7828,7 @@ export class TaskService implements AgentTaskIntegration {
           runtimeConfig: plan.taskRuntimeConfig,
           // New rows have no legacy plan to migrate (#5174).
           remotePlanMigrated: true,
-          aiSettings:
-            plan.effectiveThinkingLevel !== undefined
-              ? {
-                  model: plan.canonicalModel,
-                  thinkingLevel: plan.effectiveThinkingLevel,
-                  ...(plan.effectiveReasoningMode != null
-                    ? { reasoningMode: plan.effectiveReasoningMode }
-                    : {}),
-                }
-              : undefined,
+          aiSettings: { ...plan.childAiSettings },
           parentWorkspaceId: plan.parentWorkspaceId,
           agentId: plan.agentId,
           agentType: plan.agentType,
@@ -7850,7 +7842,7 @@ export class TaskService implements AgentTaskIntegration {
           taskPromptSendId: plan.start.kind === "sendMessage" ? plan.start.sendId : undefined,
           taskTrunkBranch: trunkBranch,
           taskModelString: plan.taskModelString,
-          taskThinkingLevel: plan.effectiveThinkingLevel,
+          taskThinkingLevel: plan.childAiSettings.thinkingLevel,
           taskAiPins: plan.taskAiPins ?? {},
           taskOnRefusal: plan.onRefusal,
           taskIsolation: plan.sharedWorkspacePath != null ? "none" : undefined,
@@ -8940,10 +8932,11 @@ export class TaskService implements AgentTaskIntegration {
     const startOptions = {
       model: plan.taskModelString,
       agentId: plan.agentId,
-      thinkingLevel: plan.effectiveThinkingLevel,
-      // Inherited pro mode: the send path re-gates per model/route, so this is
-      // inert for non-GPT-5.6 task models.
-      reasoningMode: plan.effectiveReasoningMode,
+      thinkingLevel: plan.childAiSettings.thinkingLevel,
+      // Inherited pro mode and speed: the send path re-gates both per model/route, so they
+      // are inert where unsupported (pro off GPT-5.6, Fast off its models and direct routes).
+      reasoningMode: plan.childAiSettings.reasoningMode,
+      serviceTier: plan.childAiSettings.serviceTier,
     };
     // Linearization point: cancellation observed here guarantees "never launched"; past the
     // admission below only a Stop (Layer 2) ends the execution.
@@ -9536,16 +9529,12 @@ export class TaskService implements AgentTaskIntegration {
       prompt,
     } = placement;
     let taskModelString: string;
-    let canonicalModel: string;
-    let effectiveThinkingLevel: ThinkingLevel;
-    let effectiveReasoningMode: OpenAIReasoningMode | undefined;
+    let childAiSettings: TaskChildAiSettings;
     let taskAiPins: TaskAiPins;
     try {
       ({
         taskModelString,
-        canonicalModel,
-        effectiveThinkingLevel,
-        effectiveReasoningMode,
+        childAiSettings,
         pins: taskAiPins,
       } = await this.resolveTaskAISettings({
         cfg,
@@ -9554,6 +9543,7 @@ export class TaskService implements AgentTaskIntegration {
         agentId,
         modelString: args.modelString,
         thinkingLevel: args.thinkingLevel,
+        serviceTier: args.serviceTier,
         parentRuntimeAiSettings: args.parentRuntimeAiSettings,
         definitionContext: {
           runtime,
@@ -9589,7 +9579,7 @@ export class TaskService implements AgentTaskIntegration {
       workflowStepId: args.workflowTask?.stepId,
       promptLength: prompt.length,
       model: taskModelString,
-      thinkingLevel: effectiveThinkingLevel,
+      thinkingLevel: childAiSettings.thinkingLevel,
     });
 
     const plan: TaskCreatePlan = {
@@ -9597,9 +9587,7 @@ export class TaskService implements AgentTaskIntegration {
       parentBranchName,
       skipInitHook,
       taskModelString,
-      canonicalModel,
-      effectiveThinkingLevel,
-      effectiveReasoningMode,
+      childAiSettings,
       taskAiPins,
       createdAt,
     };
@@ -9824,7 +9812,7 @@ export class TaskService implements AgentTaskIntegration {
     checkout: MaterializedTaskCheckout,
     base: Pick<WorkspaceConfigEntry, "taskBaseCommitSha" | "taskBaseCommitShaByProjectPath">
   ): ProjectsConfig {
-    const { taskId, parentWorkspaceId, effectiveThinkingLevel, effectiveReasoningMode } = plan;
+    const { taskId, parentWorkspaceId, childAiSettings } = plan;
     const { sourceRuntimeConfigUpdate } = checkout;
     assertParentAdmitsChild(config, parentWorkspaceId, {
       requireRow: plan.parentEntry != null,
@@ -9855,11 +9843,7 @@ export class TaskService implements AgentTaskIntegration {
       runtimeConfig: checkout.forkedRuntimeConfig,
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
-      aiSettings: {
-        model: plan.canonicalModel,
-        thinkingLevel: effectiveThinkingLevel,
-        ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
-      },
+      aiSettings: { ...childAiSettings },
       agentId: plan.agentId,
       parentWorkspaceId,
       agentType: plan.agentType,
@@ -9873,7 +9857,7 @@ export class TaskService implements AgentTaskIntegration {
       taskBaseCommitSha: base.taskBaseCommitSha,
       taskBaseCommitShaByProjectPath: base.taskBaseCommitShaByProjectPath,
       taskModelString: plan.taskModelString,
-      taskThinkingLevel: effectiveThinkingLevel,
+      taskThinkingLevel: childAiSettings.thinkingLevel,
       taskAiPins: plan.taskAiPins,
       taskOnRefusal: plan.args.onRefusal,
       taskIsolation: plan.useSharedWorkspace ? "none" : undefined,
@@ -10091,8 +10075,9 @@ export class TaskService implements AgentTaskIntegration {
           {
             model: plan.taskModelString,
             agentId: plan.agentId,
-            thinkingLevel: plan.effectiveThinkingLevel,
-            reasoningMode: plan.effectiveReasoningMode,
+            thinkingLevel: plan.childAiSettings.thinkingLevel,
+            reasoningMode: plan.childAiSettings.reasoningMode,
+            serviceTier: plan.childAiSettings.serviceTier,
           },
           {
             acceptanceOrigin: "automatic",
@@ -10413,7 +10398,7 @@ export class TaskService implements AgentTaskIntegration {
       kind: "agent",
       status: "queued",
       modelString: plan.taskModelString,
-      thinkingLevel: plan.effectiveThinkingLevel,
+      thinkingLevel: plan.childAiSettings.thinkingLevel,
       desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? taskId,
     });
   }
@@ -10425,7 +10410,7 @@ export class TaskService implements AgentTaskIntegration {
     workspacePath: string,
     trunkBranch: string
   ): ProjectsConfig {
-    const { taskId, parentWorkspaceId, effectiveThinkingLevel, effectiveReasoningMode } = plan;
+    const { taskId, parentWorkspaceId, childAiSettings } = plan;
     assertParentAdmitsChild(config, parentWorkspaceId, {
       requireRow: plan.parentEntry != null,
       legacyRow: plan.legacyParentRow,
@@ -10446,11 +10431,7 @@ export class TaskService implements AgentTaskIntegration {
       runtimeConfig: plan.taskRuntimeConfig,
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
-      aiSettings: {
-        model: plan.canonicalModel,
-        thinkingLevel: effectiveThinkingLevel,
-        ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
-      },
+      aiSettings: { ...childAiSettings },
       parentWorkspaceId,
       agentId: plan.agentId,
       agentType: plan.agentType,
@@ -10462,7 +10443,7 @@ export class TaskService implements AgentTaskIntegration {
       taskPrompt: plan.prompt,
       taskTrunkBranch: trunkBranch,
       taskModelString: plan.taskModelString,
-      taskThinkingLevel: effectiveThinkingLevel,
+      taskThinkingLevel: childAiSettings.thinkingLevel,
       taskAiPins: plan.taskAiPins,
       taskOnRefusal: plan.args.onRefusal,
       taskIsolation: plan.useSharedWorkspace ? "none" : undefined,
@@ -19126,11 +19107,14 @@ export class TaskService implements AgentTaskIntegration {
       configProjectPath: request.configProjectPath,
       workspaceKind: task.kind,
       taskModelString: task.taskModelString ?? defaultModel,
-      canonicalModel: request.canonicalModel,
-      effectiveThinkingLevel: task.taskThinkingLevel,
-      // Durable pro-mode source: the task record's aiSettings (written at
+      // Durable pro-mode and speed source: the task record's aiSettings (written at
       // creation, kept current by subsequent sends' persistence merge).
-      effectiveReasoningMode: coerceOpenAIReasoningMode(task.aiSettings?.reasoningMode),
+      childAiSettings: {
+        model: request.canonicalModel,
+        thinkingLevel: task.taskThinkingLevel,
+        reasoningMode: coerceOpenAIReasoningMode(task.aiSettings?.reasoningMode),
+        serviceTier: ServiceTierSchema.safeParse(task.aiSettings?.serviceTier).data,
+      },
       skipInitHook: request.skipInitHook,
       preferredTrunkBranch: task.taskTrunkBranch,
       workflowTask: task.workflowTask,
@@ -22441,17 +22425,16 @@ export class TaskService implements AgentTaskIntegration {
 
       // Resolve a new Exec phase from this workspace, not its parent. A Plan-only
       // PRO preference still falls through via the existing workspace fallback.
-      const { taskModelString, canonicalModel, effectiveThinkingLevel, effectiveReasoningMode } =
-        await this.resolveTaskAISettings({
-          cfg: this.config.loadConfigOrDefault(),
-          parentWorkspaceId: args.workspaceId,
-          parentMeta: args.entry.workspace,
-          agentId: targetAgentId,
-          parentRuntimeAiSettings: {
-            modelString: args.entry.workspace.taskModelString,
-            thinkingLevel: args.entry.workspace.taskThinkingLevel,
-          },
-        });
+      const { taskModelString, childAiSettings } = await this.resolveTaskAISettings({
+        cfg: this.config.loadConfigOrDefault(),
+        parentWorkspaceId: args.workspaceId,
+        parentMeta: args.entry.workspace,
+        agentId: targetAgentId,
+        parentRuntimeAiSettings: {
+          modelString: args.entry.workspace.taskModelString,
+          thinkingLevel: args.entry.workspace.taskThinkingLevel,
+        },
+      });
 
       let handoffSuperseded = false;
       await this.editWorkspaceEntry(args.workspaceId, (workspace) => {
@@ -22459,13 +22442,9 @@ export class TaskService implements AgentTaskIntegration {
         if (handoffSuperseded) return;
         workspace.agentId = targetAgentId;
         workspace.agentType = targetAgentId;
-        workspace.aiSettings = {
-          model: canonicalModel,
-          thinkingLevel: effectiveThinkingLevel,
-          ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
-        };
+        workspace.aiSettings = { ...childAiSettings };
         workspace.taskModelString = taskModelString;
-        workspace.taskThinkingLevel = effectiveThinkingLevel;
+        workspace.taskThinkingLevel = childAiSettings.thinkingLevel;
         // The handoff starts a fresh Exec phase and ignores explicit spawn arguments, so
         // plan-phase pins end here. Keep the marker: the task stays new-style (refreshable).
         if (workspace.taskAiPins != null) workspace.taskAiPins = {};
@@ -22513,8 +22492,9 @@ export class TaskService implements AgentTaskIntegration {
           {
             model: taskModelString,
             agentId: targetAgentId,
-            thinkingLevel: effectiveThinkingLevel,
-            ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
+            thinkingLevel: childAiSettings.thinkingLevel,
+            reasoningMode: childAiSettings.reasoningMode,
+            serviceTier: childAiSettings.serviceTier,
           },
           {
             acceptanceOrigin: "automatic",

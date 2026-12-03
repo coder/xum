@@ -58,7 +58,7 @@ describe("TaskService", () => {
           parentMeta: Record<string, never>;
           agentId: string;
           modelString?: string;
-        }) => Promise<{ taskModelString: string; canonicalModel: string }>;
+        }) => Promise<{ taskModelString: string; childAiSettings: { model: string } }>;
       }
     ).resolveTaskAISettings.bind(taskService);
 
@@ -73,7 +73,7 @@ describe("TaskService", () => {
       agentId: "exec",
       modelString: "coder:openai/claude-sonnet-4-20250514",
     });
-    expect(gateway.canonicalModel).toBe("coder:openai/claude-sonnet-4-20250514");
+    expect(gateway.childAiSettings.model).toBe("coder:openai/claude-sonnet-4-20250514");
 
     // Non-gateway strings keep canonical normalization.
     const direct = await resolver({
@@ -83,7 +83,7 @@ describe("TaskService", () => {
       agentId: "exec",
       modelString: "anthropic:claude-sonnet-4-20250514",
     });
-    expect(direct.canonicalModel).toBe("anthropic:claude-sonnet-4-20250514");
+    expect(direct.childAiSettings.model).toBe("anthropic:claude-sonnet-4-20250514");
   });
 
   test("scratch tasks share the managed workdir and stay in the scratch config bucket", async () => {

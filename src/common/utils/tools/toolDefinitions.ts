@@ -231,6 +231,9 @@ const TaskToolBestOfCountSchema = z.number().int().min(1).max(20);
 // named levels OR numeric indices for thinking). A numeric thinking value may arrive
 // as a JSON number, so coerce it to a string before parsing in the handler.
 const TaskToolModelSchema = z.string().trim().min(1);
+/** A task's speed choice; the task tool maps it to the chat speed (ServiceTier) values. */
+export const TASK_TOOL_SPEEDS = ["standard", "fast", "ultrafast"] as const;
+export type TaskToolSpeed = (typeof TASK_TOOL_SPEEDS)[number];
 const TaskToolThinkingSchema = z.preprocess(
   (value) => (typeof value === "number" ? String(value) : value),
   z.string().trim().min(1)
@@ -437,6 +440,12 @@ const taskToolBaseShape = {
   thinking: TaskToolThinkingSchema.nullish().describe(
     `Thinking override: ${THINKING_LEVELS.join(", ")}, or a numeric index for the chosen model. Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.`
   ),
+  speed: z
+    .enum(TASK_TOOL_SPEEDS)
+    .nullish()
+    .describe(
+      'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x and works only on models and routes that support it, else it is inert. Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
+    ),
 };
 
 // Canonical schema (always includes `isolation`) — used for the execute() re-parse and token

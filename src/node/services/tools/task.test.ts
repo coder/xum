@@ -911,6 +911,50 @@ describe("task tool", () => {
     }
   });
 
+  it("forwards a pstack -fast slug's speed, or an explicit speed, to both task kinds", async () => {
+    using tempDir = new TestTempDir("test-task-tool-speed");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const opus = { model: KNOWN_MODELS.OPUS.id, aliases: ["opus"], thinkingLevels: [] };
+
+    for (const [speedArgs, serviceTier] of [
+      [{ model: "claude-opus-5-5-xhigh-fast" }, "priority"],
+      [{ model: "claude-opus-5-5-xhigh-fast", speed: "standard" }, "default"],
+      [{ speed: "ultrafast" }, "ultrafast"],
+    ] as const) {
+      const create = mock((_: { serviceTier?: unknown }) =>
+        Ok({ taskId: "child-task", kind: "agent" as const, status: "queued" as const })
+      );
+      const createWorkspaceTurn = mock((_: { serviceTier?: unknown }) =>
+        Promise.resolve(
+          Ok({
+            taskId: "wst_child-turn",
+            kind: "workspace_turn" as const,
+            status: "queued" as const,
+            workspaceId: "child-workspace",
+          })
+        )
+      );
+      const tool = createTaskTool({
+        ...baseConfig,
+        taskService: { create } as unknown as TaskService,
+        workspaceTurnManager: createFakeWorkspaceTurnManager({ createWorkspaceTurn }),
+        listAvailableModels: () => [opus],
+      });
+      const shared = { prompt: "reply ok", title: "Echo", run_in_background: true, ...speedArgs };
+
+      await Promise.resolve(tool.execute!({ agentId: "explore", ...shared }, mockToolCallOptions));
+      await Promise.resolve(
+        tool.execute!(
+          { kind: "workspace", workspace: { mode: "new" }, ...shared },
+          mockToolCallOptions
+        )
+      );
+
+      expect(create.mock.calls[0]?.[0]).toMatchObject({ serviceTier });
+      expect(createWorkspaceTurn.mock.calls[0]?.[0]).toMatchObject({ serviceTier });
+    }
+  });
+
   it("forwards a numeric thinking override as a deferred index", async () => {
     using tempDir = new TestTempDir("test-task-tool-numeric-thinking");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
@@ -982,17 +1026,27 @@ describe("task tool", () => {
     const opus = { model: KNOWN_MODELS.OPUS.id, aliases: ["opus"], thinkingLevels: [] };
     const grok = { model: KNOWN_MODELS.GROK_47.id, aliases: ["grok"], thinkingLevels: [] };
 
-    it("maps a slug to its model plus thinking; an explicit thinking wins", () => {
-      const cases: Array<[{ model: string; thinking?: string }, object]> = [
+    it("maps a slug to its model, thinking and speed; explicit thinking and speed win", () => {
+      const cases: Array<
+        [{ model?: string; thinking?: string; speed?: "standard" | "fast" | "ultrafast" }, object]
+      > = [
         [
           { model: "claude-opus-5-5-xhigh" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh" },
         ],
+        // `-fast` asks for Fast mode ("priority"), which the model factory maps per provider.
+        [
+          { model: "claude-opus-5-5-xhigh-fast" },
+          { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "priority" },
+        ],
         [
           { model: "grok-4.7-xhigh-fast" },
-          { modelString: KNOWN_MODELS.GROK_47.id, thinkingLevel: "xhigh" },
+          { modelString: KNOWN_MODELS.GROK_47.id, thinkingLevel: "xhigh", serviceTier: "priority" },
         ],
-        [{ model: "grok-4.7-fast" }, { modelString: KNOWN_MODELS.GROK_47.id }],
+        [
+          { model: "grok-4.7-fast" },
+          { modelString: KNOWN_MODELS.GROK_47.id, serviceTier: "priority" },
+        ],
         [{ model: "opus-max" }, { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "max" }],
         // A valid provider:model keeps its literal meaning even if it ends in a level.
         [{ model: "openai:gpt-6-high" }, { modelString: "openai:gpt-6-high" }],
@@ -1000,6 +1054,16 @@ describe("task tool", () => {
           { model: "claude-opus-5-5-xhigh", thinking: "low" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "low" },
         ],
+        // Standard is the value the chat stores for Fast off, so it beats a slug's `-fast`.
+        [
+          { model: "claude-opus-5-5-xhigh-fast", speed: "standard" },
+          { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "default" },
+        ],
+        [
+          { model: "claude-opus-5-5-fast", speed: "ultrafast" },
+          { modelString: KNOWN_MODELS.OPUS.id, serviceTier: "ultrafast" },
+        ],
+        [{ speed: "fast" }, { serviceTier: "priority" }],
       ];
       for (const [args, expected] of cases) {
         expect(parseTaskAiOverrides(args, () => [opus, grok])).toEqual(expected);
