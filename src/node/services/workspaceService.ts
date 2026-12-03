@@ -644,14 +644,6 @@ export function nameRestartBlockerWorkspaces(
 }
 
 /**
- * The warnings of a forced removal whose runtime failed to delete the checkout: the row is removed
- * anyway, so the failure must reach the caller, or a caller would report the checkout as deleted
- * (task_remove force does). A container left behind still holds this workspace's plan (#5143): the
- * plan step cannot reach it once the worktree is gone. Forced paths that skip the Force Delete
- * dialog (bulk delete, cancel-creation, shift-click) never saw the non-forced error that names it.
- * A failure that names no leftover can still leave the checkout itself, so that is named.
- */
-/**
  * A removal without metadata has no runtime to list leftover processes with, so a sub-agent
  * removal (checkLeftoverProcesses) reports the check unavailable instead of reading clean.
  */
@@ -663,6 +655,28 @@ function leftoverCheckWithoutRuntime(checkLeftoverProcesses: boolean | undefined
     : {};
 }
 
+/**
+ * A deleted Docker or devcontainer workspace took its container with it: `docker rm -f` kills
+ * every process inside, so the processes listed before the deletion are no longer running.
+ */
+function leftoverCheckAfterDelete(
+  leftoverCheck: { leftoverProcesses?: LeftoverProcesses },
+  runtimeConfig: RuntimeConfig,
+  deleted: boolean
+): { leftoverProcesses?: LeftoverProcesses } {
+  const containerRemoved =
+    deleted && (runtimeConfig.type === "docker" || isDevcontainerRuntime(runtimeConfig));
+  return containerRemoved ? {} : leftoverCheck;
+}
+
+/**
+ * The warnings of a forced removal whose runtime failed to delete the checkout: the row is removed
+ * anyway, so the failure must reach the caller, or a caller would report the checkout as deleted
+ * (task_remove force does). A container left behind still holds this workspace's plan (#5143): the
+ * plan step cannot reach it once the worktree is gone. Forced paths that skip the Force Delete
+ * dialog (bulk delete, cancel-creation, shift-click) never saw the non-forced error that names it.
+ * A failure that names no leftover can still leave the checkout itself, so that is named.
+ */
 function forcedDeleteFailureWarnings(params: {
   workspaceId: string;
   deleteResult: { error?: string; leftoverPaths?: string[] };
@@ -8147,6 +8161,11 @@ export class WorkspaceService
 
           // A devcontainer's delete succeeds only once its container is gone (#5126, #5124).
           containerRemovalConfirmed = deleteResult.success;
+          leftoverCheck = leftoverCheckAfterDelete(
+            leftoverCheck,
+            metadata.runtimeConfig,
+            deleteResult.success
+          );
           if (!deleteResult.success) {
             // If force is true, we continue to remove from config even if fs removal failed
             if (!force) {
