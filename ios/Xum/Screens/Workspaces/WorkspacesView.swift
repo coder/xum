@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Workspaces tab root (W1): Pinned, one section per project and `Chats` last, a pinned filter
-/// under the large title, the shared row actions, an Archived row at the foot, pull to refresh.
+/// under the toolbar, the shared row actions, an Archived row at the foot, pull to refresh.
 struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
@@ -36,7 +36,7 @@ struct WorkspacesView: View {
         }
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
-        .navigationBarTitleDisplayMode(.large)
+        .listTabTitle()
         .toolbar { ListToolbar() }
     }
 

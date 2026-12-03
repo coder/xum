@@ -16,7 +16,7 @@ struct InboxView: View {
         }
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Inbox")
-        .navigationBarTitleDisplayMode(.large)
+        .listTabTitle()
         .toolbar { ListToolbar(newChat: sidebar) }
     }
 

@@ -59,6 +59,8 @@ struct ChatView: View {
     /// The transcript's visible height and whether the keyboard is up (the one-dock rule).
     @State private var transcriptHeight: CGFloat = 1000
     @State private var keyboardUp = false
+    /// The window's bottom inset without the keyboard: the home indicator's room.
+    @State private var homeIndicatorInset: CGFloat = 0
     @State private var windowHeight: CGFloat = 1000
     /// A send typed while the server is away: it goes once the chat is back.
     @State private var deferredSend: QueuedMessage.DispatchMode?
@@ -80,6 +82,11 @@ struct ChatView: View {
                 }
             }
             .background { XumColor.surfacePrimary.ignoresSafeArea() }
+            .background {
+                Color.clear
+                    .ignoresSafeArea(.keyboard)
+                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { homeIndicatorInset = $0 }
+            }
             if sizeClass == .regular, showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -756,7 +763,16 @@ struct ChatView: View {
         .animation(.easeInOut(duration: 0.2), value: docks.shown)
         .padding(.horizontal, 12)
         .padding(.top, 4)
-        .padding(.bottom, 8)
+        .padding(.bottom, composerBottomPadding)
+        .animation(.easeOut(duration: 0.25), value: keyboardUp)
+    }
+
+    /// Above the keyboard the composer keeps 8 pt. Without it the composer reaches into the home
+    /// indicator's room and stops 16 pt above the screen's edge: 8 pt over the whole inset left a
+    /// gap that read as wasted space (Mike).
+    private var composerBottomPadding: CGFloat {
+        guard !keyboardUp, homeIndicatorInset > 0 else { return 8 }
+        return min(8, 16 - homeIndicatorInset)
     }
 
     @ViewBuilder private func dockView(_ dock: ChatDock, store: ChatStore, hidden: Int) -> some View {

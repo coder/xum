@@ -18,7 +18,7 @@ struct XumApp: App {
                 .tint(XumColor.contentPrimary)
                 .xumAppearance(Appearance(rawValue: appearance) ?? .system)
                 .onOpenURL { model.handle(url: $0) }
-                .background(HorizontalStatusBar().frame(width: 0, height: 0))
+                .horizontalStatusBar()
         }
     }
 }
