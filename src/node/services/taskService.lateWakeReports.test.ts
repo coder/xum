@@ -218,8 +218,8 @@ describe("TaskService late monitor-wake reports", () => {
     await wakeChildFromItsMonitor(config, taskService);
     await taskService.reportAgentProgress(CHILD, "progress-call", { reportMarkdown: LATE_REPORT });
 
-    expect(progressUpdatesSentToParent(sendMessage)).toEqual([
-      expect.objectContaining({ reportMarkdown: LATE_REPORT, lateAfter: finalReportedAt }),
+    expect(progressUpdatesSentToParent(sendMessage)).toMatchObject([
+      { reportMarkdown: LATE_REPORT, lateAfter: finalReportedAt },
     ]);
   });
 
