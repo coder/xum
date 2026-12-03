@@ -10,7 +10,9 @@ import {
   TOOL_DEFINITIONS,
   buildTaskToolAgentArgsSchema,
   buildTaskToolDescription,
+  type TaskToolSpeed,
 } from "@/common/utils/tools/toolDefinitions";
+import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import {
   RUNTIME_MODE,
   runtimeModeSupportsSharedTaskWorkspace,
@@ -132,6 +134,8 @@ function buildTaskDescription(config: ToolConfiguration): string {
   return `${baseDescription}\n\nAvailable sub-agents (use \`agentId\` parameter):\n${subagentLines.join("\n")}${desktopHint}`;
 }
 
+// No speed: the tool config carries no live serviceTier for the parent turn. The parent's speed
+// reaches a child through its saved chat settings (the resolver's parent fallback layers).
 function buildParentRuntimeAiSettings(
   config: ToolConfiguration
 ): { modelString?: string; thinkingLevel?: ThinkingLevel } | undefined {
@@ -149,23 +153,36 @@ function buildParentRuntimeAiSettings(
 }
 
 // `<base>[-<thinking level>][-fast]`; the lazy base leaves both suffixes to the groups.
-const EFFORT_SLUG_PATTERN = new RegExp(`^(.+?)(?:-(${THINKING_LEVELS.join("|")}))?(?:-fast)?$`);
+const EFFORT_SLUG_PATTERN = new RegExp(`^(.+?)(?:-(${THINKING_LEVELS.join("|")}))?(-fast)?$`);
+
+/**
+ * The chat speed (ServiceTier) each task `speed` maps to. Standard is "default", the value the
+ * chat stores when the user turns Fast off (toggleServiceTier), so it also overrides a Fast
+ * default instead of inheriting it. Fast is "priority": the model factory maps it to Anthropic
+ * `speed: "fast"` and the xAI and OpenAI priority tiers where the model and route support them.
+ */
+const TASK_SPEED_SERVICE_TIERS: Record<TaskToolSpeed, ServiceTier> = {
+  standard: "default",
+  fast: "priority",
+};
 
 /**
  * Map a `<model>-<effort>[-fast]` slug (pstack's form, e.g. `claude-opus-5-5-xhigh`,
  * `grok-4.7-xhigh-fast`) to a known model ID plus thinking level. The base must be a
- * Xum alias or a known provider model ID. Xum has no per-task speed mode, so `-fast`
- * runs the same model at standard speed. Returns null when the slug does not map.
+ * Xum alias or a known provider model ID. `-fast` asks for Fast mode, which stays inert
+ * on models and routes without it. Returns null when the slug does not map.
  */
-function mapEffortSlug(raw: string): { model: string; effort?: ThinkingLevel } | null {
+function mapEffortSlug(
+  raw: string
+): { model: string; effort?: ThinkingLevel; fast: boolean } | null {
   const match = EFFORT_SLUG_PATTERN.exec(raw.trim().toLowerCase());
   if (match == null) return null;
-  const [, base, effortToken] = match;
+  const [, base, effortToken, fastSuffix] = match;
   const effort = THINKING_LEVELS.find((level) => level === effortToken);
   const model =
     normalizeModelInput(base).model ??
     Object.values(KNOWN_MODELS).find((known) => known.providerModelId === base)?.id;
-  return model == null ? null : { model, effort };
+  return model == null ? null : { model, effort, fast: fastSuffix != null };
 }
 
 /** The configured-model catalog, or undefined when this context has none or it throws. */
@@ -198,7 +215,7 @@ function formatAvailableModels(available: AvailableModel[] | undefined): string 
 function resolveTaskModel(
   raw: string,
   listAvailableModels: (() => AvailableModel[]) | undefined
-): { modelString: string; thinkingLevel?: ThinkingLevel } {
+): { modelString: string; thinkingLevel?: ThinkingLevel; serviceTier?: ServiceTier } {
   const normalized = normalizeModelInput(raw).model;
   if (normalized != null) return { modelString: normalized };
   // Skills written for other harnesses (e.g. pstack for Cursor) name models as
@@ -219,28 +236,35 @@ function resolveTaskModel(
   return {
     modelString: slug.model,
     ...(slug.effort != null ? { thinkingLevel: slug.effort } : {}),
+    ...(slug.fast ? { serviceTier: TASK_SPEED_SERVICE_TIERS.fast } : {}),
   };
 }
 
 /**
- * Parse the optional `model`/`thinking` overrides supplied on a task launch,
+ * Parse the optional `model`/`thinking`/`speed` overrides supplied on a task launch,
  * reusing the exact parsing the UI uses (`normalizeModelInput` for model alias
  * resolution; `parseThinkingInput` for named levels OR numeric indices). Numeric
  * thinking indices stay deferred as a `ParsedThinkingInput` so they resolve
- * against the sub-agent's chosen model in `resolveTaskAISettings`. Throws a
- * descriptive error on invalid input so the model can correct the call.
+ * against the sub-agent's chosen model in `resolveTaskAISettings`. An explicit
+ * `speed` wins over a slug's `-fast` suffix. Throws a descriptive error on
+ * invalid input so the model can correct the call.
  *
  * Exported so the models_list tests can prove every advertised model/alias/level
  * is accepted by exactly this parser.
  */
 export function parseTaskAiOverrides(
-  args: { model?: string | null; thinking?: string | null },
+  args: { model?: string | null; thinking?: string | null; speed?: TaskToolSpeed | null },
   listAvailableModels?: () => AvailableModel[]
 ): {
   modelString?: string;
   thinkingLevel?: ParsedThinkingInput;
+  serviceTier?: ServiceTier;
 } {
-  const overrides: { modelString?: string; thinkingLevel?: ParsedThinkingInput } = {};
+  const overrides: {
+    modelString?: string;
+    thinkingLevel?: ParsedThinkingInput;
+    serviceTier?: ServiceTier;
+  } = {};
 
   if (args.model != null) {
     Object.assign(overrides, resolveTaskModel(args.model, listAvailableModels));
@@ -254,6 +278,10 @@ export function parseTaskAiOverrides(
       );
     }
     overrides.thinkingLevel = parsed;
+  }
+
+  if (args.speed != null) {
+    overrides.serviceTier = TASK_SPEED_SERVICE_TIERS[args.speed];
   }
 
   return overrides;
@@ -575,14 +603,18 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         n,
         model,
         thinking,
+        speed,
         isolation,
         desktop,
         workspace,
       } = validatedArgs;
 
-      // Explicit per-launch model/thinking overrides. Omitted by default so delegated work
+      // Explicit per-launch model/thinking/speed overrides. Omitted by default so delegated work
       // inherits the parent's live settings unless the caller requests an override.
-      const aiOverrides = parseTaskAiOverrides({ model, thinking }, config.listAvailableModels);
+      const aiOverrides = parseTaskAiOverrides(
+        { model, thinking, speed },
+        config.listAvailableModels
+      );
 
       const workspaceId = requireWorkspaceId(config, "task");
       const taskService = requireTaskService(config, "task");
@@ -605,6 +637,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           ...(aiOverrides.thinkingLevel != null
             ? { thinkingLevel: aiOverrides.thinkingLevel }
             : {}),
+          serviceTier: aiOverrides.serviceTier,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
           // Background launches are non-blocking with terminal wake-up; foreground/default block.
           attentionPolicy: run_in_background ? "notify_on_terminal" : "blocking_until_terminal",
@@ -748,6 +781,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             ...(aiOverrides.thinkingLevel != null
               ? { thinkingLevel: aiOverrides.thinkingLevel }
               : {}),
+            serviceTier: aiOverrides.serviceTier,
             ...(isolation != null ? { isolation } : {}),
             ...(desktop != null ? { desktop } : {}),
             ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),

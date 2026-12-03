@@ -4,7 +4,7 @@ import type {
   AgentAiSubagentProfile,
   SubagentAiDefaults,
 } from "@/common/config/schemas/appConfigOnDisk";
-import { CacheTtlSchema } from "@/common/config/schemas/providersConfig";
+import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/providersConfig";
 import { AgentIdSchema } from "@/common/schemas/ids";
 import { normalizeAgentId } from "@/common/utils/agentIds";
 import { coerceOpenAIReasoningMode, coerceThinkingLevel, type ThinkingLevel } from "./thinking";
@@ -17,6 +17,7 @@ export const AGENT_AI_SUBAGENT_PROFILE_FIELDS = [
   "thinkingLevel",
   "reasoningMode",
   "cacheTtl",
+  "serviceTier",
 ] as const;
 
 function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagentProfile {
@@ -29,8 +30,10 @@ function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagent
   const reasoningMode = coerceOpenAIReasoningMode(entry.reasoningMode);
   // An invalid persisted TTL is dropped so the agent inherits instead (self-healing).
   const cacheTtl = CacheTtlSchema.safeParse(entry.cacheTtl).data;
+  // An invalid persisted speed is dropped so the run inherits instead (self-healing).
+  const serviceTier = ServiceTierSchema.safeParse(entry.serviceTier).data;
 
-  return { modelString, thinkingLevel, reasoningMode, cacheTtl };
+  return { modelString, thinkingLevel, reasoningMode, cacheTtl, serviceTier };
 }
 
 /** The entry fields other than the nested delegated `subagent` profile. */
@@ -208,7 +211,7 @@ export function deriveLegacySubagentAiDefaultsProjection(
 
 /**
  * A delegated profile in the legacy map's shape, with fallback filling its gaps. Older builds
- * read no delegated cacheTtl, so the projection carries only the fields they read.
+ * read no delegated cacheTtl or serviceTier, so the projection carries only the fields they read.
  */
 function toLegacySubagentProfile(
   profile: AgentAiSubagentProfile,

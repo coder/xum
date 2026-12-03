@@ -148,6 +148,45 @@ describe("planReawakenAi", () => {
     expect(result.snapshot.thinkingLevel).toBe("low");
   });
 
+  it("runs a reawakened child at Standard over its parent's Ultrafast, unless Settings or a pin chose it", () => {
+    const ultrafastParent = {
+      aiSettingsByAgent: {
+        exec: { model: MODEL_C, thinkingLevel: "low" as const, serviceTier: "ultrafast" as const },
+      },
+    };
+    const speedOf = (config: LoadedConfig) => {
+      const result = plan(config);
+      if (result.kind !== "resolved") throw new Error(`unexpected ${result.kind}`);
+      return result.snapshot.serviceTier;
+    };
+    expect(speedOf(makeConfig({ parent: ultrafastParent }))).toBe("default");
+    // A parent's Fast still carries over.
+    expect(
+      speedOf(
+        makeConfig({
+          parent: {
+            aiSettingsByAgent: {
+              exec: { model: MODEL_C, thinkingLevel: "low", serviceTier: "priority" },
+            },
+          },
+        })
+      )
+    ).toBe("priority");
+    expect(
+      speedOf(
+        makeConfig({
+          parent: ultrafastParent,
+          agentAiDefaults: { exec: { subagent: { serviceTier: "ultrafast" } } },
+        })
+      )
+    ).toBe("ultrafast");
+    expect(
+      speedOf(
+        makeConfig({ parent: ultrafastParent, child: { taskAiPins: { serviceTier: "ultrafast" } } })
+      )
+    ).toBe("ultrafast");
+  });
+
   it("keeps the persisted reasoning mode when the task has no active-agent bucket yet", () => {
     const result = plan(
       makeConfig({

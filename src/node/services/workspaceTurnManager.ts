@@ -376,6 +376,8 @@ export interface WorkspaceTurnCreateArgs {
   agentId?: string;
   modelString?: string;
   thinkingLevel?: ParsedThinkingInput;
+  /** Explicit speed override; like model and thinking it outranks the target's saved choice. */
+  serviceTier?: ServiceTier;
   parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
   workspace?: {
     mode?: "new" | "fork" | "existing";
@@ -2045,6 +2047,7 @@ export class WorkspaceTurnManager {
           explicit: {
             model: coerceNonEmptyString(args.modelString) ?? undefined,
             thinkingLevel: args.thinkingLevel ?? undefined,
+            serviceTier: args.serviceTier,
           },
           targetWorkspaceSettings: targetLayer,
           parentRuntime: args.parentRuntimeAiSettings

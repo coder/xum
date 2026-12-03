@@ -241,6 +241,175 @@ describe("TaskService", () => {
     });
   }, 20_000);
 
+  test("saves the parent's Fast choice and an explicit speed on the child, its pins and its first send", async () => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["aaaaaaaaaa", "cccccccccc"], "bbbbbbbbbb");
+    const projectPath = await createTestProject(rootDir, "repo", { initGit: false });
+    const parentId = "1111111111";
+    const parentSettings = {
+      model: "anthropic:claude-opus-5-5",
+      thinkingLevel: "high" as const,
+      serviceTier: "priority" as const,
+    };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        {
+          path: projectPath,
+          id: parentId,
+          name: "parent",
+          createdAt: new Date().toISOString(),
+          runtimeConfig: { type: "local" },
+          aiSettings: parentSettings,
+        },
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+    // Inherited: the child runs Fast like its parent chat, but nothing pins it.
+    const inherited = await createAgentTask(taskService, parentId, "inherit the parent's speed");
+    assert(inherited.success);
+    expect(sendMessage).toHaveBeenCalledWith(
+      inherited.data.taskId,
+      "inherit the parent's speed",
+      expect.objectContaining({ serviceTier: "priority" }),
+      expect.anything()
+    );
+    const inheritedChild = findWorkspaceInConfig(config, inherited.data.taskId);
+    // Saved, so queued launches, restarts and resumes rebuild their sends with Fast.
+    expect(inheritedChild?.aiSettings).toEqual(parentSettings);
+    expect(inheritedChild?.taskAiPins).toEqual({});
+
+    // Explicit Standard ("default", the value a chat stores for Fast off) beats the parent's Fast.
+    const explicit = await createAgentTask(taskService, parentId, "run at standard speed", {
+      serviceTier: "default",
+    });
+    assert(explicit.success);
+    expect(sendMessage).toHaveBeenCalledWith(
+      explicit.data.taskId,
+      "run at standard speed",
+      expect.objectContaining({ serviceTier: "default" }),
+      expect.anything()
+    );
+    const explicitChild = findWorkspaceInConfig(config, explicit.data.taskId);
+    expect(explicitChild?.aiSettings).toEqual({ ...parentSettings, serviceTier: "default" });
+    expect(explicitChild?.taskAiPins).toEqual({ serviceTier: "default" });
+  }, 20_000);
+
+  test("a parent chat's Ultrafast runs its children at Standard; a Settings Ultrafast reaches them", async () => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["aaaaaaaaaa", "cccccccccc"], "bbbbbbbbbb");
+    const projectPath = await createTestProject(rootDir, "repo", { initGit: false });
+    const parentId = "1111111111";
+    const parentSettings = {
+      model: "openai:gpt-5.5",
+      thinkingLevel: "high" as const,
+      serviceTier: "ultrafast" as const,
+    };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        {
+          path: projectPath,
+          id: parentId,
+          name: "parent",
+          createdAt: new Date().toISOString(),
+          runtimeConfig: { type: "local" },
+          aiSettings: parentSettings,
+        },
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+    const inherited = await createAgentTask(taskService, parentId, "inherit the parent's speed");
+    assert(inherited.success);
+    expect(findWorkspaceInConfig(config, inherited.data.taskId)?.aiSettings?.serviceTier).toBe(
+      "default"
+    );
+    expect(sendMessage).toHaveBeenCalledWith(
+      inherited.data.taskId,
+      "inherit the parent's speed",
+      expect.objectContaining({ serviceTier: "default" }),
+      expect.anything()
+    );
+
+    // The user's Settings choice for this sub-agent is consent for its children.
+    await config.editConfig((cfg) => {
+      cfg.agentAiDefaults = { explore: { serviceTier: "ultrafast" } };
+      return cfg;
+    });
+    const granted = await createAgentTask(taskService, parentId, "run at the configured speed");
+    assert(granted.success);
+    expect(findWorkspaceInConfig(config, granted.data.taskId)?.aiSettings?.serviceTier).toBe(
+      "ultrafast"
+    );
+  }, 20_000);
+
+  test("grouped children keep an explicit speed through the reservation and the queue", async () => {
+    const config = await createTestConfig(rootDir);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    await config.editConfig((cfg) => {
+      cfg.taskSettings = testTaskSettings(1, 3);
+      return cfg;
+    });
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const initStateManager = new RealInitStateManager(config);
+    const { taskService } = createTaskServiceHarness(config, {
+      workspaceService,
+      initStateManager,
+    });
+
+    const created = await taskService.createMany(
+      ["first", "queued"].map((prompt) => ({
+        parentWorkspaceId: parentId,
+        kind: "agent" as const,
+        agentId: "exec",
+        prompt,
+        title: prompt,
+        serviceTier: "priority" as const,
+      }))
+    );
+    assert(created.success);
+    const [first, queued] = created.data;
+    expect(created.data.map((child) => child.status)).toEqual(["starting", "queued"]);
+    for (const child of created.data) {
+      const row = findWorkspaceInConfig(config, child.taskId);
+      expect(row?.aiSettings?.serviceTier).toBe("priority");
+      expect(row?.taskAiPins).toEqual({ serviceTier: "priority" });
+    }
+    await waitForWorkspaceTaskStatus(config, first.taskId, "running");
+    await initStateManager.waitForInit(first.taskId);
+    expect(sendMessage).toHaveBeenCalledWith(
+      first.taskId,
+      "first",
+      expect.objectContaining({ serviceTier: "priority" }),
+      expect.anything()
+    );
+
+    // The queued launch rebuilds its send from the queued row.
+    await config.editConfig((cfg) => {
+      cfg.projects
+        .get(projectPath)!
+        .workspaces.find((workspace) => workspace.id === first.taskId)!.taskStatus = "reported";
+      return cfg;
+    });
+    await taskService.maybeStartQueuedTasks();
+    await waitForWorkspaceTaskStatus(config, queued.taskId, "running");
+    await initStateManager.waitForInit(queued.taskId);
+    expect(sendMessage).toHaveBeenCalledWith(
+      queued.taskId,
+      "queued",
+      expect.objectContaining({ serviceTier: "priority" }),
+      expect.anything()
+    );
+  }, 20_000);
+
   test("inherits the exec base's configured pro default when spawning an agent without its own", async () => {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["aaaaaaaaaa"], "bbbbbbbbbb");

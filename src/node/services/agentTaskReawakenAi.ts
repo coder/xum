@@ -15,6 +15,7 @@
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import {
+  delegatedServiceTier,
   taskAiPinsToLayer,
   targetWorkspaceBucketToLayer,
   type AgentAiSettingsLayerValues,
@@ -303,15 +304,15 @@ export function planReawakenAi(params: {
 
   const inputsKey = computeReawakenInputsKey(config, taskId, freshContextKey);
   assert(inputsKey != null, "planReawakenAi: inputs key requires the task entry");
+  // A parent's Ultrafast must not come back on reawaken either (see delegatedServiceTier).
+  const serviceTier = delegatedServiceTier(resolved);
   const snapshot: AgentTaskTurnAiSnapshot = {
     agentId,
     taskModelString: resolved.selected.model,
     canonicalModel: resolved.effective.model,
     thinkingLevel: resolved.effective.thinkingLevel,
     reasoningMode: resolved.selected.reasoningMode ?? "standard",
-    ...(resolved.selected.serviceTier != null
-      ? { serviceTier: resolved.selected.serviceTier }
-      : {}),
+    ...(serviceTier != null ? { serviceTier } : {}),
   };
   assert(snapshot.taskModelString.length > 0, "planReawakenAi: resolved model must be non-empty");
   return { kind: "resolved", snapshot, inputsKey, usedDefinitionLayers: layers != null };

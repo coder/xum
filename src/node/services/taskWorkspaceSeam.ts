@@ -95,6 +95,8 @@ export interface TaskCreateArgs {
    * in resolveTaskAISettings, mirroring the UI's `/model+level` semantics.
    */
   thinkingLevel?: ParsedThinkingInput;
+  /** Explicit speed override (the task tool's `speed`, or a `-fast` model slug). */
+  serviceTier?: ServiceTier;
   /**
    * Workspace isolation for this task. "none" runs the sub-agent directly in the parent
    * workspace's checkout (shared working tree, no fork) on runtimes that support it; defaults to

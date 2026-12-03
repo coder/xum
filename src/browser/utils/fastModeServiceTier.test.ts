@@ -5,6 +5,7 @@ import {
   getFastModeProvider,
   getFastModeUnavailableReason,
   resolveChatServiceTier,
+  resolveFastModeToggle,
   toggleServiceTier,
   ultrafastModeAvailable,
 } from "./fastModeServiceTier";
@@ -344,6 +345,37 @@ describe("fast mode service tier", () => {
     expect(resolveChatServiceTier("xai", undefined, providersConfig)).toBe("default");
     expect(resolveChatServiceTier("anthropic", undefined, providersConfig)).toBe("priority");
     expect(resolveChatServiceTier("anthropic", undefined, {})).toBeUndefined();
+  });
+
+  test("a Settings default picked at launch offers Fast and shows only its own pick", () => {
+    const providersConfig: ProvidersConfigMap = { anthropic: { ...OPENAI_CONFIG, speed: "fast" } };
+    const deferred = { fastModeProvider: null, deferred: true, providersConfig };
+    // No provider default leaks in: unset reads as off, so toggling it on stores Fast.
+    expect(resolveFastModeToggle({ ...deferred, serviceTier: undefined })).toEqual({
+      available: true,
+      serviceTier: undefined,
+    });
+    expect(resolveFastModeToggle({ ...deferred, serviceTier: "priority" }).serviceTier).toBe(
+      "priority"
+    );
+    // A known model on a Fast route still inherits its provider's default.
+    expect(
+      resolveFastModeToggle({
+        fastModeProvider: "anthropic",
+        deferred: false,
+        serviceTier: undefined,
+        providersConfig,
+      })
+    ).toEqual({ available: true, serviceTier: "priority" });
+    // A known model without Fast shows no toggle and no speed, whatever is stored.
+    expect(
+      resolveFastModeToggle({
+        fastModeProvider: null,
+        deferred: false,
+        serviceTier: "priority",
+        providersConfig,
+      })
+    ).toEqual({ available: false, serviceTier: undefined });
   });
 
   test("turning an inherited Fast default off pins Standard on the chat", () => {

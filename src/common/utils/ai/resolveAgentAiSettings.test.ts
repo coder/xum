@@ -366,6 +366,75 @@ describe("calling workspace Exec inheritance", () => {
   });
 });
 
+describe("delegated speed (serviceTier) precedence", () => {
+  // One layer per tier, each with a speed, ordered highest priority first. Values repeat
+  // (there are fewer tiers than speeds), so each step asserts the source tier as well.
+  const ladder = [
+    { tier: "explicit", serviceTier: "ultrafast" },
+    { tier: "workspace", serviceTier: "flex" },
+    { tier: "config-subagent", serviceTier: "priority" },
+    { tier: "parent-workspace-exec", serviceTier: "auto" },
+    { tier: "config", serviceTier: "default" },
+    { tier: "fallback", serviceTier: "priority" },
+  ] as const;
+
+  /** A delegated Exec run in which only the ladder tiers at or below `from` set a speed. */
+  function inputFrom(from: number): ResolveAgentAiSettingsInput {
+    const speed = new Map(ladder.slice(from).map((step) => [step.tier, step.serviceTier]));
+    return {
+      targetAgentId: "exec",
+      profile: "subagent",
+      explicit: { serviceTier: speed.get("explicit") },
+      targetWorkspaceSettings: { serviceTier: speed.get("workspace") },
+      agentAiDefaults: {
+        exec: {
+          modelString: MODEL_A,
+          serviceTier: speed.get("config"),
+          subagent: { serviceTier: speed.get("config-subagent") },
+        },
+      },
+      parentWorkspaceExecSettings: { serviceTier: speed.get("parent-workspace-exec") },
+      fallbacks: [{ serviceTier: speed.get("fallback") }],
+    };
+  }
+
+  it.each(ladder.map((step, index) => [step.tier, index] as const))(
+    "%s wins once every higher tier is absent",
+    (_tier, index) => {
+      const result = resolveAgentAiSettings(inputFrom(index));
+      expect(result.selected.serviceTier).toBe(ladder[index].serviceTier);
+      expect(result.sources.serviceTier?.tier).toBe(ladder[index].tier);
+    }
+  );
+
+  it("leaves speed unset when no tier sets one", () => {
+    const result = resolveAgentAiSettings(inputFrom(ladder.length));
+    expect(result.selected.serviceTier).toBeUndefined();
+    expect(result.sources.serviceTier).toBeUndefined();
+  });
+
+  it("ignores configured speed for interactive runs, which keep speed per chat", () => {
+    const configured: ResolveAgentAiSettingsInput["agentAiDefaults"] = {
+      worker: { serviceTier: "priority", subagent: { serviceTier: "ultrafast" } },
+    };
+    const interactive = resolveAgentAiSettings(base({ agentAiDefaults: configured }));
+    expect(interactive.selected.serviceTier).toBeUndefined();
+
+    // The chat's own choice still reaches an interactive run through the lower tiers.
+    const withChat = resolveAgentAiSettings(
+      base({ agentAiDefaults: configured, fallbacks: [{ serviceTier: "default" }] })
+    );
+    expect(withChat.selected.serviceTier).toBe("default");
+    expect(withChat.sources.serviceTier?.tier).toBe("fallback");
+
+    const delegated = resolveAgentAiSettings(
+      base({ profile: "subagent", agentAiDefaults: { worker: { serviceTier: "priority" } } })
+    );
+    expect(delegated.selected.serviceTier).toBe("priority");
+    expect(delegated.sources.serviceTier).toEqual({ tier: "config", agentId: "worker" });
+  });
+});
+
 describe("resolveAgentAiSettings normalization and clamping", () => {
   it("numeric thinking input maps into the resolved model's policy", () => {
     // gemini-3 allows ["low", "high"]: index 0 is its lowest allowed level.

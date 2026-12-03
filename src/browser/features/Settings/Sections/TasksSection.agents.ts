@@ -141,6 +141,11 @@ function shouldShowAgentInTasksSettings(
   return true;
 }
 
+/** Agents that run only as sub-agents: the Sub-agents group of the Agents section. */
+export function isSubagentOnlyAgent(agent: AgentDefinitionDescriptor): boolean {
+  return agent.subagentRunnable && !agent.uiSelectable;
+}
+
 export function deriveTasksSectionAgentGroups(params: {
   listedAgents: AgentDefinitionDescriptor[];
   agentAiDefaults: AgentAiDefaults;
@@ -164,9 +169,7 @@ export function deriveTasksSectionAgentGroups(params: {
   // `.sort()` mutates that copy rather than `visible` — no defensive spread needed.
   return {
     uiAgents: visible.filter((agent) => agent.uiSelectable).sort(compareAgentsByName),
-    subagents: visible
-      .filter((agent) => agent.subagentRunnable && !agent.uiSelectable)
-      .sort(compareAgentsByName),
+    subagents: visible.filter(isSubagentOnlyAgent).sort(compareAgentsByName),
     internalAgents: visible
       .filter((agent) => !agent.uiSelectable && !agent.subagentRunnable)
       .sort(compareAgentsByName),
