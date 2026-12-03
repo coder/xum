@@ -576,7 +576,10 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
       })
     );
 
-    const removed = await f.taskService.removeSubagentForUser("child", { summary: null, paths: [] });
+    const removed = await f.taskService.removeSubagentForUser("child", {
+      summary: null,
+      paths: [],
+    });
 
     if (!removed.success) throw new Error(removed.error);
     expect(removed.data.warnings?.map((warning) => warning.kind)).toEqual(["leftover"]);
