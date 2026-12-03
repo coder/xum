@@ -26,6 +26,11 @@ final class WorkspaceListStore {
     /// and each row reads its own `WorkspaceRowState`.
     private(set) var listSections: [WorkspaceSection] = []
     private(set) var summary = ListSummary()
+    /// Each root's active sub-agents and task groups (`WorkspaceTree.build`), kept like `listSections`.
+    private(set) var listChildren: [String: [WorkspaceTreeNode]] = [:]
+    /// Rows and groups the user expanded or collapsed (the web's `expandedTaskGroups`), per server.
+    private(set) var expanded: [String: Bool]
+    @ObservationIgnored private var delegated: [String: DelegatedActivity] = [:]
     struct ListSummary: Equatable {
         var running = 0
         var waiting = 0
@@ -47,6 +52,7 @@ final class WorkspaceListStore {
     private(set) var lastRead: [String: Double]
     private let defaults: UserDefaults
     private var readKey: String { "xum.lastRead." + client.baseURL.absoluteString }
+    private var expandedKey: String { "xum.expanded." + client.baseURL.absoluteString }
 
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
@@ -68,6 +74,23 @@ final class WorkspaceListStore {
         self.defaults = defaults
         self.actions = actions ?? WorkspaceActions(client: client)
         lastRead = defaults.dictionary(forKey: "xum.lastRead." + client.baseURL.absoluteString) as? [String: Double] ?? [:]
+        expanded = defaults.dictionary(forKey: "xum.expanded." + client.baseURL.absoluteString) as? [String: Bool] ?? [:]
+    }
+
+    /// The rows under a root, as the list draws them now.
+    func treeRows(_ rootId: String) -> [WorkspaceTreeRow] {
+        WorkspaceTree.flatten(listChildren[rootId] ?? [], expanded: expanded)
+    }
+
+    /// Whether a root row shows its children (a row with none has no chevron).
+    func isExpanded(_ rootId: String) -> Bool? {
+        listChildren[rootId].map { _ in expanded[rootId] ?? true }
+    }
+
+    /// The chevron: flips from what the row shows now, which may be its default.
+    func toggleExpanded(_ key: String, showing: Bool) {
+        expanded[key] = !showing
+        defaults.set(expanded, forKey: expandedKey)
     }
 
     /// The rows the Workspaces tab shows (no sub-agents or side chats). Filter counts, the Inbox
@@ -119,15 +142,6 @@ final class WorkspaceListStore {
             return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
         }
         projectConfigs = configs
-    }
-
-    /// Active sub-agents of a parent row (workspaceFiltering.ts isSidebarSubAgentRunning).
-    func activeSubAgentCount(_ parentId: String) -> Int {
-        workspaces.filter { w in
-            guard w.raw["parentWorkspaceId"]?.string == parentId else { return false }
-            let exec = w.raw["taskExecutionStatus"]?.string, task = w.raw["taskStatus"]?.string
-            return exec == "starting" || exec == "running" || task == "starting" || task == "running" || activity[w.id]?.streaming == true
-        }.count
     }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
@@ -615,6 +629,9 @@ final class WorkspaceListStore {
         if sections != listSections { listSections = sections }
         let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
+        let children = WorkspaceTree.build(roots: sections.flatMap(\.items), all: workspaces, activity: activity)
+        if children != listChildren { listChildren = children }
+        delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
         let ids = Set(workspaces.map(\.id))
         rowStates = rowStates.filter { ids.contains($0.key) || activity[$0.key] != nil }
         for (id, state) in rowStates { fill(state, id) }
@@ -622,7 +639,7 @@ final class WorkspaceListStore {
 
     private func fill(_ state: WorkspaceRowState, _ id: String) {
         state.update(activity: activity[id], attention: attention[id], diff: diffStats[id],
-                     unread: isUnread(id), subAgents: activeSubAgentCount(id))
+                     unread: isUnread(id), delegated: delegated[id] ?? DelegatedActivity())
     }
 
     /// Adds a workspace the server just made (a fork) before its metadata event arrives.
@@ -639,14 +656,14 @@ final class WorkspaceRowState {
     private(set) var attention: Attention?
     private(set) var diff: (added: Int, removed: Int)?
     private(set) var unread = false
-    private(set) var subAgents = 0
+    private(set) var delegated = DelegatedActivity()
 
     fileprivate func update(activity: WorkspaceActivity?, attention: Attention?, diff: (added: Int, removed: Int)?,
-                            unread: Bool, subAgents: Int) {
+                            unread: Bool, delegated: DelegatedActivity) {
         if self.activity != activity { self.activity = activity }
         if self.attention != attention { self.attention = attention }
         if self.diff?.added != diff?.added || self.diff?.removed != diff?.removed { self.diff = diff }
         if self.unread != unread { self.unread = unread }
-        if self.subAgents != subAgents { self.subAgents = subAgents }
+        if self.delegated != delegated { self.delegated = delegated }
     }
 }
