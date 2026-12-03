@@ -19,7 +19,10 @@ export interface WorkspaceProcessSweep {
   processes: RemovedProcess[];
   /** How many more processes the sweep signalled but left out of `processes`. */
   processesOmitted?: number;
-  /** "unavailable": no /proc, or the sweep did not finish, so unlisted processes may still run. */
+  /**
+   * "unavailable": no /proc or no grep, or the sweep did not finish, so unlisted processes may
+   * still run.
+   */
   processCheck?: "unavailable";
 }
 
@@ -60,7 +63,8 @@ export function buildWorkspaceProcessSweepScript(
   const marker = shellQuote(`XUM_WORKSPACE_ID=${workspaceId}`);
   return [
     `m=${marker}`,
-    `if [ ! -d /proc/self ]; then echo ${NO_PROC_LINE}; exit 0; fi`,
+    // Without grep the scan would find nothing and still print DONE, a false clean check.
+    `if [ ! -d /proc/self ] || ! command -v grep >/dev/null 2>&1; then echo ${NO_PROC_LINE}; exit 0; fi`,
     'ppid_of() { PP=; while read -r k v _; do if [ "$k" = PPid: ]; then PP=$v; return 0; fi; done < "/proc/$1/status"; } 2>/dev/null',
     'marked() { while IFS= read -r -d \'\' e; do [ "$e" = "$m" ] && return 0; done < "/proc/$1/environ"; return 1; } 2>/dev/null',
     // The script and its ancestors.
