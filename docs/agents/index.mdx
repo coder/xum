@@ -147,7 +147,7 @@ Bash on Explore is read-only by instruction only: a prompt injection in a docume
 
 A plugin agent with `model: fast` takes its model, thinking level, reasoning mode and prompt cache duration from Explore's settings, as an Explore sub-agent does. Its tools and prompt still come from its base. For each field, the first source that sets it wins:
 
-1. Values pinned for this sub-agent: the `model` and `thinking` arguments of the `task` call, or a choice you sent in its chat.
+1. Values pinned for this sub-agent: the `model`, `thinking` and `speed` arguments of the `task` call, or a choice you sent in its chat.
 2. The agent's own entry in **Settings → Agents**, then its frontmatter (a Claude Code `effort` lands here).
 3. Explore's entry in **Settings → Agents**, then Explore's definition.
 4. Exec's entry in **Settings → Agents**, then Exec's definition.
@@ -343,12 +343,13 @@ Each agent has one defaults entry (`agentAiDefaults`), configured in **Settings 
 - **Base fields** (`modelString`, `thinkingLevel`, `reasoningMode`) apply when you select the agent in the workspace.
 - **Auto routing** (with the Auto model routing experiment on): a UI agent's model or reasoning can default to **Auto**, which routes each prompt you send by difficulty and keeps the base field as the fallback. An Auto or concrete choice you make in a workspace keeps winning for that agent in that workspace.
 - **Delegated overrides** (the sparse nested `subagent` profile) apply only when the agent is spawned via `task`, and win over the base fields per field.
+- **Speed** (`serviceTier`, where Fast mode is `priority`) applies only to delegated runs. Only the cards in the **Sub-agents** group have a **Fast mode** row: the Exec card saves it in Exec's delegated profile, and the card of an agent that runs only as a sub-agent saves it in that agent's base fields. UI agent cards have none, because speed stays a per-chat choice when you select an agent in a workspace. An unset speed inherits the calling chat's choice, and turning Fast off returns the card to unset. Fast mode costs more and works only on [models and routes that support it](/config/providers#anthropic-fast-mode); elsewhere the setting does nothing.
 
 Delegated overrides inherit per field from the base fields; base fields inherit per field from the agent's frontmatter `ai` block. You can override one field (e.g. only `thinkingLevel`) and leave the others inherited.
 
 Subagents resolve their settings when spawned and again whenever an agent reawakens them (for example with `task_send_message` after the subagent reported), so a Settings change applies from the next reawakened turn. A subagent keeps its model until its current work ends.
 
-- **Pins:** values passed to `task` (`model`, `thinking`), and choices you pick in the subagent's chat and then send, stay pinned until a plan subagent hands off to Exec.
+- **Pins:** values passed to `task` (`model`, `thinking`, `speed`), and choices you pick in the subagent's chat and then send, stay pinned until a plan subagent hands off to Exec. `speed` is `standard`, `fast` or `ultrafast`. A `model` slug ending in `-fast` (such as `claude-opus-5-5-xhigh-fast`) asks for Fast mode too, and an explicit `speed` wins over it.
 - **Precedence for unpinned fields:** **Delegated** overrides outrank both the parent chat's Exec selection and the base defaults; an Exec subagent prefers the parent chat's Exec selection over the base Exec default. A field that no setting configures keeps its current value.
 - **Definition defaults are best effort at reawakening:** if the agent definition can't be read, the other settings still apply.
 
