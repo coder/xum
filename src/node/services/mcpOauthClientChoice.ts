@@ -95,6 +95,7 @@ function scopesOf(metadata: { scopes_supported?: string[] } | undefined): string
  * provider: its clientMetadata.scope is the requested scope, and it asks for refresh tokens.
  */
 function authorizationScope(requested: string | undefined, state: OAuthDiscoveryState): string {
+  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- the SDK's ||: an empty requested scope falls through too
   const scope = requested || scopesOf(state.resourceMetadata).join(" ");
   const addOfflineAccess =
     scope !== "" &&
