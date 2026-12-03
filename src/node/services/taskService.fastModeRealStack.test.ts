@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import * as path from "node:path";
 import {
   cleanupTestEnvironment,
   createTestEnvironment,
@@ -15,60 +17,34 @@ import {
 // ProviderModelFactory and @ai-sdk/anthropic); only `fetch` is substituted, so the test reads
 // the request body the Anthropic SDK actually builds for the child's first send.
 //
-// No recorded Anthropic exchange with Fast mode exists in the repo. The assertion checks the
-// request against Anthropic's published Fast mode contract instead (`speed: "fast"` plus the
-// `fast-mode-2026-02-01` beta header; see src/common/utils/ai/anthropicFastMode.ts for the
-// source), as the factory tests from #6830 do. The streamed reply below only ends the turn.
+// The reply is a recorded real exchange (tests/fixtures/anthropic/opus-5-5-fast-mode.json):
+// Anthropic accepted this request shape from a Fast explore child and reported `speed: "fast"`
+// in its usage. Re-record it when the request shape changes.
 
 const FAST_MODEL = "anthropic:claude-opus-5-5";
+
+interface FastModeFixture {
+  request: { model: string; speed: string; anthropicBeta: string };
+  response: { status: number; contentType: string; body: string };
+}
+
+const fixture = JSON.parse(
+  await readFile(
+    path.join(import.meta.dir, "../../../tests/fixtures/anthropic/opus-5-5-fast-mode.json"),
+    "utf-8"
+  )
+) as FastModeFixture;
 
 interface CapturedMessagesCall {
   body: Record<string, unknown>;
   betaHeader: string;
 }
 
-/** A minimal Messages API event stream that ends the turn with a short text reply. */
-function endTurnEventStream(): Response {
-  const events: Array<[string, unknown]> = [
-    [
-      "message_start",
-      {
-        type: "message_start",
-        message: {
-          id: "msg_fast_child",
-          type: "message",
-          role: "assistant",
-          model: "claude-opus-5-5",
-          content: [],
-          stop_reason: null,
-          stop_sequence: null,
-          usage: { input_tokens: 1, output_tokens: 1 },
-        },
-      },
-    ],
-    [
-      "content_block_start",
-      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    ],
-    [
-      "content_block_delta",
-      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
-    ],
-    ["content_block_stop", { type: "content_block_stop", index: 0 }],
-    [
-      "message_delta",
-      {
-        type: "message_delta",
-        delta: { stop_reason: "end_turn", stop_sequence: null },
-        usage: { output_tokens: 1 },
-      },
-    ],
-    ["message_stop", { type: "message_stop" }],
-  ];
-  const body = events
-    .map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-    .join("");
-  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+function recordedFastReply(): Response {
+  return new Response(fixture.response.body, {
+    status: fixture.response.status,
+    headers: { "content-type": fixture.response.contentType },
+  });
 }
 
 /** Records every Messages API request; any other request gets a 404. */
@@ -83,7 +59,7 @@ function captureAnthropicMessages(): { calls: CapturedMessagesCall[]; restore: (
       body: JSON.parse(init?.body as string) as Record<string, unknown>,
       betaHeader: new Headers(init?.headers).get("anthropic-beta") ?? "",
     });
-    return Promise.resolve(endTurnEventStream());
+    return Promise.resolve(recordedFastReply());
   };
   // Preserve Bun's fetch extensions (preconnect, certificate) expected by `typeof fetch`.
   const spy = spyOn(globalThis, "fetch").mockImplementation(
@@ -140,7 +116,11 @@ describe("a Fast sub-agent on the real stack", () => {
 
       const childCall = () => calls.find((call) => call.body.model === "claude-opus-5-5");
       expect(await waitFor(() => childCall() != null, 30_000)).toBe(true);
-      expect(childCall()?.body).toMatchObject({ speed: "fast" });
+      // The request carries the fields of the recorded exchange that Anthropic accepted.
+      expect(childCall()?.body).toMatchObject({
+        model: fixture.request.model,
+        speed: fixture.request.speed,
+      });
       expect(childCall()?.betaHeader).toContain("fast-mode-2026-02-01");
 
       await env.services.taskService.terminateAllDescendantAgentTasks(parent.metadata.id);
