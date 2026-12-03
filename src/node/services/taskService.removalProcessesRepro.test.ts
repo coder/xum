@@ -90,6 +90,9 @@ async function readPid(file: string): Promise<number> {
   return pid;
 }
 
+// The leftover list reads /proc, so elsewhere (macOS) removal reports the check unavailable.
+const noProc = process.platform !== "linux";
+
 describe("task_remove and the processes its sub-agent started", () => {
   let rootDir: string;
   let configs: Config[];
@@ -204,41 +207,45 @@ describe("task_remove and the processes its sub-agent started", () => {
     };
   }
 
-  test("removal lists a daemon that a finished background task left running, and leaves it running", async () => {
-    const s = await setup();
-    // A server started the usual way from a background task: the task's script ends at once.
-    const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
-    if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
-    const daemonPid = await readPid(s.pidFile);
-    // Xum calls the task exited once its script ended, while the daemon it started still runs.
-    await waitFor(
-      async () =>
-        (await s.backgroundProcessManager.getProcess(started.backgroundProcessId))?.status ===
-        "exited",
-      "the background task's exit"
-    );
-    expect(isAlive(daemonPid)).toBe(true);
+  test.skipIf(noProc)(
+    "removal lists a daemon that a finished background task left running, and leaves it running",
+    async () => {
+      const s = await setup();
+      // A server started the usual way from a background task: the task's script ends at once.
+      const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
+      if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
+      const daemonPid = await readPid(s.pidFile);
+      // Xum calls the task exited once its script ended, while the daemon it started still runs.
+      await waitFor(
+        async () =>
+          (await s.backgroundProcessManager.getProcess(started.backgroundProcessId))?.status ===
+          "exited",
+        "the background task's exit"
+      );
+      expect(isAlive(daemonPid)).toBe(true);
 
-    expect(await s.removeChild()).toEqual({
-      results: [
-        {
-          status: "removed",
-          taskId: s.childId,
-          workspaceId: s.childId,
-          // The daemon is still in the finished task's process group, so the result names it.
-          processes: [{ pid: daemonPid, taskId: started.taskId }],
-          processNote: ANY_NOTE,
-        },
-      ],
-    });
-    expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
-    expect(await s.checkoutExists()).toBe(false);
-    // Listed, not stopped: afterEach kills it.
-    expect(isAlive(daemonPid)).toBe(true);
-  }, 30_000);
+      expect(await s.removeChild()).toEqual({
+        results: [
+          {
+            status: "removed",
+            taskId: s.childId,
+            workspaceId: s.childId,
+            // The daemon is still in the finished task's process group, so the result names it.
+            processes: [{ pid: daemonPid, taskId: started.taskId }],
+            processNote: ANY_NOTE,
+          },
+        ],
+      });
+      expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
+      expect(await s.checkoutExists()).toBe(false);
+      // Listed, not stopped: afterEach kills it.
+      expect(isAlive(daemonPid)).toBe(true);
+    },
+    30_000
+  );
 
   // `setsid` is util-linux; a host without it cannot start this job.
-  test.skipIf(Bun.which("setsid") == null)(
+  test.skipIf(noProc || Bun.which("setsid") == null)(
     "removal lists a job that a foreground bash call detached with setsid, and leaves it running",
     async () => {
       const s = await setup();
@@ -299,31 +306,35 @@ describe("task_remove and the processes its sub-agent started", () => {
     expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
   }, 30_000);
 
-  test("the user's removal warns that a leftover daemon is still running", async () => {
-    const s = await setup();
-    const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
-    if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
-    const daemonPid = await readPid(s.pidFile);
-    // Exited first: cleanup would otherwise stop the daemon with its running task's group.
-    await waitFor(
-      async () =>
-        (await s.backgroundProcessManager.getProcess(started.backgroundProcessId))?.status ===
-        "exited",
-      "the background task's exit"
-    );
+  test.skipIf(noProc)(
+    "the user's removal warns that a leftover daemon is still running",
+    async () => {
+      const s = await setup();
+      const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
+      if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
+      const daemonPid = await readPid(s.pidFile);
+      // Exited first: cleanup would otherwise stop the daemon with its running task's group.
+      await waitFor(
+        async () =>
+          (await s.backgroundProcessManager.getProcess(started.backgroundProcessId))?.status ===
+          "exited",
+        "the background task's exit"
+      );
 
-    const removed = await s.taskService.removeSubagentForUser(s.childId, {
-      summary: null,
-      paths: [],
-    });
+      const removed = await s.taskService.removeSubagentForUser(s.childId, {
+        summary: null,
+        paths: [],
+      });
 
-    expect(removed.success).toBe(true);
-    if (!removed.success) throw new Error(removed.error);
-    // One warning for the processes still running; it names the daemon's pid.
-    expect(removed.data.warnings).toHaveLength(1);
-    expect(removed.data.warnings?.[0]?.description).toContain(String(daemonPid));
-    expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
-    // Listed, not stopped: afterEach kills it.
-    expect(isAlive(daemonPid)).toBe(true);
-  }, 30_000);
+      expect(removed.success).toBe(true);
+      if (!removed.success) throw new Error(removed.error);
+      // One warning for the processes still running; it names the daemon's pid.
+      expect(removed.data.warnings).toHaveLength(1);
+      expect(removed.data.warnings?.[0]?.description).toContain(String(daemonPid));
+      expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
+      // Listed, not stopped: afterEach kills it.
+      expect(isAlive(daemonPid)).toBe(true);
+    },
+    30_000
+  );
 });
