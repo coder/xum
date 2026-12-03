@@ -25,6 +25,7 @@ import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxy
 import type { AIService } from "@/node/services/aiService";
 import type { AutoModelRouter } from "@/node/services/autoModelRouter";
 import type { AnalyticsService } from "@/node/services/analytics/analyticsService";
+import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { BackupService } from "@/node/services/backup/backupService";
 import type { DesktopNotifications } from "@/node/services/desktopNotifications/desktopNotifications";
@@ -255,6 +256,9 @@ export class SessionTiming extends Context.Service<SessionTiming, SessionTimingS
   "xum/SessionTiming"
 ) {}
 export class Analytics extends Context.Service<Analytics, AnalyticsService>()("xum/Analytics") {}
+export class HistoryIndex extends Context.Service<HistoryIndex, HistoryIndexService>()(
+  "xum/HistoryIndex"
+) {}
 export class DevTools extends Context.Service<DevTools, DevToolsService>()("xum/DevTools") {}
 export class ReviewState extends Context.Service<ReviewState, ReviewStateService>()(
   "xum/ReviewState"
@@ -450,6 +454,7 @@ export type CrossCuttingTags =
   | Experiments
   | SessionTiming
   | Analytics
+  | HistoryIndex
   | DevTools
   | ReviewState
   | Drafts
