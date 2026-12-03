@@ -142,6 +142,40 @@ struct ChatStoreTurnTests {
         #expect(!s.hasLoaded)
     }
 
+    private nonisolated final class Flag: @unchecked Sendable { nonisolated(unsafe) var fired = false }
+
+    private func watchTranscript(_ s: ChatStore) -> Flag {
+        let flag = Flag()
+        withObservationTracking { _ = (s.messages, s.structuralMessages) } onChange: { flag.fired = true }
+        return flag
+    }
+
+    /// Each replayed row used to re-render the hidden transcript; a long chat took seconds to open.
+    @Test func aReplayPublishesItsRowsOnceItCatchesUp() {
+        let s = store()
+        s.beginReplay()
+        let early = watchTranscript(s)
+        s.apply(row("u1", "user", "hi"))
+        s.apply(row("a1", "assistant", "hello"))
+        #expect(!early.fired)
+        s.apply(["type": "caught-up"])
+        #expect(early.fired)
+        #expect(s.messages.map(\.id) == ["u1", "a1"])
+        let live = watchTranscript(s)
+        s.apply(row("u2", "user", "more"))
+        #expect(live.fired)
+    }
+
+    @Test func aFailedReplayPublishesWhatItHas() {
+        let s = store()
+        s.beginReplay()
+        s.apply(row("u1", "user", "hi"))
+        let early = watchTranscript(s)
+        s.apply(["type": "caught-up", "historyReplayStatus": "failed"])
+        #expect(early.fired)
+        #expect(s.messages.map(\.id) == ["u1"])
+    }
+
     @Test func persistedErrorAndPartialRowsCarryTheirState() {
         let s = store()
         s.apply(row("a1", "assistant", "cut", metadata: ["partial": true]))

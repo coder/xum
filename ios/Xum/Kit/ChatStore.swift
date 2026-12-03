@@ -214,7 +214,42 @@ final class ChatStore {
     let workspaceId: String
     /// The replay being built. While a reconnect replays, `heldTranscript` keeps the last complete
     /// transcript on screen and is swapped out at `caught-up` (docs/02 §3.3).
-    private(set) var rows: [ChatMessage] = [] { didSet { transcriptChanged() } }
+    ///
+    /// Until the replay catches up, changes to it notify no one: the transcript is hidden until
+    /// then, yet each replayed row re-rendered the chat and applied a snapshot, so a chat with a
+    /// few hundred rows took over ten seconds to open at 5 fps. `caught-up` (or a failed replay)
+    /// publishes the whole replay at once.
+    private(set) var rows: [ChatMessage] {
+        get {
+            access(keyPath: \.rows)
+            return rowStorage
+        }
+        set {
+            if holdsRowUpdates {
+                rowStorage = newValue
+            } else {
+                withMutation(keyPath: \.rows) { rowStorage = newValue }
+            }
+            transcriptChanged()
+        }
+        _modify {
+            access(keyPath: \.rows)
+            if holdsRowUpdates {
+                yield &rowStorage
+            } else {
+                _$observationRegistrar.willSet(self, keyPath: \.rows)
+                defer { _$observationRegistrar.didSet(self, keyPath: \.rows) }
+                yield &rowStorage
+            }
+            transcriptChanged()
+        }
+    }
+    @ObservationIgnored private var rowStorage: [ChatMessage] = []
+    private var holdsRowUpdates: Bool { !caughtUp && !replayFailed }
+    private func publishReplay() {
+        withMutation(keyPath: \.rows) {}
+        structureVersion &+= 1
+    }
     private(set) var heldTranscript: [ChatMessage]? { didSet { transcriptChanged() } }
     var messages: [ChatMessage] { heldTranscript ?? rows }
 
@@ -231,13 +266,13 @@ final class ChatStore {
 
     private func transcriptChanged() {
         untrackedMessages = heldTranscript ?? rows
-        if !applyingTextDelta { structureVersion &+= 1 }
+        if !applyingTextDelta, !holdsRowUpdates { structureVersion &+= 1 }
     }
     /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
     var hasLoaded: Bool { caughtUp || heldTranscript != nil }
-    private(set) var caughtUp = false
+    private(set) var caughtUp = false { didSet { if caughtUp, !oldValue, !replayFailed { publishReplay() } } }
     /// The server ended the replay with `historyReplayStatus: "failed"`: the rows are incomplete.
-    private(set) var replayFailed = false
+    private(set) var replayFailed = false { didSet { if replayFailed, !oldValue, !caughtUp { publishReplay() } } }
     private(set) var streamingMessageId: String?
     private(set) var lastError: String? { didSet { lastErrorFromStream = false } }
     /// `lastError` is a replayed or live `stream-error`, which a full replay re-sends while it is
