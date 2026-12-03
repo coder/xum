@@ -32,6 +32,7 @@ import {
   workspaceTurnWakeReplacedByStop,
   type WorkspaceTurnCreateArgs,
   type WorkspaceTurnManager,
+  type WorkspaceTurnSnapshot,
 } from "@/node/services/workspaceTurnManager";
 import {
   TASK_RECOVERY_FALLBACK_AGENT_ID,
@@ -489,6 +490,39 @@ interface ForcedSubagentDeletion {
 /** The removal under the patch operation lock, with the patch artifact read there. */
 interface InactiveTaskRemovalUnderPatchLock extends InactiveTaskRemoval {
   readonly patchArtifact: SubagentGitPatchArtifact | null;
+}
+
+/**
+ * The lateAfter of a bash-monitor wake's turn. A reported child already gave the parent its final
+ * report, so the wake's report is one the parent never asked for: late after that report
+ * (reportedAt, which later continuations keep). A wake of an interrupted child stays unmarked:
+ * its report can be the first the parent gets.
+ */
+function monitorWakeLateAfter(child: WorkspaceConfigEntry): string | undefined {
+  return child.taskStatus === "reported" ? child.reportedAt : undefined;
+}
+
+/** The parent's row for a sub-agent's agent_report progress update (status in_progress). */
+function formatAgentProgressUpdate(
+  childWorkspaceId: string,
+  child: WorkspaceConfigEntry,
+  report: { reportMarkdown: string; title?: string; structuredOutput?: unknown },
+  lateAfter: string | undefined
+): string {
+  const agentType = coerceNonEmptyString(child.agentType) ?? "agent";
+  return formatSubagentReportUserMessage({
+    childWorkspaceId,
+    agentType,
+    title: coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType),
+    reportMarkdown: report.reportMarkdown,
+    status: "in_progress",
+    // An update from a turn the child's own monitor started after its final report is late
+    // too, like that turn's completed report.
+    ...(lateAfter != null ? { lateAfter } : {}),
+    ...(child.taskModelString != null ? { model: child.taskModelString } : {}),
+    ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
+    ...(report.structuredOutput !== undefined ? { structuredOutput: report.structuredOutput } : {}),
+  });
 }
 
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
@@ -1135,6 +1169,8 @@ interface ReactivationCommit {
   committedProven: boolean;
   /** The completed report the row this CAS wrote still carries (OwnedTaskAttempt.inheritedReport). */
   inheritedReport: InheritedReport | null;
+  /** A monitor wake's lateAfter, from the row this CAS wrote (ReactivationParams.monitorWake). */
+  lateAfter: string | undefined;
   published: boolean;
 }
 
@@ -10546,6 +10582,11 @@ export class TaskService implements AgentTaskIntegration {
      * Stop overlapping the reawakening does not invalidate it (bash-monitor wakes).
      */
     stopFence: ReadonlyMap<string, number> | null;
+    /**
+     * Bash-monitor wakes only: the identity CAS reads the row it claims (monitorWakeLateAfter),
+     * and a reported row makes the turn's reports reach the parent late.
+     */
+    monitorWake?: true;
   }): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { taskId } = params;
     assert(
@@ -10705,6 +10746,7 @@ export class TaskService implements AgentTaskIntegration {
     const commit: ReactivationCommit = {
       committedProven: false,
       inheritedReport: null,
+      lateAfter: undefined,
       published: false,
     };
     {
@@ -10737,7 +10779,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     // After the block: createWorkspaceTurn takes the same mutex, which is not reentrant.
-    return await this.runReactivationTurn(plan);
+    return await this.runReactivationTurn(plan, commit.lateAfter);
   }
 
   /** The refusals under the mutex, before the identity CAS: the refusal, or undefined. */
@@ -10788,8 +10830,10 @@ export class TaskService implements AgentTaskIntegration {
     commit.committedProven = lineage.proven && ws.taskAttemptUnproven !== true;
     if (!commit.committedProven) ws.taskAttemptUnproven = true;
     // Read here, from the row this CAS wrote: after the commit, a report on the row may be
-    // another backend's report of the fresh attempt.
+    // another backend's report of the fresh attempt. Before the CAS, another backend may still
+    // report the claimed attempt (interrupted to reported, same id), so lateness is read here too.
     commit.inheritedReport = readInheritedReport(ws);
+    if (plan.params.monitorWake === true) commit.lateAfter = monitorWakeLateAfter(ws);
     commit.published = true;
   }
 
@@ -10851,14 +10895,15 @@ export class TaskService implements AgentTaskIntegration {
    * until createWorkspaceTurn returns or throws.
    */
   private async runReactivationTurn(
-    plan: ReactivationPlan
+    plan: ReactivationPlan,
+    lateAfter: string | undefined
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { params, reactivationAttemptId } = plan;
     const { taskId } = params;
     let execution: Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurn"]>>;
     try {
       execution = await this.getWorkspaceTurnManager().createWorkspaceTurn(
-        this.buildReactivationTurnArgs(plan)
+        this.buildReactivationTurnArgs(plan, lateAfter)
       );
     } finally {
       this.attemptLedger.endReawakening(taskId, reactivationAttemptId);
@@ -10881,7 +10926,10 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /** The reactivation turn's arguments: the kept brief (if any) precedes the message. */
-  private buildReactivationTurnArgs(plan: ReactivationPlan): WorkspaceTurnCreateArgs {
+  private buildReactivationTurnArgs(
+    plan: ReactivationPlan,
+    lateAfter: string | undefined
+  ): WorkspaceTurnCreateArgs {
     const { params, refreshedEntry, agentTaskAi, keptBrief, briefSendId } = plan;
     const { ancestorWorkspaceId, taskId } = params;
     return {
@@ -10899,6 +10947,7 @@ export class TaskService implements AgentTaskIntegration {
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
+      ...(lateAfter != null ? { lateAfter } : {}),
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
       ...(keptBrief != null && briefSendId != null
         ? {
@@ -11027,6 +11076,7 @@ export class TaskService implements AgentTaskIntegration {
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
         // a Stop instead of sending it plainly.
         stopFence: null,
+        monitorWake: true,
       });
       if (result.success) {
         return Ok(undefined);
@@ -11467,6 +11517,7 @@ export class TaskService implements AgentTaskIntegration {
         onAccepted: async () => {
           await guidance.onAccepted();
           accepted = true;
+          this.endLateTurnOnOwnerGuidance(deferral, workspaceTurnMuxMetadata);
         },
       }
     );
@@ -11480,6 +11531,26 @@ export class TaskService implements AgentTaskIntegration {
     }
 
     return Ok(accepted ? { delivery: "accepted" } : { delivery: "queued", queueDispatchMode });
+  }
+
+  /**
+   * Guidance the continuation's owner sent joined the turn: the turn now answers the owner, so
+   * its later reports are not late (WorkspaceTurnCreateArgs.lateAfter). A sibling's message or
+   * another ancestor's leaves the owner's late marker as it is: the owner still did not ask.
+   */
+  private endLateTurnOnOwnerGuidance(
+    deferral: DescendantMessageDeferral,
+    continuation: Awaited<
+      ReturnType<WorkspaceTurnManager["getActiveWorkspaceTurnMuxMetadataForWorkspace"]>
+    >
+  ): void {
+    if (
+      continuation != null &&
+      deferral.sender === "ancestor" &&
+      deferral.ancestorWorkspaceId === continuation.ownerWorkspaceId
+    ) {
+      this.getWorkspaceTurnManager().clearWorkspaceTurnLateAfter(continuation.taskHandleId);
+    }
   }
 
   /** A failed guidance send: drop the reservation, then settle the continuation it rode, if any. */
@@ -15701,24 +15772,14 @@ export class TaskService implements AgentTaskIntegration {
         );
       }
 
-      const agentType = coerceNonEmptyString(childEntry.workspace.agentType) ?? "agent";
-      const title = coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType);
-      const reportContent = formatSubagentReportUserMessage({
+      const reportContent = formatAgentProgressUpdate(
         childWorkspaceId,
-        agentType,
-        title,
-        reportMarkdown: report.reportMarkdown,
-        status: "in_progress",
-        ...(childEntry.workspace.taskModelString != null
-          ? { model: childEntry.workspace.taskModelString }
-          : {}),
-        ...(childEntry.workspace.taskThinkingLevel != null
-          ? { thinkingLevel: childEntry.workspace.taskThinkingLevel }
-          : {}),
-        ...(report.structuredOutput !== undefined
-          ? { structuredOutput: report.structuredOutput }
-          : {}),
-      });
+        childEntry.workspace,
+        report,
+        activeExecution != null
+          ? this.getWorkspaceTurnManager().getWorkspaceTurnLateAfter(activeExecution.handleId)
+          : undefined
+      );
       // A progress report is itself the wake-up message. Unlike terminal attention, it must be
       // allowed through while this child is still active so review findings and other incremental
       // results can immediately background a foreground wait or queue behind a busy parent turn.
@@ -16632,7 +16693,7 @@ export class TaskService implements AgentTaskIntegration {
     options: { consumingWorkspaceId?: string } = {}
   ): Promise<{
     ownerWorkspaceId: string;
-    record: WorkspaceTurnTaskHandleRecord;
+    record: WorkspaceTurnSnapshot;
   } | null> {
     assert(
       ancestorWorkspaceId.length > 0,

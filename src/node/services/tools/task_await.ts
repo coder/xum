@@ -10,6 +10,7 @@ import {
   TaskAwaitToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
+import { formatLateSubagentReportNote } from "@/common/utils/subagentReportEnvelope";
 import { canRetryWorkflowFromCheckpoint } from "@/common/utils/workflowRetryEligibility";
 import {
   isActiveWorkflowRunStatus,
@@ -42,6 +43,7 @@ import {
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
+import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
 
 const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
@@ -96,6 +98,20 @@ function getAgentTaskElapsedMs(
 
 function withElapsedMs(elapsedMs: number | undefined): { elapsed_ms?: number } {
   return elapsedMs == null ? {} : { elapsed_ms: elapsedMs };
+}
+
+/**
+ * A completed workspace turn's note. A late sub-agent report (one its own background monitor
+ * started after its final report) names that report's time and says so before the refetch hint.
+ */
+function completedWorkspaceTurnNoteFields(
+  lateAfter: string | undefined
+): { note: string } | { lateAfter: string; note: string } {
+  if (lateAfter == null) return { note: COMPLETED_REPORT_REFETCH_NOTE };
+  return {
+    lateAfter,
+    note: `${formatLateSubagentReportNote(lateAfter)} ${COMPLETED_REPORT_REFETCH_NOTE}`,
+  };
 }
 
 function buildTaskAwaitSequencingError(taskId: string, suggestedTaskIds: string[]) {
@@ -641,7 +657,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           // several await paths (immediate snapshot, task-signal abort race, timeout
           // race, and generic wait rejection). Build the shared shape once so those
           // paths cannot drift on the reported fields or fallback copy.
-          const completedWorkspaceTurnResult = (record: WorkspaceTurnTaskHandleRecord) => ({
+          const completedWorkspaceTurnResult = (record: WorkspaceTurnSnapshot) => ({
             status: "completed" as const,
             taskId,
             ...workspaceTurnIdentityFields(record.workspaceId),
@@ -650,7 +666,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             title: record.title,
             messageId: record.messageId,
             finalMessageRef: record.finalMessageRef,
-            note: COMPLETED_REPORT_REFETCH_NOTE,
+            ...completedWorkspaceTurnNoteFields(record.lateAfter),
           });
           // Interrupted handles persist a human-readable reason (e.g. "superseded by
           // new input in the target workspace") that lets the owner distinguish
@@ -710,7 +726,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               title: report.title,
               messageId: report.messageId,
               finalMessageRef: report.finalMessageRef,
-              note: COMPLETED_REPORT_REFETCH_NOTE,
+              ...completedWorkspaceTurnNoteFields(report.lateAfter),
             };
           } catch (error: unknown) {
             const message = getErrorMessage(error);
