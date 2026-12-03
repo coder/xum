@@ -38,8 +38,9 @@ import {
 
 // Repro: `task_remove` removed a sub-agent and left processes the sub-agent started running,
 // with no owner and no mention in its result. Removal's background cleanup stops only the
-// process groups of running tasks, so a sub-agent removal also sweeps what the sub-agent left
-// outside them (workspaceProcessSweep.ts) and lists it.
+// process groups of running tasks, so a sub-agent removal also lists what the sub-agent left
+// running outside them (leftoverProcesses.ts). It does not stop them, so each test checks the
+// process is still running and then kills it itself.
 //
 // Real stack: TaskService, WorkspaceService and BackgroundProcessManager, a worktree checkout the
 // removal deletes, and the sub-agent's processes started through the real bash tool with the
@@ -48,7 +49,7 @@ import {
 const ROOT = "root";
 const ATTEMPT_ID = "att_00000000000000b2";
 
-/** Processes this file started; afterEach kills the ones a failed removal left running. */
+/** Processes this file started; afterEach kills them, as removal does not. */
 const startedPids: number[] = [];
 const cleanups: Array<() => Promise<unknown>> = [];
 
@@ -98,7 +99,7 @@ describe("task_remove and the processes its sub-agent started", () => {
       try {
         process.kill(pid, "SIGKILL");
       } catch {
-        // Already gone: the removal stopped it.
+        // Already gone.
       }
     }
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
@@ -200,7 +201,7 @@ describe("task_remove and the processes its sub-agent started", () => {
     };
   }
 
-  test("removal stops and lists a daemon that a finished background task left running", async () => {
+  test("removal lists a daemon that a finished background task left running, and leaves it running", async () => {
     const s = await setup();
     // A server started the usual way from a background task: the task's script ends at once.
     const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
@@ -222,21 +223,20 @@ describe("task_remove and the processes its sub-agent started", () => {
           taskId: s.childId,
           workspaceId: s.childId,
           // The daemon is still in the finished task's process group, so the result names it.
-          processes: [
-            { pid: daemonPid, name: "sleep", taskId: started.taskId, outcome: "stopped" },
-          ],
+          processes: [{ pid: daemonPid, taskId: started.taskId }],
+          processNote: expect.any(String),
         },
       ],
     });
     expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
     expect(await s.checkoutExists()).toBe(false);
-    // Nothing the removed sub-agent started is still running.
-    expect(isAlive(daemonPid)).toBe(false);
+    // Listed, not stopped: afterEach kills it.
+    expect(isAlive(daemonPid)).toBe(true);
   }, 30_000);
 
   // `setsid` is util-linux; a host without it cannot start this job.
   test.skipIf(Bun.which("setsid") == null)(
-    "removal stops and lists a job that a foreground bash call detached with setsid",
+    "removal lists a job that a foreground bash call detached with setsid, and leaves it running",
     async () => {
       const s = await setup();
       // The detach recipe agents use for jobs that must outlive the call: the call returns at once.
@@ -256,19 +256,20 @@ describe("task_remove and the processes its sub-agent started", () => {
             taskId: s.childId,
             workspaceId: s.childId,
             // Xum never tracked this job: no task ID.
-            processes: [{ pid: jobPid, name: "sleep", outcome: "stopped" }],
+            processes: [{ pid: jobPid }],
+            processNote: expect.any(String),
           },
         ],
       });
       expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
       expect(await s.checkoutExists()).toBe(false);
-      // Nothing the removed sub-agent started is still running.
-      expect(isAlive(jobPid)).toBe(false);
+      // Listed, not stopped: afterEach kills it.
+      expect(isAlive(jobPid)).toBe(true);
     },
     30_000
   );
 
-  test("removal without metadata says it could not sweep the sub-agent's processes", async () => {
+  test("removal without metadata says it could not check for the sub-agent's processes", async () => {
     const s = await setup({ metadataFails: true });
     const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
     if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
@@ -286,15 +287,16 @@ describe("task_remove and the processes its sub-agent started", () => {
           status: "removed",
           taskId: s.childId,
           workspaceId: s.childId,
-          // No metadata, so no runtime to sweep the daemon with: the result must not read clean.
+          // No metadata, so no runtime to list the daemon with: the result must not read clean.
           processCheck: "unavailable",
+          processNote: expect.any(String),
         },
       ],
     });
     expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
   }, 30_000);
 
-  test("the user's removal stops a leftover daemon and reports it as a warning", async () => {
+  test("the user's removal warns that a leftover daemon is still running", async () => {
     const s = await setup();
     const started = await s.childBash(`sleep 300 & echo $! > ${JSON.stringify(s.pidFile)}`, true);
     if (!("backgroundProcessId" in started)) throw new Error(JSON.stringify(started));
@@ -314,10 +316,11 @@ describe("task_remove and the processes its sub-agent started", () => {
 
     expect(removed.success).toBe(true);
     if (!removed.success) throw new Error(removed.error);
-    // One summary warning for the processes removal stopped; it names the daemon's pid.
+    // One warning for the processes still running; it names the daemon's pid.
     expect(removed.data.warnings).toHaveLength(1);
     expect(removed.data.warnings?.[0]?.description).toContain(String(daemonPid));
     expect(findWorkspaceInConfig(s.config, s.childId)).toBeUndefined();
-    expect(isAlive(daemonPid)).toBe(false);
+    // Listed, not stopped: afterEach kills it.
+    expect(isAlive(daemonPid)).toBe(true);
   }, 30_000);
 });

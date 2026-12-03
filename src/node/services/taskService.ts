@@ -144,7 +144,7 @@ import {
 } from "@/node/runtime/runtimeHelpers";
 import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
 import { runBackgroundInit } from "@/node/runtime/runtimeFactory";
-import type { WorkspaceProcessSweep } from "@/node/runtime/workspaceProcessSweep";
+import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import {
   WorkspaceMutationInProgressError,
   workspaceUseLeasesFor,
@@ -296,7 +296,6 @@ import {
   AgentReportInlineToolArgsSchema,
   AgentReportSubmittedReportSchema,
   TaskToolResultSchema,
-  type RemovedProcess,
   type SubagentGitPatchArtifact,
 } from "@/common/utils/tools/toolDefinitions";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
@@ -463,11 +462,12 @@ export interface SubagentRemovalOptions {
    */
   acknowledgedWork?: SubagentRemovalPreview;
   /**
-   * Stop the processes the sub-agent left running and report them (RemovalCheckoutOptions).
+   * List the processes the sub-agent left running, without stopping them
+   * (RemovalCheckoutOptions).
    * Set by removeInactiveDescendantAgentTask, the entry of task_remove and the user's removal;
    * the parent removal's cascade does not set it.
    */
-  stopLeftoverProcesses?: boolean;
+  checkLeftoverProcesses?: boolean;
 }
 
 export interface SubagentRemovalPreview {
@@ -542,7 +542,7 @@ interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
 function reportInactiveTaskRemoval(
   result: Result<void> & {
     warnings?: WorkspaceRemoveWarning[];
-    processSweep?: WorkspaceProcessSweep;
+    leftoverProcesses?: LeftoverProcesses;
   },
   removal: InactiveTaskRemoval
 ): Result<WorkspaceLifecycleResult, string> {
@@ -555,7 +555,7 @@ function reportInactiveTaskRemoval(
           action: "remove",
           ...removal.target,
           ...forcedDeletionFields(removal.forcedDeletion, true, result.warnings),
-          ...processSweepFields(result.processSweep),
+          ...leftoverProcessFields(result.leftoverProcesses),
         }
       : {
           status: "error",
@@ -568,65 +568,51 @@ function reportInactiveTaskRemoval(
   );
 }
 
-/** The removed result's fields for what the sweep found; none when it found nothing. */
-function processSweepFields(
-  sweep: WorkspaceProcessSweep | undefined
-): Pick<WorkspaceLifecycleResult, "processes" | "processesOmitted" | "processCheck"> {
-  if (sweep == null) return {};
-  return {
-    ...(sweep.processes.length > 0 ? { processes: sweep.processes } : {}),
-    ...(sweep.processesOmitted != null ? { processesOmitted: sweep.processesOmitted } : {}),
-    ...(sweep.processCheck != null ? { processCheck: sweep.processCheck } : {}),
-  };
-}
+type LeftoverProcessFields = Pick<
+  WorkspaceLifecycleResult,
+  "processes" | "processesOmitted" | "processCheck"
+>;
 
 /**
- * The user's removal reports the processes the sub-agent left running as warnings: one per
- * process still running (the user must stop it), one line for all that removal stopped, one for
- * those it signalled without listing, and one when it could not check at all (no /proc, as on
- * macOS, or a sweep that failed), so the removal never reads clean when nothing was checked.
+ * What a sub-agent removal found, in words: one sentence with the count and the pids of the
+ * processes the sub-agent left running, which removal did not stop, and one when it could not
+ * check (no /proc, as on macOS, or a check that failed), so a removal never reads clean when
+ * nothing was checked. The model reads them in the result's processNote, the user as warnings.
  */
-function leftoverProcessWarnings(
-  sweep: Pick<WorkspaceLifecycleResult, "processes" | "processesOmitted" | "processCheck">
-): WorkspaceRemoveWarning[] {
-  const processes = sweep.processes ?? [];
-  const describe = (process: RemovedProcess) => `${process.pid} (${process.name})`;
-  const stopped = processes.filter((process) => process.outcome === "stopped");
+function leftoverProcessNotes(fields: LeftoverProcessFields): string[] {
+  const pids = (fields.processes ?? []).map((process) => process.pid).join(", ");
+  const omitted = fields.processesOmitted ?? 0;
+  const count = (fields.processes?.length ?? 0) + omitted;
+  const more = omitted > 0 ? ` and ${omitted} more` : "";
   return [
-    ...processes
-      .filter((process) => process.outcome === "still_running")
-      .map(
-        (process): WorkspaceRemoveWarning => ({
-          kind: "leftover",
-          description: `Process ${describe(process)}, started by this sub-agent, is still running; stop it yourself.`,
-        })
-      ),
-    ...(stopped.length > 0
+    ...(count > 0
       ? [
-          {
-            kind: "leftover" as const,
-            description: `Stopped ${stopped.length} process(es) this sub-agent left running: ${stopped.map(describe).join(", ")}.`,
-          },
+          `${count} process(es) this sub-agent started are still running (pids ${pids}${more}); removal did not stop them.`,
         ]
       : []),
-    ...(sweep.processesOmitted != null
-      ? [
-          {
-            kind: "leftover" as const,
-            description: `Sent a stop signal to ${sweep.processesOmitted} more process(es) this sub-agent left running; they are not listed.`,
-          },
-        ]
-      : []),
-    ...(sweep.processCheck === "unavailable"
-      ? [
-          {
-            kind: "leftover" as const,
-            description:
-              "Could not check for processes this sub-agent left running; some may still run.",
-          },
-        ]
+    ...(fields.processCheck === "unavailable"
+      ? ["Could not check for processes this sub-agent left running; some may still be running."]
       : []),
   ];
+}
+
+/** The removed result's fields for the leftover processes; none when it found none. */
+function leftoverProcessFields(
+  leftovers: LeftoverProcesses | undefined
+): LeftoverProcessFields & Pick<WorkspaceLifecycleResult, "processNote"> {
+  if (leftovers == null) return {};
+  const fields: LeftoverProcessFields = {
+    ...(leftovers.processes.length > 0 ? { processes: leftovers.processes } : {}),
+    ...(leftovers.processesOmitted != null ? { processesOmitted: leftovers.processesOmitted } : {}),
+    ...(leftovers.processCheck != null ? { processCheck: leftovers.processCheck } : {}),
+  };
+  const notes = leftoverProcessNotes(fields);
+  return { ...fields, ...(notes.length > 0 ? { processNote: notes.join(" ") } : {}) };
+}
+
+/** The user's removal gives each of leftoverProcessNotes as a warning. */
+function leftoverProcessWarnings(fields: LeftoverProcessFields): WorkspaceRemoveWarning[] {
+  return leftoverProcessNotes(fields).map((description) => ({ kind: "leftover", description }));
 }
 
 /**
@@ -16977,12 +16963,12 @@ export class TaskService implements AgentTaskIntegration {
     assert(ownerWorkspaceId.length > 0, "removeInactiveDescendantAgentTask requires owner");
     assert(taskId.length > 0, "removeInactiveDescendantAgentTask requires taskId");
 
-    // Only a removal someone asked for (task_remove, the user's removal) sweeps the processes the
+    // Only a removal someone asked for (task_remove, the user's removal) lists the processes the
     // sub-agent left running; a root workspace's removal cascade calls the locked variant.
     return await this.withTaskTreeLifecycleLock(taskId, () =>
       this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, {
         ...options,
-        stopLeftoverProcesses: true,
+        checkLeftoverProcesses: true,
       })
     );
   }
@@ -17222,7 +17208,7 @@ export class TaskService implements AgentTaskIntegration {
     // during the awaits since, and the removal must then refuse instead of deleting its checkout.
     const checkoutOptions = {
       ...(removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : {}),
-      ...(removal.options?.stopLeftoverProcesses === true ? { stopLeftoverProcesses: true } : {}),
+      ...(removal.options?.checkLeftoverProcesses === true ? { checkLeftoverProcesses: true } : {}),
     };
     const result = await this.workspaceService.removeWhileTaskTreeLocked(
       removal.taskId,

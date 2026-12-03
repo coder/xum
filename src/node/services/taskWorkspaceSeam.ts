@@ -14,7 +14,7 @@ import type {
   WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
 import type { Result } from "@/common/types/result";
-import type { WorkspaceProcessSweep } from "@/node/runtime/workspaceProcessSweep";
+import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
 import type { SendIdentity } from "@/node/services/sendIds";
@@ -284,10 +284,10 @@ export interface RemovalCheckoutOptions {
   mutationGateHeld?: boolean;
   /**
    * A sub-agent removal (task_remove, the user's sub-agent removal): after the background
-   * cleanup and before the checkout deletion, stop the processes the workspace left running and
-   * return them (workspaceProcessSweep.ts). A root workspace's removal does not set it.
+   * cleanup and before the checkout deletion, list the processes the workspace left running,
+   * without stopping them (leftoverProcesses.ts). A root workspace's removal does not set it.
    */
-  stopLeftoverProcesses?: boolean;
+  checkLeftoverProcesses?: boolean;
 }
 
 /**
@@ -786,7 +786,7 @@ export interface WorkspaceLifecycleHost {
     binding?: RemovalAttemptBinding,
     options?: RemovalCheckoutOptions
   ): Promise<
-    Result<void> & { warnings?: WorkspaceRemoveWarning[]; processSweep?: WorkspaceProcessSweep }
+    Result<void> & { warnings?: WorkspaceRemoveWarning[]; leftoverProcesses?: LeftoverProcesses }
   >;
   /** Own cleanup outside the originating session callback and inside bounded app shutdown. */
   deferWorkspaceCleanup(run: () => Promise<void>): void;

@@ -354,7 +354,7 @@ const SCRATCH_DIR_ENV_NAMES = Object.keys(withLegacyMuxEnvironmentAliases({ XUM_
 /**
  * Names only xumEnv sets. The macOS agent sandbox opens $XUM_SCRATCH_DIR for writes like the
  * workspace, so a secret of that name would open whatever folder it names. Removing a sub-agent
- * stops its leftover processes by their `XUM_WORKSPACE_ID` entry (workspaceProcessSweep.ts), so a
+ * lists its leftover processes by their `XUM_WORKSPACE_ID` entry (leftoverProcesses.ts), so a
  * secret of that name would hide them and the removal would report none.
  */
 const XUM_ONLY_ENV_NAMES = [...SCRATCH_DIR_ENV_NAMES, "XUM_WORKSPACE_ID"];

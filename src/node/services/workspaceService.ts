@@ -128,10 +128,7 @@ import {
   runFullInit,
 } from "@/node/runtime/runtimeFactory";
 import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
-import {
-  sweepWorkspaceProcesses,
-  type WorkspaceProcessSweep,
-} from "@/node/runtime/workspaceProcessSweep";
+import { listLeftoverProcesses, type LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import { DockerRuntime, getContainerName } from "@/node/runtime/DockerRuntime";
 import {
   createRuntimeContextForWorkspace,
@@ -654,6 +651,18 @@ export function nameRestartBlockerWorkspaces(
  * dialog (bulk delete, cancel-creation, shift-click) never saw the non-forced error that names it.
  * A failure that names no leftover can still leave the checkout itself, so that is named.
  */
+/**
+ * A removal without metadata has no runtime to list leftover processes with, so a sub-agent
+ * removal (checkLeftoverProcesses) reports the check unavailable instead of reading clean.
+ */
+function leftoverCheckWithoutRuntime(checkLeftoverProcesses: boolean | undefined): {
+  leftoverProcesses?: LeftoverProcesses;
+} {
+  return checkLeftoverProcesses === true
+    ? { leftoverProcesses: { processes: [], processCheck: "unavailable" } }
+    : {};
+}
+
 function forcedDeleteFailureWarnings(params: {
   workspaceId: string;
   deleteResult: { error?: string; leftoverPaths?: string[] };
@@ -7362,41 +7371,39 @@ export class WorkspaceService
     Result<void> & {
       warnings?: WorkspaceRemoveWarning[];
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
-      processSweep?: WorkspaceProcessSweep;
+      leftoverProcesses?: LeftoverProcesses;
     }
   > {
     return await this.removeUnlocked(workspaceId, force, binding, options);
   }
 
   /**
-   * Removal's background cleanup, before the checkout deletion. Cleanup stops only the process
-   * groups of running tasks; a sub-agent removal (stopLeftoverProcesses) then also stops what the
-   * sub-agent left outside them (workspaceProcessSweep.ts), while its checkout still exists. A
-   * cleanup that throws fails the removal (#5477); the sweep never does: one that cannot check
-   * says so in its result. Without the sweep, cleanup starts in the caller's tick, as before.
-   * Without metadata (the phantom-cleanup path) cleanup still runs, as it needs only the id, but
-   * there is no runtime to sweep with, so the sweep reads "unavailable".
+   * Removal's background cleanup, before the checkout deletion: it stops the process groups of
+   * the running tasks, as every removal does. A cleanup that throws fails the removal (#5477).
+   * A sub-agent removal (checkLeftoverProcesses) then lists, while its checkout still exists, the
+   * processes the sub-agent left running outside those groups (leftoverProcesses.ts). It stops
+   * none of them, and a check that cannot run says so in its result instead of failing the
+   * removal. Without the check, cleanup starts in the caller's tick, as before.
    */
-  private async stopBackgroundProcessesBeforeDeletion(removal: {
+  private async stopTasksAndListLeftoverProcesses(removal: {
     workspaceId: string;
-    stopLeftoverProcesses: boolean | undefined;
-    metadata: { runtimeConfig: RuntimeConfig; projectPath: string; name: string } | undefined;
+    checkLeftoverProcesses: boolean | undefined;
+    metadata: { runtimeConfig: RuntimeConfig; projectPath: string; name: string };
     workspacePath: string | undefined;
-  }): Promise<{ processSweep?: WorkspaceProcessSweep }> {
+  }): Promise<{ leftoverProcesses?: LeftoverProcesses }> {
     const { workspaceId, metadata } = removal;
     // Read before cleanup forgets them: each task's recorded pid is its process group, so the
-    // sweep can name the task a leftover process came from.
+    // list can name the task a leftover process came from.
     const tasks =
-      removal.stopLeftoverProcesses === true
+      removal.checkLeftoverProcesses === true
         ? await this.backgroundProcessManager.list(workspaceId)
         : undefined;
     await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
     if (tasks == null) return {};
-    if (metadata == null) return { processSweep: { processes: [], processCheck: "unavailable" } };
     const taskIdByProcessGroup = new Map(
       tasks.map((proc) => [proc.pid, toBashTaskId(proc.id)] as const)
     );
-    const processSweep = await sweepWorkspaceProcesses(
+    const leftoverProcesses = await listLeftoverProcesses(
       () =>
         createRuntime(metadata.runtimeConfig, {
           projectPath: metadata.projectPath,
@@ -7406,7 +7413,7 @@ export class WorkspaceService
       workspaceId,
       taskIdByProcessGroup
     );
-    return { processSweep };
+    return { leftoverProcesses };
   }
 
   /**
@@ -7489,7 +7496,7 @@ export class WorkspaceService
     Result<void> & {
       warnings?: WorkspaceRemoveWarning[];
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
-      processSweep?: WorkspaceProcessSweep;
+      leftoverProcesses?: LeftoverProcesses;
     }
   > {
     const result = await this.removeSingleWorkspaceUnlocked(workspaceId, force, binding, options);
@@ -7511,7 +7518,7 @@ export class WorkspaceService
     Result<void> & {
       warnings?: WorkspaceRemoveWarning[];
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
-      processSweep?: WorkspaceProcessSweep;
+      leftoverProcesses?: LeftoverProcesses;
     }
   > {
     if (this.shuttingDown) return Err("Server is shutting down");
@@ -7519,7 +7526,7 @@ export class WorkspaceService
     const {
       mutationGateHeld,
       acknowledgedUnknownProcessRecords,
-      stopLeftoverProcesses,
+      checkLeftoverProcesses,
       ...checkoutOptions
     } = options ?? {};
     const runtimeOptions = Object.keys(checkoutOptions).length > 0 ? checkoutOptions : undefined;
@@ -7535,8 +7542,9 @@ export class WorkspaceService
     let containerRemovalConfirmed = false;
     // What a forced removal left behind, returned with its success for the user (#5143).
     let removalWarnings: WorkspaceRemoveWarning[] = [];
-    // What the sub-agent removal's sweep stopped or could not stop (stopLeftoverProcesses).
-    let leftoverProcesses: { processSweep?: WorkspaceProcessSweep } = {};
+    // The processes a sub-agent removal (checkLeftoverProcesses) found still running, or that
+    // it could not check.
+    let leftoverCheck: { leftoverProcesses?: LeftoverProcesses } = {};
     // Set once this attempt published the durable removal tombstone (sealed
     // sub-agent handover, or the session-dir teardown). If the removal then
     // ends with the workspace STILL REGISTERED — a refused checkout deletion,
@@ -7887,9 +7895,9 @@ export class WorkspaceService
         await this.mcpServerManager?.stopServers(workspaceId);
         this.terminalService?.closeWorkspaceSessions(workspaceId);
         // Bounded (#5477): a throw fails the removal before the deletion below.
-        leftoverProcesses = await this.stopBackgroundProcessesBeforeDeletion({
+        leftoverCheck = await this.stopTasksAndListLeftoverProcesses({
           workspaceId,
-          stopLeftoverProcesses,
+          checkLeftoverProcesses,
           metadata,
           workspacePath: persistedWorkspacePath,
         });
@@ -8224,16 +8232,7 @@ export class WorkspaceService
         await this.markRemotePlanMigratedForRemoval(workspaceId, metadata);
       } else {
         log.error(`Could not find metadata for workspace ${workspaceId}, creating phantom cleanup`);
-        // The row still goes, so stop its background processes first: the session disposal below
-        // does so only for a live session that did not keep them. Without metadata there is no
-        // runtime to sweep with, so a sub-agent removal's result says the check was unavailable
-        // instead of reading clean.
-        leftoverProcesses = await this.stopBackgroundProcessesBeforeDeletion({
-          workspaceId,
-          stopLeftoverProcesses,
-          metadata: undefined,
-          workspacePath: undefined,
-        });
+        leftoverCheck = leftoverCheckWithoutRuntime(checkLeftoverProcesses);
       }
 
       // Avoid leaking init waiters/logs after workspace deletion.
@@ -8516,7 +8515,7 @@ export class WorkspaceService
       return {
         ...Ok(undefined),
         ...(removalWarnings.length > 0 ? { warnings: removalWarnings } : {}),
-        ...leftoverProcesses,
+        ...leftoverCheck,
       };
     } catch (error) {
       // An abort before the workspace left the config leaves it usable, so undo the timeline close:

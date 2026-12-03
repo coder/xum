@@ -22,9 +22,9 @@ export const BASH_MAX_LINE_BYTES = 1024; // 1KB per line for AI agent
 // original cap (PR #261) added to stop 50+ item lists from costing ~2,500 tokens per update.
 export const MAX_TODOS = 15;
 
-// Sub-agent removal (task_remove, the user's removal) stops every process the sub-agent left
-// running but lists at most this many in its result, which goes to the model: a fork bomb's
-// leftovers must not flood the context. The result counts the rest.
+// Sub-agent removal (task_remove, the user's removal) lists at most this many of the processes
+// the sub-agent left running in its result, which goes to the model: a fork bomb's leftovers
+// must not flood the context. The result counts the rest.
 export const TASK_REMOVE_MAX_LISTED_PROCESSES = 50;
 
 // Init hook output limits (prevents OOM/freeze with large rsync output)
