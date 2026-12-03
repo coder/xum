@@ -178,6 +178,7 @@ struct SettingsView: View {
             pageLink(.mcp) {
                 Self.rowLabel(icon: "powerplug", title: "MCP", value: stats.mcpCount.map(String.init))
             }
+            pageLink(.plugins) { Self.rowLabel(icon: "puzzlepiece.extension", title: "Plugins") }
         } header: {
             SectionLabel("Models & tools").textCase(nil).padding(.horizontal, -16)
         }
