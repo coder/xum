@@ -1167,6 +1167,8 @@ interface ReactivationCommit {
   committedProven: boolean;
   /** The completed report the row this CAS wrote still carries (OwnedTaskAttempt.inheritedReport). */
   inheritedReport: InheritedReport | null;
+  /** A monitor wake's lateAfter, from the row this CAS wrote (ReactivationParams.monitorWake). */
+  lateAfter: string | undefined;
   published: boolean;
 }
 
@@ -10598,8 +10600,11 @@ export class TaskService implements AgentTaskIntegration {
      * Stop overlapping the reawakening does not invalidate it (bash-monitor wakes).
      */
     stopFence: ReadonlyMap<string, number> | null;
-    /** Bash-monitor wakes of a reported child only: the turn's report reaches the parent late. */
-    lateAfter?: string;
+    /**
+     * Bash-monitor wakes only: the identity CAS reads the row it claims (monitorWakeLateAfter),
+     * and a reported row makes the turn's reports reach the parent late.
+     */
+    monitorWake?: true;
   }): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { taskId } = params;
     assert(
@@ -10759,6 +10764,7 @@ export class TaskService implements AgentTaskIntegration {
     const commit: ReactivationCommit = {
       committedProven: false,
       inheritedReport: null,
+      lateAfter: undefined,
       published: false,
     };
     {
@@ -10791,7 +10797,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     // After the block: createWorkspaceTurn takes the same mutex, which is not reentrant.
-    return await this.runReactivationTurn(plan);
+    return await this.runReactivationTurn(plan, commit.lateAfter);
   }
 
   /** The refusals under the mutex, before the identity CAS: the refusal, or undefined. */
@@ -10842,8 +10848,10 @@ export class TaskService implements AgentTaskIntegration {
     commit.committedProven = lineage.proven && ws.taskAttemptUnproven !== true;
     if (!commit.committedProven) ws.taskAttemptUnproven = true;
     // Read here, from the row this CAS wrote: after the commit, a report on the row may be
-    // another backend's report of the fresh attempt.
+    // another backend's report of the fresh attempt. Before the CAS, another backend may still
+    // report the claimed attempt (interrupted to reported, same id), so lateness is read here too.
     commit.inheritedReport = readInheritedReport(ws);
+    if (plan.params.monitorWake === true) commit.lateAfter = monitorWakeLateAfter(ws);
     commit.published = true;
   }
 
@@ -10905,14 +10913,15 @@ export class TaskService implements AgentTaskIntegration {
    * until createWorkspaceTurn returns or throws.
    */
   private async runReactivationTurn(
-    plan: ReactivationPlan
+    plan: ReactivationPlan,
+    lateAfter: string | undefined
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { params, reactivationAttemptId } = plan;
     const { taskId } = params;
     let execution: Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurn"]>>;
     try {
       execution = await this.getWorkspaceTurnManager().createWorkspaceTurn(
-        this.buildReactivationTurnArgs(plan)
+        this.buildReactivationTurnArgs(plan, lateAfter)
       );
     } finally {
       this.attemptLedger.endReawakening(taskId, reactivationAttemptId);
@@ -10935,7 +10944,10 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /** The reactivation turn's arguments: the kept brief (if any) precedes the message. */
-  private buildReactivationTurnArgs(plan: ReactivationPlan): WorkspaceTurnCreateArgs {
+  private buildReactivationTurnArgs(
+    plan: ReactivationPlan,
+    lateAfter: string | undefined
+  ): WorkspaceTurnCreateArgs {
     const { params, refreshedEntry, agentTaskAi, keptBrief, briefSendId } = plan;
     const { ancestorWorkspaceId, taskId } = params;
     return {
@@ -10953,7 +10965,7 @@ export class TaskService implements AgentTaskIntegration {
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
-      ...(params.lateAfter != null ? { lateAfter: params.lateAfter } : {}),
+      ...(lateAfter != null ? { lateAfter } : {}),
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
       ...(keptBrief != null && briefSendId != null
         ? {
@@ -11082,7 +11094,7 @@ export class TaskService implements AgentTaskIntegration {
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
         // a Stop instead of sending it plainly.
         stopFence: null,
-        lateAfter: monitorWakeLateAfter(entry.workspace),
+        monitorWake: true,
       });
       if (result.success) {
         return Ok(undefined);

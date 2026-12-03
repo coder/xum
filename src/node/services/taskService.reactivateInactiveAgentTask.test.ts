@@ -659,6 +659,20 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
     expect(h.turns[0].args).not.toHaveProperty("lateAfter");
   });
 
+  test("a bash-monitor wake is marked late when the row reports before the identity CAS", async () => {
+    // Another backend reports the interrupted attempt during the reactivation's awaits. The row
+    // keeps its attempt id, so the CAS claims it: the CAS's row, now reported, decides lateness.
+    const h = await setup({ taskStatus: "interrupted", reportedAt: undefined });
+    h.hooks.duringLineage = () =>
+      editRow(h.config, (row) => {
+        row.taskStatus = "reported";
+        row.reportedAt = AT;
+      });
+    expect(await h.wake()).toStrictEqual(Ok(undefined));
+    expect(h.turns).toHaveLength(1);
+    expect(h.turns[0].args.lateAfter).toBe(AT);
+  });
+
   // Under the mutex the refusals run in this order: the stop latch, a completed Stop (the fence's
   // epochs), a live reawakening. Each one that fires stops the later checks.
   test.each([
