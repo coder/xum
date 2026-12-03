@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeAgentAiDefaults } from "./agentAiDefaults";
+import {
+  deriveLegacySubagentAiDefaultsProjection,
+  normalizeAgentAiDefaults,
+} from "./agentAiDefaults";
 
 describe("normalizeAgentAiDefaults reasoningMode", () => {
   test("keeps an entry that only sets reasoningMode", () => {
@@ -121,5 +124,37 @@ describe("normalizeAgentAiDefaults Auto routing flags", () => {
     });
     expect(result.exec?.autoModelRouting).toBe(true);
     expect(result.exec?.subagent).toEqual({ modelString: "openai:gpt-5.6-sol" });
+  });
+});
+
+describe("normalizeAgentAiDefaults serviceTier", () => {
+  test("keeps a delegated speed on the base entry and the nested profile", () => {
+    const result = normalizeAgentAiDefaults({
+      explore: { serviceTier: "priority" },
+      exec: { subagent: { serviceTier: "priority" } },
+    });
+    expect(result).toEqual({
+      explore: { serviceTier: "priority" },
+      exec: { subagent: { serviceTier: "priority" } },
+    });
+  });
+
+  test("drops an invalid speed and the then-empty entry and profile", () => {
+    const result = normalizeAgentAiDefaults({
+      explore: { serviceTier: "turbo" },
+      exec: { modelString: "openai:gpt-5.6-sol", subagent: { serviceTier: "turbo" } },
+    });
+    expect(result).toEqual({ exec: { modelString: "openai:gpt-5.6-sol" } });
+  });
+
+  test("keeps speed out of the legacy projection older builds read", () => {
+    const projection = deriveLegacySubagentAiDefaultsProjection(
+      normalizeAgentAiDefaults({
+        explore: { thinkingLevel: "high", serviceTier: "priority" },
+        exec: { subagent: { serviceTier: "priority" } },
+      })
+    );
+    // A speed-only Exec profile projects nothing: an empty legacy entry would pin nothing.
+    expect(projection).toEqual({ explore: { thinkingLevel: "high" } });
   });
 });

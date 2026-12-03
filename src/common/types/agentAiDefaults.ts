@@ -4,14 +4,19 @@ import type {
   AgentAiSubagentProfile,
   SubagentAiDefaults,
 } from "@/common/config/schemas/appConfigOnDisk";
-import { CacheTtlSchema } from "@/common/config/schemas/providersConfig";
+import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/providersConfig";
 import { AgentIdSchema } from "@/common/schemas/ids";
 import { normalizeAgentId } from "@/common/utils/agentIds";
 import { coerceOpenAIReasoningMode, coerceThinkingLevel, type ThinkingLevel } from "./thinking";
 
 export type { AgentAiDefaults, AgentAiDefaultsEntry, AgentAiSubagentProfile };
 
-const SUBAGENT_PROFILE_FIELDS = ["modelString", "thinkingLevel", "reasoningMode"] as const;
+const SUBAGENT_PROFILE_FIELDS = [
+  "modelString",
+  "thinkingLevel",
+  "reasoningMode",
+  "serviceTier",
+] as const;
 
 function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagentProfile {
   const modelString =
@@ -21,8 +26,19 @@ function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagent
 
   const thinkingLevel: ThinkingLevel | undefined = coerceThinkingLevel(entry.thinkingLevel);
   const reasoningMode = coerceOpenAIReasoningMode(entry.reasoningMode);
+  // An invalid persisted speed is dropped so the run inherits instead (self-healing).
+  const serviceTier = ServiceTierSchema.safeParse(entry.serviceTier).data;
 
-  return { modelString, thinkingLevel, reasoningMode };
+  return { modelString, thinkingLevel, reasoningMode, serviceTier };
+}
+
+/** The legacy-map copy of a profile: older builds read only these fields from that map. */
+function legacyProfileOf(profile: AgentAiSubagentProfile): AgentAiSubagentProfile {
+  return {
+    modelString: profile.modelString,
+    thinkingLevel: profile.thinkingLevel,
+    reasoningMode: profile.reasoningMode,
+  };
 }
 
 /** The entry fields other than the nested delegated `subagent` profile. */
@@ -193,8 +209,9 @@ export function deriveLegacySubagentAiDefaultsProjection(
       continue;
     }
     if (agentId === "exec") {
-      if (entry.subagent && !isEmptyProfile(entry.subagent)) {
-        projection.exec = { ...entry.subagent };
+      const legacyExec = entry.subagent ? legacyProfileOf(entry.subagent) : undefined;
+      if (legacyExec && !isEmptyProfile(legacyExec)) {
+        projection.exec = legacyExec;
       }
       continue;
     }

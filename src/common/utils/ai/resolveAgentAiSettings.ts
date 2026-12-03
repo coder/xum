@@ -1,8 +1,8 @@
 import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/providersConfig";
 /**
  * Pure field-wise resolver for agent AI settings (model, thinkingLevel,
- * reasoningMode). Every execution surface resolves through this one precedence
- * order; adapters differ only in which input tiers they supply:
+ * reasoningMode, serviceTier). Every execution surface resolves through this
+ * one precedence order; adapters differ only in which input tiers they supply:
  *
  *   1. explicit invocation overrides
  *   2. target workspace per-agent bucket
@@ -16,7 +16,10 @@ import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/provi
  *   8. system fallback (default model, thinking off, no reasoning preference)
  *
  * Each field resolves independently: a model-only value at a higher tier never
- * blocks thinking or reasoning from lower tiers. Invalid persisted/config
+ * blocks thinking or reasoning from lower tiers. Configured speed (serviceTier,
+ * Fast = "priority") comes from tier 3 only for delegated runs (profile
+ * "subagent"): interactive speed stays a per-chat choice, so an interactive run
+ * reads it from explicit, workspace, parent-runtime and fallback layers only. Invalid persisted/config
  * candidates fall through with a diagnostic (self-healing); invalid explicit
  * values throw so callers surface an error instead of silently running a
  * fallback model. No I/O, no logging.
@@ -84,14 +87,16 @@ function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
     });
   }
 
+  const delegated = input.profile === "subagent";
   const pushConfig = (agentId: string, reasoningOnly: boolean) => {
     const entry = defaults[agentId];
-    if (input.profile === "subagent" && entry?.subagent) {
+    if (delegated && entry?.subagent) {
       candidates.push({
         values: {
           model: entry.subagent.modelString,
           thinkingLevel: entry.subagent.thinkingLevel,
           reasoningMode: entry.subagent.reasoningMode,
+          serviceTier: entry.subagent.serviceTier,
         },
         source: { tier: "config-subagent", agentId },
         reasoningOnly,
@@ -100,7 +105,7 @@ function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
     // A chat's Exec choice outranks global defaults, but never explicit child
     // overrides. Do not promote this context for Exec-derived custom agents.
     if (
-      input.profile === "subagent" &&
+      delegated &&
       input.targetAgentId === "exec" &&
       agentId === "exec" &&
       input.parentWorkspaceExecSettings
@@ -116,6 +121,8 @@ function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
         model: entry.modelString,
         thinkingLevel: entry.thinkingLevel,
         reasoningMode: entry.reasoningMode,
+        // Settings shows Fast only on sub-agent cards, so the base entry's speed is delegated-only.
+        ...(delegated ? { serviceTier: entry.serviceTier } : {}),
         cacheTtl: entry.cacheTtl,
       },
       source: { tier: "config", agentId },
