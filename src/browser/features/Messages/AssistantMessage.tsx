@@ -2,6 +2,7 @@ import { useCopyToClipboard } from "@/browser/hooks/useCopyToClipboard";
 import { useStartHere } from "@/browser/hooks/useStartHere";
 import { usePopoverError } from "@/browser/hooks/usePopoverError";
 import type { DisplayedMessage } from "@/common/types/message";
+import { containsAgentMessageWrapper } from "@/common/utils/agentMessageEnvelope";
 import { copyToClipboard } from "@/browser/utils/clipboard";
 import {
   Clipboard,
@@ -9,6 +10,7 @@ import {
   FileText,
   GitBranch,
   ListStart,
+  MessageSquareWarning,
   Moon,
   Package,
 } from "lucide-react";
@@ -254,6 +256,14 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
       className={className}
       backgroundEffect={isStreamingCompaction ? <CompactionBackground /> : undefined}
     >
+      {/* A model can write an agent-message envelope in its own reply, and its text reads like a
+          delivery. Real deliveries never get here: MessageRenderer shows them as a peer card. */}
+      {containsAgentMessageWrapper(content) && (
+        <div className="text-warning mb-1 flex items-start gap-1 text-[11px]">
+          <MessageSquareWarning aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
+          <span>Written by this agent. Not a delivered message.</span>
+        </div>
+      )}
       {renderContent()}
     </MessageWindow>
   );

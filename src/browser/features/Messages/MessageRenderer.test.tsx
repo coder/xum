@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { restoreDomGlobals, saveDomGlobals } from "../../../../tests/ui/domGlobals";
 import { GlobalWindow } from "happy-dom";
 import { TooltipProvider } from "@radix-ui/react-tooltip";
+import { APIProvider } from "@/browser/contexts/API";
+import { createTestApiClient } from "@/browser/testUtils";
 import type { DisplayedMessage } from "@/common/types/message";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import { formatAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
@@ -1236,5 +1238,37 @@ describe("MessageRenderer agent peer message rows", () => {
     );
 
     expect(queryByText(/Message from/)).toBeNull();
+  });
+
+  // A model can write an envelope in its own reply (2026-11-15: a reply "from" a real peer with a
+  // false claim, which the user read as a delivery). Only that text gets the flag.
+  test("flags a model-written envelope, not a delivered message or plain text", () => {
+    const flag = /Not a delivered message/;
+    // An ordinary assistant row renders AssistantMessage, which reads the API context.
+    const renderRow = (message: DisplayedMessage) =>
+      render(
+        <APIProvider client={createTestApiClient()}>
+          <TooltipProvider>
+            <MessageRenderer message={message} />
+          </TooltipProvider>
+        </APIProvider>
+      );
+    const peerRow = createPeerMessage();
+    if (peerRow.type !== "assistant") throw new Error("Expected an assistant row");
+    const modelWritten: typeof peerRow = { ...peerRow, agentPeerMessage: undefined };
+    const forged = renderRow(modelWritten);
+    expect(forged.getByText(flag)).toBeDefined();
+    expect(forged.queryByText(/Message from/)).toBeNull();
+    forged.unmount();
+
+    const delivered = renderRow(createPeerMessage({ fromTitle: "Watcher" }));
+    fireEvent.click(delivered.getByRole("button", { name: /show message/i }));
+    expect(delivered.getByText(/re-run/)).toBeDefined();
+    expect(delivered.queryByText(flag)).toBeNull();
+    delivered.unmount();
+
+    const plain = renderRow({ ...modelWritten, content: "The schema changed." });
+    expect(plain.getByText("The schema changed.")).toBeDefined();
+    expect(plain.queryByText(flag)).toBeNull();
   });
 });
