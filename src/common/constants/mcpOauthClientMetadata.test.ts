@@ -7,13 +7,15 @@ import {
   MCP_OAUTH_SERVER_CALLBACK_PATH,
   XUM_HOSTED_CLIENT_METADATA_DOCUMENTS,
   XUM_MCP_OAUTH_CLIENT_ID,
+  XUM_MCP_OAUTH_RELAY_CLIENT_ID,
   XUM_MCP_OAUTH_RELAY_URL,
-  clientDocumentCandidate,
+  clientDocumentCandidates,
   clientMetadataDocumentAllows,
   flowIdOfState,
   redirectUriMatches,
   relayState,
   selfHostedClientMetadataDocument,
+  type ClientDocumentCandidate,
 } from "./mcpOauthClientMetadata";
 
 describe("hosted client ID metadata documents", () => {
@@ -76,43 +78,56 @@ describe("redirectUriMatches", () => {
   });
 });
 
-describe("clientDocumentCandidate", () => {
-  const shared = { kind: "shared", url: XUM_MCP_OAUTH_CLIENT_ID } as const;
-  test.each([
-    ["the desktop loopback callback", "http://127.0.0.1:49152/callback", shared],
-    ["local server mode", "http://localhost:5173/auth/mcp-oauth/callback", shared],
+describe("clientDocumentCandidates", () => {
+  const shared = (redirectUri: string): ClientDocumentCandidate[] => [
+    { kind: "shared", url: XUM_MCP_OAUTH_CLIENT_ID, redirectUri },
+  ];
+  // The server's own document, then the shared one through the relay page (#8220).
+  const remote = (origin: string): ClientDocumentCandidate[] => [
+    {
+      kind: "self-hosted",
+      url: `${origin}/oauth/client-metadata.json`,
+      redirectUri: `${origin}/auth/mcp-oauth/callback`,
+      origin,
+    },
+    {
+      kind: "relay",
+      url: XUM_MCP_OAUTH_RELAY_CLIENT_ID,
+      redirectUri: XUM_MCP_OAUTH_RELAY_URL,
+      origin,
+    },
+  ];
+  test.each<[string, string, ClientDocumentCandidate[]]>([
+    [
+      "the desktop loopback callback",
+      "http://127.0.0.1:49152/callback",
+      shared("http://127.0.0.1:49152/callback"),
+    ],
+    [
+      "local server mode",
+      "http://localhost:5173/auth/mcp-oauth/callback",
+      shared("http://localhost:5173/auth/mcp-oauth/callback"),
+    ],
     [
       "a remote https origin",
       "https://xum.example/auth/mcp-oauth/callback",
-      {
-        kind: "self-hosted",
-        url: "https://xum.example/oauth/client-metadata.json",
-        origin: "https://xum.example",
-      },
+      remote("https://xum.example"),
     ],
     [
       "a remote https origin with a port",
       "https://xum.example:8443/auth/mcp-oauth/callback",
-      {
-        kind: "self-hosted",
-        url: "https://xum.example:8443/oauth/client-metadata.json",
-        origin: "https://xum.example:8443",
-      },
+      remote("https://xum.example:8443"),
     ],
-    ["a remote http origin", "http://xum.example/auth/mcp-oauth/callback", undefined],
-    ["an https loopback origin", "https://localhost:8443/auth/mcp-oauth/callback", undefined],
-    ["an https IPv6 loopback origin", "https://[::1]:8443/auth/mcp-oauth/callback", undefined],
-    ["another https path", "https://xum.example/callback", undefined],
-    [
-      "an https callback with a query",
-      "https://xum.example/auth/mcp-oauth/callback?x=1",
-      undefined,
-    ],
+    ["a remote http origin", "http://xum.example/auth/mcp-oauth/callback", []],
+    ["an https loopback origin", "https://localhost:8443/auth/mcp-oauth/callback", []],
+    ["an https IPv6 loopback origin", "https://[::1]:8443/auth/mcp-oauth/callback", []],
+    ["another https path", "https://xum.example/callback", []],
+    ["an https callback with a query", "https://xum.example/auth/mcp-oauth/callback?x=1", []],
     // A document lists the exact string a sign-in sends.
-    ["an unnormalized https origin", "https://xum.example:443/auth/mcp-oauth/callback", undefined],
-    ["not a URL", "not a url", undefined],
-  ] as const)("%s", (_name, redirectUri, candidate) => {
-    expect(clientDocumentCandidate(redirectUri)).toEqual(candidate);
+    ["an unnormalized https origin", "https://xum.example:443/auth/mcp-oauth/callback", []],
+    ["not a URL", "not a url", []],
+  ])("%s", (_name, callbackUri, candidates) => {
+    expect(clientDocumentCandidates(callbackUri)).toEqual(candidates);
   });
 });
 
@@ -191,10 +206,11 @@ describe("selfHostedClientMetadataDocument", () => {
     const origin = "https://xum.example:8443";
     const document = selfHostedClientMetadataDocument(origin);
     const redirectUri = `${origin}/auth/mcp-oauth/callback`;
-    const candidate = clientDocumentCandidate(redirectUri);
+    const candidate = clientDocumentCandidates(redirectUri)[0];
     expect(candidate?.kind).toBe("self-hosted");
     expect(document?.client_id).toBe(candidate?.url);
     expect(document?.redirect_uris).toEqual([redirectUri]);
+    expect(candidate?.redirectUri).toBe(redirectUri);
     // CIMD draft-03 §10.2: the redirect URI is on the client ID's origin.
     expect(new URL(document?.client_id ?? "").origin).toBe(origin);
     expect(document?.client_uri).toBe(origin);

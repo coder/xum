@@ -13,7 +13,8 @@ import type { PinnedHttpsStatusProbe } from "@/node/utils/network/pinnedHttpsFet
  * it. The server then refuses on its own page in the browser (RFC 6749 §4.1.2.1 forbids
  * redirecting to the client), so Xum never hears of it, while DCR would have worked. So before
  * the browser opens, Xum sends the same authorization request itself (probeClientDocument) and
- * uses the document only when the server accepts it.
+ * uses the document only when the server accepts it. A remote Xum server has two documents to
+ * offer, tried in order: its own, then Xum's relay client through the relay page (#8220).
  */
 
 export type ProbeOutcome = "accepted" | "refused";
@@ -24,50 +25,71 @@ export interface ClientDocumentProbe {
   documentServed: boolean;
 }
 
-export type FlowClientChoice = "plugin" | "document" | "dcr";
+type CandidateKind = ClientDocumentCandidate["kind"];
 
-export interface FlowClientFacts {
-  hasPluginClient: boolean;
+/** The client a sign-in uses: a plugin's, a document candidate, or a registered one (DCR). */
+export type FlowClientChoice<C> = "plugin" | { document: C } | "dcr";
+
+/** The clients the authorization server takes (serverClientFacts). */
+export interface ServerClientFacts {
   /** The server advertises client_id_metadata_document_supported. */
   serverAcceptsDocuments: boolean;
   /** The server advertises a registration_endpoint (DCR). */
   serverRegistersClients: boolean;
-  candidate: ClientDocumentCandidate["kind"] | undefined;
-  /** The probe's result, once chooseFlowClient asked for it. */
-  probe?: ClientDocumentProbe;
+}
+
+export interface FlowClientFacts<C extends { kind: CandidateKind }> extends ServerClientFacts {
+  hasPluginClient: boolean;
+  /** The documents the sign-in can offer, the preferred first (clientDocumentCandidates). */
+  candidates: readonly C[];
 }
 
 /** Whether a probe shows that the server accepts the candidate document. */
-const PROBE_PROVES_DOCUMENT: Record<
-  ClientDocumentCandidate["kind"],
-  (probe: ClientDocumentProbe) => boolean
-> = {
+const PROBE_PROVES_DOCUMENT: Record<CandidateKind, (probe: ClientDocumentProbe) => boolean> = {
   shared: (probe) => probe.outcome === "accepted",
   // An accepted request alone proves little here: a server can answer before it reads the
   // client (a login page first). Xum serves this document itself, so it also requires that the
   // server fetched it during the probe. A server that cached the document fetches nothing, so
-  // a repeat sign-in within its cache lifetime (coder/faucet: 5 minutes) registers a client
-  // instead, which still works.
+  // a repeat sign-in within its cache lifetime (coder/faucet: 5 minutes) uses the next
+  // candidate or a registered client instead. Only a server without registration that refuses
+  // every later candidate gets this one unproven (chooseFlowClient).
   "self-hosted": (probe) => probe.outcome === "accepted" && probe.documentServed,
+  // Xum's relay client document, which the docs site hosts like the shared one.
+  relay: (probe) => probe.outcome === "accepted",
 };
 
 /**
- * The client a sign-in uses: a table whose rows are read top down. "probe" asks the caller to
- * run probeClientDocument and call again with `probe` set, which never answers "probe". The
- * shared row trusts an accepted probe: a server that answers 200-399 before it reads the
- * client is not told apart, and the sign-in then fails in the browser as before the probe.
+ * The client a sign-in uses. A plugin's client wins. Otherwise, on a server that accepts
+ * documents, Xum probes the candidates in order (probeClientDocument, through `probe`), and the
+ * first one that its kind's PROBE_PROVES_DOCUMENT rule proves wins. When none is proven, a
+ * server that registers clients gets a registered one (DCR): an unproven document loses to it.
+ * A server without registration gets the first candidate whose probe it accepted without proof,
+ * else the last candidate. That last candidate needs no probe while no earlier one was
+ * accepted, since its refusal could not change the choice: a remote server's sign-in still
+ * probes its own document first, which saves the user the relay page's click. An accepted probe
+ * of a document the docs site hosts is trusted: a server that answers 200-399 before it reads
+ * the client is not told apart, and the sign-in then fails in the browser as before the probe.
  */
-export function chooseFlowClient(
-  facts: FlowClientFacts & { probe: ClientDocumentProbe }
-): FlowClientChoice;
-export function chooseFlowClient(facts: FlowClientFacts): FlowClientChoice | "probe";
-export function chooseFlowClient(facts: FlowClientFacts): FlowClientChoice | "probe" {
+export async function chooseFlowClient<C extends { kind: CandidateKind }>(
+  facts: FlowClientFacts<C>,
+  probe: (candidate: C) => Promise<ClientDocumentProbe>
+): Promise<FlowClientChoice<C>> {
   if (facts.hasPluginClient) return "plugin";
-  if (!facts.serverAcceptsDocuments || facts.candidate === undefined) return "dcr";
-  // No registration to fall back to, so a probe could only lose.
-  if (!facts.serverRegistersClients) return "document";
-  if (facts.probe === undefined) return "probe";
-  return PROBE_PROVES_DOCUMENT[facts.candidate](facts.probe) ? "document" : "dcr";
+  if (!facts.serverAcceptsDocuments) return "dcr";
+  // What the sign-in takes when no candidate is proven, in order: a registered client, or on a
+  // server without registration each candidate it accepted unproven. An unproven document
+  // queued after "dcr" never wins.
+  const fallbacks: Array<FlowClientChoice<C>> = facts.serverRegistersClients ? ["dcr"] : [];
+  const lastCandidate = facts.candidates.at(-1);
+  for (const candidate of facts.candidates) {
+    // With nothing to fall back to, this probe's refusal could not change the choice.
+    if (candidate === lastCandidate && fallbacks.length === 0) return { document: candidate };
+    // In order: a later candidate is probed only when no earlier one was proven.
+    const answer = await probe(candidate);
+    if (PROBE_PROVES_DOCUMENT[candidate.kind](answer)) return { document: candidate };
+    if (answer.outcome === "accepted") fallbacks.push({ document: candidate });
+  }
+  return fallbacks[0] ?? "dcr";
 }
 
 type AuthorizationServerMetadata = NonNullable<OAuthDiscoveryState["authorizationServerMetadata"]>;
@@ -75,7 +97,7 @@ type AuthorizationServerMetadata = NonNullable<OAuthDiscoveryState["authorizatio
 /** The facts chooseFlowClient reads from the server's metadata, as the SDK's auth() reads them. */
 export function serverClientFacts(
   metadata: AuthorizationServerMetadata | undefined
-): Pick<FlowClientFacts, "serverAcceptsDocuments" | "serverRegistersClients"> {
+): ServerClientFacts {
   return {
     serverAcceptsDocuments: metadata?.client_id_metadata_document_supported === true,
     serverRegistersClients: metadata?.registration_endpoint !== undefined,

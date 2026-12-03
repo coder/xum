@@ -2,123 +2,183 @@ import { describe, expect, spyOn, test } from "bun:test";
 import type { OAuthDiscoveryState } from "@modelcontextprotocol/client";
 import type { PinnedHttpsStatusProbe } from "@/node/utils/network/pinnedHttpsFetch";
 import { log } from "./log";
+import type { ClientDocumentCandidate } from "@/common/constants/mcpOauthClientMetadata";
 import {
   chooseFlowClient,
   probeClientDocument,
   type ClientDocumentProbe,
-  type FlowClientChoice,
-  type FlowClientFacts,
+  type ServerClientFacts,
 } from "./mcpOauthClientChoice";
 
 describe("chooseFlowClient", () => {
+  type Kind = ClientDocumentCandidate["kind"];
   const accepted: ClientDocumentProbe = { outcome: "accepted", documentServed: false };
   const acceptedAndServed: ClientDocumentProbe = { outcome: "accepted", documentServed: true };
+  const refused: ClientDocumentProbe = { outcome: "refused", documentServed: false };
   const refusedButServed: ClientDocumentProbe = { outcome: "refused", documentServed: true };
   const offersBoth = { serverAcceptsDocuments: true, serverRegistersClients: true };
+  const documentsOnly = { serverAcceptsDocuments: true, serverRegistersClients: false };
+  // clientDocumentCandidates for a loopback callback, and for a remote https origin.
+  const local: Kind[] = ["shared"];
+  const remote: Kind[] = ["self-hosted", "relay"];
 
-  // [row, plugin client, server facts, candidate, probe, choice]
+  // [row, plugin client, server facts, candidates, probe answers, choice, candidates probed]
   test.each<
     [
       string,
       boolean,
-      Pick<FlowClientFacts, "serverAcceptsDocuments" | "serverRegistersClients">,
-      FlowClientFacts["candidate"],
-      ClientDocumentProbe | undefined,
-      FlowClientChoice | "probe",
+      ServerClientFacts,
+      Kind[],
+      Partial<Record<Kind, ClientDocumentProbe>>,
+      "plugin" | Kind | "dcr",
+      Kind[],
     ]
   >([
-    ["a plugin client wins", true, offersBoth, "shared", undefined, "plugin"],
+    ["a plugin client wins", true, offersBoth, local, {}, "plugin", []],
     [
       "a plugin client wins without server support",
       true,
       { serverAcceptsDocuments: false, serverRegistersClients: false },
-      undefined,
-      undefined,
+      [],
+      {},
       "plugin",
+      [],
     ],
     [
       "no document support registers",
       false,
       { serverAcceptsDocuments: false, serverRegistersClients: true },
-      "shared",
-      undefined,
+      remote,
+      {},
       "dcr",
+      [],
     ],
-    ["no candidate registers", false, offersBoth, undefined, undefined, "dcr"],
+    ["no candidate registers", false, offersBoth, [], {}, "dcr", []],
     [
       "a documents-only server takes the shared document unprobed",
       false,
-      { serverAcceptsDocuments: true, serverRegistersClients: false },
+      documentsOnly,
+      local,
+      {},
       "shared",
-      undefined,
-      "document",
+      [],
     ],
     [
-      "a documents-only server takes the self-hosted document unprobed",
-      false,
-      { serverAcceptsDocuments: true, serverRegistersClients: false },
-      "self-hosted",
-      undefined,
-      "document",
-    ],
-    [
-      "a server with both asks for a probe (shared)",
+      "an accepted shared document",
       false,
       offersBoth,
+      local,
+      { shared: accepted },
       "shared",
-      undefined,
-      "probe",
+      ["shared"],
     ],
     [
-      "a server with both asks for a probe (self-hosted)",
+      "a refused shared document registers",
       false,
       offersBoth,
-      "self-hosted",
-      undefined,
-      "probe",
-    ],
-    ["an accepted shared document", false, offersBoth, "shared", accepted, "document"],
-    [
-      "a refused shared document",
-      false,
-      offersBoth,
-      "shared",
-      { outcome: "refused", documentServed: false },
+      local,
+      { shared: refused },
       "dcr",
+      ["shared"],
     ],
     [
       "an accepted self-hosted document the server fetched",
       false,
       offersBoth,
+      remote,
+      { "self-hosted": acceptedAndServed },
       "self-hosted",
-      acceptedAndServed,
-      "document",
+      ["self-hosted"],
     ],
     [
-      "an accepted self-hosted document the server did not fetch",
+      "a refused self-hosted document, then an accepted relay",
       false,
       offersBoth,
-      "self-hosted",
-      accepted,
-      "dcr",
+      remote,
+      { "self-hosted": refused, relay: accepted },
+      "relay",
+      remote,
     ],
     [
-      "a refused self-hosted document the server fetched",
+      "an accepted self-hosted document the server did not fetch, then an accepted relay",
       false,
       offersBoth,
-      "self-hosted",
-      refusedButServed,
-      "dcr",
+      remote,
+      { "self-hosted": accepted, relay: accepted },
+      "relay",
+      remote,
     ],
-  ])("%s", (_row, hasPluginClient, server, candidate, probe, choice) => {
-    expect(
-      chooseFlowClient({
-        hasPluginClient,
-        ...server,
-        candidate,
-        ...(probe !== undefined ? { probe } : {}),
-      })
-    ).toBe(choice);
+    [
+      "a refused self-hosted document the server fetched, then an accepted relay",
+      false,
+      offersBoth,
+      remote,
+      { "self-hosted": refusedButServed, relay: accepted },
+      "relay",
+      remote,
+    ],
+    [
+      "a refused self-hosted document and a refused relay register",
+      false,
+      offersBoth,
+      remote,
+      { "self-hosted": refused, relay: refused },
+      "dcr",
+      remote,
+    ],
+    [
+      "a documents-only server takes the self-hosted document it fetched",
+      false,
+      documentsOnly,
+      remote,
+      { "self-hosted": acceptedAndServed },
+      "self-hosted",
+      ["self-hosted"],
+    ],
+    // A server that supports only documents, reached from behind a login (#8220).
+    [
+      "a documents-only server that cannot fetch the self-hosted document takes the relay unprobed",
+      false,
+      documentsOnly,
+      remote,
+      { "self-hosted": refused },
+      "relay",
+      ["self-hosted"],
+    ],
+    // A documents-only server that cached the self-hosted document (so fetched nothing during
+    // the probe) and accepts no relay sign-in: the accepted self-hosted document beats a relay
+    // that would fail in the browser.
+    [
+      "a documents-only server that accepts the self-hosted document unfetched and refuses the relay",
+      false,
+      documentsOnly,
+      remote,
+      { "self-hosted": accepted, relay: refused },
+      "self-hosted",
+      remote,
+    ],
+    [
+      "a documents-only server that accepts the self-hosted document unfetched and the relay",
+      false,
+      documentsOnly,
+      remote,
+      { "self-hosted": accepted, relay: accepted },
+      "relay",
+      remote,
+    ],
+  ])("%s", async (_row, hasPluginClient, server, kinds, answers, expected, expectedProbes) => {
+    const probed: Kind[] = [];
+    const choice = await chooseFlowClient(
+      { hasPluginClient, ...server, candidates: kinds.map((kind) => ({ kind })) },
+      (candidate) => {
+        probed.push(candidate.kind);
+        const answer = answers[candidate.kind];
+        if (answer === undefined) throw new Error(`Unexpected probe of ${candidate.kind}`);
+        return Promise.resolve(answer);
+      }
+    );
+    expect(typeof choice === "string" ? choice : choice.document.kind).toBe(expected);
+    expect(probed).toEqual(expectedProbes);
   });
 });
 
