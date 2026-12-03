@@ -239,9 +239,9 @@ export class HistoryIndexService {
   }
 
   /**
-   * Asks the worker to close the database after the requests already queued, and waits for it
-   * to exit for at most the shutdown grace: a running slice can take seconds, and a quit must not
-   * wait for it. A worker still busy then is terminated.
+   * Asks the worker to close the database after the requests already queued, then terminates
+   * it. An idle worker answers at once. A busy one gets the shutdown grace: a running slice can
+   * take seconds, and a quit must not wait for it.
    */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -250,40 +250,42 @@ export class HistoryIndexService {
     await this.started?.catch(() => undefined);
     const worker = this.worker;
     if (worker == null) return;
-    const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
-    // Not tracked as pending: the reply does not matter, the exit does.
-    const shutdown: HistoryIndexWorkerRequest<"shutdown"> = {
-      messageId: this.nextMessageId++,
-      task: "shutdown",
-      data: {},
-    };
-    worker.postMessage(shutdown);
-    const late = await exitsWithin(
-      exited,
-      this.options.shutdownGraceMs ?? HISTORY_INDEX_SHUTDOWN_GRACE_MS
+    // Every request is pending until the worker answers it, so none pending means idle. The
+    // grace timer is armed only then: under Bun a timer around terminate() can crash the
+    // process, and an idle worker needs no bound.
+    const busy = this.pending.size > 0;
+    const closed = this.post(worker, "shutdown", {}).then(
+      () => true,
+      () => false
     );
+    const graceMs = this.options.shutdownGraceMs ?? HISTORY_INDEX_SHUTDOWN_GRACE_MS;
+    const inTime = busy ? await settlesWithin(closed, graceMs) : await closed;
     // Fails the requests the worker did not answer, and sends later ones to ensureWorker, which
     // refuses them.
     this.onWorkerGone(worker, new Error("history index service is disposed"));
-    if (!late) return;
-    // Under Node and Electron, terminate() stops the thread at its next return to JavaScript,
-    // and SQLite rolls back the open transaction. It is not awaited: one long native call (a
-    // SQLite statement) holds the thread until it returns, and so does Bun's runtime until the
-    // task ends; a quit must not wait for either.
-    worker.terminate().catch((error: unknown) => {
+    const terminated = worker.terminate();
+    if (inTime) {
+      await terminated;
+      return;
+    }
+    // Under Node and Electron, terminate() stops a busy thread at its next return to
+    // JavaScript, and SQLite rolls back the open transaction. It is not awaited: one long native
+    // call (a SQLite statement) holds the thread until it returns, and so does Bun's runtime
+    // until the task ends; a quit must not wait for either.
+    terminated.catch((error: unknown) => {
       log.debug("[HistoryIndex] Worker terminate failed", { error: getErrorMessage(error) });
     });
   }
 }
 
-/** True when `exited` did not settle within `graceMs`. */
-async function exitsWithin(exited: Promise<void>, graceMs: number): Promise<boolean> {
+/** Whether `done` resolved true within `graceMs`. */
+async function settlesWithin(done: Promise<boolean>, graceMs: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(true), graceMs);
+    timer = setTimeout(() => resolve(false), graceMs);
   });
   try {
-    return await Promise.race([exited.then(() => false), timedOut]);
+    return await Promise.race([done, timedOut]);
   } finally {
     clearTimeout(timer);
   }
