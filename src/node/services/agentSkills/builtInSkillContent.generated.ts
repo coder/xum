@@ -2356,6 +2356,8 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "The easiest way to invoke a skill in Xum is to use the `/<skill-name>` slash command. For example:",
       "`/xum-docs suggest tool hooks for this project`.",
+      "The menu lists name matches first, then skills and commands whose description has a word that starts",
+      "with what you typed, so `/screenshot` also finds a skill that uploads screenshots.",
       "",
       "You can find a list of community-maintained, curated skills at [skills.sh](https://skills.sh/).",
       "",

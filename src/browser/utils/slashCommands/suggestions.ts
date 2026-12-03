@@ -2,54 +2,63 @@
  * Slash command suggestions generation
  */
 
-import { matchesNameBySegmentPrefix } from "@/browser/utils/suggestionMatching";
+import {
+  matchesNameBySegmentPrefix,
+  matchesTextByWordPrefix,
+} from "@/browser/utils/suggestionMatching";
 import { MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
 import { formatSkillMenuDescription } from "@/common/utils/agentSkills/skillLookupName";
 import { formatModelDisplayName } from "@/common/utils/ai/modelDisplay";
 import { getSlashCommandDefinitions } from "./parser";
 import { isSlashCommandVisible, SLASH_COMMAND_DEFINITION_MAP } from "./registry";
-import type {
-  SlashCommandDefinition,
-  SlashSuggestion,
-  SlashSuggestionContext,
-  SuggestionDefinition,
-} from "./types";
+import type { SlashCommandDefinition, SlashSuggestion, SlashSuggestionContext } from "./types";
 
 const COMMAND_DEFINITIONS = getSlashCommandDefinitions();
 
-function filterAndMapSuggestions<T extends SuggestionDefinition>(
-  definitions: readonly T[],
-  partial: string,
-  build: (definition: T) => SlashSuggestion,
-  filter?: (definition: T) => boolean
-): SlashSuggestion[] {
-  return definitions
-    .filter((definition) => {
-      if (filter && !filter(definition)) return false;
-      return matchesNameBySegmentPrefix(definition.key, partial);
-    })
-    .map((definition) => build(definition));
+/** One entry a source offers, before the typed partial picks among them. */
+interface SlashCandidate {
+  /** What name matching runs on (the command key, skill name or prompt key). */
+  name: string;
+  suggestion: SlashSuggestion;
 }
 
-function buildTopLevelSuggestions(
-  partial: string,
-  context: SlashSuggestionContext
+/**
+ * Lists every name match first, then the candidates found only by a word of
+ * their displayed description, each tier in source order. Matching the shown
+ * description (plugin and server suffixes included) keeps what a row says and
+ * what finds it the same. An empty partial lists everything in source order.
+ */
+function selectMatchingSuggestions(
+  candidates: readonly SlashCandidate[],
+  partial: string
 ): SlashSuggestion[] {
-  const commandSuggestions = filterAndMapSuggestions(
-    COMMAND_DEFINITIONS,
-    partial,
-    (definition) => {
-      const appendSpace = definition.appendSpace ?? true;
-      const replacement = `/${definition.key}${appendSpace ? " " : ""}`;
-      return {
+  const nameMatches: SlashSuggestion[] = [];
+  const descriptionMatches: SlashSuggestion[] = [];
+  for (const candidate of candidates) {
+    if (matchesNameBySegmentPrefix(candidate.name, partial)) {
+      nameMatches.push(candidate.suggestion);
+    } else if (matchesTextByWordPrefix(candidate.suggestion.description, partial)) {
+      descriptionMatches.push(candidate.suggestion);
+    }
+  }
+  return [...nameMatches, ...descriptionMatches];
+}
+
+function buildTopLevelCandidates(context: SlashSuggestionContext): SlashCandidate[] {
+  const commandCandidates = COMMAND_DEFINITIONS.filter((definition) =>
+    isSlashCommandVisible(definition, context)
+  ).map((definition) => {
+    const appendSpace = definition.appendSpace ?? true;
+    return {
+      name: definition.key,
+      suggestion: {
         id: `command:${definition.key}`,
         display: `/${definition.key}`,
         description: definition.description,
-        replacement,
-      };
-    },
-    (definition) => isSlashCommandVisible(definition, context)
-  );
+        replacement: `/${definition.key}${appendSpace ? " " : ""}`,
+      },
+    };
+  });
 
   const formatScopeLabel = (scope: string): string => {
     if (scope === "global") {
@@ -58,124 +67,104 @@ function buildTopLevelSuggestions(
     return scope;
   };
 
-  // The skill build callback below hardcodes the trailing space, so we omit
-  // `appendSpace` here — leaving it set would be a no-op and falsely suggest
-  // the build path consults it.
   // user-invocable: false skills are hidden from user-facing invocation surfaces
   // (this covers both the chat slash menu and the command palette skill list).
-  const skillDefinitions: Array<SuggestionDefinition & { argumentHint?: string }> = (
-    context.agentSkills ?? []
-  )
+  const invocableSkills = (context.agentSkills ?? [])
     .filter((skill) => skill.userInvocable !== false)
-    .filter((skill) => !SLASH_COMMAND_DEFINITION_MAP.has(skill.name))
-    .map((skill) => ({
-      key: skill.name,
-      description: formatSkillMenuDescription(skill, formatScopeLabel(skill.scope)),
-      argumentHint: skill.argumentHint,
-    }));
+    .filter((skill) => !SLASH_COMMAND_DEFINITION_MAP.has(skill.name));
 
-  const skillSuggestions = filterAndMapSuggestions(skillDefinitions, partial, (definition) => {
-    const replacement = `/${definition.key} `;
-    return {
-      id: `skill:${definition.key}`,
+  const skillCandidates = invocableSkills.map((skill) => ({
+    name: skill.name,
+    suggestion: {
+      id: `skill:${skill.name}`,
       // Skills with an argument-hint show it next to the name (e.g.
       // "/fix-issue [issue-number]") so users learn the expected arguments in
       // the invocation UI itself; matching/replacement still use only the name.
       display:
-        definition.argumentHint === undefined
-          ? `/${definition.key}`
-          : `/${definition.key} ${definition.argumentHint}`,
-      description: definition.description,
-      kind: "skill",
-      replacement,
-    };
-  });
+        skill.argumentHint === undefined
+          ? `/${skill.name}`
+          : `/${skill.name} ${skill.argumentHint}`,
+      description: formatSkillMenuDescription(skill, formatScopeLabel(skill.scope)),
+      kind: "skill" as const,
+      replacement: `/${skill.name} `,
+    },
+  }));
 
   // Agent Plugins: manifest-contributed commands are pure data-driven entries
   // whose replacement IS the expansion text (no parser/send-path involvement).
   // Built-in command keys and skill names take precedence on collision.
-  const claimedSkillNames = new Set(skillDefinitions.map((definition) => definition.key));
-  const pluginCommandSuggestions = (context.pluginCommands ?? [])
+  const claimedSkillNames = new Set(invocableSkills.map((skill) => skill.name));
+  const pluginCommandCandidates = (context.pluginCommands ?? [])
     .filter(
       (command) =>
         !SLASH_COMMAND_DEFINITION_MAP.has(command.name) && !claimedSkillNames.has(command.name)
     )
-    .filter((command) => matchesNameBySegmentPrefix(command.name, partial))
     .map((command) => ({
-      id: `plugin-command:${command.name}`,
-      display: `/${command.name}`,
-      description: `${command.description ?? "Plugin command"} (plugin:${command.pluginName})`,
-      replacement: command.expansion,
+      name: command.name,
+      suggestion: {
+        id: `plugin-command:${command.name}`,
+        display: `/${command.name}`,
+        description: `${command.description ?? "Plugin command"} (plugin:${command.pluginName})`,
+        replacement: command.expansion,
+      },
     }));
 
-  const promptSuggestions = (context.mcpPrompts ?? [])
-    .filter((prompt) => matchesNameBySegmentPrefix(prompt.commandKey, partial))
-    .map((prompt) => {
-      const argumentHint = (prompt.arguments ?? [])
-        .map((argument) => `[${argument.name}${argument.required ? "" : "?"}]`)
-        .join(" ");
-      return {
+  const promptCandidates = (context.mcpPrompts ?? []).map((prompt) => {
+    const argumentHint = (prompt.arguments ?? [])
+      .map((argument) => `[${argument.name}${argument.required ? "" : "?"}]`)
+      .join(" ");
+    return {
+      name: prompt.commandKey,
+      suggestion: {
         id: `mcp-prompt:${prompt.commandKey}`,
         display: `/${prompt.commandKey}${argumentHint ? ` ${argumentHint}` : ""}`,
         description: `${prompt.description ?? "MCP prompt"} (${prompt.serverName})`,
         replacement: `/${prompt.commandKey} `,
-      };
-    });
+      },
+    };
+  });
 
   // Model alias one-shot suggestions (e.g., /haiku, /sonnet, /opus+high).
-  // The build callback below hardcodes the trailing space, so `appendSpace`
-  // is intentionally omitted here.
-  const modelAliasDefinitions: SuggestionDefinition[] = Object.entries(MODEL_ABBREVIATIONS).map(
-    ([alias, modelId]) => ({
-      key: alias,
+  const modelAliasCandidates = Object.entries(MODEL_ABBREVIATIONS).map(([alias, modelId]) => ({
+    name: alias,
+    suggestion: {
+      id: `model-oneshot:${alias}`,
+      display: `/${alias}`,
       description: `Send with ${formatModelDisplayName(modelId.split(":")[1] ?? modelId)} (one message, +level for thinking)`,
-    })
-  );
-
-  const modelAliasSuggestions = filterAndMapSuggestions(
-    modelAliasDefinitions,
-    partial,
-    (definition) => ({
-      id: `model-oneshot:${definition.key}`,
-      display: `/${definition.key}`,
-      description: definition.description,
-      replacement: `/${definition.key} `,
-    })
-  );
+      replacement: `/${alias} `,
+    },
+  }));
 
   return [
-    ...commandSuggestions,
-    ...skillSuggestions,
-    ...pluginCommandSuggestions,
-    ...promptSuggestions,
-    ...modelAliasSuggestions,
+    ...commandCandidates,
+    ...skillCandidates,
+    ...pluginCommandCandidates,
+    ...promptCandidates,
+    ...modelAliasCandidates,
   ];
 }
 
-function buildSubcommandSuggestions(
+function buildSubcommandCandidates(
   commandDefinition: SlashCommandDefinition,
-  partial: string,
   prefixTokens: string[],
   context: SlashSuggestionContext
-): SlashSuggestion[] {
-  const subcommands = commandDefinition.children ?? [];
-
-  return filterAndMapSuggestions(
-    subcommands,
-    partial,
-    (definition) => {
+): SlashCandidate[] {
+  return (commandDefinition.children ?? [])
+    .filter((definition) => isSlashCommandVisible(definition, context))
+    .map((definition) => {
       const appendSpace = definition.appendSpace ?? true;
       const replacementTokens = [...prefixTokens, definition.key];
       const replacementBase = `/${replacementTokens.join(" ")}`;
       return {
-        id: `command:${replacementTokens.join(":")}`,
-        display: definition.key,
-        description: definition.description,
-        replacement: `${replacementBase}${appendSpace ? " " : ""}`,
+        name: definition.key,
+        suggestion: {
+          id: `command:${replacementTokens.join(":")}`,
+          display: definition.key,
+          description: definition.description,
+          replacement: `${replacementBase}${appendSpace ? " " : ""}`,
+        },
       };
-    },
-    (definition) => isSlashCommandVisible(definition, context)
-  );
+    });
 }
 
 export function getSlashCommandSuggestions(
@@ -199,7 +188,7 @@ export function getSlashCommandSuggestions(
   const stage = completedTokens.length;
 
   if (stage === 0) {
-    return buildTopLevelSuggestions(partialToken, context);
+    return selectMatchingSuggestions(buildTopLevelCandidates(context), partialToken);
   }
 
   const rootKey = completedTokens[0] ?? tokens[0];
@@ -257,11 +246,9 @@ export function getSlashCommandSuggestions(
 
     if (definitionForSuggestions && (definitionForSuggestions.children ?? []).length > 0) {
       const prefixTokens = completedTokens.slice(0, stage);
-      return buildSubcommandSuggestions(
-        definitionForSuggestions,
-        partialToken,
-        prefixTokens,
-        context
+      return selectMatchingSuggestions(
+        buildSubcommandCandidates(definitionForSuggestions, prefixTokens, context),
+        partialToken
       );
     }
   }
