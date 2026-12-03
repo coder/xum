@@ -630,18 +630,29 @@ function observeStats(sessionDir: string): SessionObservation {
 }
 
 function observeFiles(files: SessionFiles, prev: SessionWatermark | undefined): SessionObservation {
-  const { archive, chat } = files;
-  const anchor =
-    archive != null && prev != null && needsArchiveAnchor(prev, archive.stat)
-      ? readAnchor(archive.fd, prev.archiveBytes)
-      : undefined;
-  const chatDigest =
-    chat != null &&
-    prev != null &&
-    needsChatDigest(prev, { archive: archive?.stat, chat: chat.stat })
-      ? files.chatPrefix?.through(prev.chatBytes)
-      : undefined;
-  return { archive: archive?.stat, archiveAnchor: anchor, chat: chat?.stat, chatDigest };
+  return {
+    archive: files.archive?.stat,
+    archiveAnchor: archiveAnchorOf(files.archive, prev),
+    chat: files.chat?.stat,
+    chatDigest: chatDigestOf(files, prev),
+  };
+}
+
+/** The archive's anchor digest, when decideCatchUp needs it to judge an append. */
+function archiveAnchorOf(
+  archive: OpenHistoryFile | undefined,
+  prev: SessionWatermark | undefined
+): string | undefined {
+  if (archive == null || prev == null || !needsArchiveAnchor(prev, archive.stat)) return undefined;
+  return readAnchor(archive.fd, prev.archiveBytes);
+}
+
+/** chat.jsonl's prefix digest, when decideCatchUp needs it to judge a resume. */
+function chatDigestOf(files: SessionFiles, prev: SessionWatermark | undefined): string | undefined {
+  const chat = files.chat;
+  if (chat == null || prev == null) return undefined;
+  if (!needsChatDigest(prev, { archive: files.archive?.stat, chat: chat.stat })) return undefined;
+  return files.chatPrefix?.through(prev.chatBytes);
 }
 
 function lastModified(files: { archive?: FileStat | null; chat?: FileStat | null }): number {
