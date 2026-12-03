@@ -142,8 +142,9 @@ ESBUILD_MCP_ICON_WORKER_FLAGS := --bundle --platform=node --target=node22 --form
 # Docker runtime stage copies node_modules/@duckdb next to the other externalized modules.
 ESBUILD_ANALYTICS_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/analyticsWorker.js --external:@duckdb/* --external:electron --minify
 # The history index worker uses the runtime's built-in SQLite (node:sqlite), loaded through
-# createRequire, so the bundle has no native dependency.
-ESBUILD_HISTORY_INDEX_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/historyIndexWorker.js --external:electron --minify
+# createRequire, so the bundle has no native dependency. jsonc-parser takes the server bundle's
+# ESM alias: its UMD build requires ./impl/* at run time, which a bundle does not ship.
+ESBUILD_HISTORY_INDEX_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/historyIndexWorker.js --external:electron --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --minify
 
 # Include formatting rules
 include fmt.mk
