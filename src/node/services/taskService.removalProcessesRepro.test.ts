@@ -49,6 +49,9 @@ import {
 const ROOT = "root";
 const ATTEMPT_ID = "att_00000000000000b2";
 
+/** The note says the listed processes still run; the tests never assert prose. */
+const ANY_NOTE: unknown = expect.any(String);
+
 /** Processes this file started; afterEach kills them, as removal does not. */
 const startedPids: number[] = [];
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -224,7 +227,7 @@ describe("task_remove and the processes its sub-agent started", () => {
           workspaceId: s.childId,
           // The daemon is still in the finished task's process group, so the result names it.
           processes: [{ pid: daemonPid, taskId: started.taskId }],
-          processNote: expect.any(String),
+          processNote: ANY_NOTE,
         },
       ],
     });
@@ -257,7 +260,7 @@ describe("task_remove and the processes its sub-agent started", () => {
             workspaceId: s.childId,
             // Xum never tracked this job: no task ID.
             processes: [{ pid: jobPid }],
-            processNote: expect.any(String),
+            processNote: ANY_NOTE,
           },
         ],
       });
@@ -289,7 +292,7 @@ describe("task_remove and the processes its sub-agent started", () => {
           workspaceId: s.childId,
           // No metadata, so no runtime to list the daemon with: the result must not read clean.
           processCheck: "unavailable",
-          processNote: expect.any(String),
+          processNote: ANY_NOTE,
         },
       ],
     });
