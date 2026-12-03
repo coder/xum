@@ -149,6 +149,13 @@ HistoryService is pure local disk I/O. **Always use a real instance** via `creat
 - Hostile repositories and slow `realpath` (plugin staging, the marketplace list): the fixed limits are the design. A marketplace path has at most 32 folders, a staged tree at most 64 levels, the list checks entry folders with `lstat` before `realpath`, and staging checks links only after the walk. Do not add a rule for each new way a hostile repository's paths or links can make `realpath` slow: a preview that the user started can be slow on a hostile repository.
 - "Update all" review queue (Settings → Plugins, `useUpdateReviewQueue`): do not add mechanism for a palette "Update All Plugins" run that races an open Plugins section. The premise "the section must stay consistent with any palette intent at any time" is banned. The palette cannot open over the Settings dialog (the `isDialogOpen()` gate in `App.tsx`), and `installService.update` refuses a capability-changing update that comes without a consent, and a consent whose `fromSha` is not the installed `lockedSha`, so no capability-changing update applies without current consent. Decline findings that need such a guard.
 
+## iOS App (ios/)
+
+- `ios/` is a native SwiftUI client of the same server: it calls the OpenAPI REST routes (`POST /api/<ns>/<proc>`, `ios/Xum/Kit/APIClient.swift`) and decodes their JSON by hand. Its settings, workspace and chat actions, composer controls and slash commands mirror the web UI; where the two disagree, the web behavior is the reference.
+- A significant change to settings (a section, option, config key or default), to a workspace or chat interaction (menu items, actions, composer controls, approval and question flows), or to the shape of a route that `ios/` calls updates the iOS app in the same PR. If that is not practical, say so in the PR description and file a follow-up issue that names the iOS files to change.
+- No CI job builds or tests `ios/`, and the TypeScript types do not reach it: a renamed or reshaped field fails only at runtime on the phone. Before changing a route's input or output, search `ios/Xum` for the procedure name and its fields.
+- Validate iOS changes with `xcodebuild test -project ios/Xum.xcodeproj -scheme Xum -destination "platform=iOS Simulator,name=<simulator>"`.
+
 ## Command Palette & UI Access
 
 - Palette shortcuts are `OPEN_COMMAND_PALETTE` and `OPEN_COMMAND_PALETTE_ACTIONS` (opens in `>` command mode) in `src/browser/utils/ui/keybinds.ts`.
