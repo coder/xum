@@ -15741,6 +15741,9 @@ export class TaskService implements AgentTaskIntegration {
         title,
         reportMarkdown: report.reportMarkdown,
         status: "in_progress",
+        // An update from a turn the child's own monitor started after its final report is late
+        // too, like that turn's completed report.
+        ...(activeExecution?.lateAfter != null ? { lateAfter: activeExecution.lateAfter } : {}),
         ...(childEntry.workspace.taskModelString != null
           ? { model: childEntry.workspace.taskModelString }
           : {}),

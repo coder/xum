@@ -14,13 +14,14 @@ export function formatSubagentStructuredOutput(report: SubagentReportEnvelope): 
   return JSON.stringify(report.structuredOutput, null, 2);
 }
 
-type SubagentReportDisplayStatus = "in_progress" | "late" | "completed";
+type SubagentReportDisplayStatus = "in_progress" | "late_in_progress" | "late" | "completed";
 
 const REPORT_STATUS_DISPLAY: Record<
   SubagentReportDisplayStatus,
   { label: string; Icon: LucideIcon; className: string }
 > = {
   in_progress: { label: "In progress", Icon: Radio, className: "text-backgrounded" },
+  late_in_progress: { label: "Late update", Icon: Radio, className: "text-backgrounded" },
   late: { label: "Late", Icon: CircleCheck, className: "text-success-text" },
   completed: { label: "Completed", Icon: CircleCheck, className: "text-success-text" },
 };
@@ -28,8 +29,9 @@ const REPORT_STATUS_DISPLAY: Record<
 // A late report (the child's own monitor woke it after its final report) must not read as the
 // reply the parent was waiting for.
 function subagentReportDisplayStatus(report: SubagentReportEnvelope): SubagentReportDisplayStatus {
-  if (report.status === "in_progress") return "in_progress";
-  return report.lateAfter != null ? "late" : "completed";
+  const late = report.lateAfter != null;
+  if (report.status === "in_progress") return late ? "late_in_progress" : "in_progress";
+  return late ? "late" : "completed";
 }
 
 interface SubagentReportMessageContentProps {

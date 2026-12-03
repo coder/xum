@@ -492,6 +492,36 @@ The responsive presentation is ready.
     expect(queryByText(/Late report:/)).toBeNull();
   });
 
+  test("labels a late progress update apart from an ordinary one", () => {
+    const update = (lateAfter?: string) =>
+      createReportMessage(
+        formatSubagentReportEnvelope({
+          taskId: "task-late",
+          agentType: "explore",
+          status: "in_progress",
+          title: "Deploy log matched",
+          reportMarkdown: "Build 42 is running.",
+          ...(lateAfter != null ? { lateAfter } : {}),
+        })
+      );
+    const late = render(
+      <TooltipProvider>
+        <MessageRenderer message={update("2026-12-03T11:19:26.677Z")} />
+      </TooltipProvider>
+    );
+    expect(late.getByText("Late update")).toBeDefined();
+    expect(late.queryByText("In progress")).toBeNull();
+    late.unmount();
+
+    const ordinary = render(
+      <TooltipProvider>
+        <MessageRenderer message={update()} />
+      </TooltipProvider>
+    );
+    expect(ordinary.getByText("In progress")).toBeDefined();
+    expect(ordinary.queryByText("Late update")).toBeNull();
+  });
+
   test("keeps malformed and user-authored lookalikes on the ordinary message path", () => {
     const malformed = createReportMessage(`<mux_subagent_report>
 <task_id>task-malformed</task_id>
