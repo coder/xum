@@ -33,11 +33,11 @@ function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagent
 }
 
 /** The legacy-map copy of a profile: older builds read only these fields from that map. */
-function legacyProfileOf(profile: AgentAiSubagentProfile): AgentAiSubagentProfile {
+function legacyProfileOf(profile: AgentAiSubagentProfile | undefined): AgentAiSubagentProfile {
   return {
-    modelString: profile.modelString,
-    thinkingLevel: profile.thinkingLevel,
-    reasoningMode: profile.reasoningMode,
+    modelString: profile?.modelString,
+    thinkingLevel: profile?.thinkingLevel,
+    reasoningMode: profile?.reasoningMode,
   };
 }
 
@@ -209,8 +209,8 @@ export function deriveLegacySubagentAiDefaultsProjection(
       continue;
     }
     if (agentId === "exec") {
-      const legacyExec = entry.subagent ? legacyProfileOf(entry.subagent) : undefined;
-      if (legacyExec && !isEmptyProfile(legacyExec)) {
+      const legacyExec = legacyProfileOf(entry.subagent);
+      if (!isEmptyProfile(legacyExec)) {
         projection.exec = legacyExec;
       }
       continue;
