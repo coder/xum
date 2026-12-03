@@ -3,14 +3,24 @@
  *
  * An authorization server that advertises `client_id_metadata_document_supported` accepts
  * a document's URL as `client_id` and fetches the document instead of asking Xum to
- * register a client (DCR). Some servers support only CIMD. The docs site serves the shared
- * copy at docs/oauth/client-metadata.json, which must equal XUM_MCP_OAUTH_CLIENT_METADATA.
+ * register a client (DCR). Some servers support only CIMD. The docs site serves the documents
+ * in XUM_HOSTED_CLIENT_METADATA_DOCUMENTS under docs/oauth/, each equal to its constant here.
  * A remote Xum server serves its own document (clientDocumentCandidate).
  *
  * The URL is the docs site's final host: mux.coder.com and xum.coder.com redirect to it,
  * and an authorization server refuses a document behind a redirect.
  */
 export const XUM_MCP_OAUTH_CLIENT_ID = "https://xum.cdr.dev/oauth/client-metadata.json";
+
+/**
+ * Xum's OAuth redirect relay page (docs/oauth/relay.mdx, #8220), the only redirect URI of the
+ * relay client's document. It sends the browser on to the remote Xum server that its state
+ * names (relayState), once the user confirms that server's origin.
+ */
+export const XUM_MCP_OAUTH_RELAY_URL = "https://xum.cdr.dev/oauth/relay";
+
+/** The client ID of a sign-in through the relay page (XUM_MCP_OAUTH_RELAY_CLIENT_METADATA). */
+export const XUM_MCP_OAUTH_RELAY_CLIENT_ID = "https://xum.cdr.dev/oauth/relay-client-metadata.json";
 
 /** The server-mode sign-in's callback route on a Xum server (src/node/orpc/server.ts). */
 export const MCP_OAUTH_SERVER_CALLBACK_PATH = "/auth/mcp-oauth/callback";
@@ -19,10 +29,14 @@ export const MCP_OAUTH_SERVER_CALLBACK_PATH = "/auth/mcp-oauth/callback";
 export const SELF_HOSTED_CLIENT_METADATA_PATH = "/oauth/client-metadata.json";
 
 /** A client ID metadata document: `clientId` is the URL that serves it. */
-export function clientMetadataDocument(clientId: string, redirectUris: readonly string[]) {
+export function clientMetadataDocument(
+  clientId: string,
+  clientName: string,
+  redirectUris: readonly string[]
+) {
   return {
     client_id: clientId,
-    client_name: "Xum",
+    client_name: clientName,
     client_uri: new URL(clientId).origin,
     redirect_uris: [...redirectUris],
     grant_types: ["authorization_code", "refresh_token"],
@@ -36,14 +50,52 @@ export type ClientMetadataDocument = ReturnType<typeof clientMetadataDocument>;
 
 export const XUM_MCP_OAUTH_CLIENT_METADATA: ClientMetadataDocument = clientMetadataDocument(
   XUM_MCP_OAUTH_CLIENT_ID,
+  "Xum",
   // The desktop loopback listener's /callback, and the server-mode callback route on a
   // local (loopback) origin. A loopback redirect may use any port (redirectUriMatches).
+  // Loopback only: a code for this client lands on the machine that asked for it, so a consent
+  // given to this client is no use to anyone else (see XUM_MCP_OAUTH_RELAY_CLIENT_METADATA).
   [
     "http://127.0.0.1/callback",
     "http://127.0.0.1/auth/mcp-oauth/callback",
     "http://localhost/auth/mcp-oauth/callback",
   ]
 );
+
+/**
+ * The client of a sign-in through the relay page, apart from the desktop client: anyone can
+ * start a sign-in whose state names their own origin, and the relay then sends the code there
+ * once the user continues. A separate client ID keeps the consent a user gave the desktop
+ * client (which an authorization server may not ask for again) from covering such a sign-in,
+ * and its name tells the two apart on a consent page.
+ */
+export const XUM_MCP_OAUTH_RELAY_CLIENT_METADATA: ClientMetadataDocument = clientMetadataDocument(
+  XUM_MCP_OAUTH_RELAY_CLIENT_ID,
+  "Xum (remote server)",
+  [XUM_MCP_OAUTH_RELAY_URL]
+);
+
+/** The documents the docs site serves, each at its client ID (docs/<client ID path>). */
+export const XUM_HOSTED_CLIENT_METADATA_DOCUMENTS: readonly ClientMetadataDocument[] = [
+  XUM_MCP_OAUTH_CLIENT_METADATA,
+  XUM_MCP_OAUTH_RELAY_CLIENT_METADATA,
+];
+
+/**
+ * The state of a sign-in through the relay page: the flow ID, a ".", and the Xum server's origin
+ * in base64url. The relay page reads the origin back (relayTarget in docs/snippets/oauth-relay.jsx).
+ * Flow IDs never contain "." (crypto.randomUUID, or CALLER_FLOW_ID_PATTERN in mcpOauthService.ts).
+ * The origin is ASCII: a URL origin serializes a hostname in punycode.
+ */
+export function relayState(flowId: string, origin: string): string {
+  const encoded = btoa(origin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  return `${flowId}.${encoded}`;
+}
+
+/** The flow ID a callback's state names: the part before a relay state's ".", else all of it. */
+export function flowIdOfState(state: string): string {
+  return state.split(".", 1)[0];
+}
 
 const LOOPBACK_HOSTNAMES = ["127.0.0.1", "[::1]", "localhost"];
 const LOOPBACK_ORIGINS = LOOPBACK_HOSTNAMES.map((hostname) => `http://${hostname}`);
@@ -114,6 +166,6 @@ export function selfHostedClientMetadataDocument(
   const redirectUri = `${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}`;
   const candidate = clientDocumentCandidate(redirectUri);
   return candidate?.kind === "self-hosted"
-    ? clientMetadataDocument(candidate.url, [redirectUri])
+    ? clientMetadataDocument(candidate.url, "Xum", [redirectUri])
     : undefined;
 }
