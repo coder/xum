@@ -1260,6 +1260,8 @@ export type RemovedProcess = z.infer<typeof RemovedProcessSchema>;
 /** What a sub-agent removal did to the processes the sub-agent left running. */
 const RemovedProcessesResultFields = {
   processes: z.array(RemovedProcessSchema).optional(),
+  /** How many more it signalled than `processes` lists (TASK_REMOVE_MAX_LISTED_PROCESSES). */
+  processesOmitted: z.number().int().optional(),
   /** No /proc on the host, or the sweep did not finish: unlisted processes may still run. */
   processCheck: z.literal("unavailable").optional(),
 };

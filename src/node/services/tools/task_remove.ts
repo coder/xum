@@ -63,6 +63,7 @@ export const createTaskRemoveTool: ToolFactory = (config: ToolConfiguration) => 
               paths: data.paths,
               // What removal did to the processes the child left running, when it found any.
               processes: data.processes,
+              processesOmitted: data.processesOmitted,
               processCheck: data.processCheck,
             });
             break;

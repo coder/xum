@@ -6,6 +6,7 @@ import * as path from "path";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { WorkspaceRemoveWarning } from "@/common/types/workspace";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import type { WorkspaceProcessSweep } from "@/node/runtime/workspaceProcessSweep";
 import { HistoryService } from "@/node/services/historyService";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
@@ -177,8 +178,9 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     await saveWorkspaces(config, projectPath, rows, testTaskSettings());
     const trace: string[] = [];
     const flags = { streaming: false, bash: false, holdRefused: false, externalApp: false };
-    let removal: () => Promise<Result<void> & { warnings?: WorkspaceRemoveWarning[] }> = () =>
-      Promise.resolve(Ok(undefined));
+    let removal: () => Promise<
+      Result<void> & { warnings?: WorkspaceRemoveWarning[]; processSweep?: WorkspaceProcessSweep }
+    > = () => Promise.resolve(Ok(undefined));
     const remove = mock((..._args: unknown[]) => {
       trace.push("remove");
       return removal();
@@ -547,6 +549,22 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
     // The tree lock and the patch lock are free again: the retry runs to the end.
     f.setRemoval(() => Promise.resolve(Ok(undefined)));
     expect(await removeAsModel()).toEqual(Ok({ status: "removed", ...target }));
+  });
+
+  test("the user's removal warns once about the leftover processes it signalled without listing", async () => {
+    const f = await setup();
+    const removeForUser = () =>
+      f.taskService.removeSubagentForUser("child", { summary: null, paths: [] });
+
+    f.setRemoval(() => Promise.resolve({ ...Ok(undefined), processSweep: { processes: [] } }));
+    expect(await removeForUser()).toEqual(Ok({}));
+
+    f.setRemoval(() =>
+      Promise.resolve({ ...Ok(undefined), processSweep: { processes: [], processesOmitted: 3 } })
+    );
+    const removed = await removeForUser();
+    if (!removed.success) throw new Error(removed.error);
+    expect(removed.data.warnings?.map((warning) => warning.kind)).toEqual(["leftover"]);
   });
 
   // The structural mutation gate and the config edits run inside the real WorkspaceService removal.

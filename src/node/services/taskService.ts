@@ -571,21 +571,24 @@ function reportInactiveTaskRemoval(
 /** The removed result's fields for what the sweep found; none when it found nothing. */
 function processSweepFields(
   sweep: WorkspaceProcessSweep | undefined
-): Pick<WorkspaceLifecycleResult, "processes" | "processCheck"> {
+): Pick<WorkspaceLifecycleResult, "processes" | "processesOmitted" | "processCheck"> {
   if (sweep == null) return {};
   return {
     ...(sweep.processes.length > 0 ? { processes: sweep.processes } : {}),
+    ...(sweep.processesOmitted != null ? { processesOmitted: sweep.processesOmitted } : {}),
     ...(sweep.processCheck != null ? { processCheck: sweep.processCheck } : {}),
   };
 }
 
 /**
  * The user's removal reports the processes the sub-agent left running as warnings: one per
- * process still running (the user must stop it), one line for all that removal stopped.
+ * process still running (the user must stop it), one line for all that removal stopped, and one
+ * for those it signalled without listing.
  */
 function leftoverProcessWarnings(
-  processes: readonly RemovedProcess[] = []
+  sweep: Pick<WorkspaceLifecycleResult, "processes" | "processesOmitted">
 ): WorkspaceRemoveWarning[] {
+  const processes = sweep.processes ?? [];
   const describe = (process: RemovedProcess) => `${process.pid} (${process.name})`;
   const stopped = processes.filter((process) => process.outcome === "stopped");
   return [
@@ -602,6 +605,14 @@ function leftoverProcessWarnings(
           {
             kind: "leftover" as const,
             description: `Stopped ${stopped.length} process(es) this sub-agent left running: ${stopped.map(describe).join(", ")}.`,
+          },
+        ]
+      : []),
+    ...(sweep.processesOmitted != null
+      ? [
+          {
+            kind: "leftover" as const,
+            description: `Sent a stop signal to ${sweep.processesOmitted} more process(es) this sub-agent left running; they are not listed.`,
           },
         ]
       : []),
@@ -17383,7 +17394,7 @@ export class TaskService implements AgentTaskIntegration {
     switch (result.data.status) {
       case "removed":
       case "already_removed":
-        warnings.push(...leftoverProcessWarnings(result.data.processes));
+        warnings.push(...leftoverProcessWarnings(result.data));
         return Ok(warnings.length > 0 ? { warnings } : {});
       case "active":
         return Err("Stop the sub-agent before removing it.");

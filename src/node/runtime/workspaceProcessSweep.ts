@@ -1,3 +1,4 @@
+import { TASK_REMOVE_MAX_LISTED_PROCESSES } from "@/common/constants/toolLimits";
 import type { RemovedProcess } from "@/common/utils/tools/toolDefinitions";
 import { shellQuote } from "@/common/utils/shell";
 import { log } from "@/node/services/log";
@@ -16,18 +17,28 @@ import type { Runtime } from "./Runtime";
  */
 export interface WorkspaceProcessSweep {
   processes: RemovedProcess[];
+  /** How many more processes the sweep signalled but left out of `processes`. */
+  processesOmitted?: number;
   /** "unavailable": no /proc, or the sweep did not finish, so unlisted processes may still run. */
   processCheck?: "unavailable";
 }
 
 const NO_PROC_LINE = "NOPROC";
 const DONE_LINE = "DONE";
+const OMITTED_LINE = "O";
 const SWEEP_TIMEOUT_SECS = 20;
+/**
+ * A backstop: the listed-process cap already bounds the output to a few KiB. An output cut here
+ * loses its DONE line, so it reads "unavailable".
+ */
+const SWEEP_MAX_OUTPUT_BYTES = 64 * 1024;
 
 /**
  * Bash that SIGTERMs every process whose environment holds the exact entry
  * `XUM_WORKSPACE_ID=<id>`, SIGKILLs the ones left after 1 s, and prints one line per process:
  * `P <pid> <pgid> <name>` when found, then `S <pid>` (stopped) or `R <pid>` (still running).
+ * It signals every match but lists only the first `maxListed`, then prints `O <count>` for the
+ * rest.
  *
  * `<name>` is /proc/<pid>/comm (the executable's name, which the kernel caps at 15 bytes), never
  * the command line: argv can hold the project's secrets (`server --token "$TOKEN"`), and the
@@ -40,7 +51,10 @@ const SWEEP_TIMEOUT_SECS = 20;
  * the marker again right before each signal and each verdict, so a recycled pid or a zombie
  * (whose environ is empty) reads as stopped.
  */
-export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
+export function buildWorkspaceProcessSweepScript(
+  workspaceId: string,
+  maxListed = TASK_REMOVE_MAX_LISTED_PROCESSES
+): string {
   const marker = shellQuote(`XUM_WORKSPACE_ID=${workspaceId}`);
   return [
     `m=${marker}`,
@@ -50,7 +64,7 @@ export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
     // The script and its ancestors.
     'own=" "; p=$$; n=0',
     'while [ -n "$p" ] && [ "$p" != 0 ] && [ $n -lt 256 ]; do own="$own$p "; ppid_of "$p"; p=$PP; n=$((n + 1)); done',
-    "found=",
+    "found=; listed=; nlisted=0; omitted=0",
     // One grep reads every environ (a substring prefilter); `marked` then checks the exact entry.
     'for f in $(grep -lF -- "$m" /proc/[0-9]*/environ 2>/dev/null); do',
     "  c=${f#/proc/}; c=${c%/environ}",
@@ -58,10 +72,12 @@ export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
     '  marked "$c" || continue',
     '  s=; read -r s < "/proc/$c/stat" 2>/dev/null || continue',
     "  s=${s##*) }; set -- $s",
+    '  found="$found $c"',
+    `  if [ $nlisted -ge ${maxListed} ]; then omitted=$((omitted + 1)); continue; fi`,
     // `read` is a builtin and stops at the newline the kernel appends.
     '  nm=; read -r nm < "/proc/$c/comm" 2>/dev/null',
     '  printf \'P\\t%s\\t%s\\t%s\\n\' "$c" "$3" "$nm"',
-    '  found="$found $c"',
+    '  listed="$listed $c"; nlisted=$((nlisted + 1))',
     "done",
     'alive() { a=; for c in $found; do kill -0 "$c" 2>/dev/null && marked "$c" && a="$a $c"; done; }',
     'if [ -n "$found" ]; then',
@@ -69,27 +85,40 @@ export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
     // Up to 1 s for SIGTERM; `sleep 0.1` falls back to whole seconds where sleep takes no fractions.
     '  n=0; alive; while [ -n "$a" ] && [ $n -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; alive; n=$((n + 1)); done',
     '  if [ -n "$a" ]; then for c in $a; do marked "$c" && kill -KILL "$c" 2>/dev/null; done; sleep 0.2 2>/dev/null || sleep 1; fi',
-    '  for c in $found; do if kill -0 "$c" 2>/dev/null && marked "$c"; then printf \'R\\t%s\\n\' "$c"; else printf \'S\\t%s\\n\' "$c"; fi; done',
+    '  for c in $listed; do if kill -0 "$c" 2>/dev/null && marked "$c"; then printf \'R\\t%s\\n\' "$c"; else printf \'S\\t%s\\n\' "$c"; fi; done',
     "fi",
+    `if [ $omitted -gt 0 ]; then printf '${OMITTED_LINE}\\t%s\\n' "$omitted"; fi`,
     `echo ${DONE_LINE}`,
   ].join("\n");
 }
 
-/** A `P` (found) or `S` (stopped) line of the script's output. */
+/** A `P` (found), `S` (stopped) or `O` (omitted) line of the script's output. */
 type SweepLine =
   | { kind: "found"; pid: number; processGroup: number; name: string }
-  | { kind: "stopped"; pid: number };
+  | { kind: "stopped"; pid: number }
+  | { kind: "omitted"; count: number };
 
 /** One line of the script's output; undefined for any other line (`R`, `DONE`, noise). */
 function parseSweepLine(line: string): SweepLine | undefined {
-  const [kind, pidText, processGroupText, ...name] = line.split("\t");
-  const pid = Number(pidText);
-  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
-  if (kind === "P") {
-    const processGroup = Number(processGroupText);
-    return { kind: "found", pid, processGroup, name: name.join(" ").trim() };
+  const [kind, valueText, processGroupText, ...name] = line.split("\t");
+  // The pid, or on an `O` line the count.
+  const value = Number(valueText);
+  if (!Number.isSafeInteger(value) || value <= 0) return undefined;
+  switch (kind) {
+    case "P":
+      return {
+        kind: "found",
+        pid: value,
+        processGroup: Number(processGroupText),
+        name: name.join(" ").trim(),
+      };
+    case "S":
+      return { kind: "stopped", pid: value };
+    case OMITTED_LINE:
+      return { kind: "omitted", count: value };
+    default:
+      return undefined;
   }
-  return kind === "S" ? { kind: "stopped", pid } : undefined;
 }
 
 function removedProcess(
@@ -122,7 +151,12 @@ export function parseWorkspaceProcessSweep(
   const processes = parsed
     .filter((line) => line.kind === "found")
     .map((line) => removedProcess(line, taskIdByProcessGroup, stopped));
-  return lines.includes(DONE_LINE) ? { processes } : { processes, processCheck: "unavailable" };
+  const omitted = parsed.find((line) => line.kind === "omitted");
+  return {
+    processes,
+    ...(omitted != null ? { processesOmitted: omitted.count } : {}),
+    ...(lines.includes(DONE_LINE) ? {} : { processCheck: "unavailable" }),
+  };
 }
 
 /**
@@ -139,6 +173,7 @@ export async function sweepWorkspaceProcesses(
     const result = await execBuffered(getRuntime(), script, {
       cwd: "/tmp",
       timeout: SWEEP_TIMEOUT_SECS,
+      maxOutputBytes: SWEEP_MAX_OUTPUT_BYTES,
       // A fixed Xum script that runs no agent code, and its kill must reach sandboxed processes.
       sandbox: "internal",
     });

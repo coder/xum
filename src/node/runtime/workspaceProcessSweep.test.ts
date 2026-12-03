@@ -68,6 +68,27 @@ describe.skipIf(process.platform !== "linux")("the workspace process sweep scrip
       await fsPromises.rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("stops every match but lists only the first ones, and counts the rest", async () => {
+    const workspaceId = `sweep${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const leftovers = [sleepWithWorkspaceId(workspaceId), sleepWithWorkspaceId(workspaceId)];
+    const dir = await fsPromises.mkdtemp(`${os.tmpdir()}/sweep-`);
+    try {
+      const result = await execBuffered(
+        new LocalRuntime(dir),
+        `bash -c ${shellQuote(buildWorkspaceProcessSweepScript(workspaceId, 1))}`,
+        { cwd: dir, timeout: 30 }
+      );
+
+      const sweep = parseWorkspaceProcessSweep(result.stdout, new Map());
+      expect(sweep.processes).toHaveLength(1);
+      expect(sweep.processesOmitted).toBe(1);
+      expect(sweep.processCheck).toBeUndefined();
+      for (const leftover of leftovers) expect(await leftover.exited).not.toBe(0);
+    } finally {
+      await fsPromises.rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe("parseWorkspaceProcessSweep", () => {
@@ -81,6 +102,15 @@ describe("parseWorkspaceProcessSweep", () => {
         { pid: 52, name: "sleep", outcome: "still_running" },
       ],
       processCheck: "unavailable",
+    });
+  });
+
+  test("reports how many processes the script left out of its list", () => {
+    const output = ["P\t41\t40\tnode", "S\t41", "O\t7", "DONE"].join("\n");
+
+    expect(parseWorkspaceProcessSweep(output, new Map())).toEqual({
+      processes: [{ pid: 41, name: "node", outcome: "stopped" }],
+      processesOmitted: 7,
     });
   });
 
