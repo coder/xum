@@ -37,6 +37,8 @@ const SWEEP_MAX_OUTPUT_BYTES = 64 * 1024;
  * Bash that SIGTERMs every process whose environment holds the exact entry
  * `XUM_WORKSPACE_ID=<id>`, SIGKILLs the ones left after 1 s, and prints one line per process:
  * `P <pid> <pgid> <name>` when found, then `S <pid>` (stopped) or `R <pid>` (still running).
+ * It scans again before the SIGKILL, so a process born after the first scan (a child that a
+ * SIGTERM handler started) is stopped and listed too.
  * It signals every match but lists only the first `maxListed`, then prints `O <count>` for the
  * rest.
  *
@@ -65,10 +67,11 @@ export function buildWorkspaceProcessSweepScript(
     'own=" "; p=$$; n=0',
     'while [ -n "$p" ] && [ "$p" != 0 ] && [ $n -lt 256 ]; do own="$own$p "; ppid_of "$p"; p=$PP; n=$((n + 1)); done',
     "found=; listed=; nlisted=0; omitted=0",
-    // One grep reads every environ (a substring prefilter); `marked` then checks the exact entry.
-    'for f in $(grep -lF -- "$m" /proc/[0-9]*/environ 2>/dev/null); do',
+    // Adds the matches not yet in $found. One grep reads every environ (a substring prefilter);
+    // `marked` then checks the exact entry.
+    'scan() { for f in $(grep -lF -- "$m" /proc/[0-9]*/environ 2>/dev/null); do',
     "  c=${f#/proc/}; c=${c%/environ}",
-    '  case "$own" in *" $c "*) continue ;; esac',
+    '  case "$own$found " in *" $c "*) continue ;; esac',
     '  marked "$c" || continue',
     '  s=; read -r s < "/proc/$c/stat" 2>/dev/null || continue',
     "  s=${s##*) }; set -- $s",
@@ -78,12 +81,16 @@ export function buildWorkspaceProcessSweepScript(
     '  nm=; read -r nm < "/proc/$c/comm" 2>/dev/null',
     '  printf \'P\\t%s\\t%s\\t%s\\n\' "$c" "$3" "$nm"',
     '  listed="$listed $c"; nlisted=$((nlisted + 1))',
-    "done",
+    "done; }",
+    "scan",
     'alive() { a=; for c in $found; do kill -0 "$c" 2>/dev/null && marked "$c" && a="$a $c"; done; }',
     'if [ -n "$found" ]; then',
     '  for c in $found; do marked "$c" && kill -TERM "$c" 2>/dev/null; done',
     // Up to 1 s for SIGTERM; `sleep 0.1` falls back to whole seconds where sleep takes no fractions.
     '  n=0; alive; while [ -n "$a" ] && [ $n -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; alive; n=$((n + 1)); done',
+    // A process can start a child from its SIGTERM handler (a daemon restarting its worker), so
+    // scan again: that child gets SIGKILL with the ones left.
+    "  scan; alive",
     '  if [ -n "$a" ]; then for c in $a; do marked "$c" && kill -KILL "$c" 2>/dev/null; done; sleep 0.2 2>/dev/null || sleep 1; fi',
     '  for c in $listed; do if kill -0 "$c" 2>/dev/null && marked "$c"; then printf \'R\\t%s\\n\' "$c"; else printf \'S\\t%s\\n\' "$c"; fi; done',
     "fi",

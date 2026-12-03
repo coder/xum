@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 
@@ -89,7 +90,64 @@ describe.skipIf(process.platform !== "linux")("the workspace process sweep scrip
       await fsPromises.rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("stops a child that a process starts from its SIGTERM handler", async () => {
+    const workspaceId = `sweep${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const dir = await fsPromises.mkdtemp(`${os.tmpdir()}/sweep-`);
+    const childPidFile = `${dir}/child.pid`;
+    let childPid: number | undefined;
+    try {
+      // A daemon that restarts its worker on SIGTERM: the worker is born after the first scan.
+      // `read -t` on a FIFO it holds open waits without starting a process of its own.
+      const daemon = Bun.spawn(
+        [
+          "bash",
+          "-c",
+          `mkfifo ${shellQuote(`${dir}/fifo`)}; exec 3<>${shellQuote(`${dir}/fifo`)}; ` +
+            `trap 'sleep 300 & echo $! > ${shellQuote(childPidFile)}; exit 0' TERM; ` +
+            "echo ready; while :; do read -r -t 0.2 -u 3; done",
+        ],
+        {
+          env: { ...process.env, XUM_WORKSPACE_ID: workspaceId },
+          stdio: ["ignore", "pipe", "ignore"],
+        }
+      );
+      started.push(daemon);
+      const reader = daemon.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+      reader.releaseLock();
+
+      const result = await execBuffered(
+        new LocalRuntime(dir),
+        `bash -c ${shellQuote(buildWorkspaceProcessSweepScript(workspaceId))}`,
+        { cwd: dir, timeout: 30 }
+      );
+      childPid = Number((await fsPromises.readFile(childPidFile, "utf8")).trim());
+
+      expect(parseWorkspaceProcessSweep(result.stdout, new Map())).toEqual({
+        processes: [
+          { pid: daemon.pid, name: "bash", outcome: "stopped" },
+          { pid: childPid, name: "sleep", outcome: "stopped" },
+        ],
+      });
+      // The child is not this process's own, so a zombie of it is not ours to reap.
+      expect(isRunning(childPid)).toBe(false);
+    } finally {
+      if (childPid != null && isAlive(childPid)) process.kill(childPid, "SIGKILL");
+      await fsPromises.rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
+
+/** Alive and not a zombie. */
+function isRunning(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+  } catch {
+    return false;
+  }
+}
 
 describe("parseWorkspaceProcessSweep", () => {
   test("names a process's task by its group, and a missing verdict as still running", () => {
