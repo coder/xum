@@ -35,7 +35,7 @@ final class MCPSettingsModel {
         if s.experiment(Experiment.claudeDesign) {
             designStatus = try? await s.perform(MCPCalls.designStatus)
         }
-        for server in servers where server.isRemote && server.editable {
+        for server in servers where server.isRemote && !server.managed {
             if let st = try? await s.perform(MCPCalls.authStatus(url: server.target, name: server.name)) {
                 oauth[server.name] = st["isLoggedIn"]?.bool == true
             }
@@ -208,7 +208,7 @@ struct MCPServerDetailView: View {
         if case .ok(let tools, _) = mcp.tests[name], !tools.isEmpty {
             toolsSection(server, tools)
         }
-        if server.isRemote, server.editable, let loggedIn = mcp.oauth[name] {
+        if server.isRemote, !server.managed, let loggedIn = mcp.oauth[name] {
             Section {
                 LabeledContent("OAuth", value: loggedIn ? "Logged in" : "Not logged in").surfaceListRow()
                 oauthLoginButton(server, relogin: loggedIn)
