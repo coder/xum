@@ -3282,7 +3282,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "Subagents resolve their settings when spawned and again whenever an agent reawakens them (for example with `task_send_message` after the subagent reported), so a Settings change applies from the next reawakened turn. A subagent keeps its model until its current work ends.",
       "",
-      "- **Pins:** values passed to `task` (`model`, `thinking`, `speed`), and choices you pick in the subagent's chat and then send, stay pinned until a plan subagent hands off to Exec. `speed` is `standard`, `fast` or `ultrafast`. A `model` slug ending in `-fast` (such as `claude-opus-5-5-xhigh-fast`) asks for Fast mode too, and an explicit `speed` wins over it.",
+      "- **Pins:** values passed to `task` (`model`, `thinking`, `speed`), and choices you pick in the subagent's chat and then send, stay pinned until a plan subagent hands off to Exec. `speed` is `standard` or `fast`; Ultrafast is set only by you, in Settings or the subagent's chat. A `model` slug ending in `-fast` (such as `claude-opus-5-5-xhigh-fast`) asks for Fast mode too, and an explicit `speed` wins over it.",
       "- **Precedence for unpinned fields:** **Delegated** overrides outrank both the parent chat's Exec selection and the base defaults; an Exec subagent prefers the parent chat's Exec selection over the base Exec default. A field that no setting configures keeps its current value.",
       "- **Definition defaults are best effort at reawakening:** if the agent definition can't be read, the other settings still apply.",
       "",

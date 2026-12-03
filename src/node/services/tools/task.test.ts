@@ -919,7 +919,7 @@ describe("task tool", () => {
     for (const [speedArgs, serviceTier] of [
       [{ model: "claude-opus-5-5-xhigh-fast" }, "priority"],
       [{ model: "claude-opus-5-5-xhigh-fast", speed: "standard" }, "default"],
-      [{ speed: "ultrafast" }, "ultrafast"],
+      [{ speed: "fast" }, "priority"],
     ] as const) {
       const create = mock((_: { serviceTier?: unknown }) =>
         Ok({ taskId: "child-task", kind: "agent" as const, status: "queued" as const })
@@ -1028,7 +1028,7 @@ describe("task tool", () => {
 
     it("maps a slug to its model, thinking and speed; explicit thinking and speed win", () => {
       const cases: Array<
-        [{ model?: string; thinking?: string; speed?: "standard" | "fast" | "ultrafast" }, object]
+        [{ model?: string; thinking?: string; speed?: "standard" | "fast" }, object]
       > = [
         [
           { model: "claude-opus-5-5-xhigh" },
@@ -1060,8 +1060,8 @@ describe("task tool", () => {
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "default" },
         ],
         [
-          { model: "claude-opus-5-5-fast", speed: "ultrafast" },
-          { modelString: KNOWN_MODELS.OPUS.id, serviceTier: "ultrafast" },
+          { model: "claude-opus-5-5-fast", speed: "standard" },
+          { modelString: KNOWN_MODELS.OPUS.id, serviceTier: "default" },
         ],
         [{ speed: "fast" }, { serviceTier: "priority" }],
       ];

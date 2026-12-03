@@ -934,6 +934,37 @@ describe("TasksSection Exec subagent defaults", () => {
     expect(within(plan).getByRole("listbox", { name: "Reasoning effort" })).toBeTruthy();
     expect(plan.querySelector('[data-component="FastModeToggle"]')).toBeNull();
   });
+
+  test("a sub-agent card shows the speed its base gives it; off under a Fast base saves Standard", async () => {
+    providersConfigSpy = spyOn(getProvidersConfigStore(), "getConfig").mockReturnValue({
+      anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
+    });
+    const view = renderTasksSection({
+      agentAiDefaults: {
+        // Explore's declared base is Exec, so a delegated Exec Fast default reaches it.
+        exec: { subagent: { serviceTier: "priority" } },
+        explore: { modelString: FAST_CAPABLE_MODEL },
+      },
+    });
+    await view.findByText("Explore");
+    const explore = getAgentCardByName(view, "Explore");
+    expect(readFastToggle(explore)).toBe("true");
+
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+        serviceTier: "default",
+      })
+    );
+    expect(readFastToggle(explore)).toBe("false");
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+      })
+    );
+  });
 });
 
 describe("TasksSection Auto routing defaults", () => {

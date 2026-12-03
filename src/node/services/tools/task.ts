@@ -164,7 +164,6 @@ const EFFORT_SLUG_PATTERN = new RegExp(`^(.+?)(?:-(${THINKING_LEVELS.join("|")})
 const TASK_SPEED_SERVICE_TIERS: Record<TaskToolSpeed, ServiceTier> = {
   standard: "default",
   fast: "priority",
-  ultrafast: "ultrafast",
 };
 
 /**

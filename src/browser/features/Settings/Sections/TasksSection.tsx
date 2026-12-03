@@ -424,27 +424,55 @@ interface AiDefaultsControlsProps {
 interface SubagentSpeedControlProps {
   /** The card's own Settings value; undefined inherits. */
   value: ServiceTier | undefined;
+  /** The speed a declared base's Settings give this agent when it sets none. */
+  inheritedValue?: ServiceTier;
   onChange: (tier: ServiceTier) => void;
 }
 
 /**
- * Stores a sub-agent card's Fast toggle. Off ("default") deletes the field: an unset speed
- * inherits (the calling chat's, then the provider default), and the map stays sparse.
+ * Stores a sub-agent card's Fast toggle. A pick equal to what the card inherits (a base's
+ * speed, else Standard) deletes the field so the map stays sparse; any other pick is stored,
+ * so turning Fast off under a Fast base saves Standard.
  */
-function applySubagentSpeed(target: { serviceTier?: ServiceTier }, tier: ServiceTier): void {
-  if (tier === "default") {
+function applySubagentSpeed(
+  target: { serviceTier?: ServiceTier },
+  tier: ServiceTier,
+  inherited: ServiceTier | undefined
+): void {
+  if (tier === (inherited ?? "default")) {
     delete target.serviceTier;
   } else {
     target.serviceTier = tier;
   }
 }
 
+/**
+ * The delegated speed an agent inherits from its declared bases' Settings, as the resolver
+ * ranks them for a sub-agent run: each base's delegated profile, then its entry. The implicit
+ * Exec fallback contributes no speed (it is reasoning-only in resolveAgentAiSettings).
+ */
+function inheritedSubagentSpeed(
+  agentId: string,
+  bases: ReadonlyMap<string, string | undefined>,
+  agentAiDefaults: AgentAiDefaults
+): ServiceTier | undefined {
+  const visited = new Set<string>([agentId]);
+  for (let base = bases.get(agentId); base != null && !visited.has(base); base = bases.get(base)) {
+    visited.add(base);
+    const entry = agentAiDefaults[base];
+    const tier = entry?.subagent?.serviceTier ?? entry?.serviceTier;
+    if (tier != null) return tier;
+  }
+  return undefined;
+}
+
 /** A card's Fast control over the speed stored on `target` (its entry or delegated profile). */
 function speedControlOf(
   target: { serviceTier?: ServiceTier } | undefined,
-  onChange: (tier: ServiceTier) => void
+  onChange: (tier: ServiceTier) => void,
+  inheritedValue?: ServiceTier
 ): SubagentSpeedControlProps {
-  return { value: target?.serviceTier, onChange };
+  return { value: target?.serviceTier, inheritedValue, onChange };
 }
 
 /**
@@ -455,9 +483,10 @@ function speedControlOf(
 function agentCardSpeedControl(
   agent: AgentDefinitionDescriptor,
   entry: AgentAiDefaultsEntry | undefined,
+  inheritedValue: ServiceTier | undefined,
   onChange: (tier: ServiceTier) => void
 ): SubagentSpeedControlProps | undefined {
-  return isSubagentOnlyAgent(agent) ? speedControlOf(entry, onChange) : undefined;
+  return isSubagentOnlyAgent(agent) ? speedControlOf(entry, onChange, inheritedValue) : undefined;
 }
 
 interface PromptCacheTtlControlProps {
@@ -582,7 +611,7 @@ function ReasoningDefaultsControl(props: AiDefaultsControlsProps & { inheritLabe
           allowFastMode={props.speed != null}
           // The card shows only its own value, never the provider's default speed: unset
           // reads as off, so turning Fast off always returns the card to inherit.
-          serviceTier={props.speed?.value ?? "default"}
+          serviceTier={props.speed?.value ?? props.speed?.inheritedValue ?? "default"}
           onServiceTierChange={props.speed?.onChange}
           variant="box"
           inheritOption={{
@@ -1096,13 +1125,22 @@ export function TasksSection(props: { part: TasksSectionPart }) {
 
   const setSubagentServiceTier = (agentId: string, tier: ServiceTier) => {
     setAgentAiDefaults((prev) =>
-      updateAgentSubagentProfile(prev, agentId, (profile) => applySubagentSpeed(profile, tier))
+      // The calling chat's speed is unknown here, so off always returns this card to inherit.
+      updateAgentSubagentProfile(prev, agentId, (profile) =>
+        applySubagentSpeed(profile, tier, undefined)
+      )
     );
   };
 
   const setAgentServiceTier = (agentId: string, tier: ServiceTier) => {
     setAgentAiDefaults((prev) =>
-      updateAgentDefaultEntry(prev, agentId, (updated) => applySubagentSpeed(updated, tier))
+      updateAgentDefaultEntry(prev, agentId, (updated) =>
+        applySubagentSpeed(
+          updated,
+          tier,
+          inheritedSubagentSpeed(agentId, getAgentAiSettingsBases(listedAgents), prev)
+        )
+      )
     );
   };
 
@@ -1320,7 +1358,16 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           hiddenModelsForSelector={hiddenModelsForSelector}
           {...(agent.uiSelectable ? getAutoRoutingProps(agent.id, entry) : {})}
           cacheTtl={getCacheTtlProps(agent.id, agent)}
-          speed={agentCardSpeedControl(agent, entry, (tier) => setAgentServiceTier(agent.id, tier))}
+          speed={agentCardSpeedControl(
+            agent,
+            entry,
+            inheritedSubagentSpeed(
+              agent.id,
+              getAgentAiSettingsBases(listedAgents),
+              agentAiDefaults
+            ),
+            (tier) => setAgentServiceTier(agent.id, tier)
+          )}
           onModelChange={(value) => setAgentModel(agent.id, value)}
           onThinkingChange={(value) => setAgentThinking(agent.id, value)}
           onReasoningModeChange={(mode) => setAgentReasoningMode(agent.id, mode)}
