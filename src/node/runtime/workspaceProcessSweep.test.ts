@@ -59,7 +59,7 @@ describe.skipIf(process.platform !== "linux")("the workspace process sweep scrip
 
       expect(result.stdout).toContain("parent-alive");
       expect(parseWorkspaceProcessSweep(result.stdout, new Map())).toEqual({
-        processes: [{ pid: leftover.pid, command: "sleep 300", outcome: "stopped" }],
+        processes: [{ pid: leftover.pid, name: "sleep", outcome: "stopped" }],
       });
       expect(isAlive(other.pid)).toBe(true);
       // Exited, not a zombie: `leftover` is this process's child, so wait for its exit.
@@ -72,13 +72,13 @@ describe.skipIf(process.platform !== "linux")("the workspace process sweep scrip
 
 describe("parseWorkspaceProcessSweep", () => {
   test("names a process's task by its group, and a missing verdict as still running", () => {
-    const output = ["P\t41\t40\tnode server.js", "P\t52\t52\tsleep 300", "S\t41"].join("\n");
+    const output = ["P\t41\t40\tnode", "P\t52\t52\tsleep", "S\t41"].join("\n");
 
     // No DONE line: the sweep was cut off, so the check is incomplete.
     expect(parseWorkspaceProcessSweep(output, new Map([[40, "bash:dev"]]))).toEqual({
       processes: [
-        { pid: 41, command: "node server.js", taskId: "bash:dev", outcome: "stopped" },
-        { pid: 52, command: "sleep 300", outcome: "still_running" },
+        { pid: 41, name: "node", taskId: "bash:dev", outcome: "stopped" },
+        { pid: 52, name: "sleep", outcome: "still_running" },
       ],
       processCheck: "unavailable",
     });

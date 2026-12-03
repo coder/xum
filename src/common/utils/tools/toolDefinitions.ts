@@ -1245,8 +1245,11 @@ export const TaskRemoveToolArgsSchema = z
 export const RemovedProcessSchema = z
   .object({
     pid: z.number().int(),
-    /** Its command line, truncated. */
-    command: z.string(),
+    /**
+     * Its process name (/proc/<pid>/comm), never its command line: argv can hold the project's
+     * secrets, and this result goes to the model and to disk.
+     */
+    name: z.string(),
     /** The background task (bash:<id>) whose process group it was in. */
     taskId: z.string().optional(),
     outcome: z.enum(["stopped", "still_running"]),

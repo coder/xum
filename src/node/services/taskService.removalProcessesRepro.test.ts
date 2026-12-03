@@ -222,7 +222,7 @@ describe("task_remove and the processes its sub-agent started", () => {
           workspaceId: s.childId,
           // The daemon is still in the finished task's process group, so the result names it.
           processes: [
-            { pid: daemonPid, command: "sleep 300", taskId: started.taskId, outcome: "stopped" },
+            { pid: daemonPid, name: "sleep", taskId: started.taskId, outcome: "stopped" },
           ],
         },
       ],
@@ -255,7 +255,7 @@ describe("task_remove and the processes its sub-agent started", () => {
             taskId: s.childId,
             workspaceId: s.childId,
             // Xum never tracked this job: no task ID.
-            processes: [{ pid: jobPid, command: "sleep 300", outcome: "stopped" }],
+            processes: [{ pid: jobPid, name: "sleep", outcome: "stopped" }],
           },
         ],
       });

@@ -22,13 +22,16 @@ export interface WorkspaceProcessSweep {
 
 const NO_PROC_LINE = "NOPROC";
 const DONE_LINE = "DONE";
-const COMMAND_MAX_CHARS = 200;
 const SWEEP_TIMEOUT_SECS = 20;
 
 /**
  * Bash that SIGTERMs every process whose environment holds the exact entry
  * `XUM_WORKSPACE_ID=<id>`, SIGKILLs the ones left after 1 s, and prints one line per process:
- * `P <pid> <pgid> <command>` when found, then `S <pid>` (stopped) or `R <pid>` (still running).
+ * `P <pid> <pgid> <name>` when found, then `S <pid>` (stopped) or `R <pid>` (still running).
+ *
+ * `<name>` is /proc/<pid>/comm (the executable's name, which the kernel caps at 15 bytes), never
+ * the command line: argv can hold the project's secrets (`server --token "$TOKEN"`), and the
+ * result goes to the model and to disk.
  *
  * The script and its ancestors never match, even when they run with that entry in their
  * environment: Xum's own process (an ancestor) is spared. `ppid_of` reads PPid with builtins, so
@@ -55,10 +58,9 @@ export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
     '  marked "$c" || continue',
     '  s=; read -r s < "/proc/$c/stat" 2>/dev/null || continue',
     "  s=${s##*) }; set -- $s",
-    "  cmd=$(tr '\\0\\t\\n\\r' '    ' < \"/proc/$c/cmdline\" 2>/dev/null | cut -c1-" +
-      String(COMMAND_MAX_CHARS) +
-      ")",
-    '  printf \'P\\t%s\\t%s\\t%s\\n\' "$c" "$3" "$cmd"',
+    // `read` is a builtin and stops at the newline the kernel appends.
+    '  nm=; read -r nm < "/proc/$c/comm" 2>/dev/null',
+    '  printf \'P\\t%s\\t%s\\t%s\\n\' "$c" "$3" "$nm"',
     '  found="$found $c"',
     "done",
     'alive() { a=; for c in $found; do kill -0 "$c" 2>/dev/null && marked "$c" && a="$a $c"; done; }',
@@ -75,17 +77,17 @@ export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
 
 /** A `P` (found) or `S` (stopped) line of the script's output. */
 type SweepLine =
-  | { kind: "found"; pid: number; processGroup: number; command: string }
+  | { kind: "found"; pid: number; processGroup: number; name: string }
   | { kind: "stopped"; pid: number };
 
 /** One line of the script's output; undefined for any other line (`R`, `DONE`, noise). */
 function parseSweepLine(line: string): SweepLine | undefined {
-  const [kind, pidText, processGroupText, ...command] = line.split("\t");
+  const [kind, pidText, processGroupText, ...name] = line.split("\t");
   const pid = Number(pidText);
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   if (kind === "P") {
     const processGroup = Number(processGroupText);
-    return { kind: "found", pid, processGroup, command: command.join(" ").trim() };
+    return { kind: "found", pid, processGroup, name: name.join(" ").trim() };
   }
   return kind === "S" ? { kind: "stopped", pid } : undefined;
 }
@@ -98,7 +100,7 @@ function removedProcess(
   const taskId = taskIdByProcessGroup.get(line.processGroup);
   return {
     pid: line.pid,
-    command: line.command.slice(0, COMMAND_MAX_CHARS),
+    name: line.name,
     ...(taskId != null ? { taskId } : {}),
     outcome: stopped.has(line.pid) ? "stopped" : "still_running",
   };

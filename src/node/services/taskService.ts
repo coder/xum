@@ -586,7 +586,7 @@ function processSweepFields(
 function leftoverProcessWarnings(
   processes: readonly RemovedProcess[] = []
 ): WorkspaceRemoveWarning[] {
-  const describe = (process: RemovedProcess) => `${process.pid} (${process.command})`;
+  const describe = (process: RemovedProcess) => `${process.pid} (${process.name})`;
   const stopped = processes.filter((process) => process.outcome === "stopped");
   return [
     ...processes
