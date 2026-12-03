@@ -17,6 +17,10 @@ import {
   FIRST_RUN_VIEW_HTML,
 } from "./firstRunView";
 import { log } from "@/node/services/log";
+import { Config } from "@/node/config";
+import { MCPConfigService } from "@/node/services/mcpConfigService";
+import { McpOauthService } from "@/node/services/mcpOauthService";
+import { clientDocumentCandidate } from "@/common/constants/mcpOauthClientMetadata";
 import type { ORPCContext } from "./context";
 import { orpcContextFromDoubles, type OrpcContextDoubles } from "./orpcContextDoubles.testHarness";
 import type { AppRouter } from "./router";
@@ -1816,6 +1820,95 @@ describe("createOrpcServer", () => {
     } finally {
       await server?.close();
     }
+  });
+
+  describe("MCP OAuth client ID metadata document route", () => {
+    // A real McpOauthService: the route and a server-mode sign-in must derive the same
+    // origin from the same headers, so the document's client_id is the one the sign-in sends.
+    async function withMcpOauthServer(
+      run: (server: TestOrpcServer, service: McpOauthService) => Promise<void>
+    ): Promise<void> {
+      const xumHome = await fs.mkdtemp(path.join(os.tmpdir(), "orpc-mcp-cimd-"));
+      const config = new Config(xumHome);
+      const service = new McpOauthService(config, new MCPConfigService(config));
+      const server = await createOrpcServer({
+        host: "127.0.0.1",
+        port: 0,
+        context: orpcContextFromDoubles({ mcpOauthService: service }),
+      });
+      try {
+        await run(server, service);
+      } finally {
+        await server.close();
+        await service.dispose();
+        await fs.rm(xumHome, { recursive: true, force: true });
+      }
+    }
+
+    test.each([
+      [
+        "a proxy that forwards the host",
+        { "x-forwarded-host": "xum.example", "x-forwarded-proto": "https" },
+      ],
+      [
+        "a proxy that keeps the Host header",
+        { host: "xum.example:8443", "x-forwarded-proto": "https" },
+      ],
+    ])("serves the document a server-mode sign-in behind %s offers", async (_name, headers) => {
+      await withMcpOauthServer(async (server, service) => {
+        const response = await rawRequest(server.baseUrl, "/oauth/client-metadata.json", {
+          headers,
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers["content-type"]).toBe("application/json");
+        expect(response.headers.location).toBeUndefined();
+        const document = JSON.parse(response.body) as {
+          client_id: string;
+          redirect_uris: string[];
+        };
+
+        const startServerFlow = spyOn(service, "startServerFlow").mockResolvedValue({
+          success: true,
+          data: { flowId: "id", authorizeUrl: "https://auth", redirectUri: "https://cb" },
+        });
+        await service.startServerFlowForApi({ serverName: "server" }, headers);
+        const redirectUri = startServerFlow.mock.calls[0]?.[0].redirectUri ?? "";
+        expect(clientDocumentCandidate(redirectUri)).toEqual({
+          kind: "self-hosted",
+          url: document.client_id,
+          origin: new URL(document.client_id).origin,
+        });
+        expect(document.redirect_uris).toEqual([redirectUri]);
+      });
+    });
+
+    test("serves the document for the host it was sent to, not the fetcher's Origin", async () => {
+      await withMcpOauthServer(async (server) => {
+        const response = await rawRequest(server.baseUrl, "/oauth/client-metadata.json", {
+          headers: {
+            "x-forwarded-host": "xum.example",
+            "x-forwarded-proto": "https",
+            origin: "https://authorization-server.example",
+          },
+        });
+        expect(response.status).toBe(200);
+        expect((JSON.parse(response.body) as { client_id: string }).client_id).toBe(
+          "https://xum.example/oauth/client-metadata.json"
+        );
+      });
+    });
+
+    test.each([
+      ["an http origin", { "x-forwarded-host": "xum.example" }],
+      ["a loopback origin, which the shared document covers", {}],
+    ])("serves no document for %s", async (_name, headers) => {
+      await withMcpOauthServer(async (server) => {
+        const response = await rawRequest(server.baseUrl, "/oauth/client-metadata.json", {
+          headers,
+        });
+        expect(response.status).toBe(404);
+      });
+    });
   });
 
   test("Coder OAuth start route builds a server-hosted redirect URI and the callback renders the flow outcome", async () => {
