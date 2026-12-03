@@ -258,13 +258,16 @@ private struct ServerStats {
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
 enum SettingsPage: Hashable {
     case agents, providers, models, mcp, serverAccess, notifications
-    case serverAppearance, terminal, behavior
+    case serverAppearance, terminal, behavior, heartbeat, instructions, memory
 
     @ViewBuilder var view: some View {
         switch self {
         case .serverAppearance: ServerAppearanceSettingsView()
         case .terminal: TerminalEditorSettingsView()
         case .behavior: BehaviorSettingsView()
+        case .heartbeat: HeartbeatSettingsView()
+        case .instructions: InstructionsSettingsView()
+        case .memory: MemorySettingsView()
         case .agents: AgentsSettingsView()
         case .providers: ProviderListDetail()
         case .models: ModelListDetail()
