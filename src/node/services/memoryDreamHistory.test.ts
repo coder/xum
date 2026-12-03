@@ -163,14 +163,16 @@ function scriptedModel(steps: LanguageModelV3StreamPart[][]): MockLanguageModelV
   });
 }
 
+// Saved as a person does from the Memory tab: an agent's write may add no citation it did not check.
 async function seedStaleFact(): Promise<void> {
-  const created = await memoryService.create(
+  const saved = await memoryService.saveFile(
     ctx,
     LOCK_PATH,
     `---\ndescription: Where the server lock lives\nsources: [a1:${staleSeq}]\n---\nThe server lock lives in /tmp/xum.lock.\n`,
+    null,
     "user"
   );
-  expect(created.success).toBe(true);
+  expect(saved.success).toBe(true);
 }
 
 async function lockFile(): Promise<string> {
@@ -256,6 +258,70 @@ describe("dream source checks", () => {
     expect(await lockFile()).toBe(before);
     expect(result.ops).toHaveLength(1);
     expect(result.ops[0].applied).toBe(false);
+  });
+
+  it("refuses a citation of a row outside the project, even one it read", async () => {
+    await seedStaleFact();
+    const before = await lockFile();
+    const model = scriptedModel([
+      [
+        toolCall("r1", "history", {
+          action: "read",
+          workspace_id: "b1",
+          from_item: "0",
+          to_item: "0",
+        }),
+        finish("tool-calls"),
+      ],
+      [
+        toolCall("e1", "memory", {
+          command: "str_replace",
+          path: LOCK_PATH,
+          old_str: "/tmp/xum.lock",
+          new_str: "/x",
+          sources: ["b1:0"],
+        }),
+        finish("tool-calls"),
+      ],
+    ]);
+
+    const result = await dream(model);
+
+    expect(await lockFile()).toBe(before);
+    expect(result.ops[0]?.applied).toBe(false);
+  });
+
+  // The sources: line is file text: a citation the edit writes there passes the input's check.
+  it("checks citations added by rewriting the sources: line as text", async () => {
+    await seedStaleFact();
+    const before = await lockFile();
+    const rewrite = (id: string, cited: string) =>
+      toolCall(id, "memory", {
+        command: "str_replace",
+        path: LOCK_PATH,
+        old_str: `sources: [a1:${staleSeq}]`,
+        new_str: `sources: [a1:${staleSeq}, ${cited}]`,
+      });
+    const model = scriptedModel([
+      [rewrite("e1", `a1:${newerSeq}, b1:0`), finish("tool-calls")],
+      [
+        toolCall("r1", "history", {
+          action: "read",
+          workspace_id: "a1",
+          from_item: String(newerSeq),
+          to_item: String(newerSeq),
+        }),
+        finish("tool-calls"),
+      ],
+      [rewrite("e2", `a1:${newerSeq}`), finish("tool-calls")],
+    ]);
+
+    const result = await dream(model);
+
+    expect(result.ops.map((op) => op.applied)).toEqual([false, true]);
+    expect(await lockFile()).toBe(
+      before.replace(`sources: [a1:${staleSeq}]`, `sources: [a1:${staleSeq}, a1:${newerSeq}]`)
+    );
   });
 
   it("records an unread citation as not checked on an edit of its file", async () => {

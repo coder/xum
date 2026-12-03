@@ -3695,7 +3695,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "- Consolidation must shrink or hold total memory size, except for `CONFLICT:` notes and dated corrections; never pad, never create files unless merging or promoting requires it.",
       "- Credentials are never preserved or promoted. A key, token, password, private key, connection string, session cookie or other secret-like value in a memory file is not a fact to keep: when you merge, prune or promote a file that holds one, leave the value out and say what it was for and where it lives. This overrides keeping every fact line, and holds on a final pass too.",
       "- Prefer `str_replace`/`insert` edits over delete-and-recreate.",
-      "- Never invent a source: `sources` may name only rows you read this run and found (`resolved`). Keep a file's `sources:` line when you merge, move or rewrite it. Each history call counts as a step of the run.",
+      "- Never invent a source: `sources`, and any entry you add to a `sources:` line as text, may name only rows you read this run and found (`resolved`). Keep a file's `sources:` line when you rewrite it; a citation you copy into another file (a merge or a promotion) is one you add, so read it first or leave it out. Each history call counts as a step of the run.",
       "- Pinned files may be edited but must not be deleted or renamed. Project memory is available only for single-project runs. The tool rejects out-of-policy operations — do not retry rejected commands.",
       "- The run prompt states your budget of mutating commands. Spend it on the highest-value cleanups first; finishing under budget is good.",
       "- When nothing needs fixing, do nothing. An empty run is a valid outcome.",

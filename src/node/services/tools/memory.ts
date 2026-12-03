@@ -23,7 +23,7 @@ import {
   type MemoryService,
   type MemoryWriteOptions,
 } from "@/node/services/memoryService";
-import { resolveSourceInput, type SourceResolution } from "@/node/services/memorySources";
+import { resolveSourceInput, type SourceCheck } from "@/node/services/memorySources";
 
 /**
  * Safe default: without an explicit policy, every shared scope is read-only. The session scope is
@@ -149,38 +149,32 @@ export const createMemoryTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: buildMemoryDescription(config),
     inputSchema: TOOL_DEFINITIONS.memory.schema,
-    execute: async (input, { toolCallId, abortSignal }): Promise<MemoryToolResult> => {
-      const sources = toolSources(config, input.sources);
-      if (sources?.ok === false) return { success: false, error: sources.error };
+    execute: (input, { toolCallId, abortSignal }): Promise<MemoryToolResult> =>
       // A stopped stream must not commit a late write. Project and global memory reach other
       // workspaces' models, and an agent copies tool output into memory as readily as harvest and
       // dream do, so this tool refuses credential-like text with the same guard they use.
-      return executeMemoryCommand(memoryService, ctx, input, checkWriteAccess, toolCallId, {
+      executeMemoryCommand(memoryService, ctx, input, checkWriteAccess, toolCallId, {
         abortSignal,
         rejectSecretLike: true,
-        addSources: sources?.sources,
-      });
-    },
+        checkSources: toolSourceCheck(config),
+      }),
   });
 };
 
 /**
- * The tool's `sources` input checked against what this agent may read: its own transcript
- * (`self:`) and the workspaces of its project's history index. Null when none were given.
+ * This agent's check of the citations it adds: its own transcript (`self:`) and the workspaces of
+ * its project's history index.
  */
-function toolSources(
-  config: ToolConfiguration,
-  raw: readonly string[] | null | undefined
-): SourceResolution | null {
-  if (raw == null || raw.length === 0) return null;
+function toolSourceCheck(config: ToolConfiguration): SourceCheck {
   const workspaceId = config.workspaceId;
-  return resolveSourceInput(raw, {
-    workspaceId,
-    readableWorkspaceIds: () => {
-      const scope = workspaceId ? config.historyIndexService?.projectScope(workspaceId) : null;
-      return scope ? new Set(scope.map((entry) => entry.workspaceId)) : null;
-    },
-  });
+  return (raw) =>
+    resolveSourceInput(raw, {
+      workspaceId,
+      readableWorkspaceIds: () => {
+        const scope = workspaceId ? config.historyIndexService?.projectScope(workspaceId) : null;
+        return scope ? new Set(scope.map((entry) => entry.workspaceId)) : null;
+      },
+    });
 }
 
 const SOURCED_COMMANDS: ReadonlySet<MemoryCommandInput["command"]> = new Set([
@@ -195,16 +189,13 @@ export function memoryCommandTakesSources(command: MemoryCommandInput["command"]
 }
 
 /**
- * Throws when `input.sources` cannot be used. Fails closed: a caller that did not resolve the
- * input into `addSources` (a run with no source policy) must not drop the citations silently.
+ * Throws when `input.sources` names a command that writes no text, which would drop it silently.
+ * MemoryService checks the rest with the caller's `checkSources`, and refuses them without one.
  */
-function assertSourcesUsable(input: MemoryCommandInput, options?: MemoryWriteOptions): void {
+function assertSourcesUsable(input: MemoryCommandInput): void {
   if (input.sources == null || input.sources.length === 0) return;
   if (!memoryCommandTakesSources(input.command)) {
     throw new Error("sources applies only to create, str_replace and insert");
-  }
-  if (options?.addSources === undefined) {
-    throw new Error("this memory tool cannot record sources; leave sources out");
   }
 }
 
@@ -257,8 +248,10 @@ export async function executeMemoryCommand(
     rejectPinned?: boolean;
   }
 ): Promise<MemoryToolResult> {
+  // Every text write hands the `sources` input to MemoryService, which checks it with the rest.
+  const writeOptions = { ...options, sources: input.sources };
   try {
-    assertSourcesUsable(input, options);
+    assertSourcesUsable(input);
     switch (input.command) {
       case "view": {
         if (input.path == null) {
@@ -282,7 +275,7 @@ export async function executeMemoryCommand(
             "agent",
             toolCallId,
             options?.abortSignal,
-            options
+            writeOptions
           ))
         );
       }
@@ -300,7 +293,7 @@ export async function executeMemoryCommand(
             "agent",
             toolCallId,
             options?.abortSignal,
-            options
+            writeOptions
           ))
         );
       }
@@ -322,7 +315,7 @@ export async function executeMemoryCommand(
             toolCallId,
             options?.expectedTargetFingerprint,
             options?.abortSignal,
-            options
+            writeOptions
           ))
         );
       }

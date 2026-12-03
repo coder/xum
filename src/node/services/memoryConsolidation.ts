@@ -298,7 +298,7 @@ interface MutationRails {
   projectAvailable: boolean;
   deniedCommands?: ReadonlyArray<MemoryConsolidationOp["command"]>;
   rejectSecretLike?: boolean;
-  /** The dream's source checks; a run without one (harvest, refine) refuses `sources`. */
+  /** The dream's source checks; a run without one (harvest, refine) adds no citation. */
   sourceLedger?: DreamSourceLedger;
 }
 
@@ -412,16 +412,6 @@ function sourcesRejection(
   }
   const resolved = rails.sourceLedger.resolveCitations(input.sources);
   return resolved.ok ? null : resolved.error;
-}
-
-/** The citations a command adds, once the rails accepted them (see sourcesRejection). */
-function citedSources(
-  rails: Pick<MutationRails, "sourceLedger">,
-  input: MemoryCommandInput
-): readonly MemorySource[] | undefined {
-  if (rails.sourceLedger === undefined || input.sources == null) return undefined;
-  const resolved = rails.sourceLedger.resolveCitations(input.sources);
-  return resolved.ok ? resolved.sources : undefined;
 }
 
 /** A memory file's citations as it stands, [] when it cannot be read (missing, a directory). */
@@ -654,7 +644,7 @@ export function createConsolidationMemoryTool(args: {
   /**
    * The dream's source checks (see createDreamHistory): the run may cite only rows it read and
    * found, and each applied op's note lists the file's citations it checked. Without it, a
-   * command that names `sources` is refused.
+   * command that names `sources`, or whose text adds an entry to a `sources:` line, is refused.
    */
   sourceLedger?: DreamSourceLedger;
 }): { tool: Tool; getMutationCount: () => number; isBudgetExhausted: () => boolean } {
@@ -726,6 +716,8 @@ export function createConsolidationMemoryTool(args: {
         // user approved, consuming the staged set as a silent no-op.
         const invalid = await validateMutationForStaging(memoryService, ctx, input, {
           rejectSecretLike: args.rejectSecretLike,
+          sources: input.sources,
+          checkSources: rails.sourceLedger?.resolveCitations,
         });
         // Stored like every other row (persistedTarget, persistedNote): a redacting dry run (the
         // debug CLI's --dry-run) must not keep a credential that names a file, and the refusal
@@ -750,7 +742,9 @@ export function createConsolidationMemoryTool(args: {
           rejectPinned: true,
           // The pre-check above sees only the new text; this one sees the file the write would leave.
           rejectSecretLike: args.rejectSecretLike,
-          addSources: citedSources(rails, input),
+          // The run may cite only rows it read and found, in the input and in the text alike;
+          // a run without a ledger (harvest, refine) adds no citation.
+          checkSources: rails.sourceLedger?.resolveCitations,
         })
       );
       journal.push({ ...persistedTarget(rails, target), applied: result.success, note });

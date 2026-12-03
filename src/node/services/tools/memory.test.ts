@@ -761,6 +761,115 @@ describe("memory tool sources", () => {
     expect(extractMemoryDescription(content)).toBe("Lock facts");
   });
 
+  it("refuses malformed and out-of-project sources; accepts self: and peer ones", async () => {
+    using fixture = await createFixture();
+    const tool = withProjectHistory(fixture);
+    const bad = [
+      "other:3",
+      "gone:1",
+      "peer",
+      "peer:",
+      "peer:-1",
+      "peer:1.5",
+      ":4",
+      "peer:1:2",
+      "../x:1",
+      "p eer:1",
+      "self",
+      "self:x",
+      "peer:1234567890123456",
+    ];
+    for (const [i, entry] of bad.entries()) {
+      const result = await run(tool, {
+        command: "create",
+        path: `/memories/global/bad-${i}.md`,
+        file_text: "fact\n",
+        sources: [entry],
+      });
+      expect({ entry, success: result.success }).toEqual({ entry, success: false });
+    }
+    expect(
+      await run(tool, {
+        command: "create",
+        path: "/memories/global/lock.md",
+        file_text: "fact\n",
+        sources: ["self:7", "peer:003"],
+      })
+    ).toMatchObject({ success: true });
+  });
+
+  // A sources: line is file text too: what a write adds there passes the `sources` input's check.
+  it("checks the citations a write's text adds to the sources: line", async () => {
+    using fixture = await createFixture();
+    const tool = withProjectHistory(fixture);
+    const created = await run(tool, {
+      command: "create",
+      path: "/memories/global/lock.md",
+      file_text: "---\ndescription: d\nsources: [other:3, gone:9]\n---\nfact\n",
+    });
+    expect(created.success).toBe(false);
+    expect(await pathExists(lockFile(fixture))).toBe(false);
+
+    // self: resolves to the caller, as in the input; a peer of the project is readable.
+    expect(
+      await run(tool, {
+        command: "create",
+        path: "/memories/global/lock.md",
+        file_text: "---\ndescription: d\nsources: [self:4, peer:3]\n---\nfact\n",
+      })
+    ).toMatchObject({ success: true });
+    expect(await fsPromises.readFile(lockFile(fixture), "utf-8")).toBe(
+      "---\ndescription: d\nsources: [ws-tool:4, peer:3]\n---\nfact\n"
+    );
+
+    const added = await run(tool, {
+      command: "str_replace",
+      path: "/memories/global/lock.md",
+      old_str: "sources: [ws-tool:4, peer:3]",
+      new_str: "sources: [ws-tool:4, peer:3, other:1]",
+    });
+    expect(added.success).toBe(false);
+    // Removing a citation through text stays allowed.
+    expect(
+      await run(tool, {
+        command: "str_replace",
+        path: "/memories/global/lock.md",
+        old_str: "sources: [ws-tool:4, peer:3]",
+        new_str: "sources: [peer:3]",
+      })
+    ).toMatchObject({ success: true });
+    expect(await fsPromises.readFile(lockFile(fixture), "utf-8")).toBe(
+      "---\ndescription: d\nsources: [peer:3]\n---\nfact\n"
+    );
+  });
+
+  // Harvest and refine cannot check a citation: they keep and drop them, never add one.
+  it("refuses a citation added as text by a caller without a source check", async () => {
+    using fixture = await createFixture();
+    await fsPromises.mkdir(path.dirname(lockFile(fixture)), { recursive: true });
+    await fsPromises.writeFile(lockFile(fixture), "---\nsources: [peer:3, peer:4]\n---\nfact\n");
+    const ctx: MemoryScopeContext = {
+      runtime: new LocalRuntime(fixture.checkout),
+      checkoutCwd: fixture.checkout,
+      workspaceId: "ws-tool",
+      projectPath: FIXTURE_PROJECT_PATH,
+    };
+    const edit = (old_str: string, new_str: string) =>
+      executeMemoryCommand(
+        fixture.config.memoryService!,
+        ctx,
+        { command: "str_replace", path: "/memories/global/lock.md", old_str, new_str },
+        () => null
+      );
+
+    expect((await edit("peer:4]", "peer:4, peer:5]")).success).toBe(false);
+    expect((await edit("fact", "fact two")).success).toBe(true);
+    expect((await edit("[peer:3, ", "[")).success).toBe(true);
+    expect(await fsPromises.readFile(lockFile(fixture), "utf-8")).toBe(
+      "---\nsources: [peer:4]\n---\nfact two\n"
+    );
+  });
+
   // Fail closed: a caller with no source policy must not drop citations or store unchecked ones.
   it("refuses sources where the caller resolved none", async () => {
     using fixture = await createFixture();

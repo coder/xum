@@ -2,12 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { MEMORY_SOURCES_MAX_PER_FILE } from "@/common/constants/memory";
 import { extractMemoryDescription } from "./memoryService";
 import {
+  checkWriteSources,
   mergeMemorySources,
   parseMemorySource,
   readMemorySources,
+  refuseAddedSources,
   resolveSourceInput,
-  withMemorySources,
   type MemorySource,
+  type SourceCheck,
 } from "./memorySources";
 
 const src = (workspaceId: string, itemId: string): MemorySource => ({ workspaceId, itemId });
@@ -72,8 +74,13 @@ describe("mergeMemorySources", () => {
   });
 });
 
-describe("withMemorySources", () => {
-  const added = [src("ws1", "12")];
+describe("checkWriteSources", () => {
+  // Accepts every well-formed entry as written, as a writer whose check finds them all readable.
+  const accept: SourceCheck = (raw) => {
+    const sources = raw.flatMap((entry) => parseMemorySource(entry) ?? []);
+    return sources.length === raw.length ? { ok: true, sources } : { ok: false, error: "bad" };
+  };
+  const withInput = (content: string) => checkWriteSources(content, content, ["ws1:12"], accept);
   const cases: Array<[string, string, string]> = [
     ["adds frontmatter to a bare file", "fact\n", "---\nsources: [ws1:12]\n---\nfact\n"],
     [
@@ -99,20 +106,63 @@ describe("withMemorySources", () => {
   ];
   for (const [name, content, expected] of cases) {
     it(name, () => {
-      expect(withMemorySources(content, added)).toBe(expected);
+      expect(withInput(content)).toEqual({ ok: true, content: expected });
     });
   }
 
   it("leaves the file as it is when nothing is added", () => {
     const content = "---\nsources: [b, ws0:1]\n---\nfact\n";
-    expect(withMemorySources(content, [])).toBe(content);
+    expect(checkWriteSources(content, content, [], refuseAddedSources)).toEqual({
+      ok: true,
+      content,
+    });
   });
 
   // A build that knows nothing of sources reads the description with plain YAML.
   it("keeps the description readable to a build that ignores sources", () => {
-    const content = withMemorySources("---\ndescription: Lock facts\n---\nfact\n", added);
+    const result = withInput("---\ndescription: Lock facts\n---\nfact\n");
+    const content = result.ok ? result.content : "";
     expect(extractMemoryDescription(content)).toBe("Lock facts");
     expect(refs(readMemorySources(content))).toEqual(["ws1:12"]);
+  });
+
+  describe("entries an edit adds to the line", () => {
+    const previous = "---\nsources: [a:1, junk, a:2]\n---\nfact\n";
+    const asked: string[][] = [];
+    const recording: SourceCheck = (raw) => {
+      asked.push([...raw]);
+      return accept(raw);
+    };
+    const edit = (line: string, check: SourceCheck = recording) =>
+      checkWriteSources(previous, previous.replace("[a:1, junk, a:2]", line), null, check);
+
+    it("passes only the added entries to the check, malformed ones included", () => {
+      asked.length = 0;
+      expect(edit("[a:2, a:01, junk, b:3, 7]").ok).toBe(false);
+      expect(asked).toEqual([["b:3", "7"]]);
+    });
+
+    it("writes the added citations as the check resolved them, after the kept ones", () => {
+      const self: SourceCheck = (raw) => ({
+        ok: true,
+        sources: raw.flatMap((entry) => parseMemorySource(entry.replace("self:", "me:")) ?? []),
+      });
+      expect(edit("[self:9, a:2]", self)).toEqual({
+        ok: true,
+        content: "---\nsources: [a:2, me:9]\n---\nfact\n",
+      });
+    });
+
+    it("refuses an added citation when the writer cannot check one", () => {
+      expect(edit("[a:1, junk, a:2, b:3]", refuseAddedSources).ok).toBe(false);
+    });
+
+    it("keeps a removal or a carried-over entry as written, with no check", () => {
+      for (const line of ["[a:2]", "[]", "[a:02, junk]"]) {
+        const edited = previous.replace("[a:1, junk, a:2]", line);
+        expect(edit(line, refuseAddedSources)).toEqual({ ok: true, content: edited });
+      }
+    });
   });
 });
 

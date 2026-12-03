@@ -44,8 +44,11 @@ export function formatMemorySource(source: MemorySource): string {
   return `${source.workspaceId}:${source.itemId}`;
 }
 
-/** The well-formed citations of `content`'s frontmatter, in file order; [] when there are none. */
-export function readMemorySources(content: string): MemorySource[] {
+/**
+ * The entries of `content`'s frontmatter `sources` list as text; [] when it has none. YAML reads an
+ * entry such as `7` as a number, which no citation is, so its JSON text stands for it.
+ */
+function sourceEntries(content: string): string[] {
   const match = FRONTMATTER_PATTERN.exec(content);
   if (!match) return [];
   let parsed: unknown;
@@ -57,8 +60,13 @@ export function readMemorySources(content: string): MemorySource[] {
   if (typeof parsed !== "object" || parsed === null) return [];
   const value = (parsed as Record<string, unknown>).sources;
   if (!Array.isArray(value)) return [];
-  const sources = value.flatMap((entry: unknown) => {
-    const source = typeof entry === "string" ? parseMemorySource(entry) : null;
+  return value.map((entry: unknown) => (typeof entry === "string" ? entry : JSON.stringify(entry)));
+}
+
+/** The well-formed citations of `content`'s frontmatter, in file order; [] when there are none. */
+export function readMemorySources(content: string): MemorySource[] {
+  const sources = sourceEntries(content).flatMap((entry) => {
+    const source = parseMemorySource(entry);
     return source ? [source] : [];
   });
   return mergeMemorySources([], sources);
@@ -82,15 +90,12 @@ export function mergeMemorySources(
 }
 
 /**
- * `content` with `added` merged into its `sources:` line. The line replaces an existing `sources`
- * key (a hand-written block list included) where it stands, or ends the frontmatter; a file
- * without frontmatter gets one. Every other byte stays as it was. Frontmatter that is not valid
- * YAML has no readable citations, so its `sources` key is replaced by `added` alone.
+ * `content` with its `sources:` line set to `sources`. The line replaces an existing `sources` key
+ * (a hand-written block list included) where it stands, or ends the frontmatter; a file without
+ * frontmatter gets one. Every other byte stays as it was.
  */
-export function withMemorySources(content: string, added: readonly MemorySource[]): string {
-  if (added.length === 0) return content;
-  const merged = mergeMemorySources(readMemorySources(content), added);
-  const line = `sources: [${merged.map(formatMemorySource).join(", ")}]`;
+function withSourcesLine(content: string, sources: readonly MemorySource[]): string {
+  const line = `sources: [${sources.map(formatMemorySource).join(", ")}]`;
   const match = FRONTMATTER_PATTERN.exec(content);
   if (!match) return `---\n${line}\n---\n${content}`;
   const eol = match[0].includes("\r\n") ? "\r\n" : "\n";
@@ -108,6 +113,48 @@ export function withMemorySources(content: string, added: readonly MemorySource[
 }
 
 export type SourceResolution = { ok: true; sources: MemorySource[] } | { ok: false; error: string };
+
+/**
+ * A writer's check of the citations it adds, given as the `sources` input takes them: the
+ * interactive tool's resolveSourceInput, the dream's rows read this run. It resolves `self:`.
+ */
+export type SourceCheck = (raw: readonly string[]) => SourceResolution;
+
+/** The check of a writer that cannot check a citation (harvest, refine): it can add none. */
+export const refuseAddedSources: SourceCheck = () => ({
+  ok: false,
+  error:
+    "This write cannot add transcript citations: leave sources out and add no entry to a sources: line (removing one is fine).",
+});
+
+/** A list entry as a comparable key: its citation when well formed, else what was written. */
+function entryKey(entry: string): string {
+  const source = parseMemorySource(entry);
+  return source ? formatMemorySource(source) : entry.trim();
+}
+
+/**
+ * The file a write leaves, with every citation it adds checked: each `sources:` entry `edited`
+ * holds that `previous` did not, then each of `input` (the tool's `sources`), must pass `check`.
+ * The added ones are written as `check` resolved them, after the citations carried over, so the
+ * line names the caller for `self:`. An edit that adds none keeps its text as it is, so removing
+ * a citation through text is always allowed.
+ */
+export function checkWriteSources(
+  previous: string,
+  edited: string,
+  input: readonly string[] | null | undefined,
+  check: SourceCheck
+): { ok: true; content: string } | { ok: false; error: string } {
+  const before = new Set(sourceEntries(previous).map(entryKey));
+  const added = sourceEntries(edited).filter((entry) => !before.has(entryKey(entry)));
+  const raw = [...added, ...(input ?? [])];
+  if (raw.length === 0) return { ok: true, content: edited };
+  const resolved = check(raw);
+  if (!resolved.ok) return resolved;
+  const kept = readMemorySources(edited).filter((source) => before.has(formatMemorySource(source)));
+  return { ok: true, content: withSourcesLine(edited, mergeMemorySources(kept, resolved.sources)) };
+}
 
 const quoted = (raw: string): string =>
   JSON.stringify(raw.length > QUOTE_MAX_CHARS ? `${raw.slice(0, QUOTE_MAX_CHARS)}…` : raw);
