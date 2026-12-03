@@ -210,6 +210,19 @@ class UATCase: XCTestCase {
 
     /// A tap on the empty end of the large title closes a menu without choosing anything (a tap
     /// lower down can land on the tab bar or a row).
+    /// Closes a workspace actions menu (row context menu or the chat's More menu) and checks it
+    /// closed. Fixed taps inside the menu picked items: a status bar tap never reached the menu, so
+    /// the next row tap hit "Archive workspace", and a centre tap on the Duo picked "Delete workspace".
+    /// Both menus keep the left edge free.
+    func closeMenu() {
+        let item = app.buttons["Archive workspace"]
+        for dx in [0.03, 0.97] where item.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)).tap()
+            _ = waitGone(item, timeout: 1.5)
+        }
+        XCTAssertFalse(item.exists, "the actions menu did not close")
+    }
+
     func dismissMenu() {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.19)).tap()
         usleep(500_000)

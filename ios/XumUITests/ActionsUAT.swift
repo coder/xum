@@ -31,7 +31,7 @@ final class ActionsUAT: UATCase {
         surfaces["context menu"] = settleLabels(excluding: baseline)
         attachScreenshot("context-menu")
         event("context menu close")
-        closeContextMenu()
+        closeMenu()
 
         row.tap()
         event("chat open")
@@ -44,7 +44,7 @@ final class ActionsUAT: UATCase {
         surfaces["chat More menu"] = settleLabels(excluding: chatBaseline)
         attachScreenshot("more-menu")
         event("more menu close")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+        closeMenu()
 
         // Swipes go last: after a swipe the cell's accessibility frame keeps the revealed offset
         // although the row has closed on screen, so a later press or tap on the cell misses it.
@@ -163,17 +163,6 @@ final class ActionsUAT: UATCase {
         let a = origin.withOffset(CGVector(dx: width * (toLeading ? 0.15 : 0.85), dy: y))
         let b = origin.withOffset(CGVector(dx: width * (toLeading ? 0.55 : 0.45), dy: y))
         a.press(forDuration: 0.05, thenDragTo: b, withVelocity: 600, thenHoldForDuration: 0.05)
-    }
-
-    // A tap on the status bar does not reach the menu's dimmed background, so the menu stayed
-    // open and the next row tap landed on its Archive item. Tap beside the menu until it closes.
-    func closeContextMenu() {
-        let item = app.buttons["Archive workspace"]
-        for dx in [0.97, 0.03] where item.exists {
-            app.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)).tap()
-            _ = waitGone(item, timeout: 1.5)
-        }
-        XCTAssertFalse(item.exists, "context menu did not close")
     }
 
     // A tap on the large title closes revealed swipe actions. A counter swipe can open the other

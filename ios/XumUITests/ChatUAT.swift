@@ -190,7 +190,7 @@ final class ChatUAT: UATCase {
         usleep(800_000)
         report.notes["moreMenu"] = visibleMenuLabels(excluding: baseline).joined(separator: " | ")
         event("more menu close")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+        closeMenu()
         sleep(1)
 
         event("rotate landscape")
