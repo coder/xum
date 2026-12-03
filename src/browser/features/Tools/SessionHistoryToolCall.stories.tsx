@@ -85,6 +85,60 @@ export const SearchMatches: Story = {
   },
 };
 
+/** search with scope "project" · ranked hits from other workspaces, with partial coverage. */
+export const ProjectSearch: Story = {
+  args: {
+    args: { action: "search", scope: "project", query: "server.lock", limit: 10 },
+    status: "completed",
+    defaultExpanded: true,
+    result: {
+      success: true,
+      notice: NOTICE,
+      has_more: false,
+      coverage: { sessions: 42, indexed: 39, pending: 3 },
+      hits: [
+        {
+          workspace_id: "a1b2c3d4e5",
+          title: "Fix stale server.lock after crash",
+          item_id: "118",
+          part: 0,
+          ts: "2026-11-30T14:02:11.000Z",
+          role: "user",
+          kind: "text",
+          snippet:
+            "the «server.lock» file was stale after the crash, so the second backend refused to start…",
+        },
+        {
+          workspace_id: "a1b2c3d4e5",
+          title: "Fix stale server.lock after crash",
+          item_id: "121",
+          part: 2,
+          ts: "2026-11-30T14:03:40.000Z",
+          role: "assistant",
+          kind: "tool",
+          tool: "bash",
+          snippet: '[bash] script: cat ~/.xum/«server.lock» => output: {"pid": 4211, "bootId": …',
+        },
+        {
+          workspace_id: "f6e5d4c3b2",
+          title: "Lock liveness review",
+          item_id: "7",
+          part: 0,
+          role: "assistant",
+          kind: "text",
+          snippet:
+            "judgeHolder() decides whether a «server.lock» holder is alive from process identity…",
+        },
+      ],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getAllByTestId("session-history-item")).toHaveLength(3);
+    await expect(canvas.getByText(/3 of 42 sessions are not indexed yet/)).toBeInTheDocument();
+  },
+};
+
 /** list_windows · how the session was rolled over. */
 export const ListWindows: Story = {
   args: {

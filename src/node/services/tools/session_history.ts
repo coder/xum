@@ -21,6 +21,7 @@ import {
 } from "@/common/constants/contextBudget";
 import { getHistoryItemId } from "@/common/utils/messages/contextWindows";
 import { projectHistory } from "@/node/services/historyIndex/projection";
+import { projectOnlyArgsError, runProjectHistory } from "./session_history_project";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import type { HistoryScanState } from "@/node/services/historyCursor";
@@ -93,6 +94,28 @@ const FILTERABLE_ACTIONS: ReadonlySet<SessionHistoryArgs["action"]> = new Set([
   "search",
 ]);
 
+function missingArgError(args: SessionHistoryArgs): string | null {
+  if (args.action === "search" && !args.query) return "query_required";
+  if (args.action === "read_item" && !args.item_id) return "item_id_required";
+  return null;
+}
+
+// Reject rather than silently ignore filters on actions that cannot honor them.
+// read_item resolves one exact row, so ordering does not apply to it either.
+function hasUnsupportedFilter(args: SessionHistoryArgs): boolean {
+  const filtered = args.role != null || args.tool_name != null || args.max_chars_per_item != null;
+  return (
+    (!FILTERABLE_ACTIONS.has(args.action) && filtered) ||
+    (args.action === "read_item" && args.recent_first != null)
+  );
+}
+
+/** Own-workspace (scope "self") argument errors, found before any history is read. */
+function selfScopeArgsError(args: SessionHistoryArgs): string | null {
+  const filterError = hasUnsupportedFilter(args) ? "filters_unsupported" : null;
+  return missingArgError(args) ?? filterError ?? projectOnlyArgsError(args);
+}
+
 function surrogateSafeOffset(text: string, offset: number): number {
   const previous = text.charCodeAt(offset - 1);
   const current = text.charCodeAt(offset);
@@ -131,18 +154,11 @@ export const createSessionHistoryTool: ToolFactory = (config: ToolConfiguration)
       // provenance reads and handle cleanup run to completion, so it is not a wall-clock bound.
       const deadline = performance.now() + SESSION_HISTORY_TOOL_DEADLINE_MS;
       const args = TOOL_DEFINITIONS.session_history.schema.parse(input);
-      if (args.action === "search" && !args.query)
-        return { success: false, error: "query_required" };
-      if (args.action === "read_item" && !args.item_id)
-        return { success: false, error: "item_id_required" };
-      // Reject rather than silently ignore filters on actions that cannot honor them.
-      // read_item resolves one exact row, so ordering does not apply to it either.
-      if (
-        (!FILTERABLE_ACTIONS.has(args.action) &&
-          (args.role != null || args.tool_name != null || args.max_chars_per_item != null)) ||
-        (args.action === "read_item" && args.recent_first != null)
-      )
-        return { success: false, error: "filters_unsupported" };
+      // scope "project" goes to the project history index; the default ("self") is the
+      // bounded own-workspace scan below, which rejects the project-only actions and filters.
+      if (args.scope === "project") return runProjectHistory(config, args);
+      const argsError = selfScopeArgsError(args);
+      if (argsError != null) return { success: false, error: argsError };
       // Descendant history: only this workspace's own descendants, and only when
       // the caller's CURRENT privacy segment created the branch (a manual reset
       // preserves tasks, so ancestry alone would let the post-reset model read

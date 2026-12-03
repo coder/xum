@@ -66,6 +66,8 @@ const ACTION_VERBS: Record<SessionHistoryAction, string> = {
   list_items: "List items",
   search: "Search",
   read_item: "Read item",
+  list_sessions: "List sessions",
+  read: "Read",
 };
 
 // Error codes documented on the result schema. Unknown codes render verbatim.
@@ -79,6 +81,16 @@ const ERROR_MESSAGES: Record<string, string> = {
   history_changed: "History changed while reading.",
   history_timeout: "The read did not finish in time.",
   history_unavailable: "History could not be read.",
+  project_scope_required: 'This action needs scope "project".',
+  scope_unsupported: 'scope "project" offers list_sessions, search and read.',
+  project_scope_unavailable: "No project history is available for this workspace.",
+  workspace_not_in_project: "That workspace is not in this project.",
+  workspace_id_required: "read needs a workspace_id.",
+  query_has_no_terms: "The query has no searchable words.",
+  invalid_date: "since/until must be ISO dates.",
+  invalid_cursor: "The cursor is not one this tool returned.",
+  invalid_item_id: "Item IDs in project scope are history sequence numbers.",
+  index_unavailable: "The project history index could not be read.",
 };
 
 // Mirrors the backend check (session_history.ts): role, tool_name and max_chars_per_item are
@@ -90,6 +102,8 @@ const FILTERS_UNSUPPORTED_MESSAGES: Record<SessionHistoryAction, string> = {
   read_item: "read_item does not accept role, tool_name, max_chars_per_item or recent_first.",
   list_items: "list_items rejected one of the requested filters.",
   search: "search rejected one of the requested filters.",
+  list_sessions: "list_sessions accepts since, until, cursor and limit.",
+  read: "read accepts workspace_id, from_item, to_item, cursor and limit.",
 };
 
 const WARNING_MESSAGES: Record<SessionHistoryWarning, string> = {
@@ -169,27 +183,34 @@ function charsLabel(item: SessionHistoryItem): string {
     : `chars ${formatCount(start)}–${formatCount(start + item.text.length)}`;
 }
 
+// What a result's rows are called in the header count, per action (read_item counts chars).
+const COUNT_NOUNS: Record<Exclude<SessionHistoryAction, "read_item">, [string, string]> = {
+  list_windows: ["window", "windows"],
+  list_items: ["item", "items"],
+  search: ["match", "matches"],
+  list_sessions: ["session", "sessions"],
+  read: ["part", "parts"],
+};
+
+function rowCount(args: SessionHistoryToolArgs, result: SessionHistoryDisplayResult): number {
+  if (args.action === "list_windows") return result.windows?.length ?? 0;
+  return (projectItems(args, result) ?? result.items ?? []).length;
+}
+
 function countLabel(
   args: SessionHistoryToolArgs,
   result: SessionHistoryDisplayResult | null
 ): string | null {
   if (!result?.success) return null;
   const action = args.action;
-  const more = result.has_more === true;
-  const suffix = more ? "+" : "";
-  if (action === "list_windows") {
-    const n = result.windows?.length ?? 0;
-    return `${n}${suffix} ${plural(n, more, "window", "windows")}`;
-  }
-  const items = result.items ?? [];
   if (action === "read_item") {
-    const item = items.at(0);
+    const item = result.items?.at(0);
     return item == null ? null : charsLabel(item);
   }
-  const n = items.length;
-  return action === "search"
-    ? `${n}${suffix} ${plural(n, more, "match", "matches")}`
-    : `${n}${suffix} ${plural(n, more, "item", "items")}`;
+  const more = result.has_more === true;
+  const n = rowCount(args, result);
+  const [singular, pluralForm] = COUNT_NOUNS[action];
+  return `${n}${more ? "+" : ""} ${plural(n, more, singular, pluralForm)}`;
 }
 
 /**
@@ -252,22 +273,32 @@ const HeaderSummary: React.FC<{ args: SessionHistoryToolArgs; fill: boolean }> =
   );
 };
 
+// The request as filter chips, in display order: each entry names its chip or returns null.
+const SCOPE_CHIPS: Array<[string, (args: SessionHistoryToolArgs) => string | null | undefined]> = [
+  ["scope", (args) => (args.scope === "project" ? "project" : null)],
+  ["workspace", (args) => args.workspace_id],
+  ["task", (args) => args.task_id],
+  // list_items already names its window in the header.
+  ["window", (args) => (args.action === "list_items" ? null : args.window_id)],
+  ["role", (args) => args.role],
+  ["tool", (args) => args.tool_name],
+  ["order", (args) => (args.recent_first ? "newest first" : null)],
+  ["limit", (args) => (args.limit != null ? formatCount(args.limit) : null)],
+  [
+    "snippet",
+    (args) =>
+      args.max_chars_per_item != null ? `${formatCount(args.max_chars_per_item)} chars` : null,
+  ],
+  ["offset", (args) => (args.offset_chars != null ? formatCount(args.offset_chars) : null)],
+  ["page", (args) => (args.limit_chars != null ? `${formatCount(args.limit_chars)} chars` : null)],
+];
+
 /** The request as readable filter chips instead of a JSON blob. */
 const ScopeChips: React.FC<{ args: SessionHistoryToolArgs }> = (props) => {
-  const args = props.args;
-  const chips: Array<[string, string]> = [];
-  if (args.task_id) chips.push(["task", args.task_id]);
-  // list_items already names its window in the header.
-  if (args.window_id && args.action !== "list_items") chips.push(["window", args.window_id]);
-  if (args.role) chips.push(["role", args.role]);
-  if (args.tool_name) chips.push(["tool", args.tool_name]);
-  if (args.recent_first) chips.push(["order", "newest first"]);
-  if (args.limit != null) chips.push(["limit", formatCount(args.limit)]);
-  if (args.max_chars_per_item != null) {
-    chips.push(["snippet", `${formatCount(args.max_chars_per_item)} chars`]);
-  }
-  if (args.offset_chars != null) chips.push(["offset", formatCount(args.offset_chars)]);
-  if (args.limit_chars != null) chips.push(["page", `${formatCount(args.limit_chars)} chars`]);
+  const chips = SCOPE_CHIPS.flatMap(([key, valueOf]): Array<[string, string]> => {
+    const value = valueOf(props.args);
+    return value ? [[key, value]] : [];
+  });
   if (chips.length === 0) return null;
   return (
     <div
@@ -456,33 +487,111 @@ const HAS_MORE_NOTES: Record<Exclude<SessionHistoryAction, "read_item">, string>
     "More rows exist beyond this response. Narrow with window_id, role or tool_name, or walk newest-first with recent_first.",
   search:
     "More matches exist beyond this response. Narrow with window_id, role or tool_name, or walk newest-first with recent_first.",
+  list_sessions: "More sessions exist: continue with next_cursor.",
+  read: "More parts exist: continue with next_cursor.",
 };
+
+const PROJECT_SEARCH_MORE_NOTE =
+  "More matches exist beyond this response. Narrow with workspace_id, role, tool_name, human_only or dates.";
+
+type ProjectRows = (result: SessionHistoryDisplayResult) => SessionHistoryItem[];
+type ProjectSession = NonNullable<SessionHistoryDisplayResult["sessions"]>[number];
+
+function sessionItem(session: ProjectSession): SessionHistoryItem {
+  return {
+    itemId: session.workspace_id,
+    windowId: "sessions",
+    role: session.archived ? "archived" : (session.agent_id ?? "chat"),
+    text: [session.title ?? session.name, session.first_ask].filter(Boolean).join("\n"),
+  };
+}
+
+/**
+ * scope "project" results as card rows, so the snippet list renders them: search hits and read
+ * parts grouped under their workspace, sessions under one "sessions" group.
+ */
+const PROJECT_ROWS: Record<string, ProjectRows> = {
+  list_sessions: (result) => (result.sessions ?? []).map(sessionItem),
+  read: (result) =>
+    (result.parts ?? []).map((part) => ({
+      itemId: `${part.item_id}.${part.part}`,
+      windowId: result.workspace_id ?? "",
+      role: part.role,
+      text: part.text,
+    })),
+  search: (result) =>
+    (result.hits ?? []).map((hit) => ({
+      itemId: `${hit.item_id}.${hit.part}`,
+      windowId: hit.title ?? hit.workspace_id,
+      role: hit.role,
+      text: hit.snippet,
+    })),
+};
+
+function projectItems(
+  args: SessionHistoryToolArgs,
+  result: SessionHistoryDisplayResult
+): SessionHistoryItem[] | null {
+  const rows = args.scope === "project" ? lookup(PROJECT_ROWS, args.action) : undefined;
+  return rows ? rows(result) : null;
+}
+
+interface NoteLine {
+  key: string;
+  warn: boolean;
+  text: string;
+}
+
+function hasMoreLine(
+  action: SessionHistoryAction,
+  project: boolean,
+  result: SessionHistoryDisplayResult
+): NoteLine | null {
+  // read_item never reports has_more.
+  if (!result.has_more || action === "read_item") return null;
+  const text = project && action === "search" ? PROJECT_SEARCH_MORE_NOTE : HAS_MORE_NOTES[action];
+  return { key: "more", warn: false, text };
+}
+
+function coverageLine(result: SessionHistoryDisplayResult): NoteLine | null {
+  const coverage = result.coverage;
+  if (coverage == null || coverage.pending === 0) return null;
+  return {
+    key: "coverage",
+    warn: true,
+    text: `${formatCount(coverage.pending)} of ${formatCount(coverage.sessions)} sessions are not indexed yet; results are partial.`,
+  };
+}
+
+function noteLines(
+  action: SessionHistoryAction,
+  project: boolean,
+  result: SessionHistoryDisplayResult
+): NoteLine[] {
+  const truncated: NoteLine | null = result.truncated
+    ? { key: "cut", warn: false, text: "Text was shortened to fit the response size limit." }
+    : null;
+  // Unknown (newer) warning codes render verbatim; the prefix keeps a code such as "more" from
+  // colliding with the keys above.
+  const warnings = (result.warnings ?? []).map((warning) => ({
+    key: `warning:${warning}`,
+    warn: true,
+    text: lookup(WARNING_MESSAGES, warning) ?? warning,
+  }));
+  return [
+    hasMoreLine(action, project, result),
+    truncated,
+    coverageLine(result),
+    ...warnings,
+  ].filter((line): line is NoteLine => line != null);
+}
 
 const ResultNotes: React.FC<{
   action: SessionHistoryAction;
+  project: boolean;
   result: SessionHistoryDisplayResult;
 }> = (props) => {
-  const lines: Array<{ key: string; warn: boolean; text: string }> = [];
-  // read_item never reports has_more.
-  if (props.result.has_more && props.action !== "read_item") {
-    lines.push({ key: "more", warn: false, text: HAS_MORE_NOTES[props.action] });
-  }
-  if (props.result.truncated) {
-    lines.push({
-      key: "cut",
-      warn: false,
-      text: "Text was shortened to fit the response size limit.",
-    });
-  }
-  for (const warning of props.result.warnings ?? []) {
-    // Unknown (newer) codes render verbatim; the prefix keeps a code such as "more" from
-    // colliding with the keys above.
-    lines.push({
-      key: `warning:${warning}`,
-      warn: true,
-      text: lookup(WARNING_MESSAGES, warning) ?? warning,
-    });
-  }
+  const lines = noteLines(props.action, props.project, props.result);
   if (lines.length === 0) return null;
   return (
     <div className="flex flex-col gap-[3px]">
@@ -553,33 +662,51 @@ const STATUS_NOTES: Record<ToolStatus, string> = {
   redacted: "Result redacted.",
 };
 
+const StatusNote: React.FC<{ status: ToolStatus }> = (props) => {
+  const loading = props.status === "executing" || props.status === "backgrounded";
+  return (
+    <div className="text-muted py-1 italic">
+      {STATUS_NOTES[props.status]}
+      {loading && <LoadingDots />}
+    </div>
+  );
+};
+
+const FailureNote: React.FC<{
+  action: SessionHistoryAction;
+  result: SessionHistoryDisplayResult;
+}> = (props) => (
+  // wrap-anywhere: an unknown error code or a notice can be one long unbroken token.
+  <ErrorBox data-testid="session-history-error" className="wrap-anywhere">
+    <div>
+      {props.result.error != null
+        ? errorMessage(props.action, props.result.error)
+        : STATUS_NOTES.failed}
+    </div>
+    {props.result.notice && (
+      <div className="text-muted mt-[3px] text-[10.5px]">{props.result.notice}</div>
+    )}
+  </ErrorBox>
+);
+
 const ResultBody: React.FC<{
   args: SessionHistoryToolArgs;
   result: SessionHistoryDisplayResult | null;
   status: ToolStatus;
 }> = (props) => {
   const { args, result } = props;
-  if (result == null) {
-    const loading = props.status === "executing" || props.status === "backgrounded";
-    return (
-      <div className="text-muted py-1 italic">
-        {STATUS_NOTES[props.status]}
-        {loading && <LoadingDots />}
-      </div>
-    );
-  }
-  if (!result.success) {
-    return (
-      // wrap-anywhere: an unknown error code or a notice can be one long unbroken token.
-      <ErrorBox data-testid="session-history-error" className="wrap-anywhere">
-        <div>
-          {result.error != null ? errorMessage(args.action, result.error) : STATUS_NOTES.failed}
-        </div>
-        {result.notice && <div className="text-muted mt-[3px] text-[10.5px]">{result.notice}</div>}
-      </ErrorBox>
-    );
-  }
+  if (result == null) return <StatusNote status={props.status} />;
+  if (!result.success) return <FailureNote action={args.action} result={result} />;
   const empty = (message: string) => <div className="text-muted py-1 italic">{message}</div>;
+  const project = projectItems(args, result);
+  if (project != null) {
+    // Snippets carry the index's own match marks, so no query highlight is layered on top.
+    return project.length > 0 ? (
+      <ItemList items={project} query={null} />
+    ) : (
+      empty("No matching rows.")
+    );
+  }
   const items = result.items ?? [];
   switch (args.action) {
     case "list_windows": {
@@ -601,6 +728,10 @@ const ResultBody: React.FC<{
       const item = items.at(0);
       return item != null ? <ReadExcerpt item={item} /> : empty("No row returned.");
     }
+    case "list_sessions":
+    case "read":
+      // Project-only actions without scope "project" fail before returning rows.
+      return empty("No rows returned.");
   }
 };
 
@@ -669,7 +800,13 @@ export const SessionHistoryToolCall: React.FC<SessionHistoryToolCallProps> = (pr
           <div className="flex flex-col gap-2">
             <ScopeChips args={args} />
             <ResultBody args={args} result={result} status={status} />
-            {result?.success && <ResultNotes action={args.action} result={result} />}
+            {result?.success && (
+              <ResultNotes
+                action={args.action}
+                project={args.scope === "project"}
+                result={result}
+              />
+            )}
             {result?.success && result.notice && (
               <div className="text-muted text-[10px] wrap-anywhere opacity-70">{result.notice}</div>
             )}
