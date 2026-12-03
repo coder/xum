@@ -5614,7 +5614,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         agentId: "exec",
         overrides: {},
         toolChars: 46_000,
-        systemChars: 6_500,
+        // The memory guidance asks for transcript sources (measured 6524).
+        systemChars: 6_600,
       },
       {
         label: "explore sub-agent",
@@ -5635,7 +5636,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         agentId: "exec",
         overrides: { kind: "scratch" as const },
         toolChars: 43_800,
-        systemChars: 6_700,
+        // The memory guidance asks for transcript sources (measured 6703).
+        systemChars: 6_800,
         // A scratch chat has no repository, and its sub-agents never return patches.
         absentTools: ["review_pane_get", "review_pane_update", "task_apply_git_patch"],
       },

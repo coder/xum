@@ -421,10 +421,11 @@ function sourcesRejection(
  * input and in the text alike; a run without a ledger (harvest, refine) adds no citation.
  */
 function writeRails(rails: MutationRails, input: MemoryCommandInput): MemoryWriteOptions {
+  const ledger = rails.sourceLedger;
   return {
     rejectSecretLike: rails.rejectSecretLike,
     sources: input.sources,
-    checkSources: rails.sourceLedger?.resolveCitations,
+    checkSources: ledger ? (raw) => ledger.resolveCitations(raw) : undefined,
   };
 }
 
