@@ -54,7 +54,8 @@ import {
 
 // Bump to drop and rebuild every index on the next open (schema or projection change).
 // 2: content, titles and names are redacted when written. 3: chat.jsonl resumes (chat_bytes).
-export const HISTORY_INDEX_SCHEMA_VERSION = 3;
+// 4: tool calls clipped to 1,000/600 characters.
+export const HISTORY_INDEX_SCHEMA_VERSION = 4;
 // Rows above this are not parsed: they count as unreadable, and an unreadable row that may be a
 // reset hides everything before it (fail closed).
 export const HISTORY_INDEX_MAX_ROW_BYTES = 32 * 1024 * 1024;

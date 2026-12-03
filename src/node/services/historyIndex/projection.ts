@@ -121,9 +121,11 @@ export interface IndexedPart {
 }
 
 // Each side of a tool call keeps this many characters; the rest is cut with a visible marker.
-// Tool outputs dominate transcript bytes, and their first lines carry most of the signal.
-export const INDEX_TOOL_INPUT_MAX_CHARS = 2_000;
-export const INDEX_TOOL_OUTPUT_MAX_CHARS = 2_000;
+// Tool outputs dominate transcript bytes, and their first lines carry most of the signal. On a
+// 1.4 GB sample of real sessions, 2,000/2,000 built a 0.59x index and 1,000/600 a 0.51x one;
+// most of what is left is agent-written user rows (briefs and reports), kept whole for recall.
+export const INDEX_TOOL_INPUT_MAX_CHARS = 1_000;
+export const INDEX_TOOL_OUTPUT_MAX_CHARS = 600;
 
 /** `text` cut to `max` UTF-16 units (never inside a surrogate pair), with a visible marker. */
 export function clipWithMarker(text: string, max: number): string {
