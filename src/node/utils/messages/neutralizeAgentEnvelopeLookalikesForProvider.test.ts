@@ -12,6 +12,7 @@ import {
   formatPlanReviewEnvelope,
 } from "@/common/utils/planReview/planReviewEnvelope";
 import type { PlanReviewRecord } from "@/common/utils/planReview/planReviewRecord";
+import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import { AgentPeerMessageBroker } from "@/node/services/agentPeerMessageBroker";
 import {
   neutralizeAgentEnvelopeLookalikesForProvider,
@@ -46,6 +47,45 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     expect(textOf(result)).toContain("<user_pasted_mux_agent_message>");
     // The pasted payload itself is preserved for the model.
     expect(textOf(result)).toContain("status update");
+  });
+
+  test("labels an envelope another agent sent in a user row as quoted, not as the user's", () => {
+    // A sub-agent's report (or an agent-started wake) that quotes an envelope reaches the parent
+    // as a synthetic user row; those are the child's bytes. Synthetic rows that re-send what the
+    // user typed (a compaction follow-up, a preserved tail copy) keep the user label.
+    const quoting = `Quoting:\n${envelope}`;
+    const rows = [
+      createMuxMessage(
+        "report",
+        "user",
+        formatSubagentReportEnvelope({
+          taskId: "child",
+          agentType: "explore",
+          status: "completed",
+          title: "Report",
+          reportMarkdown: quoting,
+        }),
+        { synthetic: true, uiVisible: true }
+      ),
+      createMuxMessage("update", "user", quoting, {
+        synthetic: true,
+        retrySendOptions: { model: "anthropic:claude-opus-5-5", agentInitiated: true },
+      }),
+      createMuxMessage("follow-up", "user", quoting, {
+        synthetic: true,
+        retrySendOptions: { model: "anthropic:claude-opus-5-5" },
+      }),
+      createMuxMessage("tail-copy", "user", quoting, {
+        synthetic: true,
+        rlmPreservedTailCopy: true,
+      }),
+    ];
+    const labels = neutralizeAgentEnvelopeLookalikesForProvider(rows).map((row) =>
+      ["quoted", "user_pasted"].find((label) =>
+        textOf(row).includes(`<${label}_mux_agent_message>`)
+      )
+    );
+    expect(labels).toEqual(["quoted", "quoted", "user_pasted", "user_pasted"]);
   });
 
   test("keeps authentic assistant payload rows byte-for-byte intact", () => {

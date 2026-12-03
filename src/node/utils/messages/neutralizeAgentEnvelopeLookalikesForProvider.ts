@@ -7,6 +7,7 @@ import {
   type AgentMessageEnvelope,
   type AgentPeerMessageMeta,
 } from "@/common/utils/agentMessageEnvelope";
+import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import {
   getAuthenticPlanReviewRecord,
   neutralizePlanReviewEnvelopeLookalikes,
@@ -56,12 +57,13 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
     // envelope text part describe the same record (getAuthenticPlanReviewRecord); a row that
     // fails that cross-check is treated like any pasted text.
     const isAuthenticPlanReviewRow = getAuthenticPlanReviewRecord(msg) !== null;
+    const source = textSourceOf(msg);
 
     let msgChanged = false;
     const nextParts = msg.parts.map((part) => {
       if (part.type === "text") {
         let text = part.text;
-        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text, textSourceOf(msg));
+        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text, source);
         if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text);
         if (text === part.text) {
           return part;
@@ -110,8 +112,22 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
  * result); any other assistant row is the model's own reply.
  */
 function textSourceOf(msg: MuxMessage): AgentEnvelopeLookalikeSource {
-  if (msg.role === "user") return "user";
+  if (msg.role === "user") return isAgentSourcedUserRow(msg) ? "quoted" : "user";
   return isFamilyMessagePayloadRow(msg) ? "quoted" : "self";
+}
+
+/**
+ * A user row that carries another agent's bytes: a sub-agent's report (the UI's own test,
+ * synthetic plus a report envelope, which survives tail and side-chat copies) or a send an agent
+ * started (progress updates, monitor wakes). `synthetic` alone is not enough: a compaction
+ * follow-up re-sends what the user typed as a synthetic row, and so does a preserved tail copy.
+ */
+function isAgentSourcedUserRow(msg: MuxMessage): boolean {
+  if (msg.metadata?.synthetic !== true) return false;
+  if (msg.metadata.retrySendOptions?.agentInitiated === true) return true;
+  return msg.parts.some(
+    (part) => part.type === "text" && parseSubagentReportEnvelope(part.text) != null
+  );
 }
 
 /**
