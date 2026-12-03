@@ -23,6 +23,7 @@ import {
   type MemoryService,
   type MemoryWriteOptions,
 } from "@/node/services/memoryService";
+import { resolveSourceInput, type SourceResolution } from "@/node/services/memorySources";
 
 /**
  * Safe default: without an explicit policy, every shared scope is read-only. The session scope is
@@ -149,16 +150,58 @@ export const createMemoryTool: ToolFactory = (config: ToolConfiguration) => {
     description: buildMemoryDescription(config),
     inputSchema: TOOL_DEFINITIONS.memory.schema,
     execute: async (input, { toolCallId, abortSignal }): Promise<MemoryToolResult> => {
+      const sources = toolSources(config, input.sources);
+      if (sources?.ok === false) return { success: false, error: sources.error };
       // A stopped stream must not commit a late write. Project and global memory reach other
       // workspaces' models, and an agent copies tool output into memory as readily as harvest and
       // dream do, so this tool refuses credential-like text with the same guard they use.
       return executeMemoryCommand(memoryService, ctx, input, checkWriteAccess, toolCallId, {
         abortSignal,
         rejectSecretLike: true,
+        addSources: sources?.sources,
       });
     },
   });
 };
+
+/**
+ * The tool's `sources` input checked against what this agent may read: its own transcript
+ * (`self:`) and the workspaces of its project's history index. Null when none were given.
+ */
+function toolSources(
+  config: ToolConfiguration,
+  raw: readonly string[] | null | undefined
+): SourceResolution | null {
+  if (raw == null || raw.length === 0) return null;
+  const workspaceId = config.workspaceId;
+  return resolveSourceInput(raw, {
+    workspaceId,
+    readableWorkspaceIds: () => {
+      const scope = workspaceId ? config.historyIndexService?.projectScope(workspaceId) : null;
+      return scope ? new Set(scope.map((entry) => entry.workspaceId)) : null;
+    },
+  });
+}
+
+const SOURCED_COMMANDS: ReadonlySet<MemoryCommandInput["command"]> = new Set([
+  "create",
+  "str_replace",
+  "insert",
+]);
+
+/**
+ * Throws when `input.sources` cannot be used. Fails closed: a caller that did not resolve the
+ * input into `addSources` (a run with no source policy) must not drop the citations silently.
+ */
+function assertSourcesUsable(input: MemoryCommandInput, options?: MemoryWriteOptions): void {
+  if (input.sources == null || input.sources.length === 0) return;
+  if (!SOURCED_COMMANDS.has(input.command)) {
+    throw new Error("sources applies only to create, str_replace and insert");
+  }
+  if (options?.addSources === undefined) {
+    throw new Error("this memory tool cannot record sources; leave sources out");
+  }
+}
 
 /** Parsed memory tool input (post-schema; shared by the tool and the consolidation runner). */
 export type MemoryCommandInput = z.infer<(typeof TOOL_DEFINITIONS.memory)["schema"]>;
@@ -210,6 +253,7 @@ export async function executeMemoryCommand(
   }
 ): Promise<MemoryToolResult> {
   try {
+    assertSourcesUsable(input, options);
     switch (input.command) {
       case "view": {
         if (input.path == null) {

@@ -2701,6 +2701,12 @@ export const TOOL_DEFINITIONS = {
           .nullish()
           .describe("view on a file: 1-based start line"),
         limit: z.number().int().positive().nullish().describe("view on a file: number of lines"),
+        sources: z
+          .array(z.string())
+          .nullish()
+          .describe(
+            "create, str_replace, insert: transcript rows the fact came from, as self:<n> (this chat's [id: n] marker) or <workspace_id>:<item_id> (a session_history scope \"project\" row); added to the file's frontmatter sources: line"
+          ),
       })
     ),
   },

@@ -52,6 +52,7 @@ import {
 } from "@/node/services/refinement/targetMutationLocks";
 import { memoryLogicalKey, type MemoryMetaService } from "@/node/services/memoryMeta";
 import { addsSecretLike, containsSecretLike } from "@/node/services/memorySecretRedaction";
+import { withMemorySources, type MemorySource } from "@/node/services/memorySources";
 import {
   adoptionTargetPresence,
   adoptionTargetStamp,
@@ -3101,7 +3102,8 @@ export class MemoryService extends EventEmitter {
     return this.runCommand(ctx, async () => {
       const parsed = parseMemoryPath(virtualPath);
       const scope = this.requireFilePath(parsed, virtualPath);
-      assertWithinFileSizeCap(fileText);
+      const text = withMemorySources(fileText, options?.addSources ?? []);
+      assertWithinFileSizeCap(text);
       const store = await this.resolveStore(ctx, scope, parsed.relPath);
       return withTargetMutationLock(this.config.rootDir, this.storeLockKey(store), async () => {
         // create is a write: materialize the scope root on first use — but
@@ -3123,9 +3125,9 @@ export class MemoryService extends EventEmitter {
           );
         }
         assertNoSecretPath(options, virtualPath);
-        assertNoNewSecret(options, "", fileText, virtualPath);
+        assertNoNewSecret(options, "", text, virtualPath);
         await this.assertMutationCommittable(ctx, store, abortSignal, virtualPath);
-        await store.writeFile(parsed.relPath, fileText);
+        await store.writeFile(parsed.relPath, text);
         // Row is written before the create is acknowledged (mutation → row → ack).
         await this.journalRefinement(
           ctx,
@@ -3133,7 +3135,7 @@ export class MemoryService extends EventEmitter {
           { op: "delete-files", paths: [store.physicalPath(parsed.relPath)] },
           actor,
           toolCallId,
-          [{ path: store.physicalPath(parsed.relPath), content: fileText }],
+          [{ path: store.physicalPath(parsed.relPath), content: text }],
           options
         );
         await this.recordUsage(ctx, scope, parsed.relPath, { write: true });
@@ -3165,7 +3167,10 @@ export class MemoryService extends EventEmitter {
       const store = await this.resolveStore(ctx, scope, parsed.relPath);
       return withTargetMutationLock(this.config.rootDir, this.storeLockKey(store), async () => {
         const content = await this.readTextFileForEdit(store, parsed.relPath, virtualPath);
-        const updated = computeStrReplaceUpdate(content, oldStr, newStr, virtualPath);
+        const updated = withMemorySources(
+          computeStrReplaceUpdate(content, oldStr, newStr, virtualPath),
+          options?.addSources ?? []
+        );
         assertWithinFileSizeCap(updated);
         assertNoNewSecret(options, content, updated, virtualPath);
         await this.assertMutationCommittable(ctx, store, abortSignal, virtualPath);
@@ -3221,7 +3226,8 @@ export class MemoryService extends EventEmitter {
           }
         }
         const content = await this.readTextFileForEdit(store, parsed.relPath, virtualPath);
-        const { updated, insertedLineCount } = computeInsertUpdate(content, insertLine, insertText);
+        const inserted = computeInsertUpdate(content, insertLine, insertText);
+        const updated = withMemorySources(inserted.updated, options?.addSources ?? []);
         assertWithinFileSizeCap(updated);
         assertNoNewSecret(options, content, updated, virtualPath);
         await this.assertMutationCommittable(ctx, store, abortSignal, virtualPath);
@@ -3243,7 +3249,7 @@ export class MemoryService extends EventEmitter {
         this.emitChange(ctx, scope, parsed.relPath, actor);
         return {
           success: true as const,
-          output: `Inserted ${insertedLineCount} line(s) into ${toVirtualPath(scope, parsed.relPath)} after line ${insertLine}`,
+          output: `Inserted ${inserted.insertedLineCount} line(s) into ${toVirtualPath(scope, parsed.relPath)} after line ${insertLine}`,
         };
       });
     });
@@ -3916,6 +3922,13 @@ export interface MemoryWriteOptions {
    * refinement journal when its row would carry credential-like text (see journalRefinement).
    */
   rejectSecretLike?: boolean;
+  /**
+   * Transcript citations to merge into the file's frontmatter `sources:` line (create,
+   * str_replace, insert). Already resolved and checked by the caller's tool boundary; merged
+   * INSIDE the mutation lock against the content being replaced, so a concurrent edit to the
+   * line is never lost.
+   */
+  addSources?: readonly MemorySource[];
 }
 
 /**

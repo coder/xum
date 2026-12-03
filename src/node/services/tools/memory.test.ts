@@ -7,10 +7,13 @@ import { Config } from "@/node/config";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import type { InitStateManager } from "@/node/services/initStateManager";
 import {
+  extractMemoryDescription,
   MemoryService,
   projectMemoryDirName,
   type MemoryScopeContext,
 } from "@/node/services/memoryService";
+import type { ProjectConfig, ProjectsConfig } from "@/common/types/project";
+import { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { MemoryMetaService } from "@/node/services/memoryMeta";
 import { RefinementEvidenceSchema } from "@/common/types/refinement";
 import { readRefinementEvents } from "@/node/services/refinement/refinementTestHelpers";
@@ -624,5 +627,168 @@ describe("memory tool refinement journal", () => {
     }
 
     expect(await readRefinementEvents(sessionDir)).toHaveLength(before);
+  });
+});
+
+describe("memory tool sources", () => {
+  // The project scope the history index derives from config: ws-tool and peer share a project,
+  // other is in another one. Only projectScope runs, so the index's worker never starts.
+  function withProjectHistory(fixture: MemoryToolFixture): Tool {
+    const projects: ProjectsConfig["projects"] = new Map<string, ProjectConfig>([
+      [
+        FIXTURE_PROJECT_PATH,
+        {
+          workspaces: [
+            { path: "/w/tool", id: "ws-tool", name: "tool" },
+            { path: "/w/peer", id: "peer", name: "peer" },
+          ],
+        },
+      ],
+      ["/other/project", { workspaces: [{ path: "/w/other", id: "other", name: "other" }] }],
+    ]);
+    const sessionsDir = path.join(fixture.xumHome, "sessions");
+    fixture.config.historyIndexService = new HistoryIndexService(
+      { rootDir: fixture.xumHome, sessionsDir, loadConfigOrDefault: () => ({ projects }) },
+      () => true
+    );
+    return createMemoryTool(fixture.config);
+  }
+  const lockFile = (fixture: MemoryToolFixture) =>
+    path.join(fixture.xumHome, "memory", "global", "lock.md");
+
+  it("records self: and same-project citations in the frontmatter, merged across edits", async () => {
+    using fixture = await createFixture();
+    const tool = withProjectHistory(fixture);
+
+    expect(
+      await run(tool, {
+        command: "create",
+        path: "/memories/global/lock.md",
+        file_text: "---\ndescription: Lock facts\n---\nThe lock is stale after a crash.\n",
+        sources: ["self:12", "peer:3"],
+      })
+    ).toMatchObject({ success: true });
+    expect(
+      await run(tool, {
+        command: "insert",
+        path: "/memories/global/lock.md",
+        // Line 5: the create's own sources line is now part of the frontmatter.
+        insert_line: 5,
+        insert_text: "Delete it only after the pid check.",
+        sources: ["self:12", "self:20"],
+      })
+    ).toMatchObject({ success: true });
+
+    expect(await fsPromises.readFile(lockFile(fixture), "utf-8")).toBe(
+      "---\ndescription: Lock facts\nsources: [peer:3, ws-tool:12, ws-tool:20]\n---\n" +
+        "The lock is stale after a crash.\nDelete it only after the pid check.\n"
+    );
+    const viewed = await run(tool, { command: "view", path: "/memories/global/lock.md" });
+    expect(viewed.success && viewed.output).toContain("sources: [peer:3, ws-tool:12, ws-tool:20]");
+  });
+
+  it("refuses a citation of a workspace outside the caller's project", async () => {
+    using fixture = await createFixture();
+    const tool = withProjectHistory(fixture);
+    await run(tool, { command: "create", path: "/memories/global/lock.md", file_text: "fact\n" });
+
+    const result = await run(tool, {
+      command: "str_replace",
+      path: "/memories/global/lock.md",
+      old_str: "fact",
+      new_str: "fact two",
+      sources: ["other:4"],
+    });
+    expect(result.success).toBe(false);
+    expect(await fsPromises.readFile(lockFile(fixture), "utf-8")).toBe("fact\n");
+  });
+
+  it("accepts only self: citations without a project history index", async () => {
+    using fixture = await createFixture();
+    const refused = await run(fixture.tool, {
+      command: "create",
+      path: "/memories/global/lock.md",
+      file_text: "fact\n",
+      sources: ["peer:3"],
+    });
+    expect(refused.success).toBe(false);
+    expect(await pathExists(lockFile(fixture))).toBe(false);
+
+    const created = await run(fixture.tool, {
+      command: "create",
+      path: "/memories/global/lock.md",
+      file_text: "fact\n",
+      sources: ["self:7"],
+    });
+    expect(created.success).toBe(true);
+    expect(await fsPromises.readFile(lockFile(fixture), "utf-8")).toContain("sources: [ws-tool:7]");
+  });
+
+  // An older build, and every write path here that does not cite (harvest, refine, the Memory
+  // tab), edits memory as text: the sources line must survive an edit that never mentions it.
+  it("keeps the sources line through an edit that ignores sources", async () => {
+    using fixture = await createFixture();
+    const tool = withProjectHistory(fixture);
+    await run(tool, {
+      command: "create",
+      path: "/memories/global/lock.md",
+      file_text: "---\ndescription: Lock facts\n---\nstale after a crash\n",
+      sources: ["self:12"],
+    });
+    const ctx: MemoryScopeContext = {
+      runtime: new LocalRuntime(fixture.checkout),
+      checkoutCwd: fixture.checkout,
+      workspaceId: "ws-tool",
+      projectPath: FIXTURE_PROJECT_PATH,
+    };
+
+    const edited = await executeMemoryCommand(
+      fixture.config.memoryService!,
+      ctx,
+      {
+        command: "str_replace",
+        path: "/memories/global/lock.md",
+        old_str: "a crash",
+        new_str: "a reboot",
+      },
+      () => null
+    );
+    expect(edited.success).toBe(true);
+    const content = await fsPromises.readFile(lockFile(fixture), "utf-8");
+    expect(content).toBe(
+      "---\ndescription: Lock facts\nsources: [ws-tool:12]\n---\nstale after a reboot\n"
+    );
+    expect(extractMemoryDescription(content)).toBe("Lock facts");
+  });
+
+  // Fail closed: a caller with no source policy must not drop citations or store unchecked ones.
+  it("refuses sources where the caller resolved none", async () => {
+    using fixture = await createFixture();
+    const ctx: MemoryScopeContext = {
+      runtime: new LocalRuntime(fixture.checkout),
+      checkoutCwd: fixture.checkout,
+      workspaceId: "ws-tool",
+      projectPath: FIXTURE_PROJECT_PATH,
+    };
+    const unresolved = await executeMemoryCommand(
+      fixture.config.memoryService!,
+      ctx,
+      {
+        command: "create",
+        path: "/memories/global/lock.md",
+        file_text: "fact\n",
+        sources: ["x:1"],
+      },
+      () => null
+    );
+    expect(unresolved.success).toBe(false);
+    expect(await pathExists(lockFile(fixture))).toBe(false);
+
+    const onView = await run(fixture.tool, {
+      command: "view",
+      path: "/memories/global/",
+      sources: ["self:1"],
+    });
+    expect(onView.success).toBe(false);
   });
 });
