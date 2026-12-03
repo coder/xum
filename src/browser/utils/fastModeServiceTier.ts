@@ -64,6 +64,33 @@ export function resolveChatServiceTier(
   return providerConfig?.serviceTier;
 }
 
+/**
+ * Whether the Fast toggle shows, and the speed it shows. A model known to support Fast on its
+ * route shows the chat's pick with that provider's default filled in. A Settings default whose
+ * model is only picked at launch (`deferred`) has no provider yet: like Pro, it offers Fast and
+ * shows only its own stored pick, and the send path gates the speed per model and route.
+ */
+export function resolveFastModeToggle(input: {
+  fastModeProvider: FastModeProvider | null;
+  deferred: boolean;
+  serviceTier: ServiceTier | undefined;
+  providersConfig: ProvidersConfigMap | null | undefined;
+}): { available: boolean; serviceTier: ServiceTier | undefined } {
+  if (input.fastModeProvider != null) {
+    return {
+      available: true,
+      serviceTier: resolveChatServiceTier(
+        input.fastModeProvider,
+        input.serviceTier,
+        input.providersConfig
+      ),
+    };
+  }
+  return input.deferred
+    ? { available: true, serviceTier: input.serviceTier }
+    : { available: false, serviceTier: undefined };
+}
+
 /** Turning a premium tier off must not re-inherit a premium provider default. */
 export function toggleServiceTier(
   current: ServiceTier | undefined,

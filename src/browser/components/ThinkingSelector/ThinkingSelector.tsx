@@ -12,7 +12,7 @@ import { useThinkingLevel } from "@/browser/hooks/useThinkingLevel";
 import { stopKeyboardPropagation } from "@/browser/utils/events";
 import {
   getFastModeProvider,
-  resolveChatServiceTier,
+  resolveFastModeToggle,
   toggleServiceTier,
   type PremiumServiceTier,
   ultrafastModeAvailable as getUltrafastModeAvailable,
@@ -165,7 +165,13 @@ export const ThinkingSelectorControl: React.FC<ThinkingSelectorControlProps> = (
         }),
     };
   })();
-  const fastModeAvailable = fastModeProvider != null;
+  const fastMode = resolveFastModeToggle({
+    fastModeProvider,
+    deferred: modelCapabilitiesDeferred && props.allowFastMode !== false,
+    serviceTier: props.serviceTier,
+    providersConfig,
+  });
+  const fastModeAvailable = fastMode.available;
   // Deferred capabilities cannot prove Cyber's exact model and direct route, unlike Pro.
   const cyberModeAvailable =
     !modelCapabilitiesDeferred &&
@@ -180,10 +186,7 @@ export const ThinkingSelectorControl: React.FC<ThinkingSelectorControlProps> = (
   const cyberModeActive =
     !reasoningModeInherited && cyberModeAvailable && props.reasoningMode === "cyber";
   // Like the thinking level, speed is the chat's choice for every provider.
-  const chatServiceTier =
-    fastModeProvider != null
-      ? resolveChatServiceTier(fastModeProvider, props.serviceTier, providersConfig)
-      : undefined;
+  const chatServiceTier = fastMode.serviceTier;
   const fastModeActive = chatServiceTier === "priority";
   const ultrafastModeActive = ultrafastModeAvailable && chatServiceTier === "ultrafast";
   const hasMenu =
@@ -210,7 +213,7 @@ export const ThinkingSelectorControl: React.FC<ThinkingSelectorControlProps> = (
   }, [isOpen]);
 
   const handleFastModeToggle = (targetServiceTier: PremiumServiceTier = "priority") => {
-    if (providersConfig == null || fastModeProvider == null) return;
+    if (!fastModeAvailable) return;
     props.onServiceTierChange?.(toggleServiceTier(chatServiceTier, targetServiceTier));
   };
 

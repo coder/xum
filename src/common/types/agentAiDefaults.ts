@@ -11,7 +11,8 @@ import { coerceOpenAIReasoningMode, coerceThinkingLevel, type ThinkingLevel } fr
 
 export type { AgentAiDefaults, AgentAiDefaultsEntry, AgentAiSubagentProfile };
 
-const SUBAGENT_PROFILE_FIELDS = [
+/** The fields of a sparse delegated (`subagent`) profile. */
+export const AGENT_AI_SUBAGENT_PROFILE_FIELDS = [
   "modelString",
   "thinkingLevel",
   "reasoningMode",
@@ -43,7 +44,7 @@ function legacyProfileOf(profile: AgentAiSubagentProfile | undefined): AgentAiSu
 
 /** The entry fields other than the nested delegated `subagent` profile. */
 export const AGENT_AI_DEFAULTS_SCALAR_FIELDS = [
-  ...SUBAGENT_PROFILE_FIELDS,
+  ...AGENT_AI_SUBAGENT_PROFILE_FIELDS,
   "autoModelRouting",
   "autoThinkingLevel",
   "enabled",
@@ -51,7 +52,7 @@ export const AGENT_AI_DEFAULTS_SCALAR_FIELDS = [
 ] as const;
 
 function isEmptyProfile(profile: AgentAiSubagentProfile): boolean {
-  return SUBAGENT_PROFILE_FIELDS.every((field) => profile[field] === undefined);
+  return AGENT_AI_SUBAGENT_PROFILE_FIELDS.every((field) => profile[field] === undefined);
 }
 
 /** An entry that sets nothing; callers drop it to keep the map sparse. */
@@ -75,7 +76,7 @@ function pruneSubagentProfile(
   explicitFields?: AgentAiSubagentProfile
 ): AgentAiSubagentProfile | undefined {
   const pruned: AgentAiSubagentProfile = { ...profile };
-  for (const field of SUBAGENT_PROFILE_FIELDS) {
+  for (const field of AGENT_AI_SUBAGENT_PROFILE_FIELDS) {
     if (explicitFields?.[field] === undefined && pruned[field] === base[field]) {
       delete pruned[field];
     }

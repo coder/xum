@@ -255,6 +255,27 @@ function getLatestSavePayload(saveConfig: ReturnType<typeof mock>) {
   };
 }
 
+/** Anthropic documents Fast mode for this model on the direct API (see anthropicFastMode.ts). */
+const FAST_CAPABLE_MODEL = "anthropic:claude-opus-5-5";
+
+/** Opens the card's Reasoning menu unless it is open, and returns its Fast mode toggle. */
+function openFastToggle(container: HTMLElement): HTMLElement {
+  if (within(container).queryByRole("listbox", { name: "Reasoning effort" }) == null) {
+    fireEvent.click(within(container).getByRole("button", { name: "Reasoning" }));
+  }
+  const toggle = container.querySelector('[data-component="FastModeToggle"]');
+  if (!(toggle instanceof HTMLElement)) throw new Error("Fast mode toggle not rendered");
+  return toggle;
+}
+
+function clickFastToggle(container: HTMLElement): void {
+  fireEvent.click(openFastToggle(container));
+}
+
+function readFastToggle(container: HTMLElement): string | null {
+  return openFastToggle(container).getAttribute("aria-pressed");
+}
+
 // The Reasoning control is the shared ThinkingSelectorControl (inline menu, not
 // a native select), so tests drive it by opening the trigger and clicking rows.
 function selectReasoningOption(container: HTMLElement, optionName: string) {
@@ -441,7 +462,12 @@ describe("TasksSection Exec subagent defaults", () => {
           .getByRole("button", { name: /Pro mode/ })
           .getAttribute("aria-pressed")
       ).toBe("mixed");
-      expect(within(row).queryByRole("button", { name: /Fast mode/ })).toBeNull();
+      // Fast is offered for the launch-time model but not borrowed from global Exec.
+      expect(
+        within(row)
+          .getByRole("button", { name: /Fast mode/ })
+          .getAttribute("aria-pressed")
+      ).toBe("false");
       expect(view.saveConfig).not.toHaveBeenCalled();
     }
   );
@@ -851,6 +877,62 @@ describe("TasksSection Exec subagent defaults", () => {
 
     expect(within(card).getByRole("listbox", { name: "Reasoning effort" })).toBeTruthy();
     expect(card.querySelector('[data-component="ProModeToggle"]')).toBeNull();
+  });
+
+  test("the Exec sub-agent card's Fast toggle saves and clears the delegated speed", async () => {
+    const view = renderTasksSection();
+    const row = await view.findByRole("group", { name: "Exec defaults" });
+
+    // The model is the calling chat's, known only at launch, so Fast is offered (like Pro).
+    expect(readFastToggle(row)).toBe("false");
+    clickFastToggle(row);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec?.subagent).toEqual({
+        serviceTier: "priority",
+      })
+    );
+    expect(readFastToggle(row)).toBe("true");
+
+    // Off returns the card to inherit: the field goes and the emptied entry with it.
+    clickFastToggle(row);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toBeUndefined()
+    );
+    expect(readFastToggle(row)).toBe("false");
+  });
+
+  test("a sub-agent card's Fast toggle saves and clears its speed; UI agent cards offer none", async () => {
+    providersConfigSpy = spyOn(getProvidersConfigStore(), "getConfig").mockReturnValue({
+      anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
+    });
+    const view = renderTasksSection({
+      agentAiDefaults: {
+        explore: { modelString: FAST_CAPABLE_MODEL },
+        plan: { modelString: FAST_CAPABLE_MODEL },
+      },
+    });
+    await view.findByText("Explore");
+    const explore = getAgentCardByName(view, "Explore");
+
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+        serviceTier: "priority",
+      })
+    );
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+      })
+    );
+
+    // Interactive speed stays a per-chat choice, so a UI agent card has no Fast toggle.
+    const plan = getAgentCardByName(view, "Plan");
+    fireEvent.click(within(plan).getByRole("button", { name: "Reasoning" }));
+    expect(within(plan).getByRole("listbox", { name: "Reasoning effort" })).toBeTruthy();
+    expect(plan.querySelector('[data-component="FastModeToggle"]')).toBeNull();
   });
 });
 
