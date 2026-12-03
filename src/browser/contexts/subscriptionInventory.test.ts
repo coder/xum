@@ -53,7 +53,6 @@ const RESTART_RULES: Record<string, RestartRule> = {
   "src/browser/features/Tools/WorkflowRunToolCall.tsx": "capability-check",
   "src/browser/features/desktop/useDesktopConnection.ts": "holder-backoff",
   "src/browser/hooks/useAutoModelRouting.ts": "effect-deps",
-  "src/browser/hooks/useClaudeDesign.ts": "effect-deps",
   "src/browser/hooks/useComputerUse.ts": "effect-deps",
   "src/browser/hooks/useModelFallbacks.ts": "effect-deps",
   "src/browser/stores/AppConfigStore.ts": "store-live-feed",
