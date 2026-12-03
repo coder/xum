@@ -1,4 +1,5 @@
-import type { MuxMessage } from "@/common/types/message";
+import type { MuxMessage, MuxMetadata, MuxTextPart, MuxToolPart } from "@/common/types/message";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { AGENT_MESSAGE_DELIVERY_TOOL_NAME } from "@/common/utils/agentMessageEnvelope";
 import { isDisplayOnlyFilePart } from "@/common/utils/attachments/displayOnlyFileParts";
 import { isMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
@@ -34,23 +35,16 @@ function sanitizeHistoryPayload(
   if (depth > 30) return "[nested data omitted]";
   if (Array.isArray(value))
     return value.map((item) =>
-      sanitizeHistoryPayload(item, depth + 1, kind === "calls" ? "tool" : kind, toolNames)
+      sanitizeHistoryPayload(item, depth + 1, childKind(kind, null), toolNames)
     );
   if (!value || typeof value !== "object") return value;
   const object = value as Record<string, unknown>;
-  if (object.toolName === SESSION_HISTORY_TOOL_NAME) return "[session_history result omitted]";
-  if (object.type === "reasoning") return "[reasoning omitted]";
+  const omitted = omittedPayloadText(object, kind);
+  if (omitted != null) return omitted;
   if (kind === "tool" && typeof object.toolName === "string") toolNames.add(object.toolName);
-  // Only canonical tool-output attachments have recursive media semantics.
-  // SDK-looking JSON and data URLs in ordinary tool arguments/results are text.
-  if (kind === "output" && (isMediaPart(value) || isDisplayOnlyFilePart(value)))
-    return "[media omitted]";
   return Object.fromEntries(
     Object.entries(object)
-      .filter(
-        ([key]) =>
-          !["providerMetadata", "providerOptions", "reasoning", "reasoningContent"].includes(key)
-      )
+      .filter(([key]) => !OMITTED_PAYLOAD_KEYS.has(key))
       .map(([key, item]) => [
         key,
         sanitizeHistoryPayload(item, depth + 1, childKind(kind, key), toolNames),
@@ -58,7 +52,27 @@ function sanitizeHistoryPayload(
   );
 }
 
-function childKind(kind: PayloadKind, key: string): PayloadKind {
+const OMITTED_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+  "providerMetadata",
+  "providerOptions",
+  "reasoning",
+  "reasoningContent",
+]);
+
+/** The placeholder that replaces a whole record, or null when the record is kept. */
+function omittedPayloadText(object: Record<string, unknown>, kind: PayloadKind): string | null {
+  if (object.toolName === SESSION_HISTORY_TOOL_NAME) return "[session_history result omitted]";
+  if (object.type === "reasoning") return "[reasoning omitted]";
+  // Only canonical tool-output attachments have recursive media semantics.
+  // SDK-looking JSON and data URLs in ordinary tool arguments/results are text.
+  if (kind === "output" && (isMediaPart(object) || isDisplayOnlyFilePart(object)))
+    return "[media omitted]";
+  return null;
+}
+
+/** The kind of a child payload: an array item (key null) or an object entry. */
+function childKind(kind: PayloadKind, key: string | null): PayloadKind {
+  if (key === null) return kind === "calls" ? "tool" : kind;
   if (kind === "tool" && key === "output") return "output";
   if (kind === "tool" && key === "nestedCalls") return "calls";
   return kind === "output" ? "output" : "json";
@@ -133,9 +147,7 @@ function toolCallText(record: Record<string, unknown>): string {
   const outputs = [
     toSearchText(record.output),
     ...nested.map((call) =>
-      call && typeof call === "object" && !Array.isArray(call)
-        ? `[nested ${toolCallText(call as Record<string, unknown>)}]`
-        : toSearchText(call)
+      isPlainObject(call) ? `[nested ${toolCallText(call)}]` : toSearchText(call)
     ),
   ].filter((text) => text.length > 0);
   const output = clipWithMarker(outputs.join("\n"), INDEX_TOOL_OUTPUT_MAX_CHARS);
@@ -147,22 +159,89 @@ function toolCallText(record: Record<string, unknown>): string {
  * write through the Xum CLI pass this filter too.
  */
 export function isHumanMessage(message: MuxMessage): boolean {
+  if (message.role !== "user") return false;
   const metadata = message.metadata;
-  const type = metadata?.muxMetadata?.type;
-  return (
-    message.role === "user" &&
-    metadata?.synthetic !== true &&
-    metadata?.retrySendOptions?.agentInitiated !== true &&
-    (type == null || type === "normal" || type === "agent-skill")
-  );
+  if (metadata == null) return true;
+  return !isAgentWritten(metadata) && HUMAN_MESSAGE_TYPES.has(metadata.muxMetadata?.type);
 }
 
-function isSummaryRow(message: MuxMessage): boolean {
-  const compacted = message.metadata?.compacted;
-  return (
-    message.metadata?.compactionBoundary === true ||
-    (compacted !== undefined && compacted !== false)
-  );
+const HUMAN_MESSAGE_TYPES: ReadonlySet<string | undefined> = new Set([
+  undefined,
+  "normal",
+  "agent-skill",
+]);
+
+function isAgentWritten(metadata: MuxMetadata): boolean {
+  return metadata.synthetic === true || metadata.retrySendOptions?.agentInitiated === true;
+}
+
+function isSummaryRow(metadata: MuxMetadata | undefined): boolean {
+  const compacted = metadata?.compacted;
+  return metadata?.compactionBoundary === true || (compacted != null && compacted !== false);
+}
+
+/** What every entry of one row shares. */
+interface RowContext {
+  seq: number;
+  role: MuxMessage["role"];
+  human: boolean;
+  textKind: IndexedPartKind;
+  rowTs: number | null;
+}
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function rowContext(message: MuxMessage): RowContext | null {
+  const seq = message.metadata?.historySequence;
+  if (!Number.isSafeInteger(seq) || (seq as number) < 0) return null;
+  if (isHiddenFromSessionHistory(message)) return null;
+  return {
+    seq: seq as number,
+    role: message.role,
+    human: isHumanMessage(message),
+    textKind: isSummaryRow(message.metadata) ? "summary" : "text",
+    rowTs: finiteOrNull(message.metadata?.timestamp),
+  };
+}
+
+function textEntry(part: MuxTextPart, index: number, row: RowContext): IndexedPart | null {
+  if (typeof part.text !== "string" || part.text.length === 0) return null;
+  return {
+    seq: row.seq,
+    part: index,
+    ts: finiteOrNull(part.timestamp) ?? row.rowTs,
+    role: row.role,
+    human: row.human,
+    kind: row.textKind,
+    toolName: null,
+    content: part.text,
+  };
+}
+
+function toolEntry(part: MuxToolPart, index: number, row: RowContext): IndexedPart | null {
+  // A history result indexed again would return earlier search results as new hits.
+  if (part.toolName === SESSION_HISTORY_TOOL_NAME) return null;
+  const sanitized = sanitizeHistoryPayload(part, 0, "tool", new Set());
+  if (!isPlainObject(sanitized)) return null;
+  return {
+    seq: row.seq,
+    part: index,
+    ts: row.rowTs,
+    role: row.role,
+    human: false,
+    kind: part.toolName === AGENT_MESSAGE_DELIVERY_TOOL_NAME ? "peer" : "tool",
+    toolName: part.toolName,
+    content: toolCallText(sanitized),
+  };
+}
+
+function partEntry(part: MuxMessage["parts"][number], index: number, row: RowContext) {
+  if (!isPlainObject(part)) return null;
+  if (part.type === "text") return textEntry(part, index, row);
+  if (part.type === "dynamic-tool") return toolEntry(part, index, row);
+  return null;
 }
 
 /**
@@ -172,56 +251,20 @@ function isSummaryRow(message: MuxMessage): boolean {
  * A row without a historySequence has no item ID, so it yields nothing either.
  */
 export function projectMessageParts(message: MuxMessage): IndexedPart[] {
-  const seq = message.metadata?.historySequence;
-  if (seq == null || !Number.isSafeInteger(seq) || seq < 0) return [];
-  if (isHiddenFromSessionHistory(message)) return [];
-  const rowTs = message.metadata?.timestamp;
-  const human = isHumanMessage(message);
-  const textKind: IndexedPartKind = isSummaryRow(message) ? "summary" : "text";
-  const base = { seq, role: message.role };
-  const tsOf = (partTs: unknown): number | null => {
-    const ts = typeof partTs === "number" ? partTs : rowTs;
-    return typeof ts === "number" && Number.isFinite(ts) ? ts : null;
-  };
-  const entries: IndexedPart[] = [];
-  message.parts.forEach((part, index) => {
-    if (!part || typeof part !== "object") return;
-    if (part.type === "text") {
-      if (typeof part.text !== "string" || part.text.length === 0) return;
-      entries.push({
-        ...base,
-        part: index,
-        ts: tsOf(part.timestamp),
-        human,
-        kind: textKind,
-        toolName: null,
-        content: part.text,
-      });
-      return;
-    }
-    if (part.type !== "dynamic-tool" || part.toolName === SESSION_HISTORY_TOOL_NAME) return;
-    const sanitized = sanitizeHistoryPayload(part, 0, "tool", new Set());
-    if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) return;
-    entries.push({
-      ...base,
-      part: index,
-      ts: tsOf(undefined),
-      human: false,
-      kind: part.toolName === AGENT_MESSAGE_DELIVERY_TOOL_NAME ? "peer" : "tool",
-      toolName: part.toolName,
-      content: toolCallText(sanitized as Record<string, unknown>),
-    });
-  });
-  pluginHookContextTexts(message).forEach((content, offset) => {
-    entries.push({
-      ...base,
+  const row = rowContext(message);
+  if (row == null) return [];
+  const entries = message.parts.flatMap((part, index) => partEntry(part, index, row) ?? []);
+  const hookContext = pluginHookContextTexts(message).map(
+    (content, offset): IndexedPart => ({
+      seq: row.seq,
       part: message.parts.length + offset,
-      ts: tsOf(undefined),
+      ts: row.rowTs,
+      role: row.role,
       human: false,
       kind: "text",
       toolName: null,
       content,
-    });
-  });
-  return entries;
+    })
+  );
+  return [...entries, ...hookContext];
 }
