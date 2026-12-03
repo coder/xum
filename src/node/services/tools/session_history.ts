@@ -156,7 +156,13 @@ export const createSessionHistoryTool: ToolFactory = (config: ToolConfiguration)
       const args = TOOL_DEFINITIONS.session_history.schema.parse(input);
       // scope "project" goes to the project history index; the default ("self") is the
       // bounded own-workspace scan below, which rejects the project-only actions and filters.
-      if (args.scope === "project") return runProjectHistory(config, args);
+      // Project history is an Agent Memory feature: Token Budget alone also offers this tool, for
+      // its own sealed windows, but must not reach other workspaces' transcripts.
+      if (args.scope === "project") {
+        if (config.experiments?.memory !== true)
+          return { success: false, error: "project_scope_unavailable" };
+        return runProjectHistory(config, args);
+      }
       const argsError = selfScopeArgsError(args);
       if (argsError != null) return { success: false, error: argsError };
       // Descendant history: only this workspace's own descendants, and only when

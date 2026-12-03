@@ -5,6 +5,7 @@ import { SESSION_HISTORY_MAX_RESULT_BYTES } from "@/common/constants/contextBudg
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import type { ProjectConfig, ProjectsConfig } from "@/common/types/project";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { createSessionHistoryTool, type SessionHistoryArgs } from "./session_history";
@@ -32,10 +33,14 @@ async function append(workspaceId: string, message: MuxMessage): Promise<void> {
   expect((await fixture.historyService.appendToHistory(workspaceId, message)).success).toBe(true);
 }
 
-async function call(input: SessionHistoryArgs) {
+async function call(
+  input: SessionHistoryArgs,
+  experiments: ToolConfiguration["experiments"] = { memory: true }
+) {
   const config = createTestToolConfig(fixture.tempDir, { workspaceId: "caller" });
   config.historyService = fixture.historyService;
   config.historyIndexService = index;
+  config.experiments = experiments;
   const tool = createSessionHistoryTool(config);
   const raw: unknown = await tool.execute!(input, mockToolCallOptions);
   expect(Buffer.byteLength(JSON.stringify(raw))).toBeLessThanOrEqual(
@@ -106,6 +111,16 @@ describe("session_history scope project", () => {
       expect(shown).not.toContain("uvwxyz0123456789");
     });
   }
+
+  test("Token Budget alone keeps project history closed", async () => {
+    const result = await call(
+      { action: "search", scope: "project", query: "server.lock" },
+      { tokenBudget: true }
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("project_scope_unavailable");
+    expect(JSON.stringify(result)).not.toContain("server.lock was stale");
+  });
 
   test("list_sessions and read walk the project's transcripts", async () => {
     // Newest first: the caller's row has no timestamp, so its file time (now) is its activity.

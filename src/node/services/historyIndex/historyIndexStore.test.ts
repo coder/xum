@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CHAT_ARCHIVE_FILE_NAME } from "@/common/constants/paths";
+import { CHAT_ARCHIVE_FILE_NAME, CHAT_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage, type MuxMessage, type MuxToolPart } from "@/common/types/message";
 import { createRolloverPrefix } from "@/node/services/contextWindowRollover";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
@@ -111,6 +111,40 @@ describe("HistoryIndexStore catch-up", () => {
     catchUp("ws");
     expect(search(["ws"], "kubernetes")).toHaveLength(1);
     expect(search(["ws"], "after the boundary")).toHaveLength(1);
+  });
+
+  test("a catch-up between rotation's archive append and chat rewrite keeps the sealed rows", async () => {
+    await say("ws", "m1", "sealed row about kubernetes");
+    catchUp("ws");
+    const dir = path.join(fixture.config.sessionsDir, "ws");
+    const chatPath = path.join(dir, CHAT_FILE_NAME);
+    // Rotation step 1: the sealed rows are appended to the archive while chat.jsonl still holds them.
+    await fs.promises.appendFile(
+      path.join(dir, CHAT_ARCHIVE_FILE_NAME),
+      await fs.promises.readFile(chatPath)
+    );
+    catchUp("ws");
+    // Rotation step 2: chat.jsonl is replaced (temp file + rename) without the sealed rows.
+    const tmp = `${chatPath}.tmp`;
+    await fs.promises.writeFile(tmp, "");
+    await fs.promises.rename(tmp, chatPath);
+    await say("ws", "m2", "fresh row about postgres");
+    catchUp("ws");
+    expect(search(["ws"], "kubernetes")).toHaveLength(1);
+    expect(search(["ws"], "postgres")).toHaveLength(1);
+  });
+
+  test("a session whose files cannot be stat'ed stays pending without failing the others", async () => {
+    await say("ok", "m1", "readable row about kafka");
+    await say("bad", "m1", "unreadable row about kafka");
+    // A self-referencing link makes stat fail with ELOOP, for root too.
+    const chatPath = path.join(fixture.config.sessionsDir, "bad", CHAT_FILE_NAME);
+    await fs.promises.rm(chatPath);
+    await fs.promises.symlink(chatPath, chatPath);
+    const result = store.catchUp(scopeOf("ok", "bad"), 60_000);
+    expect(result.coverage).toEqual({ sessions: 2, indexed: 1, pending: 1 });
+    expect(result.current).toEqual(["ok"]);
+    expect(search(["ok"], "kafka")).toHaveLength(1);
   });
 
   test("a /clear rewrite drops the old rows", async () => {

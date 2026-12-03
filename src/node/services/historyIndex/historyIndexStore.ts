@@ -307,7 +307,11 @@ export class HistoryIndexStore {
     this.db = db;
     this.insertEvent = db.prepare(
       "INSERT INTO events (ws_id, seq, part, ts, role, human, kind, tool_name, source, content) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (ws_id, seq, part) DO NOTHING"
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (ws_id, seq, part) " +
+        // Rotation appends sealed rows to the archive before it rewrites chat.jsonl, so a catch-up
+        // between the two sees a row twice. The archive copy owns it from then on: a chat reparse
+        // deletes only chat-owned rows, and the unchanged archive is not read again.
+        "DO UPDATE SET source = excluded.source WHERE excluded.source = 'archive'"
     );
     this.upsertSession = db.prepare(
       "INSERT INTO sessions (ws_id, project_path, title, name, agent_id, parent_ws_id, created_at, archived_at) " +
@@ -367,13 +371,26 @@ export class HistoryIndexStore {
     this.transaction(() => {
       for (const entry of scope) this.upsertMeta(entry);
     });
+    // A session whose files cannot be stat'ed (EACCES) stays pending; it must not fail the others.
+    const unobservable: string[] = [];
     const stale = scope
-      .map((entry) => ({ entry, observed: observeStats(entry.sessionDir) }))
+      .flatMap((entry) => {
+        try {
+          return [{ entry, observed: observeStats(entry.sessionDir) }];
+        } catch (error) {
+          unobservable.push(entry.workspaceId);
+          log.warn("[HistoryIndex] Stat failed", {
+            workspaceId: entry.workspaceId,
+            error: getErrorMessage(error),
+          });
+          return [];
+        }
+      })
       .filter(({ entry, observed }) => {
         return decideCatchUp(this.watermarkOf(entry.workspaceId), observed).kind !== "noop";
       })
       .sort((a, b) => lastModified(b.observed) - lastModified(a.observed));
-    const pending = new Set(stale.map(({ entry }) => entry.workspaceId));
+    const pending = new Set([...unobservable, ...stale.map(({ entry }) => entry.workspaceId)]);
     for (const { entry } of stale) {
       if (performance.now() >= deadline) break;
       try {
