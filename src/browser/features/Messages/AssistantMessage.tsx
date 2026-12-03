@@ -35,6 +35,20 @@ import { AutoModelRoutingBadge } from "./AutoModelRoutingBadge";
 import { TypewriterMarkdown } from "./TypewriterMarkdown";
 import { runWithCatch } from "@/browser/utils/compilerSafeControlFlow";
 
+/**
+ * A model can write an agent-message envelope in its own reply, and its text reads like a
+ * delivery. Real deliveries never get here: MessageRenderer shows them as a peer card.
+ */
+function UndeliveredEnvelopeFlag(props: { content: string }) {
+  if (!containsAgentMessageWrapper(props.content)) return null;
+  return (
+    <div className="text-warning mb-1 flex items-start gap-1 text-[11px]">
+      <MessageSquareWarning aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
+      <span>Written by this agent. Not a delivered message.</span>
+    </div>
+  );
+}
+
 interface AssistantMessageProps {
   message: DisplayedMessage & { type: "assistant" };
   className?: string;
@@ -256,14 +270,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
       className={className}
       backgroundEffect={isStreamingCompaction ? <CompactionBackground /> : undefined}
     >
-      {/* A model can write an agent-message envelope in its own reply, and its text reads like a
-          delivery. Real deliveries never get here: MessageRenderer shows them as a peer card. */}
-      {containsAgentMessageWrapper(content) && (
-        <div className="text-warning mb-1 flex items-start gap-1 text-[11px]">
-          <MessageSquareWarning aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
-          <span>Written by this agent. Not a delivered message.</span>
-        </div>
-      )}
+      <UndeliveredEnvelopeFlag content={content} />
       {renderContent()}
     </MessageWindow>
   );
