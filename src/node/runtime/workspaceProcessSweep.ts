@@ -73,6 +73,37 @@ export function buildWorkspaceProcessSweepScript(workspaceId: string): string {
   ].join("\n");
 }
 
+/** A `P` (found) or `S` (stopped) line of the script's output. */
+type SweepLine =
+  | { kind: "found"; pid: number; processGroup: number; command: string }
+  | { kind: "stopped"; pid: number };
+
+/** One line of the script's output; undefined for any other line (`R`, `DONE`, noise). */
+function parseSweepLine(line: string): SweepLine | undefined {
+  const [kind, pidText, processGroupText, ...command] = line.split("\t");
+  const pid = Number(pidText);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  if (kind === "P") {
+    const processGroup = Number(processGroupText);
+    return { kind: "found", pid, processGroup, command: command.join(" ").trim() };
+  }
+  return kind === "S" ? { kind: "stopped", pid } : undefined;
+}
+
+function removedProcess(
+  line: Extract<SweepLine, { kind: "found" }>,
+  taskIdByProcessGroup: ReadonlyMap<number, string>,
+  stopped: ReadonlySet<number>
+): RemovedProcess {
+  const taskId = taskIdByProcessGroup.get(line.processGroup);
+  return {
+    pid: line.pid,
+    command: line.command.slice(0, COMMAND_MAX_CHARS),
+    ...(taskId != null ? { taskId } : {}),
+    outcome: stopped.has(line.pid) ? "stopped" : "still_running",
+  };
+}
+
 /**
  * The sweep's report from the script's output. `taskIdByProcessGroup` maps the process group of
  * each background task the workspace had (its recorded pid) to its task ID. A process with no
@@ -84,29 +115,11 @@ export function parseWorkspaceProcessSweep(
 ): WorkspaceProcessSweep {
   const lines = stdout.split("\n");
   if (lines.includes(NO_PROC_LINE)) return { processes: [], processCheck: "unavailable" };
-  const found = new Map<number, Omit<RemovedProcess, "outcome">>();
-  const stopped = new Set<number>();
-  for (const line of lines) {
-    const [kind, pidText, pgidText, ...command] = line.split("\t");
-    const pid = Number(pidText);
-    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-    if (kind === "P") {
-      const taskId = taskIdByProcessGroup.get(Number(pgidText));
-      found.set(pid, {
-        pid,
-        command: command.join(" ").trim().slice(0, COMMAND_MAX_CHARS),
-        ...(taskId != null ? { taskId } : {}),
-      });
-    } else if (kind === "S") {
-      stopped.add(pid);
-    }
-  }
-  const processes = [...found.values()].map(
-    (process): RemovedProcess => ({
-      ...process,
-      outcome: stopped.has(process.pid) ? "stopped" : "still_running",
-    })
-  );
+  const parsed = lines.map(parseSweepLine).filter((line) => line != null);
+  const stopped = new Set(parsed.filter((line) => line.kind === "stopped").map((line) => line.pid));
+  const processes = parsed
+    .filter((line) => line.kind === "found")
+    .map((line) => removedProcess(line, taskIdByProcessGroup, stopped));
   return lines.includes(DONE_LINE) ? { processes } : { processes, processCheck: "unavailable" };
 }
 
