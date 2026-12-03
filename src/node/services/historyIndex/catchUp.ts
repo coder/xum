@@ -83,7 +83,13 @@ export function decideCatchUp(
   if (prev == null) return { kind: "rebuild" };
   const archive = decideArchive(prev, now);
   if (archive.kind === "rebuild") return archive;
-  const reparseChat = !sameStat(prev.chat, now.chat);
+  return planIncremental(archive, !sameStat(prev.chat, now.chat));
+}
+
+function planIncremental(
+  archive: Exclude<ArchiveStep, { kind: "rebuild" }>,
+  reparseChat: boolean
+): CatchUpPlan {
   if (archive.kind === "unchanged" && !reparseChat) return { kind: "noop" };
   return {
     kind: "incremental",
