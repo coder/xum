@@ -27,6 +27,7 @@ import { MEMORY_SCOPES, type MemoryScopeAccess, type MemoryScope } from "@/commo
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { getToolsForModel, type ToolConfiguration } from "@/common/utils/tools/tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { createTestHistoryService } from "@/node/services/testHistoryService";
 
 function pathExists(target: string): Promise<boolean> {
   return fsPromises.access(target).then(
@@ -471,21 +472,30 @@ describe("memory tool", () => {
       const initStateManager = {
         waitForInit: () => Promise.resolve(),
       } as unknown as InitStateManager;
-      const tools = await getToolsForModel(
-        "noop:model",
-        {
-          sessionLocks: nodeSessionLocks,
-          cwd: tempDir.path,
-          runtime: new LocalRuntime(tempDir.path),
-          runtimeTempDir: tempDir.path,
-          workspaceSessionDir,
-          memoryService: options.memoryService,
-          experiments: { memory: options.memoryExperiment },
-        },
-        "ws-gating",
-        initStateManager
-      );
-      return Object.keys(tools);
+      // Agent Memory also registers session_history (scope "project"), which needs the
+      // workspace's id and history, as every real tool build passes them.
+      const history = await createTestHistoryService();
+      try {
+        const tools = await getToolsForModel(
+          "noop:model",
+          {
+            sessionLocks: nodeSessionLocks,
+            cwd: tempDir.path,
+            runtime: new LocalRuntime(tempDir.path),
+            runtimeTempDir: tempDir.path,
+            workspaceSessionDir,
+            workspaceId: "ws-gating",
+            historyService: history.historyService,
+            memoryService: options.memoryService,
+            experiments: { memory: options.memoryExperiment },
+          },
+          "ws-gating",
+          initStateManager
+        );
+        return Object.keys(tools);
+      } finally {
+        await history.cleanup();
+      }
     }
 
     it("registers the memory tool when the experiment is on", async () => {
