@@ -3,6 +3,7 @@ import {
   getValidAgentPeerMessageMeta,
   neutralizeAgentEnvelopeLookalikes,
   parseAgentMessageEnvelope,
+  type AgentEnvelopeLookalikeSource,
   type AgentMessageEnvelope,
   type AgentPeerMessageMeta,
 } from "@/common/utils/agentMessageEnvelope";
@@ -15,6 +16,7 @@ import { parseFamilyMessageSender } from "@/node/services/agentPeerMessageBroker
 import type {
   AssistantModelMessage,
   ModelMessage,
+  TextPart,
   ToolCallPart,
   ToolModelMessage,
   ToolResultPart,
@@ -29,9 +31,10 @@ import type {
  * authored exclusively by their server send paths — peer messages as assistant-role synthetic
  * pre-turn rows carrying valid `agent-peer-message` metadata, plan feedback as user rows carrying
  * `plan-review` metadata that matches the envelope. Any other occurrence is user-pasted text
- * (which must keep user authority) or model-emitted text (which must not be able to forge a
- * protocol message into its own later context). Rewriting every non-authentic row makes the
- * exact wrapper server-controlled provenance.
+ * (which must keep user authority), model-emitted text (which must not be able to forge a
+ * protocol message into its own later context), or text a tool result or another agent quotes.
+ * Rewriting every non-authentic row makes the exact wrapper server-controlled provenance, and the
+ * agent-message rename names that source (AgentEnvelopeLookalikeSource).
  *
  * Notes:
  * - Request-only: does not mutate persisted history/UI.
@@ -58,7 +61,7 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
     const nextParts = msg.parts.map((part) => {
       if (part.type === "text") {
         let text = part.text;
-        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text);
+        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text, textSourceOf(msg));
         if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text);
         if (text === part.text) {
           return part;
@@ -100,6 +103,15 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
   });
 
   return didChange ? result : messages;
+}
+
+/**
+ * Who wrote a row's text. A family payload row holds another agent's bytes (replayed as a tool
+ * result); any other assistant row is the model's own reply.
+ */
+function textSourceOf(msg: MuxMessage): AgentEnvelopeLookalikeSource {
+  if (msg.role === "user") return "user";
+  return isFamilyMessagePayloadRow(msg) ? "quoted" : "self";
 }
 
 /**
@@ -209,10 +221,14 @@ function isFamilyMessagePayloadRow(msg: MuxMessage): boolean {
  * into the next step, so repository text returned by bash/file_read in step N arrived at the
  * provider with the exact wrapper in step N+1 (the history path only caught it on the NEXT turn).
  *
- * Scope is deliberately tool-call `input` and tool-result `output` ONLY. Text parts are left
- * alone: at this seam the row metadata that proves a feedback/peer envelope authentic is gone,
- * and the history path has already neutralized every non-authentic text row, so rewriting text
- * here could only damage authentic envelopes. Returns the same array when nothing changed.
+ * Scope: tool-call `input`, tool-result `output`, and the agent-message wrapper in assistant
+ * text parts. The model's own text from an earlier step of this turn reached step N+1 with the
+ * exact wrapper, so a reply that forged a peer envelope read like one at once. Assistant text
+ * can carry no authentic agent-message envelope here (deliveries replay as tool results), and the
+ * rename is the same one the history path gives that row, so the prefix of every later step and
+ * of the next turn stays the same. User text is left alone: at this seam the row metadata that
+ * proves a plan-feedback envelope authentic is gone, and the history path has already
+ * neutralized every non-authentic user row. Returns the same array when nothing changed.
  */
 export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   messages: ModelMessage[]
@@ -227,13 +243,13 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
     };
     if (message.role === "tool") {
       const content: ToolModelMessage["content"] = message.content.map((part) =>
-        neutralizeModelToolPart(part, onChange)
+        neutralizeModelPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
     if (message.role === "assistant" && Array.isArray(message.content)) {
       const content: Exclude<AssistantModelMessage["content"], string> = message.content.map(
-        (part) => neutralizeModelToolPart(part, onChange)
+        (part) => neutralizeModelPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
@@ -243,7 +259,14 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   return didChange ? result : messages;
 }
 
-function neutralizeModelToolPart<P extends { type: string }>(part: P, onChange: () => void): P {
+function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () => void): P {
+  if (part.type === "text") {
+    const textPart = part as P & TextPart;
+    const text = neutralizeAgentEnvelopeLookalikes(textPart.text, "self");
+    if (text === textPart.text) return part;
+    onChange();
+    return { ...part, text };
+  }
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
     const input = neutralizeStringsDeep(call.input);
@@ -268,9 +291,12 @@ function toRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Both neutralizers return the same reference when their tag is absent. */
+/**
+ * Tool payloads and delivered messages quote text that neither the user nor the model wrote.
+ * Both neutralizers return the same reference when their tag is absent.
+ */
 function neutralizeString(value: string): string {
-  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value));
+  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value, "quoted"));
 }
 
 /**

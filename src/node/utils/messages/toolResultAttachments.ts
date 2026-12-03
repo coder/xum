@@ -877,7 +877,7 @@ function createInlineSvgAttachmentText(attachment: ExtractedToolAttachment): str
   // peer message or as the user's plan feedback, and size the fence past the longest backtick
   // run so the SVG body cannot close it and continue as prose.
   const neutralizedSvgText = neutralizePlanReviewEnvelopeLookalikes(
-    neutralizeAgentEnvelopeLookalikes(svgText)
+    neutralizeAgentEnvelopeLookalikes(svgText, "quoted")
   );
   const fence = createUnclosableFence(neutralizedSvgText);
   return (

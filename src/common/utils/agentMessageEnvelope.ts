@@ -111,18 +111,42 @@ export function getValidAgentPeerTriggerMeta(value: unknown): AgentPeerMessageMe
 }
 
 /**
- * Anti-spoof provenance for the model request: user-typed text is the only way a non-server
- * author can place the exact envelope tags into a user-role message, so request building rewrites
- * lookalike tags in rows that were NOT authored by the peer-message send path. The exact wrapper a
- * provider sees is therefore server provenance, and a pasted envelope keeps user authority instead
- * of being reclassified as untrusted peer input. Renamed rather than stripped so the model still
- * sees what the user pasted.
+ * Who wrote text that holds a lookalike wrapper. Request building renames the wrapper to a tag
+ * that says so, because the tag is the only provenance the model reads:
+ * - `user`: the user typed or pasted it, so it keeps user authority.
+ * - `self`: the model wrote it in its own reply. Xum never delivered it, and a later turn must
+ *   not read its own forgery as a message from a peer or as text the user gave it.
+ * - `quoted`: tool output, an attachment or another agent's message contains it.
  */
-export function neutralizeAgentEnvelopeLookalikes(text: string): string {
+export type AgentEnvelopeLookalikeSource = "user" | "self" | "quoted";
+
+const LOOKALIKE_TAG_BY_SOURCE: Record<AgentEnvelopeLookalikeSource, string> = {
+  user: "user_pasted_mux_agent_message",
+  self: "self_written_undelivered_mux_agent_message",
+  quoted: "quoted_mux_agent_message",
+};
+
+/**
+ * Anti-spoof provenance for the model request: every wrapper that did not come from the
+ * peer-message send path is renamed by its source, so the exact wrapper a provider sees is server
+ * provenance. Renamed rather than stripped so the model still sees the text. Deterministic and
+ * idempotent: no rename target contains the exact wrapper, so a replayed prefix stays the same.
+ */
+export function neutralizeAgentEnvelopeLookalikes(
+  text: string,
+  source: AgentEnvelopeLookalikeSource
+): string {
   if (!text.includes("mux_agent_message")) return text;
-  return text
-    .replaceAll(ROOT_OPEN, "<user_pasted_mux_agent_message>")
-    .replaceAll(ROOT_CLOSE, "</user_pasted_mux_agent_message>");
+  const tag = LOOKALIKE_TAG_BY_SOURCE[source];
+  return text.replaceAll(ROOT_OPEN, `<${tag}>`).replaceAll(ROOT_CLOSE, `</${tag}>`);
+}
+
+/**
+ * True when text holds the exact wrapper. Only the send path writes it into a payload row, so
+ * anywhere else (an assistant reply, for one) it is text the agent wrote, not a delivery.
+ */
+export function containsAgentMessageWrapper(text: string): boolean {
+  return text.includes(ROOT_OPEN);
 }
 
 export function parseAgentMessageEnvelope(content: string): AgentMessageEnvelope | null {

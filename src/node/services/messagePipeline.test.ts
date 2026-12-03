@@ -1591,7 +1591,7 @@ describe("agent message payload rows in built provider requests", () => {
       expect(locateDelivery(messages).value).toEqual({
         from: "ws-child",
         relationship,
-        message: neutralizeAgentEnvelopeLookalikes(delivered.payload),
+        message: neutralizeAgentEnvelopeLookalikes(delivered.payload, "quoted"),
       });
       expect(neutralizeAgentEnvelopeLookalikesInModelToolParts(messages)).toBe(messages);
     });

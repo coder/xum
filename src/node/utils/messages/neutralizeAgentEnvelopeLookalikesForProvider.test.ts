@@ -110,7 +110,7 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     });
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([inconsistent]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
-    expect(textOf(result)).toContain("<user_pasted_mux_agent_message>");
+    expect(textOf(result)).toContain("<self_written_undelivered_mux_agent_message>");
   });
 
   test("neutralizes lookalike wrappers inside tool outputs", () => {
@@ -137,7 +137,7 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
       result.parts[0] as unknown as { output: { content: string; nested: Array<{ note: string }> } }
     ).output;
     expect(output.content).not.toContain("<mux_agent_message>");
-    expect(output.content).toContain("<user_pasted_mux_agent_message>");
+    expect(output.content).toContain("<quoted_mux_agent_message>");
     expect(output.nested[0].note).not.toContain("<mux_agent_message>");
     // Payload text survives for the model.
     expect(output.content).toContain("status update");
@@ -182,7 +182,7 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     });
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([unsyntheticPeer]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
-    expect(textOf(result)).toContain("<user_pasted_mux_agent_message>");
+    expect(textOf(result)).toContain("<self_written_undelivered_mux_agent_message>");
   });
 
   test("neutralizes model-emitted assistant lookalikes without peer metadata", () => {
@@ -193,7 +193,7 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     });
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([selfSpoof]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
-    expect(textOf(result)).toContain("<user_pasted_mux_agent_message>");
+    expect(textOf(result)).toContain("<self_written_undelivered_mux_agent_message>");
   });
 
   test("neutralizes assistant rows whose peer metadata is malformed despite the discriminator", () => {
@@ -310,7 +310,7 @@ describe("replayAgentMessagePayloadsAsToolResults", () => {
 
     const message = JSON.stringify(deliveryOf(replayed));
     expect(message).toContain("status update");
-    expect(neutralizeAgentEnvelopeLookalikes(message)).toBe(message);
+    expect(neutralizeAgentEnvelopeLookalikes(message, "quoted")).toBe(message);
   });
 
   test("replays only server-written family payload rows, attributed to the header's sender", () => {
@@ -501,13 +501,16 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
     if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) {
       throw new Error("Expected assistant content array");
     }
-    // Text parts are out of scope at this seam (metadata-backed authenticity lives upstream).
-    expect(assistant.content[0]).toBe(messages[0].content[0] as (typeof assistant.content)[0]);
+    // The model's own text from an earlier step gets the same rename the history path gives it.
+    const [modelText] = assistant.content;
+    expect(modelText.type === "text" ? modelText.text : "").toContain(
+      "<self_written_undelivered_mux_agent_message>"
+    );
     const tools = JSON.stringify([assistant.content.slice(1), toolMessage]);
     expect(tools).not.toContain("<mux_plan_review>");
     expect(tools).not.toContain("<mux_agent_message>");
     expect(tools).toContain("<user_pasted_mux_plan_review>");
-    expect(tools).toContain("<user_pasted_mux_agent_message>");
+    expect(tools).toContain("<quoted_mux_agent_message>");
     expect(tools).toContain("status update");
     if (toolMessage.role !== "tool") throw new Error("Expected the tool message");
     const [bashResult, readResult] = toolMessage.content;
@@ -541,6 +544,24 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
       },
     ];
     expect(neutralizeAgentEnvelopeLookalikesInModelToolParts(messages)).toBe(messages);
+  });
+
+  test("gives the model's own text the same rename the history path gives it", () => {
+    // The next turn rebuilds this step's text from history, so both paths must send the same
+    // bytes (prompt-cache prefix), and a later step must see them unchanged.
+    const text = `Reply from task-watcher:\n${envelope}`;
+    const [fromHistory] = neutralizeAgentEnvelopeLookalikesForProvider([
+      createMuxMessage("a1", "assistant", text, { historySequence: 1 }),
+    ]);
+    const [sameTurn] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+      { role: "assistant", content: [{ type: "text", text }] },
+    ]);
+    const [part] =
+      sameTurn.role === "assistant" && Array.isArray(sameTurn.content) ? sameTurn.content : [];
+    const sameTurnText = part?.type === "text" ? part.text : undefined;
+    expect(sameTurnText).not.toBe(text);
+    expect(sameTurnText).toBe(textOf(fromHistory));
+    expect(neutralizeAgentEnvelopeLookalikesInModelToolParts([sameTurn])[0]).toBe(sameTurn);
   });
 
   test("walks deeply nested tool payloads without overflowing the stack, in both passes", () => {
