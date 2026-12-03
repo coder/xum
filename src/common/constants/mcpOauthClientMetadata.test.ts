@@ -1,30 +1,37 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "fs/promises";
 import * as path from "path";
+// The relay page's own code, as the docs site runs it.
+import { relayTarget } from "../../../docs/snippets/oauth-relay.jsx";
 import {
+  MCP_OAUTH_SERVER_CALLBACK_PATH,
+  XUM_HOSTED_CLIENT_METADATA_DOCUMENTS,
   XUM_MCP_OAUTH_CLIENT_ID,
-  XUM_MCP_OAUTH_CLIENT_METADATA,
+  XUM_MCP_OAUTH_RELAY_URL,
   clientDocumentCandidate,
   clientMetadataDocumentAllows,
+  flowIdOfState,
   redirectUriMatches,
+  relayState,
   selfHostedClientMetadataDocument,
 } from "./mcpOauthClientMetadata";
 
-describe("hosted client ID metadata document", () => {
-  // The docs site serves docs/<path> at <origin>/<path>, so the client ID names the file.
-  const hostedPath = path.join(
-    import.meta.dir,
-    "..",
-    "..",
-    "..",
-    "docs",
-    new URL(XUM_MCP_OAUTH_CLIENT_ID).pathname
-  );
-
-  test("the file served at the client ID is the document Xum signs in with", async () => {
+describe("hosted client ID metadata documents", () => {
+  test.each(
+    XUM_HOSTED_CLIENT_METADATA_DOCUMENTS.map((document) => [document.client_id, document] as const)
+  )("the file served at %s is the document Xum signs in with", async (clientId, document) => {
+    // The docs site serves docs/<path> at <origin>/<path>, so the client ID names the file.
+    const hostedPath = path.join(
+      import.meta.dir,
+      "..",
+      "..",
+      "..",
+      "docs",
+      new URL(clientId).pathname
+    );
     const raw = await fs.readFile(hostedPath, "utf-8");
     const hosted = JSON.parse(raw) as Record<string, unknown>;
-    expect(hosted).toEqual(XUM_MCP_OAUTH_CLIENT_METADATA);
+    expect(hosted).toEqual(document);
     // Authorization servers refuse a larger document (coder/faucet: 5 KiB) and one with a
     // shared secret (CIMD draft-03 §4.1).
     expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(5 * 1024);
@@ -45,6 +52,8 @@ describe("clientMetadataDocumentAllows", () => {
     ["https on loopback with a port", "https://127.0.0.1:49152/callback", false],
     ["an added query", "http://127.0.0.1:49152/callback?x=1", false],
     ["an empty port", "http://127.0.0.1:/callback", false],
+    // Only the relay client lists it: a desktop client's code never leaves this machine.
+    ["the relay page", XUM_MCP_OAUTH_RELAY_URL, false],
   ] as const)("%s", (_name, redirectUri, allowed) => {
     expect(clientMetadataDocumentAllows(redirectUri)).toBe(allowed);
   });
@@ -104,6 +113,76 @@ describe("clientDocumentCandidate", () => {
     ["not a URL", "not a url", undefined],
   ] as const)("%s", (_name, redirectUri, candidate) => {
     expect(clientDocumentCandidate(redirectUri)).toEqual(candidate);
+  });
+});
+
+describe("the relay page (#8220)", () => {
+  const flowId = "3f2c9d6e-1b7a-4c5d-8e9f-0a1b2c3d4e5f";
+
+  /** The URL the authorization server sends the browser to: the relay with these parameters. */
+  function relayHref(params: Record<string, string>): string {
+    const url = new URL(XUM_MCP_OAUTH_RELAY_URL);
+    for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+    return url.href;
+  }
+
+  test.each([
+    ["an origin", "https://xum.example"],
+    ["an origin with a port", "https://xum.example:8443"],
+    ["an internationalized host", new URL("https://bücher.example").origin],
+    // Its base64 has a "+", which base64url spells "-".
+    ["a host whose base64 is not URL-safe", "https://abc~.example"],
+  ])("sends the browser to the callback of the Xum server at %s", (_name, origin) => {
+    const href = relayHref({
+      code: "the-code",
+      state: relayState(flowId, origin),
+      iss: "https://as.example",
+    });
+    const target = relayTarget(href);
+    expect(target?.origin).toBe(origin);
+    // The authorization server's query, unchanged, on the server-mode callback route.
+    expect(target?.continueUrl).toBe(
+      `${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}${new URL(href).search}`
+    );
+    const forwarded = new URL(target?.continueUrl ?? "").searchParams;
+    expect(flowIdOfState(forwarded.get("state") ?? "")).toBe(flowId);
+  });
+
+  test("forwards an error response, which the Xum server then shows", () => {
+    const href = relayHref({
+      error: "access_denied",
+      error_description: "The user said no",
+      state: relayState(flowId, "https://xum.example"),
+    });
+    const forwarded = new URL(relayTarget(href)?.continueUrl ?? "").searchParams;
+    expect(forwarded.get("error")).toBe("access_denied");
+    expect(forwarded.get("error_description")).toBe("The user said no");
+  });
+
+  const encoded = (text: string) => Buffer.from(text).toString("base64url");
+  test.each([
+    ["no state", undefined],
+    ["a state without an origin", flowId],
+    ["a state with another part", `${relayState(flowId, "https://xum.example")}.x`],
+    ["a state without a flow ID", `.${encoded("https://xum.example")}`],
+    ["an origin that is not base64url", `${flowId}.aHR0cHM6Ly94dW0uZXhhbXBsZQ==`],
+    ["an origin of impossible base64 length", `${flowId}.a`],
+    ["an http origin", relayState(flowId, "http://xum.example")],
+    ["a URL with a path", relayState(flowId, "https://xum.example/evil")],
+    ["a URL with a trailing slash", relayState(flowId, "https://xum.example/")],
+    ["a URL with a user", relayState(flowId, "https://user@xum.example")],
+    ["the default port spelled out", relayState(flowId, "https://xum.example:443")],
+    ["an uppercase origin", relayState(flowId, "HTTPS://XUM.EXAMPLE")],
+    ["a script URL", relayState(flowId, "javascript:alert(1)")],
+    ["text that is not a URL", relayState(flowId, "xum.example")],
+  ])("offers no link for %s", (_name, state) => {
+    expect(relayTarget(relayHref(state === undefined ? { code: "c" } : { code: "c", state }))).toBe(
+      null
+    );
+  });
+
+  test("a state without a relay part names its whole self as the flow", () => {
+    expect(flowIdOfState(flowId)).toBe(flowId);
   });
 });
 
