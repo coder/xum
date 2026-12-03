@@ -30,6 +30,8 @@ import {
   MCP_OAUTH_SERVER_CALLBACK_PATH,
   XUM_MCP_OAUTH_CLIENT_ID,
   clientMetadataDocumentAllows,
+  selfHostedClientMetadataDocument,
+  type ClientMetadataDocument,
 } from "@/common/constants/mcpOauthClientMetadata";
 import { readPluginClientSecret } from "@/node/services/agentPlugins/openaiMcpAuth";
 import type {
@@ -1342,6 +1344,18 @@ export class McpOauthService {
     }
     const redirectUri = `${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}`;
     return this.startServerFlow({ ...input, projectPath, redirectUri });
+  }
+
+  /**
+   * The client ID metadata document this Xum server serves at
+   * SELF_HOSTED_CLIENT_METADATA_PATH for the request's public origin, or undefined (404) when
+   * a sign-in from that origin has no self-hosted document. An authorization server fetches
+   * it, without a Xum token, while it checks a server-mode sign-in's authorization request.
+   * It holds no secret. The origin comes from requestOrigin, as the sign-in's redirect does.
+   */
+  serveClientMetadataDocument(headers: IncomingHttpHeaders): ClientMetadataDocument | undefined {
+    const origin = requestOrigin(headers);
+    return origin === undefined ? undefined : selfHostedClientMetadataDocument(origin);
   }
 
   async getProjectAuthStatus(input: {

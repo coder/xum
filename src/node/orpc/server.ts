@@ -60,6 +60,10 @@ import {
 } from "@/common/constants/coderOAuth";
 import { assert } from "@/common/utils/assert";
 import {
+  MCP_OAUTH_SERVER_CALLBACK_PATH,
+  SELF_HOSTED_CLIENT_METADATA_PATH,
+} from "@/common/constants/mcpOauthClientMetadata";
+import {
   FIRST_RUN_EARLY_SCRIPT,
   FIRST_RUN_MODULES_ID,
   FIRST_RUN_TEMPLATE_ID,
@@ -795,7 +799,7 @@ function buildPublicAbsoluteUrl(
 }
 
 const OAUTH_CALLBACK_ORIGIN_BYPASS_PATHS = new Set<string>([
-  "/auth/mcp-oauth/callback",
+  MCP_OAUTH_SERVER_CALLBACK_PATH,
   CODER_OAUTH_SERVER_CALLBACK_PATH,
 ]);
 
@@ -1448,7 +1452,7 @@ export async function createOrpcServer({
 
   // --- MCP OAuth (unauthenticated redirect callback) ---
   // The OAuth provider cannot attach a mux Bearer token during redirects.
-  app.all("/auth/mcp-oauth/callback", async (req, res) => {
+  app.all(MCP_OAUTH_SERVER_CALLBACK_PATH, async (req, res) => {
     // Some providers use 307/308 redirects that preserve POST, or response_mode=form_post.
     if (req.method !== "GET" && req.method !== "POST") {
       res.sendStatus(405);
@@ -1471,6 +1475,25 @@ export async function createOrpcServer({
     });
 
     sendOAuthCallbackPage(req, res, { type: "mcp-oauth", state, result });
+  });
+
+  // --- MCP OAuth client ID metadata document (unauthenticated) ---
+  // The authorization server fetches it, without a Xum token, while it checks a server-mode
+  // sign-in from this server's https origin. The origin check above skips this path, and the
+  // document holds no secret.
+  app.get(SELF_HOSTED_CLIENT_METADATA_PATH, (req, res) => {
+    const document = context.mcpOauthService.serveClientMetadataDocument(req.headers);
+    if (document === undefined) {
+      res.sendStatus(404);
+      return;
+    }
+    res.status(200);
+    // Exactly application/json: res.json and res.send would add a charset parameter.
+    res.setHeader("Content-Type", "application/json");
+    // A server that honors cache headers fetches the document again on the next sign-in, and
+    // that fetch is what lets the sign-in use it (McpOauthService.probeClientDocument).
+    res.setHeader("Cache-Control", "no-store");
+    res.end(JSON.stringify(document));
   });
 
   // --- Coder OAuth ("Login with Coder", browser/server mode) ---

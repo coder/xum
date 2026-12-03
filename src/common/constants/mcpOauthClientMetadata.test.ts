@@ -94,7 +94,11 @@ describe("clientDocumentCandidate", () => {
     ["an https loopback origin", "https://localhost:8443/auth/mcp-oauth/callback", undefined],
     ["an https IPv6 loopback origin", "https://[::1]:8443/auth/mcp-oauth/callback", undefined],
     ["another https path", "https://xum.example/callback", undefined],
-    ["an https callback with a query", "https://xum.example/auth/mcp-oauth/callback?x=1", undefined],
+    [
+      "an https callback with a query",
+      "https://xum.example/auth/mcp-oauth/callback?x=1",
+      undefined,
+    ],
     // A document lists the exact string a sign-in sends.
     ["an unnormalized https origin", "https://xum.example:443/auth/mcp-oauth/callback", undefined],
     ["not a URL", "not a url", undefined],
