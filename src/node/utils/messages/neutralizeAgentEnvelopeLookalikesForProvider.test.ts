@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { JSONValue, ModelMessage, ToolModelMessage } from "ai";
 
-import { createMuxMessage } from "@/common/types/message";
+import { createMuxMessage, pickStartupRetrySendOptions } from "@/common/types/message";
 import {
   AGENT_MESSAGE_DELIVERY_TOOL_NAME,
   formatAgentMessageEnvelope,
@@ -54,6 +54,9 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     // as a synthetic user row; those are the child's bytes. Synthetic rows that re-send what the
     // user typed (a compaction follow-up, a preserved tail copy) keep the user label.
     const quoting = `Quoting:\n${envelope}`;
+    // sendMessage writes retrySendOptions on every row it persists, agentInitiated only for a
+    // send an agent started.
+    const sendOptions = { model: "anthropic:claude-opus-5-5", agentId: "exec" };
     const rows = [
       createMuxMessage(
         "report",
@@ -69,11 +72,11 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
       ),
       createMuxMessage("update", "user", quoting, {
         synthetic: true,
-        retrySendOptions: { model: "anthropic:claude-opus-5-5", agentInitiated: true },
+        retrySendOptions: pickStartupRetrySendOptions(sendOptions, true),
       }),
       createMuxMessage("follow-up", "user", quoting, {
         synthetic: true,
-        retrySendOptions: { model: "anthropic:claude-opus-5-5" },
+        retrySendOptions: pickStartupRetrySendOptions(sendOptions, false),
       }),
       createMuxMessage("tail-copy", "user", quoting, {
         synthetic: true,
