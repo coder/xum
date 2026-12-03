@@ -560,8 +560,13 @@ function appendAssistantTextRow(
     // Backend-attached metadata (never model-authored text) gates the peer-message card, so a
     // model-emitted lookalike envelope still renders as an ordinary assistant message.
     agentPeerMessage: getValidAgentPeerMessage(message, part.text),
-    ...(isFamilyMessagePayloadRow(message) ? { isFamilyMessagePayload: true } : {}),
+    ...familyMessageDisplayFields(message),
   });
+}
+
+/** Marks a family-message payload row, which shows another agent's text in an assistant row. */
+function familyMessageDisplayFields(message: MuxMessage): { isFamilyMessagePayload?: true } {
+  return isFamilyMessagePayloadRow(message) ? { isFamilyMessagePayload: true } : {};
 }
 
 function getToolDisplayStatus(part: DynamicToolPart, isPartial: boolean): ToolDisplayStatus {
