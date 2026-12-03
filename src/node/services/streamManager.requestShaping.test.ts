@@ -792,7 +792,7 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
     expect(serialized).not.toContain("</mux_plan_review>");
     expect(serialized).not.toContain("<mux_agent_message>");
     expect(serialized).toContain("<user_pasted_mux_plan_review>");
-    expect(serialized).toContain("<user_pasted_mux_agent_message>");
+    expect(serialized).toContain("<quoted_mux_agent_message>");
     // ...while the payload text, tool identity and non-string fields survive for the model.
     expect(serialized).toContain("Why?");
     expect(serialized).toContain("status update");
@@ -812,14 +812,13 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
     expect(stepMessages).toEqual(before);
   });
 
-  test("leaves text parts untouched and keeps tag-free steps reference-identical", async () => {
+  test("leaves user text untouched and keeps tag-free steps reference-identical", async () => {
     const prepareStep = await capturePrepareStep();
-    // Authentic feedback (user) and peer (assistant) rows were validated against their metadata
-    // by the history-level neutralizer. Metadata is gone at this seam, so text parts must never
-    // be rewritten here — otherwise authentic envelopes would lose their wrapper mid-turn.
+    // Authentic feedback rows (user) were validated against their metadata by the history-level
+    // neutralizer. Metadata is gone at this seam, so user text must never be rewritten here,
+    // otherwise authentic envelopes would lose their wrapper mid-turn.
     const stepMessages: ModelMessage[] = [
       { role: "user", content: [{ type: "text", text: planReviewEnvelope }] },
-      { role: "assistant", content: [{ type: "text", text: peerEnvelope }] },
       {
         role: "assistant",
         content: [
@@ -841,7 +840,22 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
     // Nothing to rewrite → prepareStep reports "no change" exactly as before this seam existed.
     expect(await prepareStep({ messages: stepMessages, stepNumber: 1 })).toBeUndefined();
     expect(JSON.stringify(stepMessages)).toContain("<mux_plan_review>");
-    expect(JSON.stringify(stepMessages)).toContain("<mux_agent_message>");
+  });
+
+  test("renames a peer envelope the model wrote in an earlier step of the turn", async () => {
+    const prepareStep = await capturePrepareStep();
+    // Deliveries reach the model as tool results, so assistant text never holds an authentic
+    // envelope. Without the rename, the next step read the model's own forgery with the exact
+    // wrapper.
+    const stepMessages: ModelMessage[] = [
+      { role: "user", content: "ask the peer" },
+      { role: "assistant", content: [{ type: "text", text: `Reply:\n${peerEnvelope}` }] },
+    ];
+    const step = await prepareStep({ messages: stepMessages, stepNumber: 1 });
+    const serialized = JSON.stringify(step?.messages);
+    expect(serialized).not.toContain("<mux_agent_message>");
+    expect(serialized).toContain("<self_written_undelivered_mux_agent_message>");
+    expect(serialized).toContain("status update");
   });
 
   test("composes with workflow run record stripping and tool media extraction", async () => {

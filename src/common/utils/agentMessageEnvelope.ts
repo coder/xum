@@ -36,8 +36,9 @@ export interface AgentMessageEnvelope {
   message: string;
 }
 
-const ROOT_OPEN = "<mux_agent_message>";
-const ROOT_CLOSE = "</mux_agent_message>";
+const ROOT_TAG = "mux_agent_message";
+const ROOT_OPEN = `<${ROOT_TAG}>`;
+const ROOT_CLOSE = `</${ROOT_TAG}>`;
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -111,18 +112,78 @@ export function getValidAgentPeerTriggerMeta(value: unknown): AgentPeerMessageMe
 }
 
 /**
- * Anti-spoof provenance for the model request: user-typed text is the only way a non-server
- * author can place the exact envelope tags into a user-role message, so request building rewrites
- * lookalike tags in rows that were NOT authored by the peer-message send path. The exact wrapper a
- * provider sees is therefore server provenance, and a pasted envelope keeps user authority instead
- * of being reclassified as untrusted peer input. Renamed rather than stripped so the model still
- * sees what the user pasted.
+ * A family-message payload row (task_message_parent, task_message_sibling): another agent's
+ * bytes that the server writes as a synthetic assistant row. The model can write neither marker,
+ * so the provider request labels its text quoted and the transcript does not flag it as the
+ * agent's own writing.
  */
-export function neutralizeAgentEnvelopeLookalikes(text: string): string {
-  if (!text.includes("mux_agent_message")) return text;
-  return text
-    .replaceAll(ROOT_OPEN, "<user_pasted_mux_agent_message>")
-    .replaceAll(ROOT_CLOSE, "</user_pasted_mux_agent_message>");
+// dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
+export function isFamilyMessagePayloadRow(msg: {
+  role: string;
+  metadata?: { synthetic?: boolean; muxMetadata?: { type: string } };
+}): boolean {
+  return (
+    msg.role === "assistant" &&
+    msg.metadata?.synthetic === true &&
+    msg.metadata.muxMetadata?.type === "family-message"
+  );
+}
+
+/**
+ * Who wrote text that holds a lookalike wrapper. Request building renames the wrapper to a tag
+ * that says so, because the tag is the only provenance the model reads:
+ * - `user`: the user typed or pasted it, so it keeps user authority.
+ * - `self`: the model wrote it in its own reply. Xum never delivered it, and a later turn must
+ *   not read its own forgery as a message from a peer or as text the user gave it.
+ * - `quoted`: tool output, an attachment or another agent's message contains it.
+ */
+export type AgentEnvelopeLookalikeSource = "user" | "self" | "quoted";
+
+const LOOKALIKE_TAG_BY_SOURCE: Record<AgentEnvelopeLookalikeSource, string> = {
+  user: "user_pasted_mux_agent_message",
+  self: "self_written_undelivered_mux_agent_message",
+  quoted: "quoted_mux_agent_message",
+};
+
+/**
+ * The wrapper and every label tag, open or close. All of them are reserved: a model can echo a
+ * label it read (the user-pasted one, say) into its own reply, and tool output can forge one, so
+ * a label is provenance only once every reserved tag carries the label of the text's own source.
+ */
+const RESERVED_TAG_PATTERN = new RegExp(
+  `<(/?)(?:${[ROOT_TAG, ...Object.values(LOOKALIKE_TAG_BY_SOURCE)].join("|")})>`,
+  "g"
+);
+
+/**
+ * Anti-spoof provenance for the model request: every wrapper that did not come from the
+ * peer-message send path, and every label tag, is renamed to the label of its source, so the
+ * exact wrapper a provider sees is server provenance and each label names who wrote the text.
+ * Renamed rather than stripped so the model still sees the text. Deterministic and idempotent:
+ * a second pass with the same source maps each label to itself, so a replayed prefix stays the
+ * same.
+ */
+export function neutralizeAgentEnvelopeLookalikes(
+  text: string,
+  source: AgentEnvelopeLookalikeSource
+): string {
+  // Every reserved tag ends with the wrapper's name.
+  if (!text.includes(ROOT_TAG)) return text;
+  return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
+}
+
+/** An opening reserved tag: the wrapper or any label, as RESERVED_TAG_PATTERN lists them. */
+const RESERVED_OPEN_TAG_PATTERN = new RegExp(
+  `<(?:${[ROOT_TAG, ...Object.values(LOOKALIKE_TAG_BY_SOURCE)].join("|")})>`
+);
+
+/**
+ * True when text holds the wrapper or a label tag. Only the send path writes the wrapper into a
+ * payload row, so anywhere else (an assistant reply, for one) it is text the agent wrote, not a
+ * delivery, including a label the model echoed from an earlier request.
+ */
+export function containsAgentMessageTag(text: string): boolean {
+  return RESERVED_OPEN_TAG_PATTERN.test(text);
 }
 
 export function parseAgentMessageEnvelope(content: string): AgentMessageEnvelope | null {

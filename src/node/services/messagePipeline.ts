@@ -106,7 +106,7 @@ export interface PrepareMessagesOptions {
  * 3. Redacting heavy tool outputs
  * 4. Sanitizing tool inputs
  * 5. Inlining SVG attachments as text
- * 6. Neutralizing user-typed <mux_agent_message> lookalikes (peer-envelope provenance),
+ * 6. Neutralizing <mux_agent_message> lookalikes by who wrote them (peer-envelope provenance),
  *    then replaying authentic agent-message payload rows as tool results
  * 7. Sanitizing PDF filenames for Anthropic
  * 8. Extracting tool-result media as user message attachments
@@ -178,8 +178,8 @@ export async function prepareMessagesForProvider(
   // Request-only — does not mutate persisted history.
   const messagesWithInlinedSvg = inlineSvgAsTextForProvider(sanitizedMessages);
 
-  // Rewrite user-typed <mux_agent_message> lookalikes so only server-authored peer envelopes
-  // reach the provider with the exact wrapper (pasted envelopes keep user authority).
+  // Rename <mux_agent_message> lookalikes by who wrote them (user, the model, a quoted source) so only
+  // server-authored peer envelopes reach the provider with the exact wrapper.
   const messagesWithNeutralizedEnvelopes =
     neutralizeAgentEnvelopeLookalikesForProvider(messagesWithInlinedSvg);
 

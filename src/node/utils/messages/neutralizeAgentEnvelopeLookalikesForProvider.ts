@@ -1,11 +1,14 @@
 import {
   AGENT_MESSAGE_DELIVERY_TOOL_NAME,
   getValidAgentPeerMessageMeta,
+  isFamilyMessagePayloadRow,
   neutralizeAgentEnvelopeLookalikes,
   parseAgentMessageEnvelope,
+  type AgentEnvelopeLookalikeSource,
   type AgentMessageEnvelope,
   type AgentPeerMessageMeta,
 } from "@/common/utils/agentMessageEnvelope";
+import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import {
   getAuthenticPlanReviewRecord,
   neutralizePlanReviewEnvelopeLookalikes,
@@ -15,6 +18,7 @@ import { parseFamilyMessageSender } from "@/node/services/agentPeerMessageBroker
 import type {
   AssistantModelMessage,
   ModelMessage,
+  TextPart,
   ToolCallPart,
   ToolModelMessage,
   ToolResultPart,
@@ -29,9 +33,10 @@ import type {
  * authored exclusively by their server send paths — peer messages as assistant-role synthetic
  * pre-turn rows carrying valid `agent-peer-message` metadata, plan feedback as user rows carrying
  * `plan-review` metadata that matches the envelope. Any other occurrence is user-pasted text
- * (which must keep user authority) or model-emitted text (which must not be able to forge a
- * protocol message into its own later context). Rewriting every non-authentic row makes the
- * exact wrapper server-controlled provenance.
+ * (which must keep user authority), model-emitted text (which must not be able to forge a
+ * protocol message into its own later context), or text a tool result or another agent quotes.
+ * Rewriting every non-authentic row makes the exact wrapper server-controlled provenance, and the
+ * agent-message rename names that source (AgentEnvelopeLookalikeSource).
  *
  * Notes:
  * - Request-only: does not mutate persisted history/UI.
@@ -53,12 +58,13 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
     // envelope text part describe the same record (getAuthenticPlanReviewRecord); a row that
     // fails that cross-check is treated like any pasted text.
     const isAuthenticPlanReviewRow = getAuthenticPlanReviewRecord(msg) !== null;
+    const source = textSourceOf(msg);
 
     let msgChanged = false;
     const nextParts = msg.parts.map((part) => {
       if (part.type === "text") {
         let text = part.text;
-        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text);
+        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text, source);
         if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text);
         if (text === part.text) {
           return part;
@@ -74,7 +80,7 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
         let partChanged = false;
         const overrides: Record<string, unknown> = {};
         for (const key of ["input", "output", "errorText"] as const) {
-          const neutralized = neutralizeStringsDeep(record[key]);
+          const neutralized = neutralizeStringsDeep(record[key], toolFieldSource(key));
           if (neutralized !== record[key]) {
             overrides[key] = neutralized;
             partChanged = true;
@@ -100,6 +106,33 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
   });
 
   return didChange ? result : messages;
+}
+
+/**
+ * Who wrote a row's text. A family payload row holds another agent's bytes (replayed as a tool
+ * result); any other assistant row is the model's own reply.
+ */
+function textSourceOf(msg: MuxMessage): AgentEnvelopeLookalikeSource {
+  if (msg.role === "user") return isAgentSourcedUserRow(msg) ? "quoted" : "user";
+  return isFamilyMessagePayloadRow(msg) ? "quoted" : "self";
+}
+
+/**
+ * A user row that carries another agent's bytes: a send an agent started (progress updates,
+ * monitor wakes) or a sub-agent's report (the UI's own test, synthetic plus a report envelope,
+ * which survives tail and side-chat copies). `synthetic` alone is not enough: a compaction
+ * follow-up re-sends what the user typed as a synthetic row, and so does a preserved tail copy.
+ * Send provenance decides before report syntax: sendMessage writes retrySendOptions on every row
+ * it persists and a report row is appended without it, so a follow-up that re-sends a report the
+ * user pasted stays the user's. A tail copy keeps neither, so a copied report stays quoted.
+ */
+function isAgentSourcedUserRow(msg: MuxMessage): boolean {
+  if (msg.metadata?.synthetic !== true) return false;
+  const sendOptions = msg.metadata.retrySendOptions;
+  if (sendOptions != null) return sendOptions.agentInitiated === true;
+  return msg.parts.some(
+    (part) => part.type === "text" && parseSubagentReportEnvelope(part.text) != null
+  );
 }
 
 /**
@@ -168,7 +201,7 @@ export function replayAgentMessagePayloadsAsToolResults(messages: MuxMessage[]):
       toolName: AGENT_MESSAGE_DELIVERY_TOOL_NAME,
       state: "output-available",
       input: { message_id: msg.id },
-      output: neutralizeStringsDeep(delivery),
+      output: neutralizeStringsDeep(delivery, "quoted"),
     };
     return { ...msg, parts: [toolPart] };
   });
@@ -192,15 +225,6 @@ function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null 
   return { from: sender.senderWorkspaceId, relationship: sender.relationship, message: part.text };
 }
 
-// dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
-function isFamilyMessagePayloadRow(msg: MuxMessage): boolean {
-  return (
-    msg.role === "assistant" &&
-    msg.metadata?.synthetic === true &&
-    msg.metadata.muxMetadata?.type === "family-message"
-  );
-}
-
 /**
  * Same-turn counterpart for streamText's internal steps.
  *
@@ -209,10 +233,14 @@ function isFamilyMessagePayloadRow(msg: MuxMessage): boolean {
  * into the next step, so repository text returned by bash/file_read in step N arrived at the
  * provider with the exact wrapper in step N+1 (the history path only caught it on the NEXT turn).
  *
- * Scope is deliberately tool-call `input` and tool-result `output` ONLY. Text parts are left
- * alone: at this seam the row metadata that proves a feedback/peer envelope authentic is gone,
- * and the history path has already neutralized every non-authentic text row, so rewriting text
- * here could only damage authentic envelopes. Returns the same array when nothing changed.
+ * Scope: tool-call `input`, tool-result `output`, and the agent-message wrapper in assistant
+ * text parts. The model's own text from an earlier step of this turn reached step N+1 with the
+ * exact wrapper, so a reply that forged a peer envelope read like one at once. Assistant text
+ * can carry no authentic agent-message envelope here (deliveries replay as tool results), and the
+ * rename is the same one the history path gives that row, so the prefix of every later step and
+ * of the next turn stays the same. User text is left alone: at this seam the row metadata that
+ * proves a plan-feedback envelope authentic is gone, and the history path has already
+ * neutralized every non-authentic user row. Returns the same array when nothing changed.
  */
 export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   messages: ModelMessage[]
@@ -227,13 +255,13 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
     };
     if (message.role === "tool") {
       const content: ToolModelMessage["content"] = message.content.map((part) =>
-        neutralizeModelToolPart(part, onChange)
+        neutralizeModelPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
     if (message.role === "assistant" && Array.isArray(message.content)) {
       const content: Exclude<AssistantModelMessage["content"], string> = message.content.map(
-        (part) => neutralizeModelToolPart(part, onChange)
+        (part) => neutralizeModelPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
@@ -243,10 +271,17 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   return didChange ? result : messages;
 }
 
-function neutralizeModelToolPart<P extends { type: string }>(part: P, onChange: () => void): P {
+function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () => void): P {
+  if (part.type === "text") {
+    const textPart = part as P & TextPart;
+    const text = neutralizeAgentEnvelopeLookalikes(textPart.text, "self");
+    if (text === textPart.text) return part;
+    onChange();
+    return { ...part, text };
+  }
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
-    const input = neutralizeStringsDeep(call.input);
+    const input = neutralizeStringsDeep(call.input, toolFieldSource("input"));
     if (input === call.input) return part;
     onChange();
     return { ...part, input };
@@ -255,7 +290,7 @@ function neutralizeModelToolPart<P extends { type: string }>(part: P, onChange: 
     const toolResult = part as P & ToolResultPart;
     // Covers every output variant (text/json/error-text/error-json/content); media `data`
     // is base64 and never contains the wrapper, so those items keep their identity.
-    const output = neutralizeStringsDeep(toolResult.output);
+    const output = neutralizeStringsDeep(toolResult.output, toolFieldSource("output"));
     if (output === toolResult.output) return part;
     onChange();
     return { ...part, output: output as ToolResultPart["output"] };
@@ -268,9 +303,18 @@ function toRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/**
+ * The model writes a tool call's input; its output and error text, like a delivered message,
+ * quote text that neither the user nor the model wrote. Both passes use this, so a call keeps
+ * its bytes from one step to the next.
+ */
+function toolFieldSource(field: "input" | "output" | "errorText"): AgentEnvelopeLookalikeSource {
+  return field === "input" ? "self" : "quoted";
+}
+
 /** Both neutralizers return the same reference when their tag is absent. */
-function neutralizeString(value: string): string {
-  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value));
+function neutralizeString(value: string, source: AgentEnvelopeLookalikeSource): string {
+  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value, source));
 }
 
 /**
@@ -284,8 +328,8 @@ function neutralizeString(value: string): string {
  * the attachment extractor's walk; repeated references are processed once and cycles are not
  * descended twice.
  */
-function neutralizeStringsDeep(value: unknown): unknown {
-  if (typeof value === "string") return neutralizeString(value);
+function neutralizeStringsDeep(value: unknown, source: AgentEnvelopeLookalikeSource): unknown {
+  if (typeof value === "string") return neutralizeString(value, source);
   if (typeof value !== "object" || value === null) return value;
 
   /** Rebuilt replacement per changed node; nodes without changes keep their identity. */
@@ -319,7 +363,7 @@ function neutralizeStringsDeep(value: unknown): unknown {
     let changed = false;
     const rewrite = (child: unknown): unknown => {
       if (typeof child === "string") {
-        const out = neutralizeString(child);
+        const out = neutralizeString(child, source);
         if (out !== child) changed = true;
         return out;
       }
@@ -341,10 +385,10 @@ function neutralizeStringsDeep(value: unknown): unknown {
       const entries: Array<[string, unknown]> = [];
       const taken = new Set<string>();
       for (const [key, child] of Object.entries(frame.node as Record<string, unknown>)) {
-        let nextKey = neutralizeString(key);
+        let nextKey = neutralizeString(key, source);
         if (nextKey !== key) changed = true;
         for (let n = 2; taken.has(nextKey); n++) {
-          nextKey = `${neutralizeString(key)} (${n})`;
+          nextKey = `${neutralizeString(key, source)} (${n})`;
           changed = true;
         }
         taken.add(nextKey);
