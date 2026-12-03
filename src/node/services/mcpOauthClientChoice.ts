@@ -51,7 +51,8 @@ const PROBE_PROVES_DOCUMENT: Record<CandidateKind, (probe: ClientDocumentProbe) 
   // client (a login page first). Xum serves this document itself, so it also requires that the
   // server fetched it during the probe. A server that cached the document fetches nothing, so
   // a repeat sign-in within its cache lifetime (coder/faucet: 5 minutes) uses the next
-  // candidate instead, which still works.
+  // candidate or a registered client instead. Only a server without registration that refuses
+  // every later candidate gets this one unproven (chooseFlowClient).
   "self-hosted": (probe) => probe.outcome === "accepted" && probe.documentServed,
   // Xum's relay client document, which the docs site hosts like the shared one.
   relay: (probe) => probe.outcome === "accepted",
@@ -59,13 +60,15 @@ const PROBE_PROVES_DOCUMENT: Record<CandidateKind, (probe: ClientDocumentProbe) 
 
 /**
  * The client a sign-in uses. A plugin's client wins. Otherwise, on a server that accepts
- * documents, the first candidate that a probe (probeClientDocument, through `probe`) proves by
- * its kind's PROBE_PROVES_DOCUMENT rule, else a registered client. On a server that offers no
- * registration, the last candidate needs no probe, since a refusal could not change the choice:
- * a remote server's sign-in still probes its own document first, which saves the user the relay
- * page's click. An accepted probe of a document the docs site hosts is trusted: a server that
- * answers 200-399 before it reads the client is not told apart, and the sign-in then fails in
- * the browser as before the probe.
+ * documents, Xum probes the candidates in order (probeClientDocument, through `probe`), and the
+ * first one that its kind's PROBE_PROVES_DOCUMENT rule proves wins. When none is proven, a
+ * server that registers clients gets a registered one (DCR): an unproven document loses to it.
+ * A server without registration gets the first candidate whose probe it accepted without proof,
+ * else the last candidate. That last candidate needs no probe while no earlier one was
+ * accepted, since its refusal could not change the choice: a remote server's sign-in still
+ * probes its own document first, which saves the user the relay page's click. An accepted probe
+ * of a document the docs site hosts is trusted: a server that answers 200-399 before it reads
+ * the client is not told apart, and the sign-in then fails in the browser as before the probe.
  */
 export async function chooseFlowClient<C extends { kind: CandidateKind }>(
   facts: FlowClientFacts<C>,
@@ -73,14 +76,20 @@ export async function chooseFlowClient<C extends { kind: CandidateKind }>(
 ): Promise<FlowClientChoice<C>> {
   if (facts.hasPluginClient) return "plugin";
   if (!facts.serverAcceptsDocuments) return "dcr";
-  for (const [index, candidate] of facts.candidates.entries()) {
-    const last = index === facts.candidates.length - 1;
-    if (last && !facts.serverRegistersClients) return { document: candidate };
-    // In order: a later candidate is probed only when the earlier ones were refused.
-    if (PROBE_PROVES_DOCUMENT[candidate.kind](await probe(candidate)))
-      return { document: candidate };
+  // What the sign-in takes when no candidate is proven, in order: a registered client, or on a
+  // server without registration each candidate it accepted unproven. An unproven document
+  // queued after "dcr" never wins.
+  const fallbacks: Array<FlowClientChoice<C>> = facts.serverRegistersClients ? ["dcr"] : [];
+  const lastCandidate = facts.candidates.at(-1);
+  for (const candidate of facts.candidates) {
+    // With nothing to fall back to, this probe's refusal could not change the choice.
+    if (candidate === lastCandidate && fallbacks.length === 0) return { document: candidate };
+    // In order: a later candidate is probed only when no earlier one was proven.
+    const answer = await probe(candidate);
+    if (PROBE_PROVES_DOCUMENT[candidate.kind](answer)) return { document: candidate };
+    if (answer.outcome === "accepted") fallbacks.push({ document: candidate });
   }
-  return "dcr";
+  return fallbacks[0] ?? "dcr";
 }
 
 type AuthorizationServerMetadata = NonNullable<OAuthDiscoveryState["authorizationServerMetadata"]>;

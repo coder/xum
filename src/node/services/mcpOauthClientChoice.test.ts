@@ -145,6 +145,27 @@ describe("chooseFlowClient", () => {
       "relay",
       ["self-hosted"],
     ],
+    // A documents-only server that cached the self-hosted document (so fetched nothing during
+    // the probe) and accepts no relay sign-in: the accepted self-hosted document beats a relay
+    // that would fail in the browser.
+    [
+      "a documents-only server that accepts the self-hosted document unfetched and refuses the relay",
+      false,
+      documentsOnly,
+      remote,
+      { "self-hosted": accepted, relay: refused },
+      "self-hosted",
+      remote,
+    ],
+    [
+      "a documents-only server that accepts the self-hosted document unfetched and the relay",
+      false,
+      documentsOnly,
+      remote,
+      { "self-hosted": accepted, relay: accepted },
+      "relay",
+      remote,
+    ],
   ])("%s", async (_row, hasPluginClient, server, kinds, answers, expected, expectedProbes) => {
     const probed: Kind[] = [];
     const choice = await chooseFlowClient(

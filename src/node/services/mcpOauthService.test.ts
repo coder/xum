@@ -3093,6 +3093,34 @@ describe("McpOauthService OAuth flows", () => {
       );
     });
 
+    // It cached this server's document, so its probe fetched nothing, and it takes documents only
+    // from this server's host: the relay would fail in the browser.
+    test("a server that supports only metadata documents and refuses the relay signs in as this server's cached document", async () => {
+      await withCimdAuthServer(
+        {
+          overrides: { registration_endpoint: undefined },
+          fetchDocument: (url) =>
+            Promise.resolve(
+              url === documentUrl
+                ? { status: 200, body: selfHostedClientMetadataDocument(xumOrigin) }
+                : { status: 403 }
+            ),
+        },
+        async ({ serverUrl, paths, authorizeRequests }) => {
+          const start = await startRemoteFlow(serverUrl);
+          const opened = new URL(start.authorizeUrl).searchParams;
+          expect(opened.get("client_id")).toBe(documentUrl);
+          expect(opened.get("redirect_uri")).toBe(redirectUri);
+          expect(opened.get("state")).toBe(start.flowId);
+          expect(probes(authorizeRequests)).toEqual([
+            [documentUrl, redirectUri, 303],
+            [XUM_MCP_OAUTH_RELAY_CLIENT_ID, XUM_MCP_OAUTH_RELAY_URL, 400],
+          ]);
+          expect(registrations(paths)).toBe(0);
+        }
+      );
+    });
+
     test("refuses a relayed callback whose state names another origin or no origin", async () => {
       await withCimdAuthServer({}, async ({ serverUrl, tokenRequests }) => {
         const start = await startRemoteFlow(serverUrl);
