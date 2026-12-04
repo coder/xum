@@ -17,7 +17,8 @@ Surfaces:
 - Primary: the web UI that `make dev-server` serves (Vite on a free port, backend `xum server` on
   another). Source edits hot-reload into the running instance.
 - Electron: the same renderer in the desktop shell. This skill does not launch or prove it. See
-  the [dev-desktop-sandbox](../dev-desktop-sandbox/SKILL.md) skill.
+  the [dev-desktop-sandbox](../dev-desktop-sandbox/SKILL.md) and [electron](../electron/SKILL.md)
+  skills.
 - CLI: `xum api` against the sandbox (see Drive). Headless `xum run` needs no server. Run it
   under `env -i` with its own two roots under the run's scratch folder, which cleanup deletes. It
   refuses to start without a provider key, so pass a fake one: the mock answers, and your real
