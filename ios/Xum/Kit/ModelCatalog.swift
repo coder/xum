@@ -1,6 +1,6 @@
 import Foundation
 
-/// The model sheet's data: provider sections, search and the device's recent picks (docs/02 §5.2).
+/// The composer model picker's list and search (docs/02 §5.2).
 enum ModelCatalog {
     /// `displayName` of each provider in src/common/constants/providers.ts.
     static let providerNames: [String: String] = [
@@ -12,44 +12,27 @@ enum ModelCatalog {
 
     static func providerName(_ provider: String) -> String { providerNames[provider] ?? provider }
 
-    struct Section: Identifiable, Equatable {
-        var id: String { provider }
-        var provider: String
-        var models: [String]
-        var title: String { ModelCatalog.providerName(provider) }
-    }
-
-    /// One section per provider in the order its first model appears, models in catalog order.
-    /// A query keeps the matching models of each section; it matches the display name or the id.
-    static func sections(_ catalog: [String], query: String = "", display: (String) -> String) -> [Section] {
+    /// ModelSelector.tsx: one flat list in the server's order. A query keeps the models whose id
+    /// or alias contains it (modelFilter.ts), or whose display name does.
+    static func filtered(_ catalog: [String], query: String) -> [String] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        var out: [Section] = []
-        for id in catalog {
-            if !q.isEmpty, !id.lowercased().contains(q), !display(id).lowercased().contains(q) { continue }
-            let provider = ModelName.provider(id)
-            if let i = out.firstIndex(where: { $0.provider == provider }) { out[i].models.append(id) } else { out.append(Section(provider: provider, models: [id])) }
+        guard !q.isEmpty else { return catalog }
+        return catalog.filter { id in
+            if id.lowercased().contains(q) || ModelName.display(id).lowercased().contains(q) { return true }
+            let canonical = ModelIdentity.normalizeToCanonical(id)
+            return ModelIdentity.aliases.contains { $0.value == canonical && $0.key.contains(q) }
         }
-        return out
     }
 
-    /// Up to `limit` recent picks the catalog still has, most recent first.
-    static func recent(_ history: [String], catalog: [String], limit: Int) -> [String] {
-        Array(history.filter(catalog.contains).prefix(limit))
-    }
-
-    static func recording(_ id: String, in history: [String]) -> [String] {
-        Array(([id] + history.filter { $0 != id }).prefix(10))
-    }
-}
-
-/// Models picked on this device, most recent first (the sheet's Recent).
-enum RecentModels {
-    private static let key = "recentModels"
-
-    static var list: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
-
-    static func record(_ id: String) {
-        UserDefaults.standard.set(ModelCatalog.recording(id, in: list), forKey: key)
+    /// The web names the provider only on rows whose model name another row shares.
+    static func sharedNames(_ models: [String]) -> Set<String> {
+        var seen: Set<String> = []
+        var shared: Set<String> = []
+        for id in models {
+            let name = ModelName.modelPart(id)
+            if !seen.insert(name).inserted { shared.insert(name) }
+        }
+        return shared
     }
 }
 

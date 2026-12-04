@@ -200,7 +200,7 @@ enum ModelName {
     /// The model name after the provider prefix ("anthropic:claude-opus-5-5" ->
     /// "claude-opus-5-5"); the first colon ends the provider ("ollama:gpt-oss:20b"
     /// keeps "gpt-oss:20b").
-    private static func modelPart(_ id: String) -> String {
+    static func modelPart(_ id: String) -> String {
         guard let idx = id.firstIndex(of: ":") else { return id }
         return String(id[id.index(after: idx)...])
     }
@@ -429,6 +429,17 @@ enum ThinkingLevel: String, CaseIterable, Sendable {
         case .high: "HIGH"
         case .xhigh: "XHIGH"
         case .max: "MAX"
+        }
+    }
+    /// One line under the picker's Effort control.
+    var explanation: String {
+        switch self {
+        case .off: "Answers at once. Fastest and cheapest."
+        case .low: "Light reasoning for quick answers."
+        case .medium: "Balanced reasoning for most work."
+        case .high: "Deeper reasoning. Slower, costs more."
+        case .xhigh: "Very deep reasoning for hard problems."
+        case .max: "All the reasoning it allows. Slowest."
         }
     }
     /// The composer chip and the model sheet's segments (docs/02 §5.2).
