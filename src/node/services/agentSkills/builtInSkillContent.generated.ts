@@ -2097,6 +2097,13 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "- Comments explain why, and keep the user's rationale for a requested change.",
       "- Tests check behavior (branching, invariants, user-visible results). Never add a test that only re-asserts copy, prompt text or a constant: if rewording the prose would fail it without a behavior change, delete it. No test is better than a tautological one.",
       "",
+      "## iOS App (ios/)",
+      "",
+      "- `ios/` is a native SwiftUI client of the same server: it calls the OpenAPI REST routes (`POST /api/<ns>/<proc>`, `ios/Xum/Kit/APIClient.swift`) and decodes their JSON by hand. Its settings, workspace and chat actions, composer controls and slash commands mirror the web UI; where the two disagree, the web behavior is the reference.",
+      "- A significant change to settings (a section, option, config key or default), to a workspace or chat interaction (menu items, actions, composer controls, approval and question flows), or to the shape of a route that `ios/` calls updates the iOS app in the same PR. If that is not practical, say so in the PR description and file a follow-up issue that names the iOS files to change.",
+      "- No CI job builds or tests `ios/`, and the TypeScript types do not reach it: a renamed or reshaped field fails only at runtime on the phone. Before changing a route's input or output, search `ios/Xum` for the procedure name and its fields.",
+      '- Validate iOS changes with `xcodebuild test -project ios/Xum.xcodeproj -scheme Xum -destination "platform=iOS Simulator,name=<simulator>"`.',
+      "",
     ].join("\n"),
     "references/docs/agents/agent-skills.mdx": [
       "---",
