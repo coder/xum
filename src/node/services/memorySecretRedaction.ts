@@ -214,11 +214,10 @@ const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
 // the next quote opens (`credential: "<value>"` on a later line) would stay readable. A quote that
 // a value character follows opens a value even there (`"password: "<value>"`).
 const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
-// A quote right after the separator that only more quotes and then the end of the text or a JSON
-// `,`, `}` or `]` follow closes the JSON string the key's line sits in (`{"title": "## Deploy
-// token:"}`, and `\"` too, one layer deeper), so it leaves the value out as well. Read as a value's
-// opening quote, it would take the rest of the text.
-const NOT_THE_STRINGS_CLOSING_QUOTE = String.raw`(?!(?:\\{0,${ESCAPE_RUN_MAX}}["'])+(?:\s{0,${GAP_MAX}}[,}\]]|$))`;
+// A quote that closes the JSON string the key's line sits in (`{"title": "## Deploy token:"}`) still
+// opens a value, which takes the rest of the text, as on main: a quoted value may start with `,`,
+// `}` or `]` (`{"password": ", <value>"}`), so no rule here can tell that close from a value's
+// opening quote, and reading it as the close would leave the value readable.
 // The auth scheme a key's value may start with, and the gap behind it.
 const AUTH_SCHEME = String.raw`(?:Basic|Bearer|Token|Digest)${gapOf(1)}`;
 // A value that is the marker, quoted or behind an auth scheme (`"password": "[redacted]"`,
@@ -240,7 +239,7 @@ const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE
 const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+(?:[${UNQUOTED_VALUE_END}]|$))`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_THE_STRINGS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}[^${UNQUOTED_VALUE_END}]+)`,
+    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}[^${UNQUOTED_VALUE_END}]+)`,
   "gi"
 );
 

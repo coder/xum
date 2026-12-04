@@ -456,12 +456,22 @@ describe("redactSecretLike", () => {
       expect(redacted).not.toContain(FAKE.bearer);
     });
 
+    // A quote after the separator may open a value that starts with what ends a JSON string, so
+    // it is read as the value's opening quote even where it closes the string the key sits in.
     it.each([
-      ["a key at the end of a JSON string", JSON.stringify({ title: "## Deploy token:", n: 1 })],
-      ["a key at the end of a string escaped twice", JSON.stringify(JSON.stringify("API_KEY="))],
-    ])("keeps %s, which leaves the value out", (_label, text) => {
-      expect(redactSecretLike(text)).toBe(text);
-      expect(containsSecretLike(text)).toBe(false);
+      ["a comma", '{"password": ",hunter2"}'],
+      ["a brace and blanks", 'password: " } hunter2"'],
+      ["a bracket, escaped once", JSON.stringify('{"api_key": "]hunter2"}')],
+    ])("redacts a quoted value that starts with %s", (_label, text) => {
+      expect(redactSecretLike(text)).not.toContain("hunter2");
+      expect(containsSecretLike(text)).toBe(true);
+    });
+
+    it("reads the string's close after a key at the end of a JSON string as a value, as main does", () => {
+      const text = JSON.stringify({ title: "## Deploy token:", n: 1 });
+
+      // The value is the quoted run `","`, so the next key's name loses its opening quote.
+      expect(redactSecretLike(text)).toBe('{"title":"## Deploy token:[redacted]n":1}');
     });
 
     it("keeps the close of a cookie header's string two layers deep", () => {
