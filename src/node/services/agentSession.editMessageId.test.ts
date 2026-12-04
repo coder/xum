@@ -381,9 +381,11 @@ describe("AgentSession.sendMessage (editMessageId)", () => {
     }
   });
 
-  it("tells the renderer which rows an edit removed before the edited message arrives", async () => {
+  it("drops the rows an edit removed only when the edited message arrives", async () => {
     // Sequences are never reused, so the edited message lands above the removed rows and the
-    // renderer cannot drop them by seeing a new row at their sequence.
+    // renderer cannot drop them by seeing a new row at their sequence. The delete waits for
+    // the edited row: emitted at the truncation, it left the renderer without the old tail and
+    // without the edit's pending stream start while the turn was still being accepted.
     const workspaceId = "ws-edit-delete-event";
     const { session, historyService } = await createSessionHarness(workspaceId);
     for (const [id, role] of [
@@ -402,14 +404,31 @@ describe("AgentSession.sendMessage (editMessageId)", () => {
         events.push({ type: "user", sequence: message.metadata?.historySequence });
       }
     });
+    // Hold the edited row's acceptance, which runs after the truncation.
+    const accept = historyService.acceptCompactionReplacement.bind(historyService);
+    const accepting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    spyOn(historyService, "acceptCompactionReplacement").mockImplementation(async (...args) => {
+      accepting.resolve();
+      await release.promise;
+      return accept(...args);
+    });
 
-    const result = await session.sendMessage("edited", {
+    const sent = session.sendMessage("edited", {
       model: TEST_MODEL,
       agentId: "exec",
       editMessageId: "user-2",
     });
+    await accepting.promise;
+    const truncated = await historyService.getHistoryFromLatestBoundary(workspaceId);
+    expect(truncated.success && truncated.data.map((message) => message.id)).toEqual([
+      "user-0",
+      "assistant-1",
+    ]);
+    expect(events).toEqual([]);
+    release.resolve();
 
-    expect(result.success).toBe(true);
+    expect((await sent).success).toBe(true);
     expect(events).toEqual([
       { type: "delete", historySequences: [2, 3] },
       { type: "user", sequence: 4 },

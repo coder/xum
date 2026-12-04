@@ -572,6 +572,11 @@ function overflowedModel(request: { modelString: string }, failedModel: string |
   return failedModel ?? request.modelString;
 }
 
+/** Sequences an edit truncated, until the renderer is told to drop them (flushEditTailDelete). */
+interface EditTailDelete {
+  sequences: number[] | null;
+}
+
 /** The rows' persisted historySequence values, skipping malformed ones. */
 function historySequencesOf(messages: readonly MuxMessage[]): number[] {
   return messages.flatMap((message) => {
@@ -3029,6 +3034,20 @@ export class AgentSession {
     return Ok(isFeedback(target));
   }
 
+  /**
+   * historySequence values are never reused, so an edit's rows land above the rows it removed,
+   * and the renderer cannot drop those by seeing a new row at their sequence (handleMuxMessage's
+   * edit replacement). Remove them explicitly, right before the first row this edit emits: the
+   * old tail stays on screen until its replacement arrives, as it did when sequences were
+   * reused. Emitting at the truncation instead opened a window in which the old tail was gone
+   * but the edited row and its pending stream start had not arrived yet.
+   */
+  private flushEditTailDelete(tail: EditTailDelete): void {
+    if (tail.sequences === null) return;
+    this.emitChatEvent({ type: "delete", historySequences: tail.sequences });
+    tail.sequences = null;
+  }
+
   private async getEditTruncateTargetId(editMessageId: string): Promise<string> {
     const historyResult = await this.historyService.getHistoryFromLatestBoundary(this.workspaceId);
     if (historyResult.success) {
@@ -4981,6 +5000,7 @@ export class AgentSession {
     // input, so shutdown must let that row land (the PREPARING gate then refuses with rows
     // retained and startup recovery resumes the edit) rather than lose both versions.
     let editTailTruncated = false;
+    const editTailDelete: EditTailDelete = { sequences: null };
     const shutdownRefusesBeforePersist = (): boolean =>
       this.coordinator.closing && !editTailTruncated;
 
@@ -5695,14 +5715,7 @@ export class AgentSession {
 
       if (truncateResult.success) {
         editTailTruncated = true;
-        // historySequence values are never reused, so the edited message lands above the
-        // removed rows and the renderer cannot drop them by seeing a row at their sequence
-        // (handleMuxMessage's edit replacement). Remove them explicitly, before any row this
-        // edit appends.
-        this.emitChatEvent({
-          type: "delete",
-          historySequences: historySequencesOf(truncateResult.data.removedMessages),
-        });
+        editTailDelete.sequences = historySequencesOf(truncateResult.data.removedMessages);
         // RLM mode: summarize the truncated tail into a durable labeled row
         // BEFORE the edited user message is appended and this turn's request is
         // built (log purity by construction). Best-effort with a hard deadline —
@@ -5722,6 +5735,7 @@ export class AgentSession {
         if (branchSummaryMessage) {
           // The renderer just truncated its visible chat; surface the durable
           // summary row without requiring a history reload.
+          this.flushEditTailDelete(editTailDelete);
           this.emitChatEvent({ ...branchSummaryMessage, type: "message" });
         }
       }
@@ -6439,6 +6453,7 @@ export class AgentSession {
       attempt.owner ?? attempt.expectedTurn
     );
 
+    this.flushEditTailDelete(editTailDelete);
     for (const row of contextBudgetPrefix) this.emitChatEvent({ ...row, type: "message" });
 
     // Emit snapshots only for immediately-sent turns. On on-send compaction paths,
