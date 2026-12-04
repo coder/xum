@@ -152,7 +152,10 @@ enum WorkspaceTree {
     /// The rows to draw under a root: a collapsed row hides its subtree. A workspace row starts
     /// expanded, since the web sidebar always shows active sub-agents; a group starts expanded
     /// while a member works (ProjectSidebar.tsx renderTaskGroupRows).
-    static func flatten(_ nodes: [WorkspaceTreeNode], expanded: [String: Bool], continuing: [Bool] = []) -> [WorkspaceTreeRow] {
+    /// `sessionActive`: workflow groups that had a working member since the app started stay open
+    /// by default after it finishes (D6).
+    static func flatten(_ nodes: [WorkspaceTreeNode], expanded: [String: Bool], sessionActive: Set<String> = [],
+                        continuing: [Bool] = []) -> [WorkspaceTreeRow] {
         var out: [WorkspaceTreeRow] = []
         let depth = continuing.count + 1
         for (i, node) in nodes.enumerated() {
@@ -161,9 +164,10 @@ enum WorkspaceTree {
             case .workspace(let w, let children):
                 let open = children.isEmpty ? nil : (expanded[w.id] ?? true)
                 out.append(WorkspaceTreeRow(content: .workspace(w), depth: depth, isExpanded: open, isLast: last, continuing: continuing))
-                if open == true { out += flatten(children, expanded: expanded, continuing: continuing + [!last]) }
+                if open == true { out += flatten(children, expanded: expanded, sessionActive: sessionActive, continuing: continuing + [!last]) }
             case .group(let g):
-                let open = g.members.isEmpty ? nil : (expanded[g.storageKey] ?? g.hasActiveMember)
+                let byDefault = g.hasActiveMember || (g.kind == .workflow && sessionActive.contains(g.storageKey))
+                let open = g.members.isEmpty ? nil : (expanded[g.storageKey] ?? byDefault)
                 out.append(WorkspaceTreeRow(content: .group(g), depth: depth, isExpanded: open, isLast: last, continuing: continuing))
                 if open == true {
                     for (j, m) in g.members.enumerated() {

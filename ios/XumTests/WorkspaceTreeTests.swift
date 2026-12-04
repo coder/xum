@@ -155,6 +155,16 @@ struct WorkspaceTreeTests {
         #expect(retention.headers(activity: ["p": runs(["r"])]).isEmpty)
     }
 
+    @Test func aWorkflowGroupActiveEarlierThisSessionStaysOpenByDefault() {
+        var g = WorkspaceTaskGroup(storageKey: "workflow:p:r", kind: .workflow, title: "r", totalCount: 1, completedCount: 1,
+                                   members: [ws("m", parent: "p")])
+        #expect(WorkspaceTree.flatten([.group(g)], expanded: [:]).map(\.id) == ["workflow:p:r"])
+        #expect(WorkspaceTree.flatten([.group(g)], expanded: [:], sessionActive: ["workflow:p:r"]).map(\.id) == ["workflow:p:r", "m"])
+        #expect(WorkspaceTree.flatten([.group(g)], expanded: ["workflow:p:r": false], sessionActive: ["workflow:p:r"]).count == 1)
+        g.kind = .bestOf
+        #expect(WorkspaceTree.flatten([.group(g)], expanded: [:], sessionActive: ["workflow:p:r"]).count == 1)
+    }
+
     @Test func retentionRemembersAGroupThatHadAWorkingTask() {
         var retention = WorkflowRetention()
         let tree = WorkspaceTree.build(roots: [ws("p")], all: [ws("p"), ws("w1", parent: "p", task: "queued", run: "r")], activity: [:])

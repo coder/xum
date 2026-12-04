@@ -81,7 +81,7 @@ final class WorkspaceListStore {
 
     /// The rows under a root, as the list draws them now.
     func treeRows(_ rootId: String) -> [WorkspaceTreeRow] {
-        WorkspaceTree.flatten(listChildren[rootId] ?? [], expanded: expanded)
+        WorkspaceTree.flatten(listChildren[rootId] ?? [], expanded: expanded, sessionActive: retention.sessionActive)
     }
 
     /// Whether a root row shows its children (a row with none has no chevron).
