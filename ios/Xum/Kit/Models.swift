@@ -192,7 +192,7 @@ enum RelativeTime {
 /// `formatCompactModelStringForDisplay` (src/common/utils/ai/models.ts) wrap
 /// `formatModelDisplayName` / `formatCompactModelDisplayName`
 /// (src/common/utils/ai/modelDisplay.ts).
-enum ModelName {
+nonisolated enum ModelName {
     static func display(_ id: String?) -> String {
         guard let id, !id.isEmpty else { return "Model" }
         return formatName(modelPart(id))

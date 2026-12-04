@@ -955,11 +955,27 @@ final class ChatStore {
     /// while a turn runs (the default, after step, sends no mode).
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
-              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd) async throws {
+              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
+              oneShot: SlashCommands.OneShot? = nil) async throws {
+        // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
+        let model = oneShot?.model ?? model
+        let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
         var meta = metadata?.object ?? ["type": "normal"]
         meta["requestedModel"] = .string(model)
-        var options: [String: JSONValue] = ["model": .string(model), "agentId": .string(agentId), "muxMetadata": .object(meta)]
+        var options: [String: JSONValue] = ["model": .string(model), "agentId": .string(agentId)]
         if let thinking { options["thinkingLevel"] = .string(thinking.rawValue) }
+        if let oneShot {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = String(trimmed.dropLast(oneShot.message.count)).replacing(/\s+$/, with: "")
+            if !prefix.isEmpty {
+                meta["rawCommand"] = .string(StagedAttachmentNotice.append(trimmed, attachments))
+                meta["commandPrefix"] = .string(prefix)
+            }
+            options["skipAiSettingsPersistence"] = true
+            if oneShot.model != nil { options["autoModelRouting"] = false }
+            if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
+        }
+        options["muxMetadata"] = .object(meta)
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let parts = attachments.compactMap(\.filePart)
         if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
@@ -971,7 +987,7 @@ final class ChatStore {
             updateTurnClock()
         }
         do {
-            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
