@@ -48,7 +48,8 @@ provider keys. These rules hold on a single-account host too:
 Linux only. Launch takes 2 to 3 minutes on a busy host (it gives up after
 `VERIFY_XUM_READY_TIMEOUT`, default 600 s), so give the bash call `timeout_secs: 900`. It returns
 when the app is usable and the [baseline](features/README.md#baseline-preconditions) is seeded, and
-prints the run's URL. A refusal names its cause and the fix.
+prints the run's URL. A refusal names its cause and the fix. Source edits hot-reload into the run,
+so an edit needs no new launch.
 
 `verify-xum.sh doctor` is read-only: run it whenever anything looks off. Any `FAIL` line means do
 not drive this instance: run cleanup, then launch again.
@@ -112,14 +113,15 @@ verify-xum.sh open "/workspace/$VERIFY_XUM_WORKSPACE_ID" && verify-xum.sh idle &
 
 ## Gotchas
 
-- `idle` exits 3 when the page shows `<name> failed to load.` or the boot screen's
-  `Xum could not load`. Chrome failed queued module requests with `net::ERR_NETWORK_CHANGED`
-  because a host network interface changed (a Docker container starting adds one). Run
-  `agent-browser reload`, repeat the step, and note the reload in your report.
-- A wait that times out while the page shows `Loading Xum` is a slow load, not a broken one. Vite
-  transforms a module again after a source edit, and every module after a dependency
-  re-optimization (`server.log`: `optimized dependencies changed. reloading`). Run `idle` again,
-  then `agent-browser reload`.
+- When a wait times out, run `verify-xum.sh idle`. It exits 3 when the page shows
+  `<name> failed to load.` or the boot screen's `Xum could not load`: Chrome failed queued module
+  requests with `net::ERR_NETWORK_CHANGED` because a host network interface changed (a Docker
+  container starting adds one). Run `agent-browser reload`, repeat the step, and note the reload in
+  your report.
+- When `idle` itself times out on `Loading Xum`, the load is slow, not broken: Vite transforms a
+  module again after a source edit, and every module after a dependency re-optimization
+  (`server.log`: `optimized dependencies changed. reloading`). Run `idle` once more, then
+  `agent-browser reload`.
 - On a cold Vite cache the first open of a lazily loaded panel (Review) can reload the page that
   way. The panel and its tab stay open: run `idle`, wait for the panel's text, and continue from the
   open tab.
