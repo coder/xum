@@ -177,6 +177,9 @@ describe("redactSecretLike", () => {
     ["a YAML pair nested under a key", "token:\n  api_key: s3cret-value", "s3cret-value"],
     ["a nested pair with blanks around its separator", "secret:\n  DB_PASSWORD = s3cret", "s3cret"],
     ["a pair indented under Bearer", "Bearer\n  client_secret:s3cret-value", "s3cret-value"],
+    // A value alone on the next unindented line is the key's, as main reads it.
+    ["a value alone on the line under its key", "password:\nhunter2-correct-horse", "hunter2"],
+    ["a token alone on the line under Bearer", "Bearer\ns3cret-value-123", "s3cret-value"],
     ["a basic auth header", "authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="],
     [
       "a PEM private key",
@@ -326,6 +329,17 @@ describe("redactSecretLike", () => {
     const redacted = redactSecretLike(text);
     expect(redacted).not.toContain(secret);
     expect(redacted).toContain("[redacted]");
+  });
+
+  // Only a line of one word under a key that ends its line is the key's value: prose under a
+  // heading that names a secret stays readable, and the guard does not count it.
+  it.each([
+    ["a heading", "## Deploy token:\nRotate every password each quarter."],
+    ["an empty assignment", "API_KEY=\nSee the team vault."],
+    ["Bearer", "The scheme is Bearer\nRotate it monthly."],
+  ])("keeps a line with a blank in it under %s that ends its line", (_label, text) => {
+    expect(redactSecretLike(text)).toBe(text);
+    expect(containsSecretLike(text)).toBe(false);
   });
 
   // The value's escaped quote is not its end: what follows it was leaking to the harvest model.
@@ -2020,6 +2034,11 @@ describe("redactSecretLike", () => {
     ],
     ["a quoted value that ends in a backslash run", repeated("\\", 100_000, { head: 'token:"a' })],
     ["many opening quotes", repeated('token:"a', 12_000)],
+    // Each key that ends its line looks for a one-word line under it, over that line only.
+    [
+      "keys that end their lines over long lines",
+      repeated(`${"token".repeat(9)}:\n${"x".repeat(200)} y\n`, 1_500),
+    ],
     [
       "a key followed by a long backslash run",
       repeated("\\", 100_000, { head: "token", tail: '"' }),

@@ -112,13 +112,20 @@ const GAP_MAX = 48;
 
 // Whitespace that is not a line break.
 const BLANK_CHAR = String.raw`[^\S\r\n\u2028\u2029]`;
+const LINE_BREAK_CHAR = String.raw`(?:\r\n|[\r\n\u2028\u2029])`;
 // The gap around a key's separator, and after `Bearer`: blanks, or blanks and one line break into
 // an indented line (a YAML value written on the next line). A break into an unindented line ends
 // the gap: read across it, a key that ends a line (`## Deploy token:`) takes the next line's first
 // word as its value, and when that word is the next line's own key (`API_KEY: <value>`), the value
 // behind it stays readable.
 const gapOf = (min: number): string =>
-  String.raw`(?:${BLANK_CHAR}{${min},${GAP_MAX}}|${BLANK_CHAR}{0,${GAP_MAX}}(?:\r\n|[\r\n\u2028\u2029])${BLANK_CHAR}{1,${GAP_MAX}})`;
+  String.raw`(?:${BLANK_CHAR}{${min},${GAP_MAX}}|${BLANK_CHAR}{0,${GAP_MAX}}${LINE_BREAK_CHAR}${BLANK_CHAR}{1,${GAP_MAX}})`;
+// The gap before a value also crosses one line break into an unindented line that holds one word
+// and nothing else (`password:` over `hunter2`): a value alone on the next line is the key's, as
+// main reads it. A line with a blank in it (`## Deploy token:` over `Rotate every password.`) is
+// text of its own. Linear: the lookahead runs once per key that ends its line, over one line.
+const valueGapOf = (min: number): string =>
+  String.raw`(?:${gapOf(min)}|${BLANK_CHAR}{0,${GAP_MAX}}${LINE_BREAK_CHAR}(?=\S+${BLANK_CHAR}{0,${GAP_MAX}}(?:[\r\n\u2028\u2029]|$)))`;
 
 // Text that went through JSON.stringify `d` times writes a quote as `2^d - 1` backslashes and a quote
 // (`\"`, `\\\"`, `\\\\\\\"`), so a pair nested in JSON strings has delimiters of 1, 3, 7, 15 or 31
@@ -161,7 +168,7 @@ const STANDALONE_SECRET_PATTERNS: RegExp[] = [
   // may be empty (`redis://:password@host`).
   /(?<=:\/\/)[^\s:/@]{0,64}:[^\s/@]{1,256}(?=@)/g,
   new RegExp(
-    String.raw`(?:\b|${AFTER_ESCAPED_BREAK})Bearer${gapOf(1)}${NOT_A_KEY}[A-Za-z0-9._~+/=-]{8,}`,
+    String.raw`(?:\b|${AFTER_ESCAPED_BREAK})Bearer${valueGapOf(1)}${NOT_A_KEY}[A-Za-z0-9._~+/=-]{8,}`,
     "gi"
   ),
   // A signed URL's signature is the credential: Azure SAS `sig`, `signature`, AWS `X-Amz-Signature`,
@@ -199,7 +206,7 @@ const ESCAPED_QUOTED_VALUE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>
 // unquoted word, optionally behind an auth scheme.
 // Already-redacted values are skipped so the passes compose, and so are comparisons (`token === x`).
 // Where a key pair's value starts, and the characters that end an unquoted one.
-const KEY_VALUE_PREFIX = String.raw`${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)}`;
+const KEY_VALUE_PREFIX = String.raw`${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${valueGapOf(0)}`;
 const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
 // A quote right after the separator that closes the string the key sits in (`"API_KEY=" first`,
 // `'token:'`) leaves the value out. Read as a value's opening quote, it would pair with the next

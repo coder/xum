@@ -730,13 +730,11 @@ describe("MemoryService", () => {
       using fixture = await createFixture();
       await fixture.service.create(fixture.ctx, "/memories/global/env.md", "password:\n", "agent");
 
-      // A key's value goes on only onto an indented line (YAML's `password:` over `  <value>`): an
-      // unindented next line is text of its own (memorySecretRedaction.ts, gapOf).
       const inserted = await fixture.service.insert(
         fixture.ctx,
         "/memories/global/env.md",
         1,
-        "  hunter2-correct-horse",
+        "hunter2-correct-horse",
         "agent",
         undefined,
         undefined,
@@ -895,8 +893,7 @@ describe("MemoryService", () => {
           command: "insert",
           path: "/memories/global/halves.md",
           insert_line: 3,
-          // Indented: the value of the `password:` key above it.
-          insert_text: "  hunter2pw",
+          insert_text: "hunter2pw",
         },
       ] as const;
 

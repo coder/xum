@@ -26,14 +26,15 @@
  * as multisets.
  *
  * For every note of ordinary lines and documented credentials, each credential after a non-word
- * character with its value on its key's line (or on an indented line under a key that ends the
- * line above: a YAML nested key), no six-character run of any secret survives `redactSecretLike`
+ * character with its value on its key's line (or alone on the next line in raw text, or on an
+ * indented line under a key that ends the line above: a YAML nested key), no six-character run of any secret survives `redactSecretLike`
  * ("secrets go"). Every ordinary line comes back unchanged and in order, and on a credential's
  * line the text before it and the text its shape keeps (a URL's host, a cookie header's name and
  * what follows the frame that closes its value) come back too, and where the value was stands one
  * marker with at most the credential's own text around it ("ordinary text stays"). Ordinary
  * lines include a key name whose value is left out (at the end of a line that an unindented line
- * follows, closed by the quote it sits in, or followed only by punctuation), and a provider key,
+ * with a blank in it follows, closed by the quote it sits in, or followed only by punctuation),
+ * and a provider key,
  * `Bearer`, a JWT or a cookie header with a word character glued right before it.
  * `containsSecretLike` is true exactly when the note holds a credential, and
  * `addsSecretLike(previous, updated)` is true exactly when the edit holds some credential more
@@ -60,11 +61,13 @@
  *
  * Limits: no more than two JSON layers, and no JSON-escaped capped window. A word character, `_`
  * or `-` right before a key pair or a PEM block does not keep it readable (`DB_PASSWORD`). One
- * word right after `name:` on its line is a value. A key's value may continue on an indented next
- * line (a YAML value), so only "secrets go" generates indented lines. A signed URL's marker alone
- * is refused as on main, and so is a cookie header with no value (`Set-Cookie:` alone on its
- * line): the guard refuses at least what main's regex passes refuse. A cookie header after other text inside a JSON string is not generated.
- * Redacting twice is not promised to be stable.
+ * word right after `name:` on its line is a value, and so is a line of one word right under a key
+ * that ends its line, so no history puts an ordinary line there alone. A key's value may continue
+ * on an indented next line (a YAML value), so only "secrets go" generates indented lines. A signed
+ * URL's marker alone is refused as on main, and so is a cookie header with no value (`Set-Cookie:`
+ * alone on its line): the guard refuses at least what main's regex passes refuse. A cookie header
+ * after other text inside a JSON string is not generated. Redacting twice is not promised to be
+ * stable.
  */
 
 import fc from "fast-check";
@@ -147,6 +150,8 @@ interface Shape {
   name: string;
   render: (secret: string) => string;
   kept?: { before: string; after: string };
+  // How a JSON-escaped note writes the shape, when the source reads it in raw text only.
+  escaped?: (secret: string) => string;
 }
 const SHAPES: readonly Shape[] = [
   { name: "openai key", render: (s) => `sk-${s}` },
@@ -176,6 +181,13 @@ const SHAPES: readonly Shape[] = [
   { name: "db password pair", render: (s) => `DB_PASSWORD = ${s}` },
   { name: "client secret pair", render: (s) => `client_secret:${s}` },
   { name: "quoted credential pair", render: (s) => `credential: "${s}"` },
+  // A value alone on the next unindented line is its key's (memorySecretRedaction.ts, valueGapOf),
+  // in raw text, as main reads it. A JSON-escaped note writes it on the key's line.
+  {
+    name: "password with its value on the next line",
+    render: (s) => `password:\n${s}`,
+    escaped: (s) => `password: ${s}`,
+  },
   {
     name: "cookie header",
     render: (s) => `Cookie: sid=${s}`,
@@ -239,6 +251,9 @@ const SHAPES: readonly Shape[] = [
 ];
 const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
 const API_KEY_PAIR = SHAPES.findIndex((shape) => shape.name === "api key pair");
+const VALUE_ON_NEXT_LINE = SHAPES.findIndex(
+  (shape) => shape.name === "password with its value on the next line"
+);
 const shapeNamed = (name: string): number => SHAPES.findIndex((shape) => shape.name === name);
 
 // Shapes that start only after a non-word character, and what glued right before one keeps it
@@ -346,6 +361,44 @@ function planLine(line: NoteLine, index: number): PlanLine {
 const endsInAKey = (line: PlanLine | undefined): boolean =>
   line?.kind === "ordinary" && line.tag === "key at line end";
 
+const KEYS_AT_LINE_END = new Set(
+  ORDINARY.flatMap((form) => (form.tag === "key at line end" ? [form.text] : []))
+);
+// A line of one word and nothing else.
+const ONE_WORD = /^\S+$/;
+// What histories put before a one-word line right under a key that ends its line.
+const APART = "See ";
+
+/**
+ * A one-word line right under a key that ends its line is that key's value
+ * (memorySecretRedaction.ts, valueGapOf), so the ordinary and credential lines of a note never
+ * stand there alone: each gets a word before it. The value on the next line is a shape of its own.
+ */
+function apartFromKeys<T extends { text: string }>(
+  lines: readonly T[],
+  apart: (line: T) => T
+): T[] {
+  return lines.map((line, index) =>
+    index > 0 && KEYS_AT_LINE_END.has(lines[index - 1].text) && ONE_WORD.test(line.text)
+      ? apart(line)
+      : line
+  );
+}
+
+/** The note's lines as a note of `layers` JSON layers writes them. */
+function fitNote(lines: readonly PlanLine[], layers: number): PlanLine[] {
+  const written = lines.map((line): PlanLine => {
+    const escaped = line.kind === "credential" ? SHAPES[line.shape].escaped : undefined;
+    if (line.kind !== "credential" || layers === 0 || escaped === undefined) return line;
+    return { ...line, text: line.lead + escaped(line.secret) };
+  });
+  return apartFromKeys(written, (line) =>
+    line.kind === "credential"
+      ? { ...line, lead: APART + line.lead, text: APART + line.text }
+      : { ...line, text: APART + line.text }
+  );
+}
+
 // A note can quote a tool result, which memoryToolText.ts serializeToolValue writes as JSON, and a
 // string in it can hold JSON again: the note's text as JSON.stringify writes it `layers` times.
 const MAX_LAYERS = 2;
@@ -398,7 +451,7 @@ const suffixesOf = (text: string): string[] =>
 function valueSlot(line: PlanLine & { kind: "credential" }, layers: number): string {
   const shape = SHAPES[line.shape];
   const kept = shape.kept ?? { before: "", after: "" };
-  const full = shape.render(line.secret);
+  const full = line.text.slice(line.lead.length);
   const at = full.indexOf(line.secret);
   const before = escapedInside(full.slice(kept.before.length, at), layers);
   const after = escapedInside(
@@ -482,7 +535,7 @@ const indentedNoteHistory: fc.Arbitrary<NoteHistory> = fc.record({
   layers: layersArb,
 });
 const resolveNote = (history: NoteHistory): NotePlan => {
-  const lines = history.lines.map(planLine);
+  const lines = fitNote(history.lines.map(planLine), history.layers);
   return { lines, layers: history.layers, text: encoded(textOf(lines), history.layers) };
 };
 const driveNote = (plan: NotePlan, observe: (checkpoint: string, value: unknown) => void) => {
@@ -502,7 +555,7 @@ oracleProperty({
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
   law: {
     statement:
-      "For every note of ordinary lines and documented credentials (provider keys, Slack webhooks, user:pass@, Bearer, signed-URL sig=, JWTs, PEM blocks, name=value and name: value pairs, cookie headers), each after a non-word character with its value on its key's line, redactSecretLike leaves no six-character run of any secret. A note may also be JSON-escaped once or twice (JSON.stringify of it, as a quoted tool result reads). That holds on an indented line under a key that ends the line above too: a key pair there is that key's nested value (YAML `token:` over `  api_key: <value>`), not the value itself.",
+      "For every note of ordinary lines and documented credentials (provider keys, Slack webhooks, user:pass@, Bearer, signed-URL sig=, JWTs, PEM blocks, name=value and name: value pairs, cookie headers), each after a non-word character with its value on its key's line (or, in raw text, alone on the next line), redactSecretLike leaves no six-character run of any secret. A note may also be JSON-escaped once or twice (JSON.stringify of it, as a quoted tool result reads). That holds on an indented line under a key that ends the line above too: a key pair there is that key's nested value (YAML `token:` over `  api_key: <value>`), not the value itself.",
     authority:
       'memorySecretRedaction.ts: redactSecretLike\'s JSDoc ("Replaces common credential shapes with `[redacted]`") and the shape comments on STANDALONE_SECRET_PATTERNS, SECRET_KEY_VALUE_PATTERN and the cookie header. The nested key: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.' +
       JSON_AUTHORITY,
@@ -519,9 +572,37 @@ oracleProperty({
       "multi-line credential",
       "credential after a lead",
       "nested key under a key",
+      "value on the next line",
       "JSON-escaped note",
     ],
     constructed: [
+      // Behind `\t`, the escape of the tab, only the cookie reader sees the header.
+      {
+        name: "a set-cookie list after a tab in a note escaped once",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(generated, {
+            kind: "credential",
+            shape: shapeNamed("set-cookie list with a bracket in an item"),
+            body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+            lead: FIRST_INDENT,
+          }),
+          layers: 1,
+        }),
+      },
+      {
+        name: "a password with its value alone on the next line",
+        enters: ["value on the next line"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(generated, {
+            kind: "credential",
+            shape: VALUE_ON_NEXT_LINE,
+            body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+            lead: 0,
+          }),
+          layers: 0,
+        }),
+      },
       {
         name: "a PEM block between ordinary lines",
         enters: ["multi-line credential"],
@@ -594,6 +675,10 @@ oracleProperty({
       ? ["nested key under a key"]
       : []),
     ...(plan.layers > 0 ? ["JSON-escaped note"] : []),
+    ...(plan.layers === 0 &&
+    plan.lines.some((line) => line.kind === "credential" && line.shape === VALUE_ON_NEXT_LINE)
+      ? ["value on the next line"]
+      : []),
     ...(plan.lines.some((line) => line.kind === "credential" && line.shape === PEM)
       ? ["multi-line credential"]
       : []),
@@ -632,10 +717,10 @@ oracleProperty({
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
   law: {
     statement:
-      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a line that an unindented line follows, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value. Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
+      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a line that an unindented line with a blank in it follows, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value. Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
     authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.${JSON_AUTHORITY}`,
     limits:
-      "One word right after `name:` on its line is a value, so such a line is not ordinary. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
+      "One word right after `name:` on its line is a value, so such a line is not ordinary, and so is a line of one word right under a key that ends its line: no history puts an ordinary line there alone (each gets a word before it). No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -903,12 +988,13 @@ function resolveEdit(history: EditHistory): EditPlan {
   // Both are files: each line ends in a line break.
   const file = (lines: PlanLine[]) =>
     encoded(lines.length === 0 ? "" : `${textOf(lines)}\n`, history.layers);
+  const [before, after] = [fitNote(previous, history.layers), fitNote(updated, history.layers)];
   return {
-    previous,
-    updated,
+    previous: before,
+    updated: after,
     layers: history.layers,
-    previousText: file(previous),
-    updatedText: file(updated),
+    previousText: file(before),
+    updatedText: file(after),
   };
 }
 
@@ -1282,12 +1368,15 @@ function resolveMarkers(history: MarkerHistory): MarkerPlan {
       lines.length === 0 ? "" : `${lines.map((line) => line.text).join("\n")}\n`,
       history.layers
     );
+  const fit = (lines: readonly MarkerPlanLine[]) =>
+    apartFromKeys(lines, (line) => ({ ...line, text: APART + line.text }));
+  const [before, after] = [fit(previous), fit(updated)];
   return {
-    previous,
-    updated,
+    previous: before,
+    updated: after,
     layers: history.layers,
-    previousText: file(previous),
-    updatedText: file(updated),
+    previousText: file(before),
+    updatedText: file(after),
   };
 }
 
