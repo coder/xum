@@ -355,6 +355,8 @@ struct MCPServerForm: View {
             } footer: {
                 if let urlError { SettingsFooter(urlError).foregroundStyle(XumColor.destructive) }
             }
+            // MCPSettingsSection.tsx: the fields lock while a save or test runs, which reads them.
+            .disabled(busy)
             if transport != .stdio {
                 Section {
                     ForEach($headers) { $h in
@@ -393,6 +395,7 @@ struct MCPServerForm: View {
                         SettingsFooter(w).foregroundStyle(XumColor.warning)
                     }
                 }
+                .disabled(busy)
             }
             Section {
                 Button("Test") { Task { await testDraft() } }
