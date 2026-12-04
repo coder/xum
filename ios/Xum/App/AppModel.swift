@@ -362,14 +362,14 @@ final class AppModel {
 
     func connectCurrent() {
         list?.stop()
-        chatStores.values.forEach { $0.close() }
+        chatStores.forEach { close($0.value, of: $0.key) }
         chatStores = [:]
         chatOrder = []
         path = []
         selectedWorkspaceId = nil
         guard let c = servers.currentClient else { list = nil; return }
-        let l = WorkspaceListStore(client: c)
         let serverId = servers.currentID
+        let l = WorkspaceListStore(client: c, serverID: serverId)
         l.onAlert = { LocalNotifications.shared.post($0, serverId: serverId) }
         l.isOnScreen = { [weak self] id in UIApplication.shared.applicationState == .active && self?.visibleChatId == id }
         // An open chat whose workspace is gone would keep offering sends the server refuses.
@@ -523,14 +523,31 @@ final class AppModel {
         chatOrder.append(workspaceId)
         while chatOrder.count > Self.liveChatLimit {
             let old = chatOrder.removeFirst()
-            chatStores.removeValue(forKey: old)?.close()
+            if let s = chatStores.removeValue(forKey: old) { close(s, of: old) }
         }
         if let s = chatStores[workspaceId] { return s }
         guard let c = servers.currentClient else { return nil }
         let s = ChatStore(workspaceId: workspaceId, client: c)
         chatStores[workspaceId] = s
+        chatsServerID = servers.currentID
+        if let u = unsavedDrafts[workspaceId], u.serverID == servers.currentID {
+            unsavedDrafts[workspaceId] = nil
+            // Set before the draft loads, so it goes after the stored draft once (or not, if it got there).
+            s.draft.setText(u.text)
+        }
         s.start()
         return s
+    }
+
+    /// Composer text a closed store had not saved, by workspace. A failover's old address is down and a
+    /// sign-out's credential is gone, so flushing on close cannot save it; the next store for the chat does.
+    private var unsavedDrafts: [String: (text: String, serverID: String?)] = [:]
+    /// The server the open stores were made on (`servers.currentID` may already name the next one).
+    private var chatsServerID: String?
+
+    private func close(_ store: ChatStore, of workspaceId: String) {
+        if let t = store.draft.unsavedText { unsavedDrafts[workspaceId] = (t, chatsServerID) }
+        store.close()
     }
 
     func open(_ workspaceId: String) {
@@ -545,8 +562,12 @@ final class AppModel {
     /// The source's draft is saved first because the server copies it into the fork.
     func forkAndOpen(_ sourceId: String, sourceMessageId: String? = nil) async throws {
         guard let list else { throw APIError.unauthorized }
+        let serverID = servers.currentID
         await chatStores[sourceId]?.draft.flush()
         let w = try await list.actions.fork(sourceId, sourceMessageId: sourceMessageId)
+        // The fork lives on the server it was made on (as NewChatView's create): after a switch,
+        // opening its ID would load whatever the current server has under it.
+        guard servers.currentID == serverID, self.list === list else { return }
         list.upsert(w)
         open(w.id)
     }

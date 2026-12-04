@@ -51,8 +51,9 @@ final class WorkspaceListStore {
     /// iPhone per server like the web keeps it per browser. No marker means read.
     private(set) var lastRead: [String: Double]
     private let defaults: UserDefaults
-    private var readKey: String { "xum.lastRead." + client.baseURL.absoluteString }
-    private var expandedKey: String { "xum.expanded." + client.baseURL.absoluteString }
+    /// By server id, so a failover to another address of the server keeps them.
+    private let readKey: String
+    private let expandedKey: String
 
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
@@ -69,12 +70,16 @@ final class WorkspaceListStore {
     var isOnScreen: (String) -> Bool = { _ in false }
     var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
 
-    init(client: APIClient, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
+    init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
         self.client = client
         self.defaults = defaults
         self.actions = actions ?? WorkspaceActions(client: client)
-        lastRead = defaults.dictionary(forKey: "xum.lastRead." + client.baseURL.absoluteString) as? [String: Double] ?? [:]
-        expanded = defaults.dictionary(forKey: "xum.expanded." + client.baseURL.absoluteString) as? [String: Bool] ?? [:]
+        // Builds before server ids kept these by address.
+        let address = client.baseURL.absoluteString
+        readKey = serverID.map { "xum.lastRead.server." + $0 } ?? "xum.lastRead." + address
+        expandedKey = serverID.map { "xum.expanded.server." + $0 } ?? "xum.expanded." + address
+        lastRead = (defaults.dictionary(forKey: readKey) ?? defaults.dictionary(forKey: "xum.lastRead." + address)) as? [String: Double] ?? [:]
+        expanded = (defaults.dictionary(forKey: expandedKey) ?? defaults.dictionary(forKey: "xum.expanded." + address)) as? [String: Bool] ?? [:]
     }
 
     /// The rows under a root, as the list draws them now.
