@@ -9,4 +9,7 @@ fi
 
 # Keep tool bootstrap read-only for lockfiles so opening a workspace never dirties bun.lock.
 bun install --frozen-lockfile
+# src/version.ts is git-ignored and every test that reaches @/version needs it; agents in fresh
+# worktrees kept stopping to generate it by hand.
+make src/version.ts >/dev/null 2>&1 || echo "warning: could not generate src/version.ts" >&2
 echo "Dependencies installed successfully!"
