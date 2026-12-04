@@ -532,8 +532,7 @@ final class AppModel {
         chatsServerID = servers.currentID
         if let u = unsavedDrafts[workspaceId], u.serverID == servers.currentID {
             unsavedDrafts[workspaceId] = nil
-            // Set before the draft loads, so it goes after the stored draft once (or not, if it got there).
-            s.draft.setText(u.text)
+            s.draft.carryOver(u.draft)
         }
         s.start()
         return s
@@ -541,12 +540,12 @@ final class AppModel {
 
     /// Composer text a closed store had not saved, by workspace. A failover's old address is down and a
     /// sign-out's credential is gone, so flushing on close cannot save it; the next store for the chat does.
-    private var unsavedDrafts: [String: (text: String, serverID: String?)] = [:]
+    private var unsavedDrafts: [String: (draft: (text: String, overLoaded: Bool), serverID: String?)] = [:]
     /// The server the open stores were made on (`servers.currentID` may already name the next one).
     private var chatsServerID: String?
 
     private func close(_ store: ChatStore, of workspaceId: String) {
-        if let t = store.draft.unsavedText { unsavedDrafts[workspaceId] = (t, chatsServerID) }
+        if let u = store.draft.unsaved { unsavedDrafts[workspaceId] = (u, chatsServerID) }
         store.close()
     }
 
