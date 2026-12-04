@@ -103,6 +103,8 @@ final class ComposerDraft {
     }
 
     private var dirty: Bool { edit != savedEdit }
+    /// The text the backend does not have yet; a closing store hands it to the next one.
+    var unsavedText: String? { dirty && !text.isEmpty ? text : nil }
     private var attachmentsDirty: Bool { attachEdit != savedAttachEdit }
 
     // MARK: - Lifecycle

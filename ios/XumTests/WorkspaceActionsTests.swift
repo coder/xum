@@ -139,4 +139,18 @@ struct WorkspaceActionsTests {
         let other = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://10.0.0.2:3000")!, token: "t"), defaults: defaults)
         #expect(other.lastRead["w1"] == nil)
     }
+
+    @Test func readMarkersSurviveAFailoverToAnotherAddressOfTheServer() {
+        let defaults = UserDefaults(suiteName: "test.\(UUID().uuidString)")!
+        func list(_ url: String, _ id: String) -> WorkspaceListStore {
+            WorkspaceListStore(client: APIClient(baseURL: URL(string: url)!, token: "t"), serverID: id, defaults: defaults)
+        }
+        // A marker an older build kept by address is still read.
+        defaults.set(["w0": 5.0], forKey: "xum.lastRead.http://10.0.0.1:3000")
+        let first = list("http://10.0.0.1:3000", "s1")
+        #expect(first.lastRead["w0"] == 5)
+        first.markUnread("w1")
+        #expect(list("http://192.168.1.2:3000", "s1").lastRead == ["w0": 5, "w1": 0])
+        #expect(list("http://192.168.1.2:3000", "s2").lastRead.isEmpty)
+    }
 }

@@ -46,7 +46,8 @@ final class WorkspaceListStore {
     /// iPhone per server like the web keeps it per browser. No marker means read.
     private(set) var lastRead: [String: Double]
     private let defaults: UserDefaults
-    private var readKey: String { "xum.lastRead." + client.baseURL.absoluteString }
+    /// By server id, so a failover to another address of the server keeps them.
+    private let readKey: String
 
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
@@ -63,11 +64,14 @@ final class WorkspaceListStore {
     var isOnScreen: (String) -> Bool = { _ in false }
     var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
 
-    init(client: APIClient, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
+    init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
         self.client = client
         self.defaults = defaults
         self.actions = actions ?? WorkspaceActions(client: client)
-        lastRead = defaults.dictionary(forKey: "xum.lastRead." + client.baseURL.absoluteString) as? [String: Double] ?? [:]
+        // Builds before server ids kept the markers by address.
+        let urlKey = "xum.lastRead." + client.baseURL.absoluteString
+        readKey = serverID.map { "xum.lastRead.server." + $0 } ?? urlKey
+        lastRead = (defaults.dictionary(forKey: readKey) ?? defaults.dictionary(forKey: urlKey)) as? [String: Double] ?? [:]
     }
 
     /// The rows the Workspaces tab shows (no sub-agents or side chats). Filter counts, the Inbox
