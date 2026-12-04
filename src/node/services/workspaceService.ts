@@ -2345,6 +2345,11 @@ export interface WorkspaceServiceEvents {
   "usage-changed": (event: { workspaceId: string }) => void;
   /** Request an incremental analytics ingest outside the stream-end path. */
   analyticsIngest: (event: { workspaceId: string }) => void;
+  /**
+   * A manual reset or a full clear is durable: everything before it is no longer readable, so
+   * derived copies of the transcript (the project history index) catch this workspace up now.
+   */
+  "history-reset": (event: { workspaceId: string }) => void;
   /** An admitted session turn generation ended for good (see TurnAdmissionHost). */
   "workspace-turn-settled": (event: { workspaceId: string; turnGeneration: symbol }) => void;
   "workspace-turn-superseded": (event: {
@@ -18367,6 +18372,7 @@ export class WorkspaceService
     // admitted afterwards (their content references the discarded context).
     if (isFullClear) {
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+      this.emit("history-reset", { workspaceId });
     }
     // r43: a fork's settled branch-summary registration stays consumable
     // until the first send; its row was just deleted, so drop the
@@ -18521,6 +18527,7 @@ export class WorkspaceService
       if (!appendResult.success) {
         return Err(`Failed to append context reset boundary: ${appendResult.error}`);
       }
+      this.emit("history-reset", { workspaceId });
       // r41: the boundary is durable — sends that entered before it must not
       // be admitted afterwards (their content references the discarded
       // context).
@@ -18790,6 +18797,7 @@ export class WorkspaceService
           // r41: the destructive replacement is durable — refuse sends that
           // entered before it (see ContextMutationGate.contextMutationEpochs).
           this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+          this.emit("history-reset", { workspaceId });
           // r43: same branch-summary hygiene as full clear, and same r44
           // ordering — drop the registration only after the clear commits
           // (see truncateHistory).

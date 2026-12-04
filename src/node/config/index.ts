@@ -1740,7 +1740,7 @@ function projectNameOfEntry(
  * The project path a row's metadata reports (getAllWorkspaceMetadata): its first project for a
  * multi-project row, which is stored under _multi.
  */
-function projectPathOfEntry(
+export function projectPathOfEntry(
   configProjectPath: string,
   workspace: Pick<Workspace, "kind" | "path" | "projects">
 ): string {

@@ -23,6 +23,7 @@ import type {
 import type { SavedQuery } from "@/common/types/savedQueries";
 import { getModelProvider } from "@/common/utils/ai/models";
 import { ensurePrivateDir } from "@/node/utils/fs";
+import { resolveWorkerScriptPath } from "@/node/utils/workerScriptPath";
 import type { Config } from "@/node/config";
 import { PlatformPaths } from "@/common/utils/paths";
 import { log } from "@/node/services/log";
@@ -221,27 +222,6 @@ export class AnalyticsService {
     this.pendingPromises.clear();
   }
 
-  private resolveWorkerPath(): string {
-    const currentDir = path.dirname(__filename);
-    const pathParts = currentDir.split(path.sep);
-    const hasDist = pathParts.includes("dist");
-    const srcIndex = pathParts.lastIndexOf("src");
-
-    let workerDir = currentDir;
-    let workerFile = "analyticsWorker.js";
-
-    // eslint-disable-next-line local/no-chained-type-assertions -- grandfathered when the rule was introduced; fix the underlying type instead of copying this pattern
-    const isBun = !!(process as unknown as { isBun?: boolean }).isBun;
-    if (isBun && path.extname(__filename) === ".ts") {
-      workerFile = "analyticsWorker.ts";
-    } else if (srcIndex !== -1 && !hasDist) {
-      pathParts[srcIndex] = "dist";
-      workerDir = pathParts.join(path.sep);
-    }
-
-    return path.join(workerDir, workerFile);
-  }
-
   private buildRebuildWorkspaceMetaById(): Record<string, IngestWorkspaceMeta> {
     const configSnapshot = this.config.loadConfigOrDefault();
     const workspaceMetaById: Record<string, IngestWorkspaceMeta> = {};
@@ -345,7 +325,7 @@ export class AnalyticsService {
       throw new Error("Analytics worker start aborted because service is disposing");
     }
 
-    const workerPath = this.resolveWorkerPath();
+    const workerPath = resolveWorkerScriptPath(__filename, "analyticsWorker");
     this.worker = new Worker(workerPath);
     this.worker.unref();
 

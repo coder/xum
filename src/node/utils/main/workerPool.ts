@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { Worker } from "node:worker_threads";
-import { join, dirname, sep, extname } from "node:path";
+import { resolveWorkerScriptPath } from "@/node/utils/workerScriptPath";
 import { log } from "@/node/services/log";
 import type { EncodingName, TokenizerWorkerData } from "./tokenizer.worker";
 
@@ -39,35 +39,8 @@ interface EncodingWorker {
 
 let messageIdCounter = 0;
 
-// Resolve worker path
-// In production: both workerPool.js and tokenizer.worker.js are in dist/utils/main/
-// During tests: workerPool.ts is in src/utils/main/ but worker is in dist/utils/main/
-const currentDir = dirname(__filename);
-const pathParts = currentDir.split(sep);
-const hasDist = pathParts.includes("dist");
-const srcIndex = pathParts.lastIndexOf("src");
-
-let workerDir: string;
-let workerFile = "tokenizer.worker.js";
-
-// Check if we're running under Bun (not Node with ts-jest)
-// ts-jest transpiles .ts files but runs them via Node, which can't load .ts workers
-// eslint-disable-next-line local/no-chained-type-assertions -- grandfathered when the rule was introduced; fix the underlying type instead of copying this pattern
-const isBun = !!(process as unknown as { isBun?: boolean }).isBun;
-
-if (isBun && extname(__filename) === ".ts") {
-  // Running from source via Bun - use .ts worker directly
-  workerDir = currentDir;
-  workerFile = "tokenizer.worker.ts";
-} else if (srcIndex !== -1 && !hasDist) {
-  // Replace 'src' with 'dist' in the path (only if not already in dist)
-  pathParts[srcIndex] = "dist";
-  workerDir = pathParts.join(sep);
-} else {
-  workerDir = currentDir;
-}
-
-const workerPath = join(workerDir, workerFile);
+// In production the worker sits beside this file in dist/; tests on Bun load the .ts source.
+const workerPath = resolveWorkerScriptPath(__filename, "tokenizer.worker");
 
 // One worker per encoding, spawned on first use: loading an encoding is seconds of synchronous CPU
 // (o200k_base ~10 s), so a shared worker would block every other encoding's counts behind it (#4816).

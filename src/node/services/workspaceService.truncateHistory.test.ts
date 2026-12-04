@@ -835,6 +835,39 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
     }
   });
 
+  test("a context reset and a full clear announce history-reset once durable", async () => {
+    const { config, historyService, workspaceService, cleanup } = await createServices();
+    const workspaceId = "history-reset-event";
+    const announced: string[] = [];
+    workspaceService.on("history-reset", (event) => announced.push(event.workspaceId));
+    try {
+      await config.addWorkspace("/tmp/history-reset-project", {
+        id: workspaceId,
+        name: workspaceId,
+        projectName: "history-reset-project",
+        projectPath: "/tmp/history-reset-project",
+        runtimeConfig: { type: "local" },
+      });
+      // Nothing to reset yet: no boundary lands, so nothing is announced.
+      expect(await workspaceService.resetContext(workspaceId)).toEqual({
+        success: true,
+        data: "noop",
+      });
+      expect(announced).toEqual([]);
+      const message = createMuxMessage("before-reset", "user", "before reset", {});
+      expect((await historyService.appendToHistory(workspaceId, message)).success).toBe(true);
+      expect(await workspaceService.resetContext(workspaceId)).toEqual({
+        success: true,
+        data: "reset",
+      });
+      expect(announced).toEqual([workspaceId]);
+      expect((await workspaceService.truncateHistory(workspaceId, 1.0)).success).toBe(true);
+      expect(announced).toEqual([workspaceId, workspaceId]);
+    } finally {
+      await cleanup();
+    }
+  });
+
   test("start-here replacement does not auto-compact the next send from stale usage", async () => {
     const { config, historyService, workspaceService, cleanup } = await createServices();
     const workspaceId = "start-here-clears-usage-state";
