@@ -195,6 +195,9 @@ describe("redactSecretLike", () => {
     ["a key name glued to a Bearer token", "Bearer abcdefgh-api_key:\nnotes", "abcdefgh"],
     // A quoted key may end in a separator; its value follows its own `:`.
     ["a JSON key that ends in a separator", '{"password=":"hunter2"}', "hunter2"],
+    // A shell word goes on through a quoted run glued to it, behind markup too.
+    ["a shell value glued behind markup", 'password=_"hunter2"', "hunter2"],
+    ["a shell value glued behind a word", "password=ab'hunter2'cd", "hunter2"],
     ["a quoted key that ends in a separator", "{'token:' = 'hunter2'}", "hunter2"],
     // Symbols alone are a value; only Markdown's structure and a placeholder are not.
     ["a password of symbols alone", "password=!@#$%^*", "!@#$%^*"],
@@ -2147,6 +2150,10 @@ describe("redactSecretLike", () => {
       repeated("[redacted]]", 5_000, { head: "?sig=", tail: "x" }),
     ],
     ["keys and half markers", repeated("token=[redacted", 10_000)],
+    // A value goes on through a glued quoted run (UNQUOTED_VALUE).
+    ["keys whose values each glue a quote", repeated('password=a"', 10_000, { tail: "'" })],
+    ["keys whose values glue both quotes", repeated("password=_\"' ", 8_000)],
+    ["a value glued to a long unclosed quote", repeated("a", 100_000, { head: 'password=_"' })],
     [
       "a marker and a tail of 100 KiB of full-width punctuation",
       repeated("。", 100 * 1024, { head: "token=[redacted]", tail: "秘" }),

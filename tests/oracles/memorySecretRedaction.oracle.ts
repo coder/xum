@@ -195,6 +195,14 @@ const SHAPES: readonly Shape[] = [
     name: "quoted value that starts with a JSON delimiter",
     render: (s) => `{"password": ", ${s}"}`,
   },
+  // A shell word that markup starts and a quoted run continues (`_"<value>"` is `_<value>`) is a
+  // value. JSON.stringify leaves single quotes alone; double quotes it escapes.
+  { name: "shell value glued behind markup", render: (s) => `password=_'${s}'` },
+  {
+    name: "shell value glued behind markup in double quotes",
+    render: (s) => `password=_"${s}"`,
+    escaped: (s) => `password=_'${s}'`,
+  },
   // A JSON key whose text ends in a separator (`"password="`) has its value after its own `:`.
   { name: "json key that ends in a separator", render: (s) => `{"password=": "${s}"}` },
   // A key that ends its line takes the next line's first word as its value (memorySecretRedaction.ts,

@@ -237,11 +237,16 @@ const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE
 // An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
 // placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
 // `**Token:**`, `~~secret:~~`, `password = ...`). Any other symbol makes a value: a password may be
-// symbols alone (`password=!@#$%^`).
-const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+(?:[${UNQUOTED_VALUE_END}]|$))`;
+// symbols alone (`password=!@#$%^`). A quote right after the run is no end: the run starts a shell
+// word that the quoted text goes on (`password=_"<value>"` assigns `_<value>`).
+const MARKUP_END = String.raw`(?:[\s,;&}\])]|\\[nrt]|$)`;
+const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
+// An unquoted value is a shell word: quoted runs glued to it on its line are part of it
+// (`ab"<value>"`, `_'<value>'`). Each piece starts with a quote, so the scan stays linear.
+const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}[^${UNQUOTED_VALUE_END}]+)`,
+    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
 
