@@ -138,6 +138,44 @@ describe("HistoryIndexService", () => {
     }
   });
 
+  test("eviction a backfill left unfinished keeps running until the index is within budget", async () => {
+    // A one-byte cap drops every row, and a zero slice gives each catch-up one eviction step:
+    // the backfill's only slice (every session indexed) moves the horizon and stops.
+    const capped = new HistoryIndexService(
+      {
+        rootDir: fixture.config.rootDir,
+        sessionsDir: fixture.config.sessionsDir,
+        loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
+      },
+      () => true,
+      { limits: { maxBytes: 1, evictionSliceMs: 0 } }
+    );
+    const dbPath = path.join(fixture.config.rootDir, "index", "history.sqlite");
+    let observer: HistoryIndexStore | null = null;
+    try {
+      capped.startBackfill();
+      // No completion signal crosses the worker boundary, so a second connection watches the
+      // stored eviction state, with a deadline.
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const created = await fs.promises.stat(dbPath).then(
+          () => true,
+          () => false
+        );
+        if (observer == null && created) observer = HistoryIndexStore.open(dbPath);
+        const size = observer?.size();
+        if (size?.horizonTs != null && !size.evicting) break;
+        if (performance.now() > deadline)
+          throw new Error(`eviction did not finish: ${JSON.stringify(size)}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(observer?.query("SELECT count(*) AS n FROM events", [])).toEqual([{ n: 0 }]);
+    } finally {
+      observer?.close();
+      await capped.dispose();
+    }
+  }, 15_000);
+
   test("dispose settles within its grace while a slow catch-up runs", async () => {
     const graceMs = 100;
     const slow = new HistoryIndexService(

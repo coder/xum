@@ -131,7 +131,7 @@ describe("dream history tool", () => {
         loadConfigOrDefault: () => ({ projects }),
       },
       () => true,
-      { maxBytes: 1 }
+      { limits: { maxBytes: 1 } }
     );
     const { tool } = dreamHistory();
     expect((await readRow(tool, "a1", String(staleSeq))).source_status).toBe("unchecked");

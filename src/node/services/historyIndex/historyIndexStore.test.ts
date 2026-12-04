@@ -589,7 +589,7 @@ describe("HistoryIndexStore size cap", () => {
     const uncappedFile = await fileSize();
     const uncappedFtsBytes = ftsBytes();
     store.close();
-    store = HistoryIndexStore.open(dbPath, budget);
+    store = HistoryIndexStore.open(dbPath, { maxBytes: budget });
     // Unchanged files: the catch-up reads nothing, and the cap still applies.
     const coverage = catchUp("old", "mixed", "new");
     expect(store.size().evicting).toBe(false);
@@ -625,6 +625,24 @@ describe("HistoryIndexStore size cap", () => {
     const cappedFile = await fileSize();
     expect(cappedFile).toBeLessThan(uncappedFile);
     expect(cappedFile).toBeLessThanOrEqual(budget);
+  });
+
+  test("a second connection obeys the horizon another one stored after it opened", async () => {
+    // Another backend on the same XUM_ROOT: opened before the eviction, so it never saw it.
+    const other = HistoryIndexStore.open(dbPath);
+    try {
+      await evictHalf();
+      const horizon = store.size().horizonTs!;
+      await say("new", "late-old", "lateoldmarker", T0);
+      const chatPath = path.join(fixture.config.sessionsDir, "mixed", CHAT_FILE_NAME);
+      const text = await fs.promises.readFile(chatPath, "utf8");
+      await fs.promises.writeFile(chatPath, text.replace("mixedold", "mixedrewritten"));
+      expect(other.catchUp(scopeOf("mixed", "new"), 60_000).coverage.indexedSince).toBe(horizon);
+      expect(count("SELECT count(*) AS n FROM events WHERE ts IS NULL OR ts < ?", horizon)).toBe(0);
+      expect(search(["mixed", "new"], "lateoldmarker")).toEqual([]);
+    } finally {
+      other.close();
+    }
   });
 
   test("the horizon survives a reopen and a rewritten or appended file brings no older row back", async () => {

@@ -109,7 +109,7 @@ describe("session_history scope project", () => {
         loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
       },
       () => true,
-      { maxBytes: 1 }
+      { limits: { maxBytes: 1 } }
     );
     const coverage = {
       sessions: 2,

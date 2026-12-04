@@ -100,6 +100,16 @@ export interface CatchUpResult {
    * reset or /clear.
    */
   current: string[];
+  /** The size cap has eviction work left: the caller schedules more catch-up slices. */
+  evicting: boolean;
+}
+
+/** The size cap's limits; tests pass small ones. */
+export interface HistoryIndexLimits {
+  /** HISTORY_INDEX_MAX_BYTES by default. */
+  maxBytes?: number;
+  /** How long the eviction work after one catch-up may run (HISTORY_INDEX_EVICTION_SLICE_MS). */
+  evictionSliceMs?: number;
 }
 
 const SCHEMA_SQL = `
@@ -324,7 +334,7 @@ export class HistoryIndexStore {
   private readonly selectWatermark: SqliteStatement;
   private readonly eviction: HistoryIndexEviction;
 
-  private constructor(db: SqliteDatabase, maxBytes: number) {
+  private constructor(db: SqliteDatabase, limits: HistoryIndexLimits) {
     this.db = db;
     this.insertEvent = db.prepare(
       "INSERT INTO events (ws_id, seq, part, ts, role, human, kind, tool_name, source, content) " +
@@ -343,7 +353,8 @@ export class HistoryIndexStore {
     this.selectWatermark = db.prepare("SELECT * FROM watermarks WHERE ws_id = ?");
     this.eviction = new HistoryIndexEviction({
       db,
-      maxBytes,
+      maxBytes: limits.maxBytes ?? HISTORY_INDEX_MAX_BYTES,
+      sliceMs: limits.evictionSliceMs,
       transaction: (fn) => this.transaction(fn),
       refreshSessions: (workspaceIds) => {
         for (const workspaceId of workspaceIds) this.refreshCounts(workspaceId, null);
@@ -355,20 +366,20 @@ export class HistoryIndexStore {
    * Opens the index at `dbPath`, rebuilding it from nothing when its version is old or its file
    * is corrupt. Any other failure (a lock held past the busy timeout, a file it cannot open)
    * throws and keeps the files, which another backend may be using: the query answers
-   * index_unavailable and the next one opens again. `maxBytes` is the size cap (tests pass a
-   * small one).
+   * index_unavailable and the next one opens again. `limits` set the size cap (tests pass
+   * small ones).
    */
-  static open(dbPath: string, maxBytes: number = HISTORY_INDEX_MAX_BYTES): HistoryIndexStore {
+  static open(dbPath: string, limits: HistoryIndexLimits = {}): HistoryIndexStore {
     // eslint-disable-next-line local/no-sync-fs-methods -- runs on the index worker's own thread, which node:sqlite blocks anyway.
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     try {
-      return new HistoryIndexStore(openAtVersion(dbPath), maxBytes);
+      return new HistoryIndexStore(openAtVersion(dbPath), limits);
     } catch (error) {
       const code = sqliteResultCode(error);
       if (code == null || !CORRUPT_RESULT_CODES.has(code)) throw error;
       // The index is derived: a corrupt file is deleted and rebuilt rather than repaired.
       removeDatabaseFiles(dbPath);
-      return new HistoryIndexStore(openAtVersion(dbPath), maxBytes);
+      return new HistoryIndexStore(openAtVersion(dbPath), limits);
     }
   }
 
@@ -398,9 +409,14 @@ export class HistoryIndexStore {
    */
   catchUp(scope: readonly ScopeEntry[], budgetMs: number): CatchUpResult {
     const deadline = performance.now() + budgetMs;
-    this.transaction(() => {
-      for (const entry of scope) this.upsertMeta(entry);
-    });
+    // A maintenance slice (empty scope) takes no write lock here.
+    if (scope.length > 0) {
+      this.transaction(() => {
+        for (const entry of scope) this.upsertMeta(entry);
+      });
+    }
+    // Another backend may have moved the horizon; coverage reports the stored one.
+    this.eviction.refresh();
     // A session whose files cannot be stat'ed (EACCES) stays pending; it must not fail the others.
     const unobservable: string[] = [];
     const stale = scope
@@ -434,7 +450,7 @@ export class HistoryIndexStore {
         });
       }
     }
-    this.enforceSizeCap(deadline);
+    const evicting = this.enforceSizeCap(deadline);
     const current = scope.map((entry) => entry.workspaceId).filter((id) => !pending.has(id));
     const coverage: Coverage = {
       sessions: scope.length,
@@ -443,15 +459,21 @@ export class HistoryIndexStore {
     };
     const horizon = this.eviction.horizon;
     if (horizon != null) coverage.indexedSince = horizon;
-    return { coverage, current };
+    return { coverage, current, evicting };
   }
 
-  /** A slice of the size cap's work; a failure leaves the index over budget, never the caller failed. */
-  private enforceSizeCap(deadline: number): void {
+  /**
+   * A slice of the size cap's work, and whether work is left. A failure leaves the index over
+   * budget, never the caller failed, and reports none left, so no caller retries it in a loop:
+   * the next catch-up tries again.
+   */
+  private enforceSizeCap(deadline: number): boolean {
     try {
       this.eviction.enforce(deadline);
+      return this.eviction.unfinished;
     } catch (error) {
       log.warn("[HistoryIndex] Size cap eviction failed", { error: getErrorMessage(error) });
+      return false;
     }
   }
 
@@ -482,6 +504,8 @@ export class HistoryIndexStore {
     const chatPrefix = chat == null ? undefined : new PrefixDigest(chat.fd);
     const files: SessionFiles = { archive, chat, chatPrefix };
     this.transaction(() => {
+      // Under the write lock: the horizon another backend stored is the one this read obeys.
+      this.eviction.refresh();
       const prev = this.watermarkOf(workspaceId);
       const plan = decideCatchUp(prev, observeFiles(files, prev));
       if (plan.kind === "noop") return;

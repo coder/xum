@@ -41,6 +41,8 @@ export interface HistoryIndexSize {
 interface EvictionDeps {
   db: SqliteDatabase;
   maxBytes: number;
+  /** HISTORY_INDEX_EVICTION_SLICE_MS unless a test passes a shorter one. */
+  sliceMs?: number;
   transaction: (fn: () => void) => void;
   /** Recounts these sessions' aggregates after their rows were deleted. */
   refreshSessions: (workspaceIds: readonly string[]) => void;
@@ -53,20 +55,36 @@ export class HistoryIndexEviction {
   private readonly canVacuum: boolean;
 
   constructor(private readonly deps: EvictionDeps) {
+    this.horizonTs = null;
+    this.evicting = false;
+    this.refresh();
+    // 2 is INCREMENTAL.
+    this.canVacuum = this.pragma("auto_vacuum") === 2;
+  }
+
+  /**
+   * Reads the stored horizon and evicting flag. Another backend on the same XUM_ROOT (a second
+   * connection) can move them at any time, so the store calls this at the start of each
+   * catch-up and inside each session's write transaction, before it admits a row.
+   */
+  refresh(): void {
     const meta = new Map(
-      deps.db
+      this.deps.db
         .prepare("SELECT key, value FROM meta")
         .all()
         .map((row) => [String(row.key), Number(row.value)])
     );
     this.horizonTs = meta.get(HORIZON_KEY) ?? null;
     this.evicting = meta.get(EVICTING_KEY) === 1;
-    // 2 is INCREMENTAL.
-    this.canVacuum = this.pragma("auto_vacuum") === 2;
   }
 
   get horizon(): number | null {
     return this.horizonTs;
+  }
+
+  /** Whether eviction work is left that a later slice must finish. */
+  get unfinished(): boolean {
+    return this.evicting;
   }
 
   /** Whether a part at `ts` may be indexed: once a horizon exists, only a timed part at or past it. */
@@ -75,12 +93,18 @@ export class HistoryIndexEviction {
   }
 
   size(): HistoryIndexSize {
+    this.refresh();
     return { liveBytes: this.liveBytes(), horizonTs: this.horizonTs, evicting: this.evicting };
   }
 
-  /** Runs eviction steps until there is nothing to do, the slice ends or `deadline` passes. */
+  /**
+   * Runs eviction steps until there is nothing to do, the slice ends or `deadline` passes.
+   * Work left over shows as `unfinished`: the caller schedules more slices until it clears.
+   */
   enforce(deadline: number): void {
-    const stop = Math.min(deadline, performance.now() + HISTORY_INDEX_EVICTION_SLICE_MS);
+    this.refresh();
+    const sliceMs = this.deps.sliceMs ?? HISTORY_INDEX_EVICTION_SLICE_MS;
+    const stop = Math.min(deadline, performance.now() + sliceMs);
     while (this.step() && performance.now() < stop);
   }
 
@@ -88,7 +112,7 @@ export class HistoryIndexEviction {
   private step(): boolean {
     if (!this.evicting) return this.moveHorizon();
     if (this.deleteChunk() || this.mergeStep() || this.vacuumStep()) return true;
-    this.persist(this.horizonTs, false);
+    this.persistFinished();
     // A complete checkpoint truncates the file to the vacuumed size; PASSIVE never waits for
     // another connection's readers (the next checkpoint truncates it then).
     this.deps.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
@@ -112,21 +136,41 @@ export class HistoryIndexEviction {
     const last = this.deps.db
       .prepare("SELECT ts FROM events ORDER BY ts LIMIT 1 OFFSET ?")
       .get(evict - 1)?.ts;
-    const next = Number(last ?? 0) + 1;
-    this.persist(Math.max(next, this.horizonTs ?? next), true);
+    this.persistHorizon(Number(last ?? 0) + 1);
     return true;
   }
 
-  private persist(horizonTs: number | null, evicting: boolean): void {
+  /**
+   * Stores a new horizon and starts eviction. The stored horizon only moves forward (`max`), even
+   * past a stale one this connection holds; the state is read back in the same transaction.
+   */
+  private persistHorizon(horizonTs: number): void {
     this.deps.transaction(() => {
-      const upsert = this.deps.db.prepare(
-        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-      );
-      if (horizonTs != null) upsert.run(HORIZON_KEY, horizonTs);
-      upsert.run(EVICTING_KEY, evicting ? 1 : 0);
+      this.deps.db
+        .prepare(
+          "INSERT INTO meta (key, value) VALUES (?, ?), (?, 1) " +
+            "ON CONFLICT (key) DO UPDATE SET value = " +
+            "CASE WHEN key = ? THEN max(value, excluded.value) ELSE excluded.value END"
+        )
+        .run(HORIZON_KEY, horizonTs, EVICTING_KEY, HORIZON_KEY);
+      this.refresh();
     });
-    this.horizonTs = horizonTs;
-    this.evicting = evicting;
+  }
+
+  /**
+   * Ends eviction, unless rows below the stored horizon remain: another backend may have moved
+   * it since this one deleted its last chunk.
+   */
+  private persistFinished(): void {
+    this.deps.transaction(() => {
+      this.deps.db
+        .prepare(
+          "UPDATE meta SET value = 0 WHERE key = ? AND NOT EXISTS (SELECT 1 FROM events " +
+            "WHERE ts IS NULL OR ts < (SELECT value FROM meta WHERE key = ?))"
+        )
+        .run(EVICTING_KEY, HORIZON_KEY);
+      this.refresh();
+    });
   }
 
   /** Deletes up to DELETE_CHUNK_ROWS rows below the horizon (the FTS delete trigger follows). */
