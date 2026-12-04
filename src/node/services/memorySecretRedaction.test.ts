@@ -376,7 +376,20 @@ describe("redactSecretLike", () => {
     });
 
     it.each([
+      ["symbols glued to a quoted marker", 'password="[redacted]"@%^+'],
+      ["symbols glued behind a scheme's marker", "Authorization: Bearer [redacted]@%^+"],
+    ])("refuses %s, a value behind the marker", (_label, text) => {
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+    });
+
+    it("tells symbol values glued to a quoted marker apart", () => {
+      expect(addsSecretLike('password="[redacted]"@%^+', 'password="[redacted]"@%^!')).toBe(true);
+    });
+
+    it.each([
       ["a quoted marker", '{"password": "[redacted]"}'],
+      ["a quoted marker that ends a sentence", 'credential: "[redacted]".'],
       ["a marker behind an auth scheme", "Authorization: Bearer [redacted]"],
       ["a quoted marker, escaped once", JSON.stringify('{"password": "[redacted]"}')],
     ])("accepts %s, which holds no value", (_label, text) => {
@@ -509,8 +522,8 @@ describe("redactSecretLike", () => {
     it("reads the string's close after a key at the end of a JSON string as a value, as main does", () => {
       const text = JSON.stringify({ title: "## Deploy token:", n: 1 });
 
-      // The value is the quoted run `","`, so the next key's name loses its opening quote.
-      expect(redactSecretLike(text)).toBe('{"title":"## Deploy token:[redacted]n":1}');
+      // The value is the quoted run `","` and the name glued to its closing quote.
+      expect(redactSecretLike(text)).toBe('{"title":"## Deploy token:[redacted]":1}');
     });
 
     it("keeps the close of a cookie header's string two layers deep", () => {

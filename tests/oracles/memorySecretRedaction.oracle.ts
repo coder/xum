@@ -317,6 +317,15 @@ const FIRST_INDENT = LEADS.length - 2;
 const INDENT = LEADS.length - 1;
 
 /** A secret of the shape's own form, made unique in its note by the line's index. */
+/** A secret of SYMBOLS alone, with a tag of its index as secretFor writes one. */
+function symbolsFor(body: string, index: number): string {
+  const symbol = (n: number): string => SYMBOLS[n % SYMBOLS.length];
+  const symbolTag = [0, 1, 2, 3, 4, 5]
+    .map((digit) => symbol(Math.floor(index / SYMBOLS.length ** digit)))
+    .join("");
+  return [...body].map((char) => symbol(SECRET_CHARS.indexOf(char))).join("") + symbolTag;
+}
+
 function secretFor(shape: number, body: string, index: number): string {
   // Four letters of the index keep secrets apart, so a credential's count is its own.
   const tag = [0, 1, 2, 3]
@@ -327,13 +336,7 @@ function secretFor(shape: number, body: string, index: number): string {
   if (name === "aws key") return (body.toUpperCase().slice(0, 12) + tag).padEnd(16, "7");
   // A JWT is three base64url segments; the header segment after `eyJ` is part of the secret.
   if (name === "jwt") return `${body.slice(0, 8)}${tag}.${body.slice(8, 16)}.${body.slice(16)}`;
-  if (name === "password pair of symbols") {
-    const symbol = (n: number): string => SYMBOLS[n % SYMBOLS.length];
-    const symbolTag = [0, 1, 2, 3, 4, 5]
-      .map((digit) => symbol(Math.floor(index / SYMBOLS.length ** digit)))
-      .join("");
-    return [...body].map((char) => symbol(SECRET_CHARS.indexOf(char))).join("") + symbolTag;
-  }
+  if (name === "password pair of symbols") return symbolsFor(body, index);
   return body + tag;
 }
 
@@ -1328,6 +1331,7 @@ const MARKED: readonly {
   quoted: boolean;
   tail: boolean;
   refused?: true;
+  symbolTail?: true;
 }[] = [
   { render: (a) => `password=${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
   { render: (a) => `API_KEY: ${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
@@ -1368,8 +1372,10 @@ const MARKED: readonly {
     render: (a) => `credential: "${REDACTED_MARK}"${a}`,
     punctuation: true,
     quoted: true,
-    // A tail right after the closing quote goes on the value (`"[redacted]"hunter2`).
+    // A tail right after the closing quote goes on the value (`"[redacted]"hunter2`), as a shell
+    // word does, and so does one of symbols alone (`"[redacted]"@%^+`).
     tail: true,
+    symbolTail: true,
   },
   {
     render: (a) => `{"password": "${REDACTED_MARK}"}${a}`,
@@ -1398,13 +1404,20 @@ const TAIL_LEADS = ["", ".", "-", "_", "]"];
 type MarkerLine =
   | { kind: "ordinary"; form: number }
   | { kind: "marked"; form: number; punctuation: number }
-  | { kind: "tail"; form: number; lead: number; body: string };
+  | { kind: "tail"; form: number; lead: number; body: string; style: TailStyle; edge: number };
+
+// A tail's letters: a body and a tag (`letters`), symbols alone glued to a quoted marker's closing
+// quote (`symbols`, only where the form allows it), or one letter or digit at the edge of its range
+// or outside ASCII (`edge`): a tail counts with a single letter or digit of any script.
+type TailStyle = "letters" | "symbols" | "edge";
+const EDGE_CHARS = ["0", "9", "a", "z", "A", "Z", "\u00e9", "\u0663", "\u79d8"];
 
 const TAILED = MARKED.flatMap((form, index) => (form.tail ? [index] : []));
 const QUOTED = MARKED.flatMap((form, index) => (form.quoted ? [index] : []));
 // The quoted markers that both guards accept.
 const ACCEPTED = QUOTED.filter((form) => MARKED[form].refused !== true);
 const SIGNED_URL_MARKER = MARKED.findIndex((form) => form.refused === true);
+const SYMBOL_TAILED = MARKED.findIndex((form) => form.symbolTail === true);
 const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
   { weight: 1, arbitrary: ordinaryLine },
   {
@@ -1422,6 +1435,8 @@ const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
       form: fc.constantFrom(...TAILED),
       lead: fc.nat({ max: TAIL_LEADS.length - 1 }),
       body: fc.string({ unit: fc.constantFrom(...SECRET_CHARS), minLength: 4, maxLength: 12 }),
+      style: fc.constantFrom<TailStyle>("letters", "symbols", "edge"),
+      edge: fc.nat({ max: EDGE_CHARS.length - 1 }),
     }),
   }
 );
@@ -1444,8 +1459,14 @@ function planMarkerLine(line: MarkerLine, index: number): MarkerPlanLine {
     const after = form.punctuation ? MARKER_PUNCTUATION[line.punctuation] : "";
     return { text: form.render(after), tail: null, refused: form.refused === true };
   }
-  // The index's tag makes each tail its own, as secretFor does for a secret.
-  const tail = TAIL_LEADS[line.lead] + line.body + secretFor(0, "", index);
+  // The index's tag makes each tail its own, as secretFor does for a secret. A tail of symbols
+  // starts right at the closing quote.
+  const tail =
+    line.style === "symbols" && form.symbolTail === true
+      ? symbolsFor(line.body, index)
+      : line.style === "edge"
+        ? TAIL_LEADS[line.lead] + EDGE_CHARS[line.edge]
+        : TAIL_LEADS[line.lead] + line.body + secretFor(0, "", index);
   // A signed URL's tail holds its marker too, which the guards count.
   return { text: form.render(tail), tail, refused: form.refused === true };
 }
@@ -1529,7 +1550,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every note of ordinary lines and lines that quote the marker where a credential's value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `\"password\": \"[redacted]\"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a signed URL's marker or an ordinary line that main's guard refuses (see guards agree), each of which the guards refuse as main's do. A tail (a letter or a digit between a key's, a signed URL's or a cookie header's marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.",
+      "For every note of ordinary lines and lines that quote the marker where a credential's value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `\"password\": \"[redacted]\"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a signed URL's marker or an ordinary line that main's guard refuses (see guards agree), each of which the guards refuse as main's do. A tail (a letter or a digit between a key's, a signed URL's or a cookie header's marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker's closing quote, any text glued to it but sentence punctuation: `\"[redacted]\"@%^+`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.",
     authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker, \`Cookie: [redacted]\` included.${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
     limits:
       "No claim on what redactSecretLike writes for a tail (the text as main writes it, #8143). A signed URL's marker alone (`?sig=[redacted]`) is refused as on main: the signed-URL pattern's read of the marker counts, which refuses a copy whose signature goes on past what the pattern reads (`&#43;`, `\\/`, `;`), and the guard refuses at least what main's regex passes refuse. A tail behind a URL's userinfo marker or a bare `Bearer [redacted]` is not read. No edit inside a line.",
@@ -1582,17 +1603,98 @@ oracleProperty({
         }),
       },
       {
+        // A tail of symbols glued to a quoted marker's closing quote, swapped for another.
+        name: "a symbol tail behind a quoted marker swapped",
+        enters: ["tail added"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [
+            {
+              kind: "tail" as const,
+              form: SYMBOL_TAILED,
+              lead: 0,
+              body: "BCDF",
+              style: "symbols",
+              edge: 0,
+            },
+          ],
+          edit: [
+            {
+              op: "add",
+              line: {
+                kind: "tail",
+                form: SYMBOL_TAILED,
+                lead: 0,
+                body: "GHJK",
+                style: "symbols",
+                edge: 0,
+              },
+            },
+          ],
+          layers: generated.layers,
+        }),
+      },
+      // A file with a tail of each edge character, and an edit that copies one: only that tail
+      // tells the guard that the edit adds one.
+      ...EDGE_CHARS.map((char, edge) => ({
+        name: `a tail of ${JSON.stringify(char)} alone copied`,
+        enters: ["tail copied"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const previous = EDGE_CHARS.map(
+            (_, other): MarkerLine => ({
+              kind: "tail",
+              form: 0,
+              lead: 0,
+              // Unused by an edge tail; the arbitrary writes bodies of four or more.
+              body: "SKRT",
+              style: "edge",
+              edge: other,
+            })
+          );
+          return {
+            previous,
+            edit: [
+              ...previous.map((_, at) => ({ op: "keep" as const, at })),
+              { op: "keep", at: edge },
+            ],
+            layers: generated.layers,
+          };
+        },
+      })),
+      {
+        // Main's reads take nothing out of a key's marker and its tail, so the tails decide.
+        name: "a tail after a key's marker copied",
+        enters: ["tail copied"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [{ kind: "tail", form: 0, lead: 0, body: "SKRT", style: "letters", edge: 0 }],
+          edit: [
+            { op: "keep", at: 0 },
+            { op: "keep", at: 0 },
+          ],
+          layers: generated.layers,
+        }),
+      },
+      {
         name: "a tail after a Bearer marker added, then copied",
         enters: ["tail added", "tail copied"],
         build: (generated: MarkerHistory): MarkerHistory => ({
           previous: [
-            { kind: "tail" as const, form: 2, lead: 0, body: "SKRT" },
+            {
+              kind: "tail" as const,
+              form: 2,
+              lead: 0,
+              body: "SKRT",
+              style: "letters" as const,
+              edge: 0,
+            },
             ...generated.previous,
           ].slice(0, MARKER_LINES_MAX),
           edit: [
             { op: "keep", at: 0 },
             { op: "keep", at: 0 },
-            { op: "add", line: { kind: "tail", form: 4, lead: 1, body: "9xBC" } },
+            {
+              op: "add",
+              line: { kind: "tail", form: 4, lead: 1, body: "9xBC", style: "letters", edge: 0 },
+            },
           ],
           layers: generated.layers,
         }),

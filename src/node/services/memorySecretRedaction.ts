@@ -225,15 +225,17 @@ const AUTH_SCHEME = String.raw`(?:Basic|Bearer|Token|Digest)${gapOf(1)}`;
 // A value that is the marker, quoted or behind an auth scheme (`"password": "[redacted]"`,
 // `Authorization: Bearer [redacted]`), is a note that quotes redacted text, so it stays as it is.
 // What goes on behind a marker is a tail (see `markerTails`), which the guards read. A quoted marker
-// is the whole value only when no letter or digit goes on after its closing quote: read as one, a
-// tail glued to the quote (`"[redacted]"hunter2`) would be no value and no tail.
-// A letter or a digit of any script: not ASCII's punctuation, a blank, or the general, CJK and
-// full-width punctuation blocks (`。` ends a sentence).
-const LETTER_OR_DIGIT_CLASS = String.raw`[^\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F\s\u2000-\u206F\u3000-\u303F\uFF00-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]`;
+// is the whole value only when brackets, punctuation that ends a sentence, or the end of the value
+// follow its closing quote (MARKER_FOLLOW): text glued to the quote goes on the value, as a shell
+// word does (`"[redacted]"hunter2`, `"[redacted]"@%^+`), and a symbol is a value too.
 // What ends the text behind a quoted marker that a tail could be in: what ends an unquoted value,
 // except the brackets, which a tail may follow (`"[redacted]"]<tail>`).
 const AFTER_QUOTED_MARKER_END = String.raw`\s"'\\,;&}`;
-const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?![^${AFTER_QUOTED_MARKER_END}]*?${LETTER_OR_DIGIT_CLASS}))`;
+const MARKER_FOLLOW = String.raw`[\])]*[.\u3002]?(?:[${AFTER_QUOTED_MARKER_END}]|$)`;
+const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?=${MARKER_FOLLOW}))`;
+// Text glued to a quoted value's closing quote goes on the value, as a shell word does, except
+// punctuation that ends a sentence (`"<value>".`).
+const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END}.\u3002])?`;
 // An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
 // placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
 // `**Token:**`, `~~secret:~~`, `password = ...`). Any other symbol makes a value: a password may be
@@ -246,7 +248,7 @@ const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
 const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
+    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
 
@@ -255,7 +257,8 @@ const SECRET_KEY_VALUE_PATTERN = new RegExp(
 // use it. The guards count what it takes out, so they refuse at least what main's guard refuses:
 // each rule above that leaves a value out (a key's own quote, Markdown, a string's close) let a
 // credential through in some shape that main refused, and new shapes kept turning up. A value that
-// is only the marker (`"[redacted]"`, `Bearer [redacted`) holds none, so it does not count.
+// is only the marker (`"[redacted]"`, `Bearer [redacted`) holds none, so it does not count, unless
+// text that is no MARKER_FOLLOW is glued behind it.
 // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, on PR 8228. The cost is main's: a
 // note that leaves a value out behind its key's own quote (`Set "API_KEY=" before deploy.`) or
 // behind Markdown (`**Token:** rotate monthly.`) is refused, and so is an edit below such a quote,
@@ -276,6 +279,13 @@ const MAIN_MARKER_VALUE = new RegExp(
   String.raw`^(?:${AUTH_SCHEME})?(?:\\*["'])?\[redacted\]?(?:\\*["'])?$`,
   "i"
 );
+const MARKER_FOLLOWS = new RegExp(MARKER_FOLLOW, "y");
+
+/** True when main's read `match` took out only a marker, and nothing is glued behind it. */
+function isMainMarkerRead(match: RegExpExecArray, value: string): boolean {
+  MARKER_FOLLOWS.lastIndex = match.index + match[0].length;
+  return MAIN_MARKER_VALUE.test(value) && MARKER_FOLLOWS.test(match.input);
+}
 
 // A session cookie is a bearer credential that has no keyword and no token shape of its own, so the
 // header is the only thing that marks it. The value of a `Cookie` / `Set-Cookie` header goes, and
@@ -834,7 +844,7 @@ function runRedactionPasses(
       for (const match of redacted.matchAll(pattern)) {
         // mutation-equivalent: only the key read has a group; the `Bearer` read's value is all of it
         const value = match[0].slice(match[1]?.length ?? 0);
-        if (!MAIN_MARKER_VALUE.test(value)) onRemoved(value, "main");
+        if (!isMainMarkerRead(match, value)) onRemoved(value, "main");
       }
     }
   }
