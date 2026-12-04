@@ -84,6 +84,11 @@ struct StatusLine: Hashable, Sendable {
 }
 
 struct WorkspaceActivity: Hashable, Sendable {
+    /// AgentListItem getVisualState: the row is active (its spinner, the Running tab and filter).
+    static func isRowActive(_ a: WorkspaceActivity?, delegated: DelegatedActivity) -> Bool {
+        a?.streaming == true || a?.activeWorkflowRunIds.isEmpty == false || delegated.activeCount > 0
+    }
+
     var recency: Date?
     var streaming: Bool
     var lastModel: String?

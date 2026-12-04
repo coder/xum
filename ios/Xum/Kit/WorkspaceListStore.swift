@@ -108,7 +108,9 @@ final class WorkspaceListStore {
     /// and its badge all count these, so they agree.
     var visibleWorkspaces: [Workspace] { workspaces.filter { $0.parentWorkspaceId == nil } }
 
-    var runningCount: Int { visibleWorkspaces.filter { activity[$0.id]?.streaming == true }.count }
+    var runningCount: Int { visibleWorkspaces.filter { isActive($0.id) }.count }
+    /// The row's spinner: its own turn, a workflow run or a working sub-agent.
+    func isActive(_ id: String) -> Bool { WorkspaceActivity.isRowActive(activity[id], delegated: delegated[id] ?? DelegatedActivity()) }
     var waitingCount: Int { visibleWorkspaces.filter { attention[$0.id]?.isWaiting == true }.count }
     var stoppedCount: Int { visibleWorkspaces.filter { if case .error? = attention[$0.id] { true } else { false } }.count }
     /// The Inbox badge: Waiting on you plus Stopped.
@@ -718,6 +720,7 @@ final class WorkspaceListStore {
         rowSync = nil
         let sections = sections
         if sections != listSections { listSections = sections }
+        delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
         let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
         let children = WorkspaceTree.build(roots: sections.flatMap(\.items), all: workspaces, activity: activity,
@@ -726,7 +729,6 @@ final class WorkspaceListStore {
         kept.update(children, activity: activity)
         if kept != retention { retention = kept }
         if children != listChildren { listChildren = children }
-        delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
         let ids = Set(workspaces.map(\.id))
         rowStates = rowStates.filter { ids.contains($0.key) || activity[$0.key] != nil }
         for (id, state) in rowStates { fill(state, id) }
