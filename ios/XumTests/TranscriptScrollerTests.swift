@@ -205,3 +205,11 @@ struct TranscriptScrollerTests {
         #expect(viewport.animatedTo == viewport.geometry.maxOffset)
     }
 }
+
+struct DragKeyboardDismissTests {
+    /// Only a finger moving down (toward older messages) past the slack collapses the keyboard.
+    @Test(arguments: [(CGFloat(0), false), (-40, false), (DragKeyboardDismiss.threshold, false), (DragKeyboardDismiss.threshold + 1, true), (200, true)])
+    func dismissesOnlyOnADragTowardOlderMessages(travel: CGFloat, dismisses: Bool) {
+        #expect(DragKeyboardDismiss.shouldDismiss(fingerTravel: travel) == dismisses)
+    }
+}

@@ -102,12 +102,25 @@ final class ChatUAT: UATCase {
         let screenH = Double(report.screen.h)
         let top = up.frames["navBar"].map { $0.y + $0.h } ?? screenH * 0.12
         let bottom = up.frames["composer"]?.y ?? screenH * 0.5
-        let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: report.screen.w / 2, dy: (top + bottom) / 2))
-        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: screenH * 0.5)))
+        func point(_ fraction: Double) -> XCUICoordinate {
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: report.screen.w / 2, dy: top + (bottom - top) * fraction))
+        }
+        // Toward the newest messages: the keyboard stays.
+        point(0.8).press(forDuration: 0.05, thenDragTo: point(0.3))
+        sleep(1)
+        let keptOnUpSwipe = app.keyboards.firstMatch.exists
+        report.notes["keyboard.keptOnUpSwipe"] = "\(keptOnUpSwipe)"
+        if !keptOnUpSwipe {
+            finding("keyboard", "a swipe toward the newest messages hid the keyboard")
+            composer.tap()
+            _ = app.keyboards.firstMatch.waitForExistence(timeout: 3)
+        }
+        // A short drag toward older messages, far above the keyboard: it hides.
+        point(0.2).press(forDuration: 0.05, thenDragTo: point(0.5))
         let kbHidden = waitGone(app.keyboards.firstMatch, timeout: 2)
         report.notes["keyboard.hiddenByDrag"] = "\(kbHidden)"
         if !kbHidden {
-            finding("keyboard", "dragging the transcript down does not hide the keyboard")
+            finding("keyboard", "a short drag of the transcript toward older messages does not hide the keyboard")
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
         }
         sleep(1)

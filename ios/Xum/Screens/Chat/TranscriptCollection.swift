@@ -75,6 +75,17 @@ final class TranscriptCollectionView: UICollectionView {
     }
 }
 
+/// A drag toward older messages collapses the keyboard (Mike: "I should have the ability to
+/// collapse the keyboard by scrolling up the chat"); `.interactive` alone hides it only when the
+/// finger reaches the keyboard. The decision reads the finger's travel, which programmatic and
+/// layout offset changes never move, and a few points of slack keep a tap or jitter from it.
+nonisolated enum DragKeyboardDismiss {
+    static let threshold: CGFloat = 12
+
+    /// `fingerTravel` is the pan translation: positive moves the finger down, toward older messages.
+    static func shouldDismiss(fingerTravel: CGFloat) -> Bool { fingerTravel > threshold }
+}
+
 final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
     var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
     var onScrolledChange: (Bool) -> Void = { _ in }
@@ -97,6 +108,8 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var isAnimatingToEnd = false
     /// The status bar tap's scroll: rows measured on the way must not pull it back.
     private var isScrollingToTop = false
+    /// This drag already checked out the keyboard, so it ends editing at most once.
+    private var dragDismissed = false
     /// From a snapshot apply until the next layout pass corrects the offset, frames already
     /// include the change while the offset does not.
     private var awaitsCorrection = false
@@ -302,6 +315,16 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         }
         lastOffset = scrollView.contentOffset.y
         reportScrolled()
+        dismissKeyboardIfDraggingToOlder(scrollView)
+    }
+
+    private func dismissKeyboardIfDraggingToOlder(_ scrollView: UIScrollView) {
+        guard !dragDismissed, scrollView.isDragging, scrollView.isTracking,
+              DragKeyboardDismiss.shouldDismiss(fingerTravel: scrollView.panGestureRecognizer.translation(in: scrollView).y)
+        else { return }
+        dragDismissed = true
+        // Ends a hardware-keyboard focus too, where no keyboard frame is on screen to drag into.
+        view.window?.endEditing(true)
     }
 
     /// An inset change does not always lay out again; the correction for the composer and the
@@ -311,6 +334,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        dragDismissed = false
         isAnimatingToEnd = false
         isScrollingToTop = false
     }
