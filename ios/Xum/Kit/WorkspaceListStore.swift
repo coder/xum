@@ -58,6 +58,8 @@ final class WorkspaceListStore {
 
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
+    /// Workspaces whose pin or unpin is in flight: a second tap is ignored.
+    private(set) var pinning: Set<String> = []
     /// Workspaces with an archive in flight: a second request is ignored (isArchiving on the web).
     var archiving: Set<String> = []
 
@@ -144,6 +146,8 @@ final class WorkspaceListStore {
             return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
         }
         projectConfigs = configs
+        // An older project list must not hide a workspace whose project was made since it was read.
+        workspaces.forEach(addProject(of:))
     }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
@@ -209,19 +213,40 @@ final class WorkspaceListStore {
     private var lastSnapshotSeq = 0
     private var refreshing = 0
     private var eventLog: [(seq: Int, id: String, workspace: Workspace?)] = []
+    /// The newest metadata event about each workspace, so a failed pin does not undo it.
+    private var lastEventSeq: [String: Int] = [:]
     /// The same for activity events over `workspace/activity/list`.
     private var activitySeq = 0
     private var activityLog: [(seq: Int, id: String, activity: WorkspaceActivity?)] = []
 
+    /// Activity lists in request order: an older one that answers after a newer one was applied
+    /// is dropped (refresh and reconcile ask separately and may be answered out of order).
+    private var activityListTicket = 0
+    private var appliedActivityTicket = 0
+
+    private func endRefreshing() {
+        refreshing -= 1
+        if refreshing == 0 {
+            eventLog = []
+            activityLog = []
+        }
+    }
+
+    /// Applies a `workspace/activity/list` reply with the events since it was requested on top;
+    /// false when a newer list was applied first.
+    private func applyActivityList(_ snapshot: [String: JSONValue], ticket: Int, since startSeq: Int) -> Bool {
+        guard ticket > appliedActivityTicket else { return false }
+        appliedActivityTicket = ticket
+        var act: [String: WorkspaceActivity] = [:]
+        for (k, v) in snapshot { act[k] = WorkspaceActivity(json: v) }
+        for e in activityLog where e.seq > startSeq { act[e.id] = e.activity }
+        activity = act
+        return true
+    }
+
     func refresh() async {
         refreshing += 1
-        defer {
-            refreshing -= 1
-            if refreshing == 0 {
-                eventLog = []
-                activityLog = []
-            }
-        }
+        defer { endRefreshing() }
         let startSeq = metadataSeq
         let startActivitySeq = activitySeq
         do {
@@ -235,14 +260,12 @@ final class WorkspaceListStore {
                 for e in eventLog where e.seq > startSeq { Self.apply(e.id, e.workspace, to: &merged) }
                 setWorkspaces(merged)
             }
+            activityListTicket += 1
+            let ticket = activityListTicket
             let a = try await client.call("workspace/activity/list")
             // `null` means the server could not read activity, not that every workspace is idle.
-            if let snapshot = a.object {
-                var act: [String: WorkspaceActivity] = [:]
-                for (k, v) in snapshot { act[k] = WorkspaceActivity(json: v) }
-                for e in activityLog where e.seq > startActivitySeq { act[e.id] = e.activity }
-                activity = act
-                for (id, a) in act where a.streaming { startWatch(id, live: false) }
+            if let snapshot = a.object, applyActivityList(snapshot, ticket: ticket, since: startActivitySeq) {
+                for (id, a) in activity where a.streaming { startWatch(id, live: false) }
             }
             loaded = true
             error = nil
@@ -258,27 +281,29 @@ final class WorkspaceListStore {
     private func followMetadata() async {
         while !Task.isCancelled {
             do {
-                for try await ev in client.subscribe("workspace/onMetadata", [:]) {
-                    metadataSeq += 1
-                    if ev["type"]?.string == "snapshot" {
-                        lastSnapshotSeq = metadataSeq
-                        setWorkspaces((ev["workspaces"]?.array ?? []).compactMap(Workspace.init(json:)))
-                        // A project created while disconnected arrives only as its workspaces' path.
-                        workspaces.forEach(addProject(of:))
-                    } else if let id = ev["workspaceId"]?.string {
-                        // An archived workspace leaves the list (workspace/list returns live ones only).
-                        let w = ev["metadata"].flatMap(Workspace.init(json:)).flatMap { $0.isArchived ? nil : $0 }
-                        if refreshing > 0 { eventLog.append((metadataSeq, id, w)) }
-                        if let w {
-                            Self.apply(id, w, to: &workspaces)
-                            addProject(of: w)
-                        } else {
-                            setWorkspaces(workspaces.filter { $0.id != id })
-                        }
-                    }
-                }
+                for try await ev in client.subscribe("workspace/onMetadata", [:]) { applyMetadata(ev) }
             } catch {}
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+    }
+
+    /// One `workspace/onMetadata` event.
+    func applyMetadata(_ ev: JSONValue) {
+        metadataSeq += 1
+        if ev["type"]?.string == "snapshot" {
+            lastSnapshotSeq = metadataSeq
+            setWorkspaces((ev["workspaces"]?.array ?? []).compactMap(Workspace.init(json:)))
+        } else if let id = ev["workspaceId"]?.string {
+            // An archived workspace leaves the list (workspace/list returns live ones only).
+            let w = ev["metadata"].flatMap(Workspace.init(json:)).flatMap { $0.isArchived ? nil : $0 }
+            if refreshing > 0 { eventLog.append((metadataSeq, id, w)) }
+            lastEventSeq[id] = metadataSeq
+            if let w {
+                Self.apply(id, w, to: &workspaces)
+                addProject(of: w)
+            } else {
+                setWorkspaces(workspaces.filter { $0.id != id })
+            }
         }
     }
 
@@ -292,43 +317,51 @@ final class WorkspaceListStore {
     }
 
     private func followActivity() async {
-        var reconnect = false
         while !Task.isCancelled {
-            // The subscription sends changes only, so a turn that started or ended while it was
-            // down shows up only in a fresh list. `refresh()` covers the first connection.
-            if reconnect { await reconcileActivity() }
-            reconnect = true
+            // The subscription sends changes only, so a turn that started or ended before it
+            // attached shows up only in a list read after that (WorkspaceStore.runActivitySubscription).
+            // Its events wait until that list is applied.
+            let opened: @MainActor @Sendable () async -> Void = { [weak self] in await self?.reconcileActivity() }
             do {
-                for try await ev in client.subscribe("workspace/activity/subscribe") {
-                    guard ev["type"]?.string == "activity", let id = ev["workspaceId"]?.string else { continue }
-                    let before = activity[id]
-                    let wasStreaming = before?.streaming ?? false
-                    let a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
-                    activitySeq += 1
-                    if refreshing > 0 { activityLog.append((activitySeq, id, a)) }
-                    activity[id] = a
-                    let streaming = activity[id]?.streaming == true
-                    if !wasStreaming, streaming { startWatch(id, live: true) }
-                    if wasStreaming, !streaming {
-                        stopWatch(id)
-                        // App.tsx: a turn that completes while its chat is visible counts as read.
-                        if isOnScreen(id) { markRead(id) }
-                        await scan(id, live: true, compaction: before?.isCompaction == true)
-                    }
-                }
+                for try await ev in client.subscribe("workspace/activity/subscribe", opened: opened) { await applyActivity(ev) }
             } catch {}
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
     }
 
-    private func reconcileActivity() async {
+    /// One `workspace/activity/subscribe` event.
+    func applyActivity(_ ev: JSONValue) async {
+        guard ev["type"]?.string == "activity", let id = ev["workspaceId"]?.string else { return }
+        let before = activity[id]
+        let wasStreaming = before?.streaming ?? false
+        let a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
+        activitySeq += 1
+        if refreshing > 0 { activityLog.append((activitySeq, id, a)) }
+        activity[id] = a
+        let streaming = activity[id]?.streaming == true
+        if !wasStreaming, streaming { startWatch(id, live: true) }
+        if wasStreaming, !streaming {
+            stopWatch(id)
+            // App.tsx: a turn that completes while its chat is visible counts as read.
+            if isOnScreen(id) { markRead(id) }
+            await scan(id, live: true, compaction: before?.isCompaction == true)
+        }
+    }
+
+    func reconcileActivity() async {
+        refreshing += 1
+        defer { endRefreshing() }
+        activityListTicket += 1
+        let ticket = activityListTicket
+        let since = activitySeq
         guard let snapshot = (try? await client.call("workspace/activity/list"))?.object else { return }
-        var act: [String: WorkspaceActivity] = [:]
-        for (k, v) in snapshot { act[k] = WorkspaceActivity(json: v) }
-        // A turn ended while disconnected: it was streaming, or it ran and ended unseen (recency moved).
         let old = activity
-        let finished = act.filter { id, a in !a.streaming && (old[id]?.streaming == true || old[id]?.recency != a.recency) }.map(\.key)
-        activity = act
+        // Before any list (the first connection) there is nothing to compare: refresh scans.
+        let compare = appliedActivityTicket > 0
+        guard applyActivityList(snapshot, ticket: ticket, since: since) else { return }
+        let act = activity
+        // A turn ended while disconnected: it was streaming, or it ran and ended unseen (recency moved).
+        let finished = compare ? act.filter { id, a in !a.streaming && (old[id]?.streaming == true || old[id]?.recency != a.recency) }.map(\.key) : []
         for id in watchers.keys where act[id]?.streaming != true { stopWatch(id) }
         for (id, a) in act where a.streaming { startWatch(id, live: false) }
         // What changed while disconnected is a snapshot: it is not alerted.
@@ -352,8 +385,11 @@ final class WorkspaceListStore {
         let ids = Set(new.map(\.id))
         let gone = workspaces.map(\.id).filter { !ids.contains($0) }
         workspaces = new
+        // A project created elsewhere arrives only as its workspaces' path.
+        workspaces.forEach(addProject(of:))
         attention = attention.filter { ids.contains($0.key) }
         scannedRecency = scannedRecency.filter { ids.contains($0.key) }
+        lastEventSeq = lastEventSeq.filter { ids.contains($0.key) }
         for id in gone {
             stopWatch(id)
             tracker.forget(id)
@@ -581,8 +617,12 @@ final class WorkspaceListStore {
     /// Pins like WorkspaceContext.setWorkspacePinned: the row moves at once (a new pin goes last,
     /// after the newest pinnedAt) and moves back if the server refuses.
     func setPinned(_ id: String, _ pinned: Bool) async throws {
-        guard let i = workspaces.firstIndex(where: { $0.id == id }), workspaces[i].isPinned != pinned else { return }
+        guard !pinning.contains(id), let i = workspaces.firstIndex(where: { $0.id == id }), workspaces[i].isPinned != pinned else { return }
+        // One request at a time: two overlapping refusals would roll back to the first's guess.
+        pinning.insert(id)
+        defer { pinning.remove(id) }
         let prior = workspaces[i].pinnedAt
+        let seq = metadataSeq
         if pinned {
             let newest = workspaces.compactMap { $0.isPinned ? Workspace.ms($0.pinnedAt) : nil }.max() ?? 0
             let ms = max(Date().timeIntervalSince1970 * 1000, newest + 1)
@@ -593,9 +633,20 @@ final class WorkspaceListStore {
         do {
             try await actions.setPinned(id, pinned)
         } catch {
-            if let j = workspaces.firstIndex(where: { $0.id == id }) { workspaces[j].pinnedAt = prior }
+            // The server may have applied it and lost only the reply: its event is newer than `prior`.
+            let newer = lastSnapshotSeq > seq || (lastEventSeq[id] ?? 0) > seq
+            if !newer, let j = workspaces.firstIndex(where: { $0.id == id }) { workspaces[j].pinnedAt = prior }
             throw error
         }
+    }
+
+    /// useArchiveWorkspaceConfirmation.requestArchive's preflight; nil while an archive of the
+    /// workspace is in flight.
+    func preflightArchive(_ id: String) async throws -> WorkspaceActions.Preflight? {
+        guard archiving.insert(id).inserted else { return nil }
+        // performArchive marks it again before its first await, so no second request slips in.
+        defer { archiving.remove(id) }
+        return try await actions.preflightArchive(id)
     }
 
     func regenerateTitle(_ id: String) async throws {

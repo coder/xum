@@ -167,8 +167,10 @@ struct APIClient: Sendable {
     }
 
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
-    /// stream or the consuming task is cancelled.
-    func subscribe(_ procedure: String, _ body: JSONValue? = nil) -> AsyncThrowingStream<JSONValue, Error> {
+    /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
+    /// before any event is read.
+    func subscribe(_ procedure: String, _ body: JSONValue? = nil,
+                   opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
         let onUnauthorized = onUnauthorized
@@ -185,6 +187,7 @@ struct APIClient: Sendable {
                         throw APIError.unauthorized
                     }
                     guard (200..<300).contains(code) else { throw APIError.http(code, "") }
+                    await opened?()
                     var dataLines: [String] = []
                     for try await line in bytes.lines {
                         if line.hasPrefix("data:") {

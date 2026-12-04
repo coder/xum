@@ -107,10 +107,10 @@ extension AppModel {
 
     /// useArchiveWorkspaceConfirmation.requestArchive: preflight, then archive at once or ask first.
     func requestArchive(_ w: Workspace) async {
-        guard let list, !list.archiving.contains(w.id) else { return }
+        guard let list else { return }
         let streaming = list.activity[w.id]?.streaming == true
         do {
-            let preflight = try await list.actions.preflightArchive(w.id)
+            guard let preflight = try await list.preflightArchive(w.id) else { return }
             if case .lossy(let data) = preflight {
                 workspaceDialog = .archive(w, lossy: data, streaming: streaming)
             } else if streaming {
