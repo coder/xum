@@ -581,9 +581,9 @@ final class AppModel {
         return s
     }
 
-    /// Composer text a closed store had not saved, by workspace. A failover's old address is down and a
+    /// Composer text and attachments a closed store had not saved, by workspace. A failover's old address is down and a
     /// sign-out's credential is gone, so flushing on close cannot save it; the next store for the chat does.
-    private var unsavedDrafts: [String: (draft: (text: String, overLoaded: Bool), serverID: String?)] = [:]
+    private var unsavedDrafts: [String: (draft: ComposerDraft.Unsaved, serverID: String?)] = [:]
     /// The server the open stores were made on (`servers.currentID` may already name the next one).
     private var chatsServerID: String?
 

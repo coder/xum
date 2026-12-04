@@ -119,6 +119,17 @@ enum RuntimeSettings {
                             defaultIsolation: Isolation(project?["defaultIsolation"]) ?? globalDefault)
     }
 
+    /// A saved config with unsaved `updateRuntimeEnablement` bodies on top. A field replaces the
+    /// saved one, as the server replaces the whole map, and null removes it.
+    static func withPending(_ config: JSONValue?, _ body: [String: JSONValue]?) -> JSONValue? {
+        guard let body else { return config }
+        var c = config?.object ?? [:]
+        for (k, v) in body where k != "projectPath" {
+            if v.isNull { c.removeValue(forKey: k) } else { c[k] = v }
+        }
+        return .object(c)
+    }
+
     /// `projects/list`: `[path, config]` pairs.
     static func projects(_ v: JSONValue?) -> [(path: String, config: JSONValue)] {
         (v?.array ?? []).compactMap { pair in
@@ -258,7 +269,8 @@ enum RuntimeSettings {
 }
 
 enum RuntimeCalls {
-    static func updateEnablement(_ body: [String: JSONValue]) -> SettingsCall { SettingsCall("config/updateRuntimeEnablement", .object(body)) }
+    static let updateEnablementProcedure = "config/updateRuntimeEnablement"
+    static func updateEnablement(_ body: [String: JSONValue]) -> SettingsCall { SettingsCall(updateEnablementProcedure, .object(body)) }
     static let listProjects = SettingsCall("projects/list")
     static func availability(_ projectPath: String) -> SettingsCall { SettingsCall("projects/runtimeAvailability", ["projectPath": .string(projectPath)]) }
     static func codeWorkspaceSync(_ projectPath: String, _ path: String) -> SettingsCall {

@@ -118,9 +118,23 @@ final class ComposerDraft {
     }
 
     private var dirty: Bool { edit != savedEdit }
-    /// The text the backend does not have yet (cleared text included), and whether it was typed
-    /// over a loaded draft; a closing store hands it to the next one.
-    var unsaved: (text: String, overLoaded: Bool)? { dirty ? (text, loaded) : nil }
+
+    /// What the backend does not have yet: the text (cleared text included), the attachment
+    /// list, the attachment edits still waiting for payloads, and whether the text was typed over
+    /// a loaded draft. A closing store hands it to the next one, as the web's long-lived
+    /// DraftStore keeps both.
+    struct Unsaved {
+        var text: String?
+        var attachments: [DraftAttachment]?
+        var queuedAttachmentUpdates: [([DraftAttachment]) -> [DraftAttachment]] = []
+        var overLoaded: Bool
+    }
+
+    var unsaved: Unsaved? {
+        guard dirty || attachmentsDirty || !queuedAttachmentUpdates.isEmpty else { return nil }
+        return Unsaved(text: dirty ? text : nil, attachments: attachmentsDirty ? visibleAttachments : nil,
+                       queuedAttachmentUpdates: queuedAttachmentUpdates, overLoaded: loaded)
+    }
     /// A handed-over edit made over a loaded draft: on load it replaces the stored text, as the
     /// web's long-lived DraftStore writes its unsaved edit over the server's.
     private var carriedOverLoaded = false
@@ -208,6 +222,8 @@ final class ComposerDraft {
             scheduleWrite()
         }
         if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
+        // A handed-over attachment list replaces the stored one, like handed-over text.
+        if first, !dirty, attachmentsDirty { scheduleWrite() }
         dropReturnedDiscards()
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
     }
@@ -282,6 +298,8 @@ final class ComposerDraft {
         if !attachmentsDirty {
             attachments = []
             payloadsLoaded()
+        } else if first, !dirty {
+            scheduleWrite()
         }
     }
 
@@ -305,10 +323,13 @@ final class ComposerDraft {
     }
 
     /// The unsaved edit of a closed store for this workspace (`unsaved`), set before this draft loads.
-    func carryOver(_ carried: (text: String, overLoaded: Bool)) {
-        guard !loaded, carried.overLoaded else { return setText(carried.text) }
+    func carryOver(_ carried: Unsaved) {
+        if let attachments = carried.attachments { setAttachments(attachments) }
+        for update in carried.queuedAttachmentUpdates { updateAttachments(update) }
+        guard let carriedText = carried.text else { return }
+        guard !loaded, carried.overLoaded else { return setText(carriedText) }
         carriedOverLoaded = true
-        text = carried.text
+        text = carriedText
         edit += 1
     }
 

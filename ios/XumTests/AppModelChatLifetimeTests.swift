@@ -6,17 +6,19 @@ import Testing
 private final class Backend: @unchecked Sendable {
     private let lock = NSLock()
     private var stored = "old"
+    private var storedAttachments = "[]"
     private var revision = 1
     private var down = false
     private var forks = 0
 
     var text: String { lock.withLock { stored } }
+    var attachments: JSONValue? { lock.withLock { JSONValue.parse(Data(storedAttachments.utf8)) } }
     var forkRequests: Int { lock.withLock { forks } }
     func setDown(_ value: Bool) { lock.withLock { down = value } }
 
     private func view() -> String {
         let t = String(decoding: (try? JSONEncoder().encode(stored)) ?? Data(), as: UTF8.self)
-        return #"{"revision":\#(revision),"text":\#(t),"attachments":[],"pendingSends":[]}"#
+        return #"{"revision":\#(revision),"text":\#(t),"attachments":\#(storedAttachments),"pendingSends":[]}"#
     }
 
     func answer(_ req: URLRequest) async -> (Int, String) {
@@ -34,6 +36,7 @@ private final class Backend: @unchecked Sendable {
                 if down { return (503, "{}") }
                 let body = req.httpBody.flatMap { JSONValue.parse($0) }
                 if let t = body?["text"]?.string { stored = t }
+                if let a = body?["attachments"], let data = try? JSONEncoder().encode(a) { storedAttachments = String(decoding: data, as: UTF8.self) }
                 revision += 1
                 return (200, view())
             default:
@@ -105,6 +108,23 @@ struct AppModelChatLifetimeTests {
         let next = try await openLoaded(m, "w1")
         #expect(next !== first)
         #expect(next.draft.text == "typed")
+    }
+
+    @Test func anAttachmentTheServerLacksSurvivesAnEviction() async throws {
+        let backend = Backend()
+        let m = model(backend)
+        let first = try await openLoaded(m, "w1")
+        backend.setDown(true)
+        let image = DraftAttachment(kind: .pendingFile(dataBase64: "aGk=", sizeBytes: 2), mediaType: "image/png", filename: "a.png")
+        first.draft.addAttachments([image])
+        await first.draft.flush()
+        for id in ["w2", "w3", "w4"] { _ = m.chatStore(id) }
+        backend.setDown(false)
+        let next = try await openLoaded(m, "w1")
+        #expect(next !== first)
+        #expect(next.draft.visibleAttachments.map(\.id) == [image.id])
+        await next.draft.flush()
+        #expect(backend.attachments?.array?.compactMap { $0["id"]?.string } == [image.id])
     }
 
     @Test func aForkOpensOnlyOnTheServerItWasMadeOn() async throws {

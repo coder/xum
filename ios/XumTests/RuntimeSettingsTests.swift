@@ -16,6 +16,20 @@ struct RuntimeSettingsTests {
         #expect(RuntimeSettings.toggle("docker", false, projectPath: "/p", global: Self.all, globalDefault: nil, project: inherited) == nil)
     }
 
+    @Test func aToggleMadeWhileAnEarlierOneSavesKeepsIt() throws {
+        let saved: JSONValue = ["runtimeEnablement": RuntimeSettings.enablementJSON(Self.all)]
+        let docker = try #require(RuntimeSettings.toggle("docker", false, projectPath: nil, global: Self.all, globalDefault: nil, project: nil))
+        let shown = RuntimeSettings.withPending(saved, docker.body?.object)
+        let global = RuntimeSettings.enablement(shown?["runtimeEnablement"])
+        let devcontainer = try #require(RuntimeSettings.toggle("devcontainer", false, projectPath: nil, global: global, globalDefault: nil, project: nil))
+        #expect(devcontainer.body?["runtimeEnablement"]?["docker"]?.bool == false)
+        #expect(devcontainer.body?["runtimeEnablement"]?["devcontainer"]?.bool == false)
+        // Turning the project override off clears its fields, so the row shows the inherited state.
+        let off = RuntimeSettings.overrideToggle(false, projectPath: "/p", global: Self.all, globalDefault: nil)
+        let project = RuntimeSettings.withPending(["runtimeOverridesEnabled": true, "runtimeEnablement": ["docker": false]], off.body?.object)
+        #expect(!RuntimeSettings.projectState(project, global: Self.all, globalDefault: nil).overrideEnabled)
+    }
+
     @Test func turningOffTheDefaultsWorkspaceMovesTheDefaultToAUsablePair() {
         let call = RuntimeSettings.toggle("worktree", false, projectPath: nil, global: Self.all, globalDefault: nil, project: nil)
         var expected = Self.all

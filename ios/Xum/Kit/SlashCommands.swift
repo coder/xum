@@ -291,7 +291,12 @@ nonisolated enum SlashCommands {
         if let first = positional.first, !multiline {
             return .invalid("Unknown command: /compact Unexpected argument: \(first)")
         }
-        let model = flags["m"].map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
+        let typedModel = flags["m"].map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
+        // handleCompactCommand: the server takes only provider:model-id, so an alias resolves here.
+        let model = ModelIdentity.normalizeModelInput(typedModel)
+        if let typedModel, model == nil {
+            return .invalid("Invalid model format: \"\(typedModel)\". Use an alias or provider:model-id.")
+        }
         let c = flags["c"]?.trimmingCharacters(in: .whitespaces)
         let continueMessage = c.flatMap { $0.isEmpty ? nil : $0 } ?? (rest.isEmpty ? nil : rest)
         return .compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage)
