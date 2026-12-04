@@ -99,6 +99,37 @@ describe("session_history scope project", () => {
     expect(snippet).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
   });
 
+  test("an index its size cap emptied reports the horizon on every action", async () => {
+    await index.dispose();
+    // A one-byte cap drops every row: the horizon lands just past the newest one (p2).
+    index = new HistoryIndexService(
+      {
+        rootDir: fixture.config.rootDir,
+        sessionsDir: fixture.config.sessionsDir,
+        loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
+      },
+      () => true,
+      { maxBytes: 1 }
+    );
+    const coverage = {
+      sessions: 2,
+      indexed: 2,
+      pending: 0,
+      indexed_since: "2026-11-01T10:05:00.001Z",
+    };
+    const found = await call({ action: "search", scope: "project", query: "server.lock" });
+    expect(found).toMatchObject({ success: true, coverage, hits: [] });
+    const listed = await call({ action: "list_sessions", scope: "project" });
+    expect(listed).toMatchObject({ success: true, coverage, sessions: [] });
+    // A read narrows its scope to its one workspace.
+    const read = await call({ action: "read", scope: "project", workspace_id: "past" });
+    expect(read).toMatchObject({
+      success: true,
+      coverage: { ...coverage, sessions: 1, indexed: 1 },
+      parts: [],
+    });
+  });
+
   // A query that matches the token itself put snippet marks inside it (`ghp_«abc…»`), where
   // output-time redaction no longer recognized it.
   for (const query of ["abcdefghijklmnopqrstuvwxyz0123456789", "ghp", "token"]) {

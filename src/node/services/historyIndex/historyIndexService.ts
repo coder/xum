@@ -53,7 +53,8 @@ export class HistoryIndexService {
   constructor(
     private readonly config: Pick<Config, "rootDir" | "sessionsDir" | "loadConfigOrDefault">,
     private readonly isEnabled: () => boolean,
-    private readonly options: { shutdownGraceMs?: number } = {}
+    // maxBytes: the index's size cap (HISTORY_INDEX_MAX_BYTES unless a test passes a small one).
+    private readonly options: { shutdownGraceMs?: number; maxBytes?: number } = {}
   ) {}
 
   private get dbPath(): string {
@@ -192,7 +193,7 @@ export class HistoryIndexService {
     });
     this.worker = worker;
     try {
-      await this.post(worker, "init", { dbPath: this.dbPath });
+      await this.post(worker, "init", { dbPath: this.dbPath, maxBytes: this.options.maxBytes });
     } catch (error) {
       // A failed open (a lock another backend held, a file it could not open) is not kept: the
       // worker goes, so the next request starts a fresh one and opens the index again.

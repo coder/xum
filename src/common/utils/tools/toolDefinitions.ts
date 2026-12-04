@@ -2493,7 +2493,7 @@ export const TOOL_DEFINITIONS = {
       "task_id reads a descendant sub-agent spawned in an earlier, settled turn, from its latest manual reset. " +
       "has_more means more matches: narrow by window_id, filters, or a smaller limit instead of paging. Retry history_changed; narrow and retry history_timeout; search again when an item_id stops resolving. " +
       'scope "project" reads every workspace of this project (archived and sub-agent ones too) from a full-text index: list_sessions (newest first; since/until ISO dates; cursor; max_chars_per_item caps first_ask), search (ranked terms or "quoted phrases", all in one part, else any term; match "any" skips to any term; role, tool_name, human_only, since, until, workspace_id, max_chars_per_item), read (workspace_id, from_item..to_item; cursor; max_chars_per_item caps each part). ' +
-      "Project results name each row's workspace_id and report coverage: pending > 0 means some sessions were not indexed yet, so retry for complete results.",
+      "Project results name each row's workspace_id and report coverage: pending > 0 means some sessions were not indexed yet, so retry for complete results; indexed_since means history before that time was dropped from the index and cannot be found.",
     schema: z
       .object({
         action: z.enum([
@@ -2573,11 +2573,14 @@ export const TOOL_DEFINITIONS = {
       truncated: z.boolean().optional(),
       // scope "project" only. coverage: sessions in scope, how many the index holds up to date,
       // and how many it has not caught up yet (results are partial while pending > 0).
+      // indexed_since (ISO time): the index's size cap dropped everything older, so older history
+      // cannot be found.
       coverage: z
         .object({
           sessions: z.number().int().nonnegative(),
           indexed: z.number().int().nonnegative(),
           pending: z.number().int().nonnegative(),
+          indexed_since: z.string().optional(),
         })
         .optional(),
       sessions: z

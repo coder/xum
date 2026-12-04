@@ -121,6 +121,22 @@ describe("dream history tool", () => {
     expect(ledger.resolveCitations(["a1:999"]).ok).toBe(false);
   });
 
+  it("reads a citation the size cap may have dropped as unchecked, not missing", async () => {
+    await index.dispose();
+    // A one-byte cap drops every row and leaves a horizon (coverage.indexed_since).
+    index = new HistoryIndexService(
+      {
+        rootDir: fixture.config.rootDir,
+        sessionsDir: fixture.config.sessionsDir,
+        loadConfigOrDefault: () => ({ projects }),
+      },
+      () => true,
+      { maxBytes: 1 }
+    );
+    const { tool } = dreamHistory();
+    expect((await readRow(tool, "a1", String(staleSeq))).source_status).toBe("unchecked");
+  });
+
   it("reads a citation of a cleared row as missing, not as the row that came after", async () => {
     expect((await fixture.historyService.truncateHistory("a1", 1.0)).success).toBe(true);
     const after = createMuxMessage("a1-after", "user", "A new chat after /clear.");

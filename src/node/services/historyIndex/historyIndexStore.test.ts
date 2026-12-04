@@ -539,3 +539,118 @@ describe("HistoryIndexStore queries", () => {
     expect(read.hasMore).toBe(true);
   });
 });
+
+describe("HistoryIndexStore size cap", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const T0 = Date.parse("2026-01-01T00:00:00Z");
+
+  /** `count` user rows at `day`, each with unique words, so every row grows the FTS index. */
+  async function seed(workspaceId: string, day: number, count: number, marker: string) {
+    const messages = Array.from({ length: count }, (_, i) => {
+      const words = Array.from({ length: 80 }, (_, j) => `${workspaceId}d${day}r${i}w${j}`);
+      return createMuxMessage(
+        `${workspaceId}-${day}-${i}`,
+        "user",
+        `${marker} ${words.join(" ")}`,
+        {
+          timestamp: T0 + day * DAY_MS + i,
+        }
+      );
+    });
+    expect((await fixture.historyService.appendManyToHistory(workspaceId, messages)).success).toBe(
+      true
+    );
+  }
+
+  const fileSize = async () => (await fs.promises.stat(dbPath)).size;
+  const ftsBytes = () => count("SELECT sum(length(block)) AS n FROM events_fts_data");
+  const count = (sql: string, ...params: Array<string | number>) =>
+    Number(store.query(sql, params)[0]?.n);
+  const sessionCounts = (workspaceId: string) =>
+    store.query("SELECT part_count, human_count FROM sessions WHERE ws_id = ?", [workspaceId])[0];
+
+  /**
+   * old (day 0), mixed (days 1 and 3) and new (day 4) indexed without a cap, then reopened with
+   * half of their live bytes as the budget. Returns the budget and the uncapped file size.
+   */
+  async function evictHalf(): Promise<{
+    budget: number;
+    uncappedFile: number;
+    uncappedFtsBytes: number;
+  }> {
+    await seed("old", 0, 60, "oldmarker");
+    await seed("mixed", 1, 30, "mixedold");
+    await seed("mixed", 3, 30, "mixednew");
+    await seed("new", 4, 60, "newmarker");
+    catchUp("old", "mixed", "new");
+    const budget = Math.floor(store.size().liveBytes / 2);
+    // Writes sit in the WAL until a checkpoint copies them into the file.
+    store.query("PRAGMA wal_checkpoint(TRUNCATE)", []);
+    const uncappedFile = await fileSize();
+    const uncappedFtsBytes = ftsBytes();
+    store.close();
+    store = HistoryIndexStore.open(dbPath, budget);
+    // Unchanged files: the catch-up reads nothing, and the cap still applies.
+    const coverage = catchUp("old", "mixed", "new");
+    expect(store.size().evicting).toBe(false);
+    expect(coverage.indexedSince).toBe(store.size().horizonTs!);
+    return { budget, uncappedFile, uncappedFtsBytes };
+  }
+
+  test("an index over budget drops its oldest rows, keeps the newest and shrinks its file", async () => {
+    const { budget, uncappedFile, uncappedFtsBytes } = await evictHalf();
+    const horizon = store.size().horizonTs!;
+    expect(store.size().liveBytes).toBeLessThanOrEqual(budget);
+    expect(count("SELECT count(*) AS n FROM events WHERE ts IS NULL OR ts < ?", horizon)).toBe(0);
+    // The oldest go first and the newest stay. The cut lands near 80% of the budget, past it
+    // here, where the schema's fixed pages are a large share of so small an index.
+    expect(horizon).toBeGreaterThan(T0 + 1 * DAY_MS + 29);
+    expect(search(["old", "mixed", "new"], "oldmarker")).toEqual([]);
+    expect(search(["old", "mixed", "new"], "mixedold")).toEqual([]);
+    expect(search(["new"], "newd4r59w0")).toHaveLength(1);
+    // The delete trigger kept the FTS index in step with its rows: no hit without a row.
+    expect(count("SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH 'oldmarker'")).toBe(
+      0
+    );
+    store.query("INSERT INTO events_fts(events_fts) VALUES ('integrity-check')", []);
+    // The FTS index shrank with its rows (more than half of them went).
+    expect(ftsBytes()).toBeLessThan(uncappedFtsBytes / 2);
+    // Aggregates follow the rows: an emptied session leaves list_sessions.
+    const mixedRows = count("SELECT count(*) AS n FROM events WHERE ws_id = 'mixed'");
+    expect(sessionCounts("mixed")).toEqual({ part_count: mixedRows, human_count: mixedRows });
+    expect(sessionCounts("old")).toEqual({ part_count: 0, human_count: 0 });
+    const listed = listIndexedSessions(store, { workspaceIds: ["old", "mixed", "new"], limit: 10 });
+    expect(listed.sessions.map((s) => s.workspaceId)).not.toContain("old");
+    // Freed pages left the file: eviction's own checkpoint truncated it.
+    const cappedFile = await fileSize();
+    expect(cappedFile).toBeLessThan(uncappedFile);
+    expect(cappedFile).toBeLessThanOrEqual(budget);
+  });
+
+  test("the horizon survives a reopen and a rewritten or appended file brings no older row back", async () => {
+    await evictHalf();
+    const horizon = store.size().horizonTs!;
+    const mixedRows = count("SELECT count(*) AS n FROM events WHERE ws_id = 'mixed'");
+    store.close();
+    // A larger budget does not move the horizon back.
+    store = HistoryIndexStore.open(dbPath);
+    expect(store.size().horizonTs).toBe(horizon);
+    expect(catchUp("mixed").indexedSince).toBe(horizon);
+    // Rewriting the start of chat.jsonl forces a re-index of the whole file.
+    const chatPath = path.join(fixture.config.sessionsDir, "mixed", CHAT_FILE_NAME);
+    const text = await fs.promises.readFile(chatPath, "utf8");
+    await fs.promises.writeFile(chatPath, text.replace("mixedold", "mixedrewritten"));
+    // Appended rows older than the horizon or without a time stay out too.
+    await say("new", "late-old", "lateoldmarker", T0);
+    await append("new", createMuxMessage("late-untimed", "user", "untimedmarker"));
+    await say("new", "late-new", "latenewmarker", T0 + 10 * DAY_MS);
+    catchUp("mixed", "new");
+    expect(count("SELECT count(*) AS n FROM events WHERE ts IS NULL OR ts < ?", horizon)).toBe(0);
+    expect(search(["mixed"], "mixedrewritten")).toEqual([]);
+    expect(count("SELECT count(*) AS n FROM events WHERE ws_id = 'mixed'")).toBe(mixedRows);
+    expect(sessionCounts("mixed")).toEqual({ part_count: mixedRows, human_count: mixedRows });
+    expect(search(["new"], "lateoldmarker")).toEqual([]);
+    expect(search(["new"], "untimedmarker")).toEqual([]);
+    expect(search(["new"], "latenewmarker")).toHaveLength(1);
+  });
+});

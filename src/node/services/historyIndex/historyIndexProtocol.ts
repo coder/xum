@@ -19,7 +19,7 @@ interface ScopedRequest {
 }
 
 export interface HistoryIndexRequests {
-  init: { request: { dbPath: string }; response: null };
+  init: { request: { dbPath: string; maxBytes?: number }; response: null };
   catchUp: { request: ScopedRequest; response: Coverage };
   search: {
     request: ScopedRequest & { params: Omit<SearchParams, "workspaceIds"> };

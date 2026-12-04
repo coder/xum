@@ -44,7 +44,7 @@ function answerFromCurrent<T>(
 const handlers: Handlers = {
   init: (data) => {
     store?.close();
-    store = HistoryIndexStore.open(data.dbPath);
+    store = HistoryIndexStore.open(data.dbPath, data.maxBytes);
     return null;
   },
   catchUp: (data) => openStore().catchUp(data.scope, data.budgetMs).coverage,
