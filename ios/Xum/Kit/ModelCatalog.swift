@@ -46,7 +46,42 @@ enum ComposerChoiceMemory {
         var thinking: ThinkingLevel
         /// The resolved reasoning, speed and Auto choices under the picks.
         var selection = AgentDefaults.Selection()
+        /// What a send with this pick carried, and the saved settings it was made over; nil while unsent.
+        var sent: Sent?
+
+        struct Sent: Equatable {
+            var model: String
+            var thinking: ThinkingLevel
+            var savedBefore: JSONValue
+        }
     }
 
     static var picks: [String: Choice] = [:]
+
+    /// consumeAiSelectionIntent: a send with `pick` (the pick it was made from) over the saved
+    /// `agentId` and `aiSettingsByAgent` marks it sent, unless a newer pick replaced it meanwhile.
+    static func markSent(_ workspaceId: String, pick: Choice?, model: String, thinking: ThinkingLevel,
+                         agentId: String?, aiSettingsByAgent: JSONValue?) {
+        guard let pick, picks[workspaceId] == pick else { return }
+        picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, savedBefore: saved(agentId, aiSettingsByAgent))
+        retireIfSaved(workspaceId, agentId: agentId, aiSettingsByAgent: aiSettingsByAgent)
+    }
+
+    /// setWorkspaceAiMetadata: a sent pick retires once the saved settings show what it carried,
+    /// or change at all after it (the send, or a newer choice made elsewhere, was saved), so
+    /// changes made elsewhere apply again. Returns whether it retired one.
+    @discardableResult
+    static func retireIfSaved(_ workspaceId: String, agentId: String?, aiSettingsByAgent: JSONValue?) -> Bool {
+        guard let pick = picks[workspaceId], let sent = pick.sent else { return false }
+        let bucket = aiSettingsByAgent?[pick.agent]
+        let shown = agentId == pick.agent && bucket?["model"]?.string == sent.model
+            && bucket?["thinkingLevel"]?.string == sent.thinking.rawValue
+        guard shown || saved(agentId, aiSettingsByAgent) != sent.savedBefore else { return false }
+        picks[workspaceId] = nil
+        return true
+    }
+
+    private static func saved(_ agentId: String?, _ aiSettingsByAgent: JSONValue?) -> JSONValue {
+        [agentId.map(JSONValue.string) ?? .null, aiSettingsByAgent ?? .null]
+    }
 }
