@@ -45,7 +45,8 @@ struct MarkdownInline: View {
     let text: String
     var size: CGFloat = 16
 
-    var body: some View { Text(styled) }
+    /// Links take the accent, as the web's `.markdown-content a`; the app's tint is the text colour.
+    var body: some View { Text(styled).tint(XumColor.contentLink) }
 
     private var styled: AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)

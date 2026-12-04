@@ -24,6 +24,8 @@ struct NewChatView: View {
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: Project?
+    @State private var keyboardUp = false
+    @State private var homeIndicatorInset: CGFloat = 0
 
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
@@ -68,6 +70,8 @@ struct NewChatView: View {
             .contentMargins(.top, 4, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .background(XumColor.surfacePrimary.ignoresSafeArea())
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             .safeAreaBar(edge: .bottom) {
                 Composer(
                     text: $message, agent: $agentId, modelId: modelBinding, thinking: $thinking,
@@ -75,7 +79,14 @@ struct NewChatView: View {
                     ready: ready, onSend: { Task { await send() } }, onStop: {}
                 )
                 .padding(.horizontal, 12)
-                .padding(.bottom, 8)
+                .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
+                .animation(.easeOut(duration: 0.25), value: keyboardUp)
+            }
+            // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
+            .background {
+                Color.clear
+                    .ignoresSafeArea(.keyboard)
+                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { homeIndicatorInset = $0 }
             }
             .navigationTitle("New Chat")
             .navigationBarTitleDisplayMode(.inline)

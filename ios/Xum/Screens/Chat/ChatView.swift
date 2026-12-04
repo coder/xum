@@ -760,12 +760,8 @@ struct ChatView: View {
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
 
-    /// Above the keyboard the composer keeps 8 pt. Without it the composer reaches into the home
-    /// indicator's room and stops 16 pt above the screen's edge: 8 pt over the whole inset left a
-    /// gap that read as wasted space (Mike).
     private var composerBottomPadding: CGFloat {
-        guard !keyboardUp, homeIndicatorInset > 0 else { return 8 }
-        return min(8, 16 - homeIndicatorInset)
+        ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset)
     }
 
     @ViewBuilder private func dockView(_ dock: ChatDock, store: ChatStore, hidden: Int) -> some View {
