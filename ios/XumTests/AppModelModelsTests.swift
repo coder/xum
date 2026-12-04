@@ -10,14 +10,17 @@ struct AppModelModelsTests {
     /// Server A's `providers.getConfig` reply, which a Settings write can change.
     nonisolated final class Reply: @unchecked Sendable {
         private let lock = NSLock()
-        private var value = #"{"anthropic":{"isConfigured":true}}"#
+        private var value: String
+        init(_ value: String = #"{"anthropic":{"isConfigured":true}}"#) { self.value = value }
         var body: String {
             get { lock.withLock { value } }
             set { lock.withLock { value = newValue } }
         }
     }
 
-    private func model(_ aProviders: Reply = Reply()) -> AppModel {
+    private static let aConfig = #"{"defaultModel":"openai:gpt-6-luna","hiddenModels":["anthropic:claude-haiku-5-5"],"userPreferences":{"ai":{"globalDefaults":{"agentId":" Plan "}}}}"#
+
+    private func model(_ aProviders: Reply = Reply(), aConfig: Reply = Reply(AppModelModelsTests.aConfig)) -> AppModel {
         let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
         try? Data(Self.two.utf8).write(to: file)
         let secrets = MemorySecrets()
@@ -28,9 +31,10 @@ struct AppModelModelsTests {
             if url == "http://a.test/api/providers/getConfig" { return (200, aProviders.body) }
             if url == "http://b.test/api/providers/getConfig" { return (200, "{}") }
             if url == "http://a.test/api/config/getConfig" {
-                return (200, #"{"defaultModel":"openai:gpt-6-luna","hiddenModels":["anthropic:claude-haiku-5-5"]}"#)
+                return (200, aConfig.body)
             }
             if url == "http://b.test/api/config/getConfig" { return (200, "{}") }
+            if url == "http://a.test/api/config/updateUserPreferences" { return (200, "null") }
             return (404, "{}")
         }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
@@ -73,5 +77,31 @@ struct AppModelModelsTests {
         await ProvidersModel().load(m.serverSettings)
         #expect(!m.modelChoices.contains("anthropic:team-opus"))
         #expect(m.modelChoices == ["openai:gpt-6-luna"])
+    }
+
+    /// useDraftWorkspaceSettings: new chats start on the Settings default agent (trimmed and
+    /// lowercased), Exec when unset; a removed built-in falls back to Exec (agentIds.ts).
+    @Test func newChatsStartOnTheSettingsDefaultAgent() async {
+        let m = model()
+        #expect(m.defaultAgent == "exec")
+        #expect(await m.loadModels())
+        #expect(m.defaultAgent == "plan")
+        m.switchServer("b")
+        #expect(await m.loadModels())
+        #expect(m.defaultAgent == "exec")
+        #expect(AgentChoices.resolveDefaultAgent("auto") == "exec")
+        #expect(AgentChoices.resolveDefaultAgent("  ") == "exec")
+        #expect(AgentChoices.resolveDefaultAgent("Review") == "review")
+    }
+
+    /// A change in Settings reaches the next new chat without reconnecting.
+    @Test func aSettingsChangeOfTheDefaultAgentAppliesAtOnce() async {
+        let config = Reply(Self.aConfig)
+        let m = model(aConfig: config)
+        #expect(await m.loadModels())
+        await m.serverSettings.load(serverID: m.servers.currentID)
+        config.body = #"{"userPreferences":{"ai":{"globalDefaults":{"agentId":"review"}}}}"#
+        await m.serverSettings.setPreference(["ai", "globalDefaults", "agentId"], "review")
+        #expect(m.defaultAgent == "review")
     }
 }

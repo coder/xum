@@ -134,6 +134,16 @@ enum AgentChoices {
         return (res.array ?? []).compactMap(AgentDescriptor.init(json:))
     }
 
+    /// The agent new chats start on (useDraftWorkspaceSettings over agentIds.ts): the Settings
+    /// default trimmed and lowercased, Exec when unset, and a removed built-in (`ask`, `auto`,
+    /// `mux`) maps to Exec unless the server still lists an agent of that id.
+    static func resolveDefaultAgent(_ raw: String?, available: [String] = []) -> String {
+        let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if id.isEmpty { return "exec" }
+        if ["ask", "auto", "mux"].contains(id), !available.contains(where: { $0.lowercased() == id }) { return "exec" }
+        return id
+    }
+
     /// UI-selectable agents by name; a stored agent that is not listed stays first as unavailable.
     static func defaultAgentOptions(_ agents: [AgentDescriptor], current: String) -> [SettingOption] {
         var options = agents.filter(\.uiSelectable)

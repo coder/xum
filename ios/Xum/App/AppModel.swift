@@ -145,6 +145,7 @@ final class AppModel {
         // A switch while these calls ran started a newer load for the new server.
         guard servers.currentID == serverID else { return true }
         loadedHiddenModels = ModelSettings.hiddenModels(config)
+        loadedDefaultAgent = config["userPreferences"]?["ai"]?["globalDefaults"]?["agentId"]?.string
         loadedServerDefault = serverDefault
         applyCatalog(providers, serverDefault: serverDefault, adoptServerDefault: true)
         return true
@@ -196,7 +197,16 @@ final class AppModel {
             }
         }
     }
-    var defaultAgent = "exec"
+    /// The server's `userPreferences.ai.globalDefaults.agentId` from the last catalog load.
+    private var loadedDefaultAgent: String?
+    /// The Settings default agent new chats start on; Settings' copy of the config is the newer
+    /// one once loaded, so a change there applies to the next new chat.
+    var defaultAgent: String {
+        let path = ["ai", "globalDefaults", "agentId"]
+        let raw = serverSettings.loadedServerID == servers.currentID && serverSettings.config != nil
+            ? serverSettings.preference(path)?.string : loadedDefaultAgent
+        return AgentChoices.resolveDefaultAgent(raw)
+    }
     var defaultThinking: ThinkingLevel = .medium
 
     // MARK: Servers
@@ -420,6 +430,7 @@ final class AppModel {
         l.start()
         serverModels = []
         loadedHiddenModels = []
+        loadedDefaultAgent = nil
         modelsLoaded = false
         startLoadingModels()
     }
