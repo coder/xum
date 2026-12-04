@@ -11,6 +11,7 @@
  * containsSecretLike('Set "API_KEY=" before deploy.') // → true: main's guard refuses it
  * addsSecretLike(note, note + "\nsee the runbook") // → false: adds no credential
  * addsSecretLike(note, note + "\npassword=hunter2") // → true
+ * addsSecretLike("password=hunter2\n", "API_KEY: hunter2\n") // → false: the same credential
  * redactWithinCap(text, cap, { cut }) // → a prefix of redactSecretLike(text), nothing past the cap
  * ```
  *
@@ -40,7 +41,8 @@
  * guard refuses (a key whose value is left out behind its own quote or behind Markdown), and
  * `addsSecretLike(previous, updated)` is true when the edit holds some credential more often than
  * the file did or the first such line, and false when neither file holds such a line and no
- * credential is more often ("guards agree"), so a file stays editable where an edit adds none. A
+ * credential is more often ("guards agree"), so a file stays editable where an edit adds none: a
+ * pair whose key is renamed and whose value stays as written is the same credential. A
  * note that quotes the marker where a value stood (`password=[redacted]`, `Cookie: [redacted]`)
  * comes back as it is and holds no credential (a quoted marker or `Bearer [redacted]` after a key
  * comes back too, and the guards refuse it as main's do), while a tail behind a marker
@@ -56,7 +58,8 @@
  * secret that the plan makes unique), a quoted marker or a tail. It predicts the secrets that must
  * go, the text that must stay (built as a template, then escaped as the note is), and each
  * credential's or tail's count before and after an edit, without any of production's patterns.
- * The histories are notes, edits of notes (keep, move, copy and delete lines, add lines), and
+ * The histories are notes, edits of notes (keep, move, copy and delete lines, rename a pair's
+ * key, add lines), and
  * capped windows over fragments of credentials, quotes, escapes and markers. Constructed histories
  * put each key-without-value form, a multi-line PEM block, a nested YAML key, every quoted-marker
  * form, a copied credential and tail, twice-escaped notes and a secret that crosses the cap into
@@ -1033,7 +1036,27 @@ oracleProperty({
 // The write guards: "guards agree".
 // ---------------------------------------------------------------------------------------------
 
-type EditOp = { op: "keep"; at: number } | { op: "add"; line: NoteLine };
+type EditOp =
+  | { op: "keep"; at: number }
+  | { op: "add"; line: NoteLine }
+  // Renames the key of the pair at `at` to RENAMED_KEYS[key]; any other line is kept as it is.
+  | { op: "rename"; at: number; key: number };
+
+// The keys of the unquoted pairs, which write a value the same way behind each, so a rename keeps
+// the value as written. A pair of symbols renders as a password pair, so it is renamed too.
+const RENAMED_KEYS = [
+  "password pair",
+  "api key pair",
+  "db password pair",
+  "client secret pair",
+].map(shapeNamed);
+const RENAMES_FROM = new Set([...RENAMED_KEYS, shapeNamed("password pair of symbols")]);
+
+/** The line with its pair's key renamed to `shape`'s, its lead and secret kept. */
+function renamed(line: PlanLine, shape: number): PlanLine {
+  if (line.kind !== "credential" || !RENAMES_FROM.has(line.shape)) return line;
+  return { ...line, shape, text: line.lead + SHAPES[shape].render(line.secret) };
+}
 interface EditHistory {
   previous: NoteLine[];
   edit: EditOp[];
@@ -1052,7 +1075,15 @@ const editOp: fc.Arbitrary<EditOp> = fc.oneof(
     weight: 3,
     arbitrary: fc.record({ op: fc.constant("keep" as const), at: fc.nat({ max: MAX_LINES - 1 }) }),
   },
-  { weight: 1, arbitrary: fc.record({ op: fc.constant("add" as const), line: noteLine }) }
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("add" as const), line: noteLine }) },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      op: fc.constant("rename" as const),
+      at: fc.nat({ max: MAX_LINES - 1 }),
+      key: fc.nat({ max: RENAMED_KEYS.length - 1 }),
+    }),
+  }
 );
 const editHistory: fc.Arbitrary<EditHistory> = fc.record({
   previous: noteLines,
@@ -1062,11 +1093,13 @@ const editHistory: fc.Arbitrary<EditHistory> = fc.record({
 
 function resolveEdit(history: EditHistory): EditPlan {
   const previous = history.previous.map(planLine);
-  // A kept line is the previous line itself, so a kept credential keeps its secret; an added
-  // line gets an index past every previous one, so its secret is new.
-  const updated = history.edit.map((op, index) =>
-    op.op === "keep" ? previous[op.at % previous.length] : planLine(op.line, MAX_LINES + index)
-  );
+  // A kept line is the previous line itself, so a kept credential keeps its secret, and so does a
+  // renamed one; an added line gets an index past every previous one, so its secret is new.
+  const updated = history.edit.map((op, index) => {
+    if (op.op === "add") return planLine(op.line, MAX_LINES + index);
+    const line = previous[op.at % previous.length];
+    return op.op === "rename" ? renamed(line, RENAMED_KEYS[op.key]) : line;
+  });
   // Both are files: each line ends in a line break.
   const file = (lines: PlanLine[]) =>
     encoded(lines.length === 0 ? "" : `${textOf(lines)}\n`, history.layers);
@@ -1118,14 +1151,14 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every note, also JSON-escaped once or twice, containsSecretLike is true exactly when the note holds a credential or a line that main\'s guard refuses (a key whose value is left out behind its own quote, `Set "API_KEY=" before deploy.`, or behind Markdown or a placeholder, `**Token:** rotate monthly.`). For every edit that keeps, moves, copies or deletes lines and adds ordinary lines or credentials, addsSecretLike(previous, updated) is true when updated holds some credential more often than previous does or holds such a line where previous holds none, and false when neither holds such a line and no credential is more often.',
+      'For every note, also JSON-escaped once or twice, containsSecretLike is true exactly when the note holds a credential or a line that main\'s guard refuses (a key whose value is left out behind its own quote, `Set "API_KEY=" before deploy.`, or behind Markdown or a placeholder, `**Token:** rotate monthly.`). For every edit that keeps, moves, copies or deletes lines, renames the key of a `name=value` or `name: value` pair and keeps its value as written (`password=hunter2` to `API_KEY: hunter2`, the same credential), and adds ordinary lines or credentials, addsSecretLike(previous, updated) is true when updated holds some credential more often than previous does or holds such a line where previous holds none, and false when neither holds such a line and no credential is more often.',
     authority:
-      'memorySecretRedaction.ts addsSecretLike\'s JSDoc (the values redaction takes out of updated are "not all among (as a multiset) those it takes out of previous"); memoryService.ts assertNoNewSecret (a file "stays editable where an edit adds none ... not a reason to freeze the file"); memorySecretRedaction.test.ts "passes edits that keep, move or remove the credentials a file held" and "flags a second copy of a credential the file held once". ' +
+      'memorySecretRedaction.ts addsSecretLike\'s JSDoc (the values redaction takes out of updated are "not all among (as a multiset) those it takes out of previous"); memoryService.ts assertNoNewSecret (a file "stays editable where an edit adds none ... not a reason to freeze the file"); memorySecretRedaction.test.ts "passes edits that keep, move or remove the credentials a file held" and "flags a second copy of a credential the file held once", and "passes a secret key renamed that keeps its value". Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: a pair whose key is renamed and whose value stays as written adds no secret. ' +
       DECISION +
       MAIN_GUARD_DECISION +
       JSON_AUTHORITY,
     limits:
-      "No edit inside a line (the accepted false refusal of an edit inside a matched value), no renamed key that keeps its value; both files have the same JSON layers, at most two. Where a file holds a line that main's guard refuses, addsSecretLike is promised only to refuse an added credential: main's key read of that line runs to the next quote in the text, so an edit after it can read as a new value and be refused, as on main.",
+      "No edit inside a line (the accepted false refusal of an edit inside a matched value), and no rename that changes how the value is written: quoting it or moving it into a cookie header changes the value the passes take out, and is refused. Both files have the same JSON layers, at most two. Where a file holds a line that main's guard refuses, addsSecretLike is promised only to refuse an added credential: main's key read of that line runs to the next quote in the text, so an edit after it can read as a new value and be refused, as on main.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -1138,6 +1171,7 @@ oracleProperty({
       "credential copied",
       "credential added",
       "credential deleted",
+      "key renamed",
       "JSON-escaped file",
     ],
     constructed: [
@@ -1214,6 +1248,35 @@ oracleProperty({
         }),
       },
       {
+        // A pair renamed to another key, and a pair of symbols renamed too: the values stay, so
+        // the edit adds no credential.
+        name: "a pair's key renamed, its value kept",
+        enters: ["key renamed"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: generated.layers,
+          previous: [
+            {
+              kind: "credential" as const,
+              shape: RENAMED_KEYS[0],
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential" as const,
+              shape: shapeNamed("password pair of symbols"),
+              body: "bcdfghjklmnpqrstvwxyz0123",
+              lead: 1,
+            },
+            { kind: "ordinary", form: 0 },
+          ],
+          edit: [
+            { op: "rename", at: 0, key: 1 },
+            { op: "keep", at: 2 },
+            { op: "rename", at: 1, key: RENAMED_KEYS.length - 1 },
+          ],
+        }),
+      },
+      {
         name: "a credential deleted from a file",
         enters: ["credential deleted"],
         build: (generated: EditHistory): EditHistory => ({
@@ -1242,6 +1305,18 @@ oracleProperty({
       states.push("credential copied");
     if ([...after.keys()].some((secret) => !before.has(secret))) states.push("credential added");
     if ([...before.keys()].some((secret) => !after.has(secret))) states.push("credential deleted");
+    const shapeOf = new Map(
+      plan.previous.flatMap((line) =>
+        line.kind === "credential" ? [[line.secret, line.shape]] : []
+      )
+    );
+    const renamedKey = plan.updated.some(
+      (line) =>
+        line.kind === "credential" &&
+        shapeOf.has(line.secret) &&
+        shapeOf.get(line.secret) !== line.shape
+    );
+    if (renamedKey) states.push("key renamed");
     if (plan.layers > 0) states.push("JSON-escaped file");
     return states;
   },
@@ -1289,6 +1364,17 @@ oracleProperty({
     return pass;
   },
   calibrations: [
+    {
+      name: "a renamed key is refused",
+      law: "guards agree",
+      history: { constructed: "a pair's key renamed, its value kept" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { returned: true } }
+            : observation
+        ),
+    },
     {
       name: "a line main's guard refuses is let through",
       law: "guards agree",
