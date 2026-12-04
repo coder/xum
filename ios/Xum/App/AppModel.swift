@@ -351,14 +351,18 @@ final class AppModel {
             }
         }
         LocalNotifications.shared.open = { [weak self] workspaceId, serverId in
-            guard let self else { return }
-            if let serverId, serverId != servers.currentID {
-                // A removed server's banner: its workspace ID means nothing on the current server.
-                guard servers.servers.contains(where: { $0.id == serverId }) else { return }
-                switchServer(serverId)
-            }
-            open(workspaceId)
+            self?.openNotification(workspaceId, serverId: serverId)
         }
+    }
+
+    /// A tapped alert: its workspace, on the server that posted it.
+    func openNotification(_ workspaceId: String, serverId: String?) {
+        if let serverId, serverId != servers.currentID {
+            // A removed server's banner: its workspace ID means nothing on the current server.
+            guard servers.servers.contains(where: { $0.id == serverId }) else { return }
+            switchServer(serverId)
+        }
+        open(workspaceId)
     }
 
     var hasServers: Bool { !servers.servers.isEmpty }
