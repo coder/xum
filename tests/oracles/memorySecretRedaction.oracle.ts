@@ -590,6 +590,29 @@ oracleProperty({
       "JSON-escaped note",
     ],
     constructed: [
+      // The escape of the line break between them must not glue the second key to the first value.
+      {
+        name: "a password of symbols over a key pair in a note escaped once",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(
+            generated,
+            {
+              kind: "credential",
+              shape: shapeNamed("password pair of symbols"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential",
+              shape: shapeNamed("password pair"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: 0,
+            }
+          ),
+          layers: 1,
+        }),
+      },
       // Behind `\t`, the escape of the tab, only the cookie reader sees the header.
       {
         name: "a set-cookie list after a tab in a note escaped once",
@@ -1270,7 +1293,8 @@ const MARKED: readonly {
     render: (a) => `credential: "${REDACTED_MARK}"${a}`,
     punctuation: true,
     quoted: true,
-    tail: false,
+    // A tail right after the closing quote goes on the value (`"[redacted]"hunter2`).
+    tail: true,
   },
   {
     render: (a) => `{"password": "${REDACTED_MARK}"}${a}`,

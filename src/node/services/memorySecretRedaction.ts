@@ -129,9 +129,11 @@ const ESCAPE_RUN_MAX = 31;
 // key's nested value (YAML `token:` over `  api_key: <value>`) or a key of its own. Read as the
 // value, its name would go and its own value stay readable, so the scan goes on and takes the
 // next pair's value instead. The name may start inside a word (`DB_PASSWORD`), as the key
-// pattern's does, and behind the punctuation that leads a line (`(API_KEY: <value>`) or a key's
-// escaped quote (a run of backslashes and a quote).
-const NOT_A_KEY = String.raw`(?![^\s\w]{0,${ESCAPE_RUN_MAX + 1}}[\w-]{0,${NAME_RUN_MAX}}?${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=])`;
+// pattern's does, behind a key's escaped quote (a run of backslashes and a quote), and behind a
+// few characters of punctuation that lead a line (`(API_KEY: <value>`). Not behind a backslash: in
+// JSON-escaped text a value's end (`\n`) would glue the next line's key to it.
+const LEAD_RUN_MAX = 8;
+const NOT_A_KEY = String.raw`(?![^\s\w\\"']{0,${LEAD_RUN_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[\w-]{0,${NAME_RUN_MAX}}?${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=])`;
 
 // In JSON-escaped text a line break is written `\n`, so a credential at the start of a line has the
 // escape's letter right before it, and a start rule that wants no word character there would
@@ -218,8 +220,16 @@ const NOT_THE_STRINGS_CLOSING_QUOTE = String.raw`(?!(?:\\{0,${ESCAPE_RUN_MAX}}["
 const AUTH_SCHEME = String.raw`(?:Basic|Bearer|Token|Digest)${gapOf(1)}`;
 // A value that is the marker, quoted or behind an auth scheme (`"password": "[redacted]"`,
 // `Authorization: Bearer [redacted]`), is a note that quotes redacted text, so it stays as it is.
-// What goes on behind a marker is a tail (see `markerTails`), which the guards read.
-const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'])`;
+// What goes on behind a marker is a tail (see `markerTails`), which the guards read. A quoted marker
+// is the whole value only when no letter or digit goes on after its closing quote: read as one, a
+// tail glued to the quote (`"[redacted]"hunter2`) would be no value and no tail.
+// A letter or a digit of any script: not ASCII's punctuation, a blank, or the general, CJK and
+// full-width punctuation blocks (`。` ends a sentence).
+const LETTER_OR_DIGIT_CLASS = String.raw`[^\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F\s\u2000-\u206F\u3000-\u303F\uFF00-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]`;
+// What ends the text behind a quoted marker that a tail could be in: what ends an unquoted value,
+// except the brackets, which a tail may follow (`"[redacted]"]<tail>`).
+const AFTER_QUOTED_MARKER_END = String.raw`\s"'\\,;&}`;
+const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?![^${AFTER_QUOTED_MARKER_END}]*?${LETTER_OR_DIGIT_CLASS}))`;
 // An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
 // placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
 // `**Token:**`, `~~secret:~~`, `password = ...`). Any other symbol makes a value: a password may be

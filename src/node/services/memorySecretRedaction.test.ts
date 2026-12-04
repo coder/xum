@@ -1462,11 +1462,21 @@ describe("redactSecretLike", () => {
     it.each([
       ["a quoted marker", 'credential: "[redacted]"'],
       ["a quoted marker in JSON", '{"password": "[redacted]", "user": "alice"}'],
+      ["a quoted marker in compact JSON", '{"password":"[redacted]","user":"alice"}'],
+      ["a quoted marker and a full stop", 'credential: "[redacted]"\u3002'],
       ["a marker behind an auth scheme", "Authorization: Bearer [redacted]"],
     ])("leaves %s as it is, and the guards accept it", (_label, text) => {
       expect(redactSecretLike(text)).toBe(text);
       expect(containsSecretLike(text)).toBe(false);
       expect(addsSecretLike("", text)).toBe(false);
+    });
+
+    it.each([
+      ["right behind", 'password="[redacted]"SEKRIT'],
+      ["behind a bracket", 'password="[redacted]"]SEKRIT'],
+    ])("refuses a tail %s the closing quote of a quoted marker", (_label, text) => {
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
     });
 
     it("refuses a tail behind the marker of an auth scheme", () => {
