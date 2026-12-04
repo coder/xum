@@ -18,8 +18,7 @@ Lints, type checks and tests enforce most repo rules: run them and follow their 
 
 ## Public actions
 
+- **Before creating or updating any PR, commit, or public issue**, read the `pull-requests` skill (`.xum/skills/pull-requests/SKILL.md`) for the attribution footer, the readiness loop and review-scope rules.
 - Do not open a pull request unless the user explicitly asks; by default validate locally and commit.
-- PR, issue and commit titles start with 🤖 and a prefix (`fix|feat|perf|refactor|tests|ci|bench|docs`). Bodies end with ``_Generated with `xum` • Model: `<modelString>` • Thinking: `<thinkingLevel>` • Cost: `$<costs>`_`` filled from `$XUM_MODEL_STRING`, `$XUM_THINKING_LEVEL` and `$XUM_COSTS_USD`.
-- Reuse an open PR and keep its title and body describing the whole diff; never close or recreate it, enable auto-merge, or merge it yourself. After a push, wait for checks and review with `./scripts/wait_pr_ready.sh <pr_number>`.
 - Do not submit updates to the Terminal-Bench leaderboard repo; give the user the commands instead.
 - Agents must not add the `crap-debt` label or a `Crap-Debt:` trailer without the maintainer's explicit approval for that PR (agent PRs run as the maintainer's account).
