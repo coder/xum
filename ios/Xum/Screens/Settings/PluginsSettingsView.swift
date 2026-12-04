@@ -42,11 +42,7 @@ struct PluginsSettingsView: View {
 
     var body: some View {
         ServerSettingsPage(title: "Plugins", load: { await plugins.load(model.serverSettings) }) { s in
-            Section {
-                Text(introText).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-            }
+            Section {} footer: { SettingsFooter(introText) }
             PluginNoticeSections(plugins: plugins)
             Section {
                 if plugins.updateAllCount > 0 {
