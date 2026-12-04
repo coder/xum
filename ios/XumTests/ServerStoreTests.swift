@@ -145,6 +145,52 @@ struct ServerSaveTests {
         #expect(!reported.mayCarryCredentials)
     }
 
+    /// What a client for the server would send: its address and whether it carries the credential.
+    private func sent(_ store: ServerStore, _ id: String) throws -> (host: String?, credential: Bool) {
+        let rec = try #require(store.server(id))
+        let r = store.client(for: rec).request("projects/list", body: nil)
+        return (r.url?.host(), r.value(forHTTPHeaderField: "Authorization") != nil || r.value(forHTTPHeaderField: "Cookie") != nil)
+    }
+
+    @Test func removingTheHTTPSAddressDoesNotSendTheTokenOverUnallowedPlainHTTP() throws {
+        let store = makeStore()
+        let rec = try store.save(address: a, name: "a", version: nil, credential: .token("t"))
+        store.addReported([URL(string: "http://192.168.1.20:3000/")!], to: rec.id)
+        store.removeAddress(a.url, from: rec.id)
+        let out = try sent(store, rec.id)
+        #expect(out.host == "192.168.1.20")
+        #expect(!out.credential)
+    }
+
+    @Test func aBonjourMoveToUnallowedPlainHTTPKeepsCallsOnTheAllowedAddress() throws {
+        let store = makeStore()
+        let rec = try store.save(address: a, name: "mac", version: nil, credential: .githubSession("s"), bonjourName: "xum-mac")
+        store.noteNearby(name: "xum-mac", url: URL(string: "http://10.0.0.5:51877/")!)
+        let out = try sent(store, rec.id)
+        #expect(out.host == a.url.host())
+        #expect(out.credential)
+    }
+
+    @Test func signOutKeepsACredentialStoredWhileTheRevokeWasInFlight() async throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
+        let box = StoreBox()
+        let net = HTTPTransport { req in
+            let path = req.url?.path() ?? ""
+            let body = path.hasSuffix("listSessions") ? #"[{"id":"x","isCurrent":true}]"# : "{}"
+            // The user signs in again with a token while the revoke is on the wire.
+            if path.hasSuffix("revokeSession") { await MainActor.run { try? box.store?.setCredential(.token("new"), for: box.id) } }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = ServerStore(fileURL: file, secrets: MemorySecrets(), defaults: defaults, transport: net, routeClients: true)
+        let rec = try store.save(address: a, name: "a", version: nil, credential: .githubSession("old"))
+        box.store = store
+        box.id = rec.id
+        #expect(await store.signOut(rec.id))
+        #expect(store.credential(for: rec.id) == .token("new"))
+        #expect(store.status[rec.id]?.signInReason == nil)
+    }
+
     @Test func aBonjourMoveGoesFirst() throws {
         let store = makeStore()
         let old = ServerAddress(url: URL(string: "http://10.0.0.5:51234/")!, allowsPlainHTTP: true)
@@ -158,6 +204,12 @@ struct ServerSaveTests {
         #expect(first.allowsPlainHTTP)
         #expect(store.movedNearby[rec.id] == .init(oldPort: 51234, newPort: 51877))
     }
+}
+
+@MainActor
+final class StoreBox {
+    var store: ServerStore?
+    var id = ""
 }
 
 @MainActor
@@ -383,5 +435,15 @@ struct LoginErrorTextTests {
     ])
     func mapsTheServersWording(message: String, status: Int, expected: ServerLoginError) {
         #expect(ServerLoginError.from(status: status, message: message) == expected)
+    }
+}
+
+struct KeychainTests {
+    @Test func savingAgainReplacesTheSecret() {
+        let id = "test-\(UUID().uuidString)"
+        defer { Keychain.delete(id: id) }
+        #expect(Keychain.save(token: "old", for: id))
+        #expect(Keychain.save(token: "new", for: id))
+        #expect(Keychain.token(for: id) == "new")
     }
 }
