@@ -105,11 +105,11 @@ struct WorkspaceListTests {
     @Test func filtersMatchStreamingAndWaitingRowsOnly() {
         let w = ws("w")
         let streaming = ["w": activity(recency: 1, streaming: true)]
-        #expect(WorkspaceFilter.running.matches(w, activity: streaming, attention: [:]))
-        #expect(!WorkspaceFilter.running.matches(w, activity: [:], attention: [:]))
-        #expect(WorkspaceFilter.waitingOnYou.matches(w, activity: [:], attention: ["w": .question("?")]))
-        #expect(!WorkspaceFilter.waitingOnYou.matches(w, activity: [:], attention: ["w": .error("boom")]))
-        #expect(WorkspaceFilter.all.matches(w, activity: [:], attention: [:]))
+        #expect(WorkspaceFilter.running.matches(w, isActive: { streaming[$0]?.streaming == true }, attention: [:]))
+        #expect(!WorkspaceFilter.running.matches(w, isActive: { _ in false }, attention: [:]))
+        #expect(WorkspaceFilter.waitingOnYou.matches(w, isActive: { _ in false }, attention: ["w": .question("?")]))
+        #expect(!WorkspaceFilter.waitingOnYou.matches(w, isActive: { _ in false }, attention: ["w": .error("boom")]))
+        #expect(WorkspaceFilter.all.matches(w, isActive: { _ in false }, attention: [:]))
     }
 
     @Test func inboxSortsRowsIntoWaitingStoppedAndFinished() {

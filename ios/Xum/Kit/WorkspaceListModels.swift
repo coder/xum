@@ -35,10 +35,10 @@ enum WorkspaceFilter: CaseIterable, Hashable {
         }
     }
 
-    func matches(_ w: Workspace, activity: [String: WorkspaceActivity], attention: [String: Attention]) -> Bool {
+    func matches(_ w: Workspace, isActive: (String) -> Bool, attention: [String: Attention]) -> Bool {
         switch self {
         case .all: true
-        case .running: activity[w.id]?.streaming == true
+        case .running: isActive(w.id)
         case .waitingOnYou: attention[w.id]?.isWaiting == true
         }
     }

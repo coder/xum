@@ -214,7 +214,7 @@ struct WorkspacesView: View {
     private func filteredSections(_ list: WorkspaceListStore) -> [WorkspaceSection] {
         guard filter != .all else { return list.listSections }
         return list.listSections.compactMap { section in
-            let items = section.items.filter { filter.matches($0, activity: list.activity, attention: list.attention) }
+            let items = section.items.filter { filter.matches($0, isActive: list.isActive, attention: list.attention) }
             guard !items.isEmpty else { return nil }
             return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }
@@ -312,8 +312,7 @@ struct WorkspaceRow: View {
 
     private var mark: StatusAppearance {
         StatusAppearance.listMark(
-            // AgentListItem getVisualState: a workflow run or a working sub-agent keeps the row active.
-            streaming: activity?.streaming == true || activity?.activeWorkflowRunIds.isEmpty == false || delegated.activeCount > 0,
+            streaming: WorkspaceActivity.isRowActive(activity, delegated: delegated),
             attention: attention,
             done: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
             scratch: workspace.isScratch
