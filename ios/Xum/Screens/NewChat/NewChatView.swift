@@ -17,10 +17,11 @@ struct NewChatView: View {
     @State private var forkSourceId: String?
     @State private var message = ""
     @State private var agentId = ""
-    /// The user's pick; until then the sheet follows the current server's default, which can
-    /// change after the sheet opens (the server's catalog is still loading, or the server changed).
+    /// The user's picks; until then the sheet follows the Settings defaults of the agent and the
+    /// selected project (or Scratch), then the current server's default model, which can change
+    /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
-    @State private var thinking: ThinkingLevel = .medium
+    @State private var pickedThinking: ThinkingLevel?
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: Project?
@@ -74,7 +75,8 @@ struct NewChatView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             .safeAreaBar(edge: .bottom) {
                 Composer(
-                    text: $message, agent: $agentId, modelId: modelBinding, thinking: $thinking,
+                    text: $message, agent: $agentId, modelId: modelBinding,
+                    thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
                     ready: ready, onSend: { Task { await send() } }, onStop: {}
                 )
@@ -111,17 +113,12 @@ struct NewChatView: View {
                 let projects = self.projects
                 select(projects.first { $0.path == projectPath }?.path ?? projects.first?.path)
             }
-            // The Settings defaults of the agent, the project and the server.
-            let defaults = AgentDefaults.composerDefaults(model.serverConfig, agentId: agentId,
-                                                          projectPath: startFrom == .scratch ? nil : selectedPath, bases: [:])
-            pickedModel = defaults.model
-            thinking = defaults.thinking ?? model.defaultThinking
         }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
-            let defaults = AgentDefaults.agentDefaults(model.serverConfig, agentId: agentId, bases: [:])
-            if let m = defaults.model { pickedModel = m }
-            if let t = defaults.thinking { thinking = t }
+            let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: [:])
+            if c.model != nil || c.autoModel { pickedModel = nil }
+            if c.thinking != nil || c.autoThinking { pickedThinking = nil }
         }
         // Branches and availability belong to the server they came from.
         .onChange(of: model.servers.currentID) {
@@ -260,7 +257,23 @@ struct NewChatView: View {
     }
 
     private var modelId: String {
-        pickedModel.flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
+        (pickedModel ?? selection.model).flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
+    }
+
+    /// The scoped creation defaults (no saved bucket yet), resolved again for each agent, project
+    /// and Scratch scope; a pick ends Auto for its dimension.
+    private var selection: AgentDefaults.Selection {
+        var s = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: startFrom == .scratch ? nil : selectedPath,
+                                        bases: [:], saved: nil)
+        if pickedModel != nil { s.autoModel = false }
+        if pickedThinking != nil { s.autoThinking = false }
+        return s
+    }
+
+    private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
+
+    private var selectionOptions: [String: JSONValue] {
+        selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)
     }
 
     private var branchNames: [String]? {
@@ -356,14 +369,14 @@ struct NewChatView: View {
             switch startFrom {
             case .fork:
                 guard let source = forkSource else { return }
-                id = try await model.fork(source.id, message: message, model: modelId, agentId: agentId, thinking: thinking)
+                id = try await model.fork(source.id, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
             case .scratch:
-                id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking)
+                id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
             case .workspace:
                 guard let project = selectedProject, let runtime = choice.phoneRuntime else { return }
                 id = try await model.createWorkspace(projectPath: project.path, runtime: runtime,
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
-                                                     message: message, model: modelId, agentId: agentId, thinking: thinking)
+                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.

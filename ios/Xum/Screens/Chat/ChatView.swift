@@ -13,6 +13,7 @@ struct ChatView: View {
     /// The user's pick or the agent's saved model. The composer follows the current server's
     /// default until there is one the server offers: its catalog can still be loading.
     @State private var pickedModel: String?
+    @State private var selection = AgentDefaults.Selection()
     private var modelId: String {
         pickedModel.flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
     }
@@ -276,6 +277,7 @@ struct ChatView: View {
             agent = pick.agent
             pickedModel = pick.model
             thinking = pick.thinking
+            selection = pick.selection
             return
         }
         let sections = AgentDescriptor.menuSections(store?.agents)
@@ -286,23 +288,25 @@ struct ChatView: View {
 
     private func rememberPick() {
         settingsEdited = true
-        ComposerChoiceMemory.picks[workspaceId] = .init(agent: agent, model: pickedModel, thinking: thinking)
+        ComposerChoiceMemory.picks[workspaceId] = .init(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
     }
 
     /// The thinking level the server accepts for this model (ThinkingPolicy).
     private var effectiveThinking: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
 
     private func applySettings(for agentId: String) {
-        func setting(_ key: String) -> String? {
-            workspace?.raw["aiSettingsByAgent"]?[agentId]?[key]?.string
-        }
-        // Below the saved picks: the Settings defaults of the agent, the project and the server.
+        // The saved bucket, then the Settings defaults of the agent, the project and the server.
         let bases = Dictionary((store?.agents ?? []).compactMap { a in a.aiBase.map { (a.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        let defaults = AgentDefaults.composerDefaults(model.serverConfig, agentId: agentId,
-                                                      projectPath: workspace?.raw["projectPath"]?.string, bases: bases)
+        selection = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: workspace?.raw["projectPath"]?.string,
+                                            bases: bases, saved: workspace?.raw["aiSettingsByAgent"]?[agentId])
         agent = agentId
-        pickedModel = setting("model") ?? defaults.model
-        thinking = setting("thinkingLevel").flatMap(ThinkingLevel.init(rawValue:)) ?? defaults.thinking ?? model.defaultThinking
+        pickedModel = selection.model
+        thinking = selection.thinking ?? model.defaultThinking
+    }
+
+    /// The reasoning, speed and Auto send options under the composer's picks.
+    private var selectionOptions: [String: JSONValue] {
+        selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)
     }
 
     // MARK: - Layout
@@ -731,8 +735,9 @@ struct ChatView: View {
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
-                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; rememberPick() }),
-                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; rememberPick() }),
+                    // A concrete pick ends Auto for its dimension, as the web composer's pick does.
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick() }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
@@ -823,7 +828,7 @@ struct ChatView: View {
     /// The composer's send options (the web's getSendOptionsFromStorage), for sends that are not
     /// typed: question answers, Implement, resumes.
     private var sendOptions: [String: JSONValue] {
-        ["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(effectiveThinking.rawValue)]
+        selectionOptions.merging(["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(effectiveThinking.rawValue)]) { _, new in new }
     }
 
     /// A send needs the whole transcript (the desktop's transcript barrier: a send on partial
@@ -908,7 +913,7 @@ struct ChatView: View {
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
-            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch) }
+            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions) }
         case .clear(let soft)?:
             if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
                 store.report("This command cannot include staged files. Remove them or send a normal message.")
@@ -926,14 +931,14 @@ struct ChatView: View {
             let metadata = SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments)
             Task {
                 try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
-                                      thinking: effectiveThinking, dispatch: dispatch)
+                                      thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
             }
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
             Task {
                 try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent,
-                                      thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot)
+                                      thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
             }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)

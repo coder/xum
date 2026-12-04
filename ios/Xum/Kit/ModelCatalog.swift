@@ -44,6 +44,8 @@ enum ComposerChoiceMemory {
         var agent: String
         var model: String?
         var thinking: ThinkingLevel
+        /// The resolved reasoning, speed and Auto choices under the picks.
+        var selection = AgentDefaults.Selection()
     }
 
     static var picks: [String: Choice] = [:]

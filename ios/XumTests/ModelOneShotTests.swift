@@ -97,4 +97,44 @@ struct ModelOneShotTests {
         #expect(options["autoThinkingLevel"]?.bool == false)
         server.finishSend()
     }
+
+    /// The composer's reasoning, speed and Auto choices go with the send; a one-shot level still ends Auto thinking.
+    @Test func aSendCarriesTheComposerSelection() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let selection = AgentDefaults.Selection(reasoningMode: "pro", autoModel: true, autoThinking: true).sendOptions(autoRouting: true)
+        let o = try #require(oneShot("/+high hi"))
+        try await s.send("/+high hi", attachments: [], model: sonnet, agentId: "exec", thinking: .low, oneShot: o, selection: selection)
+        for _ in 0..<20 { await Task.yield() }
+        let options = try #require(server.bodies("workspace/sendMessage").first?["options"])
+        #expect(options["model"]?.string == sonnet)
+        #expect(options["reasoningMode"]?.string == "pro")
+        #expect(options["autoModelRouting"]?.bool == true)
+        #expect(options["autoThinkingLevel"]?.bool == false)
+        server.finishSend()
+    }
+}
+
+extension ModelOneShotTests {
+    /// applyCompactionOverrides: compaction resolves as the compact agent, so its Settings reasoning
+    /// (or the implicit Exec base's) outranks the chat's.
+    @Test func compactionTakesTheCompactAgentsReasoning() async throws {
+        let server = FakeServer()
+        server.answers["config/getConfig"] = ["agentAiDefaults": ["exec": ["reasoningMode": "pro"]]]
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let sonnet = self.sonnet
+        let done = Task {
+            await s.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
+                            options: ["model": .string(sonnet), "agentId": "exec", "thinkingLevel": "low", "reasoningMode": "standard"],
+                            dispatch: .toolEnd)
+        }
+        for _ in 0..<20 { await Task.yield() }
+        let options = try #require(server.bodies("workspace/sendMessage").first?["options"])
+        #expect(options["agentId"] == "compact")
+        #expect(options["reasoningMode"] == "pro")
+        server.finishSend()
+        await done.value
+    }
 }
