@@ -22,6 +22,8 @@ struct NewChatView: View {
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
+    /// The selected project's agents, for the bases a custom agent inherits defaults from.
+    @State private var agents: [AgentDescriptor]?
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: Project?
@@ -116,7 +118,7 @@ struct NewChatView: View {
         }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
-            let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: [:])
+            let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
             if c.model != nil || c.autoModel { pickedModel = nil }
             if c.thinking != nil || c.autoThinking { pickedThinking = nil }
         }
@@ -174,6 +176,16 @@ struct NewChatView: View {
         choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
+        Task { await loadAgents(path) }
+    }
+
+    private func loadAgents(_ path: String) async {
+        agents = nil
+        let server = model.servers.currentID
+        guard let client = model.servers.currentClient,
+              let list = await AgentChoices.load(client, discovery: ["projectPath": .string(path)]),
+              selectedPath == path, model.servers.currentID == server else { return }
+        agents = list
     }
 
     // MARK: Where it runs
@@ -264,7 +276,7 @@ struct NewChatView: View {
     /// and Scratch scope; a pick ends Auto for its dimension.
     private var selection: AgentDefaults.Selection {
         var s = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: startFrom == .scratch ? nil : selectedPath,
-                                        bases: [:], saved: nil)
+                                        bases: AgentDescriptor.bases(agents), saved: nil)
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
         return s
