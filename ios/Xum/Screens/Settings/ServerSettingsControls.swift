@@ -176,12 +176,3 @@ struct SettingNumberField: View {
         }
     }
 }
-
-enum SettingsNumbers {
-    /// The web's commit rule for limit inputs: any finite number is floored and clamped; empty
-    /// or non-numeric text gives nil (keep the saved value).
-    nonisolated static func clamped(_ text: String, _ range: ClosedRange<Int>) -> Int? {
-        guard let d = Double(text.trimmingCharacters(in: .whitespaces)), d.isFinite else { return nil }
-        return min(max(Int(d.rounded(.down)), range.lowerBound), range.upperBound)
-    }
-}

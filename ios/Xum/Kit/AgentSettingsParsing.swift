@@ -11,7 +11,7 @@ enum HeartbeatSettings {
     static func intervalCall(_ draft: String) -> SettingsCall {
         let ms: JSONValue
         if let d = Double(draft.trimmingCharacters(in: .whitespaces)), d.isFinite {
-            let minutes = min(max(Int(d.rounded()), minMinutes), maxMinutes)
+            let minutes = SettingsNumbers.clamp(d.rounded(), minMinutes...maxMinutes)
             ms = .number(Double(minutes * 60_000))
         } else {
             ms = .null

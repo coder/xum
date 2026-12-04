@@ -79,7 +79,7 @@ final class AppModel {
     }, callResult: { [weak self] procedure, body in
         guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
         return try await WorkspaceActions(client: client).callResult(procedure, body)
-    }, currentServerID: { [weak self] in self?.servers.currentID })
+    }, currentServerID: { [weak self] in self?.servers.currentID }, onProvidersLoaded: { [weak self] in self?.providersChanged($0) })
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 
@@ -144,23 +144,42 @@ final class AppModel {
         let serverDefault = config["defaultModel"]?.string
         // A switch while these calls ran started a newer load for the new server.
         guard servers.currentID == serverID else { return true }
+        loadedHiddenModels = ModelSettings.hiddenModels(config)
+        loadedServerDefault = serverDefault
+        applyCatalog(providers, serverDefault: serverDefault, adoptServerDefault: true)
+        return true
+    }
+
+    /// The server's `defaultModel` from the last catalog load.
+    private var loadedServerDefault: String?
+
+    /// Settings re-read `providers.getConfig` (after a provider or custom-model write): the
+    /// composer and agent pickers share that catalog, as the web's ProvidersConfigStore does.
+    /// Before the connect load has finished, that load (which retries) still owns the catalog.
+    func providersChanged(_ providers: JSONValue) {
+        guard modelsLoaded else { return }
+        let configDefault = serverSettings.loadedServerID == servers.currentID ? serverSettings.config?["defaultModel"]?.string : nil
+        // Keep the current default while this server still routes it.
+        applyCatalog(providers, serverDefault: configDefault ?? loadedServerDefault, adoptServerDefault: false)
+    }
+
+    private func applyCatalog(_ providers: JSONValue, serverDefault: String?, adoptServerDefault: Bool) {
         var models = ModelName.catalog(providers: providers)
         // The server's own default is valid by its routing even when this catalog misses it.
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
         serverModels = models
-        loadedHiddenModels = ModelSettings.hiddenModels(config)
         modelsLoaded = true
         // The web falls back to its built-in default too; the previous server's may not exist here.
         guard !models.isEmpty else {
             defaultModel = Self.initialDefaultModel
-            return true
+            return
         }
+        if models.contains(defaultModel), !adoptServerDefault { return }
         if let d = serverDefault, models.contains(d) {
             defaultModel = d
         } else if !models.contains(defaultModel) {
             defaultModel = models[0]
         }
-        return true
     }
 
     private var modelsTask: Task<Void, Never>?

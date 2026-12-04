@@ -122,7 +122,7 @@ enum ModelSettings {
     static func parseContextWindow(_ text: String) -> Result<Int?, EditError> {
         let t = text.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return .success(nil) }
-        guard let d = Double(t), d.isFinite, d == d.rounded(), d > 0, d <= Double(Int.max) else {
+        guard let d = Double(t), d.isFinite, d == d.rounded(), d > 0, d < Double(Int.max) else {
             return .failure(EditError("Context window must be a positive integer"))
         }
         return .success(Int(d))
