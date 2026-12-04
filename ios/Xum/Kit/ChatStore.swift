@@ -921,7 +921,11 @@ final class ChatStore {
                 if case .text(let pid, let prev)? = out.last { out[out.count - 1] = .text(id: pid, prev + t) }
                 else { out.append(.text(id: "\(messageId)-t\(i)", t)) }
             case "reasoning":
-                out.append(.reasoning(id: "\(messageId)-r\(i)", p["text"]?.string ?? ""))
+                // History stores one reasoning part per streamed delta; adjacent ones are one block,
+                // joined with no separator (web: mergeAdjacentParts in displayedMessageBuilder.ts).
+                let t = p["text"]?.string ?? ""
+                if case .reasoning(let pid, let prev)? = out.last { out[out.count - 1] = .reasoning(id: pid, prev + t) }
+                else { out.append(.reasoning(id: "\(messageId)-r\(i)", t)) }
             case "dynamic-tool":
                 let state = p["state"]?.string
                 let output = p["output"]

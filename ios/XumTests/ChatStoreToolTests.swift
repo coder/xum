@@ -19,6 +19,18 @@ struct ChatStoreToolTests {
         parts.compactMap { if case .tool(let t) = $0 { t } else { nil } }
     }
 
+    @Test func adjacentPersistedReasoningPartsJoinWithoutSeparators() {
+        let parts = ChatStore.parseParts([
+            ["type": "reasoning", "text": "I'm checking whether the"],
+            ["type": "reasoning", "text": " 13:28 archive still"],
+            ["type": "reasoning", "text": " matches"],
+            tool("a", state: "output-available", at: 1000, extra: ["output": ["success": true]]),
+            ["type": "reasoning", "text": "Next"],
+        ], messageId: "m")
+        let reasoning = parts.compactMap { if case .reasoning(_, let t) = $0 { t } else { nil } }
+        #expect(reasoning == ["I'm checking whether the 13:28 archive still matches", "Next"])
+    }
+
     @Test func redactedToolsAreFinished() {
         let t = tools(ChatStore.parseParts([
             tool("a", state: "output-redacted", at: 1000),
