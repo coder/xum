@@ -20,6 +20,8 @@ struct ChatView: View {
     /// The user picked an agent, model or thinking level here: the workspace's saved settings
     /// no longer replace the composer's.
     @State private var settingsEdited = false
+    /// A thinking pick made after the last typed send: a stream-start echo of an earlier send must not undo it.
+    @State private var thinkingPickedSinceSend = false
     /// The inspected call is looked up in the store on each render, so a call that is still
     /// running keeps its output and state current in the open inspector.
     @State private var selectedToolId: String?
@@ -206,7 +208,7 @@ struct ChatView: View {
             .task(id: workspace?.projectPath) { await store?.loadAgents(projectPath: workspace?.projectPath) }
             // The server's effective level (stream-start) updates the chip silently (docs/02 §11).
             .onChange(of: streamThinkingKey) {
-                guard let st = store?.streamThinking, st.model == nil || st.model == modelId, st.level != thinking else { return }
+                guard !thinkingPickedSinceSend, let st = store?.streamThinking, st.model == nil || st.model == modelId, st.level != thinking else { return }
                 thinking = st.level
                 if settingsEdited { rememberPick() }
             }
@@ -741,7 +743,7 @@ struct ChatView: View {
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     modelId: Binding(get: { modelId }, set: { pickedModel = $0; rememberPick() }),
-                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; rememberPick() }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; thinkingPickedSinceSend = true; rememberPick() }),
                     agents: store.agents,
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
@@ -912,6 +914,7 @@ struct ChatView: View {
         }
         guard modelReady(store) else { return }
         revisingPlan = false
+        thinkingPickedSinceSend = false
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
