@@ -294,7 +294,9 @@ enum SettingsPage: Hashable {
     case serverAppearance, terminal, behavior, heartbeat, instructions, memory
     case runtimes, sandbox, projectTrust, secrets, experiments, backup, plugins
 
-    @ViewBuilder var view: some View {
+    var view: some View { ServerScopedPage { content } }
+
+    @ViewBuilder private var content: some View {
         switch self {
         case .serverAppearance: ServerAppearanceSettingsView()
         case .terminal: TerminalEditorSettingsView()
@@ -317,4 +319,13 @@ enum SettingsPage: Hashable {
         case .notifications: NotificationSettingsView()
         }
     }
+}
+
+/// A page reads and writes the current server, so each server gets its own page: a switch drops
+/// the previous server's lists, errors and pending work and loads the new one.
+private struct ServerScopedPage<Content: View>: View {
+    @Environment(AppModel.self) private var model
+    @ViewBuilder let content: Content
+
+    var body: some View { content.id(model.servers.currentID) }
 }

@@ -131,7 +131,7 @@ struct RegularRootView: View {
 
     @ViewBuilder private var detail: some View {
         if model.tab == .settings, let page = model.settingsPage {
-            NavigationStack { page.view }.id(page)
+            NavigationStack { page.view }.id("\(page)|\(model.servers.currentID ?? "")")
         } else if model.tab == .workspaces, let id = model.signInNeededID {
             ServerSignInScreen(serverID: id)
         } else if let id = model.shownWorkspaceId {
