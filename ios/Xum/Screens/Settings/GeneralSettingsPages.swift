@@ -167,9 +167,7 @@ struct TerminalEditorSettingsView: View {
         }
     }
 
-    static func number(_ d: Double) -> String {
-        d == d.rounded() ? String(Int(d)) : String(d)
-    }
+    static func number(_ d: Double) -> String { SettingsNumbers.text(d) }
 
     private func setBadge(_ s: ServerSettingsStore, _ current: TerminalBadge, _ edit: (inout TerminalBadge) -> Void) async {
         var next = current

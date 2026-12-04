@@ -210,10 +210,10 @@ struct TaskSettings: Equatable {
 
     init(json: JSONValue?) {
         if let n = json?["maxParallelAgentTasks"]?.double, n.isFinite {
-            maxParallelAgentTasks = min(max(Int(n), Self.parallelRange.lowerBound), Self.parallelRange.upperBound)
+            maxParallelAgentTasks = SettingsNumbers.clamp(n.rounded(.towardZero), Self.parallelRange)
         }
         if let n = json?["maxTaskNestingDepth"]?.double, n.isFinite {
-            maxTaskNestingDepth = min(max(Int(n), Self.depthRange.lowerBound), Self.depthRange.upperBound)
+            maxTaskNestingDepth = SettingsNumbers.clamp(n.rounded(.towardZero), Self.depthRange)
         }
         planImplementReplaces = json?["proposePlanImplementReplacesChatHistory"]?.bool ?? false
     }
@@ -337,5 +337,24 @@ final class ServerSettingsStore {
         await send(SettingsCalls.toggle(toggle, enabled)) { c in
             c = c.mergePatched(with: [toggle.rawValue: .bool(enabled)])
         }
+    }
+}
+
+enum SettingsNumbers {
+    /// The web's commit rule for limit inputs: any finite number is floored and clamped; empty
+    /// or non-numeric text gives nil (keep the saved value).
+    nonisolated static func clamped(_ text: String, _ range: ClosedRange<Int>) -> Int? {
+        guard let d = Double(text.trimmingCharacters(in: .whitespaces)), d.isFinite else { return nil }
+        return clamp(d.rounded(.down), range)
+    }
+
+    /// Clamps in Double space: `Int(_:)` traps on a finite value outside Int's range.
+    nonisolated static func clamp(_ d: Double, _ range: ClosedRange<Int>) -> Int {
+        Int(min(max(d, Double(range.lowerBound)), Double(range.upperBound)))
+    }
+
+    /// An integral value as an integer, else as typed (a huge one keeps Double's form).
+    nonisolated static func text(_ d: Double) -> String {
+        d == d.rounded() && abs(d) < 1e15 ? String(Int(d)) : String(d)
     }
 }

@@ -16,7 +16,7 @@ struct HeartbeatSettingsView: View {
                 SettingTextField(title: "Default heartbeat interval",
                                  detail: "Minutes between heartbeats for workspaces without their own interval.",
                                  placeholder: String(HeartbeatSettings.defaultMinutes),
-                                 value: ms.map { String(Int($0 / 60_000)) } ?? String(HeartbeatSettings.defaultMinutes),
+                                 value: ms.map { SettingsNumbers.text(($0 / 60_000).rounded(.towardZero)) } ?? String(HeartbeatSettings.defaultMinutes),
                                  keyboard: .numberPad) { draft in
                     await s.send(HeartbeatSettings.intervalCall(draft))
                 }
