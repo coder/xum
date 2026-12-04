@@ -296,13 +296,13 @@ struct ChatView: View {
         func setting(_ key: String) -> String? {
             workspace?.raw["aiSettingsByAgent"]?[agentId]?[key]?.string
         }
+        // Below the saved picks: the Settings defaults of the agent, the project and the server.
+        let bases = Dictionary((store?.agents ?? []).compactMap { a in a.aiBase.map { (a.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        let defaults = AgentDefaults.composerDefaults(model.serverConfig, agentId: agentId,
+                                                      projectPath: workspace?.raw["projectPath"]?.string, bases: bases)
         agent = agentId
-        pickedModel = setting("model")
-        if let s = setting("thinkingLevel"), let level = ThinkingLevel(rawValue: s) {
-            thinking = level
-        } else {
-            thinking = model.defaultThinking
-        }
+        pickedModel = setting("model") ?? defaults.model
+        thinking = setting("thinkingLevel").flatMap(ThinkingLevel.init(rawValue:)) ?? defaults.thinking ?? model.defaultThinking
     }
 
     // MARK: - Layout

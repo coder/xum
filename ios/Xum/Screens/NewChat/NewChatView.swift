@@ -107,11 +107,21 @@ struct NewChatView: View {
         .presentationDetents([.large])
         .onAppear {
             if agentId.isEmpty { agentId = model.defaultAgent }
-            thinking = model.defaultThinking
             if selectedPath == nil {
                 let projects = self.projects
                 select(projects.first { $0.path == projectPath }?.path ?? projects.first?.path)
             }
+            // The Settings defaults of the agent, the project and the server.
+            let defaults = AgentDefaults.composerDefaults(model.serverConfig, agentId: agentId,
+                                                          projectPath: startFrom == .scratch ? nil : selectedPath, bases: [:])
+            pickedModel = defaults.model
+            thinking = defaults.thinking ?? model.defaultThinking
+        }
+        // As the web composer's agent switch: the agent's own defaults replace the picks they set.
+        .onChange(of: agentId) {
+            let defaults = AgentDefaults.agentDefaults(model.serverConfig, agentId: agentId, bases: [:])
+            if let m = defaults.model { pickedModel = m }
+            if let t = defaults.thinking { thinking = t }
         }
         // Branches and availability belong to the server they came from.
         .onChange(of: model.servers.currentID) {
