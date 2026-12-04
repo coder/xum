@@ -56,10 +56,28 @@ struct ServerMigrationTests {
         _ = makeStore(json: v1File, file: file)
         let written = try #require(JSONValue.parse(try Data(contentsOf: file)))
         #expect(written[0]?["addresses"]?[0]?["url"]?.string == "http://192.168.1.20:3000/")
-        #expect(written[0]?["baseURL"] == nil)
         let reloaded = makeStore(file: file)
         #expect(reloaded.server("s1")?.addresses.count == 1)
         #expect(reloaded.server("s1")?.decodedFromV1 == false)
+    }
+
+    /// The record of the build before v2 (origin/main), decoded the way that build does.
+    private struct PreviousBuildRecord: Codable {
+        var id: String
+        var name: String
+        var baseURL: URL
+        var tokenLast4: String
+        var addedAt: Date
+        var lastVersion: String?
+    }
+
+    @Test func thePreviousBuildStillReadsTheFile() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        let store = makeStore(json: v1File, file: file)
+        try store.save(address: ServerAddress(url: URL(string: "https://new.example.com/")!), name: "new", version: nil, credential: .githubSession("s"))
+        let old = try JSONDecoder().decode([PreviousBuildRecord].self, from: Data(contentsOf: file))
+        #expect(old.map(\.baseURL.absoluteString) == ["http://192.168.1.20:3000/", "https://ci.example.com/", "https://new.example.com/"])
+        #expect(old.map(\.tokenLast4) == ["oken", "", ""])
     }
 
     @Test func noMissingNameEverLoadsEmpty() throws {
@@ -505,5 +523,17 @@ struct AddressCheckerTests {
         #expect(!checker.canContinue)
         checker.allowPlainHTTP = true
         #expect(checker.canContinue)
+    }
+
+    @Test func plainHTTPConsentDoesNotCarryOverToAnotherAddress() async throws {
+        let a = xumServer("http://192.168.1.20:3000/", token: "t")
+        let b = xumServer("http://192.168.1.30:3000/", token: "t")
+        let checker = AddressChecker(text: "http://192.168.1.20:3000/", transport: fakeNet { a($0) ?? b($0) })
+        for _ in 0..<100 where checker.found == nil { try await Task.sleep(for: .milliseconds(20)) }
+        checker.allowPlainHTTP = true
+        checker.text = "http://192.168.1.30:3000/"
+        #expect(!checker.allowPlainHTTP)
+        for _ in 0..<100 where checker.found?.url.host() != "192.168.1.30" { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!checker.canContinue)
     }
 }

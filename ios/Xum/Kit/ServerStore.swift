@@ -43,7 +43,7 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, addresses, credentialKind, credentialHint, sessionCreatedAt, bonjourName, addedAt, lastVersion, lastConnectedAt
-        // v1 (`baseURL`, `tokenLast4`), read for one release after the migration wrote v2.
+        // v1 (`baseURL`, `tokenLast4`): read from a v1 file, and written for the previous build.
         case baseURL, tokenLast4
     }
 
@@ -88,6 +88,10 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
         try c.encode(addedAt, forKey: .addedAt)
         try c.encodeIfPresent(lastVersion, forKey: .lastVersion)
         try c.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
+        // The build before v2 requires these to decode the file at all: written so a rollback
+        // keeps the saved servers.
+        try c.encode(baseURL, forKey: .baseURL)
+        try c.encode(credentialHint ?? "", forKey: .tokenLast4)
     }
 
     static func == (a: ServerRecord, b: ServerRecord) -> Bool {
