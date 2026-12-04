@@ -257,12 +257,13 @@ const SECRET_KEY_VALUE_PATTERN = new RegExp(
 // use it. The guards count what it takes out, so they refuse at least what main's guard refuses:
 // each rule above that leaves a value out (a key's own quote, Markdown, a string's close) let a
 // credential through in some shape that main refused, and new shapes kept turning up. A value that
-// is only the marker (`"[redacted]"`, `Bearer [redacted`) holds none, so it does not count, unless
-// text that is no MARKER_FOLLOW is glued behind it.
+// is only the marker counts too (`"[redacted]"`, `Bearer [redacted`): any end rule for it left a
+// shell word glued to its quote readable (`"[redacted]",<value>`).
 // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, on PR 8228. The cost is main's: a
 // note that leaves a value out behind its key's own quote (`Set "API_KEY=" before deploy.`) or
 // behind Markdown (`**Token:** rotate monthly.`) is refused, and so is an edit below such a quote,
-// whose read runs to the next quote in the text.
+// whose read runs to the next quote in the text, and so is a note that quotes a marker after a key
+// (`"password": "[redacted]"`, `Authorization: Bearer [redacted]`). Redaction keeps all of them.
 const MAIN_KEY_VALUE_PATTERN = new RegExp(
   String.raw`(${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)})` +
     String.raw`(?![=]|\[redacted\])(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME})?[^${UNQUOTED_VALUE_END}]+)`,
@@ -275,17 +276,6 @@ const MAIN_BEARER_PATTERN = new RegExp(
 );
 // Main's reads that the guards count: each value is what follows the match's first group.
 const MAIN_READS = [MAIN_KEY_VALUE_PATTERN, MAIN_BEARER_PATTERN];
-const MAIN_MARKER_VALUE = new RegExp(
-  String.raw`^(?:${AUTH_SCHEME})?(?:\\*["'])?\[redacted\]?(?:\\*["'])?$`,
-  "i"
-);
-const MARKER_FOLLOWS = new RegExp(MARKER_FOLLOW, "y");
-
-/** True when main's read `match` took out only a marker, and nothing is glued behind it. */
-function isMainMarkerRead(match: RegExpExecArray, value: string): boolean {
-  MARKER_FOLLOWS.lastIndex = match.index + match[0].length;
-  return MAIN_MARKER_VALUE.test(value) && MARKER_FOLLOWS.test(match.input);
-}
 
 // A session cookie is a bearer credential that has no keyword and no token shape of its own, so the
 // header is the only thing that marks it. The value of a `Cookie` / `Set-Cookie` header goes, and
@@ -842,9 +832,9 @@ function runRedactionPasses(
   if (readsMain) {
     for (const pattern of MAIN_READS) {
       for (const match of redacted.matchAll(pattern)) {
-        // mutation-equivalent: only the key read has a group; the `Bearer` read's value is all of it
+        // Only the key read has a group; the `Bearer` read's value is all of its match.
         const value = match[0].slice(match[1]?.length ?? 0);
-        if (!isMainMarkerRead(match, value)) onRemoved(value, "main");
+        onRemoved(value, "main");
       }
     }
   }

@@ -378,6 +378,8 @@ describe("redactSecretLike", () => {
     it.each([
       ["symbols glued to a quoted marker", 'password="[redacted]"@%^+'],
       ["symbols glued behind a scheme's marker", "Authorization: Bearer [redacted]@%^+"],
+      // A comma continues a shell word: Bash assigns `[redacted],hunter2`.
+      ["a word after a comma behind a quoted marker", 'password="[redacted]",hunter2'],
     ])("refuses %s, a value behind the marker", (_label, text) => {
       expect(containsSecretLike(text)).toBe(true);
       expect(addsSecretLike("", text)).toBe(true);
@@ -388,10 +390,9 @@ describe("redactSecretLike", () => {
     });
 
     it.each([
-      ["a quoted marker", '{"password": "[redacted]"}'],
-      ["a quoted marker that ends a sentence", 'credential: "[redacted]".'],
-      ["a marker behind an auth scheme", "Authorization: Bearer [redacted]"],
-      ["a quoted marker, escaped once", JSON.stringify('{"password": "[redacted]"}')],
+      ["a marker after a key", "password=[redacted]"],
+      ["a marker after a key, escaped once", JSON.stringify("API_KEY: [redacted]")],
+      ["a cookie header's marker", "Cookie: [redacted]"],
     ])("accepts %s, which holds no value", (_label, text) => {
       expect(containsSecretLike(text)).toBe(false);
       expect(addsSecretLike("", text)).toBe(false);
@@ -1525,16 +1526,18 @@ describe("redactSecretLike", () => {
   // text that main redacts stably unstable. SEKRIT stands for a credential.
   describe("a value that goes on after a marker", () => {
     // A note that quotes redacted text writes the marker as the value, quoted or behind a scheme.
+    // Redaction keeps it; main's key read takes it as a value, so the guards refuse it as main's do.
     it.each([
       ["a quoted marker", 'credential: "[redacted]"'],
       ["a quoted marker in JSON", '{"password": "[redacted]", "user": "alice"}'],
       ["a quoted marker in compact JSON", '{"password":"[redacted]","user":"alice"}'],
       ["a quoted marker and a full stop", 'credential: "[redacted]"\u3002'],
       ["a marker behind an auth scheme", "Authorization: Bearer [redacted]"],
-    ])("leaves %s as it is, and the guards accept it", (_label, text) => {
+    ])("leaves %s as it is, and the guards refuse it", (_label, text) => {
       expect(redactSecretLike(text)).toBe(text);
-      expect(containsSecretLike(text)).toBe(false);
-      expect(addsSecretLike("", text)).toBe(false);
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+      expect(addsSecretLike(text, text)).toBe(false);
     });
 
     it.each([
