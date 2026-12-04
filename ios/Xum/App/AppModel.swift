@@ -217,7 +217,10 @@ final class AppModel {
     }
 
     /// The GitHub flow for this server, reused when the code screen is rebuilt.
-    func gitHubFlow(for url: URL) -> GitHubSignIn {
+    func gitHubFlow(for target: SignInTarget) -> GitHubSignIn? {
+        // The reply carries the new session: the same plain-HTTP consent as sending a token.
+        guard target.address.mayCarryCredentials else { return nil }
+        let url = target.url
         if let flow = gitHubSignIn, flow.serverURL == url { return flow }
         gitHubSignIn?.cancel()
         let flow = GitHubSignIn(client: ServerLoginClient(baseURL: url))
@@ -227,8 +230,10 @@ final class AppModel {
 
     func signInTarget(_ id: String) -> SignInTarget? {
         guard let s = servers.server(id) else { return nil }
-        let url = servers.url(for: s)
-        return SignInTarget(name: s.name, address: s.address(url) ?? s.addresses[0], version: s.lastVersion, serverID: id,
+        let inUse = s.address(servers.url(for: s)) ?? s.addresses[0]
+        // A sign-in sends or receives a credential: prefer an address that may carry it.
+        let address = inUse.mayCarryCredentials ? inUse : s.addresses.first(where: \.mayCarryCredentials) ?? inUse
+        return SignInTarget(name: s.name, address: address, version: s.lastVersion, serverID: id,
                             bonjourName: s.bonjourName, offersGitHub: servers.offersGitHub[id],
                             reason: servers.status[id]?.signInReason, credentialKind: s.credentialKind)
     }

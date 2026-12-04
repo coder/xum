@@ -179,7 +179,7 @@ struct ServerDetailView: View {
                         Button("Replace") { model.push(.token(target), in: stack) }.buttonStyle(.borderless)
                     }
                 }
-                if offersGitHub || model.servers.offersGitHub[serverID] == true, let target {
+                if offersGitHub || model.servers.offersGitHub[serverID] == true, let target, target.address.mayCarryCredentials {
                     Button { model.push(.github(target), in: stack) } label: { Label("Switch to GitHub", systemImage: "person.badge.key") }
                 }
             case .none:
