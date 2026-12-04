@@ -600,21 +600,23 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>memory (11)</summary>
+<summary>memory (13)</summary>
 
-| Env var                      | JSON path     | Type   | Description                                                               |
-| ---------------------------- | ------------- | ------ | ------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_COMMAND`     | `command`     | enum   | The memory operation to perform.                                          |
-| `XUM_TOOL_INPUT_FILE_TEXT`   | `file_text`   | string | create: full file contents                                                |
-| `XUM_TOOL_INPUT_INSERT_LINE` | `insert_line` | number | insert: line to insert after (0 = top)                                    |
-| `XUM_TOOL_INPUT_INSERT_TEXT` | `insert_text` | string | insert: text to insert                                                    |
-| `XUM_TOOL_INPUT_LIMIT`       | `limit`       | number | view on a file: number of lines                                           |
-| `XUM_TOOL_INPUT_NEW_PATH`    | `new_path`    | string | rename: new path in the same scope                                        |
-| `XUM_TOOL_INPUT_NEW_STR`     | `new_str`     | string | str_replace: replacement text                                             |
-| `XUM_TOOL_INPUT_OFFSET`      | `offset`      | number | view on a file: 1-based start line                                        |
-| `XUM_TOOL_INPUT_OLD_PATH`    | `old_path`    | string | rename: current path                                                      |
-| `XUM_TOOL_INPUT_OLD_STR`     | `old_str`     | string | str_replace: exact text to replace; must be unique in the file            |
-| `XUM_TOOL_INPUT_PATH`        | `path`        | string | Virtual path, e.g. /memories/global/notes.md; every command except rename |
+| Env var                          | JSON path          | Type   | Description                                                                                                                                                                                                                                                                    |
+| -------------------------------- | ------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `XUM_TOOL_INPUT_COMMAND`         | `command`          | enum   | The memory operation to perform.                                                                                                                                                                                                                                               |
+| `XUM_TOOL_INPUT_FILE_TEXT`       | `file_text`        | string | create: full file contents                                                                                                                                                                                                                                                     |
+| `XUM_TOOL_INPUT_INSERT_LINE`     | `insert_line`      | number | insert: line to insert after (0 = top)                                                                                                                                                                                                                                         |
+| `XUM_TOOL_INPUT_INSERT_TEXT`     | `insert_text`      | string | insert: text to insert                                                                                                                                                                                                                                                         |
+| `XUM_TOOL_INPUT_LIMIT`           | `limit`            | number | view on a file: number of lines                                                                                                                                                                                                                                                |
+| `XUM_TOOL_INPUT_NEW_PATH`        | `new_path`         | string | rename: new path in the same scope                                                                                                                                                                                                                                             |
+| `XUM_TOOL_INPUT_NEW_STR`         | `new_str`          | string | str_replace: replacement text                                                                                                                                                                                                                                                  |
+| `XUM_TOOL_INPUT_OFFSET`          | `offset`           | number | view on a file: 1-based start line                                                                                                                                                                                                                                             |
+| `XUM_TOOL_INPUT_OLD_PATH`        | `old_path`         | string | rename: current path                                                                                                                                                                                                                                                           |
+| `XUM_TOOL_INPUT_OLD_STR`         | `old_str`          | string | str_replace: exact text to replace; must be unique in the file                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_PATH`            | `path`             | string | Virtual path, e.g. /memories/global/notes.md; every command except rename                                                                                                                                                                                                      |
+| `XUM_TOOL_INPUT_SOURCES_<INDEX>` | `sources[<INDEX>]` | string | create, str_replace, insert: transcript rows the fact came from, as self:&lt;n&gt; (this chat's [id: n] marker) or &lt;workspace_id&gt;:&lt;item_id&gt; (a session_history scope "project" row); added to the file's frontmatter sources: line                                 |
+| `XUM_TOOL_INPUT_SOURCES_COUNT`   | `sources.length`   | number | Number of elements in sources (create, str_replace, insert: transcript rows the fact came from, as self:&lt;n&gt; (this chat's [id: n] marker) or &lt;workspace_id&gt;:&lt;item_id&gt; (a session_history scope "project" row); added to the file's frontmatter sources: line) |
 
 </details>
 

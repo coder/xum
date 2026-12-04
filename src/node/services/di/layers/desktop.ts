@@ -691,6 +691,8 @@ export const DesktopWiringLive: Layer.Layer<
     turnRequestBuilderBindings.analyticsService = analyticsService;
     const historyIndexService = yield* HistoryIndex;
     turnRequestBuilderBindings.historyIndexService = historyIndexService;
+    // The dream reads the transcripts that memory cites; the index is built after the dream service.
+    memoryConsolidationService.setHistoryIndex(historyIndexService);
     const bashAiProxy = yield* BashAiProxy;
     turnRequestBuilderBindings.bashAiProxy = bashAiProxy;
 

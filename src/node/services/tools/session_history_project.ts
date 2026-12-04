@@ -437,7 +437,8 @@ const RUNNERS: Record<
 > = { list_sessions: listSessions, search, read };
 
 export async function runProjectHistory(
-  config: ToolConfiguration,
+  // Only the index and the caller's id: the dream's history tool calls this without a tool build.
+  config: Pick<ToolConfiguration, "historyIndexService" | "workspaceId">,
   args: SessionHistoryArgs
 ): Promise<SessionHistoryResult> {
   if (!isProjectAction(args.action)) return fail("scope_unsupported");

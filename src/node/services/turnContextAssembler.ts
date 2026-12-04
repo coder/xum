@@ -1381,6 +1381,8 @@ function buildMemoryGuidanceSection(writable = true): string {
     "- When prior context could affect your answer or next action, skim the memory index (in the memory tool description) and `view` relevant files not already in context.",
     "- Record durable lessons when you learn them: user corrections and confirmed judgment calls, hard-won debugging insights, environment quirks, facts not discoverable from the code. Skip one-off task details, anything obvious from the code or instruction files, and secrets.",
     "- Update or delete memories that prove wrong or stale, extend an existing file rather than add a near-duplicate, and give new files a one-line frontmatter `description:`.",
+    // Static text (the system prompt is cached): it names the forms, never a concrete row id.
+    '- When a fact comes from a transcript, pass `sources` with the rows it came from (`self:<n>` for an `[id: n]` marker of this chat, `<workspace_id>:<item_id>` for a session_history scope "project" row), so later memory passes can check it against them.',
     "- Explicit requests to remember something follow <memory>.",
     "</memory-tool-guidance>",
   ].join("\n");
