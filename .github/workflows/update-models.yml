@@ -79,8 +79,7 @@ jobs:
           git config user.email "264182336+mux-bot[bot]@users.noreply.github.com"
           git checkout -B bot/update-models
           git add src/common/utils/tokens/models.json
-          # Attribution footer per .xum/skills/pull-requests: automation
-          # commits use the workflow marker instead of model/thinking/cost.
+          # Automation commits use a workflow attribution footer instead of model/thinking/cost.
           footer="---
 
           _Automated by the \`update-models\` workflow (GitHub Actions)._
