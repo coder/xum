@@ -165,7 +165,7 @@ final class ComposerDraft {
             text = remote
         } else if first {
             // Text set before the draft loaded goes after the stored draft, once.
-            text = remote.components(separatedBy: "\n\n").contains(text) ? remote : Self.join(remote, text)
+            text = Self.holdsBlocks(remote, text) ? remote : Self.holdsBlocks(text, remote) ? text : Self.join(remote, text)
             scheduleWrite()
         }
         if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
@@ -322,6 +322,13 @@ final class ComposerDraft {
         while let nl = s.firstIndex(where: \.isNewline), s[..<nl].allSatisfy(\.isWhitespace) { s = s[s.index(after: nl)...] }
         while let last = s.last, last.isWhitespace { s = s.dropLast() }
         return String(s)
+    }
+
+    /// Whether `text` holds every paragraph of `part`, in order and next to each other.
+    static func holdsBlocks(_ text: String, _ part: String) -> Bool {
+        let hay = text.components(separatedBy: "\n\n"), needle = part.components(separatedBy: "\n\n")
+        guard !part.isEmpty, needle.count <= hay.count else { return false }
+        return (0...(hay.count - needle.count)).contains { Array(hay[$0..<$0 + needle.count]) == needle }
     }
 
     static func join(_ a: String, _ b: String) -> String {
