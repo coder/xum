@@ -3,11 +3,13 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 // The verify-xum skill's Markdown: every feature file (features/*.md) has the shape agents read a
-// recipe in, the index links every feature file, relative links and anchors resolve, and code is
+// recipe in, the index links every feature file, relative links and anchors resolve (also the
+// dev-server and dev-desktop sandbox skills', which point into this skill), and code is
 // cited by file and symbol, because line numbers drift (two did, by 5 lines). Replaces the
 // "Feature entry contract" prose that features/README.md had.
 const SKILL_DIR = path.resolve(import.meta.dir, "../.xum/skills/verify-xum");
 const FEATURES_DIR = path.join(SKILL_DIR, "features");
+const POINTING_SKILLS = ["dev-server-sandbox", "dev-desktop-sandbox"];
 const RECIPE_SECTIONS = [
   "Sub-features",
   "How to get to it (user POV)",
@@ -100,8 +102,10 @@ describe("verify-xum feature map", () => {
     expect(linked).toEqual(featureFiles());
   });
 
-  test("every relative link of the skill names a file that exists, and a heading in it", () => {
-    const broken = skillDocs().flatMap((doc) => {
+  // The sandbox skills point into this skill's Threat model instead of repeating it.
+  test("every relative link of the skill, and of the sandbox skills, names a file and a heading in it", () => {
+    const docs = [...skillDocs(), ...POINTING_SKILLS.map((skill) => `../${skill}/SKILL.md`)];
+    const broken = docs.flatMap((doc) => {
       const text = readFileSync(path.join(SKILL_DIR, doc), "utf8");
       return [...text.matchAll(/\]\(([^)\s]+)\)/g)]
         .map((match) => match[1])
