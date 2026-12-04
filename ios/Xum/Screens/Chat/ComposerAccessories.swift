@@ -1,3 +1,4 @@
+import CryptoKit
 import ImageIO
 import SwiftUI
 import UIKit
@@ -107,9 +108,11 @@ enum DataImageCache {
     private static let cache = NSCache<NSString, UIImage>()
 
     static func image(_ part: FilePart, maxPixel: Int) async -> UIImage? {
-        let key = "\(part.url.count)|\(part.url.suffix(64))|\(maxPixel)" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
         let url = part.url
+        // The whole content's digest: a key from the length and the tail let two images share
+        // pixels. Hashed off the main thread, once per load (a view's task), not per render.
+        let key = "\(await Task.detached(priority: .userInitiated) { digest(url) }.value)|\(maxPixel)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
         let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let data = FilePart(url: url, mediaType: "", filename: nil).data ?? Self.percentDecoded(url),
                   let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -120,6 +123,11 @@ enum DataImageCache {
         }.value
         if let image { cache.setObject(image, forKey: key) }
         return image
+    }
+
+    /// SHA-256 of a data URL, as hex.
+    nonisolated static func digest(_ url: String) -> String {
+        SHA256.hash(data: Data(url.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     /// A non-base64 `data:` URL (the web's SVG attachments).
@@ -147,7 +155,7 @@ struct ImageThumbnail: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
-        .task(id: part.url.count) { image = await DataImageCache.image(part, maxPixel: Int(size * scale * 2)) }
+        .task(id: part.url) { image = await DataImageCache.image(part, maxPixel: Int(size * scale * 2)) }
         .accessibilityLabel(part.filename ?? "Image")
     }
 }
@@ -157,7 +165,7 @@ struct ImageThumbnailRow: View {
     let parts: [FilePart]
     var size: CGFloat = 96
 
-    @State private var viewing: FilePart?
+    @State private var viewing: IdentifiedPart?
 
     var body: some View {
         // A scroll view takes all the width it is offered, so a row that fits is shown at its
@@ -166,7 +174,7 @@ struct ImageThumbnailRow: View {
             thumbnails
             ScrollView(.horizontal, showsIndicators: false) { thumbnails }
         }
-        .fullScreenCover(item: Binding(get: { viewing.map(IdentifiedPart.init) }, set: { viewing = $0?.part })) { p in
+        .fullScreenCover(item: $viewing) { p in
             ImageViewer(part: p.part) { viewing = nil }
         }
     }
@@ -174,7 +182,7 @@ struct ImageThumbnailRow: View {
     private var thumbnails: some View {
         HStack(spacing: 8) {
             ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
-                Button { viewing = p } label: { ImageThumbnail(part: p, size: size) }
+                Button { viewing = IdentifiedPart(part: p) } label: { ImageThumbnail(part: p, size: size) }
                     .buttonStyle(.plain)
                     .accessibilityHint("Opens the image full screen")
             }
@@ -183,7 +191,11 @@ struct ImageThumbnailRow: View {
 
     private struct IdentifiedPart: Identifiable {
         let part: FilePart
-        var id: String { "\(part.url.count)|\(part.url.suffix(64))" }
+        let id: String
+        init(part: FilePart) {
+            self.part = part
+            id = DataImageCache.digest(part.url)
+        }
     }
 }
 
