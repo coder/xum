@@ -185,21 +185,7 @@ struct APIClient: Sendable {
                         throw APIError.unauthorized
                     }
                     guard (200..<300).contains(code) else { throw APIError.http(code, "") }
-                    var dataLines: [String] = []
-                    for try await line in bytes.lines {
-                        if line.hasPrefix("data:") {
-                            dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
-                            // URLSession's `lines` drops the blank separator line, so dispatch each
-                            // complete JSON payload as soon as it parses.
-                            let joined = dataLines.joined(separator: "\n")
-                            if let v = JSONValue.parse(Data(joined.utf8)) {
-                                continuation.yield(v)
-                                dataLines.removeAll()
-                            }
-                        } else if line.isEmpty, !dataLines.isEmpty {
-                            dataLines.removeAll()
-                        }
-                    }
+                    try await Self.readEvents(bytes) { continuation.yield($0) }
                     // A stream the server closed can mean it went away.
                     if !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
@@ -209,6 +195,14 @@ struct APIClient: Sendable {
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Yields each SSE event's JSON payload from a response body.
+    nonisolated static func readEvents<Bytes: AsyncSequence>(_ bytes: Bytes, _ yield: (JSONValue) -> Void) async throws where Bytes.Element == UInt8 {
+        var decoder = SSEDecoder()
+        for try await byte in bytes {
+            if let v = decoder.feed(byte) { yield(v) }
         }
     }
 
