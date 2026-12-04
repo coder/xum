@@ -71,7 +71,7 @@ enum AppTab: Hashable { case workspaces, inbox, settings, search }
 /// App-wide state: saved servers, the live store of the current server, and navigation.
 @Observable
 final class AppModel {
-    let servers = ServerStore()
+    let servers: ServerStore
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 
@@ -284,7 +284,7 @@ final class AppModel {
     private func probeChanged(_ id: String, before: ServerStatus?, activeChanged: Bool) {
         guard id == servers.currentID else { return }
         let now = servers.status[id]
-        if activeChanged, before != nil {
+        if activeChanged, before != nil, servers.current.map(servers.url(for:)) != list?.client.baseURL {
             connectCurrent()
         } else if now?.isConnected == true, before?.isConnected != true, before != nil {
             Task { await list?.refresh() }
@@ -295,7 +295,8 @@ final class AppModel {
         }
     }
 
-    init() {
+    init(servers: ServerStore = ServerStore()) {
+        self.servers = servers
         #if DEBUG
         UATLaunch.apply(to: servers)
         #endif

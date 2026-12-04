@@ -206,6 +206,15 @@ struct ServerSaveTests {
     }
 }
 
+nonisolated final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+    var value: Bool {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
 @MainActor
 final class StoreBox {
     var store: ServerStore?
@@ -297,6 +306,33 @@ struct ServerProbeTests {
         #expect(plain.host() == "192.168.1.20")
         store.allowPlainHTTP(plain, for: rec.id)
         guard case .connected? = await probe(store, rec.id) else { Issue.record("not connected"); return }
+    }
+
+    @Test func aCancelledProbeLeavesTheStatusAsItWas() async throws {
+        let hang = LockedFlag()
+        let answer = xumServer("https://a.example.com/", token: "t")
+        let net = HTTPTransport { req in
+            // Waits until cancelled, as URLSession does for a request in flight.
+            if hang.value { try await Task.sleep(for: .seconds(30)) }
+            guard let (code, body) = answer(req) else { throw URLError(.cannotConnectToHost) }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = makeStore(transport: net)
+        let rec = try store.save(address: ServerAddress(url: URL(string: "https://a.example.com/")!), name: "a", version: nil, credential: .token("t"))
+        hang.value = true
+        let first = Task { await store.refresh(rec.id) }
+        while store.status[rec.id] != .checking { await Task.yield() }
+        first.cancel()
+        await first.value
+        #expect(store.status[rec.id] == nil)
+        hang.value = false
+        guard case .connected? = await probe(store, rec.id) else { Issue.record("not connected"); return }
+        hang.value = true
+        let second = Task { await store.refresh(rec.id) }
+        try await Task.sleep(for: .milliseconds(50))
+        second.cancel()
+        await second.value
+        guard case .connected? = store.status[rec.id] else { Issue.record("\(String(describing: store.status[rec.id]))"); return }
     }
 
     @Test func aCallThatLosesTheServerProbesIt() async throws {

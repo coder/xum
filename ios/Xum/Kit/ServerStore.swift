@@ -431,11 +431,17 @@ final class ServerStore {
     /// it while the probe runs.
     func refresh(_ id: String) async {
         guard let rec = server(id) else { return }
-        if status[id] == nil { status[id] = .checking }
+        let firstCheck = status[id] == nil
+        if firstCheck { status[id] = .checking }
         let credential = credential(for: id)
         let addresses = activeFirst(rec)
         let outcome = await ServerProbe.run(addresses: addresses, credential: credential, sessionCreatedAt: rec.sessionCreatedAt,
                                             now: now(), transport: transport)
+        // Cancelling fails the requests in flight, which reads as no answer: not a sign of Offline.
+        if Task.isCancelled {
+            if firstCheck, status[id] == .checking { status[id] = nil }
+            return
+        }
         // Forgotten, or signed in again, while the probe ran.
         guard let i = servers.firstIndex(where: { $0.id == id }), self.credential(for: id) == credential else { return }
         apply(outcome, at: i)

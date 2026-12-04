@@ -47,6 +47,9 @@ final class NearbyServers {
         browser = nil
         resolvers.values.forEach { $0.cancel() }
         resolvers = [:]
+        // A service is resolved only when first seen; one kept from this browse would hide the
+        // new port of a desktop that relaunched before the next one.
+        services = []
     }
 
     private func handle(_ state: NWBrowser.State) {
