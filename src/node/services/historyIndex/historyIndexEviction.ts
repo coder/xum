@@ -175,17 +175,22 @@ export class HistoryIndexEviction {
 
   /** Deletes up to DELETE_CHUNK_ROWS rows below the horizon (the FTS delete trigger follows). */
   private deleteChunk(): boolean {
-    const rows = this.deps.db
-      .prepare("SELECT id, ws_id FROM events WHERE ts IS NULL OR ts < ? LIMIT ?")
-      .all(this.horizonTs ?? 0, DELETE_CHUNK_ROWS);
-    if (rows.length === 0) return false;
+    let deleted = false;
+    // Select inside the write transaction: another backend can rebuild a session between a
+    // select and a later write, and since rowids are reused, a selected id could then name a
+    // newer row above the horizon, whose watermark would keep it from coming back.
     this.deps.transaction(() => {
+      const rows = this.deps.db
+        .prepare("SELECT id, ws_id FROM events WHERE ts IS NULL OR ts < ? LIMIT ?")
+        .all(this.horizonTs ?? 0, DELETE_CHUNK_ROWS);
+      if (rows.length === 0) return;
       this.deps.db
         .prepare("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?))")
         .run(JSON.stringify(rows.map((row) => Number(row.id))));
       this.deps.refreshSessions([...new Set(rows.map((row) => String(row.ws_id)))]);
+      deleted = true;
     });
-    return true;
+    return deleted;
   }
 
   /**
