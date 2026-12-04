@@ -113,6 +113,16 @@ final class AppModel {
     /// the previous server's, which this one may not route.
     private(set) var modelsLoaded = false
     var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
+    /// The current server's `hiddenModels` from the last catalog load.
+    private var loadedHiddenModels: [String] = []
+    /// Settings > Models edits the shared config, so its copy is the newer one once loaded.
+    private var hiddenModels: [String] {
+        if serverSettings.loadedServerID == servers.currentID, let c = serverSettings.config { return ModelSettings.hiddenModels(c) }
+        return loadedHiddenModels
+    }
+    /// The composer's picker, as the web's: hidden models only behind "Show all models".
+    var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
+    var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
 
     /// A server with only local or custom models must not get a fixed Anthropic default: its
     /// first send would be refused. The server's own default wins, else its first usable model.
@@ -131,6 +141,7 @@ final class AppModel {
         // The server's own default is valid by its routing even when this catalog misses it.
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
         serverModels = models
+        loadedHiddenModels = ModelSettings.hiddenModels(config)
         modelsLoaded = true
         // The web falls back to its built-in default too; the previous server's may not exist here.
         guard !models.isEmpty else {
@@ -362,6 +373,7 @@ final class AppModel {
         list = l
         l.start()
         serverModels = []
+        loadedHiddenModels = []
         modelsLoaded = false
         startLoadingModels()
     }

@@ -15,8 +15,11 @@ struct AppModelModelsTests {
         secrets.items["b"] = "token"
         let net = fakeNet { req in
             let url = req.url?.absoluteString ?? ""
-            if url.hasSuffix("api/providers/getConfig") { return (200, "{}") }
-            if url == "http://a.test/api/config/getConfig" { return (200, #"{"defaultModel":"openai:gpt-6-luna"}"#) }
+            if url == "http://a.test/api/providers/getConfig" { return (200, #"{"anthropic":{"isConfigured":true}}"#) }
+            if url == "http://b.test/api/providers/getConfig" { return (200, "{}") }
+            if url == "http://a.test/api/config/getConfig" {
+                return (200, #"{"defaultModel":"openai:gpt-6-luna","hiddenModels":["anthropic:claude-haiku-5-5"]}"#)
+            }
             if url == "http://b.test/api/config/getConfig" { return (200, "{}") }
             return (404, "{}")
         }
@@ -34,5 +37,16 @@ struct AppModelModelsTests {
         #expect(await m.loadModels())
         #expect(m.modelsLoaded)
         #expect(m.defaultModel != "openai:gpt-6-luna")
+    }
+
+    @Test func composerLeavesHiddenModelsBehindShowAll() async {
+        let m = model()
+        #expect(await m.loadModels())
+        #expect(m.modelChoices.contains("anthropic:claude-haiku-5-5"))
+        #expect(!m.composerModels.contains("anthropic:claude-haiku-5-5"))
+        #expect(m.composerHiddenModels == ["anthropic:claude-haiku-5-5"])
+        m.switchServer("b")
+        #expect(await m.loadModels())
+        #expect(m.composerHiddenModels.isEmpty)
     }
 }
