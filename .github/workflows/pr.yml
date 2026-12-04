@@ -96,6 +96,8 @@ jobs:
               - '.xum/skills/verify-xum/**'
               - '.xum/skills/dev-server-sandbox/**'
               - '.xum/skills/dev-desktop-sandbox/**'
+              # scripts/formalStopRetrySkill.test.ts checks the formal-stop-retry skill and model against src/.
+              - '.xum/skills/formal-stop-retry/**'
               - 'jest.config.js'
               # e2e_tests below lists it too: without it here, `tests` stays false on a
               # Playwright-config-only change and test-e2e never runs.
