@@ -60,6 +60,38 @@ describe("projectMessageParts", () => {
     expect(entries.some((entry) => entry.content.includes("chain of thought"))).toBe(false);
   });
 
+  test("joins a streamed reply's text deltas into one entry per run", () => {
+    const delta = (text: string, timestamp: number) => ({ type: "text" as const, text, timestamp });
+    const entries = projectMessageParts(
+      createMuxMessage("a", "assistant", "", { historySequence: 1 }, [
+        delta("I", 10),
+        delta("'ll design", 11),
+        delta(" question", 12),
+        toolPart("file_read", { path: "a.ts" }, "ok"),
+        delta("done", 20),
+      ])
+    );
+    expect(entries.map((entry) => [entry.part, entry.kind, entry.ts])).toEqual([
+      [0, "text", 10],
+      [3, "tool", null],
+      [4, "text", 20],
+    ]);
+    // A quoted phrase across two deltas is now inside one entry.
+    expect(entries[0].content).toBe("I'll design question");
+  });
+
+  test("redacts a secret that a stream split across two deltas", () => {
+    const body = "a".repeat(36);
+    const [entry] = projectMessageParts(
+      createMuxMessage("a", "assistant", "", { historySequence: 1 }, [
+        { type: "text", text: "token ghp_" },
+        { type: "text", text: `${body} end` },
+      ])
+    );
+    expect(entry.content).toContain("[redacted]");
+    expect(entry.content).not.toContain(body);
+  });
+
   test("clips each side of a tool call with a visible marker", () => {
     const [entry] = projectMessageParts(
       createMuxMessage("a", "assistant", "", { historySequence: 1 }, [

@@ -294,6 +294,45 @@ function partEntry(
   return null;
 }
 
+type MessagePart = MuxMessage["parts"][number];
+
+function isTextPart(part: unknown): part is MuxTextPart {
+  return (
+    typeof part === "object" &&
+    part !== null &&
+    (part as { type?: unknown }).type === "text" &&
+    typeof (part as { text?: unknown }).text === "string"
+  );
+}
+
+/**
+ * A row's parts with each run of adjacent text parts joined into one part at the run's first
+ * index, with the first part's timestamp. A streamed reply is persisted as one text part per
+ * delta, often a single token: an entry per delta made most of the index's rows (and its size)
+ * a few characters each, and split phrases and secrets across rows, so neither a quoted-phrase
+ * search nor redactSecretLike saw them whole.
+ */
+function joinedTextRuns(
+  parts: readonly MessagePart[]
+): Array<{ part: MessagePart; index: number }> {
+  const joined: Array<{ part: MessagePart; index: number }> = [];
+  let run: { part: MuxTextPart; index: number } | null = null;
+  parts.forEach((part, index) => {
+    if (!isTextPart(part)) {
+      run = null;
+      joined.push({ part, index });
+      return;
+    }
+    if (run === null) {
+      run = { part: { ...part }, index };
+      joined.push(run);
+      return;
+    }
+    run.part.text += part.text;
+  });
+  return joined;
+}
+
 /**
  * The index entries of one history row, redacted: text parts whole, tool calls as
  * `[toolName] <input> => <output>` with each side clipped, prompt-hook context after the parts.
@@ -303,7 +342,9 @@ function partEntry(
 export function projectMessageParts(message: MuxMessage): IndexedPart[] {
   const row = rowContext(message);
   if (row == null) return [];
-  const entries = message.parts.flatMap((part, index) => partEntry(part, index, row) ?? []);
+  const entries = joinedTextRuns(message.parts).flatMap(
+    ({ part, index }) => partEntry(part, index, row) ?? []
+  );
   const hookContext = pluginHookContextTexts(message).map(
     (content, offset): IndexedPart => ({
       seq: row.seq,
