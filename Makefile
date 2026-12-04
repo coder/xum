@@ -1156,7 +1156,7 @@ check-phone-chrome: node_modules/.installed ## Fail when the built live phone wo
 test-layout-audit-browser: node_modules/.installed ## Run the shipped layout audit in Chromium over tests/fixtures/layout-audit at 390, 1440 and 768 px
 	@bun tests/layoutAudit/runFixtureAudit.ts $(LAYOUT_AUDIT_BROWSER_ARGS)
 
-benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (use TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_ARGS to customize)
+benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_TASK_NAMES/TB_ARGS; mux run flags in MUX_RUN_ARGS, goal runs with MUX_RUN_AS_GOAL=1)
 	@# Harbor and its Daytona SDK come from the harbor group in pyproject.toml; bump them there.
 	@# Harbor removed --task-name, so keep smoke-test task filtering on the current dataset filter flag.
 	@TB_DATASET=$${TB_DATASET:-terminal-bench@2.0}; \
