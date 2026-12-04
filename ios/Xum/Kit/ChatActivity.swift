@@ -126,5 +126,5 @@ enum ChatDock: Int, CaseIterable, Hashable, Sendable {
 
 /// Reconnect backoff as the store runs it: 1, 2, 4, 8, then 15 s.
 enum ReconnectBackoff {
-    static func delay(attempt: Int) -> Int { min(1 << max(0, attempt - 1), 15) }
+    static func delay(attempt: Int) -> Int { min(1 << min(max(0, attempt - 1), 4), 15) }
 }

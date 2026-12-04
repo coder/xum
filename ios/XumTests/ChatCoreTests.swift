@@ -66,6 +66,7 @@ struct ChatActivityTests {
 
     @Test func reconnectBackoff() {
         #expect((1...6).map(ReconnectBackoff.delay(attempt:)) == [1, 2, 4, 8, 15, 15])
+        #expect([64, 65, Int.max].map(ReconnectBackoff.delay(attempt:)) == [15, 15, 15])
     }
 }
 
