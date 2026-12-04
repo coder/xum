@@ -203,9 +203,11 @@ final class GitHubSignIn {
             }
             phase = .done
         } catch {
-            // Only the user's Cancel cancels this task, and cancel() already went back to idle.
-            // Any other end, including the server cancelling the flow because the waiting
-            // request dropped while Safari was in front, is a failure the user can retry.
+            // A cancelled task was replaced by start() (Try Again) or dropped by cancel()
+            // (leaving the code screen, or gitHubFlow(for:) switching to another server), and
+            // whoever cancelled it owns the phase now. Any other end, including the server
+            // cancelling the flow because the waiting request dropped while Safari was in
+            // front, is a failure the user can retry.
             guard !Task.isCancelled else { return }
             phase = .failed(error)
         }

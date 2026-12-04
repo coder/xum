@@ -177,6 +177,7 @@ struct TokenForm: View {
     @State private var rejected = false
     @State private var error: String?
     @State private var verifying = false
+    @State private var check = TokenCheck()
     @State private var otherServer: String?
     @State private var scanning = false
 
@@ -245,6 +246,10 @@ struct TokenForm: View {
                 Text("The token is kept in this \(DeviceNoun.current)'s Keychain and never leaves it except to reach \(target.name).")
             }
         }
+        .onDisappear {
+            check.cancel()
+            verifying = false
+        }
         .onAppear {
             if let t = target.rejectedToken, token.isEmpty {
                 token = t
@@ -280,9 +285,9 @@ struct TokenForm: View {
         }
         verifying = true
         let credential = ServerCredential.token(secret)
-        Task {
-            defer { verifying = false }
-            switch await ServerProbe.auth(at: target.url, credential: credential, transport: APIClient.liveTransport) {
+        check.start(credential, at: target.url, transport: APIClient.liveTransport) { answer in
+            verifying = false
+            switch answer {
             case .ok:
                 error = model.completeSignIn(target, credential: credential)
             case .unauthorized:
@@ -291,6 +296,33 @@ struct TokenForm: View {
                 error = AddressCheck.noAnswer.message
             }
         }
+    }
+}
+
+/// The token form's check of a typed token. Leaving the form cancels it, and a cancelled check
+/// saves nothing: a late answer used to save the server and close every server flow, possibly in
+/// the middle of another add. Leaving the GitHub code screen ends that flow the same way, and the
+/// web aborts its sign-in requests when its modal goes away.
+@MainActor
+final class TokenCheck {
+    private var task: Task<Void, Never>?
+
+    @discardableResult
+    func start(_ credential: ServerCredential, at url: URL, transport: HTTPTransport,
+               done: @escaping (ServerProbe.AuthAnswer) -> Void) -> Task<Void, Never> {
+        task?.cancel()
+        let t = Task {
+            let answer = await ServerProbe.auth(at: url, credential: credential, transport: transport)
+            guard !Task.isCancelled else { return }
+            done(answer)
+        }
+        task = t
+        return t
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
     }
 }
 
