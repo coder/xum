@@ -231,7 +231,7 @@ struct ChatView: View {
     private func takeRestoredInput() {
         guard let store, let r = store.takeRestoredInput(), !r.text.isEmpty || !r.fileParts.isEmpty else { return }
         store.draft.restore(r.text, fileParts: r.fileParts)
-        if r.textOnly { Task { await store.discardHeld(r.heldInputIds) } }
+        if r.textOnly { store.acceptRestored(r.heldInputIds) }
     }
 
     /// The first send runs after the chat opens, so its failure can arrive while it is shown. Its
@@ -696,7 +696,7 @@ struct ChatView: View {
         if store.reconnectAttempt > 0 { docks.insert(.connection) }
         if store.todos.contains(where: { $0.status != "completed" }) { docks.insert(.todo) }
         if store.queued != nil { docks.insert(.queued) }
-        if store.notSent != nil || !store.heldInputs.isEmpty { docks.insert(.notSent) }
+        if store.notSent != nil || !store.visibleHeldInputs.isEmpty { docks.insert(.notSent) }
         return docks
     }
 
@@ -792,7 +792,7 @@ struct ChatView: View {
                            onMode: { mode in Task { await store.setQueueDispatchMode(mode) } })
             }
         case .notSent:
-            if let held = store.heldInputs.first {
+            if let held = store.visibleHeldInputs.first {
                 NotSentDock(reason: store.notSent?.reason, text: held.text, hidden: hidden,
                             onSendAgain: { Task { await store.sendHeld(held.id) } },
                             onDiscard: { Task { await store.discardHeld([held.id]) } })

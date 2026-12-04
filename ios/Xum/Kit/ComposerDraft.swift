@@ -399,6 +399,18 @@ final class ComposerDraft {
         }
     }
 
+    /// Writes what the composer holds now and says whether the backend has it (the web's durable
+    /// restored draft, before a held copy of the text is dropped).
+    func save() async -> Bool {
+        guard loaded else { return false }
+        let target = edit, targetAttach = attachEdit
+        if dirty || attachmentsDirty {
+            writeTask?.cancel()
+            await flush()
+        }
+        return savedEdit >= target && savedAttachEdit >= targetAttach
+    }
+
     /// The pending sends this composer's text was written against (BasisSendSchema).
     private var basisSends: JSONValue {
         func ids(_ s: PendingSend) -> JSONValue { .array(s.attachmentIds.map { .string($0) }) }

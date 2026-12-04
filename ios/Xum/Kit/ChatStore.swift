@@ -319,6 +319,10 @@ final class ChatStore {
     /// The approval to show, once the replay is caught up (a replayed request may be answered later in it).
     var openApproval: SandboxApproval? { caughtUp ? sandboxApprovals.first : nil }
     private(set) var heldInputs: [HeldInput] = []
+    /// Held inputs a composer took: off the dock until the server drops them, back on it if that
+    /// fails (WorkspaceStore.acceptRestoredHeldInputs).
+    private var takenHeldIds: Set<String> = []
+    var visibleHeldInputs: [HeldInput] { takenHeldIds.isEmpty ? heldInputs : heldInputs.filter { !takenHeldIds.contains($0.id) } }
     private(set) var restoredInput: RestoredInput?
     private var restoreSeq = 0
 
@@ -1161,10 +1165,26 @@ final class ChatStore {
         return restoredInput
     }
 
+    /// The composer took a restored input: once the draft holds it on the server, the held copy
+    /// goes; until then the dock does not offer it again.
+    @discardableResult
+    func acceptRestored(_ heldInputIds: [String]) -> Task<Void, Never> {
+        takenHeldIds.formUnion(heldInputIds)
+        return Task {
+            defer { takenHeldIds.subtract(heldInputIds) }
+            guard !heldInputIds.isEmpty else { return }
+            guard await draft.save() else {
+                lastError = "Could not save a returned message to the draft"
+                return
+            }
+            await discardHeld(heldInputIds)
+        }
+    }
+
     /// Sends a held input as it was queued (the web HeldInput banner's Send).
     func sendHeld(_ id: String) async {
         do {
-            try await client.call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+            try await call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
         } catch {
             lastError = "Could not send a returned message: \(error.localizedDescription)"
         }
@@ -1174,7 +1194,7 @@ final class ChatStore {
     func discardHeld(_ ids: [String]) async {
         for id in ids {
             do {
-                try await client.call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+                try await call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
                 heldInputs.removeAll { $0.id == id }
             } catch {
                 lastError = "Could not clear a returned message: \(error.localizedDescription)"
