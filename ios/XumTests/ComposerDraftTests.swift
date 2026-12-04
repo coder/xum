@@ -18,6 +18,10 @@ final class FakeServer {
     /// Replies of other procedures.
     var answers: [String: JSONValue] = [:]
 
+    /// Calls of these procedures throw this.
+    var failures: [String: Error] = [:]
+    /// The draft's visible text.
+    var text = ""
     /// Calls of these procedures wait for `release` before they answer.
     var held: Set<String> = []
     private var heldCalls: [(String, CheckedContinuation<Void, Never>)] = []
@@ -32,16 +36,20 @@ final class FakeServer {
     func call(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         calls.append((procedure, body))
         if held.contains(procedure) { await withCheckedContinuation { heldCalls.append((procedure, $0)) } }
+        if let failure = failures[procedure] { throw failure }
         switch procedure {
         case "workspace/getSendStatus":
             if holdLookups { await withCheckedContinuation { lookups.append($0) } }
-            return ["success": true, "data": ["receiverId": .string(receiverId), "statuses": []]]
+            let asked = (body?["sendIds"]?.array ?? []).compactMap(\.string)
+            let known: [JSONValue] = asked.compactMap { id in statuses[id].map { ["sendId": .string(id), "status": .string($0)] } }
+            return ["success": true, "data": ["receiverId": .string(receiverId), "statuses": .array(known)]]
         case "drafts/beginSend":
             if let p = body?["pendingSend"] { pendingSends.append(p) }
             let have = Set(attachments.compactMap { $0["id"]?.string })
             attachments += (body?["attachments"]?.array ?? []).filter { !have.contains($0["id"]?.string ?? "") }
             return view
         case "drafts/update":
+            if let t = body?["text"]?.string { text = t }
             if let list = body?["attachments"]?.array {
                 let retained = Set(pendingSends.flatMap { ($0["attachmentIds"]?.array ?? []).compactMap(\.string) })
                 attachments = attachments.filter { retained.contains($0["id"]?.string ?? "") } + list
@@ -56,6 +64,10 @@ final class FakeServer {
                 guard let id = p["sendId"]?.string, !except.contains(id) else { continue }
                 let status = statuses[id] ?? "pending"
                 out.append(["sendId": .string(id), "status": .string(status)])
+            }
+            for p in pendingSends where statuses[p["sendId"]?.string ?? ""] == "not-accepted" {
+                // The backend makes a refused send's text visible again.
+                text = ComposerDraft.join(p["text"]?.string ?? "", text)
             }
             pendingSends.removeAll { p in
                 let s = statuses[p["sendId"]?.string ?? ""]
@@ -74,7 +86,7 @@ final class FakeServer {
 
     /// The draft's attachments with payloads (a real view lists metadata, which the draft matches by id).
     var attachments: [JSONValue] = []
-    private var view: JSONValue { ["revision": 1, "text": "", "attachments": .array(attachments), "pendingSends": .array(pendingSends)] }
+    private var view: JSONValue { ["revision": 1, "text": .string(text), "attachments": .array(attachments), "pendingSends": .array(pendingSends)] }
 
     func finishSend() {
         let w = waiting

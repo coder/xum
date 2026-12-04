@@ -79,6 +79,10 @@ final class ComposerDraft {
     private var settling: [String: String?] = [:]
     /// Sends whose draft write reply was lost: shown again here, possibly still held by the backend.
     private var undone: [String: PendingSend] = [:]
+    /// Sends the user removed from the queue: their text and attachments go once the backend
+    /// gives them back to the draft, and their refusal is not reported.
+    private var discarded: [String: PendingSend] = [:]
+    private var discardedIds: Set<String> = []
     private var resolving: Task<Void, Never>?
     private var rerun = false
     private var retryTask: Task<Void, Never>?
@@ -169,7 +173,35 @@ final class ComposerDraft {
             scheduleWrite()
         }
         if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
+        dropReturnedDiscards()
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
+    }
+
+    private func dropReturnedDiscards() {
+        let back = discarded.values.filter { d in !pendingSends.contains { $0.sendId == d.sendId } }
+        guard !back.isEmpty else { return }
+        for d in back { discarded.removeValue(forKey: d.sendId) }
+        let returned = back.filter { lastStatus[$0.sendId] != "accepted" }
+        guard !returned.isEmpty else { return }
+        let rest = withoutSends(returned, text: text, attachments: visibleAttachments)
+        setText(rest.text)
+        setAttachments(rest.attachments)
+    }
+
+    /// Remove of a queued message: the sends of it this draft retains are dropped, not returned.
+    func discardQueued(_ sendIds: [String]) {
+        for p in pendingSends where sendIds.contains(p.sendId) {
+            discarded[p.sendId] = p
+            discardedIds.insert(p.sendId)
+        }
+    }
+
+    /// The Remove did not go through: the sends come back as usual.
+    func keepQueued(_ sendIds: [String]) {
+        for id in sendIds {
+            discarded.removeValue(forKey: id)
+            discardedIds.remove(id)
+        }
     }
 
     /// `drafts.get` lists payloads; writes and events list metadata only, and a list that no
@@ -276,9 +308,13 @@ final class ComposerDraft {
     /// DraftStore.withoutRetainedSends: what a restored input holds beyond these pending sends.
     /// Text goes only where removeSentText finds it, file parts by url, staged files by path.
     func withoutRetainedSends(_ sendIds: [String], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
+        withoutSends(pendingSends.filter { sendIds.contains($0.sendId) }, text: input, attachments: input2)
+    }
+
+    private func withoutSends(_ sends: [PendingSend], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
         var text = input
         var rest = input2
-        for send in pendingSends where sendIds.contains(send.sendId) {
+        for send in sends {
             let message = send.request["message"]?.string ?? send.text
             let without = Self.removeSentText(text, message)
             text = without != text ? without : Self.removeSentText(text, send.text)
@@ -470,7 +506,7 @@ final class ComposerDraft {
         settling[send.sendId] = .some(nil)
         await resolve()
         let status = settling.removeValue(forKey: send.sendId) ?? nil
-        if status == "not-accepted" {
+        if status == "not-accepted", !discardedIds.contains(send.sendId) {
             onNotAccepted?(reply ?? "The server did not take the message.")
         }
     }

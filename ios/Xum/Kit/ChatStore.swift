@@ -923,27 +923,58 @@ final class ChatStore {
     // MARK: - Queued message (ChatPane's queued card handlers)
 
     /// Edit: the queue is cleared, then its content goes back into the composer.
+    /// The clear races the dispatch and its reply can be lost, so the sends' status decides:
+    /// one the agent already got is not restored, one the clear took is restored either way.
     func editQueued() async {
         guard let q = queued, !q.isArtifactSend else { return }
-        do {
-            _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
-        } catch {
-            queuedActionError = (q.id, error.localizedDescription)
+        let failure = await clearQueue()
+        if let failure, case APIError.rejected = failure {
+            queuedActionError = (q.id, failure.localizedDescription)
+            return
+        }
+        let fate = await queuedFate(q)
+        if fate == .sent { return }
+        if let failure, fate != .gone {
+            queuedActionError = (q.id, failure.localizedDescription)
             return
         }
         draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
     }
 
     /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
-    /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft).
+    /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft);
+    /// here the draft drops the sends it would get back.
     func removeQueued() async {
         guard let q = queued else { return }
         queuedActionError = nil
+        // Before the clear: its queue event can resolve the sends before the reply arrives.
+        draft.discardQueued(q.sendIds)
+        guard let failure = await clearQueue() else { return }
+        if case APIError.rejected = failure {} else if let fate = await queuedFate(q), fate != .held { return }
+        draft.keepQueued(q.sendIds)
+        queuedActionError = (q.id, failure.localizedDescription)
+    }
+
+    private func clearQueue() async -> Error? {
         do {
             _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+            return nil
         } catch {
-            queuedActionError = (q.id, error.localizedDescription)
+            return error
         }
+    }
+
+    private enum QueuedFate { case sent, held, gone }
+
+    /// Where a queued message's sends are now; nil when that cannot be told.
+    private func queuedFate(_ q: QueuedMessage) async -> QueuedFate? {
+        guard !q.sendIds.isEmpty,
+              let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(q.sendIds.map { .string($0) })])
+        else { return nil }
+        let statuses = ((v["data"] ?? v)["statuses"]?.array ?? []).compactMap { $0["status"]?.string }
+        if statuses.contains("accepted") { return .sent }
+        if statuses.contains("pending") { return .held }
+        return statuses.contains("not-accepted") ? .gone : nil
     }
 
     func setQueueDispatchMode(_ mode: QueuedMessage.DispatchMode) async {
