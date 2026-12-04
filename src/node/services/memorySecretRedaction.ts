@@ -9,6 +9,11 @@
  * bounded or anchored to the start of a character run. Token bodies after a fixed prefix are left
  * open: once their minimum is met the match succeeds, so nothing rescans them, and a bound would
  * leave the tail of a long credential readable.
+ *
+ * Do not add a pass that rewrites redaction output after the existing passes: an output change
+ * after a context-dependent pass (URL userinfo bounds, cookie frames) can make inputs that redact
+ * stably redact differently on a second pass (#8126). Whether position-tracked removal is allowed
+ * is open in #8143.
  */
 
 import assert from "@/common/utils/assert";

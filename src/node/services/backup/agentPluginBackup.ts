@@ -1,3 +1,7 @@
+// SECURITY: backup rows are repository-controlled. Check them with the installer's own rules
+// (source parser, subfolder, ref, reviewUrlOf, pointsAtThisMachine), never a separate grammar. A
+// restore must not make git contact a host that only the backup names, except through a plain
+// https URL that the user reviews. Marketplace checks in agentPlugins/ follow the same rule.
 import * as fs from "fs/promises";
 import * as path from "path";
 import { z } from "zod";

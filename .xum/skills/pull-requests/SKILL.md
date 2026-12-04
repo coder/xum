@@ -176,3 +176,51 @@ PR body and title become the commit subject and body respectively.
 
 Whenever generating a compaction summary, include whether or not a Pull Request was opened
 and the general state of the remote (e.g. CI checks, known reviews, divergence).
+
+## PR Readiness Loop
+
+- When checking PR readiness, audit **all** PR reviews, review comments, and issue comments from every reviewer/bot (including `coder-agents-review`), not just Codex; address or explicitly resolve them before declaring readiness.
+- If a PR has `coder-agents-review` feedback, address it and reply before resolving: either reply inline on each finding or leave a PR comment that explicitly lists each finding and your response. Do not silently resolve those threads.
+- If a PR has Codex review comments, address + resolve them, then re-request review by commenting `@codex review` on the PR.
+- Prefer `gh` CLI for GitHub interactions over manual web/curl flows. Use `./scripts/wait_pr_ready.sh` for readiness: `gh pr checks` deduplicates names across check suites and can hide failures.
+- A PR that changes UI shows it: put cropped screenshots of each main UI change (and its states, such as pending, error and done) in the PR body, so a human can review it without running the branch. Use the dark theme; add light-theme shots only when the change is interesting across themes (colors, contrast). Capture from the real app (`verify-xum` skill) or a story, crop to the changed area, and add a 375px shot when the narrow layout changed. Host the images on an orphan branch `pr-assets/<pr number>` that holds only them, never on the PR branch (the squash merge would land them in main), and embed them by commit SHA (`https://raw.githubusercontent.com/coder/xum/<sha>/<file>`). Keep that branch after the merge so the links keep working.
+- User preference: use `gh stack` to manage GitHub-native stacked PRs; keep every PR linked in the native stack, not just chained by base branches.
+
+- User preference: when work is already on an open PR, push branch updates at the end of each completed change set so the PR stays current.
+- **PR creation gate:** Do **not** open/create a pull request unless the user explicitly asks (e.g., "open a PR", "create PR", "submit this"). By default, complete local validation, commit/push branch updates as requested, and let the user review before deciding whether to open a PR.
+
+> PR readiness is mandatory. You MUST keep iterating until the PR is fully ready.
+> A PR is fully ready only when: (1) Codex confirms approval (thumbs-up reaction on the PR description or an approval comment like "Didn't find any major issues"), (2) all review threads from every reviewer are resolved, and (3) all required CI checks pass.
+> You MUST NOT report success before these conditions are met. You MUST NOT stop the loop before these conditions are met, except in the early-stop cases below. An early stop is never success. Report it as incomplete.
+
+When a PR exists, you MUST remain in this loop until the PR is fully ready or an early-stop case below applies:
+
+1. Run local validation (`make static-check` and targeted tests as needed).
+2. Push your latest fixes.
+3. Request review with `@codex review`.
+4. Run `./scripts/wait_pr_ready.sh <pr_number>` (which must execute `./scripts/wait_pr_checks.sh <pr_number> --once` while checks are pending).
+5. If any reviewer leaves comments, address them (reply before resolving `coder-agents-review` findings, as above), resolve threads with `./scripts/resolve_pr_comment.sh <thread_id>`, push, and repeat.
+6. If checks/mergeability fail, fix issues locally, push, and repeat.
+
+Stop the loop early in four cases. In each case, leave a PR comment that states the reason, then pause for human direction:
+
+1. The reviewer misunderstands the intended change, and more rounds will only add churn.
+2. The loop does not converge. Each round must shrink the set of findings. If the same area produces new findings round after round, the design is the problem. Do not add more mechanism. Simplify the design or reduce the scope.
+3. The next fix grows the scope (see below). Report the state with a split proposal: what you fixed, what you deferred, and how to split the PR.
+4. The remaining blocker is one only a human can clear, such as a required approving review or Codex usage limits.
+
+### Review fixes and scope
+
+The PR must stay the change it started as. Before you fix a finding, compare the fix with the original change and classify it:
+
+1. If the fix repairs a defect that this PR introduced, fix it in this PR. Size does not matter here. If that fix needs a new module, on-disk artifact, persisted field, or subsystem, remove the surface from this PR instead of growing it.
+2. If the fix is small and stays inside the behavior and files of the original change, fix it in this PR.
+3. If the fix adds a new module, on-disk artifact, persisted field, or subsystem, do not fix it here. The same applies if the fix is larger than the original change and does not repair a defect that this PR introduced. This is scope growth. Reply on the thread with the intended fix and resolve the thread. Deliver the fix as a stacked PR (`gh stack`) or a tracked follow-up.
+4. If the finding needs corrupted persisted state, a narrow crash window, or a second racing backend (for example `XUM_ALLOW_MULTIPLE_INSTANCES`), classify the defect, not its trigger. If this PR added the failing code or removed a defense, fix it here. If the defect existed before this PR, defer it the same way.
+5. If the finding is wrong, or the behavior is intended, reply with the reason and resolve the thread. A reasoned rejection is a valid resolution.
+
+Deferred does not mean fixed. Every deferred fix must have a follow-up: a stacked PR, an issue, or a note in the PR description.
+
+## Waiting on checks
+
+- To wait on PR checks, a stack or the merge queue, run `./scripts/watch_pr_state.sh <pr>... [--queue]` instead of a hand-written polling loop. It prints each state change, ends on every final state (merged, removed from the queue, closed, failed, ready) and exits 2 on a read it cannot classify. It prints states, counts and GitHub IDs, not check names: after `failed`, list the head commit's checks with `gh pr view <pr_number> --json statusCheckRollup`. The failed count also includes the failures on GitHub's merge commit, which that read does not list, so the count names how many of them there are.

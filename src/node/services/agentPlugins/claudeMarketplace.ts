@@ -80,6 +80,11 @@ export const MAX_CLAUDE_MARKETPLACE_ENTRIES = 500;
  * realpath), and a listing checks up to 1,500 entry folders, so a hostile catalog of very deep
  * paths stalled the list for over a minute. The list and the preview both read paths here.
  */
+// Hostile repositories and slow realpath: these fixed limits are the design. A marketplace path
+// has at most 32 folders, a staged tree at most 64 levels, the list checks entry folders with lstat
+// before realpath, and staging checks links only after the walk. Do not add a rule for each new way
+// a hostile repository's paths or links can make realpath slow: a preview that the user started can
+// be slow on a hostile repository.
 export const MAX_MARKETPLACE_PATH_FOLDERS = 32;
 
 export type MarketplaceSourceKind = AgentPluginMarketplaceBuild["sourceKind"];
