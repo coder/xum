@@ -37,10 +37,22 @@ struct SlashCommandsTests {
     }
 
     @Test func matchingIsByNameOrSegmentPrefix() {
-        #expect(ids("/CO") == ["command:compact", "skill:code-review"])
+        #expect(ids("/CO").prefix(2) == ["command:compact", "skill:code-review"])
         #expect(ids("/tdd") == ["skill:pstack:tdd"])
         #expect(ids("/review") == ["skill:code-review"])
         #expect(ids("/llm") == ["command:debug-llm-request"])
+    }
+
+    /// suggestions.test.ts: rows found only by a word prefix of their shown description follow
+    /// the name matches; every typed word must start a description word.
+    @Test func descriptionWordsFindRowsAfterNameMatches() {
+        #expect(ids("/reset") == ["command:clear"])
+        #expect(ids("/first") == ["skill:pstack:tdd"])
+        #expect(ids("/ops").last == "plugin-command:deploy")
+        #expect(ids("/irst").isEmpty)
+        #expect(SlashCommands.matchesWords("Test first", "te-fi"))
+        #expect(!SlashCommands.matchesWords("Test first", "te-xi"))
+        #expect(!SlashCommands.matchesWords("Test first", "--"))
     }
 
     @Test func rowsCarryTheWebReplacementAndDescription() throws {

@@ -155,7 +155,6 @@ enum Experiment {
     static let rlm = "rlm-mode"
     static let autoModelRouting = "auto-model-routing"
     static let artifacts = "artifacts"
-    static let claudeDesign = "claude-design-mcp"
     static let configurableBindURL = "configurable-bind-url"
 }
 

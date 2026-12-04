@@ -8,6 +8,7 @@ import { KNOWN_MODELS, MODEL_ABBREVIATIONS } from "@/common/constants/knownModel
 import { PROVIDER_DEFINITIONS } from "@/common/constants/providers";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { openaiCyberAccessProgram } from "@/common/utils/ai/cyberMode";
+import { openaiGptTier } from "@/common/types/thinking";
 
 // The iOS app cannot import these tables, so ios/Xum/Kit keeps copies that decide which routes
 // and Pro/Cyber modes its Settings offer; a stale copy offers a mode the send path drops.
@@ -113,5 +114,20 @@ describe("iOS routing and reasoning-mode mirrors", () => {
         openaiCyberAccessProgram(model, { providersConfig }),
       ]);
     }
+  });
+
+  test("the Ultrafast tiers match OPENAI_GPT_TIERS for every GPT tier the app knows", () => {
+    const tiers = quoted(
+      swiftBlock(swiftSource("ThinkingPolicy.swift"), /openaiGptTiers: Set<String> = \[([^\]]*)\]/)
+    );
+    expect(tiers.every((tier) => openaiGptTier(tier) != null)).toBe(true);
+    expect(
+      quoted(
+        swiftBlock(
+          swiftSource("FastMode.swift"),
+          /static let ultrafastTiers: Set<String> = \[([^\]]*)\]/
+        )
+      ).sort()
+    ).toEqual(tiers.filter((tier) => openaiGptTier(tier)?.ultrafast === true).sort());
   });
 });

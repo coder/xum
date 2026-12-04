@@ -183,7 +183,7 @@ enum ThinkingPolicy {
             || matches("^gpt-5\\.6(?:-(?:sol|terra|luna))?(?:-\\d{4}-\\d{2}-\\d{2}|-\\d{8})?$", in: bare)
     }
 
-    private static func openaiGptTier(_ bare: String) -> String? {
+    static func openaiGptTier(_ bare: String) -> String? {
         let id = bare.replacingOccurrences(
             of: "-(?:\\d{4}-\\d{2}-\\d{2}|\\d{8})$", with: "", options: .regularExpression)
         return openaiGptTiers.contains(id) ? id : nil
@@ -218,7 +218,7 @@ enum ThinkingPolicy {
 
     /// Strips a `provider:` prefix and one upstream-provider path segment that
     /// proxies encode, so `openrouter:openai/gpt-6-astra` becomes `gpt-6-astra`.
-    private static func stripPrefixes(_ modelString: String) -> String {
+    static func stripPrefixes(_ modelString: String) -> String {
         var s = modelString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let r = s.range(of: "^[a-z0-9_-]+:\\s*", options: .regularExpression) {
             s.removeSubrange(r)

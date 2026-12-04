@@ -43,8 +43,10 @@ enum AgentDefaults {
             if value == auto { e["autoThinkingLevel"] = true; return }
             e.removeValue(forKey: "autoThinkingLevel")
             if value == inherit {
+                // Speed too: its control hides on models without Fast.
                 e.removeValue(forKey: "thinkingLevel")
                 e.removeValue(forKey: "reasoningMode")
+                e.removeValue(forKey: "serviceTier")
             } else {
                 e["thinkingLevel"] = .string(value)
             }
@@ -64,10 +66,53 @@ enum AgentDefaults {
         }
     }
 
+    static let cacheTTLOptions = [SettingOption(value: inherit, label: "Inherit"),
+                                  SettingOption(value: "5m", label: "5 minutes"), SettingOption(value: "1h", label: "1 hour")]
+
     static func setCacheTTL(_ defaults: JSONValue?, _ agentId: String, _ value: String) -> JSONValue {
         updated(defaults, agentId) { e in
             if value == inherit { e.removeValue(forKey: "cacheTtl") } else { e["cacheTtl"] = .string(value) }
         }
+    }
+
+    /// TasksSection.tsx applySubagentSpeed: a pick equal to what the card inherits (a base's
+    /// speed, else Standard) clears the field, so turning Fast off under a Fast base saves Standard.
+    static func setServiceTier(_ defaults: JSONValue?, _ agentId: String, _ tier: String, inherited: String?) -> JSONValue {
+        updated(defaults, agentId) { e in
+            if tier == (inherited ?? "default") { e.removeValue(forKey: "serviceTier") } else { e["serviceTier"] = .string(tier) }
+        }
+    }
+
+    /// The Exec card's delegated speed; the calling chat's speed is unknown, so off means inherit.
+    static func setSubagentServiceTier(_ defaults: JSONValue?, _ tier: String) -> JSONValue {
+        updated(defaults, "exec") { e in
+            var p = e["subagent"]?.object ?? [:]
+            if tier == "default" { p.removeValue(forKey: "serviceTier") } else { p["serviceTier"] = .string(tier) }
+            if p.isEmpty { e.removeValue(forKey: "subagent") } else { e["subagent"] = .object(p) }
+        }
+    }
+
+    /// TasksSection.tsx inheritedSubagentSpeed: each declared base's delegated profile, then its
+    /// entry. The implicit Exec fallback gives no speed.
+    static func inheritedSubagentSpeed(_ defaults: JSONValue?, _ agentId: String, bases: [String: String]) -> String? {
+        var visited: Set<String> = [agentId]
+        var base = bases[agentId]
+        while let b = base, visited.insert(b).inserted {
+            if let tier = defaults?[b]?["subagent"]?["serviceTier"]?.string ?? defaults?[b]?["serviceTier"]?.string { return tier }
+            base = bases[b]
+        }
+        return nil
+    }
+
+    /// The Speed picker's rows (ThinkingSelector's Fast and Ultrafast toggles) and the row a
+    /// stored tier shows: an inactive premium tier reads as Standard.
+    static func speedOptions(ultrafast: Bool) -> [SettingOption] {
+        [SettingOption(value: "default", label: "Standard"), SettingOption(value: "priority", label: "Fast")]
+            + (ultrafast ? [SettingOption(value: "ultrafast", label: "Ultrafast")] : [])
+    }
+
+    static func speedSelection(_ tier: String?, ultrafast: Bool) -> String {
+        tier == "priority" || (tier == "ultrafast" && ultrafast) ? tier! : "default"
     }
 
     static func setEnabled(_ defaults: JSONValue?, _ agentId: String, _ enabled: Bool?) -> JSONValue {
@@ -83,7 +128,10 @@ enum AgentDefaults {
             var p = e["subagent"]?.object ?? [:]
             if value == inherit {
                 p.removeValue(forKey: field)
-                if field == "thinkingLevel" { p.removeValue(forKey: "reasoningMode") }
+                if field == "thinkingLevel" {
+                    p.removeValue(forKey: "reasoningMode")
+                    p.removeValue(forKey: "serviceTier")
+                }
             } else {
                 p[field] = .string(value)
             }

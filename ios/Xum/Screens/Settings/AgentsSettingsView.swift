@@ -107,7 +107,8 @@ struct AgentDefaultsDetailView: View {
         let model = e["modelString"]?.string
         let effective = AgentDefaults.effectiveModel(defaults, agentId: agentId, agent: agent, bases: bases,
                                                      defaultModel: self.model.defaultModel)
-        let modes = AgentDefaults.reasoningModes(model: effective, routing: ProviderRouting(providers: providers, config: s.config))
+        let routing = ProviderRouting(providers: providers, config: s.config)
+        let modes = AgentDefaults.reasoningModes(model: effective, routing: routing)
         List {
             if let agent, let description = agent.description {
                 Section { SettingsFooter(description) }
@@ -145,11 +146,20 @@ struct AgentDefaultsDetailView: View {
                         }
                     }
                 }
+                // TasksSection.tsx agentCardSpeedControl: interactive speed stays a per-chat
+                // choice, so only sub-agent-only cards offer one.
+                if agentId != "status_page", let agent, agent.subagentRunnable, !agent.uiSelectable,
+                   let ultrafast = Self.ultrafastOffer(model: effective, routing: routing) {
+                    let inherited = AgentDefaults.inheritedSubagentSpeed(defaults, agentId, bases: bases)
+                    SettingPicker(title: "Speed", detail: "Fast costs more", options: AgentDefaults.speedOptions(ultrafast: ultrafast),
+                                  selection: AgentDefaults.speedSelection(e["serviceTier"]?.string ?? inherited, ultrafast: ultrafast)) { v in
+                        await save(AgentDefaults.setServiceTier(defaults, agentId, v, inherited: inherited))
+                    }
+                }
                 if !AgentDefaults.headless.contains(agentId), agentId != "status_page" {
                     // TasksSection.tsx:459
                     SettingPicker(title: "Prompt cache", detail: "Anthropic models only",
-                                  options: [SettingOption(value: AgentDefaults.inherit, label: "Inherit"),
-                                            SettingOption(value: "5m", label: "5 minutes"), SettingOption(value: "1h", label: "1 hour")],
+                                  options: AgentDefaults.cacheTTLOptions,
                                   selection: e["cacheTtl"]?.string ?? AgentDefaults.inherit) { v in
                         await save(AgentDefaults.setCacheTTL(defaults, agentId, v))
                     }
@@ -163,6 +173,15 @@ struct AgentDefaultsDetailView: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle(agent?.name ?? agentId)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// ThinkingSelector's Fast gate, nil hiding Speed, else whether Ultrafast is offered. A
+    /// deferred model (nil) offers Fast but never Ultrafast; a known model needs a loaded
+    /// providers config and a route that sends the tier.
+    static func ultrafastOffer(model: String?, routing: ProviderRouting) -> Bool? {
+        guard let model else { return false }
+        guard routing.providers != nil, FastMode.provider(model, routing: routing) != nil else { return nil }
+        return FastMode.ultrafastAvailable(model, routing: routing)
     }
 
     static func modeOptions(_ modes: (pro: Bool, cyber: Bool)) -> [SettingOption] {
@@ -208,8 +227,8 @@ struct SubagentDefaultsView: View {
                     await save(AgentDefaults.setSubagent(defaults, "exec", field: "thinkingLevel", v))
                 }
                 // An unset model defers capabilities to launch (TasksSection.tsx:1300).
-                let modes = AgentDefaults.reasoningModes(model: p?["modelString"]?.string,
-                                                         routing: ProviderRouting(providers: providers, config: s.config))
+                let routing = ProviderRouting(providers: providers, config: s.config)
+                let modes = AgentDefaults.reasoningModes(model: p?["modelString"]?.string, routing: routing)
                 let mode = p?["reasoningMode"]?.string
                 if modes.pro || modes.cyber {
                     SettingPicker(title: "Mode",
@@ -219,6 +238,17 @@ struct SubagentDefaultsView: View {
                                       : (mode == "pro" && modes.pro) || (mode == "cyber" && modes.cyber) ? mode! : "standard") { v in
                         await save(AgentDefaults.setSubagent(defaults, "exec", field: "reasoningMode", v))
                     }
+                }
+                if let ultrafast = AgentDefaultsDetailView.ultrafastOffer(model: p?["modelString"]?.string, routing: routing) {
+                    SettingPicker(title: "Speed", detail: "Fast costs more", options: AgentDefaults.speedOptions(ultrafast: ultrafast),
+                                  selection: AgentDefaults.speedSelection(p?["serviceTier"]?.string, ultrafast: ultrafast)) { v in
+                        await save(AgentDefaults.setSubagentServiceTier(defaults, v))
+                    }
+                }
+                // TasksSection.tsx getCacheTtlProps("exec", agent, "subagent")
+                SettingPicker(title: "Prompt cache", detail: "Anthropic models only", options: AgentDefaults.cacheTTLOptions,
+                              selection: p?["cacheTtl"]?.string ?? AgentDefaults.inherit) { v in
+                    await save(AgentDefaults.setSubagent(defaults, "exec", field: "cacheTtl", v))
                 }
             } footer: {
                 SettingsFooter(s.saveError ?? "Inherit follows the calling chat's Exec settings.")
