@@ -1,101 +1,68 @@
 import SwiftUI
 
-extension ServerStore {
-    /// Dot colour for the status pill and menu rows: online ok, offline bad, unauthorized warn.
-    func dotColor(for server: ServerRecord) -> Color {
-        switch reachability[server.id] {
-        case .online: .xOk
-        case .offline: .xBad
-        case .unauthorized: .xWarn
-        case .checking, .unknown, nil: .xText3
-        }
-    }
-
-    /// Row status text: the current server shows live agent count, others Idle / Offline.
-    func statusLabel(for server: ServerRecord, runningCount: Int) -> String {
-        switch reachability[server.id] {
-        case .online:
-            server.id == currentID ? "\(runningCount) running" : "Idle"
-        case .offline: "Offline"
-        case .unauthorized: "Unauthorized"
-        case .checking: "Checking"
-        case .unknown, nil: "Idle"
-        }
-    }
-}
-
-/// Switch A: the leading toolbar item on server-backed screens. A glass server pill that opens
-/// the switch menu.
+/// S1: the leading toolbar item on Workspaces, Inbox and Settings. A system menu of the saved
+/// servers, then Add Server and Manage Servers (docs/01 §7.4).
 struct ServerMenuButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         Menu {
-            Section("Servers") {
+            // Toggles, not an inline Picker: a menu Picker drops each row's subtitle.
+            Section {
                 ForEach(model.servers.servers) { server in
-                    Button {
-                        model.switchServer(server.id)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Group {
-                                if server.id == model.servers.currentID {
-                                    Image(systemName: "checkmark")
-                                } else {
-                                    Image(systemName: "checkmark").hidden()
-                                }
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 16)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(server.name)
-                                Text(server.hostLabel)
-                                    .font(.xMono(12))
-                                    .foregroundStyle(Color.xText2)
-                            }
-                            Spacer(minLength: 12)
-                            HStack(spacing: 6) {
-                                StatusDot(color: model.servers.dotColor(for: server))
-                                Text(model.servers.statusLabel(for: server, runningCount: model.list?.runningCount ?? 0))
-                            }
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.xText2)
-                        }
+                    Toggle(isOn: isCurrent(server.id)) {
+                        Text(server.name)
+                        Text(subtitle(server))
+                        StatusMarkImage(status: model.servers.shownStatus(server.id))
                     }
                 }
             }
-            Divider()
-            Button { model.sheet = .scanner } label: {
-                Label("Scan QR Code", systemImage: "qrcode.viewfinder")
-            }
-            Button { model.sheet = .connectLink(prefill: nil) } label: {
-                Label("Enter Connection Link", systemImage: "link")
-            }
-            Button { model.sheet = .servers } label: {
-                Label("Manage Servers", systemImage: "server.rack")
+            Section {
+                Button { model.openAddServer() } label: { Label("Add Server", systemImage: "plus") }
+                Button { model.openServers() } label: { Label("Manage Servers", systemImage: "server.rack") }
             }
         } label: {
             HStack(spacing: 8) {
-                StatusDot(color: currentDotColor)
+                StatusMark(status: currentStatus)
                 Text(currentName)
-                    .font(.system(size: 15, weight: .semibold))
+                    .textStyle(.rowTitle, size: 15)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))
             }
-            .foregroundStyle(Color.xText)
+            .foregroundStyle(XumColor.contentPrimary)
             .padding(.horizontal, 6)
-
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Server: \(currentName), \(currentStatus.shortLabel.lowercased()). Switch server")
         }
     }
 
-    private var currentServer: ServerRecord? {
-        model.servers.current ?? model.servers.servers.first
+    private func isCurrent(_ id: String) -> Binding<Bool> {
+        Binding(get: { model.servers.currentID == id }, set: { if $0 { model.switchServer(id) } })
     }
 
-    private var currentName: String { currentServer?.name ?? "Servers" }
+    /// Names are not unique: the host goes under a colliding name (docs/01 §10).
+    private func subtitle(_ server: ServerRecord) -> String {
+        let line = model.menuLine(for: server.id)
+        let collides = model.servers.servers.contains { $0.id != server.id && $0.name == server.name }
+        return collides ? "\(server.hostLabel) · \(line)" : line
+    }
 
-    private var currentDotColor: Color {
-        guard let s = currentServer else { return Color.xText3 }
-        return model.servers.dotColor(for: s)
+    private var currentServer: ServerRecord? { model.servers.current ?? model.servers.servers.first }
+    private var currentName: String { currentServer?.name ?? "Servers" }
+    private var currentStatus: ServerStatus { currentServer.map { model.servers.shownStatus($0.id) } ?? .checking }
+}
+
+/// Menus render only text and images, so the trailing mark is an SF Symbol per state.
+struct StatusMarkImage: View {
+    let status: ServerStatus
+
+    var body: some View {
+        switch status {
+        case .checking: Image(systemName: "ellipsis.circle")
+        case .connected(_, _, let degraded): Image(systemName: "circle.fill").foregroundStyle(degraded ? XumColor.warning : XumColor.success)
+        case .signInNeeded: Image(systemName: "key.fill").foregroundStyle(XumColor.warning)
+        case .offline: Image(systemName: "circle").foregroundStyle(XumColor.destructive)
+        }
     }
 }

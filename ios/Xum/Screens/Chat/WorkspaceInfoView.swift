@@ -1,14 +1,19 @@
 import PDFKit
 import SwiftUI
+import UIKit
 import WebKit
 
-/// The desktop right sidebar on the phone: Stats (context, cost, timing), Artifacts and Changes.
-/// A sheet on compact width; the chat's side column on the Duo's inner display.
+/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A sheet on compact
+/// width; the chat's side column on the Duo's inner display. The header stays put while the
+/// tab's content scrolls under it.
 struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     var onClose: () -> Void
+    /// Runs `/compact` with the composer's send options; the Compact button hides without it.
+    var onCompact: (() -> Void)?
 
+    @Environment(AppModel.self) private var model
     @State private var tab: Tab = .stats
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
@@ -16,8 +21,8 @@ struct WorkspaceInfoView: View {
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
-        case artifacts = "Artifacts"
         case changes = "Changes"
+        case artifacts = "Artifacts"
     }
 
     enum Detail: Hashable {
@@ -32,6 +37,8 @@ struct WorkspaceInfoView: View {
         }
     }
 
+    private var workspace: Workspace? { model.list?.workspace(store.workspaceId) }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -45,16 +52,17 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                SegmentedTabs(options: Tab.allCases.map(\.rawValue), selection: Binding(
-                    get: { Tab.allCases.firstIndex(of: tab) ?? 0 },
-                    set: { tab = Tab.allCases[$0] }
-                ))
+                Picker("Workspace info", selection: $tab) {
+                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 ScrollView {
                     Group {
                         switch tab {
-                        case .stats: StatsTab(store: store, chat: chat)
+                        case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
+                                              serverName: model.servers.current?.name, onCompact: onCompact)
                         case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                         case .changes: ChangesTab(store: store) { open(.file($0)) }
                         }
@@ -67,7 +75,8 @@ struct WorkspaceInfoView: View {
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color.xBg2)
+        .background(XumColor.surfacePrimary)
+        .presentationDragIndicator(.visible)
     }
 
     private func open(_ d: Detail) { withAnimation(.easeOut(duration: 0.2)) { detail = d } }
@@ -75,38 +84,65 @@ struct WorkspaceInfoView: View {
     private var header: some View {
         HStack(spacing: 8) {
             if detail != nil {
-                Button { withAnimation(.easeOut(duration: 0.2)) { detail = nil } } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
-                        .frame(width: 32, height: 32).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.xAccent)
-                .accessibilityLabel("Back")
+                roundButton("chevron.left", label: "Back") { withAnimation(.easeOut(duration: 0.2)) { detail = nil } }
+            } else {
+                roundButton("xmark", label: "Close", action: onClose)
             }
-            Text(detail?.title ?? "Workspace")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Color.xText)
+            Spacer(minLength: 8)
+            Text(detail?.title ?? workspace?.displayName ?? "Workspace")
+                .textStyle(.rowTitle, size: 17)
+                .foregroundStyle(XumColor.contentPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             if case .artifact? = detail, let shareText = store.lastReadText {
                 ShareLink(item: shareText) {
-                    Image(systemName: "square.and.arrow.up").font(.system(size: 14, weight: .semibold))
-                        .frame(width: 32, height: 32)
+                    Image(systemName: "square.and.arrow.up").font(.system(size: 15, weight: .semibold))
+                        .frame(width: 44, height: 44).contentShape(Circle())
                 }
-                .foregroundStyle(Color.xText2)
+                .foregroundStyle(XumColor.contentPrimary)
+                .glassCircle()
+                .accessibilityLabel("Share")
+            } else if detail == nil {
+                moreMenu
+            } else {
+                Color.clear.frame(width: 44, height: 44)
             }
-            Button(action: onClose) {
-                Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                    .frame(width: 32, height: 32).background(Color.xFill2, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.xText2)
-            .accessibilityLabel("Close")
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 4)
+    }
+
+    /// The list's own rows (WorkspaceActionItems), so names, icons and confirmations match.
+    private var moreMenu: some View {
+        Menu {
+            if let workspace {
+                WorkspaceActionItems(workspace: workspace, surface: .info)
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(XumColor.contentPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+                .glassCircle()
+        }
+        .accessibilityLabel("More: copy workspace name, fork, archive")
+    }
+
+    private func roundButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(XumColor.contentPrimary)
+        .glassCircle()
+        .accessibilityLabel(label)
     }
 
     private func refresh() async {
@@ -123,19 +159,20 @@ struct WorkspaceInfoView: View {
 private struct InfoSection<Content: View>: View {
     let title: String
     var trailing: String?
+    var trailingColor = XumColor.contentSecondary
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(title.uppercased()).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.xText3)
+                SectionLabel(title)
                 Spacer()
-                if let trailing { Text(trailing).font(.system(size: 12)).foregroundStyle(Color.xText3) }
+                if let trailing { Text(trailing).textStyle(.meta).monospacedDigit().foregroundStyle(trailingColor) }
             }
             .padding(.horizontal, 4)
             VStack(alignment: .leading, spacing: 0) { content }
-                .padding(.vertical, 4)
-                .background(Color.xCell, in: RoundedRectangle(cornerRadius: 14))
+                .padding(.vertical, 2)
+                .card(radius: 24)
         }
         .padding(.top, 14)
     }
@@ -145,20 +182,23 @@ private struct InfoRow: View {
     let label: String
     let value: String
     var detail: String?
+    var secondaryLabel = false
     var mono = true
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(label).font(.system(size: 15)).foregroundStyle(Color.xText)
+            Text(label).textStyle(.callout, size: 15).foregroundStyle(secondaryLabel ? XumColor.contentSecondary : XumColor.contentPrimary)
             Spacer(minLength: 12)
-            if let detail { Text(detail).font(.system(size: 13)).foregroundStyle(Color.xText3) }
+            if let detail { Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary) }
             Text(value)
-                .font(mono ? .xMono(14) : .system(size: 15))
-                .foregroundStyle(Color.xText)
+                .font(mono ? XumTextStyle.code.font(size: 14) : XumTextStyle.callout.font(size: 15))
+                .foregroundStyle(XumColor.contentPrimary)
                 .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
         .padding(.horizontal, 14)
-        .frame(minHeight: 40)
+        .frame(minHeight: 46)
     }
 }
 
@@ -168,8 +208,8 @@ private struct EmptyNote: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: icon).font(.system(size: 26)).foregroundStyle(Color.xText3)
-            Text(text).font(.system(size: 14)).foregroundStyle(Color.xText2).multilineTextAlignment(.center)
+            Image(systemName: icon).font(.system(size: 26)).foregroundStyle(XumColor.contentSecondary)
+            Text(text).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
@@ -206,57 +246,45 @@ enum InfoFormat {
 private struct StatsTab: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
+    let workspace: Workspace?
+    let serverName: String?
+    let onCompact: (() -> Void)?
 
-    /// Same budget as the composer's context ring.
-    private var contextLimit: Int { ModelName.contextWindow(store.contextModel ?? chat?.lastModel) }
+    private var contextModel: String? { store.contextModel ?? chat?.lastModel }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            summary
             if let tokens = store.contextTokens ?? chat?.contextTokens {
-                InfoSection(title: "Context", trailing: store.contextModel.map(ModelName.display)) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(InfoFormat.tokens(tokens)).font(.xMono(22, weight: .semibold)).foregroundStyle(Color.xText)
-                            Text("of \(InfoFormat.tokens(contextLimit)) tokens").font(.system(size: 13)).foregroundStyle(Color.xText2)
-                            Spacer()
-                            Text("\(Int(fraction(tokens) * 100))%").font(.xMono(14)).foregroundStyle(tint(tokens))
-                        }
-                        ProgressView(value: fraction(tokens)).tint(tint(tokens))
-                    }
-                    .padding(14)
+                InfoSection(title: "Context") {
+                    contextCard(ContextUse(tokens: tokens, window: ModelName.knownContextWindow(contextModel)))
                 }
             }
-            InfoSection(title: "Cost", trailing: store.hasUnknownCosts ? "some prices unknown" : nil) {
+            InfoSection(title: "Cost this session", trailing: store.usage.isEmpty ? nil : InfoFormat.cost(store.totalCost),
+                        trailingColor: XumColor.contentPrimary) {
                 if !store.usageLoaded {
                     ProgressView().frame(maxWidth: .infinity).padding(20)
                 } else if store.usage.isEmpty {
                     InfoRow(label: "No usage yet", value: "")
                 } else {
-                    InfoRow(label: "Session", value: InfoFormat.cost(store.totalCost))
-                    ForEach(store.usage) { u in
-                        Divider().padding(.leading, 14)
+                    ForEach(Array(store.usage.enumerated()), id: \.element.id) { i, u in
+                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
                         ModelUsageRow(usage: u)
+                    }
+                    if store.hasUnknownCosts {
+                        Divider().overlay(XumColor.border).padding(.leading, 14)
+                        Text("Some prices are unknown.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                            .padding(.horizontal, 14).frame(minHeight: 40)
                     }
                 }
             }
-            if let t = store.timing {
-                if let last = t.last {
-                    InfoSection(title: "Last response", trailing: last.model.map(ModelName.display)) {
-                        InfoRow(label: "Total", value: InfoFormat.ms(last.totalMs))
-                        InfoRow(label: "Time to first token", value: InfoFormat.ms(last.ttftMs))
-                        InfoRow(label: "Model", value: InfoFormat.ms(last.modelMs))
-                        InfoRow(label: "Tools", value: InfoFormat.ms(last.toolMs))
-                        if let tps = last.tokensPerSecond {
-                            InfoRow(label: "Output speed", value: String(format: "%.0f tok/s", tps))
-                        }
-                    }
-                }
-                InfoSection(title: "Session timing") {
-                    InfoRow(label: "Responses", value: "\(t.responses)")
-                    InfoRow(label: "Total time", value: InfoFormat.ms(t.sessionMs))
-                    InfoRow(label: "Tool time", value: InfoFormat.ms(t.sessionToolMs))
-                    InfoRow(label: "Avg. first token", value: InfoFormat.ms(t.avgTtftMs))
-                    InfoRow(label: "Output tokens", value: InfoFormat.tokens(t.sessionOutputTokens))
+            if let last = store.timing?.last {
+                InfoSection(title: "Timing") {
+                    InfoRow(label: "Last response", value: InfoFormat.ms(last.totalMs))
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "First token", value: InfoFormat.ms(last.ttftMs))
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "In tools", value: InfoFormat.ms(last.toolMs))
                 }
             }
         }
@@ -267,47 +295,99 @@ private struct StatsTab: View {
         }
     }
 
-    private func fraction(_ t: Int) -> Double { min(1, Double(t) / Double(contextLimit)) }
-    private func tint(_ t: Int) -> Color { fraction(t) > 0.85 ? .xBad : fraction(t) > 0.6 ? .xWarn : .xAccent }
+    @ViewBuilder private var summary: some View {
+        if let workspace {
+            VStack(spacing: 0) {
+                if !workspace.isScratch {
+                    InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                }
+                InfoRow(label: "Runs on", value: RunsOn.label(workspace.runtime), secondaryLabel: true, mono: false)
+                if let serverName {
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "Server", value: serverName, secondaryLabel: true, mono: false)
+                }
+            }
+            .padding(.vertical, 2)
+            .card(radius: 24)
+            .padding(.top, 8)
+        }
+    }
+
+    private func contextCard(_ use: ContextUse) -> some View {
+        HStack(spacing: 14) {
+            if let fraction = use.fraction {
+                ContextUseRing(fraction: fraction)
+                    .accessibilityLabel("\(Int((fraction * 100).rounded())) percent")
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(use.percentLabel ?? "\(InfoFormat.tokens(use.tokens)) tokens")
+                    .textStyle(.rowTitle, size: 17)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Text(contextDetail(use))
+                    .textStyle(.meta)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let onCompact {
+                Button("Compact", action: onCompact)
+                    .buttonStyle(CardChipStyle(kind: .secondary))
+                    .disabled(chat?.isStreaming == true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private func contextDetail(_ use: ContextUse) -> String {
+        var parts: [String] = []
+        if let window = use.window { parts.append("\(InfoFormat.tokens(use.tokens)) of \(InfoFormat.tokens(window)) tokens") }
+        if let contextModel { parts.append(ModelName.display(contextModel)) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// The context card's ring: the composer ring's colors at the card's size.
+private struct ContextUseRing: View {
+    let fraction: Double
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(XumColor.surfaceQuaternary, lineWidth: 7)
+            Circle()
+                .trim(from: 0, to: min(max(fraction, 0), 1))
+                .stroke(fraction > 0.6 ? ContextRing.color(fraction) : XumColor.contentPrimary, style: StrokeStyle(lineWidth: 7, lineCap: .butt))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 40, height: 40)
+        .padding(3)
+    }
 }
 
 private struct ModelUsageRow: View {
     let usage: ModelUsage
-    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() } } label: {
-                HStack {
-                    Text(ModelName.display(usage.model)).font(.system(size: 15)).foregroundStyle(Color.xText)
-                    Spacer(minLength: 12)
-                    Text(InfoFormat.tokens(usage.totalTokens) + " tok").font(.system(size: 13)).foregroundStyle(Color.xText3)
-                    Text(usage.hasUnknownCosts && usage.cost == 0 ? "–" : InfoFormat.cost(usage.cost))
-                        .font(.xMono(14)).foregroundStyle(Color.xText).monospacedDigit()
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.xText3)
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 40)
-                .contentShape(Rectangle())
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ModelName.display(usage.model)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                Text(breakdown).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.tail)
             }
-            .buttonStyle(.plain)
-            if expanded {
-                ForEach(usage.buckets.filter { $0.1.tokens > 0 }, id: \.0) { name, b in
-                    HStack {
-                        Text(name).font(.system(size: 13)).foregroundStyle(Color.xText2)
-                        Spacer()
-                        Text(InfoFormat.tokens(b.tokens)).font(.xMono(12)).foregroundStyle(Color.xText2)
-                        Text(b.cost.map(InfoFormat.cost) ?? "–").font(.xMono(12)).foregroundStyle(Color.xText3)
-                            .frame(minWidth: 56, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.leading, 12)
-                    .frame(minHeight: 28)
-                }
-                .padding(.bottom, 6)
-            }
+            Spacer(minLength: 12)
+            Text(usage.hasUnknownCosts && usage.cost == 0 ? "–" : InfoFormat.cost(usage.cost))
+                .textStyle(.callout, size: 15).monospacedDigit().foregroundStyle(XumColor.contentPrimary)
         }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 60)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// `in 1.2M · cached 9.4M · out 86k`, plus cache writes and reasoning when there are any.
+    private var breakdown: String {
+        let parts: [(String, ModelUsage.Bucket)] = [("in", usage.input), ("cached", usage.cached), ("write", usage.cacheCreate),
+                                                     ("out", usage.output), ("reasoning", usage.reasoning)]
+        return parts.filter { $0.1.tokens > 0 }.map { "\($0.0) \(InfoFormat.tokens($0.1.tokens))" }.joined(separator: " · ")
     }
 }
 
@@ -328,7 +408,7 @@ private struct ArtifactsTab: View {
             } else {
                 InfoSection(title: "\(store.artifacts.count) \(store.artifacts.count == 1 ? "file" : "files")") {
                     ForEach(Array(store.artifacts.enumerated()), id: \.element.id) { i, entry in
-                        if i > 0 { Divider().padding(.leading, 52) }
+                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 52) }
                         Button { onOpen(entry) } label: { ArtifactRow(entry: entry) }
                             .buttonStyle(.plain)
                     }
@@ -353,14 +433,14 @@ private struct ArtifactRow: View {
         HStack(spacing: 12) {
             Image(systemName: ArtifactKind.icon(entry.kind))
                 .font(.system(size: 15))
-                .foregroundStyle(Color.xAccent)
+                .foregroundStyle(XumColor.contentPrimary)
                 .frame(width: 26)
             VStack(alignment: .leading, spacing: 2) {
-                Text((entry.path as NSString).lastPathComponent).font(.system(size: 15)).foregroundStyle(Color.xText).lineLimit(1)
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(Color.xText3).lineLimit(1)
+                Text((entry.path as NSString).lastPathComponent).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text(subtitle).textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.xText3)
+            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 52)
@@ -410,7 +490,7 @@ private struct ArtifactPreview: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color.xBg)
+        .background(XumColor.surfacePrimary)
         .task {
             do { content = try await store.readArtifact(entry.path) } catch { self.error = error.localizedDescription }
         }
@@ -448,7 +528,7 @@ private struct ArtifactPreview: View {
 
     private func mono(_ text: String) -> some View {
         ScrollView(.horizontal) {
-            Text(text).font(.xMono(12.5)).foregroundStyle(Color.xText).textSelection(.enabled).padding(16)
+            Text(text).font(.geistMono(12.5)).foregroundStyle(XumColor.contentPrimary).textSelection(.enabled).padding(16)
         }
     }
 
@@ -544,7 +624,7 @@ private struct ChangesTab: View {
             let removed = store.changes.reduce(0) { $0 + $1.removed }
             InfoSection(title: "\(store.changes.count) \(store.changes.count == 1 ? "file" : "files") · +\(added) −\(removed)", trailing: store.changesBase.map { "vs \($0)" }) {
                 ForEach(Array(store.changes.enumerated()), id: \.element.id) { i, f in
-                    if i > 0 { Divider().padding(.leading, 14) }
+                    if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
                     Button { onOpen(f) } label: { ChangeRow(file: f) }.buttonStyle(.plain)
                 }
             }
@@ -558,17 +638,16 @@ private struct ChangeRow: View {
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text((file.path as NSString).lastPathComponent).font(.xMono(14)).foregroundStyle(Color.xText).lineLimit(1)
+                Text((file.path as NSString).lastPathComponent).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
                 let dir = (file.path as NSString).deletingLastPathComponent
                 if !dir.isEmpty || file.untracked {
                     Text([dir.isEmpty ? nil : dir, file.untracked ? "new" : nil].compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 12)).foregroundStyle(Color.xText3).lineLimit(1).truncationMode(.head)
+                        .textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.head)
                 }
             }
             Spacer(minLength: 8)
-            Text("+\(file.added)").font(.xMono(12)).foregroundStyle(Color.xOk)
-            Text("−\(file.removed)").font(.xMono(12)).foregroundStyle(Color.xBad)
-            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.xText3)
+            DiffStatText(additions: file.added, deletions: file.removed)
+            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 50)
@@ -598,7 +677,7 @@ private struct FileDiffView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color.xCodeBg)
+        .background(XumColor.surfacePrimary)
         .task {
             do {
                 let out = try await store.diff(file)
@@ -613,11 +692,11 @@ private struct FileDiffView: View {
     private func row(_ line: String) -> some View {
         let isHunk = line.hasPrefix("@@")
         let add = line.hasPrefix("+"), del = line.hasPrefix("-")
-        return Text(isHunk ? AttributedString(line) : Syntax.highlight(line.isEmpty ? " " : line))
-            .font(.xMono(12.5))
-            .foregroundStyle(isHunk ? Color.xThink : Color.xText)
+        return Text(isHunk ? AttributedString(line) : Syntax.highlight(line.isEmpty ? " " : line, path: file.path))
+            .textStyle(.code, size: 12.5)
+            .foregroundStyle(isHunk ? XumColor.highlightSky : XumColor.contentPrimary)
             .padding(.horizontal, 12)
             .frame(minWidth: 600, minHeight: 20, alignment: .leading)
-            .background(add ? Color.xDiffAdd : del ? Color.xDiffDel : Color.clear)
+            .background(add ? XumColor.surfaceGitAdded : del ? XumColor.surfaceGitDeleted : Color.clear)
     }
 }

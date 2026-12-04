@@ -1,0 +1,7 @@
+// Signing for App Store Connect archives, passed by ios/scripts/testflight.sh
+// with `xcodebuild -xcconfig`. The archive signs automatically; with the App
+// Store Connect API key, Xcode creates the profiles it needs.
+CODE_SIGNING_ALLOWED = YES
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development
+PRODUCT_BUNDLE_IDENTIFIER = $(XUM_BUNDLE_ID:default=com.coder.xum.ios)

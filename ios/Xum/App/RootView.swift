@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var model = model
@@ -17,21 +18,32 @@ struct RootView: View {
         }
         .sheet(item: sheetBinding) { sheet in
             switch sheet {
-            case .connectLink(let prefill): ConnectLinkSheet(prefill: prefill)
             case .servers: ServersSheet()
             case .newChat(let path): NewChatView(projectPath: path)
+            case .signIn(let id): SignInSheet(serverID: id)
+            case .archived: ArchivedWorkspacesView()
             case .scanner: EmptyView()
             }
         }
-        .fullScreenCover(isPresented: scannerBinding) { ScannerView() }
+        .modifier(WorkspaceDialogs())
+        .fullScreenCover(isPresented: scannerBinding) {
+            ScannerView { model.openAddServer(prefill: $0) }
+        }
+        // Launch and every return to the foreground probe all servers (docs/01 §5).
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { model.appBecameActive() }
+        }
     }
 
+    /// Closing a server sheet drops the screens pushed in it (`AppModel.sheet`), so it opens on
+    /// its root next time.
     private var sheetBinding: Binding<AppSheet?> {
         Binding(get: { model.sheet == .scanner ? nil : model.sheet }, set: { model.sheet = $0 })
     }
 
     private var scannerBinding: Binding<Bool> {
-        Binding(get: { model.sheet == .scanner }, set: { if !$0 { model.sheet = nil } })
+        // The scanner's own handler may already have opened another sheet in its place.
+        Binding(get: { model.sheet == .scanner }, set: { if !$0, model.sheet == .scanner { model.sheet = nil } })
     }
 }
 
@@ -43,20 +55,27 @@ struct CompactRootView: View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
             Tab("Workspaces", systemImage: "folder", value: AppTab.workspaces) {
-                NavigationStack(path: $model.path) {
-                    WorkspacesView()
-                        .navigationDestination(for: String.self) { ChatView(workspaceId: $0).id($0) }
+                // A server that needs a sign-in shows it here, with the server pill and the tab
+                // bar still in place (docs/01 §6.1).
+                if let id = model.signInNeededID {
+                    ServerSignInScreen(serverID: id)
+                } else {
+                    NavigationStack(path: $model.path) {
+                        WorkspacesView()
+                            .clearsFloatingTabBar()
+                            .navigationDestination(for: String.self) { ChatView(workspaceId: $0).id($0) }
+                    }
                 }
             }
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
-                NavigationStack { InboxView() }
+                NavigationStack { InboxView() }.clearsFloatingTabBar()
             }
-            .badge(model.list?.waitingCount ?? 0)
+            .badge(model.list?.summary.badge ?? 0)
             Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
-                NavigationStack { SettingsView() }
+                NavigationStack { SettingsView() }.clearsFloatingTabBar()
             }
             Tab(value: AppTab.search, role: .search) {
-                NavigationStack { SearchView() }
+                NavigationStack { SearchView() }.clearsFloatingTabBar()
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
@@ -102,29 +121,33 @@ struct RegularRootView: View {
         switch model.tab {
         case .inbox: InboxView()
         case .settings: SettingsView()
-        case .search: SearchView()
+        case .search: SearchView().toolbar { ListToolbar() }
         case .workspaces: WorkspacesView()
         }
     }
 
     @ViewBuilder private var detail: some View {
         if model.tab == .settings, let page = model.settingsPage {
-            NavigationStack { page.view }.id(page)
+            NavigationStack { page.view }.id("\(page)|\(model.servers.currentID ?? "")")
+        } else if model.tab == .workspaces, let id = model.signInNeededID {
+            ServerSignInScreen(serverID: id)
         } else if let id = model.shownWorkspaceId {
             ChatView(workspaceId: id).id(id)
         } else {
-            ContentUnavailableView("Pick a workspace", systemImage: "folder", description: Text("Its chat opens here."))
+            EmptyStateView("Pick a workspace", systemImage: "folder", description: "Its chat opens here.")
+                .background(XumColor.surfacePrimary)
         }
     }
 }
 
-/// Sidebar tabs (`.sbtabs`): 48 high capsule on `fill2`; the selected tab is raised with its label,
+/// Sidebar tabs (`.sbtabs`): 48 high capsule on `surface-secondary`; the selected tab is raised with its label,
 /// the others are icon only.
 struct SidebarTabs: View {
     @Environment(AppModel.self) private var model
 
     private let tabs: [(AppTab, String, String)] = [
         (.workspaces, "Workspaces", "folder"), (.inbox, "Inbox", "tray"), (.settings, "Settings", "gearshape"),
+        (.search, "Search", "magnifyingglass"),
     ]
 
     var body: some View {
@@ -136,15 +159,15 @@ struct SidebarTabs: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: icon)
-                        if selected { Text(label).font(.system(size: 14, weight: .semibold)) }
+                        if selected { Text(label).font(.geist(14, weight: .semibold)) }
                     }
-                    .foregroundStyle(selected ? Color.xAccent : Color.xText2)
+                    .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
                     .frame(maxWidth: selected ? .infinity : 52, minHeight: 40)
-                    .background(selected ? Color.xRaised : .clear, in: Capsule())
+                    .background(selected ? XumColor.surfaceTertiary : .clear, in: Capsule())
                     .overlay(alignment: .topTrailing) {
-                        if tab == .inbox, let n = model.list?.waitingCount, n > 0 {
-                            Text("\(n)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                                .frame(minWidth: 17, minHeight: 17).background(Color.xAccentFill, in: Capsule())
+                        if tab == .inbox, let n = model.list?.summary.badge, n > 0 {
+                            Text("\(n)").font(.geist(11, weight: .semibold)).foregroundStyle(XumColor.contentInvert)
+                                .frame(minWidth: 17, minHeight: 17).background(XumColor.surfaceInvertPrimary, in: Capsule())
                                 .offset(x: -6, y: 2)
                         }
                     }
@@ -152,11 +175,13 @@ struct SidebarTabs: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(label)
+                .accessibilityValue(tab == .inbox && (model.list?.summary.badge ?? 0) > 0 ? "\(model.list?.summary.badge ?? 0) need you" : "")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(4)
         .frame(height: 48)
-        .background(Color.xFill2, in: Capsule())
+        .background(XumColor.surfaceSecondary, in: Capsule())
         .glassEffect(.regular, in: .capsule)
     }
 }
@@ -165,4 +190,12 @@ extension EnvironmentValues {
     /// The split view's sidebar column reports a compact size class, so screens shown there
     /// (Workspaces) read this to switch to the sidebar row style.
     @Entry var inSidebar = false
+}
+
+private extension View {
+    /// The tab bar grows back from its minimized pills when a list reaches its end, so the last
+    /// row needs room below it to stay clear of the bar at rest.
+    func clearsFloatingTabBar() -> some View {
+        contentMargins(.bottom, 24, for: .scrollContent)
+    }
 }

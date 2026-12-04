@@ -27,35 +27,33 @@ struct SearchView: View {
                     Button {
                         model.open(w.id)
                     } label: {
-                        HStack(spacing: 12) {
+                        HStack(spacing: XumMetrics.space12) {
                             Image(systemName: w.isScratch ? "message" : "arrow.triangle.branch")
-                                .font(.system(size: 18))
-                                .foregroundStyle(Color.xText3)
+                                .font(.system(size: 16))
+                                .foregroundStyle(XumColor.contentSecondary)
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(w.displayName)
-                                    .font(.xMono(15, weight: .medium))
-                                    .foregroundStyle(Color.xText)
+                                    .textStyle(w.isScratch ? .rowTitle : .codeTitle, size: w.isScratch ? nil : 15)
+                                    .foregroundStyle(XumColor.contentPrimary)
                                     .lineLimit(1)
                                 Text(w.projectName)
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(Color.xText2)
+                                    .textStyle(.caption)
+                                    .foregroundStyle(XumColor.contentSecondary)
                                     .lineLimit(1)
                             }
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 60)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color.xCell))
+                    .surfaceListRow(minHeight: 60)
                 }
-                .listStyle(.plain)
+                .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
             }
         }
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Search")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Workspaces and projects")
     }

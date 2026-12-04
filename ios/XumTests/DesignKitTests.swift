@@ -1,0 +1,56 @@
+import SwiftUI
+import Testing
+import UIKit
+@testable import Xum
+
+@MainActor
+struct DesignKitTests {
+    /// Every text style renders in a bundled face; a missing or misnamed file would fall back to
+    /// the system font without an error.
+    @Test func bundledFacesRegister() {
+        #expect(XumFonts.register())
+        for face in XumFonts.Face.allCases {
+            #expect(XumFonts.fileURL(face) != nil, "\(face.rawValue) is not in the bundle")
+            #expect(UIFont(name: face.rawValue, size: 12)?.fontName == face.rawValue)
+        }
+        for style in XumTextStyle.allCases {
+            #expect(style.uiFont?.fontName == style.spec.face.rawValue)
+        }
+    }
+
+    /// Tokens follow the appearance setting, and text stays readable on the screen background in
+    /// both: a token that ignored the trait would keep its dark value on a white screen.
+    @Test func tokensResolvePerAppearance() {
+        let light = UITraitCollection(userInterfaceStyle: .light)
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        func luminance(_ color: Color, _ traits: UITraitCollection) -> CGFloat {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            UIColor(color).resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a)
+            func lin(_ c: CGFloat) -> CGFloat { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+            return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        func contrast(_ a: Color, _ b: Color, _ traits: UITraitCollection) -> CGFloat {
+            let (x, y) = (luminance(a, traits), luminance(b, traits))
+            return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+        }
+        for token in [XumColor.surfacePrimary, XumColor.surfaceSecondary, XumColor.contentPrimary, XumColor.contentSecondary, XumColor.contentLink] {
+            #expect(luminance(token, light) != luminance(token, dark))
+        }
+        for traits in [light, dark] {
+            #expect(contrast(XumColor.contentPrimary, XumColor.surfacePrimary, traits) >= 7)
+            #expect(contrast(XumColor.contentSecondary, XumColor.surfaceSecondary, traits) >= 4.5)
+            #expect(contrast(XumColor.contentInvert, XumColor.surfaceInvertPrimary, traits) >= 7)
+        }
+    }
+
+    /// The row glyph's state precedence: a running turn wins over a pending question, which wins
+    /// over finished todos.
+    @Test func statusPrecedence() {
+        #expect(StatusAppearance(streaming: true, attention: .question("q"), todosDone: true, scratch: false) == .working)
+        #expect(StatusAppearance(streaming: false, attention: .question("q"), todosDone: true, scratch: false) == .waiting)
+        #expect(StatusAppearance(streaming: false, attention: .error("e"), todosDone: true, scratch: false) == .error)
+        #expect(StatusAppearance(streaming: false, attention: nil, todosDone: true, scratch: true) == .done)
+        #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: true) == .chat)
+        #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: false) == .idle)
+    }
+}

@@ -61,7 +61,9 @@ struct ChatStoreCompactionTests {
         s.apply(["type": "message", "id": "u", "role": "user", "metadata": ["historySequence": 0],
                  "parts": [["type": "file", "url": "data:image/png;base64,AA", "mediaType": "image/png", "filename": "shot.png"],
                            ["type": "file", "url": "data:text/plain;base64,AA", "mediaType": "text/plain"]]])
-        #expect(s.messages.first?.files == [AttachedFile(name: "shot.png", mediaType: "image/png"), AttachedFile(name: "File", mediaType: "text/plain")])
+        #expect(s.messages.first?.files == [AttachedFile(name: "shot.png", mediaType: "image/png", url: "data:image/png;base64,AA"),
+                                            AttachedFile(name: "File", mediaType: "text/plain", url: "data:text/plain;base64,AA")])
+        #expect(s.messages.first?.files.map(\.isImage) == [true, false])
     }
 }
 

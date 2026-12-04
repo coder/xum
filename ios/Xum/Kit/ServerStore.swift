@@ -1,22 +1,118 @@
 import Foundation
 import Observation
 
+/// A saved server (docs/01 §3): its addresses and how this device signs in. The secret itself is
+/// only in Keychain.
 struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String
-    var baseURL: URL
-    var tokenLast4: String
+    /// Never empty; the user's order of preference.
+    var addresses: [ServerAddress]
+    var credentialKind: CredentialKind
+    /// Last four of a token; nil for a session or no sign-in.
+    var credentialHint: String?
+    /// GitHub session only: the server ends it 30 days later.
+    var sessionCreatedAt: Date?
+    /// The Bonjour instance name last seen for this server.
+    var bonjourName: String?
     var addedAt: Date
     var lastVersion: String?
+    var lastConnectedAt: Date?
 
-    /// `devbox.tail4e2c.ts.net:3000`
-    var hostLabel: String {
-        let h = baseURL.host() ?? baseURL.absoluteString
-        if let p = baseURL.port { return "\(h):\(p)" }
-        return h
+    init(id: String = UUID().uuidString, name: String, addresses: [ServerAddress], credentialKind: CredentialKind,
+         credentialHint: String? = nil, sessionCreatedAt: Date? = nil, bonjourName: String? = nil,
+         addedAt: Date = Date(), lastVersion: String? = nil, lastConnectedAt: Date? = nil) {
+        self.id = id
+        self.name = name
+        self.addresses = addresses
+        self.credentialKind = credentialKind
+        self.credentialHint = credentialHint
+        self.sessionCreatedAt = sessionCreatedAt
+        self.bonjourName = bonjourName
+        self.addedAt = addedAt
+        self.lastVersion = lastVersion
+        self.lastConnectedAt = lastConnectedAt
+    }
+
+    /// The preferred address.
+    var baseURL: URL { addresses[0].url }
+    var hostLabel: String { addresses[0].label }
+    var sessionEndsAt: Date? { sessionCreatedAt?.addingTimeInterval(ServerCredential.sessionLifetime) }
+
+    func address(_ url: URL) -> ServerAddress? { addresses.first { $0.url == url } }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, addresses, credentialKind, credentialHint, sessionCreatedAt, bonjourName, addedAt, lastVersion, lastConnectedAt
+        // v1 (`baseURL`, `tokenLast4`): read from a v1 file, and written for the previous build.
+        case baseURL, tokenLast4
+    }
+
+    /// Whether this came from the v1 shape, so the store writes the migrated file once.
+    private(set) var decodedFromV1 = false
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        addedAt = try c.decode(Date.self, forKey: .addedAt)
+        lastVersion = try c.decodeIfPresent(String.self, forKey: .lastVersion)
+        if let addresses = try c.decodeIfPresent([ServerAddress].self, forKey: .addresses), !addresses.isEmpty {
+            self.addresses = addresses
+            credentialKind = try c.decode(CredentialKind.self, forKey: .credentialKind)
+            credentialHint = try c.decodeIfPresent(String.self, forKey: .credentialHint)
+            sessionCreatedAt = try c.decodeIfPresent(Date.self, forKey: .sessionCreatedAt)
+            bonjourName = try c.decodeIfPresent(String.self, forKey: .bonjourName)
+            lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        } else {
+            let url = try c.decode(URL.self, forKey: .baseURL)
+            // The user consented to plain HTTP when they added an http server.
+            addresses = [ServerAddress(url: url, source: .user, allowsPlainHTTP: url.scheme?.lowercased() == "http")]
+            // Records from before sign-in kinds existed always held a server token.
+            credentialKind = try c.decodeIfPresent(CredentialKind.self, forKey: .credentialKind) ?? .token
+            let last4 = try c.decodeIfPresent(String.self, forKey: .tokenLast4) ?? ""
+            credentialHint = credentialKind == .token && !last4.isEmpty ? last4 : nil
+            decodedFromV1 = true
+        }
+        let decodedName = try c.decode(String.self, forKey: .name).trimmingCharacters(in: .whitespaces)
+        name = decodedName.isEmpty ? ServerAddress.suggestedName(for: addresses[0].url) : decodedName
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(addresses, forKey: .addresses)
+        try c.encode(credentialKind, forKey: .credentialKind)
+        try c.encodeIfPresent(credentialHint, forKey: .credentialHint)
+        try c.encodeIfPresent(sessionCreatedAt, forKey: .sessionCreatedAt)
+        try c.encodeIfPresent(bonjourName, forKey: .bonjourName)
+        try c.encode(addedAt, forKey: .addedAt)
+        try c.encodeIfPresent(lastVersion, forKey: .lastVersion)
+        try c.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
+        // The build before v2 requires these to decode the file at all: written so a rollback
+        // keeps the saved servers.
+        try c.encode(baseURL, forKey: .baseURL)
+        try c.encode(credentialHint ?? "", forKey: .tokenLast4)
+    }
+
+    static func == (a: ServerRecord, b: ServerRecord) -> Bool {
+        a.id == b.id && a.name == b.name && a.addresses == b.addresses && a.credentialKind == b.credentialKind
+            && a.credentialHint == b.credentialHint && a.sessionCreatedAt == b.sessionCreatedAt && a.bonjourName == b.bonjourName
+            && a.addedAt == b.addedAt && a.lastVersion == b.lastVersion && a.lastConnectedAt == b.lastConnectedAt
+    }
+
+    func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+extension Array where Element == ServerRecord {
+    /// The saved server an address (same scheme, host, port and path) or a Bonjour name belongs to.
+    func match(url: URL, bonjourName: String? = nil) -> ServerRecord? {
+        if let hit = first(where: { $0.address(url) != nil }) { return hit }
+        if let bonjourName { return first { $0.bonjourName == bonjourName } }
+        return nil
     }
 }
 
+/// The pre-v2 status, kept read-only so screens written against it still build.
 enum ServerReachability: Equatable, Sendable {
     case unknown
     case checking
@@ -25,103 +121,383 @@ enum ServerReachability: Equatable, Sendable {
     case offline(since: Date)
 }
 
-/// Saved servers (JSON in Application Support; tokens only in Keychain) and the current one.
+/// Saved servers (JSON in Application Support; secrets only in Keychain), the current one, and
+/// what the last probe of each found.
 @Observable
 final class ServerStore {
     private(set) var servers: [ServerRecord] = []
     var currentID: String? {
-        didSet { UserDefaults.standard.set(currentID, forKey: "xum.currentServer") }
+        didSet { defaults.set(currentID, forKey: "xum.currentServer") }
     }
-    var reachability: [String: ServerReachability] = [:]
+    private(set) var status: [String: ServerStatus] = [:]
+    /// The address that answered the last probe, per server.
+    private(set) var activeURL: [String: URL] = [:]
+    /// Last `/version` round trip per address.
+    private(set) var latency: [URL: Int] = [:]
+    private(set) var lastChecked: [String: Date] = [:]
+    /// Whether the server offers GitHub sign-in, from its options; in memory only.
+    private(set) var offersGitHub: [String: Bool] = [:]
+    /// A saved server Bonjour found again on another port (docs/01 §9).
+    private(set) var movedNearby: [String: MovedAddress] = [:]
+    /// Called after a probe changes a server's status or the address in use.
+    var onProbe: ((_ id: String, _ before: ServerStatus?, _ activeChanged: Bool) -> Void)?
+
+    struct MovedAddress: Equatable, Sendable {
+        var oldPort: Int?
+        var newPort: Int?
+    }
+
+    var reachability: [String: ServerReachability] {
+        status.mapValues { s in
+            switch s {
+            case .checking: .checking
+            case .connected(let ms, let v, _): .online(latencyMs: ms, version: v)
+            case .signInNeeded: .unauthorized
+            case .offline(let since, _): .offline(since: since)
+            }
+        }
+    }
 
     private let fileURL: URL
+    private let secrets: SecretStore
+    private let defaults: UserDefaults
+    let transport: HTTPTransport
+    /// Tests route the store's API clients through `transport` too.
+    private let clientTransport: HTTPTransport?
+    private let now: () -> Date
 
-    init(fileURL: URL? = nil) {
+    enum SaveError: Error, Equatable, LocalizedError {
+        case keychain
+        var errorDescription: String? { "Could not save the sign-in on this \(DeviceNoun.current)." }
+    }
+
+    init(fileURL: URL? = nil, secrets: SecretStore = KeychainSecretStore(), defaults: UserDefaults = .standard,
+         transport: HTTPTransport = APIClient.liveTransport, routeClients: Bool = false, now: @escaping () -> Date = Date.init) {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = fileURL ?? dir.appending(path: "servers.json")
+        self.secrets = secrets
+        self.defaults = defaults
+        self.transport = transport
+        clientTransport = routeClients ? transport : nil
+        self.now = now
         if let d = try? Data(contentsOf: self.fileURL), let s = try? JSONDecoder().decode([ServerRecord].self, from: d) {
             servers = s
+            if s.contains(where: \.decodedFromV1) { persist() }
         }
-        let saved = UserDefaults.standard.string(forKey: "xum.currentServer")
+        let saved = defaults.string(forKey: "xum.currentServer")
         currentID = servers.contains(where: { $0.id == saved }) ? saved : servers.first?.id
     }
 
     var current: ServerRecord? { servers.first { $0.id == currentID } }
+    var currentStatus: ServerStatus? { currentID.flatMap { status[$0] } }
 
-    func client(for server: ServerRecord) -> APIClient? {
-        guard let t = Keychain.token(for: server.id) else { return nil }
-        return APIClient(baseURL: server.baseURL, token: t)
+    func server(_ id: String) -> ServerRecord? { servers.first { $0.id == id } }
+
+    /// `nil` for a server without auth, and when the Keychain item is gone: a restored backup or a
+    /// new device does not carry this-device-only items.
+    func credential(for id: String) -> ServerCredential? {
+        guard let rec = server(id), let secret = secrets.secret(for: id) else { return nil }
+        return ServerCredential(kind: rec.credentialKind, secret: secret)
     }
 
-    var currentClient: APIClient? { current.flatMap(client(for:)) }
+    func credentialKind(for id: String) -> CredentialKind { server(id)?.credentialKind ?? .none }
 
-    /// Adds (or updates, matching on base URL) a server and makes it current.
+    /// The address calls go to: the one that last answered, else the first, skipping plain HTTP
+    /// the user has not allowed (docs/01 §10) unless no other address is left.
+    func url(for server: ServerRecord) -> URL {
+        let candidates = (activeURL[server.id].flatMap(server.address).map { [$0] } ?? []) + server.addresses
+        return (candidates.first(where: \.mayCarryCredentials) ?? candidates[0]).url
+    }
+
+    func client(for server: ServerRecord) -> APIClient {
+        let url = url(for: server)
+        // No address may carry it: call without it, which a server with auth answers with 401.
+        let credential = server.address(url)?.mayCarryCredentials == true ? credential(for: server.id) : nil
+        let id = server.id
+        var c = APIClient(baseURL: url, credential: credential, transport: clientTransport) { [weak self] in
+            self?.markUnauthorized(id, credential: credential)
+        }
+        c.onTransportFailure = { [weak self] in self?.lostConnection(id) }
+        c.providerOptions = { [weak self] in self?.providerOptions?(id) }
+        return c
+    }
+
+    /// The saved provider options of a server, by id (AppModel's server config).
+    var providerOptions: ((String) -> JSONValue?)?
+
+    private var probing: Set<String> = []
+
+    /// A call lost the server: probe it now (once at a time, at most every few seconds), so a
+    /// server that went away turns Offline while its list is on screen (docs/01 §7.7).
+    func lostConnection(_ id: String) {
+        guard !probing.contains(id), lastChecked[id].map({ now().timeIntervalSince($0) > 3 }) ?? true else { return }
+        probing.insert(id)
+        Task {
+            await refresh(id)
+            probing.remove(id)
+        }
+    }
+
+    var currentClient: APIClient? { current.map(client(for:)) }
+
+    /// Any 401 moves the server to Sign-in needed at once. One from a client built before a
+    /// sign-in must not mark the new credential rejected.
+    func markUnauthorized(_ id: String, credential: ServerCredential?) {
+        guard let rec = server(id), self.credential(for: id) == credential else { return }
+        let reason = ServerProbe.signInReason(sent: credential, sessionCreatedAt: rec.sessionCreatedAt, now: now())
+        let before = status[id]
+        guard before != .signInNeeded(reason) else { return }
+        status[id] = .signInNeeded(reason)
+        onProbe?(id, before, false)
+    }
+
+    // MARK: Adding and signing in
+
+    /// Saves a server once sign-in succeeded (or none is needed) and makes it current. An address
+    /// or Bonjour name a saved server already has updates that server instead of adding another.
+    /// Throws, and saves nothing, when Keychain refuses the credential.
     @discardableResult
-    func add(link: ConnectionLink, name: String, version: String?) -> ServerRecord {
-        if let i = servers.firstIndex(where: { $0.baseURL == link.baseURL }) {
-            servers[i].name = name
-            servers[i].tokenLast4 = link.tokenLast4
+    func save(address: ServerAddress, name: String, version: String?, credential: ServerCredential?,
+              bonjourName: String? = nil) throws(SaveError) -> ServerRecord {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let finalName = trimmed.isEmpty ? ServerAddress.suggestedName(for: address.url) : trimmed
+        if let existing = servers.match(url: address.url, bonjourName: bonjourName),
+           let i = servers.firstIndex(where: { $0.id == existing.id }) {
+            if let credential { try store(credential, at: i) }
+            if let j = servers[i].addresses.firstIndex(where: { $0.url == address.url }) {
+                servers[i].addresses[j].allowsPlainHTTP = servers[i].addresses[j].allowsPlainHTTP || address.allowsPlainHTTP
+            } else {
+                servers[i].addresses.insert(address, at: 0)
+            }
+            if credential == nil { setNoAuth(at: i) }
             servers[i].lastVersion = version ?? servers[i].lastVersion
-            Keychain.save(token: link.token, for: servers[i].id)
+            servers[i].bonjourName = bonjourName ?? servers[i].bonjourName
             currentID = servers[i].id
+            status[servers[i].id] = nil
             persist()
             return servers[i]
         }
-        let rec = ServerRecord(id: UUID().uuidString, name: name, baseURL: link.baseURL, tokenLast4: link.tokenLast4, addedAt: Date(), lastVersion: version)
-        Keychain.save(token: link.token, for: rec.id)
+        let id = UUID().uuidString
+        if let credential, !secrets.save(credential.secret, for: id) { throw .keychain }
+        var rec = ServerRecord(id: id, name: finalName, addresses: [address], credentialKind: credential?.kind ?? .none,
+                               bonjourName: bonjourName, lastVersion: version)
+        if let credential { apply(credential, to: &rec) }
         servers.append(rec)
-        currentID = rec.id
+        currentID = id
         persist()
         return rec
     }
 
-    func rename(_ id: String, to name: String) {
+    /// Replaces the server's credential after a sign-in. Throws when Keychain refuses it; the old
+    /// one stays.
+    func setCredential(_ credential: ServerCredential, for id: String) throws(SaveError) {
         guard let i = servers.firstIndex(where: { $0.id == id }) else { return }
-        servers[i].name = name
+        try store(credential, at: i)
+        status[id] = nil
+        persist()
+    }
+
+    private func store(_ credential: ServerCredential, at i: Int) throws(SaveError) {
+        guard secrets.save(credential.secret, for: servers[i].id) else { throw .keychain }
+        apply(credential, to: &servers[i])
+    }
+
+    private func apply(_ credential: ServerCredential, to rec: inout ServerRecord) {
+        rec.credentialKind = credential.kind
+        rec.credentialHint = credential.hint
+        rec.sessionCreatedAt = credential.kind == .githubSession ? now() : nil
+    }
+
+    private func setNoAuth(at i: Int) {
+        guard servers[i].credentialKind != .none || secrets.secret(for: servers[i].id) != nil else { return }
+        secrets.delete(servers[i].id)
+        servers[i].credentialKind = .none
+        servers[i].credentialHint = nil
+        servers[i].sessionCreatedAt = nil
+    }
+
+    /// Removes this device's credential; the server then needs a sign-in.
+    func clearCredential(_ id: String) {
+        guard let i = servers.firstIndex(where: { $0.id == id }) else { return }
+        secrets.delete(id)
+        servers[i].credentialHint = nil
+        servers[i].sessionCreatedAt = nil
+        if servers[i].credentialKind == .githubSession { servers[i].credentialKind = .token }
+        status[id] = .signInNeeded(.noCredential)
+        persist()
+    }
+
+    /// Signs out (docs/01 §6.3): revoke this device's GitHub session on the server, then forget it
+    /// here either way. Returns false when the revoke did not reach the server.
+    @discardableResult
+    func signOut(_ id: String) async -> Bool {
+        var revoked = true
+        let signedOut = credential(for: id)
+        if let s = server(id), case .githubSession = signedOut {
+            revoked = (try? await client(for: s).revokeCurrentSession()) != nil
+        }
+        // A sign-in that finished during the revoke stored a newer credential: keep it.
+        if credential(for: id) == signedOut { clearCredential(id) }
+        return revoked
+    }
+
+    // MARK: Editing
+
+    func rename(_ id: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let i = servers.firstIndex(where: { $0.id == id }) else { return }
+        servers[i].name = trimmed
+        persist()
+    }
+
+    /// Adds an address unless the server has it; another saved server's address is refused.
+    @discardableResult
+    func addAddress(_ address: ServerAddress, to id: String, first: Bool = false) -> Bool {
+        guard let i = servers.firstIndex(where: { $0.id == id }),
+              servers.match(url: address.url) == nil || servers[i].address(address.url) != nil else { return false }
+        if let j = servers[i].addresses.firstIndex(where: { $0.url == address.url }) {
+            if first { servers[i].addresses.insert(servers[i].addresses.remove(at: j), at: 0) }
+        } else if first {
+            servers[i].addresses.insert(address, at: 0)
+        } else {
+            servers[i].addresses.append(address)
+        }
+        persist()
+        return true
+    }
+
+    /// Never removes the last address.
+    func removeAddress(_ url: URL, from id: String) {
+        guard let i = servers.firstIndex(where: { $0.id == id }), servers[i].addresses.count > 1 else { return }
+        servers[i].addresses.removeAll { $0.url == url }
+        if activeURL[id] == url { activeURL[id] = nil }
+        persist()
+    }
+
+    func allowPlainHTTP(_ url: URL, for id: String) {
+        guard let i = servers.firstIndex(where: { $0.id == id }),
+              let j = servers[i].addresses.firstIndex(where: { $0.url == url }) else { return }
+        servers[i].addresses[j].allowsPlainHTTP = true
         persist()
     }
 
     func forget(_ id: String) {
-        Keychain.delete(id: id)
+        secrets.delete(id)
         servers.removeAll { $0.id == id }
-        reachability[id] = nil
+        status[id] = nil
+        activeURL[id] = nil
         if currentID == id { currentID = servers.first?.id }
         persist()
     }
 
-    /// Probes `/version` then an authenticated call, for the status dots and latency chips.
-    func refreshReachability(_ server: ServerRecord) async {
-        if reachability[server.id] == nil { reachability[server.id] = .checking }
-        do {
-            let (version, ms) = try await APIClient.probe(server.baseURL)
-            if let c = client(for: server) {
-                do {
-                    _ = try await c.call("projects/list")
-                    reachability[server.id] = .online(latencyMs: ms, version: version.short)
-                    if let i = servers.firstIndex(where: { $0.id == server.id }), servers[i].lastVersion != version.short {
-                        servers[i].lastVersion = version.short
-                        persist()
-                    }
-                } catch APIError.unauthorized {
-                    reachability[server.id] = .unauthorized
-                }
-            } else {
-                // No Keychain token: a restored backup or a new device does not carry this-device-only
-                // items. The record stays, and pasting its link again replaces the token.
-                reachability[server.id] = .unauthorized
-            }
-        } catch {
-            if case .offline = reachability[server.id] { return }
-            reachability[server.id] = .offline(since: Date())
+    /// Removes the server at once; a GitHub session is revoked on the server in the background,
+    /// so an offline server does not hold up the removal.
+    func remove(_ id: String) {
+        let revoke = server(id).flatMap { s -> APIClient? in
+            guard case .githubSession = credential(for: id) else { return nil }
+            return client(for: s)
         }
+        forget(id)
+        if let revoke { Task { try? await revoke.revokeCurrentSession() } }
+    }
+
+    /// Addresses the server reports (`server.getApiServerStatus().networkBaseUrls`), saved as
+    /// `reported` and never used over plain HTTP until the user allows it.
+    func addReported(_ urls: [URL], to id: String) {
+        for url in urls where !ServerAddress.isProtected(url) || url.scheme == "https" {
+            if server(id)?.address(url) == nil, servers.match(url: url) == nil {
+                addAddress(ServerAddress(url: url, source: .reported), to: id)
+            }
+        }
+    }
+
+    /// A Bonjour service. A saved server with this instance name at another port gets the new
+    /// address first (the desktop app picks a new port on every launch).
+    /// Returns the server that moved.
+    @discardableResult
+    func noteNearby(name: String, url: URL) -> String? {
+        guard let rec = servers.first(where: { $0.bonjourName == name }), rec.address(url) == nil else { return nil }
+        let old = rec.addresses.first { $0.url.host() == url.host() }?.url ?? rec.baseURL
+        // Plain-HTTP consent is for one exact URL: any device on the LAN can advertise this name,
+        // so the new port carries no credential until the user allows it (PlainHTTPOnlyRow).
+        addAddress(ServerAddress(url: url, source: .bonjour), to: rec.id, first: true)
+        movedNearby[rec.id] = MovedAddress(oldPort: old.port, newPort: url.port)
+        activeURL[rec.id] = nil
+        return rec.id
+    }
+
+    func rememberBonjourName(_ name: String, for id: String) {
+        guard let i = servers.firstIndex(where: { $0.id == id }), servers[i].bonjourName != name else { return }
+        servers[i].bonjourName = name
+        persist()
+    }
+
+    // MARK: Probe
+
+    /// Runs the probe sequence for one server. A server that already has a status keeps showing
+    /// it while the probe runs.
+    func refresh(_ id: String) async {
+        guard let rec = server(id) else { return }
+        let firstCheck = status[id] == nil
+        if firstCheck { status[id] = .checking }
+        let credential = credential(for: id)
+        let addresses = activeFirst(rec)
+        let outcome = await ServerProbe.run(addresses: addresses, credential: credential, sessionCreatedAt: rec.sessionCreatedAt,
+                                            now: now(), transport: transport)
+        // Cancelling fails the requests in flight, which reads as no answer: not a sign of Offline.
+        if Task.isCancelled {
+            if firstCheck, status[id] == .checking { status[id] = nil }
+            return
+        }
+        // Forgotten, or signed in again, while the probe ran.
+        guard let i = servers.firstIndex(where: { $0.id == id }), self.credential(for: id) == credential else { return }
+        apply(outcome, at: i)
+    }
+
+    /// Keeps the address that answered last in front, so a working one is not retried after a
+    /// dead one on every probe.
+    private func activeFirst(_ rec: ServerRecord) -> [ServerAddress] {
+        guard let active = activeURL[rec.id], let a = rec.address(active) else { return rec.addresses }
+        return [a] + rec.addresses.filter { $0.url != active }
+    }
+
+    private func apply(_ outcome: ServerProbe.Outcome, at i: Int) {
+        let id = servers[i].id
+        let before = status[id]
+        var next = outcome.status
+        if case .offline(_, let only) = next, case .offline(let since, _) = before { next = .offline(since: since, plainHTTPOnly: only) }
+        for (url, ms) in outcome.latency { latency[url] = ms }
+        let activeChanged = outcome.activeURL != nil && outcome.activeURL != activeURL[id]
+        if let url = outcome.activeURL { activeURL[id] = url }
+        if let github = outcome.offersGitHub { offersGitHub[id] = github }
+        lastChecked[id] = now()
+        var dirty = false
+        if outcome.authOff, servers[i].credentialKind != .none {
+            setNoAuth(at: i)
+            dirty = true
+        }
+        if case .connected(_, let version, false) = next {
+            if servers[i].lastVersion != version { servers[i].lastVersion = version; dirty = true }
+            if servers[i].lastConnectedAt.map({ now().timeIntervalSince($0) > 300 }) ?? true {
+                servers[i].lastConnectedAt = now()
+                dirty = true
+            }
+            movedNearby[id] = nil
+        }
+        if dirty { persist() }
+        status[id] = next
+        if before != next || activeChanged { onProbe?(id, before, activeChanged) }
     }
 
     func refreshAll() async {
         await withTaskGroup(of: Void.self) { g in
-            for s in servers { g.addTask { await self.refreshReachability(s) } }
+            for s in servers { g.addTask { await self.refresh(s.id) } }
         }
     }
+
+    /// Kept for screens that still call it by record.
+    func refreshReachability(_ server: ServerRecord) async { await refresh(server.id) }
 
     private func persist() {
         if let d = try? JSONEncoder().encode(servers) { try? d.write(to: fileURL, options: .atomic) }

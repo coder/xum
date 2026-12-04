@@ -1,30 +1,29 @@
 import SwiftUI
 
-/// Settings tab (docs/03 §15): server card, This iPhone (device settings) and On <server>
-/// (server settings, fetched live). Detail rows push simple lists.
+/// Settings tab (W4): one Servers row, This iPhone (device settings) and On <server> (server
+/// settings, fetched live). Detail rows push pages with loading, empty and error states.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("xum.appearance") private var appearance = Appearance.system.rawValue
     @Environment(\.inSidebar) private var sidebar
     @State private var stats = ServerStats()
+    @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
+    @AppStorage(AlertKind.needsYou.settingKey) private var alertNeedsYou = true
+    @AppStorage(AlertKind.failed.settingKey) private var alertFailed = true
 
     var body: some View {
         List {
             serverSection
             deviceSection
             serverSettingsSection
-            Section {
-            } footer: {
-                Text("Xum for iOS · v\(Self.appVersion)")
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(sidebar ? 12 : 20)
         .scrollContentBackground(.hidden)
-        .background(Color.xBg2.ignoresSafeArea())
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(sidebar ? .large : .automatic)
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar { ListToolbar(newChat: sidebar) }
         // Agent discovery needs a project, which a just-switched server lists a moment later.
         .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
     }
@@ -33,176 +32,176 @@ struct SettingsView: View {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
     }
 
-    /// Groups rows into one rounded `xCell` card like the mockup groups (radius 26).
-    func cellRow<V: View>(first: Bool = false, last: Bool = false, @ViewBuilder content: () -> V) -> some View {
-        content()
-            .listRowInsets(EdgeInsets())
-            .listRowSeparator(.hidden)
-            .listRowBackground(Color.xCell)
-            .overlay(alignment: .bottom) {
-                if !last { Rectangle().fill(Color.xSep).frame(height: 0.5).padding(.leading, 58) }
+    /// The design's settings row (`k-row`): a `content-secondary` symbol, a `rowTitle` label and
+    /// an optional trailing value.
+    static func rowLabel(icon: String, title: String, value: String? = nil) -> some View {
+        LabeledContent {
+            if let value {
+                Text(value)
+                    .textStyle(.rowTitle, size: 15)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .lineLimit(1)
             }
+        } label: {
+            Label {
+                Text(title)
+                    .textStyle(.rowTitle)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: icon)
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+        }
     }
 
-    private var paddedRow: EdgeInsets { EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16) }
+    private static let rowHeight: CGFloat = 50
+
+    private static var chevron: some View {
+        Image(systemName: "chevron.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(XumColor.contentSecondary)
+    }
 
     // MARK: Server
 
     private var serverSection: some View {
         Section {
-            cellRow(first: true) {
-                Button {
-                    model.sheet = .servers
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsTileIcon(color: .xAccentFill, systemImage: "server.rack", size: 40, radius: 12)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(serverName).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.xText)
-                            reachabilityLine
+            Button {
+                model.sheet = .servers
+            } label: {
+                HStack {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Servers").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                            Text(Self.serversSummary(saved: model.servers.servers.count, needSignIn: needSignInCount))
+                                .textStyle(.caption)
+                                .foregroundStyle(XumColor.contentSecondary)
                         }
-                        Spacer(minLength: 8)
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.xText3)
+                    } icon: {
+                        Image(systemName: "server.rack").foregroundStyle(XumColor.contentSecondary)
                     }
-                    .padding(paddedRow)
-                    .frame(minHeight: 66)
-                    .contentShape(Rectangle())
+                    Spacer(minLength: 8)
+                    Self.chevron
                 }
-                .buttonStyle(.plain)
+                .contentShape(Rectangle())
             }
-            cellRow(last: true) {
-                Button {
-                    model.sheet = .servers
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsTileIcon(color: SettingsTile.slate, systemImage: "server.rack")
-                        Text("All Servers").font(.system(size: 16)).foregroundStyle(Color.xText)
-                        Spacer(minLength: 8)
-                        Text("\(model.servers.servers.count)").font(.system(size: 16)).foregroundStyle(Color.xText2)
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.xText3)
-                    }
-                    .padding(paddedRow)
-                    .frame(minHeight: 52)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+            .buttonStyle(.plain)
+            .surfaceListRow(minHeight: 60)
         }
+    }
+
+    private var needSignInCount: Int {
+        model.servers.servers.filter { model.servers.status[$0.id]?.signInReason != nil }.count
+    }
+
+    /// "4 saved · 1 needs sign-in".
+    static func serversSummary(saved: Int, needSignIn: Int) -> String {
+        needSignIn > 0 ? "\(saved) saved · \(needSignIn) \(needSignIn == 1 ? "needs" : "need") sign-in" : "\(saved) saved"
     }
 
     private var serverName: String {
         model.servers.current?.name ?? "Server"
     }
 
-    @ViewBuilder
-    private var reachabilityLine: some View {
-        let state = model.servers.currentID.flatMap { model.servers.reachability[$0] } ?? .unknown
-        HStack(spacing: 6) {
-            switch state {
-            case .online(let ms, let version):
-                StatusDot(color: .xOk)
-                Text("Connected · \(version) · \(ms) ms")
-            case .checking:
-                StatusDot(color: .xText3)
-                Text("Checking…")
-            case .unauthorized:
-                StatusDot(color: .xBad)
-                Text("Token rejected")
-            case .offline:
-                StatusDot(color: .xBad)
-                Text("Offline")
-            case .unknown:
-                StatusDot(color: .xText3)
-                Text("Not checked")
-            }
-        }
-        .font(.system(size: 13))
-        .foregroundStyle(Color.xText2)
+    private var enabledAlerts: Set<AlertKind> {
+        Set([alertFinished ? .finished : nil, alertNeedsYou ? .needsYou : nil, alertFailed ? .failed : nil].compactMap { $0 })
     }
 
     // MARK: This iPhone
 
     private var deviceSection: some View {
         Section {
-            cellRow(first: true) {
-                Menu {
-                    ForEach(Appearance.allCases, id: \.self) { a in
-                        Button {
-                            appearance = a.rawValue
-                        } label: {
-                            if a.rawValue == appearance { Label(a.label, systemImage: "checkmark") } else { Text(a.label) }
-                        }
+            Menu {
+                ForEach(Appearance.allCases, id: \.self) { a in
+                    Button {
+                        appearance = a.rawValue
+                    } label: {
+                        if a.rawValue == appearance { Label(a.label, systemImage: "checkmark") } else { Text(a.label) }
                     }
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsTileIcon(color: SettingsTile.slate, systemImage: "circle.lefthalf.filled")
-                        Text("Appearance").font(.system(size: 16)).foregroundStyle(Color.xText)
-                        Spacer(minLength: 8)
-                        Text(Appearance(rawValue: appearance)?.label ?? Appearance.system.label)
-                            .font(.system(size: 16)).foregroundStyle(Color.xText2)
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.xText3)
-                    }
-                    .padding(paddedRow)
-                    .frame(minHeight: 52)
-                    .contentShape(Rectangle())
                 }
+            } label: {
+                HStack {
+                    Self.rowLabel(
+                        icon: "circle.lefthalf.filled",
+                        title: "Appearance",
+                        value: Appearance(rawValue: appearance)?.label ?? Appearance.system.label
+                    )
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(XumColor.contentSecondary)
+                }
+                .contentShape(Rectangle())
             }
-            cellRow(last: true) {
-                HStack(spacing: 12) {
-                    SettingsTileIcon(color: SettingsTile.rust, systemImage: "bell")
-                    Text("Notifications").font(.system(size: 16)).foregroundStyle(Color.xText)
-                    Spacer(minLength: 8)
-                    if !sidebar {
-                        Text("Done, needs you").font(.system(size: 16)).foregroundStyle(Color.xText2)
-                    }
-                }
-                .padding(paddedRow)
-                .frame(minHeight: 52)
+            .surfaceListRow(minHeight: Self.rowHeight)
+            pageLink(.notifications) {
+                Self.rowLabel(icon: "bell", title: "Notifications", value: sidebar ? nil : NotificationSettingsView.summary(
+                    enabledAlerts, authorization: LocalNotifications.shared.authorization))
             }
         } header: {
-            SectionCaption(text: "This iPhone").textCase(nil)
+            SectionLabel("This iPhone").textCase(nil).padding(.horizontal, -16)
         }
     }
 
     // MARK: On <server>
 
+    /// The web's Settings nav groups (settingsRegistry.tsx), minus the desktop-only Keybinds and
+    /// Remote connection. Memory shows only while its experiment is on, as on the web.
+    @ViewBuilder
     private var serverSettingsSection: some View {
+        let settings = model.serverSettings
+        let memoryOn = settings.loadedServerID == model.servers.currentID && settings.experiment(Experiment.memory)
         Section {
-            cellRow(first: true) {
-                pageLink(.agents) {
-                    detailRow(tile: SettingsTile.purple, icon: "cpu", title: "Agents", value: stats.agentCount.map(String.init))
-                }
+            pageLink(.serverAppearance) { Self.rowLabel(icon: "paintpalette", title: "Appearance") }
+            pageLink(.terminal) { Self.rowLabel(icon: "apple.terminal", title: "Terminal & editor") }
+        } header: {
+            SectionLabel("On \(serverName) · General").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.behavior) { Self.rowLabel(icon: "slider.horizontal.3", title: "Behavior") }
+            pageLink(.agents) {
+                Self.rowLabel(icon: "cpu", title: "Agents", value: stats.agentCount.map(String.init))
             }
-            cellRow {
-                pageLink(.providers) {
-                    detailRow(tile: SettingsTile.blue, icon: "key", title: "Providers",
-                              value: stats.configuredProviders.map(String.init))
-                }
+            pageLink(.heartbeat) { Self.rowLabel(icon: "waveform.path.ecg", title: "Heartbeats") }
+            pageLink(.instructions) { Self.rowLabel(icon: "scroll", title: "Instructions") }
+            if memoryOn { pageLink(.memory) { Self.rowLabel(icon: "brain", title: "Memory") } }
+        } header: {
+            SectionLabel("Agents").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.providers) {
+                Self.rowLabel(icon: "key", title: "Providers", value: stats.configuredProviders.map(String.init))
             }
-            cellRow {
-                pageLink(.models) {
-                    detailRow(tile: SettingsTile.teal, icon: "square.stack.3d.up", title: "Models",
-                              value: ModelName.display(model.defaultModel))
-                }
+            pageLink(.models) {
+                Self.rowLabel(icon: "square.stack.3d.up", title: "Models", value: model.modelsLoaded ? ModelName.display(model.defaultModel) : nil)
             }
-            cellRow {
-                pageLink(.mcp) {
-                    detailRow(tile: SettingsTile.violet, icon: "powerplug", title: "MCP Servers",
-                              value: stats.mcpCount.map(String.init))
-                }
+            pageLink(.mcp) {
+                Self.rowLabel(icon: "powerplug", title: "MCP", value: stats.mcpCount.map(String.init))
             }
-            cellRow {
-                pageLink(.secrets) {
-                    detailRow(tile: SettingsTile.rust, icon: "lock.fill", title: "Secrets", value: nil)
-                }
-            }
-            cellRow(last: true) {
-                pageLink(.serverAccess) {
-                    detailRow(tile: SettingsTile.green, icon: "checkmark.shield", title: "Server Access",
-                              value: stats.sessionCount.map { "\($0) sessions" })
-                }
+            pageLink(.plugins) { Self.rowLabel(icon: "puzzlepiece.extension", title: "Plugins") }
+        } header: {
+            SectionLabel("Models & tools").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.runtimes) { Self.rowLabel(icon: "shippingbox", title: "Runtimes") }
+            pageLink(.sandbox) { Self.rowLabel(icon: "shield.lefthalf.filled", title: "Sandbox & limits") }
+            pageLink(.projectTrust) { Self.rowLabel(icon: "checkmark.shield", title: "Project trust") }
+            pageLink(.secrets) { Self.rowLabel(icon: "lock", title: "Secrets") }
+            pageLink(.serverAccess) {
+                Self.rowLabel(icon: "shield", title: "Server access", value: stats.sessionCount.map { "\($0) sessions" })
             }
         } header: {
-            SectionCaption(text: "On \(serverName)").textCase(nil)
+            SectionLabel("Workspaces & security").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.experiments) { Self.rowLabel(icon: "flask", title: "Experiments") }
+            pageLink(.backup) { Self.rowLabel(icon: "archivebox", title: "Backup") }
+        } header: {
+            SectionLabel("Advanced").textCase(nil).padding(.horizontal, -16)
+        } footer: {
+            Text("Read from \(serverName). Xum for iOS v\(Self.appVersion).")
+                .textStyle(.caption)
+                .foregroundStyle(XumColor.contentSecondary)
         }
     }
 
@@ -210,26 +209,23 @@ struct SettingsView: View {
     @ViewBuilder
     private func pageLink<L: View>(_ page: SettingsPage, @ViewBuilder label: () -> L) -> some View {
         if sidebar {
-            Button { model.settingsPage = page } label: { label() }
-                .buttonStyle(.plain)
-                .listRowBackground(model.settingsPage == page ? Color.xAccentSoft : Color.xCell)
+            Button { model.settingsPage = page } label: {
+                HStack {
+                    label()
+                    Self.chevron
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            // The web marks the open page with `surface-quaternary` at 50%.
+            .surfaceListRow(
+                minHeight: Self.rowHeight,
+                background: model.settingsPage == page ? XumColor.surfaceQuaternary.opacity(0.5) : XumColor.surfaceSecondary
+            )
         } else {
             NavigationLink { page.view } label: { label() }
+                .surfaceListRow(minHeight: Self.rowHeight)
         }
-    }
-
-    private func detailRow(tile: Color, icon: String, title: String, value: String?) -> some View {
-        HStack(spacing: 12) {
-            SettingsTileIcon(color: tile, systemImage: icon)
-            Text(title).font(.system(size: 16)).foregroundStyle(Color.xText).lineLimit(1)
-            Spacer(minLength: 8)
-            if let value {
-                Text(value).font(.system(size: 16)).foregroundStyle(Color.xText2).lineLimit(1)
-            }
-        }
-        .padding(paddedRow)
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
     }
 
     // MARK: Server counts
@@ -237,6 +233,8 @@ struct SettingsView: View {
     private func loadStats() async {
         guard let client = model.servers.currentClient else { return }
         stats = ServerStats()
+        // The groups read experiments (Memory) from the server's config.
+        if model.serverSettings.loadedServerID != model.servers.currentID { await model.serverSettings.load(serverID: model.servers.currentID) }
         let discovery = try? Self.agentDiscovery(model)
         async let agents = Self.loadAgents(client, discovery)
         async let providers = Self.loadConfiguredProviders(client)
@@ -290,44 +288,44 @@ private struct ServerStats {
     var sessionCount: Int?
 }
 
-/// Fixed tile colours from the mockups (docs/02 §2 "Fixed colours"); no matching tokens exist.
-enum SettingsTile {
-    static let slate = Color(uiColor: UIColor(hex: 0x2F2D33))
-    static let rust = Color(uiColor: UIColor(hex: 0xA13000))
-    static let green = Color(uiColor: UIColor(hex: 0x15803D))
-    static let purple = Color(uiColor: UIColor(hex: 0x7511E2))
-    static let blue = Color(uiColor: UIColor(hex: 0x2563EB))
-    static let teal = Color(uiColor: UIColor(hex: 0x0E7C86))
-    static let violet = Color(uiColor: UIColor(hex: 0x4A408F))
-}
-
-/// Rounded coloured tile with a white SF Symbol, like iOS Settings rows (docs/02 §5).
-struct SettingsTileIcon: View {
-    let color: Color
-    let systemImage: String
-    var size: CGFloat = 29
-    var radius: CGFloat = 7
-
-    var body: some View {
-        Image(systemName: systemImage)
-            .font(.system(size: size * 0.48, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(color))
-    }
-}
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
 enum SettingsPage: Hashable {
-    case agents, providers, models, mcp, secrets, serverAccess
+    case agents, providers, models, mcp, serverAccess, notifications
+    case serverAppearance, terminal, behavior, heartbeat, instructions, memory
+    case runtimes, sandbox, projectTrust, secrets, experiments, backup, plugins
 
-    @ViewBuilder var view: some View {
+    var view: some View { ServerScopedPage { content } }
+
+    @ViewBuilder private var content: some View {
         switch self {
-        case .agents: AgentListDetail()
-        case .providers: ProviderListDetail()
-        case .models: ModelListDetail()
-        case .mcp: MCPListDetail()
-        case .secrets: SecretsDetail()
-        case .serverAccess: ServerAccessDetail()
+        case .serverAppearance: ServerAppearanceSettingsView()
+        case .terminal: TerminalEditorSettingsView()
+        case .behavior: BehaviorSettingsView()
+        case .heartbeat: HeartbeatSettingsView()
+        case .instructions: InstructionsSettingsView()
+        case .memory: MemorySettingsView()
+        case .agents: AgentsSettingsView()
+        case .runtimes: RuntimesSettingsView()
+        case .sandbox: SandboxSettingsView()
+        case .projectTrust: ProjectTrustSettingsView()
+        case .secrets: SecretsSettingsView()
+        case .experiments: ExperimentsSettingsView()
+        case .backup: BackupSettingsView()
+        case .plugins: PluginsSettingsView()
+        case .providers: ProvidersSettingsView()
+        case .models: ModelsSettingsView()
+        case .mcp: MCPSettingsView()
+        case .serverAccess: CurrentServerAccessView()
+        case .notifications: NotificationSettingsView()
         }
     }
+}
+
+/// A page reads and writes the current server, so each server gets its own page: a switch drops
+/// the previous server's lists, errors and pending work and loads the new one.
+private struct ServerScopedPage<Content: View>: View {
+    @Environment(AppModel.self) private var model
+    @ViewBuilder let content: Content
+
+    var body: some View { content.id(model.servers.currentID) }
 }

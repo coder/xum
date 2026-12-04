@@ -19,6 +19,18 @@ struct ChatStoreToolTests {
         parts.compactMap { if case .tool(let t) = $0 { t } else { nil } }
     }
 
+    @Test func adjacentPersistedReasoningPartsJoinWithoutSeparators() {
+        let parts = ChatStore.parseParts([
+            ["type": "reasoning", "text": "I'm checking whether the"],
+            ["type": "reasoning", "text": " 13:28 archive still"],
+            ["type": "reasoning", "text": " matches"],
+            tool("a", state: "output-available", at: 1000, extra: ["output": ["success": true]]),
+            ["type": "reasoning", "text": "Next"],
+        ], messageId: "m")
+        let reasoning = parts.compactMap { if case .reasoning(_, let t) = $0 { t } else { nil } }
+        #expect(reasoning == ["I'm checking whether the 13:28 archive still matches", "Next"])
+    }
+
     @Test func redactedToolsAreFinished() {
         let t = tools(ChatStore.parseParts([
             tool("a", state: "output-redacted", at: 1000),
@@ -44,6 +56,16 @@ struct ChatStoreToolTests {
         #expect(s.messages.first?.tools.first?.startedAt == nil)
         s.apply(["type": "tool-call-execution-start", "messageId": "m", "toolCallId": "a", "timestamp": 6000])
         #expect(s.messages.first?.tools.first?.startedAt == Date(timeIntervalSince1970: 6))
+    }
+
+    @Test func abortInterruptsRunningToolsAndKeepsFinishedOnes() {
+        let s = store()
+        s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])
+        s.apply(["type": "tool-call-start", "messageId": "m", "toolCallId": "a", "toolName": "bash", "args": [:], "timestamp": 1000])
+        s.apply(["type": "tool-call-end", "messageId": "m", "toolCallId": "a", "toolName": "bash", "result": ["success": true], "timestamp": 2000])
+        s.apply(["type": "tool-call-start", "messageId": "m", "toolCallId": "b", "toolName": "bash", "args": [:], "timestamp": 3000])
+        s.apply(["type": "stream-abort", "messageId": "m"])
+        #expect(s.messages.first?.tools.map(\.state) == [.done, .interrupted])
     }
 
     private func question(_ id: String, byMessage: Bool) -> JSONValue {
