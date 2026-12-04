@@ -335,8 +335,9 @@ function toolEntry(part: MuxToolPart, index: number, row: RowContext): IndexedPa
 function partEntries({ part, index, lastIndex }: JoinedPart, row: RowContext): IndexedPart[] {
   if (isTextPart(part)) return textRunEntries(part, index, lastIndex, row);
   // Persisted rows are untrusted: a null or non-object part has no type and is skipped.
-  if ((part as MessagePart | null)?.type !== "dynamic-tool") return [];
-  const entry = toolEntry(part, index, row);
+  const candidate: MessagePart | null = part;
+  if (candidate?.type !== "dynamic-tool") return [];
+  const entry = toolEntry(candidate, index, row);
   return entry == null ? [] : [entry];
 }
 
