@@ -148,7 +148,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles check-oracles
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -685,6 +685,23 @@ MUTATE_PYTHON := PYTHONDONTWRITEBYTECODE=1 uv run --locked --quiet --only-group 
 test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate-check end to end (needs uv)
 	@$(MUTATE_PYTHON) -m pytest -q -p no:cacheprovider scripts/mutate/mutate_report_test.py
 	@bun test ./scripts/mutate/check.test.ts
+
+# Oracle tests (@tanstack/oracles, tests/oracles/*.oracle.ts): the gap check runs every oracle,
+# then mutates the source the oracles own and lists each change no law notices. It is also the
+# way agents run the oracles (see "Oracle tests" in AGENTS.md). Add a new oracle's owned source
+# to ORACLE_SOURCES (comma-separated). Exit 0 means the check completed, whatever its gaps, and
+# even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
+ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts
+ORACLE_GAPS_ARGS ?= --seed 1
+
+test-oracles: node_modules/.installed ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--only <id>"]
+	@node_modules/.bin/oracle-gaps --package . --config vitest.oracle.config.mts \
+		--source $(ORACLE_SOURCES) $(ORACLE_GAPS_ARGS)
+
+# CI's law check (Test / Unit, shard 1): fails when any oracle's law fails on the unchanged code.
+# It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
+check-oracles: node_modules/.installed ## Fail when an oracle law fails (CI; agents use test-oracles)
+	@node_modules/.bin/vitest run --config vitest.oracle.config.mts
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh

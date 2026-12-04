@@ -12,4 +12,12 @@ minimumReleaseAge = 604800
 # it is a week old.
 # electron 44.10.0 (2026-10-27) bundles Node 24.22.1, the CVE-2026-111497 fix (#7358). Remove the
 # entry after 2026-11-03, when it is a week old.
-minimumReleaseAgeExcludes = ["happy-dom", "electron"]
+# @tanstack/oracles and @tanstack/eslint-plugin-oracles 0.0.1 (2026-12-03) are the first releases
+# of the oracle framework that oracles/*.oracle.ts runs on (maintainer's choice to adopt it now).
+# Remove both entries after 2026-12-10, when they are a week old.
+minimumReleaseAgeExcludes = [
+  "happy-dom",
+  "electron",
+  "@tanstack/oracles",
+  "@tanstack/eslint-plugin-oracles",
+]
