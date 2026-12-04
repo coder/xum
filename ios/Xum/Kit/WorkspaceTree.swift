@@ -8,6 +8,9 @@ struct WorkspaceTaskGroup: Hashable, Sendable {
     /// The web's persisted-expansion key: `task:<parent>:<groupId>` or `workflow:<parent>:<runId>`.
     var storageKey: String
     var kind: Kind
+    /// The raw parent (`parentWorkspaceId`) and group id (best-of group or workflow run).
+    var parentId = ""
+    var groupId = ""
     var title: String
     var totalCount: Int
     var completedCount = 0
@@ -16,6 +19,9 @@ struct WorkspaceTaskGroup: Hashable, Sendable {
     var interruptedCount = 0
     /// Members shown under the header, in display order.
     var members: [Workspace]
+    /// A workflow header kept between steps while its run is active and no task is (SidebarTaskGroupModel
+    /// runActiveWithoutMembers): not a member count.
+    var runActiveWithoutMembers = false
     /// While a member is queued or working the group starts expanded (D6).
     var hasActiveMember: Bool { runningCount > 0 || queuedCount > 0 }
 
@@ -25,6 +31,7 @@ struct WorkspaceTaskGroup: Hashable, Sendable {
     /// TaskGroupListItem's status line.
     var statusLine: String {
         var parts: [String] = []
+        if runActiveWithoutMembers { parts.append("Workflow running") }
         if runningCount > 0 { parts.append("\(runningCount) running") }
         if queuedCount > 0 { parts.append("\(queuedCount) queued") }
         if completedCount > 0 { parts.append("\(completedCount) completed") }
@@ -34,7 +41,7 @@ struct WorkspaceTaskGroup: Hashable, Sendable {
     }
 
     /// Running wins over interrupted (getAggregateVisualState).
-    var isRunning: Bool { runningCount > 0 }
+    var isRunning: Bool { runActiveWithoutMembers || runningCount > 0 }
     var isInterrupted: Bool { runningCount == 0 && interruptedCount > 0 }
 }
 
@@ -80,7 +87,10 @@ struct WorkspaceTreeRow: Hashable, Sendable, Identifiable {
 /// src/browser/components/ProjectSidebar/sidebarTaskGroups.ts), from metadata and activity only.
 enum WorkspaceTree {
     /// Children of each root that has any, in display order.
-    static func build(roots: [Workspace], all: [Workspace], activity: [String: WorkspaceActivity]) -> [String: [WorkspaceTreeNode]] {
+    /// `retained`: workflow headers to keep under their parent when its run has no task left to show
+    /// (see `WorkflowRetention`).
+    static func build(roots: [Workspace], all: [Workspace], activity: [String: WorkspaceActivity],
+                      retained: [WorkspaceTaskGroup] = []) -> [String: [WorkspaceTreeNode]] {
         let rows = all.filter { !$0.isSideChat && !$0.isArchived }
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var childIds: Set<String> = []
@@ -115,6 +125,11 @@ enum WorkspaceTree {
             let groups = taskGroups(siblings, childIds: childIds, allMembers: allMembers, activity: activity)
             var out: [WorkspaceTreeNode] = []
             var placed: Set<String> = []
+            // ProjectSidebar.tsx: a retained header follows its parent row, unless its run has a group again.
+            for g in retained where g.parentId == parentId && !groups.byKey.keys.contains(g.storageKey) {
+                out.append(.group(g))
+                placed.insert(g.storageKey)
+            }
             for w in siblings {
                 if let key = groups.keyByMember[w.id], let g = groups.byKey[key] {
                     if placed.insert(key).inserted { out.append(.group(g)) }
@@ -233,13 +248,15 @@ enum WorkspaceTree {
                     let (ca, cb) = (a.raw["createdAt"]?.string ?? "", b.raw["createdAt"]?.string ?? "")
                     return ca != cb ? ca < cb : a.id < b.id
                 }
-                g = WorkspaceTaskGroup(storageKey: key, kind: .workflow, title: name ?? shortRunId(run), totalCount: all.count, members: members)
+                g = WorkspaceTaskGroup(storageKey: key, kind: .workflow, parentId: visible[0].parentWorkspaceId ?? "", groupId: run,
+                                       title: name ?? shortRunId(run), totalCount: all.count, members: members)
             } else {
                 func bestOfIndex(_ w: Workspace) -> Double { w.raw["bestOf"]?["index"]?.double ?? .greatestFiniteMagnitude }
                 func byIndex(_ a: Workspace, _ b: Workspace) -> Bool { bestOfIndex(a) != bestOfIndex(b) ? bestOfIndex(a) < bestOfIndex(b) : a.id < b.id }
                 let sortedAll = all.sorted(by: byIndex)
                 let total = max(Int(sortedAll.first?.raw["bestOf"]?["total"]?.double ?? Double(all.count)), all.count)
-                g = WorkspaceTaskGroup(storageKey: key, kind: .bestOf, title: sortedAll.first?.displayName ?? "Task group",
+                g = WorkspaceTaskGroup(storageKey: key, kind: .bestOf, parentId: visible[0].parentWorkspaceId ?? "",
+                                       groupId: visible[0].raw["bestOf"]?["groupId"]?.string ?? "", title: sortedAll.first?.displayName ?? "Task group",
                                        totalCount: total, members: visible.sorted(by: byIndex))
             }
             for m in all {
@@ -317,5 +334,51 @@ extension WorkspaceTree {
             _ = traverse(w, w.raw["workflowTask"].map { !$0.isNull } == true, [])
         }
         return out
+    }
+}
+
+/// The web sidebar's per-session workflow memory (ProjectSidebar.tsx `retainedWorkflowTaskGroupsRef` and
+/// `sessionActiveTaskGroupKeysRef`): a workflow group that had a working task keeps its header while its run
+/// stays active between steps (finished workers are deleted), and stays expanded by default.
+struct WorkflowRetention: Equatable, Sendable {
+    private(set) var groups: [String: WorkspaceTaskGroup] = [:]
+    private(set) var sessionActive: Set<String> = []
+
+    /// The headers to pass to `WorkspaceTree.build`: retained runs that are still active on their parent.
+    func headers(activity: [String: WorkspaceActivity]) -> [WorkspaceTaskGroup] {
+        groups.values.filter { Self.runActive($0, activity) }.sorted { $0.storageKey < $1.storageKey }.map { g in
+            var h = g
+            h.members = []
+            h.runningCount = 0
+            h.queuedCount = 0
+            h.runActiveWithoutMembers = true
+            return h
+        }
+    }
+
+    /// Records the groups `build` produced; drops a retained run that has no group and is no longer active.
+    mutating func update(_ tree: [String: [WorkspaceTreeNode]], activity: [String: WorkspaceActivity]) {
+        var present: Set<String> = []
+        func visit(_ nodes: [WorkspaceTreeNode]) {
+            for n in nodes {
+                switch n {
+                case .workspace(_, let children): visit(children)
+                case .group(let g):
+                    guard g.kind == .workflow, !g.runActiveWithoutMembers else { continue }
+                    present.insert(g.storageKey)
+                    if g.hasActiveMember { sessionActive.insert(g.storageKey) }
+                    if g.hasActiveMember || sessionActive.contains(g.storageKey) { groups[g.storageKey] = g }
+                }
+            }
+        }
+        tree.values.forEach(visit)
+        for (key, g) in groups where !present.contains(key) && !Self.runActive(g, activity) {
+            groups[key] = nil
+            sessionActive.remove(key)
+        }
+    }
+
+    private static func runActive(_ g: WorkspaceTaskGroup, _ activity: [String: WorkspaceActivity]) -> Bool {
+        activity[g.parentId]?.activeWorkflowRunIds.contains(g.groupId) == true
     }
 }

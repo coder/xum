@@ -30,6 +30,8 @@ final class WorkspaceListStore {
     private(set) var listChildren: [String: [WorkspaceTreeNode]] = [:]
     /// Rows and groups the user expanded or collapsed (the web's `expandedTaskGroups`), per server.
     private(set) var expanded: [String: Bool]
+    /// Workflow headers and expansion defaults remembered for this session (`WorkflowRetention`).
+    private(set) var retention = WorkflowRetention()
     @ObservationIgnored private var delegated: [String: DelegatedActivity] = [:]
     struct ListSummary: Equatable {
         var running = 0
@@ -629,7 +631,11 @@ final class WorkspaceListStore {
         if sections != listSections { listSections = sections }
         let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
-        let children = WorkspaceTree.build(roots: sections.flatMap(\.items), all: workspaces, activity: activity)
+        let children = WorkspaceTree.build(roots: sections.flatMap(\.items), all: workspaces, activity: activity,
+                                           retained: retention.headers(activity: activity))
+        var kept = retention
+        kept.update(children, activity: activity)
+        if kept != retention { retention = kept }
         if children != listChildren { listChildren = children }
         delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
         let ids = Set(workspaces.map(\.id))

@@ -125,4 +125,40 @@ struct WorkspaceTreeTests {
         #expect(d["a"]?.text == "Workflow running · 1 sub-agent active")
         #expect(d["done"] == nil)
     }
+
+    private func runs(_ ids: [String]) -> WorkspaceActivity {
+        WorkspaceActivity(json: ["recency": .number(0), "streaming": .bool(false), "activeWorkflowRunIds": .array(ids.map { .string($0) })])
+    }
+
+    @Test func aWorkflowHeaderStaysBetweenStepsWhileItsRunIsActive() throws {
+        let worker = ws("w1", parent: "p", task: "running", run: "r", workflow: "sse-parser")
+        var retention = WorkflowRetention()
+        let before = WorkspaceTree.build(roots: [ws("p")], all: [ws("p"), worker], activity: ["p": runs(["r"])])
+        retention.update(before, activity: ["p": runs(["r"])])
+        // The step's worker reported and was deleted; the run itself is still active on the parent.
+        let between = WorkspaceTree.build(roots: [ws("p")], all: [ws("p")], activity: ["p": runs(["r"])],
+                                          retained: retention.headers(activity: ["p": runs(["r"])]))
+        guard case .group(let g)? = between["p"]?.first else { Issue.record("header kept"); return }
+        #expect(g.header == "Workflow · sse-parser")
+        #expect(g.members.isEmpty && g.isRunning)
+        #expect(g.statusLine.hasPrefix("Workflow running"))
+        retention.update(between, activity: ["p": runs(["r"])])
+        // The run ended: the header goes.
+        #expect(retention.headers(activity: ["p": runs([])]).isEmpty)
+        retention.update([:], activity: ["p": runs([])])
+        #expect(retention.headers(activity: ["p": runs(["r"])]).isEmpty)
+    }
+
+    @Test func aRunThatNeverHadAWorkingTaskThisSessionKeepsNoHeader() {
+        var retention = WorkflowRetention()
+        retention.update([:], activity: ["p": runs(["r"])])
+        #expect(retention.headers(activity: ["p": runs(["r"])]).isEmpty)
+    }
+
+    @Test func retentionRemembersAGroupThatHadAWorkingTask() {
+        var retention = WorkflowRetention()
+        let tree = WorkspaceTree.build(roots: [ws("p")], all: [ws("p"), ws("w1", parent: "p", task: "queued", run: "r")], activity: [:])
+        retention.update(tree, activity: [:])
+        #expect(retention.sessionActive == ["workflow:p:r"])
+    }
 }
