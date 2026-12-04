@@ -1173,6 +1173,11 @@ final class ChatStore {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        // applyCompactionOverrides: the compact agent's Settings reasoning (or its implicit Exec
+        // base's) outranks the chat's.
+        if let mode = AgentDefaults.configured(config, agentId: "compact", bases: [:]).reasoningMode {
+            options["reasoningMode"] = .string(mode)
+        }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"])

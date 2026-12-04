@@ -115,3 +115,26 @@ struct ModelOneShotTests {
         server.finishSend()
     }
 }
+
+extension ModelOneShotTests {
+    /// applyCompactionOverrides: compaction resolves as the compact agent, so its Settings reasoning
+    /// (or the implicit Exec base's) outranks the chat's.
+    @Test func compactionTakesTheCompactAgentsReasoning() async throws {
+        let server = FakeServer()
+        server.answers["config/getConfig"] = ["agentAiDefaults": ["exec": ["reasoningMode": "pro"]]]
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let sonnet = self.sonnet
+        let done = Task {
+            await s.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
+                            options: ["model": .string(sonnet), "agentId": "exec", "thinkingLevel": "low", "reasoningMode": "standard"],
+                            dispatch: .toolEnd)
+        }
+        for _ in 0..<20 { await Task.yield() }
+        let options = try #require(server.bodies("workspace/sendMessage").first?["options"])
+        #expect(options["agentId"] == "compact")
+        #expect(options["reasoningMode"] == "pro")
+        server.finishSend()
+        await done.value
+    }
+}
