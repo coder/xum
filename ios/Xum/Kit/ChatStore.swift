@@ -328,6 +328,15 @@ final class ChatStore {
 
     /// Tool call IDs answered by a later user message (`muxMetadata.askUserQuestionAnswer`).
     private(set) var answeredQuestionIds: Set<String> = []
+    /// Answers this store sent that no row shows yet: a replay without that row keeps them answered.
+    private var sentAnswers: Set<String> = []
+    /// Approvals and blocking questions (by tool call id) whose answer is on its way: one answer
+    /// each, whichever card (panel, dock, a remount) asks.
+    private(set) var answersInFlight: Set<String> = []
+    /// Approvals the server took: a replay of their request does not reopen them.
+    private var answeredApprovals: Set<String> = []
+    /// The question cards' choices by tool call id, kept while a card moves between panel and dock.
+    var questionForms: [String: QuestionForm] = [:]
 
     /// The newest open question. A later user row ends a blocking question's turn, but a
     /// message-delivered question stays open until a message carries its answer, so answering
@@ -440,7 +449,7 @@ final class ChatStore {
         if lastErrorFromStream { lastError = nil }
         rows = []
         replayedFailures = [:]
-        answeredQuestionIds = []
+        answeredQuestionIds = sentAnswers
         sandboxApprovals = []
         heldInputs = []
         queued = nil
@@ -690,7 +699,7 @@ final class ChatStore {
         case "bash-sandbox-approval":
             guard let tid = ev["toolCallId"]?.string else { return }
             sandboxApprovals.removeAll { $0.toolCallId == tid }
-            if ev["pending"]?.bool == true {
+            if ev["pending"]?.bool == true, !answeredApprovals.contains(tid) {
                 sandboxApprovals.append(SandboxApproval(toolCallId: tid, script: ev["script"]?.string ?? "", reason: ev["reason"]?.string ?? ""))
             }
         case "stream-abort":
@@ -736,6 +745,7 @@ final class ChatStore {
             rows.removeAll { $0.historySequence.map(seqs.contains) ?? false }
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
+            sentAnswers.subtract(deleted.flatMap(\.answersQuestionIds))
         case "queued-message-changed":
             queued = QueuedMessage(event: ev)
             hasQueued = ev["hasQueuedMessages"]?.bool ?? (queued != nil)
@@ -779,6 +789,7 @@ final class ChatStore {
         if roleS == "user", let t = ev["parts"]?[0]?["text"]?.string, t.hasPrefix("<notification>") { return nil }
         let answered = (meta?["muxMetadata"]?["askUserQuestionAnswer"]).map { a in (a.array ?? [a]).compactMap { $0["toolCallId"]?.string } } ?? []
         answeredQuestionIds.formUnion(answered)
+        sentAnswers.subtract(answered)
         let role = ChatRole(rawValue: roleS) ?? .system
         guard role != .system else { return nil }
         var m = ChatMessage(id: id, role: role, parts: Self.parseParts(ev["parts"]?.array ?? [], messageId: id),
@@ -1150,11 +1161,17 @@ final class ChatStore {
     }
 
     func answerSandbox(_ approval: SandboxApproval, approved: Bool) async throws {
+        let id = approval.toolCallId
+        // One answer per block: a second could send the opposite choice.
+        guard !answersInFlight.contains(id), !answeredApprovals.contains(id) else { return }
+        answersInFlight.insert(id)
+        defer { answersInFlight.remove(id) }
         do {
-            try await client.call("workspace/answerSandboxApproval", [
+            _ = try await call("workspace/answerSandboxApproval", [
                 "workspaceId": .string(workspaceId), "toolCallId": .string(approval.toolCallId), "approved": .bool(approved),
             ])
-            sandboxApprovals.removeAll { $0.toolCallId == approval.toolCallId }
+            answeredApprovals.insert(id)
+            sandboxApprovals.removeAll { $0.toolCallId == id }
         } catch {
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
@@ -1293,6 +1310,7 @@ final class ChatStore {
     func answer(_ q: PendingQuestion, answers: QuestionAnswers, options: [String: JSONValue]) async throws {
         guard q.answerByMessage else { return try await answer(toolCallId: q.toolCallId, answers: answers.answers, options: options) }
         answeredQuestionIds.insert(q.toolCallId)
+        sentAnswers.insert(q.toolCallId)
         let message = answers.message(toolCallId: q.toolCallId)
         // A retry of the unconfirmed answer reuses its send id, so a lost reply of an accepted
         // send cannot add a second answer row (the web's useNonBlockingAnswerSender).
@@ -1307,12 +1325,13 @@ final class ChatStore {
         opts["sendId"] = .string(sendId)
         opts["muxMetadata"] = ["type": "normal", "askUserQuestionAnswer": ["toolCallId": .string(q.toolCallId), "answers": .object(answers.answers.mapValues { .string($0) })]]
         do {
-            try await client.call("workspace/sendMessage", [
+            _ = try await call("workspace/sendMessage", [
                 "workspaceId": .string(workspaceId), "message": .string(message), "options": .object(opts),
             ])
             if pendingAnswer?.sendId == sendId { pendingAnswer = nil }
         } catch {
             answeredQuestionIds.remove(q.toolCallId)
+            sentAnswers.remove(q.toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
         }
@@ -1326,18 +1345,25 @@ final class ChatStore {
     private var autoRetryRollbackPending = false
 
     func answer(toolCallId: String, answers: [String: String], options: [String: JSONValue]) async throws {
+        guard !answersInFlight.contains(toolCallId) else { return }
+        answersInFlight.insert(toolCallId)
         do {
-            try await client.call("workspace/answerAskUserQuestion", [
+            _ = try await call("workspace/answerAskUserQuestion", [
                 "workspaceId": .string(workspaceId), "toolCallId": .string(toolCallId),
                 "answers": .object(answers.mapValues { .string($0) }),
             ])
         } catch {
+            answersInFlight.remove(toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
         }
+        answersInFlight.remove(toolCallId)
+        // Taken: the card goes, as the turn will end the call.
+        answeredQuestionIds.insert(toolCallId)
+        sentAnswers.insert(toolCallId)
         do {
             guard try await enableAutoRetryForOneAttempt() else { return }
-            let resumed = try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
             if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
         } catch {
             lastError = "Answer sent, but the agent did not continue: \(error.localizedDescription)"

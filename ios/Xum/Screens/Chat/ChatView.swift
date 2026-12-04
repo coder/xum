@@ -157,7 +157,8 @@ struct ChatView: View {
                                 onNavigate: { selectedToolId = $0.id })
                     .id(tool.id)
             } else if let question = pendingQuestion, let store {
-                QuestionCard(question: question, panel: true) { answers in
+                QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
+                             busy: store.answersInFlight.contains(question.toolCallId)) { answers in
                     guard modelReady(store) else { return }
                     Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                 }
@@ -181,6 +182,10 @@ struct ChatView: View {
 
     private func steps(around tool: ToolCall) -> [ToolCall] {
         ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
+    }
+
+    private func formBinding(_ store: ChatStore, _ toolCallId: String) -> Binding<QuestionForm> {
+        Binding(get: { store.questionForms[toolCallId] ?? QuestionForm() }, set: { store.questionForms[toolCallId] = $0 })
     }
 
     /// The info panel's Compact runs `/compact` as typed, without touching the draft.
@@ -713,14 +718,15 @@ struct ChatView: View {
                     .transition(.opacity)
             }
             if let approval = store.openApproval {
-                SandboxApprovalCard(approval: approval) { approved in
+                SandboxApprovalCard(approval: approval, busy: store.answersInFlight.contains(approval.toolCallId)) { approved in
                     try await store.answerSandbox(approval, approved: approved)
                 }
                 .id(approval.toolCallId)
             } else {
                 let question = sizeClass == .regular ? nil : store.pendingQuestion
                 if let question {
-                    QuestionCard(question: question) { answers in
+                    QuestionCard(question: question, form: formBinding(store, question.toolCallId),
+                                 busy: store.answersInFlight.contains(question.toolCallId)) { answers in
                         guard modelReady(store) else { return }
                         Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                     }
