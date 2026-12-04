@@ -304,8 +304,10 @@ final class SmokeUAT: UATCase {
         open("Smoke fork")
         let before = app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)
         chatMore.tap()
-        let fork = app.buttons["Fork workspace"]
-        XCTAssertTrue(fork.waitForExistence(timeout: 3), "Fork workspace missing")
+        XCTAssertTrue(app.buttons["Fork workspace"].waitForExistence(timeout: 3), "Fork workspace missing")
+        // Each message's action row has its own "Fork workspace" icon button; the menu row is the wide one.
+        let fork = app.buttons.matching(NSPredicate(format: "label == 'Fork workspace'")).allElementsBoundByIndex
+            .max { $0.frame.width < $1.frame.width }!
         event("fork")
         fork.tap()
         sleep(5)
