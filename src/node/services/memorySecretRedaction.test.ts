@@ -180,6 +180,8 @@ describe("redactSecretLike", () => {
     // A value alone on the next unindented line is the key's, as main reads it.
     ["a value alone on the line under its key", "password:\nhunter2-correct-horse", "hunter2"],
     ["a token alone on the line under Bearer", "Bearer\ns3cret-value-123", "s3cret-value"],
+    // Symbols alone are a value; only Markdown's structure and a placeholder are not.
+    ["a password of symbols alone", "password=!@#$%^*", "!@#$%^*"],
     ["a basic auth header", "authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="],
     [
       "a PEM private key",
@@ -332,14 +334,25 @@ describe("redactSecretLike", () => {
   });
 
   // Only a line of one word under a key that ends its line is the key's value: prose under a
-  // heading that names a secret stays readable, and the guard does not count it.
+  // heading that names a secret stays readable, and the guard does not count it. A placeholder of
+  // dots is no value either.
   it.each([
     ["a heading", "## Deploy token:\nRotate every password each quarter."],
     ["an empty assignment", "API_KEY=\nSee the team vault."],
     ["Bearer", "The scheme is Bearer\nRotate it monthly."],
-  ])("keeps a line with a blank in it under %s that ends its line", (_label, text) => {
+    ["a placeholder", "Set the password = ... before the deploy."],
+  ])("keeps the text under or after %s that holds no value", (_label, text) => {
     expect(redactSecretLike(text)).toBe(text);
     expect(containsSecretLike(text)).toBe(false);
+  });
+
+  // An earlier pass leaves a one-word line under the key; read as its value, the text before the
+  // marker would go and a `]` would stay behind.
+  it.each([
+    ["a provider key", `API_KEY=\n(${FAKE.openai}`],
+    ["a Bearer token", `## Deploy token:\n(Bearer ${FAKE.bearer}`],
+  ])("keeps the text before %s redacted on the line under a key", (_label, text) => {
+    expect(redactSecretLike(text)).toBe(`${text.slice(0, text.indexOf("(") + 1)}[redacted]`);
   });
 
   // The value's escaped quote is not its end: what follows it was leaking to the harvest model.

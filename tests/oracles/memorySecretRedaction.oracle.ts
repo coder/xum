@@ -89,6 +89,9 @@ const DECISION =
 // Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
 // word of an ordinary line or of the `[redacted]` marker.
 const SECRET_CHARS = "BCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz0123456789";
+// Symbols a password may be written in: none ends an unquoted value, escapes in JSON, starts a
+// URL's userinfo or is Markdown's structure.
+const SYMBOLS = "!#$%+?^@(";
 
 // ---------------------------------------------------------------------------------------------
 // Ordinary lines: text that holds no credential. Each has the reach tag of the boundary it sits
@@ -180,6 +183,8 @@ const SHAPES: readonly Shape[] = [
   { name: "api key pair", render: (s) => `API_KEY: ${s}` },
   { name: "db password pair", render: (s) => `DB_PASSWORD = ${s}` },
   { name: "client secret pair", render: (s) => `client_secret:${s}` },
+  // A value of symbols alone is a value too (secretFor writes this shape's secret in SYMBOLS).
+  { name: "password pair of symbols", render: (s) => `password=${s}` },
   { name: "quoted credential pair", render: (s) => `credential: "${s}"` },
   // A value alone on the next unindented line is its key's (memorySecretRedaction.ts, valueGapOf),
   // in raw text, as main reads it. A JSON-escaped note writes it on the key's line.
@@ -293,6 +298,13 @@ function secretFor(shape: number, body: string, index: number): string {
   if (name === "aws key") return (body.toUpperCase().slice(0, 12) + tag).padEnd(16, "7");
   // A JWT is three base64url segments; the header segment after `eyJ` is part of the secret.
   if (name === "jwt") return `${body.slice(0, 8)}${tag}.${body.slice(8, 16)}.${body.slice(16)}`;
+  if (name === "password pair of symbols") {
+    const symbol = (n: number): string => SYMBOLS[n % SYMBOLS.length];
+    const symbolTag = [0, 1, 2, 3, 4, 5]
+      .map((digit) => symbol(Math.floor(index / SYMBOLS.length ** digit)))
+      .join("");
+    return [...body].map((char) => symbol(SECRET_CHARS.indexOf(char))).join("") + symbolTag;
+  }
   return body + tag;
 }
 
@@ -756,6 +768,22 @@ oracleProperty({
             generated,
             { kind: "ordinary", form: formOf("key at line end") },
             { kind: "ordinary", form: 2 }
+          ),
+      },
+      // Once its token goes, the line under the key is one word that holds a marker.
+      {
+        name: "a Bearer token after a parenthesis under a key at the end of a line",
+        enters: ["key at line end", "credential beside ordinary text"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(
+            generated,
+            { kind: "ordinary", form: formOf("key at line end") },
+            {
+              kind: "credential",
+              shape: shapeNamed("bearer"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: LEADS.indexOf("("),
+            }
           ),
       },
       {

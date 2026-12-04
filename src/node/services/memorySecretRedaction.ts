@@ -123,9 +123,11 @@ const gapOf = (min: number): string =>
 // The gap before a value also crosses one line break into an unindented line that holds one word
 // and nothing else (`password:` over `hunter2`): a value alone on the next line is the key's, as
 // main reads it. A line with a blank in it (`## Deploy token:` over `Rotate every password.`) is
-// text of its own. Linear: the lookahead runs once per key that ends its line, over one line.
+// text of its own, and so is a word that holds a marker: an earlier pass already took a credential
+// out of it (`(Bearer <token>` became `([redacted]`), and read as a value it would lose the text
+// before the marker. Linear: the lookahead runs once per key that ends its line, over one line.
 const valueGapOf = (min: number): string =>
-  String.raw`(?:${gapOf(min)}|${BLANK_CHAR}{0,${GAP_MAX}}${LINE_BREAK_CHAR}(?=\S+${BLANK_CHAR}{0,${GAP_MAX}}(?:[\r\n\u2028\u2029]|$)))`;
+  String.raw`(?:${gapOf(min)}|${BLANK_CHAR}{0,${GAP_MAX}}${LINE_BREAK_CHAR}(?=(?:(?!\[redacted\])\S)+${BLANK_CHAR}{0,${GAP_MAX}}(?:[\r\n\u2028\u2029]|$)))`;
 
 // Text that went through JSON.stringify `d` times writes a quote as `2^d - 1` backslashes and a quote
 // (`\"`, `\\\"`, `\\\\\\\"`), so a pair nested in JSON strings has delimiters of 1, 3, 7, 15 or 31
@@ -225,13 +227,14 @@ const AUTH_SCHEME = String.raw`(?:Basic|Bearer|Token|Digest)${gapOf(1)}`;
 // `Authorization: Bearer [redacted]`), is a note that quotes redacted text, so it stays as it is.
 // What goes on behind a marker is a tail (see `markerTails`), which the guards read.
 const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'])`;
-// An unquoted value holds a letter or a digit (of any script). Punctuation alone after a key is the
-// rest of a note that left the value out (`` `DB_PASSWORD=` ``, `**Token:**`, `~~secret:~~`), as a
-// tail behind a marker counts only with one (see `markerTails`).
-const HOLDS_A_LETTER_OR_DIGIT = String.raw`(?=[^${UNQUOTED_VALUE_END}]*?[^${UNQUOTED_VALUE_END}\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F])`;
+// An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
+// placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
+// `**Token:**`, `~~secret:~~`, `password = ...`). Any other symbol makes a value: a password may be
+// symbols alone (`password=!@#$%^`).
+const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+(?:[${UNQUOTED_VALUE_END}]|$))`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_THE_STRINGS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${HOLDS_A_LETTER_OR_DIGIT}[^${UNQUOTED_VALUE_END}]+)`,
+    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_THE_STRINGS_CLOSING_QUOTE}${NOT_A_KEY}(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}[^${UNQUOTED_VALUE_END}]+)`,
   "gi"
 );
 
