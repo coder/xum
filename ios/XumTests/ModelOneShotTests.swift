@@ -97,4 +97,21 @@ struct ModelOneShotTests {
         #expect(options["autoThinkingLevel"]?.bool == false)
         server.finishSend()
     }
+
+    /// The composer's reasoning, speed and Auto choices go with the send; a one-shot level still ends Auto thinking.
+    @Test func aSendCarriesTheComposerSelection() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let selection = AgentDefaults.Selection(reasoningMode: "pro", autoModel: true, autoThinking: true).sendOptions(autoRouting: true)
+        let o = try #require(oneShot("/+high hi"))
+        try await s.send("/+high hi", attachments: [], model: sonnet, agentId: "exec", thinking: .low, oneShot: o, selection: selection)
+        for _ in 0..<20 { await Task.yield() }
+        let options = try #require(server.bodies("workspace/sendMessage").first?["options"])
+        #expect(options["model"]?.string == sonnet)
+        #expect(options["reasoningMode"]?.string == "pro")
+        #expect(options["autoModelRouting"]?.bool == true)
+        #expect(options["autoThinkingLevel"]?.bool == false)
+        server.finishSend()
+    }
 }

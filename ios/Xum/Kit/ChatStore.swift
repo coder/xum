@@ -956,13 +956,13 @@ final class ChatStore {
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
               model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
-              oneShot: SlashCommands.OneShot? = nil) async throws {
+              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:]) async throws {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
         var meta = metadata?.object ?? ["type": "normal"]
         meta["requestedModel"] = .string(model)
-        var options: [String: JSONValue] = ["model": .string(model), "agentId": .string(agentId)]
+        var options: [String: JSONValue] = selection.merging(["model": .string(model), "agentId": .string(agentId)]) { _, new in new }
         if let thinking { options["thinkingLevel"] = .string(thinking.rawValue) }
         if let oneShot {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

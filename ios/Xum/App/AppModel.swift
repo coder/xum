@@ -676,7 +676,7 @@ final class AppModel {
 
     /// Creates a workspace and starts sending its first message; returns the new ID.
     func createWorkspace(projectPath: String, runtime: RuntimeKind, trunk: String?, message: String,
-                         model: String, agentId: String, thinking: ThinkingLevel) async throws -> String {
+                         model: String, agentId: String, thinking: ThinkingLevel, selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         var body: [String: JSONValue] = ["projectPath": .string(projectPath)]
@@ -690,7 +690,7 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create workspace")
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection)
         return id
     }
 
@@ -716,8 +716,10 @@ final class AppModel {
     /// chat, which puts it in the workspace's draft (the web's transferDraftToWorkspace).
     /// `serverID` is the server `c` belongs to, read before the create call: a switch while it
     /// ran would otherwise tag an unsent message with the other server.
-    private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ message: String, model: String, agentId: String, thinking: ThinkingLevel) {
-        let opts: [String: JSONValue] = ["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]
+    private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ message: String, model: String, agentId: String, thinking: ThinkingLevel,
+                                selection: [String: JSONValue]) {
+        // `selection`: the reasoning, speed and Auto options (AgentDefaults.Selection.sendOptions).
+        let opts = selection.merging(["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]) { _, new in new }
         Task {
             if let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts) {
                 unsentFirstMessages[id] = UnsentFirstMessage(reason: unsent.reason, text: unsent.text, serverID: serverID)
@@ -726,16 +728,18 @@ final class AppModel {
         Task { await list?.refresh() }
     }
 
-    func fork(_ sourceId: String, message: String, model: String, agentId: String, thinking: ThinkingLevel) async throws -> String {
+    func fork(_ sourceId: String, message: String, model: String, agentId: String, thinking: ThinkingLevel,
+              selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let res = try await c.call("workspace/fork", ["sourceWorkspaceId": .string(sourceId), "pendingAutoTitle": true])
         guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Could not fork") }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection)
         return id
     }
 
-    func createScratch(projectPath: String?, message: String, model: String, agentId: String, thinking: ThinkingLevel) async throws -> String {
+    func createScratch(projectPath: String?, message: String, model: String, agentId: String, thinking: ThinkingLevel,
+                       selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         _ = projectPath
@@ -743,7 +747,7 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection)
         return id
     }
 }

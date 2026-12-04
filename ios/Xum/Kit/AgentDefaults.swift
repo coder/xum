@@ -139,27 +139,77 @@ enum AgentDefaults {
         }
     }
 
-    /// The composer's model and thinking below the workspace's saved picks
-    /// (workspaceAiSettingsSync.ts resolveWorkspaceAiSelection): the agent's Settings defaults,
-    /// then the project's defaults, then the global thinking level. `nil` leaves the caller's own fallback.
-    static func composerDefaults(_ config: JSONValue?, agentId: String, projectPath: String?,
-                                 bases: [String: String]) -> (model: String?, thinking: ThinkingLevel?) {
-        let agent = agentDefaults(config, agentId: agentId, bases: bases)
-        let ai = config?["userPreferences"]?["ai"]
-        let project = projectPath.flatMap { ai?["projectDefaults"]?[$0] }
-        return (agent.model ?? ModelIdentity.normalizeModelInput(project?["model"]?.string),
-                agent.thinking ?? [project?["thinkingLevel"], ai?["globalDefaults"]?["thinkingLevel"]].lazy
-                    .compactMap { $0?.string.flatMap(ThinkingLevel.init(rawValue:)) }.first)
+    /// A composer's AI selection below its explicit picks (workspaceAiSettingsSync.ts).
+    struct Selection: Equatable {
+        var model: String?
+        var thinking: ThinkingLevel?
+        var reasoningMode = "standard"
+        var serviceTier: String?
+        var autoModel = false
+        var autoThinking = false
+
+        /// What buildSendMessageOptions adds to model, agent and thinking: the Auto flags only when
+        /// on, and only while the auto routing experiment is (useAutoRoutingSelection).
+        func sendOptions(autoRouting: Bool) -> [String: JSONValue] {
+            var o: [String: JSONValue] = ["reasoningMode": .string(reasoningMode)]
+            if let serviceTier { o["serviceTier"] = .string(serviceTier) }
+            if autoRouting, autoModel { o["autoModelRouting"] = true }
+            if autoRouting, autoThinking { o["autoThinkingLevel"] = true }
+            return o
+        }
     }
 
-    /// An agent's Settings model and thinking (resolveConfiguredAiDefaults): its entry, then each
-    /// declared base's, the closest that sets each field.
-    static func agentDefaults(_ config: JSONValue?, agentId: String, bases: [String: String]) -> (model: String?, thinking: ThinkingLevel?) {
+    private static let reasoningModes: Set<String> = ["standard", "pro", "cyber"]
+    private static let serviceTiers: Set<String> = ["auto", "default", "flex", "priority", "ultrafast"]
+
+    /// resolveWorkspaceAiSelection and resolveAutoRouting: per field the workspace's saved bucket
+    /// for the agent (`saved`, nil for a new chat), the agent's Settings defaults, then the
+    /// project's defaults and the global thinking level. A saved bucket owns Auto and the
+    /// reasoning mode outright. `nil` model or thinking leaves the caller's own fallback.
+    static func selection(_ config: JSONValue?, agentId: String, projectPath: String?,
+                          bases: [String: String], saved: JSONValue?) -> Selection {
+        let agent = configured(config, agentId: agentId, bases: bases)
+        let ai = config?["userPreferences"]?["ai"]
+        let project = projectPath.flatMap { ai?["projectDefaults"]?[$0] }
+        func level(_ v: JSONValue?) -> ThinkingLevel? { v?.string.flatMap(ThinkingLevel.init(rawValue:)) }
+        var s = Selection()
+        s.model = ModelIdentity.normalizeModelInput(saved?["model"]?.string) ?? agent.model
+            ?? ModelIdentity.normalizeModelInput(project?["model"]?.string)
+        s.thinking = level(saved?["thinkingLevel"]) ?? agent.thinking ?? level(project?["thinkingLevel"])
+            ?? level(ai?["globalDefaults"]?["thinkingLevel"])
+        if let saved {
+            s.reasoningMode = saved["reasoningMode"]?.string.flatMap { reasoningModes.contains($0) ? $0 : nil } ?? "standard"
+            s.serviceTier = saved["serviceTier"]?.string.flatMap { serviceTiers.contains($0) ? $0 : nil }
+            s.autoModel = saved["autoModelRouting"]?.bool == true
+            s.autoThinking = saved["autoThinkingLevel"]?.bool == true
+        } else {
+            s.reasoningMode = agent.reasoningMode ?? "standard"
+            s.autoModel = agent.autoModel
+            s.autoThinking = agent.autoThinking
+        }
+        return s
+    }
+
+    /// resolveConfiguredAiDefaults: an agent's Settings values, from its entry, then each declared
+    /// base's, the closest that sets each field; the implicit base (Exec, or Plan for Plan) gives
+    /// the reasoning mode only. The closest layer that sets Auto or a concrete value decides Auto.
+    static func configured(_ config: JSONValue?, agentId: String, bases: [String: String])
+        -> (model: String?, thinking: ThinkingLevel?, reasoningMode: String?, autoModel: Bool, autoThinking: Bool) {
         var chain = [agentId]
         while let b = bases[chain[chain.count - 1]], !chain.contains(b) { chain.append(b) }
         let entries = chain.compactMap { config?["agentAiDefaults"]?[$0] }
-        return (entries.lazy.compactMap { ModelIdentity.normalizeModelInput($0["modelString"]?.string) }.first,
-                entries.lazy.compactMap { $0["thinkingLevel"]?.string.flatMap(ThinkingLevel.init(rawValue:)) }.first)
+        let fallback = chain[chain.count - 1] == "plan" ? "plan" : "exec"
+        let reasoningEntries = entries + (chain.contains(fallback) ? [] : [config?["agentAiDefaults"]?[fallback]].compactMap { $0 })
+        func model(_ e: JSONValue) -> String? { ModelIdentity.normalizeModelInput(e["modelString"]?.string) }
+        func level(_ e: JSONValue) -> ThinkingLevel? { e["thinkingLevel"]?.string.flatMap(ThinkingLevel.init(rawValue:)) }
+        func auto(_ flag: String, _ concrete: (JSONValue) -> Bool) -> Bool {
+            entries.first { $0[flag]?.bool == true || concrete($0) }?[flag]?.bool == true
+        }
+        return (entries.lazy.compactMap(model).first,
+                entries.lazy.compactMap(level).first,
+                reasoningEntries.lazy.compactMap { $0["reasoningMode"]?.string.flatMap { reasoningModes.contains($0) ? $0 : nil } }.first,
+                auto("autoModelRouting") { model($0) != nil },
+                auto("autoThinkingLevel") { level($0) != nil })
     }
 
     /// The closest base that sets the reasoning mode supplies a non-standard one
