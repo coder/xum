@@ -65,4 +65,20 @@ struct ChatStreamReplayTests {
         #expect(s.nextAttemptAt != nil)
         s.stop()
     }
+
+    /// The Duo unfolding mid-chat: the regular-width screen appears before the compact one disappears.
+    /// The stream must keep running for the screen still shown, and stop once no screen shows the chat.
+    @Test func theOldScreenLeavingAfterTheNewOneAppearsKeepsTheStream() async throws {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { _, _ in .null })
+        s.viewerAppeared()
+        s.viewerAppeared()
+        s.viewerDisappeared()
+        await wait { s.reconnectAttempt == 2 }
+        #expect(s.reconnectAttempt == 2)
+
+        s.viewerDisappeared()
+        try await Task.sleep(nanoseconds: 2_500_000_000)
+        #expect(s.reconnectAttempt == 2)
+    }
 }

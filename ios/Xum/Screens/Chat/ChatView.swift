@@ -92,7 +92,7 @@ struct ChatView: View {
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
             attach()
-            store?.start()
+            store?.viewerAppeared()
             model.visibleChatId = workspaceId
             model.list?.markRead(workspaceId)
         }
@@ -122,8 +122,8 @@ struct ChatView: View {
             // Only the shown chat keeps its onChat and drafts streams, as the web subscribes only
             // the active workspace (WorkspaceStore.ts onChatControllers); the transcript stays
             // on screen through the replay when it is opened again.
-            store?.stop()
-            if model.visibleChatId == workspaceId { model.visibleChatId = nil }
+            store?.viewerDisappeared()
+            if (store?.viewers ?? 0) == 0, model.visibleChatId == workspaceId { model.visibleChatId = nil }
             if let list = model.list {
                 list.markRead(workspaceId)
                 Task { await list.scan(workspaceId) }

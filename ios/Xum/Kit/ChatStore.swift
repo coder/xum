@@ -413,6 +413,21 @@ final class ChatStore {
         Task { [draft] in await draft.load() }
     }
 
+    /// Chat screens showing this store. A size class change (the Duo unfolding or folding) builds the
+    /// new screen and runs its onAppear before the old screen's onDisappear, so stopping on the first
+    /// disappear left the shown chat with no stream and the composer on "Loading…".
+    @ObservationIgnored private(set) var viewers = 0
+
+    func viewerAppeared() {
+        viewers += 1
+        start()
+    }
+
+    func viewerDisappeared() {
+        viewers = max(0, viewers - 1)
+        if viewers == 0 { stop() }
+    }
+
     func stop() {
         task?.cancel()
         task = nil
