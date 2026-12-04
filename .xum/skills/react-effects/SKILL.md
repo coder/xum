@@ -1,115 +1,48 @@
 ---
 name: react-effects
-description: Guidelines for when to use (and avoid) useEffect in React components
+description: When to use or avoid useEffect in React components - derived state, resets on prop change, event logic, external stores, fetch races. Read before adding a useEffect.
 ---
 
-# React Effects Guidelines
+# React effects
 
-**Primary reference:** https://react.dev/learn/you-might-not-need-an-effect
+Before adding `useEffect`, ask in order:
 
-## Quick Decision Tree
-
-Before adding `useEffect`, ask:
-
-1. **Can I calculate this during render?** → Derive it, don't store + sync
-2. **Is this resetting state when a prop changes?** → Use `key` prop instead
-3. **Is this triggered by a user event?** → Put it in the event handler
-4. **Am I syncing with an external system?** → Effect is appropriate
-
-## Legitimate Effect Uses
-
-- DOM manipulation (focus, scroll, measure)
-- External widget lifecycle (terminal, charts, non-React libraries)
-- Browser API subscriptions (ResizeObserver, IntersectionObserver)
-- Data fetching on mount/prop change
-- Global event listeners
-
-## Common Anti-Patterns
+1. Can render compute it? Derive it; do not store and sync it.
+2. Does it reset state when a prop changes? Give the component a `key` instead.
+3. Does a user event cause it? Do it in the event handler.
+4. Does it sync with an external system (DOM focus, scroll or measurement, a non-React widget, a
+   browser observer, a global listener, a fetch)? Then an effect is right.
 
 ```tsx
-// ❌ Derived state stored separately
-const [fullName, setFullName] = useState('');
-useEffect(() => setFullName(first + ' ' + last), [first, last]);
-
-// ✅ Calculate during render
-const fullName = first + ' ' + last;
-```
-
-```tsx
-// ❌ Event logic in effect
-useEffect(() => { if (isOpen) doSomething(); }, [isOpen]);
-
-// ✅ In the handler
-const handleOpen = () => { setIsOpen(true); doSomething(); };
-```
-
-```tsx
-// ❌ Reset state on prop change
-useEffect(() => { setComment(''); }, [userId]);
-
-// ✅ Use key to reset
-<Profile userId={userId} key={userId} />
-```
-
-## External Store Subscriptions
-
-For subscribing to external data stores (not DOM APIs), prefer `useSyncExternalStore`:
-
-```tsx
-// ❌ Manual subscription in effect
-const [isOnline, setIsOnline] = useState(true);
+// ❌ derived state, a reset, and event logic in effects
+useEffect(() => setFullName(first + " " + last), [first, last]);
+useEffect(() => setComment(""), [userId]);
 useEffect(() => {
-  const update = () => setIsOnline(navigator.onLine);
-  window.addEventListener('online', update);
-  window.addEventListener('offline', update);
-  return () => { /* cleanup */ };
-}, []);
+  if (isOpen) doSomething();
+}, [isOpen]);
 
-// ✅ Built-in hook for external stores
-const isOnline = useSyncExternalStore(
-  subscribe,
-  () => navigator.onLine,  // client
-  () => true               // server
-);
+// ✅
+const fullName = first + " " + last;
+<Profile userId={userId} key={userId} />;
+const handleOpen = () => {
+  setIsOpen(true);
+  doSomething();
+};
 ```
 
-## Data Fetching Cleanup
+Read an external store (an app store, `navigator.onLine`) with
+`useSyncExternalStore(subscribe, getSnapshot)`, not with state that an effect's listener sets.
 
-Always handle race conditions with an `ignore` flag:
+A fetch in an effect ignores a stale result:
 
 ```tsx
 useEffect(() => {
   let ignore = false;
-  fetchData(query).then(result => {
+  fetchData(query).then((result) => {
     if (!ignore) setData(result);
   });
-  return () => { ignore = true; };
+  return () => {
+    ignore = true;
+  };
 }, [query]);
-```
-
-## App Initialization
-
-For once-per-app-load logic (not once-per-mount), use a module-level guard:
-
-```tsx
-let didInit = false;
-
-function App() {
-  useEffect(() => {
-    if (!didInit) {
-      didInit = true;
-      loadDataFromLocalStorage();
-      checkAuthToken();
-    }
-  }, []);
-}
-```
-
-Or run during module initialization (before render):
-
-```tsx
-if (typeof window !== 'undefined') {
-  checkAuthToken();
-  loadDataFromLocalStorage();
-}
 ```
