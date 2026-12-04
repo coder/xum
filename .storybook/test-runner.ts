@@ -903,8 +903,8 @@ interface Pixels {
   channels: number;
 }
 
-// Known limit (stated in the tests skill): the check covers the diagrams that exist when this wait
-// returns. A broken or extra diagram that mounts later is not checked, and nothing here re-checks.
+// Known limit: the check covers the diagrams that exist when this wait returns. A broken or
+// extra diagram that mounts later is not checked, and nothing here re-checks.
 async function waitForRenderedDiagrams(page: StoryPage) {
   const args: [string, string, string, number, string] = [
     MERMAID_PAGE_FRAME_SELECTOR,
