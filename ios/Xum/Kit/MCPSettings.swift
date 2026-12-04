@@ -15,11 +15,9 @@ struct MCPServer: Identifiable, Equatable {
     let toolAllowlist: [String]?
     /// Set for servers a plugin provides: they cannot be edited or removed here.
     let pluginName: String?
-    /// The managed Claude Design server.
-    let managed: Bool
 
     var isRemote: Bool { transport != .stdio }
-    var editable: Bool { pluginName == nil && !managed && name != MCPCalls.claudeDesignServer }
+    var editable: Bool { pluginName == nil }
 
     init?(name: String, json: JSONValue) {
         guard json.object != nil else { return nil }
@@ -30,7 +28,6 @@ struct MCPServer: Identifiable, Equatable {
         disabled = json["disabled"]?.bool ?? false
         toolAllowlist = json["toolAllowlist"]?.array?.compactMap(\.string)
         pluginName = json["plugin"]?["pluginName"]?.string
-        managed = json["managed"]?.string != nil
     }
 
     /// The map `mcp.list` returns, by name.
@@ -111,7 +108,6 @@ enum MCPTestOutcome: Equatable {
 
 /// The MCP page's calls (src/browser/features/Settings/Sections/MCPSettingsSection.tsx).
 enum MCPCalls {
-    static let claudeDesignServer = "claude_design"
     static let list = SettingsCall("mcp/list", .object([:]))
 
     static func setEnabled(_ name: String, _ enabled: Bool) -> SettingsCall {
@@ -199,36 +195,5 @@ enum MCPCalls {
     static func revokeViewDomains(projectPath: String, serverName: String) -> SettingsCall {
         SettingsCall("mcpApps/revokeViewDomains", ["projectPath": .string(projectPath), "serverName": .string(serverName)])
     }
-
-    // Claude Design (ClaudeDesignCard.tsx:40, :60, :244).
-    static let designStatus = SettingsCall("mcp/designStatus")
-
-    static func connectDesign(source: DesignSource) -> SettingsCall {
-        SettingsCall("mcp/configureDesign", ["reuseEnabled": true, "source": source.json])
-    }
-
-    static let disconnectDesign = SettingsCall("mcp/configureDesign", ["reuseEnabled": false])
 }
 
-/// Where the backend reads the Claude Code credentials for Claude Design.
-enum DesignSource: Equatable {
-    case file(path: String)
-    case keychain(service: String, account: String)
-
-    static let defaultKeychainService = "Claude Code-credentials"
-
-    var json: JSONValue {
-        switch self {
-        case .file(let path): ["type": "file", "path": .string(path)]
-        case .keychain(let service, let account): ["type": "keychain", "service": .string(service), "account": .string(account)]
-        }
-    }
-
-    init?(json: JSONValue?) {
-        switch json?["type"]?.string {
-        case "file": self = .file(path: json?["path"]?.string ?? "")
-        case "keychain": self = .keychain(service: json?["service"]?.string ?? Self.defaultKeychainService, account: json?["account"]?.string ?? "")
-        default: return nil
-        }
-    }
-}

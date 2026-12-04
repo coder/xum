@@ -11,7 +11,6 @@ final class MCPSettingsModel {
     var secretKeys: Set<String> = []
     var viewDomains: [String: [(projectPath: String, origins: [String])]] = [:]
     var oauth: [String: Bool] = [:]
-    var designStatus: JSONValue?
     var actionError: String?
 
     func reload(_ s: ServerSettingsStore) async {
@@ -32,10 +31,7 @@ final class MCPSettingsModel {
             }
             viewDomains = byServer.mapValues { $0.map { (projectPath: $0.0, origins: $0.1) } }
         }
-        if s.experiment(Experiment.claudeDesign) {
-            designStatus = try? await s.perform(MCPCalls.designStatus)
-        }
-        for server in servers where server.isRemote && !server.managed {
+        for server in servers where server.isRemote {
             if let st = try? await s.perform(MCPCalls.authStatus(url: server.target, name: server.name)) {
                 oauth[server.name] = st["isLoggedIn"]?.bool == true
             }
@@ -102,9 +98,6 @@ struct MCPSettingsView: View {
                 Button { adding = true } label: { Label("Add server", systemImage: "plus") }
                     .surfaceListRow()
             } header: { SettingsHeader("MCP servers") }
-            if s.experiment(Experiment.claudeDesign) {
-                ClaudeDesignSection(mcp: mcp)
-            }
         }
         .sheet(isPresented: $adding) {
             NavigationStack { MCPServerForm(mcp: mcp, editing: nil) }
@@ -208,7 +201,7 @@ struct MCPServerDetailView: View {
         if case .ok(let tools, _) = mcp.tests[name], !tools.isEmpty {
             toolsSection(server, tools)
         }
-        if server.isRemote, !server.managed, let loggedIn = mcp.oauth[name] {
+        if server.isRemote, let loggedIn = mcp.oauth[name] {
             Section {
                 LabeledContent("OAuth", value: loggedIn ? "Logged in" : "Not logged in").surfaceListRow()
                 oauthLoginButton(server, relogin: loggedIn)
@@ -459,85 +452,5 @@ struct MCPServerForm: View {
         } catch {
             self.error = error.localizedDescription
         }
-    }
-}
-
-/// Claude Design (ClaudeDesignCard.tsx), shown with the claude-design-mcp experiment.
-private struct ClaudeDesignSection: View {
-    @Environment(AppModel.self) private var model
-    let mcp: MCPSettingsModel
-    @State private var useKeychain = false
-    @State private var path = ""
-    @State private var service = DesignSource.defaultKeychainService
-    @State private var account = ""
-    @State private var busy = false
-
-    private var s: ServerSettingsStore { model.serverSettings }
-
-    var body: some View {
-        let status = mcp.designStatus
-        let state = status?["state"]?.string ?? "disabled"
-        let darwin = status?["platform"]?.string == "darwin"
-        let conflict = mcp.server(MCPCalls.claudeDesignServer).map { !$0.managed } ?? false
-        Section {
-            LabeledContent("Status", value: state.replacingOccurrences(of: "_", with: " ").capitalized).surfaceListRow()
-            if let host = status?["backendHost"]?.string {
-                LabeledContent("Backend host", value: host).surfaceListRow()
-            }
-            if darwin {
-                Picker("Credentials", selection: $useKeychain) {
-                    Text("Credential file on backend host").tag(false)
-                    Text("macOS Keychain").tag(true)
-                }
-                .surfaceListRow()
-            }
-            if useKeychain && darwin {
-                TextField("Service", text: $service).textInputAutocapitalization(.never).autocorrectionDisabled().surfaceListRow()
-                TextField("Account", text: $account).textInputAutocapitalization(.never).autocorrectionDisabled().surfaceListRow()
-            } else {
-                TextField("Credential file path", text: $path).textInputAutocapitalization(.never).autocorrectionDisabled().surfaceListRow()
-            }
-            Button(state == "connected" ? "Retry connection" : "Use Claude Code credentials") {
-                Task { await connect(darwin: darwin) }
-            }
-            .disabled(busy || conflict)
-            .surfaceListRow()
-            if status?["settings"]?["reuseEnabled"]?.bool == true {
-                // ClaudeDesignCard.tsx:244
-                Button("Disconnect", role: .destructive) {
-                    Task {
-                        busy = true
-                        mcp.designStatus = try? await s.perform(MCPCalls.disconnectDesign)
-                        await mcp.reload(s)
-                        busy = false
-                    }
-                }
-                .disabled(busy)
-                .surfaceListRow()
-            }
-        } header: {
-            SettingsHeader("Claude Design")
-        } footer: {
-            if conflict { SettingsFooter("A server named claude_design is already configured. Remove it to connect Claude Design.") }
-        }
-        .onAppear { seed(status?["settings"]?["source"]) }
-    }
-
-    private func seed(_ json: JSONValue?) {
-        switch DesignSource(json: json) {
-        case .file(let p): useKeychain = false; path = p
-        case .keychain(let sv, let a): useKeychain = true; service = sv; account = a
-        case nil: break
-        }
-    }
-
-    /// ClaudeDesignCard.tsx:60: configure, then test the managed server.
-    private func connect(darwin: Bool) async {
-        busy = true
-        defer { busy = false }
-        let source: DesignSource = useKeychain && darwin ? .keychain(service: service, account: account) : .file(path: path)
-        mcp.designStatus = try? await s.perform(MCPCalls.connectDesign(source: source))
-        await mcp.test(MCPCalls.claudeDesignServer, s)
-        await mcp.reload(s)
     }
 }

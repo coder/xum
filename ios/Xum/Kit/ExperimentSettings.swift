@@ -16,8 +16,6 @@ enum ExperimentSettings {
     static let all: [Definition] = [
         Definition(id: "tokenBudget", name: "Token-budget context windows", showInSettings: false,
                    description: "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction and RLM take precedence."),
-        Definition(id: "claude-design-mcp", name: "Claude Design MCP", showInSettings: true,
-                   description: "Optionally reuse Claude Code credentials read-only for Claude Design. Configure credential access separately in MCP settings; Claude Code owns login, consent, and refresh."),
         Definition(id: "continuous-compaction", name: "Continuous Compaction", showInSettings: false,
                    description: "Compact older context between turns while preserving recent messages verbatim"),
         Definition(id: "programmatic-tool-calling", name: "Programmatic Tool Calling", showInSettings: true,
