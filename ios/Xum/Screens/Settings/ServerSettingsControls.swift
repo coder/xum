@@ -8,6 +8,8 @@ struct ServerSettingsPage<Content: View>: View {
     /// Extra loads the page needs beside the config (agents, sessions...), rerun on Try Again.
     var load: (() async -> Void)?
     @ViewBuilder let content: (ServerSettingsStore) -> Content
+    /// Try Again restarts the page's load task, so a server switch also cancels it.
+    @State private var attempt = 0
 
     var body: some View {
         let store = model.serverSettings
@@ -37,7 +39,7 @@ struct ServerSettingsPage<Content: View>: View {
                 } description: {
                     Text(error)
                 } actions: {
-                    Button("Try Again") { Task { await reload() } }
+                    Button("Try Again") { attempt += 1 }
                 }
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -46,7 +48,7 @@ struct ServerSettingsPage<Content: View>: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: model.servers.currentID) { await reload() }
+        .task(id: "\(model.servers.currentID ?? "")|\(attempt)") { await reload() }
     }
 
     private func reload() async {

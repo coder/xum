@@ -79,7 +79,7 @@ final class AppModel {
     }, callResult: { [weak self] procedure, body in
         guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
         return try await WorkspaceActions(client: client).callResult(procedure, body)
-    })
+    }, currentServerID: { [weak self] in self?.servers.currentID })
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 
@@ -105,13 +105,24 @@ final class AppModel {
     }
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
-    var defaultModel = "anthropic:claude-opus-5-5"
+    var defaultModel = AppModel.initialDefaultModel
+    static let initialDefaultModel = "anthropic:claude-opus-5-5"
     /// The current server's usable models (`ModelName.catalog`); the built-ins until it loads.
     private(set) var serverModels: [String] = []
     /// The current server's catalog and default have loaded. Until then `defaultModel` can still be
     /// the previous server's, which this one may not route.
     private(set) var modelsLoaded = false
     var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
+    /// The current server's `hiddenModels` from the last catalog load.
+    private var loadedHiddenModels: [String] = []
+    /// Settings > Models edits the shared config, so its copy is the newer one once loaded.
+    private var hiddenModels: [String] {
+        if serverSettings.loadedServerID == servers.currentID, let c = serverSettings.config { return ModelSettings.hiddenModels(c) }
+        return loadedHiddenModels
+    }
+    /// The composer's picker, as the web's: hidden models only behind "Show all models".
+    var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
+    var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
 
     /// A server with only local or custom models must not get a fixed Anthropic default: its
     /// first send would be refused. The server's own default wins, else its first usable model.
@@ -130,8 +141,13 @@ final class AppModel {
         // The server's own default is valid by its routing even when this catalog misses it.
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
         serverModels = models
+        loadedHiddenModels = ModelSettings.hiddenModels(config)
         modelsLoaded = true
-        guard !models.isEmpty else { return true }
+        // The web falls back to its built-in default too; the previous server's may not exist here.
+        guard !models.isEmpty else {
+            defaultModel = Self.initialDefaultModel
+            return true
+        }
         if let d = serverDefault, models.contains(d) {
             defaultModel = d
         } else if !models.contains(defaultModel) {
@@ -364,6 +380,7 @@ final class AppModel {
         list = l
         l.start()
         serverModels = []
+        loadedHiddenModels = []
         modelsLoaded = false
         startLoadingModels()
     }

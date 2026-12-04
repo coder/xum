@@ -240,18 +240,30 @@ final class ServerSettingsStore {
 
     /// `callResult` returns a `{success: false}` body instead of throwing, for routes whose
     /// failure carries data (an MCP test's OAuth challenge).
-    init(call: @escaping Call, callResult: Call? = nil) {
+    /// The server the calls go to now. A reply from an earlier server is dropped.
+    private let currentServerID: @MainActor () -> String?
+
+    init(call: @escaping Call, callResult: Call? = nil, currentServerID: @escaping @MainActor () -> String? = { nil }) {
         self.call = call
         self.callResult = callResult ?? call
+        self.currentServerID = currentServerID
     }
 
     /// A read or a write outside the config snapshot (lists, tests, sessions).
     func perform(_ c: SettingsCall) async throws -> JSONValue {
-        try await call(c.procedure, c.body)
+        try await sameServer { try await call(c.procedure, c.body) }
     }
 
     func performResult(_ c: SettingsCall) async throws -> JSONValue {
-        try await callResult(c.procedure, c.body)
+        try await sameServer { try await callResult(c.procedure, c.body) }
+    }
+
+    /// A reply that lands after a server switch belongs to a page that is gone.
+    private func sameServer(_ run: () async throws -> JSONValue) async throws -> JSONValue {
+        let server = currentServerID()
+        let result = try await run()
+        guard currentServerID() == server else { throw CancellationError() }
+        return result
     }
 
     var preferences: JSONValue { config?["userPreferences"] ?? .object([:]) }
@@ -265,10 +277,12 @@ final class ServerSettingsStore {
     func load(serverID: String?) async {
         do {
             let c = try await call(SettingsCalls.getConfig.procedure, nil)
+            guard currentServerID() == serverID else { return }
             config = c
             loadError = nil
             loadedServerID = serverID
         } catch {
+            guard currentServerID() == serverID else { return }
             if !APIClient.isCancellation(error) { loadError = error.localizedDescription }
         }
     }
@@ -281,15 +295,24 @@ final class ServerSettingsStore {
             config = c
         }
         let previous = chain
+        let server = currentServerID()
         let task = Task { [call] in
             await previous?.value
+            // Writes made for a server must not reach the one picked since.
+            guard self.currentServerID() == server else { return }
             do {
-                for c in calls { _ = try await call(c.procedure, c.body) }
+                for c in calls {
+                    _ = try await call(c.procedure, c.body)
+                    guard self.currentServerID() == server else { return }
+                }
                 self.saveError = nil
             } catch {
+                guard self.currentServerID() == server else { return }
                 self.saveError = error.localizedDescription
             }
-            if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil) { self.config = fresh }
+            if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
+                self.config = fresh
+            }
         }
         chain = task
         await task.value

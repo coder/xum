@@ -19,7 +19,7 @@ final class MCPSettingsModel {
             servers = MCPServer.list(try await s.perform(MCPCalls.list))
             listError = nil
         } catch {
-            listError = error.localizedDescription
+            if !APIClient.isCancellation(error) { listError = error.localizedDescription }
         }
         if let secrets = try? await s.perform(SettingsCall("secrets/get", .object([:]))) {
             secretKeys = Set((secrets.array ?? []).compactMap { $0["key"]?.string })

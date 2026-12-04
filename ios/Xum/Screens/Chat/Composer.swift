@@ -96,7 +96,8 @@ struct Composer: View {
         .onChange(of: covered) { if covered { focused = false } }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
-            ModelSheet(modelId: $modelId, thinking: $thinking, catalog: app.modelChoices, defaultModel: app.defaultModel)
+            ModelSheet(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
+                       defaultModel: app.defaultModel)
                 .frame(idealWidth: 360, idealHeight: 520)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)

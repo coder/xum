@@ -67,19 +67,20 @@ struct CompactRootView: View {
                 } else {
                     NavigationStack(path: $model.path) {
                         WorkspacesView()
+                            .clearsFloatingTabBar()
                             .navigationDestination(for: String.self) { ChatView(workspaceId: $0).id($0) }
                     }
                 }
             }
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
-                NavigationStack { InboxView() }
+                NavigationStack { InboxView() }.clearsFloatingTabBar()
             }
             .badge(model.list?.summary.badge ?? 0)
             Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
-                NavigationStack { SettingsView() }
+                NavigationStack { SettingsView() }.clearsFloatingTabBar()
             }
             Tab(value: AppTab.search, role: .search) {
-                NavigationStack { SearchView() }
+                NavigationStack { SearchView() }.clearsFloatingTabBar()
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
@@ -132,7 +133,7 @@ struct RegularRootView: View {
 
     @ViewBuilder private var detail: some View {
         if model.tab == .settings, let page = model.settingsPage {
-            NavigationStack { page.view }.id(page)
+            NavigationStack { page.view }.id("\(page)|\(model.servers.currentID ?? "")")
         } else if model.tab == .workspaces, let id = model.signInNeededID {
             ServerSignInScreen(serverID: id)
         } else if let id = model.shownWorkspaceId {
@@ -194,4 +195,12 @@ extension EnvironmentValues {
     /// The split view's sidebar column reports a compact size class, so screens shown there
     /// (Workspaces) read this to switch to the sidebar row style.
     @Entry var inSidebar = false
+}
+
+private extension View {
+    /// The tab bar grows back from its minimized pills when a list reaches its end, so the last
+    /// row needs room below it to stay clear of the bar at rest.
+    func clearsFloatingTabBar() -> some View {
+        contentMargins(.bottom, 24, for: .scrollContent)
+    }
 }

@@ -6,22 +6,27 @@ struct ModelSheet: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
     let catalog: [String]
+    /// Models hidden in Settings > Models: listed only after "Show all models", as on the web.
+    var hidden: [String] = []
     let defaultModel: String
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var recent = RecentModels.list
     @State private var windowHeight: CGFloat = 800
+    @State private var showAll = false
+
+    private var shownCatalog: [String] { showAll ? catalog + hidden : catalog }
 
     private var sections: [ModelCatalog.Section] {
-        ModelCatalog.sections(catalog, query: query, display: { ModelName.display($0) })
+        ModelCatalog.sections(shownCatalog, query: query, display: { ModelName.display($0) })
     }
 
     var body: some View {
         NavigationStack {
             List {
                 if query.isEmpty {
-                    let shown = ModelCatalog.recent(recent, catalog: catalog, limit: windowHeight < 700 ? 2 : 3)
+                    let shown = ModelCatalog.recent(recent, catalog: shownCatalog, limit: windowHeight < 700 ? 2 : 3)
                     if !shown.isEmpty {
                         Section("Recent") {
                             ForEach(shown, id: \.self) { row($0, subtitle: ModelCatalog.providerName(ModelName.provider($0))) }
@@ -41,12 +46,21 @@ struct ModelSheet: View {
                         .accessibilityLabel(section.title)
                     }
                 }
+                if !hidden.isEmpty {
+                    Section {
+                        Button(showAll ? "Show fewer models" : "Show all models…") {
+                            showAll.toggle()
+                            query = ""
+                        }
+                        .foregroundStyle(XumColor.contentSecondary)
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .overlay {
                 if sections.isEmpty { ContentUnavailableView("No models found.", systemImage: "magnifyingglass") }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search \(catalog.count) models")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search \(shownCatalog.count) models")
             .navigationTitle("Model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
