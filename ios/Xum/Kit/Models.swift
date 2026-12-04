@@ -167,9 +167,18 @@ enum RelativeTime {
         if s < 60 { return "now" }
         if s < 3600 { return "\(Int(s / 60))m" }
         if s < 86400 { return "\(Int(s / 3600))h" }
+        return (s < 6 * 86400 ? weekday : monthDay).string(from: date)
+    }
+
+    // Every Workspaces row formats its time on each render; a new DateFormatter per call was
+    // most of the list's own main-thread time at launch.
+    private static let weekday = formatter("EEE")
+    private static let monthDay = formatter("MMM d")
+
+    private static func formatter(_ format: String) -> DateFormatter {
         let f = DateFormatter()
-        f.dateFormat = s < 6 * 86400 ? "EEE" : "MMM d"
-        return f.string(from: date)
+        f.dateFormat = format
+        return f
     }
 }
 

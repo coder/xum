@@ -243,12 +243,19 @@ class UATCase: XCTestCase {
         app.cells.containing(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
     }
 
+    /// The Workspaces list. In a split view the screen centre is the chat pane, so swipes must
+    /// go to the list itself: the leftmost collection view (the only one on a compact screen).
+    var workspaceList: XCUIElement {
+        let lists = app.collectionViews.allElementsBoundByIndex.filter { $0.exists && !$0.frame.isEmpty }
+        return lists.min { $0.frame.minX < $1.frame.minX } ?? app
+    }
+
     /// Scrolls the list until the row is on screen and hittable.
     func revealCell(_ title: String, maxSwipes: Int = 12) -> XCUIElement {
         let c = cell(named: title)
         var n = 0
         while !(c.exists && c.isHittable) && n < maxSwipes {
-            app.swipeUp(velocity: .slow)
+            workspaceList.swipeUp(velocity: .slow)
             n += 1
         }
         return c
