@@ -187,6 +187,8 @@ struct RuntimesSettingsView: View {
         await s.send(call)
         actionError = nil
         if let p = try? await s.perform(RuntimeCalls.listProjects) { projects = p }
+        // New Chat reads the app's shared project configs (the web's syncProjects).
+        await model.list?.syncProjects()
     }
 }
 

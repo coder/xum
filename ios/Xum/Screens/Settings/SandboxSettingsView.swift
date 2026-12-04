@@ -324,6 +324,8 @@ struct ProjectTrustSettingsView: View {
         pendingPath = p.path
         _ = try? await s.perform(SandboxCalls.setTrust(p.path, !p.trusted))
         await reload()
+        // New Chat's trust prompt reads the app's shared project configs.
+        await model.list?.syncProjects()
         pendingPath = nil
     }
 }
