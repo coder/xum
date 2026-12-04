@@ -1,0 +1,94 @@
+import Foundation
+import Observation
+
+/// What the activity line reads beyond the chat stream and the workspace list: the chat's
+/// background bashes (BackgroundBashStore) and its Chat Instructions (additionalSystemContextStore).
+@MainActor
+@Observable
+final class ActivityLineStore {
+    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
+    typealias Subscribe = @MainActor (String, JSONValue?) -> AsyncThrowingStream<JSONValue, Error>
+
+    let workspaceId: String
+    private(set) var processes: [BackgroundProcess] = []
+    /// Rows whose terminate is in flight: dimmed, their button a spinner.
+    private(set) var terminating: Set<String> = []
+    private(set) var lastError: String?
+    /// Nil until the first read answers.
+    private(set) var instructions: ChatInstructions?
+
+    @ObservationIgnored private let call: Call
+    @ObservationIgnored private let subscribe: Subscribe
+
+    init(workspaceId: String, call: @escaping Call, subscribe: @escaping Subscribe) {
+        self.workspaceId = workspaceId
+        self.call = call
+        self.subscribe = subscribe
+    }
+
+    convenience init(workspaceId: String, client: APIClient) {
+        self.init(workspaceId: workspaceId, call: { try await client.call($0, $1) }, subscribe: { client.subscribe($0, $1) })
+    }
+
+    var visibleProcesses: [BackgroundProcess] { BackgroundBashes.visible(processes) }
+
+    private var scope: JSONValue { ["workspaceId": .string(workspaceId)] }
+
+    /// Follows `workspace.backgroundBashes.subscribe` until the task is cancelled, again after a
+    /// drop with the web store's backoff (1 s doubling to 30 s). Each event is the full list.
+    func followBashes() async {
+        var delay: UInt64 = 1
+        while !Task.isCancelled {
+            do {
+                for try await ev in subscribe("workspace/backgroundBashes/subscribe", scope) {
+                    delay = 1
+                    apply(ev)
+                }
+            } catch {}
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            delay = min(delay * 2, 30)
+        }
+    }
+
+    func apply(_ ev: JSONValue) {
+        guard let list = ev["processes"]?.array else { return }
+        processes = list.compactMap(BackgroundProcess.init(json:))
+        terminating.formIntersection(processes.filter(\.isRunning).map(\.id))
+    }
+
+    /// No confirmation, as on the web: the row dims until the process leaves the list.
+    func terminate(_ processId: String) async {
+        guard processes.contains(where: { $0.id == processId && $0.isRunning }), terminating.insert(processId).inserted else { return }
+        do {
+            try await call("workspace/backgroundBashes/terminate", ["workspaceId": .string(workspaceId), "processId": .string(processId)])
+        } catch {
+            terminating.remove(processId)
+            lastError = "Could not terminate the process: \(error.localizedDescription)"
+        }
+    }
+
+    func dismissError() { lastError = nil }
+
+    /// One `getOutput` read after what `buffer` holds.
+    func readOutput(_ processId: String, after buffer: BashOutputBuffer) async throws -> JSONValue {
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "processId": .string(processId)]
+        body.merge(buffer.request) { $1 }
+        let v = try await call("workspace/backgroundBashes/getOutput", .object(body))
+        return v["data"] ?? v
+    }
+
+    func loadInstructions() async {
+        guard let v = try? await call("workspace/getAdditionalSystemContext", scope) else { return }
+        instructions = ChatInstructions(json: v)
+    }
+
+    /// Writes the edit; the reply is the settled value.
+    func saveInstructions(_ new: ChatInstructions) async throws {
+        guard new != instructions else { return }
+        let v = try await call("workspace/setAdditionalSystemContext", [
+            "workspaceId": .string(workspaceId), "content": .string(new.content), "enabled": .bool(new.enabled),
+        ])
+        instructions = ChatInstructions(json: v)
+    }
+}

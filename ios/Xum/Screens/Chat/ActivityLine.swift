@@ -1,0 +1,469 @@
+import SwiftUI
+import UIKit
+
+/// What the activity line shows now, read once per render of the line.
+struct ActivityLineState {
+    var todos: [TodoItem]
+    var tray: SubAgentTray
+    var bashes: [BackgroundProcess]
+    var instructions: ChatInstructions?
+
+    var chips: [ActivityChipKind] {
+        ActivityChipKind.allCases.filter { kind in
+            switch kind {
+            case .todo: !todos.isEmpty
+            case .subAgents: !tray.isEmpty
+            case .bashes: !bashes.isEmpty
+            case .instructions: instructions?.isActive == true
+            }
+        }
+    }
+}
+
+/// The composer's activity line (the web's ChatActivityLine): one chip per kind of activity,
+/// each opening its list in the activity panel. It replaces the TODO dock, so the line takes one
+/// row whatever runs; chips that do not fit fold into "+N".
+struct ActivityLine: View {
+    let state: ActivityLineState
+    @Binding var open: ActivityChipKind?
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    var body: some View {
+        let chips = state.chips
+        if !chips.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
+                    line(c.shown, hidden: c.hidden)
+                }
+            }
+            .frame(height: XumMetrics.touchTarget)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func line(_ shown: [ActivityChipKind], hidden: [ActivityChipKind]) -> some View {
+        HStack(spacing: ComposerMetrics.spacing) {
+            ForEach(shown) { chip($0) }
+            if shown.last == .todo || shown.isEmpty { Spacer(minLength: 0) }
+            if !hidden.isEmpty { more(hidden) }
+        }
+    }
+
+    @ViewBuilder private func chip(_ kind: ActivityChipKind) -> some View {
+        Button { open = open == kind ? nil : kind } label: { chipLabel(kind) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityLabel(kind))
+            .accessibilityAddTraits(open == kind ? .isSelected : [])
+    }
+
+    @ViewBuilder private func chipLabel(_ kind: ActivityChipKind) -> some View {
+        switch kind {
+        case .todo:
+            HStack(spacing: 6) {
+                TodoRing(todos: state.todos)
+                if sizeClass == .regular {
+                    Text("\(state.todos.filter { $0.status == "completed" }.count)/\(state.todos.count)").monospacedDigit()
+                        .foregroundStyle(XumColor.contentSecondary)
+                }
+                Text(TodoLine.current(state.todos)?.content ?? "TODO")
+                    .truncationMode(.tail)
+                    // Fitting counts a 104 pt reserve for the step text; it truncates into
+                    // whatever the line leaves (PLAIN_CHIP_RESERVE_PX).
+                    .frame(minWidth: 40, idealWidth: 104, maxWidth: .infinity, alignment: .leading)
+            }
+            .composerChip(isPresented: open == kind)
+        case .subAgents:
+            HStack(spacing: 5) {
+                Image(systemName: state.tray.namesWorkflows ? "point.3.connected.trianglepath.dotted" : "person.2")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("\(state.tray.count)").monospacedDigit()
+                if state.tray.isLive { LiveDot() }
+            }
+            .composerChip(isPresented: open == kind)
+        case .bashes:
+            HStack(spacing: 5) {
+                Image(systemName: "terminal").font(.system(size: 12, weight: .semibold))
+                Text("\(state.bashes.count)").monospacedDigit()
+                if state.bashes.contains(where: \.isRunning) { LiveDot() }
+            }
+            .composerChip(isPresented: open == kind)
+        case .instructions:
+            Image(systemName: "book")
+                .font(.system(size: 12, weight: .semibold))
+                .composerChip(isPresented: open == kind)
+        }
+    }
+
+    private func more(_ hidden: [ActivityChipKind]) -> some View {
+        Menu {
+            ForEach(hidden) { kind in
+                Button { open = kind } label: { Text(tabTitle(kind, state: state)) }
+            }
+        } label: {
+            Text("+\(hidden.count)").monospacedDigit()
+                .composerChip(isPresented: open.map { hidden.contains($0) } ?? false)
+        }
+        .accessibilityLabel("\(hidden.count) more")
+    }
+
+    private func accessibilityLabel(_ kind: ActivityChipKind) -> String {
+        switch kind {
+        case .todo:
+            let done = state.todos.filter { $0.status == "completed" }.count
+            return "TODO, \(done) of \(state.todos.count) done" + (TodoLine.current(state.todos).map { ": \($0.content)" } ?? "")
+        case .subAgents: return state.tray.chipLabel
+        case .bashes: return BackgroundBashes.chipLabel(state.bashes.count)
+        case .instructions: return "Chat Instructions: \(state.instructions?.firstLine ?? "")"
+        }
+    }
+}
+
+func tabTitle(_ kind: ActivityChipKind, state: ActivityLineState) -> String {
+    switch kind {
+    case .todo: "TODO \(state.todos.filter { $0.status == "completed" }.count)/\(state.todos.count)"
+    case .subAgents: "\(state.tray.tabTitle) \(state.tray.count)"
+    case .bashes: "Bashes \(state.bashes.count)"
+    case .instructions: "Instructions"
+    }
+}
+
+/// The chips' live dot: something under the chip is still running.
+private struct LiveDot: View {
+    var body: some View { StatusDot(color: XumColor.success, size: 6) }
+}
+
+/// The TODO chip's progress ring (TodoProgressRing).
+private struct TodoRing: View {
+    let todos: [TodoItem]
+    var body: some View {
+        let done = todos.isEmpty ? 0 : Double(todos.filter { $0.status == "completed" }.count) / Double(todos.count)
+        ZStack {
+            Circle().stroke(XumColor.borderControl, lineWidth: 2)
+            Circle().trim(from: 0, to: done).stroke(XumColor.success, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90))
+        }
+        .frame(width: 13, height: 13)
+    }
+}
+
+// MARK: - Panel
+
+/// The activity panel: the open chip's list, with a tab per chip of the line (the web's phone
+/// sheet). Sub-agent rows open their chat; bash rows show their output or terminate.
+struct ActivityPanel: View {
+    let state: ActivityLineState
+    let lineStore: ActivityLineStore
+    @Binding var open: ActivityChipKind?
+    var onOpenWorkspace: (String) -> Void
+    @State private var viewing: BackgroundProcess?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                let chips = state.chips
+                if chips.count > 1 {
+                    Picker("Activity", selection: Binding(get: { open ?? chips[0] }, set: { open = $0 })) {
+                        ForEach(chips) { Text(tabTitle($0, state: state)).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+                if let kind = open, chips.contains(kind) {
+                    content(kind)
+                } else {
+                    ContentUnavailableView("Nothing running", systemImage: "checkmark.circle")
+                }
+            }
+            .navigationTitle(open.map(title) ?? "Activity")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { open = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("Close")
+                }
+            }
+            .navigationDestination(item: $viewing) { p in BashOutputView(process: p, lineStore: lineStore) }
+        }
+        .background(XumColor.surfacePrimary)
+    }
+
+    private func title(_ kind: ActivityChipKind) -> String {
+        switch kind {
+        case .todo: "TODO"
+        case .subAgents: state.tray.panelTitle
+        case .bashes: "Background bashes"
+        case .instructions: "Chat Instructions"
+        }
+    }
+
+    @ViewBuilder private func content(_ kind: ActivityChipKind) -> some View {
+        switch kind {
+        case .todo: list(meta: TodoLine.meta(state.todos)) { TodoRows(todos: state.todos) }
+        case .subAgents: list(meta: state.tray.panelMeta) { SubAgentRows(tray: state.tray, onOpen: { id in open = nil; onOpenWorkspace(id) }) }
+        case .bashes:
+            list(meta: BackgroundBashes.panelMeta(state.bashes)) {
+                BashRows(processes: state.bashes, terminating: lineStore.terminating,
+                         onOutput: { viewing = $0 }, onTerminate: { id in Task { await lineStore.terminate(id) } })
+                if let error = lineStore.lastError {
+                    Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                        .onTapGesture { lineStore.dismissError() }
+                }
+            }
+        case .instructions: InstructionsEditor(lineStore: lineStore)
+        }
+    }
+
+    private func list(meta: String, @ViewBuilder rows: () -> some View) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(meta).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).padding(.horizontal, 4).padding(.bottom, 4)
+                rows()
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct TodoRows: View {
+    let todos: [TodoItem]
+    var body: some View {
+        ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
+            HStack(alignment: .top, spacing: 10) {
+                icon(todo.status).frame(width: 16, height: 18)
+                Text(todo.content)
+                    .textStyle(.callout)
+                    .strikethrough(todo.status == "completed")
+                    .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+        }
+    }
+
+    @ViewBuilder private func icon(_ status: String) -> some View {
+        switch status {
+        case "completed": Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(XumColor.success)
+        case "in_progress": WorkingSpinner(size: 14)
+        default: Circle().strokeBorder(XumColor.borderControl, lineWidth: 1).frame(width: 14, height: 14)
+        }
+    }
+}
+
+private struct SubAgentRows: View {
+    let tray: SubAgentTray
+    var onOpen: (String) -> Void
+
+    var body: some View {
+        ForEach(tray.subAgents) { row($0, indent: $0.depth - 1) }
+        ForEach(tray.workflowGroups) { group in
+            Label(group.title, systemImage: "point.3.connected.trianglepath.dotted")
+                .textStyle(.meta)
+                .foregroundStyle(XumColor.contentSecondary)
+                .lineLimit(1)
+                .padding(.horizontal, 4)
+                .padding(.top, 8)
+            ForEach(group.workers) { row($0, indent: max(0, $0.depth - (group.workers.first?.depth ?? $0.depth)) + 1) }
+        }
+    }
+
+    private func row(_ agent: SubAgentTray.Agent, indent: Int) -> some View {
+        let status = tray.status(agent.workspace)
+        return Button { onOpen(agent.workspace.id) } label: {
+            HStack(spacing: 10) {
+                StatusIcon(status: status).frame(width: 16)
+                Text(agent.workspace.displayName).textStyle(.callout).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Spacer(minLength: 8)
+                Text(status.label).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
+            }
+            .padding(.leading, CGFloat(min(indent, 4)) * 12 + 4)
+            .padding(.trailing, 4)
+            .frame(minHeight: XumMetrics.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens this sub-agent's chat")
+    }
+}
+
+private struct StatusIcon: View {
+    let status: SubAgentStatus
+    var body: some View {
+        switch status {
+        case .starting, .finishing: WorkingSpinner(color: XumColor.warning, size: 14)
+        case .running: WorkingSpinner(color: XumColor.success, size: 14)
+        case .queued: glyph("clock", XumColor.contentSecondary)
+        case .completed: glyph("checkmark.circle", XumColor.success)
+        case .inactive: glyph("checkmark.circle", XumColor.contentSecondary)
+        case .interrupted: glyph("slash.circle", XumColor.contentSecondary)
+        case .failed: glyph("xmark.circle", XumColor.destructive)
+        case .monitoring: glyph("dot.radiowaves.left.and.right", XumColor.contentPrimary)
+        }
+    }
+
+    private func glyph(_ name: String, _ color: Color) -> some View {
+        Image(systemName: name).font(.system(size: 13, weight: .medium)).foregroundStyle(color)
+    }
+}
+
+private struct BashRows: View {
+    let processes: [BackgroundProcess]
+    let terminating: Set<String>
+    var onOutput: (BackgroundProcess) -> Void
+    var onTerminate: (String) -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(processes) { row($0, now: ctx.date) }
+            }
+        }
+    }
+
+    private func row(_ p: BackgroundProcess, now: Date) -> some View {
+        let busy = terminating.contains(p.id)
+        return HStack(alignment: .top, spacing: 10) {
+            Group { if p.isRunning { LiveDot() } else { Color.clear } }.frame(width: 6, height: 6).padding(.top, 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(p.title).textStyle(.code).foregroundStyle(XumColor.contentPrimary).lineLimit(1).truncationMode(.tail)
+                let detail = p.detail
+                if !detail.isEmpty { Text(detail).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).lineLimit(1) }
+                if let wake = p.wakeText { Text(wake).textStyle(.meta).foregroundStyle(XumColor.contentPrimary) }
+            }
+            Spacer(minLength: 4)
+            if p.isRunning {
+                Text(BackgroundBashes.elapsed(ms: now.timeIntervalSince1970 * 1000 - p.startTime))
+                    .textStyle(.meta).monospacedDigit().foregroundStyle(XumColor.contentSecondary).padding(.top, 2)
+            }
+            if !p.synthesized {
+                Button { onOutput(p) } label: { Image(systemName: "text.alignleft") }
+                    .composerRoundButton()
+                    .accessibilityLabel("View output")
+            }
+            if p.isRunning {
+                Button { onTerminate(p.id) } label: {
+                    if busy { ProgressView().controlSize(.small) } else { Image(systemName: "xmark") }
+                }
+                .composerRoundButton()
+                .disabled(busy)
+                .accessibilityLabel("Terminate")
+            }
+        }
+        .opacity(busy ? 0.5 : 1)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+    }
+}
+
+/// BackgroundBashOutputDialog: the last 64 KB, then new output every 500 ms while it runs.
+struct BashOutputView: View {
+    let process: BackgroundProcess
+    let lineStore: ActivityLineStore
+    @State private var buffer = BashOutputBuffer()
+    @State private var error: String?
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(process.script).textStyle(.code).foregroundStyle(XumColor.contentSecondary).textSelection(.enabled)
+                    Text(statusLine).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
+                    if buffer.truncatedStart || buffer.capped {
+                        Text(buffer.capped ? "Output truncated (showing the last ~1 MB)" : "Showing the last 64 KB")
+                            .textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
+                    }
+                    if let error { Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive) }
+                    Text(buffer.text.isEmpty && buffer.nextOffset != nil ? "No output yet" : buffer.text)
+                        .textStyle(.codeBlock)
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .id("end")
+                }
+                .padding(16)
+            }
+            .onChange(of: buffer.text) { proxy.scrollTo("end", anchor: .bottom) }
+        }
+        .navigationTitle(process.displayName ?? "Output")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { UIPasteboard.general.string = buffer.text } label: { Image(systemName: "doc.on.doc") }
+                    .accessibilityLabel("Copy output")
+            }
+        }
+        .task { await poll() }
+    }
+
+    private var statusLine: String {
+        var parts = ["status: \(buffer.status)"]
+        if let m = process.monitor {
+            parts.append("watching /\(m.filter)/")
+            parts.append("\(m.totalMatches) match\(m.totalMatches == 1 ? "" : "es")")
+            if m.stopped { parts.append("stopped") }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func poll() async {
+        while !Task.isCancelled, !buffer.isDone {
+            do {
+                buffer.apply(try await lineStore.readOutput(process.id, after: buffer))
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+            if buffer.isDone { return }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+    }
+}
+
+/// The Chat Instructions editor (the web's Instructions tab): appended to the system prompt on
+/// every turn of this chat. It saves when the panel closes or the switch flips.
+private struct InstructionsEditor: View {
+    let lineStore: ActivityLineStore
+    @State private var draft = ChatInstructions(content: "", enabled: true)
+    @State private var seeded = false
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Chat-scoped instructions appended to the system prompt on every turn of this chat. Forks and side chats start with a copy. Turn them off to keep the text without sending it.")
+                .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            TextEditor(text: $draft.content)
+                .textStyle(.body)
+                .scrollContentBackground(.hidden)
+                .padding(8)
+                .frame(minHeight: 120)
+                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
+            Toggle(draft.enabled ? "Enabled" : "Disabled", isOn: $draft.enabled)
+                .onChange(of: draft.enabled) { Task { await save() } }
+            Text(error ?? (saving ? "Saving…" : draft.enabled ? "Saved · in effect every turn" : "Saved · not sent to the agent"))
+                .textStyle(.meta).foregroundStyle(error == nil ? XumColor.contentSecondary : XumColor.destructive)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
+        .onAppear {
+            guard !seeded, let current = lineStore.instructions else { return }
+            seeded = true
+            draft = current
+        }
+        .onDisappear { Task { await save() } }
+    }
+
+    private func save() async {
+        guard seeded else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            try await lineStore.saveInstructions(draft)
+            error = nil
+        } catch {
+            self.error = "Not saved: \(error.localizedDescription)"
+        }
+    }
+}

@@ -354,6 +354,18 @@ final class ChatStore {
         return []
     }
 
+    /// The activity line's TODO list: `todos`, until a user turn starts after it finished.
+    var lineTodos: [TodoItem] {
+        let todos = todos
+        guard !todos.isEmpty else { return [] }
+        var userSpokeSince = false
+        for m in structuralMessages.reversed() {
+            if m.tools.contains(where: { $0.name == "todo_write" }) { break }
+            if m.role == .user { userSpokeSince = true }
+        }
+        return TodoLine.shown(todos, userSpokeSince: userSpokeSince)
+    }
+
     private(set) var sandboxApprovals: [SandboxApproval] = []
     /// The approval to show, once the replay is caught up (a replayed request may be answered later in it).
     var openApproval: SandboxApproval? { caughtUp ? sandboxApprovals.first : nil }
