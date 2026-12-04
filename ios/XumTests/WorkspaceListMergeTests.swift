@@ -133,3 +133,73 @@ struct WorkspaceListMergeTests {
         #expect(s.activity["w1"]?.streaming == true)
     }
 }
+
+/// Chat replays the test feeds by hand, one per `workspace/onChat` subscription, in open order.
+@MainActor
+final class FakeChats {
+    private(set) var opened: [(id: String, feed: AsyncThrowingStream<JSONValue, Error>.Continuation)] = []
+
+    func open(_ id: String) -> AsyncThrowingStream<JSONValue, Error> {
+        AsyncThrowingStream { opened.append((id, $0)) }
+    }
+
+    /// Waits (up to `ms` milliseconds) until `n` replays are open.
+    func waitFor(_ n: Int, ms: Int = 2000) async throws {
+        for _ in 0..<ms {
+            if opened.count >= n { return }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        throw CancellationError()
+    }
+}
+
+/// Waits (up to two seconds) until `condition` holds.
+@MainActor
+func eventually(_ condition: () -> Bool) async {
+    for _ in 0..<2000 where !condition() { try? await Task.sleep(nanoseconds: 1_000_000) }
+}
+
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct InboxAttentionTests {
+    private let approval: JSONValue = ["type": "bash-sandbox-approval", "toolCallId": "a", "script": "curl x", "reason": "network", "pending": true, "timestamp": 1]
+    private let turnStarted: JSONValue = ["type": "activity", "workspaceId": "w1", "activity": ["recency": 1, "streaming": true]]
+
+    private func store(_ chats: FakeChats) -> WorkspaceListStore {
+        let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://127.0.0.1:1/")!, credential: nil),
+                                   defaults: UserDefaults(suiteName: "test.\(UUID().uuidString)")!)
+        s.openChat = chats.open
+        s.watchRetryDelay = .milliseconds(10)
+        Workspace(json: workspaceJSON("w1")).map(s.upsert)
+        return s
+    }
+
+    @Test func aWatcherWhoseStreamDropsIsReplacedWhileTheTurnRuns() async throws {
+        let chats = FakeChats()
+        let s = store(chats)
+        await s.applyActivity(turnStarted)
+        try await chats.waitFor(1)
+        chats.opened[0].feed.finish(throwing: URLError(.networkConnectionLost))
+        try await chats.waitFor(2)
+        chats.opened[1].feed.yield(approval)
+        chats.opened[1].feed.yield(["type": "caught-up"])
+        await eventually { s.attention["w1"] != nil }
+        #expect(s.attention["w1"] == .approval("curl x"))
+    }
+
+    @Test func aSlowerScanDoesNotEraseTheWatchersNewerApproval() async throws {
+        let chats = FakeChats()
+        let s = store(chats)
+        await s.applyActivity(turnStarted)
+        try await chats.waitFor(1)
+        let scan = Task { await s.scan("w1") }
+        try await chats.waitFor(2)
+        // The watcher sees the approval before the main actor gets to the scan's older caught-up.
+        chats.opened[0].feed.yield(approval)
+        chats.opened[0].feed.yield(["type": "caught-up"])
+        await eventually { s.attention["w1"] != nil }
+        chats.opened[1].feed.yield(["type": "caught-up"])
+        await scan.value
+        #expect(s.attention["w1"] == .approval("curl x"))
+    }
+}

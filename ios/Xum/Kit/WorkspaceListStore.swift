@@ -69,6 +69,8 @@ final class WorkspaceListStore {
     /// before the turn ends.
     private var watchers: [String: Task<Void, Never>] = [:]
     private static let watcherLimit = 8
+    /// How long a watcher whose stream ended waits before it watches again.
+    @ObservationIgnored var watchRetryDelay: Duration = .seconds(3)
     var onAlert: (LocalAlert) -> Void = { _ in }
     var isOnScreen: (String) -> Bool = { _ in false }
     var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
@@ -435,18 +437,21 @@ final class WorkspaceListStore {
         // Only workspaces this server lists: a chat of the previous server can still ask on its way out.
         guard let w = workspace(id), !w.isSideChat else { attention[id] = nil; return }
         let key = recencyKey(id)
+        let writes = attentionWrites[id]
         let store = ChatStore(workspaceId: id, client: client)
         do {
-            for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]]) {
+            for try await ev in chatEvents(id) {
                 store.apply(ev)
                 if store.caughtUp || store.replayFailed { break }
             }
         } catch { return }
         // Keep the last answer when the replay did not finish, and never revive a removed workspace.
         guard store.caughtUp, workspaces.contains(where: { $0.id == id }) else { return }
+        // A watcher (or another scan) wrote while this replayed: its answer is newer.
+        guard attentionWrites[id] == writes else { return }
         var now = Self.observation(store)
         now.wasCompaction = now.wasCompaction || compaction
-        attention[id] = now.attention
+        setAttention(id, now.attention)
         scannedRecency[id] = key
         if live { alert(id, now, turnEnded: true) } else { tracker.snapshot(id, now.attention) }
         if case .planReady? = now.attention { await loadPlanSummary(id) } else { planSummaries[id] = nil }
@@ -492,9 +497,29 @@ final class WorkspaceListStore {
 
     /// `live`: the stream started while connected, so the state before it is already recorded
     /// and the first look counts as a change. Otherwise the first look is a snapshot.
+    /// The full chat replay scans and watchers read; tests replace it.
+    @ObservationIgnored var openChat: ((String) -> AsyncThrowingStream<JSONValue, Error>)?
+    private func chatEvents(_ id: String) -> AsyncThrowingStream<JSONValue, Error> {
+        openChat?(id) ?? client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]])
+    }
+
     private func startWatch(_ id: String, live: Bool) {
         guard watchers[id] == nil, watchers.count < Self.watcherLimit else { return }
-        watchers[id] = Task { [weak self] in await self?.watch(id, live: live) }
+        watchers[id] = Task { [weak self] in
+            var live = live
+            while true {
+                await self?.watch(id, live: live)
+                // A stream ends on any transport loss, and nothing else replaces a watcher while
+                // its turn streams (stopWatch cancels it when the turn ends).
+                live = false
+                try? await Task.sleep(for: self?.watchRetryDelay ?? .zero)
+                guard !Task.isCancelled else { return }
+                guard let self, activity[id]?.streaming == true, workspaces.contains(where: { $0.id == id }) else {
+                    self?.watchers[id] = nil
+                    return
+                }
+            }
+        }
     }
 
     private func stopWatch(_ id: String) {
@@ -506,7 +531,7 @@ final class WorkspaceListStore {
         var baselined = live
         var last: Attention??
         do {
-            for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]]) {
+            for try await ev in chatEvents(id) {
                 let type = ev["type"]?.string ?? ""
                 // A watcher reads only what the chat waits for, never the streamed text, and
                 // appending every delta of a few background chats cost the main thread.
@@ -520,7 +545,7 @@ final class WorkspaceListStore {
                 guard last != .some(waiting) else { continue }
                 last = .some(waiting)
                 guard workspaces.contains(where: { $0.id == id }) else { continue }
-                if waiting != nil || attention[id]?.isWaiting == true { attention[id] = waiting }
+                if waiting != nil || attention[id]?.isWaiting == true { setAttention(id, waiting) }
                 if baselined {
                     alert(id, WorkspaceObservation(attention: waiting), turnEnded: false)
                 } else {
@@ -553,7 +578,15 @@ final class WorkspaceListStore {
     /// Opening a workspace shows its failure, so that goes; a question or plan stays until the
     /// chat resolves it (the next scan decides).
     func clearAttention(_ id: String) {
-        if case .error? = attention[id] { attention[id] = nil }
+        if case .error? = attention[id] { setAttention(id, nil) }
+    }
+
+    /// Counts each workspace's attention writes, so a scan can tell one happened while it replayed.
+    @ObservationIgnored private var attentionWrites: [String: Int] = [:]
+
+    private func setAttention(_ id: String, _ a: Attention?) {
+        attention[id] = a
+        attentionWrites[id, default: 0] += 1
     }
 
     /// The Inbox's three sections, newest first, over the visible rows (docs/03 §2).
