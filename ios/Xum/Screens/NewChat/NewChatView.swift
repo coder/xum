@@ -164,7 +164,7 @@ struct NewChatView: View {
         selectedPath = path
         forkSourceId = nil
         availability = nil
-        choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path])
+        choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
     }
@@ -304,7 +304,7 @@ struct NewChatView: View {
         availability = res
         // An unavailable default falls back to a pair the server can run.
         if choice.disabledReason(availability: res) != nil {
-            choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], availability: res)
+            choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig, availability: res)
         }
     }
 

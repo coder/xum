@@ -120,13 +120,15 @@ final class AppModel {
     /// the previous server's, which this one may not route.
     private(set) var modelsLoaded = false
     var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
-    /// The current server's `hiddenModels` from the last catalog load.
-    private var loadedHiddenModels: [String] = []
-    /// Settings > Models edits the shared config, so its copy is the newer one once loaded.
-    private var hiddenModels: [String] {
-        if serverSettings.loadedServerID == servers.currentID, let c = serverSettings.config { return ModelSettings.hiddenModels(c) }
-        return loadedHiddenModels
+    /// The current server's `config.getConfig` from the last catalog load.
+    private var loadedConfig: JSONValue?
+    /// The current server's config: Settings edit the shared copy, so it is the newer one once
+    /// loaded for this server, and a change there applies at once (new chats, the composer).
+    var serverConfig: JSONValue? {
+        if serverSettings.loadedServerID == servers.currentID, let c = serverSettings.config { return c }
+        return loadedConfig
     }
+    private var hiddenModels: [String] { serverConfig.map(ModelSettings.hiddenModels) ?? [] }
     /// The composer's picker, as the web's: hidden models only behind "Show all models".
     var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
     var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
@@ -144,24 +146,18 @@ final class AppModel {
         let serverDefault = config["defaultModel"]?.string
         // A switch while these calls ran started a newer load for the new server.
         guard servers.currentID == serverID else { return true }
-        loadedHiddenModels = ModelSettings.hiddenModels(config)
-        loadedDefaultAgent = config["userPreferences"]?["ai"]?["globalDefaults"]?["agentId"]?.string
-        loadedServerDefault = serverDefault
+        loadedConfig = config
         applyCatalog(providers, serverDefault: serverDefault, adoptServerDefault: true)
         return true
     }
-
-    /// The server's `defaultModel` from the last catalog load.
-    private var loadedServerDefault: String?
 
     /// Settings re-read `providers.getConfig` (after a provider or custom-model write): the
     /// composer and agent pickers share that catalog, as the web's ProvidersConfigStore does.
     /// Before the connect load has finished, that load (which retries) still owns the catalog.
     func providersChanged(_ providers: JSONValue) {
         guard modelsLoaded else { return }
-        let configDefault = serverSettings.loadedServerID == servers.currentID ? serverSettings.config?["defaultModel"]?.string : nil
         // Keep the current default while this server still routes it.
-        applyCatalog(providers, serverDefault: configDefault ?? loadedServerDefault, adoptServerDefault: false)
+        applyCatalog(providers, serverDefault: serverConfig?["defaultModel"]?.string, adoptServerDefault: false)
     }
 
     private func applyCatalog(_ providers: JSONValue, serverDefault: String?, adoptServerDefault: Bool) {
@@ -197,15 +193,9 @@ final class AppModel {
             }
         }
     }
-    /// The server's `userPreferences.ai.globalDefaults.agentId` from the last catalog load.
-    private var loadedDefaultAgent: String?
-    /// The Settings default agent new chats start on; Settings' copy of the config is the newer
-    /// one once loaded, so a change there applies to the next new chat.
+    /// The Settings default agent new chats start on.
     var defaultAgent: String {
-        let path = ["ai", "globalDefaults", "agentId"]
-        let raw = serverSettings.loadedServerID == servers.currentID && serverSettings.config != nil
-            ? serverSettings.preference(path)?.string : loadedDefaultAgent
-        return AgentChoices.resolveDefaultAgent(raw)
+        AgentChoices.resolveDefaultAgent(serverConfig?["userPreferences"]?["ai"]?["globalDefaults"]?["agentId"]?.string)
     }
     var defaultThinking: ThinkingLevel = .medium
 
@@ -429,8 +419,7 @@ final class AppModel {
         list = l
         l.start()
         serverModels = []
-        loadedHiddenModels = []
-        loadedDefaultAgent = nil
+        loadedConfig = nil
         modelsLoaded = false
         startLoadingModels()
     }
