@@ -3,8 +3,9 @@
 // surviving mutant can be equivalent (no input tells it apart), and only a
 // reader can tell: a `mutation-equivalent: <reason>` comment accepts it
 // (scripts/crap/markers.py), and its row becomes "equivalent".
-// Exit 0 no survivors, 1 survivors, 2 tool error (no report), 3 a test file
-// failed without a mutant (the report lists it; its mutants did not run).
+// Exit 0 no survivors, 1 survivors, 2 tool error (no report), 3 the baseline
+// dropped a test file: it failed without a mutant, hung, or met the run's
+// deadline (the report lists it and why; its mutants did not run).
 //
 //   bun scripts/mutate/check.ts --base <ref> [--json] [--coverage <lcov>]...
 //       [--workers N] [--max-mutants N] [--max-seconds N]
