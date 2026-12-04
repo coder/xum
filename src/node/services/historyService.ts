@@ -111,7 +111,11 @@ import {
   leavesCompactionFollowUpPending,
 } from "@/common/utils/messages/compactionBoundary";
 import { filterWorkflowDisplayOnlyMessages } from "@/common/utils/workflowRunMessages";
-import { CHAT_FILE_NAME, CHAT_ARCHIVE_FILE_NAME } from "@/common/constants/paths";
+import {
+  CHAT_FILE_NAME,
+  CHAT_ARCHIVE_FILE_NAME,
+  HISTORY_SEQUENCE_FLOOR_FILE_NAME,
+} from "@/common/constants/paths";
 import { coerceThinkingLevel, type ThinkingLevel } from "@/common/types/thinking";
 import {
   readSubagentTranscriptArtifactsFile,
@@ -133,6 +137,20 @@ import {
  * workspace removal can hold it across its tombstone+delete critical section.
  */
 const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
+/** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
+const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
+
+/** The floor file's `next`; malformed, negative or fractional values read as 0 (self-healing). */
+function parseHistorySequenceFloor(text: string): number {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return 0;
+  }
+  const next = typeof parsed === "object" && parsed !== null && "next" in parsed && parsed.next;
+  return isNonNegativeInteger(next) ? next : 0;
+}
 
 const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary";
 // Windows: libuv's rename (MoveFileExW + MOVEFILE_REPLACE_EXISTING) fails with EPERM while any
@@ -1224,6 +1242,10 @@ export class HistoryService {
       const sequences = messages
         .map((row) => row.metadata?.historySequence)
         .filter((sequence): sequence is number => isNonNegativeInteger(sequence));
+      const nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(
+        workspaceId,
+        messages
+      );
       await assertStillOwned();
       if (!isCurrent()) return false;
       // A foreign partial may arrive after workspace preflight; it must not restore the
@@ -1233,7 +1255,7 @@ export class HistoryService {
         isCurrent,
         assertStillOwned,
         onCommitted: () => {
-          this.sequenceCounters.set(workspaceId, 0);
+          this.sequenceCounters.set(workspaceId, nextSequence);
           onCommitted(sequences);
           return undefined;
         },
@@ -2595,7 +2617,77 @@ export class HistoryService {
     return newest;
   }
 
+  /**
+   * Newest sequence any row ever held: the persisted rows and the durable no-reuse floor.
+   * Allocation starts above it (getNextHistorySequence, refreshSequenceCounterUnderWriteLock).
+   */
   private async getMaxHistorySequence(workspaceId: string): Promise<number> {
+    const rowMax = await this.getMaxRowHistorySequence(workspaceId);
+    return Math.max(rowMax, (await this.readHistorySequenceFloor(workspaceId)) - 1);
+  }
+
+  /**
+   * Sequences are never reused in a workspace. User rationale: memory files cite transcript
+   * rows as `<workspaceId>:<historySequence>`, and `[id: N]` markers and session_history
+   * item_ids name rows by sequence. A citation must keep naming the same row forever, or fail
+   * as missing; a reused sequence would silently point it at an unrelated message (a saved
+   * `a1:0` citation resolving to the first message after `/clear`).
+   *
+   * Removed rows no longer witness their sequences, so every path that removes rows calls this
+   * under the write lock BEFORE its rewrite commits: it persists the next free sequence in the
+   * floor file (persist before the visible state changes) and returns it for the post-removal
+   * counter. A crash between the floor write and the rewrite only leaves a gap. Appends never
+   * write the floor; their rows witness their own sequences. Older builds ignore the file and
+   * may still reuse after their own removals, so keep the defenses against reused sequences.
+   */
+  private async reserveRemovedHistorySequencesUnderWriteLock(
+    workspaceId: string,
+    removed: readonly MuxMessage[]
+  ): Promise<number> {
+    const floor = await this.readHistorySequenceFloor(workspaceId);
+    // `removed` covers rows the scanners skip (oversized lines) but a rewrite still removes.
+    const next = Math.max(
+      this.sequenceCounters.get(workspaceId) ?? 0,
+      (await this.getMaxRowHistorySequence(workspaceId)) + 1,
+      (this.getNewestHistorySequence(removed) ?? -1) + 1,
+      floor
+    );
+    if (next > floor) {
+      const sessionDir = this.getSessionDir(workspaceId);
+      await this.files.ensurePrivateDir(sessionDir);
+      await this.files.writeFileAtomic(
+        path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+        JSON.stringify({ next }),
+        { mode: 0o600 }
+      );
+    }
+    return next;
+  }
+
+  /** Self-healing: a missing, unreadable or malformed floor file reads as 0 and never throws. */
+  private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
+    let handle: fs.FileHandle | undefined;
+    try {
+      // Like the append-provenance receipt: never follow a link or block on a FIFO.
+      handle = await this.files.promises.open(
+        path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+        this.files.constants.O_RDONLY |
+          (this.files.constants.O_NOFOLLOW ?? 0) |
+          (this.files.constants.O_NONBLOCK ?? 0)
+      );
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > HISTORY_SEQUENCE_FLOOR_MAX_BYTES) return 0;
+      const buffer = Buffer.alloc(HISTORY_SEQUENCE_FLOOR_MAX_BYTES);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      return parseHistorySequenceFloor(buffer.subarray(0, bytesRead).toString("utf8"));
+    } catch {
+      return 0;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  private async getMaxRowHistorySequence(workspaceId: string): Promise<number> {
     let maxSequence = -1;
 
     // Full scan of the active file (cheap post-rotation; see getNextHistorySequence
@@ -4151,14 +4243,15 @@ export class HistoryService {
    * FIRST inside the write lock from every path that ASSIGNS new sequences
    * from the cached counter (the append family): the cache can be stale once
    * the lock lands — a foreign backend may have appended rows with higher
-   * sequences since this process last looked — and a stale assignment would
-   * duplicate a foreign row's sequence (updateHistory() replaces the first
-   * row matching a sequence, so a duplicate lets a later stream finalization
-   * overwrite an unrelated foreign row). Advance-only: delete/truncate flows
-   * recompute their own counters from the post-mutation file under this same
-   * lock and may deliberately allow removed sequences to be reused, so they
-   * must not be pre-seeded here. Same cost class as the recovery scan that
-   * precedes every operation (active file is bounded by rotation).
+   * sequences, or removed rows and raised the no-reuse floor, since this
+   * process last looked — and a stale assignment would duplicate a foreign
+   * row's sequence (updateHistory() replaces the first row matching a
+   * sequence, so a duplicate lets a later stream finalization overwrite an
+   * unrelated foreign row). Advance-only: delete/truncate flows reserve their
+   * removed sequences in the floor file instead
+   * (reserveRemovedHistorySequencesUnderWriteLock). Same cost class as the
+   * recovery scan that precedes every operation (active file is bounded by
+   * rotation).
    */
   private async refreshSequenceCounterUnderWriteLock(workspaceId: string): Promise<void> {
     const persistedNext = (await this.getMaxHistorySequence(workspaceId)) + 1;
@@ -5160,6 +5253,7 @@ export class HistoryService {
           row === current ? replacement : row
         );
         let removedCurrentBoundary = false;
+        let nextSequence = 0;
         if (action === "rollback-heartbeat") {
           const boundary = await readCompactionPendingHistoryBoundary(
             { chat: historyPath, archive: this.getChatArchivePath(workspaceId) },
@@ -5185,6 +5279,9 @@ export class HistoryService {
               1
             )
           );
+          nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, [
+            current,
+          ]);
           await assertStillOwned();
           if (!isCurrent()) return Ok("skipped");
         }
@@ -5208,11 +5305,8 @@ export class HistoryService {
             log.error("Compaction cleanup commit observer failed", error);
           }
           if (action === "rollback-heartbeat") {
-            // Do not reuse the removed row's sequence within this process.
-            this.sequenceCounters.set(
-              workspaceId,
-              Math.max(this.sequenceCounters.get(workspaceId) ?? 0, sequence + 1)
-            );
+            // Never reuse the removed row's sequence: the reservation covers it and the cache.
+            this.sequenceCounters.set(workspaceId, nextSequence);
           }
           if (reconcileUnderLock) {
             try {
@@ -5428,9 +5522,9 @@ export class HistoryService {
       );
 
       // Find and replace the message's own row: match by message id, with historySequence as a
-      // consistency check. After an edit truncation (possibly by a foreign backend) the sequence
-      // can be reused by a newer row, and a late completion of the discarded turn must not
-      // overwrite it.
+      // consistency check. This build never reuses a removed sequence, but after an edit
+      // truncation by an older build (or a foreign backend running one) a newer row can hold
+      // it, and a late completion of the discarded turn must not overwrite that row.
       let found = false;
       let persistedMessage: MuxMessage | undefined;
       for (let i = 0; i < messages.length; i++) {
@@ -5728,6 +5822,10 @@ export class HistoryService {
           const historyEntries = this.serializeHistoryRewrite(rows, workspaceId, (row) =>
             ids.has(row.id) ? null : row
           );
+          const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            messages.filter((message) => ids.has(message.id))
+          );
           await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, ids);
           await this.files.writeFileAtomic(this.getChatHistoryPath(workspaceId), historyEntries);
 
@@ -5748,7 +5846,7 @@ export class HistoryService {
             return sequence > max ? sequence : max;
           }, this.getProtectedRewriteMaxSequence(rows));
           const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
-          const nextSeq = Math.max(maxSeq, archiveMaxSeq) + 1;
+          const nextSeq = Math.max(maxSeq + 1, archiveMaxSeq + 1, reservedNext);
           assert(
             isNonNegativeInteger(nextSeq),
             "next history sequence counter after batch delete must be a non-negative integer"
@@ -5848,10 +5946,14 @@ export class HistoryService {
           return Err(`Message with ID ${messageId} not found in history`);
         }
 
-        // Archived rows are strictly older than active rows, so deleting one
-        // can never affect the sequence counter.
+        // Archived rows are strictly older than active rows, but an archive-only session's
+        // newest row may be the deleted one, so it still raises the no-reuse floor.
         const archiveEntries = this.serializeHistoryRewrite(archiveRows, workspaceId, (row) =>
           row.id === messageId ? null : row
+        );
+        const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+          workspaceId,
+          archiveMessages.filter((msg) => msg.id === messageId)
         );
         await this.fenceDeletedMessagesUnderHistoryLock(
           workspaceId,
@@ -5860,6 +5962,8 @@ export class HistoryService {
           messages.length
         );
         await this.files.writeFileAtomic(this.getChatArchivePath(workspaceId), archiveEntries);
+        // The reservation already covers the cached counter.
+        this.sequenceCounters.set(workspaceId, reservedNext);
         return Ok(sequencesOf(archiveMessages));
       }
 
@@ -5868,12 +5972,16 @@ export class HistoryService {
         row.id === messageId ? null : row
       );
 
+      const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+        workspaceId,
+        messages.filter((msg) => msg.id === messageId)
+      );
       await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, new Set([messageId]));
       // Atomic write prevents corruption if app crashes mid-write
       await this.files.writeFileAtomic(historyPath, historyEntries);
 
-      // Keep the in-memory sequence counter monotonic. It's okay to reuse deleted sequence
-      // numbers on restart, but we must not regress within a running process.
+      // Keep the sequence counter monotonic, now and after a restart: the floor file
+      // (reservedNext) keeps the deleted sequences from being reused.
       const maxSeq = filteredMessages.reduce((max, msg) => {
         const seq = msg.metadata?.historySequence;
         if (seq === undefined) {
@@ -5899,7 +6007,7 @@ export class HistoryService {
       // process would cache a counter below archived rows and reuse their
       // historySequence values on the next append.
       const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
-      const nextSeq = Math.max(maxSeq, archiveMaxSeq) + 1;
+      const nextSeq = Math.max(maxSeq + 1, archiveMaxSeq + 1, reservedNext);
       assert(
         isNonNegativeInteger(nextSeq),
         "next history sequence counter after delete must be a non-negative integer"
@@ -6068,6 +6176,10 @@ export class HistoryService {
           );
 
           const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
+          const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            removedMessages
+          );
 
           // A real edit must retire captured provider context; missing targets,
           // keep-target-at-tail no-ops and display-only cuts retain publication.
@@ -6105,10 +6217,9 @@ export class HistoryService {
             return seq > max ? seq : max;
           }, this.getProtectedRewriteMaxSequence(rows));
           // Sealed archive rows keep their sequences across an active-epoch
-          // truncation. When the truncation empties the active file, floor the
-          // counter with the archive max so new appends can never reuse archived
-          // sequence numbers.
-          const nextSeq = Math.max(maxTruncatedSeq, archiveMaxSeq) + 1;
+          // truncation, and the floor file keeps the removed ones: an edit's new
+          // message lands above every row it replaced.
+          const nextSeq = Math.max(maxTruncatedSeq + 1, archiveMaxSeq + 1, reservedNext);
           assert(
             isNonNegativeInteger(nextSeq),
             "next history sequence counter after truncation must be a non-negative integer"
@@ -6179,6 +6290,10 @@ export class HistoryService {
       if (lastArchiveRow && lastArchiveRow.raw.at(-1) !== 10 && activeEpochRows.length > 0) {
         archiveRows.push({ raw: Buffer.from("\n"), message: undefined });
       }
+      const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+        workspaceId,
+        removedMessages
+      );
       if (tailCutChangesProviderContext(removedMessages)) {
         await this.getContinuousCompactionJournal(workspaceId).advanceGenerationUnderHistoryLock(
           replacement?.onGenerationAdvanced,
@@ -6226,7 +6341,7 @@ export class HistoryService {
 
         return seq > max ? seq : max;
       }, protectedMaxSeq);
-      const nextSeq = maxTruncatedSeq + 1;
+      const nextSeq = Math.max(maxTruncatedSeq + 1, reservedNext);
       assert(
         isNonNegativeInteger(nextSeq),
         "next history sequence counter after archived truncation must be a non-negative integer"
@@ -6364,13 +6479,17 @@ export class HistoryService {
             // Explicit full-clear intent includes display-only or malformed history.
             // Plain storage cleanup may be a no-op; explicit context destruction also fences
             // attachments from legacy sessions whose transcript is already empty.
+            const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+              workspaceId,
+              messages
+            );
             if (options?.fenceEmptyHistory || archiveRows.length > 0 || chatRows.length > 0) {
               await this.getContinuousCompactionJournal(
                 workspaceId
               ).advanceGenerationUnderHistoryLock(undefined, assertStillOwned);
             }
             await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
-            this.sequenceCounters.set(workspaceId, 0);
+            this.sequenceCounters.set(workspaceId, reservedNext);
             return Ok(allSequences);
           }
 
@@ -6425,11 +6544,15 @@ export class HistoryService {
                 "Truncation would remove every remaining message; retry to run it as a full clear."
               );
             }
+            const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+              workspaceId,
+              messages
+            );
             await this.getContinuousCompactionJournal(
               workspaceId
             ).advanceGenerationUnderHistoryLock();
             await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
-            this.sequenceCounters.set(workspaceId, 0);
+            this.sequenceCounters.set(workspaceId, reservedNext);
             return Ok(allSequences);
           }
 
@@ -6474,6 +6597,10 @@ export class HistoryService {
             retainedMessages,
             sanitize
           );
+          const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            deletedMessages
+          );
           // Trimming sealed or display-only rows does not change a compactor's
           // active provider context, so only an active-context cut retires it.
           if (activeContextChanged) {
@@ -6514,7 +6641,7 @@ export class HistoryService {
 
             return seq > max ? seq : max;
           }, protectedMaxSeq);
-          const nextSeq = maxRemainingSeq + 1;
+          const nextSeq = Math.max(maxRemainingSeq + 1, reservedNext);
           assert(
             isNonNegativeInteger(nextSeq),
             "next history sequence counter after truncateHistory must be a non-negative integer"
@@ -6612,17 +6739,17 @@ export class HistoryService {
           const { rows, messages } = await this.readHistoryForRewrite(
             this.getChatHistoryPath(newWorkspaceId)
           );
+          // Transfer the sequence counter, floored by everything the renamed session dir
+          // witnesses: archived rows and the no-reuse floor file (it moved with the dir). A
+          // cleared or archive-only session renamed in a fresh process has no cached counter,
+          // and seeding 0 would reuse removed or archived historySequence values.
           const oldCounter = Math.max(
             this.sequenceCounters.get(oldWorkspaceId) ?? 0,
-            this.getProtectedRewriteMaxSequence([...archiveRows, ...rows]) + 1
+            this.getProtectedRewriteMaxSequence([...archiveRows, ...rows]) + 1,
+            (await this.getMaxHistorySequence(newWorkspaceId)) + 1
           );
           if (messages.length === 0) {
-            // No active messages to migrate, just transfer the sequence counter.
-            // Floor it with the archive max: an archive-only session (active file
-            // deleted/truncated) renamed in a fresh process has no cached counter,
-            // and seeding 0 would reuse archived historySequence values.
-            const archiveFloor = (await this.getArchiveTailMaxSequence(newWorkspaceId)) + 1;
-            this.sequenceCounters.set(newWorkspaceId, Math.max(oldCounter, archiveFloor));
+            this.sequenceCounters.set(newWorkspaceId, oldCounter);
             this.sequenceCounters.delete(oldWorkspaceId);
             return Ok(undefined);
           }
