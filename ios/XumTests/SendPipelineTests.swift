@@ -62,6 +62,7 @@ extension SendPipelineTests {
         let server = FakeServer()
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
                           call: { try await server.call($0, $1) })
+        s.draft.applyEvent(["type": "snapshot", "drafts": []])
         var finishLoad: CheckedContinuation<Void, Never>?
         s.attachFiles(count: 2) {
             await withCheckedContinuation { finishLoad = $0 }

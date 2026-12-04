@@ -63,6 +63,11 @@ final class ComposerDraft {
     /// Attachments a send in flight took: hidden before its draft write answers.
     private var taken: Set<String> = []
     private var loadingPayloads = false
+    /// The payloads are unknown: no view yet, or a metadata list being read again. An add or
+    /// remove meanwhile waits here and applies onto the loaded list (the web's
+    /// queuedAttachmentUpdates), since applied onto the partial one it would drop saved files.
+    private var payloadsPending = true
+    private var queuedAttachmentUpdates: [([DraftAttachment]) -> [DraftAttachment]] = []
     private var writeTask: Task<Void, Never>?
     /// The write on its way: one at a time, and never cancelled, since the server may have it
     /// already (DraftStore.drain).
@@ -213,9 +218,8 @@ final class ComposerDraft {
         for d in back { discarded.removeValue(forKey: d.sendId) }
         let returned = back.filter { lastStatus[$0.sendId] != "accepted" }
         guard !returned.isEmpty else { return }
-        let rest = withoutSends(returned, text: text, attachments: visibleAttachments)
-        setText(rest.text)
-        setAttachments(rest.attachments)
+        setText(withoutSends(returned, text: text, attachments: []).text)
+        updateAttachments { [weak self] in self?.withoutSends(returned, text: "", attachments: $0).attachments ?? $0 }
     }
 
     /// Remove of a queued message: the sends of it this draft retains are dropped, not returned.
@@ -244,10 +248,12 @@ final class ComposerDraft {
         let full = list.compactMap(DraftAttachment.init(json:))
         if full.count == list.count {
             attachments = full
+            payloadsLoaded()
             return
         }
         let keys = list.map(DraftAttachment.metadataKey)
-        if attachments.map(\.metadataKey) == keys { return }
+        if attachments.map(\.metadataKey) == keys { return payloadsLoaded() }
+        payloadsPending = true
         // Meanwhile show the loaded ones the server still lists.
         let ids = Set(list.compactMap { $0["id"]?.string })
         attachments = attachments.filter { ids.contains($0.id) }
@@ -260,13 +266,23 @@ final class ComposerDraft {
         }
     }
 
+    private func payloadsLoaded() {
+        payloadsPending = false
+        let queued = queuedAttachmentUpdates
+        queuedAttachmentUpdates = []
+        if !queued.isEmpty { replaceVisibleAttachments(queued.reduce(visibleAttachments) { $1($0) }) }
+    }
+
     private func applyDeleted(revision r: Double?) {
         if let r { guard r >= revision else { return }; revision = r }
         let first = !loaded
         loaded = true
         pendingSends = []
         if !dirty { text = "" } else if first { scheduleWrite() }
-        if !attachmentsDirty { attachments = [] }
+        if !attachmentsDirty {
+            attachments = []
+            payloadsLoaded()
+        }
     }
 
     static func pendingSend(_ v: JSONValue) -> PendingSend? {
@@ -304,8 +320,21 @@ final class ComposerDraft {
         addAttachmentsInFront(fileParts.map { DraftAttachment(filePart: $0) } + parsed.attachments)
     }
 
-    /// Replaces the composer's attachments; the ones pending sends retain stay.
+    /// Replaces the composer's attachments; the ones pending sends retain stay. A replacement
+    /// does not depend on payloads still loading, so it drops the queued updates (as the web's).
     func setAttachments(_ visible: [DraftAttachment]) {
+        payloadsPending = false
+        queuedAttachmentUpdates = []
+        replaceVisibleAttachments(visible)
+    }
+
+    /// An edit of the visible attachments; it waits while their payloads load.
+    private func updateAttachments(_ update: @escaping ([DraftAttachment]) -> [DraftAttachment]) {
+        if payloadsPending { return queuedAttachmentUpdates.append(update) }
+        replaceVisibleAttachments(update(visibleAttachments))
+    }
+
+    private func replaceVisibleAttachments(_ visible: [DraftAttachment]) {
         guard visible != visibleAttachments else { return }
         let hidden = Set(attachments.map(\.id)).subtracting(visibleAttachments.map(\.id))
         attachments = attachments.filter { hidden.contains($0.id) } + visible.filter { !hidden.contains($0.id) }
@@ -315,11 +344,11 @@ final class ComposerDraft {
 
     func addAttachments(_ added: [DraftAttachment]) {
         guard !added.isEmpty else { return }
-        setAttachments(visibleAttachments + added)
+        updateAttachments { $0 + added }
     }
 
     func removeAttachment(_ id: String) {
-        setAttachments(visibleAttachments.filter { $0.id != id })
+        updateAttachments { $0.filter { $0.id != id } }
     }
 
     /// A queued message taken back for editing (the web's ChatInput restoreDraft after
@@ -344,7 +373,7 @@ final class ComposerDraft {
 
     private func addAttachmentsInFront(_ added: [DraftAttachment]) {
         guard !added.isEmpty else { return }
-        setAttachments(added + visibleAttachments)
+        updateAttachments { added + $0 }
     }
 
     /// DraftStore.withoutRetainedSends: what a restored input holds beyond these pending sends.
