@@ -524,4 +524,16 @@ struct AddressCheckerTests {
         checker.allowPlainHTTP = true
         #expect(checker.canContinue)
     }
+
+    @Test func plainHTTPConsentDoesNotCarryOverToAnotherAddress() async throws {
+        let a = xumServer("http://192.168.1.20:3000/", token: "t")
+        let b = xumServer("http://192.168.1.30:3000/", token: "t")
+        let checker = AddressChecker(text: "http://192.168.1.20:3000/", transport: fakeNet { a($0) ?? b($0) })
+        for _ in 0..<100 where checker.found == nil { try await Task.sleep(for: .milliseconds(20)) }
+        checker.allowPlainHTTP = true
+        checker.text = "http://192.168.1.30:3000/"
+        #expect(!checker.allowPlainHTTP)
+        for _ in 0..<100 where checker.found?.url.host() != "192.168.1.30" { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!checker.canContinue)
+    }
 }

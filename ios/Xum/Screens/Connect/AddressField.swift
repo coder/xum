@@ -5,8 +5,18 @@ import SwiftUI
 @Observable
 final class AddressChecker {
     var text = "" { didSet { if text != oldValue { changed() } } }
-    /// The user's consent to send a sign-in over plain HTTP to this address.
-    var allowPlainHTTP = false { didSet { if allowPlainHTTP != oldValue, input?.token != nil { changed() } } }
+    /// The user's consent to send a sign-in over plain HTTP to this address, and only to it.
+    var allowPlainHTTP: Bool {
+        get { consented != nil && consented == input?.candidates }
+        set {
+            guard newValue != allowPlainHTTP else { return }
+            consented = newValue ? input?.candidates : nil
+            if input?.token != nil { changed() }
+        }
+    }
+    /// The endpoints the consent was given for: editing the text to another scheme, host, port
+    /// or path drops it, so a second address is never saved as approved.
+    private var consented: [URL]?
     private(set) var check: AddressCheck = .idle
     private(set) var input: ServerAddressInput?
     /// What `check` was probed with. A result stays on screen while the next one runs, but only
@@ -41,6 +51,7 @@ final class AddressChecker {
         task?.cancel()
         let raw = text
         input = ServerAddressInput.parse(raw)
+        if consented != input?.candidates { consented = nil }
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             check = .idle
             return
