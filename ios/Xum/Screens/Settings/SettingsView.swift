@@ -145,11 +145,30 @@ struct SettingsView: View {
 
     // MARK: On <server>
 
+    /// The web's Settings nav groups (settingsRegistry.tsx), minus the desktop-only Keybinds and
+    /// Remote connection. Memory shows only while its experiment is on, as on the web.
+    @ViewBuilder
     private var serverSettingsSection: some View {
+        let settings = model.serverSettings
+        let memoryOn = settings.loadedServerID == model.servers.currentID && settings.experiment(Experiment.memory)
         Section {
+            pageLink(.serverAppearance) { Self.rowLabel(icon: "paintpalette", title: "Appearance") }
+            pageLink(.terminal) { Self.rowLabel(icon: "apple.terminal", title: "Terminal & editor") }
+        } header: {
+            SectionLabel("On \(serverName) · General").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.behavior) { Self.rowLabel(icon: "slider.horizontal.3", title: "Behavior") }
             pageLink(.agents) {
                 Self.rowLabel(icon: "cpu", title: "Agents", value: stats.agentCount.map(String.init))
             }
+            pageLink(.heartbeat) { Self.rowLabel(icon: "waveform.path.ecg", title: "Heartbeats") }
+            pageLink(.instructions) { Self.rowLabel(icon: "scroll", title: "Instructions") }
+            if memoryOn { pageLink(.memory) { Self.rowLabel(icon: "brain", title: "Memory") } }
+        } header: {
+            SectionLabel("Agents").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
             pageLink(.providers) {
                 Self.rowLabel(icon: "key", title: "Providers", value: stats.configuredProviders.map(String.init))
             }
@@ -157,15 +176,30 @@ struct SettingsView: View {
                 Self.rowLabel(icon: "square.stack.3d.up", title: "Models", value: model.modelsLoaded ? ModelName.display(model.defaultModel) : nil)
             }
             pageLink(.mcp) {
-                Self.rowLabel(icon: "powerplug", title: "MCP Servers", value: stats.mcpCount.map(String.init))
+                Self.rowLabel(icon: "powerplug", title: "MCP", value: stats.mcpCount.map(String.init))
             }
+            pageLink(.plugins) { Self.rowLabel(icon: "puzzlepiece.extension", title: "Plugins") }
+        } header: {
+            SectionLabel("Models & tools").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.runtimes) { Self.rowLabel(icon: "shippingbox", title: "Runtimes") }
+            pageLink(.sandbox) { Self.rowLabel(icon: "shield.lefthalf.filled", title: "Sandbox & limits") }
+            pageLink(.projectTrust) { Self.rowLabel(icon: "checkmark.shield", title: "Project trust") }
+            pageLink(.secrets) { Self.rowLabel(icon: "lock", title: "Secrets") }
             pageLink(.serverAccess) {
-                Self.rowLabel(icon: "checkmark.shield", title: "Server Access", value: stats.sessionCount.map { "\($0) sessions" })
+                Self.rowLabel(icon: "shield", title: "Server access", value: stats.sessionCount.map { "\($0) sessions" })
             }
         } header: {
-            SectionLabel("On \(serverName)").textCase(nil).padding(.horizontal, -16)
+            SectionLabel("Workspaces & security").textCase(nil).padding(.horizontal, -16)
+        }
+        Section {
+            pageLink(.experiments) { Self.rowLabel(icon: "flask", title: "Experiments") }
+            pageLink(.backup) { Self.rowLabel(icon: "archivebox", title: "Backup") }
+        } header: {
+            SectionLabel("Advanced").textCase(nil).padding(.horizontal, -16)
         } footer: {
-            Text("Read from \(serverName). Secrets and provider keys are managed in Xum on the computer. Xum for iOS v\(Self.appVersion).")
+            Text("Read from \(serverName). Xum for iOS v\(Self.appVersion).")
                 .textStyle(.caption)
                 .foregroundStyle(XumColor.contentSecondary)
         }
@@ -199,6 +233,8 @@ struct SettingsView: View {
     private func loadStats() async {
         guard let client = model.servers.currentClient else { return }
         stats = ServerStats()
+        // The groups read experiments (Memory) from the server's config.
+        if model.serverSettings.loadedServerID != model.servers.currentID { await model.serverSettings.load(serverID: model.servers.currentID) }
         let discovery = try? Self.agentDiscovery(model)
         async let agents = Self.loadAgents(client, discovery)
         async let providers = Self.loadConfiguredProviders(client)
@@ -255,15 +291,41 @@ private struct ServerStats {
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
 enum SettingsPage: Hashable {
     case agents, providers, models, mcp, serverAccess, notifications
+    case serverAppearance, terminal, behavior, heartbeat, instructions, memory
+    case runtimes, sandbox, projectTrust, secrets, experiments, backup, plugins
 
-    @ViewBuilder var view: some View {
+    var view: some View { ServerScopedPage { content } }
+
+    @ViewBuilder private var content: some View {
         switch self {
-        case .agents: AgentListDetail()
-        case .providers: ProviderListDetail()
-        case .models: ModelListDetail()
-        case .mcp: MCPListDetail()
+        case .serverAppearance: ServerAppearanceSettingsView()
+        case .terminal: TerminalEditorSettingsView()
+        case .behavior: BehaviorSettingsView()
+        case .heartbeat: HeartbeatSettingsView()
+        case .instructions: InstructionsSettingsView()
+        case .memory: MemorySettingsView()
+        case .agents: AgentsSettingsView()
+        case .runtimes: RuntimesSettingsView()
+        case .sandbox: SandboxSettingsView()
+        case .projectTrust: ProjectTrustSettingsView()
+        case .secrets: SecretsSettingsView()
+        case .experiments: ExperimentsSettingsView()
+        case .backup: BackupSettingsView()
+        case .plugins: PluginsSettingsView()
+        case .providers: ProvidersSettingsView()
+        case .models: ModelsSettingsView()
+        case .mcp: MCPSettingsView()
         case .serverAccess: CurrentServerAccessView()
         case .notifications: NotificationSettingsView()
         }
     }
+}
+
+/// A page reads and writes the current server, so each server gets its own page: a switch drops
+/// the previous server's lists, errors and pending work and loads the new one.
+private struct ServerScopedPage<Content: View>: View {
+    @Environment(AppModel.self) private var model
+    @ViewBuilder let content: Content
+
+    var body: some View { content.id(model.servers.currentID) }
 }

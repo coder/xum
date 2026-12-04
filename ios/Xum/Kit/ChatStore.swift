@@ -268,7 +268,7 @@ final class ChatStore {
         self.client = client
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
-        draft.onNotAccepted = { [weak self] reason in self?.reportNotSent(reason) }
+        draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
@@ -278,6 +278,10 @@ final class ChatStore {
     var isStreaming: Bool { streamingMessageId != nil || preparing || awaitingStart }
     private(set) var preparing = false
     private(set) var awaitingStart = false
+    /// The send that set `awaitingStart` has not reached the server: a replay's snapshot predates
+    /// it, so only that send's own fate (its row, its refusal, a live event) ends the wait.
+    private var startingTurn = false
+    private var startingSendId: String?
     /// Stop was sent and the stream has not ended yet ("Stopping…").
     private(set) var interrupting = false
     /// `runtime-status` detail while the runtime starts ("Starting Coder workspace…").
@@ -328,6 +332,15 @@ final class ChatStore {
 
     /// Tool call IDs answered by a later user message (`muxMetadata.askUserQuestionAnswer`).
     private(set) var answeredQuestionIds: Set<String> = []
+    /// Answers this store sent that no row shows yet: a replay without that row keeps them answered.
+    private var sentAnswers: Set<String> = []
+    /// Approvals and blocking questions (by tool call id) whose answer is on its way: one answer
+    /// each, whichever card (panel, dock, a remount) asks.
+    private(set) var answersInFlight: Set<String> = []
+    /// Approvals the server took: a replay of their request does not reopen them.
+    private var answeredApprovals: Set<String> = []
+    /// The question cards' choices by tool call id, kept while a card moves between panel and dock.
+    var questionForms: [String: QuestionForm] = [:]
 
     /// The newest open question. A later user row ends a blocking question's turn, but a
     /// message-delivered question stays open until a message carries its answer, so answering
@@ -376,7 +389,8 @@ final class ChatStore {
     /// auto-retry this one turned on for a resumed attempt, so turn it back off now.
     func close() {
         stop()
-        if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+        closed = true
+        spawnRollback()
     }
 
     private func run() async {
@@ -411,6 +425,8 @@ final class ChatStore {
             let s = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
             sleeper = s
             await s.value
+            // The sleeper does not inherit cancellation: a stopped run must not clear the countdown of the run after it.
+            if Task.isCancelled { return }
             nextAttemptAt = nil
         }
     }
@@ -439,7 +455,7 @@ final class ChatStore {
         if lastErrorFromStream { lastError = nil }
         rows = []
         replayedFailures = [:]
-        answeredQuestionIds = []
+        answeredQuestionIds = sentAnswers
         sandboxApprovals = []
         heldInputs = []
         queued = nil
@@ -449,7 +465,7 @@ final class ChatStore {
         hasOlder = false
         autoCompacting = false
         preparing = false
-        awaitingStart = false
+        awaitingStart = startingTurn
         interrupting = false
         runtimeDetail = nil
         lifecyclePhase = nil
@@ -528,8 +544,11 @@ final class ChatStore {
             }
             caughtUp = true
             catchUps += 1
+            // The send kept waiting through the replay arrived and its turn already ended.
+            if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
             heldTranscript = nil
             heldAnsweredQuestionIds = []
+            settleUnconfirmedAfterReplay()
             // A cut-short turn that is not running any more: its open calls will not finish.
             for i in rows.indices where rows[i].isPartial && rows[i].id != streamingMessageId {
                 rows[i].parts = Self.interruptingRunningTools(rows[i].parts)
@@ -547,7 +566,8 @@ final class ChatStore {
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
             preparing = phase == "preparing"
-            if phase != nil, phase != "preparing" { awaitingStart = false }
+            if phase == "preparing" || phase == "streaming" || caughtUp { startingSendArrived() }
+            if phase != nil, phase != "preparing", !startingTurn { awaitingStart = false }
             if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
             if let r = ev["abortReason"]?.string { lastAbortReason = r } else if phase == "preparing" || phase == "streaming" { lastAbortReason = nil }
         case "runtime-status":
@@ -568,6 +588,7 @@ final class ChatStore {
             }
             upsert(m)
             streamingMessageId = id
+            startingSendArrived()
             awaitingStart = false
             runtimeDetail = nil
             autoRetry = nil
@@ -658,7 +679,7 @@ final class ChatStore {
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
             autoRetry = nil
             draft.onSendEvent()
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
         case "restore-to-input":
             draft.onSendEvent()
             // Per send: one this composer's draft still retains comes back through the draft
@@ -686,12 +707,12 @@ final class ChatStore {
         case "bash-sandbox-approval":
             guard let tid = ev["toolCallId"]?.string else { return }
             sandboxApprovals.removeAll { $0.toolCallId == tid }
-            if ev["pending"]?.bool == true {
+            if ev["pending"]?.bool == true, !answeredApprovals.contains(tid) {
                 sandboxApprovals.append(SandboxApproval(toolCallId: tid, script: ev["script"]?.string ?? "", reason: ev["reason"]?.string ?? ""))
             }
         case "stream-abort":
             sandboxApprovals = []
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
             lastAbortReason = ev["abortReason"]?.string ?? lastAbortReason
             mutate(ev["messageId"]?.string) { m in
                 m.isStreaming = false
@@ -702,7 +723,7 @@ final class ChatStore {
         case "auto-retry-abandoned":
             autoRetry = AutoRetryStatus(event: ev)
             // The retries ended without another stream-end or stream-abort.
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
         case "stream-error", "error":
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
@@ -721,7 +742,8 @@ final class ChatStore {
                 lastErrorFromStream = true
             }
             streamingMessageId = nil
-            awaitingStart = false
+            if caughtUp { startingSendArrived() }
+            if !startingTurn { awaitingStart = false }
             preparing = false
         case "usage-delta":
             if let n = ev["usage"]?["inputTokens"]?.int { contextTokens = n }
@@ -731,12 +753,15 @@ final class ChatStore {
             rows.removeAll { $0.historySequence.map(seqs.contains) ?? false }
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
+            sentAnswers.subtract(deleted.flatMap(\.answersQuestionIds))
         case "queued-message-changed":
             queued = QueuedMessage(event: ev)
             hasQueued = ev["hasQueuedMessages"]?.bool ?? (queued != nil)
             if sendingQueuedNowId != queued?.id { sendingQueuedNowId = nil }
             if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
-            draft.onQueuedSends((ev["sendIds"]?.array ?? []).compactMap(\.string))
+            let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
+            if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
+            draft.onQueuedSends(queuedIds)
         default:
             break
         }
@@ -744,8 +769,10 @@ final class ChatStore {
 
     private func upsertPersisted(_ ev: JSONValue) {
         // The row that accepts a send carries its id: resolve that send's draft entry.
-        if caughtUp, ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
-            draft.onSendEvent(rowSendIds: ids.compactMap(\.string))
+        if ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
+            let rowIds = ids.compactMap(\.string)
+            if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
+            if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
         }
         guard let m = persistedMessage(ev) else { return }
         if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
@@ -770,6 +797,7 @@ final class ChatStore {
         if roleS == "user", let t = ev["parts"]?[0]?["text"]?.string, t.hasPrefix("<notification>") { return nil }
         let answered = (meta?["muxMetadata"]?["askUserQuestionAnswer"]).map { a in (a.array ?? [a]).compactMap { $0["toolCallId"]?.string } } ?? []
         answeredQuestionIds.formUnion(answered)
+        sentAnswers.subtract(answered)
         let role = ChatRole(rawValue: roleS) ?? .system
         guard role != .system else { return nil }
         var m = ChatMessage(id: id, role: role, parts: Self.parseParts(ev["parts"]?.array ?? [], messageId: id),
@@ -801,10 +829,12 @@ final class ChatStore {
         loadingOlder = true
         defer { loadingOlder = false }
         do {
-            let res = try await client.call("workspace/history/loadMore", [
+            let res = try await call("workspace/history/loadMore", [
                 "workspaceId": .string(workspaceId),
                 "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)],
             ])
+            // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
+            guard rows.first?.id == first.id else { return }
             let known = Set(rows.map(\.id))
             let older = (res["messages"]?.array ?? []).compactMap(persistedMessage).filter { !known.contains($0.id) }
             rows.insert(contentsOf: older, at: 0)
@@ -901,20 +931,37 @@ final class ChatStore {
         let startsTurn = !isStreaming
         if startsTurn {
             awaitingStart = true
+            startingTurn = true
+            startingSendId = nil
             updateTurnClock()
         }
         do {
-            try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            if startsTurn, startingTurn {
+                if let id { startingSendId = id } else { endStartingTurn() }
+            }
         } catch {
-            if startsTurn { awaitingStart = false; updateTurnClock() }
+            if startsTurn, startingTurn { endStartingTurn() }
             reportNotSent(error.localizedDescription)
             throw error
         }
     }
 
-    /// A refused send: its text is back in the field, its reason shows as the Not sent dock.
-    func reportNotSent(_ reason: String) {
+    private func startingSendArrived() {
+        startingTurn = false
+        startingSendId = nil
+    }
+
+    private func endStartingTurn() {
+        startingSendArrived()
         awaitingStart = false
+        updateTurnClock()
+    }
+
+    /// A refused send: its text is back in the field, its reason shows as the Not sent dock. Only
+    /// the send that started the wait for a turn ends it: another may still be on its way.
+    func reportNotSent(_ reason: String, sendId: String? = nil) {
+        if let sendId, sendId == startingSendId { endStartingTurn() }
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
@@ -1065,22 +1112,42 @@ final class ChatStore {
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
                  fromComposer: Bool = true) async {
+        // One at a time: a second Send while this one starts would compact twice.
+        guard !compacting else { return }
+        compacting = true
+        defer { compacting = false }
+        // Cleared before the first await, so text typed meanwhile stays.
+        if fromComposer { draft.setText("") }
+        let requestsBefore = compactionMarker
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"])
-        // A card's Compact leaves what the user is typing alone.
-        if fromComposer { draft.setText("") }
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
             notice(continueMessage != nil ? "Compaction started. Will continue automatically after completion."
                                           : "Compaction started. AI will summarize the conversation.")
         } catch {
-            if fromComposer { draft.restore(typed) }
-            lastError = error.localizedDescription
+            let reason = error.localizedDescription
+            settleUnconfirmed(taken: { s in s.compactionMarker != requestsBefore || s.queued?.isCompaction == true },
+                              notTaken: { s in
+                                  if fromComposer { s.draft.restore(typed) }
+                                  s.lastError = reason
+                              })
+        }
+    }
+
+    private var compacting = false
+    /// Changes when a compaction request or summary row arrives.
+    private var compactionMarker: [String] {
+        rows.compactMap { m in
+            switch m.compaction {
+            case .request?, .summary?: m.id
+            default: nil
+            }
         }
     }
 
@@ -1203,11 +1270,17 @@ final class ChatStore {
     }
 
     func answerSandbox(_ approval: SandboxApproval, approved: Bool) async throws {
+        let id = approval.toolCallId
+        // One answer per block: a second could send the opposite choice.
+        guard !answersInFlight.contains(id), !answeredApprovals.contains(id) else { return }
+        answersInFlight.insert(id)
+        defer { answersInFlight.remove(id) }
         do {
-            try await client.call("workspace/answerSandboxApproval", [
+            _ = try await call("workspace/answerSandboxApproval", [
                 "workspaceId": .string(workspaceId), "toolCallId": .string(approval.toolCallId), "approved": .bool(approved),
             ])
-            sandboxApprovals.removeAll { $0.toolCallId == approval.toolCallId }
+            answeredApprovals.insert(id)
+            sandboxApprovals.removeAll { $0.toolCallId == id }
         } catch {
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
@@ -1219,7 +1292,7 @@ final class ChatStore {
         await draft.abortRetries()
         if isStreaming { interrupting = true }
         do {
-            try await client.call("workspace/interruptStream", [
+            _ = try await call("workspace/interruptStream", [
                 "workspaceId": .string(workspaceId),
                 // A user Stop dismisses owed bash-monitor output instead of waking the agent on it.
                 "options": ["retireBashMonitorAttention": true],
@@ -1258,15 +1331,42 @@ final class ChatStore {
         retrying = true
         retryError = nil
         defer { retrying = false }
+        // The attempt's events are still to come: like a send, the turn shows as starting so the
+        // card offers no second Retry that would roll this attempt's auto-retry back.
+        let startsTurn = !isStreaming
+        if startsTurn {
+            awaitingStart = true
+            updateTurnClock()
+        }
+        var started = false
+        defer {
+            if startsTurn, !started, awaitingStart, !startingTurn {
+                awaitingStart = false
+                updateTurnClock()
+            }
+        }
         do {
-            let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
-            if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+            guard try await enableAutoRetryForOneAttempt() else { return }
             let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
-            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
+            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() } else { started = true }
         } catch {
             retryError = error.localizedDescription
             await rollbackAutoRetry()
         }
+    }
+
+    /// `setAutoRetryEnabled(true)` for one attempt, after any rollback of the attempt before
+    /// (which would otherwise land after this enable). False when the store closed meanwhile:
+    /// nothing would see the attempt end, so the enable is rolled back at once.
+    private func enableAutoRetryForOneAttempt() async throws -> Bool {
+        await rollbackTask?.value
+        let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
+        if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+        if closed {
+            await rollbackAutoRetry()
+            return false
+        }
+        return true
     }
 
     /// The Interrupted line's Continue (useResumeStream): a plain `resumeStream`. A user asked
@@ -1319,6 +1419,7 @@ final class ChatStore {
     func answer(_ q: PendingQuestion, answers: QuestionAnswers, options: [String: JSONValue]) async throws {
         guard q.answerByMessage else { return try await answer(toolCallId: q.toolCallId, answers: answers.answers, options: options) }
         answeredQuestionIds.insert(q.toolCallId)
+        sentAnswers.insert(q.toolCallId)
         let message = answers.message(toolCallId: q.toolCallId)
         // A retry of the unconfirmed answer reuses its send id, so a lost reply of an accepted
         // send cannot add a second answer row (the web's useNonBlockingAnswerSender).
@@ -1333,12 +1434,13 @@ final class ChatStore {
         opts["sendId"] = .string(sendId)
         opts["muxMetadata"] = ["type": "normal", "askUserQuestionAnswer": ["toolCallId": .string(q.toolCallId), "answers": .object(answers.answers.mapValues { .string($0) })]]
         do {
-            try await client.call("workspace/sendMessage", [
+            _ = try await call("workspace/sendMessage", [
                 "workspaceId": .string(workspaceId), "message": .string(message), "options": .object(opts),
             ])
             if pendingAnswer?.sendId == sendId { pendingAnswer = nil }
         } catch {
             answeredQuestionIds.remove(q.toolCallId)
+            sentAnswers.remove(q.toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
         }
@@ -1352,19 +1454,25 @@ final class ChatStore {
     private var autoRetryRollbackPending = false
 
     func answer(toolCallId: String, answers: [String: String], options: [String: JSONValue]) async throws {
+        guard !answersInFlight.contains(toolCallId) else { return }
+        answersInFlight.insert(toolCallId)
         do {
-            try await client.call("workspace/answerAskUserQuestion", [
+            _ = try await call("workspace/answerAskUserQuestion", [
                 "workspaceId": .string(workspaceId), "toolCallId": .string(toolCallId),
                 "answers": .object(answers.mapValues { .string($0) }),
             ])
         } catch {
+            answersInFlight.remove(toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
         }
+        answersInFlight.remove(toolCallId)
+        // Taken: the card goes, as the turn will end the call.
+        answeredQuestionIds.insert(toolCallId)
+        sentAnswers.insert(toolCallId)
         do {
-            let enabled = try await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
-            if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
-            let resumed = try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            guard try await enableAutoRetryForOneAttempt() else { return }
+            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
             if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
         } catch {
             lastError = "Answer sent, but the agent did not continue: \(error.localizedDescription)"
@@ -1372,10 +1480,18 @@ final class ChatStore {
         }
     }
 
+    private var closed = false
+    private var rollbackTask: Task<Void, Never>?
+
+    private func spawnRollback() {
+        guard autoRetryRollbackPending else { return }
+        rollbackTask = Task { await rollbackAutoRetry() }
+    }
+
     private func rollbackAutoRetry() async {
         guard autoRetryRollbackPending else { return }
         autoRetryRollbackPending = false
-        _ = try? await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
+        _ = try? await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
     }
 
     /// propose_plan Implement, as the web card runs it: with the server's
@@ -1383,10 +1499,14 @@ final class ChatStore {
     /// boundary ("Start Here"), then "Implement the plan" goes to Exec with the model and thinking
     /// pinned (classifying that prompt would reroute them on text that says nothing of the plan).
     func implement(plan: ToolCall, planFile: String?, options: [String: JSONValue]) async throws {
-        let config = try? await client.call("config/getConfig")
+        // Held by the store, not the view: a view made again while the message is on its way
+        // (or queued) must not send a second one.
+        guard !implementingPlanIds.contains(plan.id) else { return }
+        implementingPlanIds.insert(plan.id)
+        let config = try? await call("config/getConfig", nil)
         if config?["taskSettings"]?["proposePlanImplementReplacesChatHistory"]?.bool == true {
             let summary = Self.startHereMessage(plan: plan, planFile: planFile)
-            _ = try? await client.call("workspace/replaceChatHistory", [
+            _ = try? await call("workspace/replaceChatHistory", [
                 "workspaceId": .string(workspaceId), "summaryMessage": summary,
                 "mode": "append-compaction-boundary", "deletePlanFile": false,
             ])
@@ -1397,17 +1517,42 @@ final class ChatStore {
         opts["autoThinkingLevel"] = false
         opts["savedAutoRouting"] = ["model": false, "thinkingLevel": false]
         do {
-            try await client.call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": "Implement the plan", "options": .object(opts)])
+            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(Self.implementMessage), "options": .object(opts)])
         } catch {
-            lastError = "Could not start the plan: \(error.localizedDescription)"
+            let reason = "Could not start the plan: \(error.localizedDescription)"
+            settleUnconfirmed(taken: { s in s.latestPlanToolId != plan.id || s.queued?.text.contains(Self.implementMessage) == true },
+                              notTaken: { s in
+                                  s.implementingPlanIds.remove(plan.id)
+                                  s.lastError = reason
+                              })
             throw error
         }
+    }
+
+    static let implementMessage = "Implement the plan"
+    /// Plans whose Implement was sent; the card offers it again only when it was not taken.
+    private(set) var implementingPlanIds: Set<String> = []
+
+    /// A turn-long request whose reply was cut does not say whether the server took it (APIClient's
+    /// turnSession). Decide from the transcript and queue: now, or once the replay has caught up.
+    private func settleUnconfirmed(taken: @escaping (ChatStore) -> Bool, notTaken: @escaping (ChatStore) -> Void) {
+        if taken(self) { return }
+        if caughtUp { notTaken(self) } else { unconfirmedCommands.append((taken, notTaken)) }
+    }
+
+    private var unconfirmedCommands: [(taken: (ChatStore) -> Bool, notTaken: (ChatStore) -> Void)] = []
+
+    private func settleUnconfirmedAfterReplay() {
+        let pending = unconfirmedCommands
+        unconfirmedCommands = []
+        for c in pending where !c.taken(self) { c.notTaken(self) }
     }
 
     /// The plan card's Start Here: useStartHere's appendStartHereBoundary with the plan as the
     /// summary and the plan file kept (`deletePlanFile` left out, as ProposePlanToolCall does).
     func startHere(plan: ToolCall, planFile: String?) async throws {
-        let r = try await client.call("workspace/replaceChatHistory", [
+        guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
+        let r = try await call("workspace/replaceChatHistory", [
             "workspaceId": .string(workspaceId), "summaryMessage": Self.startHereMessage(plan: plan, planFile: planFile),
             "mode": "append-compaction-boundary",
         ])

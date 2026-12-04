@@ -93,7 +93,16 @@ struct APIClient: Sendable {
     /// `sendMessage` and `resumeStream` answer only when the turn ends, with nothing before that.
     /// Their reply is not what decides a send (ComposerDraft asks the backend for the send id), but
     /// a 20-second idle timeout would still cut every longer turn's request.
-    private static let turnProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+    /// OAuth waits likewise answer only once the user finishes signing in in the browser.
+    private static let turnProcedures: Set<String> = [
+        "workspace/sendMessage", "workspace/resumeStream",
+        "mcpOauth/waitForServerFlow", "copilotOauth/waitForDeviceFlow", "codexOauth/waitForDeviceFlow",
+        "coderOauth/waitForDesktopFlow",
+        // Plugin previews, installs and update checks clone git repositories, which can stay
+        // silent longer than the default idle timeout.
+        "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
+        "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
+    ]
     private static let turnSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
@@ -157,6 +166,39 @@ struct APIClient: Sendable {
         return v
     }
 
+    /// "Login with Coder" from a browser or phone: a plain GET on the server's own origin, since
+    /// only the HTTP request carries the public host the OAuth redirect must return to
+    /// (ProvidersSection.tsx startCoderServerFlow). Returns `{flowId, authorizeUrl}`.
+    func startCoderServerFlow(deploymentUrl: String, flowId: String) async throws -> (flowId: String, authorizeUrl: String) {
+        var c = URLComponents(url: baseURL.appending(path: "auth/coder/start"), resolvingAgainstBaseURL: false)
+        c?.queryItems = [URLQueryItem(name: "deploymentUrl", value: deploymentUrl), URLQueryItem(name: "flowId", value: flowId)]
+        guard let url = c?.url else { throw APIError.decoding }
+        var r = URLRequest(url: url)
+        r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        credential?.authorize(&r)
+        let data: Data
+        let response: URLResponse
+        do {
+            let send = transport?.send ?? { try await Self.session.data(for: $0) }
+            (data, response) = try await send(r)
+        } catch {
+            throw APIError.transport(error.localizedDescription)
+        }
+        let http = response as? HTTPURLResponse
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? ""
+        guard contentType.contains("application/json"), let json = JSONValue.parse(data) else {
+            let prefix = String(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            throw APIError.rejected("Unexpected response from /auth/coder/start (expected JSON, got \(contentType.isEmpty ? "unknown" : contentType)): \(prefix)")
+        }
+        guard let code = http?.statusCode, (200..<300).contains(code) else {
+            throw APIError.rejected(json["error"]?.string ?? "HTTP \(http?.statusCode ?? 0)")
+        }
+        guard let id = json["flowId"]?.string, let authorize = json["authorizeUrl"]?.string else {
+            throw APIError.rejected("Invalid response from /auth/coder/start")
+        }
+        return (id, authorize)
+    }
+
     /// A Result's `error` is a string or a typed object (SendMessageError and friends) whose
     /// text is in `message`, `raw` or `reason`, else only its type and provider.
     static func resultError(_ e: JSONValue?) -> String {
@@ -167,8 +209,10 @@ struct APIClient: Sendable {
     }
 
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
-    /// stream or the consuming task is cancelled.
-    func subscribe(_ procedure: String, _ body: JSONValue? = nil) -> AsyncThrowingStream<JSONValue, Error> {
+    /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
+    /// before any event is read.
+    func subscribe(_ procedure: String, _ body: JSONValue? = nil,
+                   opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
         let onUnauthorized = onUnauthorized
@@ -185,21 +229,8 @@ struct APIClient: Sendable {
                         throw APIError.unauthorized
                     }
                     guard (200..<300).contains(code) else { throw APIError.http(code, "") }
-                    var dataLines: [String] = []
-                    for try await line in bytes.lines {
-                        if line.hasPrefix("data:") {
-                            dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
-                            // URLSession's `lines` drops the blank separator line, so dispatch each
-                            // complete JSON payload as soon as it parses.
-                            let joined = dataLines.joined(separator: "\n")
-                            if let v = JSONValue.parse(Data(joined.utf8)) {
-                                continuation.yield(v)
-                                dataLines.removeAll()
-                            }
-                        } else if line.isEmpty, !dataLines.isEmpty {
-                            dataLines.removeAll()
-                        }
-                    }
+                    await opened?()
+                    try await Self.readEvents(bytes) { continuation.yield($0) }
                     // A stream the server closed can mean it went away.
                     if !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
@@ -209,6 +240,14 @@ struct APIClient: Sendable {
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Yields each SSE event's JSON payload from a response body.
+    nonisolated static func readEvents<Bytes: AsyncSequence>(_ bytes: Bytes, _ yield: (JSONValue) -> Void) async throws where Bytes.Element == UInt8 {
+        var decoder = SSEDecoder()
+        for try await byte in bytes {
+            if let v = decoder.feed(byte) { yield(v) }
         }
     }
 

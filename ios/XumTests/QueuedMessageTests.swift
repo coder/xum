@@ -29,7 +29,7 @@ struct QueuedMessageTests {
         let server = FakeServer()
         let s = store(server)
         var failures: [String] = []
-        s.draft.onNotAccepted = { failures.append($0) }
+        s.draft.onNotAccepted = { reason, _ in failures.append(reason) }
         try await s.draft.send(text: "queued one", options: [:])
         await settle()
         let id = try #require(server.pendingSends.first?["sendId"]?.string)

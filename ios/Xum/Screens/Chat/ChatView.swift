@@ -40,8 +40,6 @@ struct ChatView: View {
     @State private var info: WorkspaceInfoStore?
     /// The plan file's text for the latest plan (keyed by its tool call ID).
     @State private var planFile: (toolId: String, content: String)?
-    /// Implement was tapped and its send is not yet accepted: a second tap would queue it twice.
-    @State private var implementing = false
     /// A response fork is in flight: a second tap would make a second workspace.
     @State private var forking = false
     /// The typed /clear waiting for its confirmation.
@@ -156,7 +154,8 @@ struct ChatView: View {
                                 onNavigate: { selectedToolId = $0.id })
                     .id(tool.id)
             } else if let question = pendingQuestion, let store {
-                QuestionCard(question: question, panel: true) { answers in
+                QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
+                             busy: store.answersInFlight.contains(question.toolCallId)) { answers in
                     guard modelReady(store) else { return }
                     Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                 }
@@ -182,6 +181,10 @@ struct ChatView: View {
         ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
     }
 
+    private func formBinding(_ store: ChatStore, _ toolCallId: String) -> Binding<QuestionForm> {
+        Binding(get: { store.questionForms[toolCallId] ?? QuestionForm() }, set: { store.questionForms[toolCallId] = $0 })
+    }
+
     /// The info panel's Compact runs `/compact` as typed, without touching the draft.
     private func compactFromInfo() {
         guard let store, modelReady(store) else { return }
@@ -200,12 +203,9 @@ struct ChatView: View {
             // The saved agent may be a custom one, which is selectable only once the list is in.
             .onChange(of: store?.agents) { if !settingsEdited { seedSettings() } }
             .task(id: workspace?.projectPath) { await store?.loadAgents(projectPath: workspace?.projectPath) }
-            // The server's effective level (stream-start) updates the chip silently (docs/02 §11).
-            .onChange(of: streamThinkingKey) {
-                guard let st = store?.streamThinking, st.model == nil || st.model == modelId, st.level != thinking else { return }
-                thinking = st.level
-                if settingsEdited { rememberPick() }
-            }
+            // A stream-start's thinking level is not written back to the chip, as on the web (its
+            // currentThinkingLevel only describes the stream): a queued message's stream would put back
+            // its older level over a newer pick. The chip shows the clamp itself (effectiveThinking).
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
@@ -223,8 +223,6 @@ struct ChatView: View {
                 Text("This will start a new context from this message and preserve earlier chat history.")
             }
     }
-
-    private var streamThinkingKey: String? { store?.streamThinking.map { "\($0.model ?? "")|\($0.level.rawValue)" } }
 
     // MARK: - Setup
 
@@ -385,7 +383,7 @@ struct ChatView: View {
             latestPlanToolId: store.latestPlanToolId,
             planFileToolId: planFile?.toolId,
             planFileContent: planFile?.content,
-            implementing: implementing,
+            implementing: store.latestPlanToolId.map(store.implementingPlanIds.contains) ?? false,
             latestUserId: messages.last(where: { $0.role == .user })?.id,
             turnActive: store.isStreaming || !store.caughtUp
         )
@@ -651,17 +649,15 @@ struct ChatView: View {
                 tool: tool,
                 modelName: m.model,
                 timestamp: m.timestamp,
-                canImplement: store.latestPlanToolId == tool.id && !implementing,
+                canImplement: store.latestPlanToolId == tool.id && !store.implementingPlanIds.contains(tool.id),
                 fileContent: planFile?.toolId == tool.id ? planFile?.content : nil,
                 onImplement: {
                     guard modelReady(store) else { return }
                     // The composer moves to Exec with it, so the next message does not go back to Plan.
                     applySettings(for: "exec")
                     rememberPick()
-                    implementing = true
                     let file = planFile?.toolId == tool.id ? planFile?.content : nil
                     Task {
-                        defer { implementing = false }
                         try? await store.implement(plan: tool, planFile: file, options: sendOptions)
                     }
                 },
@@ -709,14 +705,15 @@ struct ChatView: View {
                     .transition(.opacity)
             }
             if let approval = store.openApproval {
-                SandboxApprovalCard(approval: approval) { approved in
+                SandboxApprovalCard(approval: approval, busy: store.answersInFlight.contains(approval.toolCallId)) { approved in
                     try await store.answerSandbox(approval, approved: approved)
                 }
                 .id(approval.toolCallId)
             } else {
                 let question = sizeClass == .regular ? nil : store.pendingQuestion
                 if let question {
-                    QuestionCard(question: question) { answers in
+                    QuestionCard(question: question, form: formBinding(store, question.toolCallId),
+                                 busy: store.answersInFlight.contains(question.toolCallId)) { answers in
                         guard modelReady(store) else { return }
                         Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                     }

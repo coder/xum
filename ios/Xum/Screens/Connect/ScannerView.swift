@@ -88,6 +88,8 @@ nonisolated final class QRCamera: NSObject, AVCaptureMetadataOutputObjectsDelega
     private let sessionQueue = DispatchQueue(label: "xum.qr-camera")
     private let output = AVCaptureMetadataOutput()
     private var started = false
+    /// Inputs and outputs stay in the session across stop and start: adding them again fails.
+    private var configured = false
     var onCode: (@MainActor (String) -> Void)?
     var onUnavailable: (@MainActor () -> Void)?
 
@@ -101,7 +103,8 @@ nonisolated final class QRCamera: NSObject, AVCaptureMetadataOutputObjectsDelega
             case .notDetermined:
                 AVCaptureDevice.requestAccess(for: .video) { granted in
                     if granted {
-                        self.sessionQueue.async { self.configure() }
+                        // The scanner may have left while the prompt was up.
+                        self.sessionQueue.async { if self.started { self.configure() } }
                     } else {
                         Task { @MainActor in self.onUnavailable?() }
                     }
@@ -129,6 +132,10 @@ nonisolated final class QRCamera: NSObject, AVCaptureMetadataOutputObjectsDelega
     }
 
     private func configure() {
+        guard !configured else {
+            session.startRunning()
+            return
+        }
         session.beginConfiguration()
         session.sessionPreset = .hd1920x1080
         guard let device = AVCaptureDevice.default(for: .video),
@@ -143,6 +150,7 @@ nonisolated final class QRCamera: NSObject, AVCaptureMetadataOutputObjectsDelega
         output.metadataObjectTypes = [.qr]
         output.setMetadataObjectsDelegate(self, queue: sessionQueue)
         session.commitConfiguration()
+        configured = true
         session.startRunning()
     }
 

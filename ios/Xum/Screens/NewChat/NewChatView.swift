@@ -6,6 +6,7 @@ struct NewChatView: View {
     var projectPath: String?
 
     @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
     @State private var startFrom: StartFrom = .workspace
     @State private var selectedPath: String?
     @State private var choice: IsolationChoice = .default
@@ -100,6 +101,11 @@ struct NewChatView: View {
                 let projects = self.projects
                 select(projects.first { $0.path == projectPath }?.path ?? projects.first?.path)
             }
+        }
+        // Branches and availability belong to the server they came from.
+        .onChange(of: model.servers.currentID) {
+            branches = .loading
+            select(selectedPath)
         }
     }
 
@@ -258,15 +264,16 @@ struct NewChatView: View {
 
     private func loadBranches(_ path: String) async {
         guard let client = model.servers.currentClient else { return }
+        let server = model.servers.currentID
         if case .loaded(let p, _) = branches, p != path { branches = .loading }
         do {
             let res = try await client.call("projects/listBranches", ["projectPath": .string(path)])
-            guard selectedPath == path else { return }
+            guard selectedPath == path, model.servers.currentID == server else { return }
             let names = Self.orderedBranches(res)
             branches = .loaded(path: path, names: names)
             if trunk == nil || !names.contains(trunk!) { trunk = names.first }
         } catch {
-            guard selectedPath == path else { return }
+            guard selectedPath == path, model.servers.currentID == server else { return }
             branches = .failed(path: path)
         }
     }
@@ -279,9 +286,10 @@ struct NewChatView: View {
     }
 
     private func loadAvailability(_ path: String) async {
+        let server = model.servers.currentID
         guard let client = model.servers.currentClient,
               let res = try? await client.call("projects/runtimeAvailability", ["projectPath": .string(path)]),
-              selectedPath == path else { return }
+              selectedPath == path, model.servers.currentID == server else { return }
         availability = res
         // An unavailable default falls back to a pair the server can run.
         if choice.disabledReason(availability: res) != nil {
@@ -294,16 +302,25 @@ struct NewChatView: View {
     }
 
     private func trustAndCreate(_ project: Project) async {
+        // Send stays disabled while the trust runs: a tap meanwhile would create a second workspace.
+        guard !sending else { return }
+        sending = true
+        let serverID = model.servers.currentID
         do {
             try await model.list?.trust(project.path)
         } catch {
+            sending = false
             self.error = "Failed to trust project. Please try again."
             return
         }
+        sending = false
+        // The project was trusted on that server; the create must not go to another one.
+        guard model.servers.currentID == serverID else { return }
         await send()
     }
 
     private func send() async {
+        guard !sending else { return }
         error = nil
         // useCreationWorkspace: an untrusted project is confirmed before the create request.
         if startFrom == .workspace, let p = selectedProject, model.list?.isTrusted(p.path) == false {
@@ -328,7 +345,8 @@ struct NewChatView: View {
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking)
             }
             message = ""
-            model.sheet = nil
+            // Only this sheet: by now the user may have opened another one.
+            dismiss()
             // The workspace lives on the server it was made on: after a switch, opening its ID
             // would load whatever the current server has under it.
             guard model.servers.currentID == serverID else { return }

@@ -1,0 +1,337 @@
+import Foundation
+
+/// One settings write or read: the oRPC procedure and its JSON body. Built by pure functions so
+/// the request shapes can be checked without a server.
+struct SettingsCall: Equatable, Sendable {
+    let procedure: String
+    let body: JSONValue?
+
+    init(_ procedure: String, _ body: JSONValue? = nil) {
+        self.procedure = procedure
+        self.body = body
+    }
+}
+
+/// One choice of a settings picker.
+struct SettingOption: Hashable {
+    let value: String
+    let label: String
+}
+
+nonisolated extension JSONValue {
+    /// RFC 7386 merge patch, as the server applies `config.updateUserPreferences` patches: objects
+    /// merge key by key, `null` removes a key, anything else replaces.
+    func mergePatched(with patch: JSONValue) -> JSONValue {
+        guard case .object(let p) = patch else { return patch }
+        var target = object ?? [:]
+        for (key, value) in p {
+            if value.isNull {
+                target.removeValue(forKey: key)
+            } else {
+                target[key] = (target[key] ?? .null).mergePatched(with: value)
+            }
+        }
+        return .object(target)
+    }
+
+    /// The value at a key path, e.g. `["appearance", "theme"]`.
+    func at(_ path: [String]) -> JSONValue? {
+        path.reduce(Optional(self)) { $0?[$1] }
+    }
+
+    /// A nested object holding `value` at `path`: the merge patch that sets one field.
+    static func nested(_ path: [String], _ value: JSONValue) -> JSONValue {
+        path.reversed().reduce(value) { .object([$1: $0]) }
+    }
+
+    /// `.string(s)` or `.null` for nil.
+    static func optional(_ s: String?) -> JSONValue { s.map(JSONValue.string) ?? .null }
+}
+
+/// The web's top-level boolean config switches; each is `config.update<Name>({enabled})`
+/// (src/common/orpc/schemas/api.ts `booleanToggleRoute`) read back as `getConfig().<field>`.
+enum ConfigToggle: String, CaseIterable, Sendable {
+    case chatTranscriptFullWidth, llmDebugLogs, keepScreenAwake, toolSearchEnabled, bashAiProxyEnabled, agentHeartbeatsEnabled
+
+    var procedure: String {
+        "config/update" + rawValue.prefix(1).uppercased() + rawValue.dropFirst()
+    }
+}
+
+/// Request builders for every Settings option, mirroring the web's calls one for one.
+enum SettingsCalls {
+    static let getConfig = SettingsCall("config/getConfig")
+
+    /// `config.updateUserPreferences` with one merge patch (src/browser/stores/AppConfigStore.ts).
+    static func preferences(_ patch: JSONValue) -> SettingsCall {
+        SettingsCall("config/updateUserPreferences", ["patches": [patch]])
+    }
+
+    static func preference(_ path: [String], _ value: JSONValue) -> SettingsCall {
+        preferences(.nested(path, value))
+    }
+
+    static func toggle(_ toggle: ConfigToggle, _ enabled: Bool) -> SettingsCall {
+        SettingsCall(toggle.procedure, ["enabled": .bool(enabled)])
+    }
+
+    static func experiment(_ id: String, _ enabled: Bool) -> SettingsCall {
+        SettingsCall("experiments/set", ["experimentId": .string(id), "enabled": .bool(enabled)])
+    }
+
+    /// Terminal badge and editor configs are written whole: a partial object over a missing
+    /// stored value fails the strict schema (TerminalEditorSection.tsx:193, :303).
+    static func terminalBadge(_ b: TerminalBadge) -> SettingsCall {
+        preference(["appearance", "terminalBadgeConfig"], [
+            "enabled": .bool(b.enabled), "template": .string(b.template), "position": .string(b.position),
+            "opacity": .number(b.opacity), "fontSize": .number(b.fontSize),
+        ])
+    }
+
+    static func editor(_ editor: String, customCommand: String?) -> SettingsCall {
+        let trimmed = customCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return preference(["appearance", "editorConfig"], [
+            "editor": .string(editor), "customCommand": .optional(trimmed?.isEmpty == false ? customCommand : nil),
+        ])
+    }
+
+    /// `config.saveConfig` with only the behavior slice of taskSettings, so a stale copy of
+    /// agentAiDefaults never overwrites the Agents page (TasksSection.tsx:234).
+    static func taskSettings(_ t: TaskSettings) -> SettingsCall {
+        SettingsCall("config/saveConfig", ["taskSettings": [
+            "maxParallelAgentTasks": .number(Double(t.maxParallelAgentTasks)),
+            "maxTaskNestingDepth": .number(Double(t.maxTaskNestingDepth)),
+            "proposePlanImplementReplacesChatHistory": .bool(t.planImplementReplaces),
+            "preserveSubagentsUntilArchive": true,
+        ]])
+    }
+
+    /// The compaction strategy is two experiment flags, written off before on so a pair is never
+    /// left both on (CompactionStrategySetting.tsx:43).
+    static func compactionStrategy(_ s: CompactionStrategy) -> [SettingsCall] {
+        var calls: [SettingsCall] = []
+        if s != .tokenBudget { calls.append(experiment(Experiment.tokenBudget, false)) }
+        if s != .continuous { calls.append(experiment(Experiment.continuousCompaction, false)) }
+        if s == .tokenBudget { calls.append(experiment(Experiment.tokenBudget, true)) }
+        if s == .continuous { calls.append(experiment(Experiment.continuousCompaction, true)) }
+        return calls
+    }
+}
+
+extension SettingsCalls {
+    static let getSSHHost = SettingsCall("server/getSshHost")
+
+    /// An empty host clears it (TerminalEditorSection.tsx:387).
+    static func setSSHHost(_ host: String) -> SettingsCall {
+        SettingsCall("server/setSshHost", ["sshHost": .optional(host.isEmpty ? nil : host)])
+    }
+}
+
+/// The agent choices of the Behavior and Agents pages (TasksSection.tsx:738, TasksSection.agents.ts).
+enum AgentChoices {
+    static func load(_ client: APIClient, discovery: JSONValue) async -> [AgentDescriptor]? {
+        guard let res = try? await client.call("agents/list", discovery) else { return nil }
+        return (res.array ?? []).compactMap(AgentDescriptor.init(json:))
+    }
+
+    /// UI-selectable agents by name; a stored agent that is not listed stays first as unavailable.
+    static func defaultAgentOptions(_ agents: [AgentDescriptor], current: String) -> [SettingOption] {
+        var options = agents.filter(\.uiSelectable)
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            .map { SettingOption(value: $0.id, label: $0.name) }
+        if !options.contains(where: { $0.value == current }) {
+            options.insert(SettingOption(value: current, label: "\(current) (unavailable)"), at: 0)
+        }
+        return options
+    }
+}
+
+/// Experiment IDs the Settings pages read (src/common/constants/experiments.ts).
+enum Experiment {
+    static let memory = "memory"
+    static let continuousCompaction = "continuous-compaction"
+    static let tokenBudget = "tokenBudget"
+    static let programmaticToolCalling = "programmatic-tool-calling"
+    static let rlm = "rlm-mode"
+    static let autoModelRouting = "auto-model-routing"
+    static let artifacts = "artifacts"
+    static let claudeDesign = "claude-design-mcp"
+    static let configurableBindURL = "configurable-bind-url"
+}
+
+enum CompactionStrategy: String, CaseIterable {
+    case summarize, continuous, tokenBudget = "token-budget"
+
+    var label: String {
+        switch self {
+        case .summarize: "Summarize"
+        case .continuous: "Continuous"
+        case .tokenBudget: "Token Budget"
+        }
+    }
+
+    /// Legacy both-on resolves to continuous; a saved Token Budget without Memory shows Summarize.
+    static func resolve(continuous: Bool, tokenBudget: Bool, memory: Bool) -> CompactionStrategy {
+        if continuous { return .continuous }
+        return tokenBudget && memory ? .tokenBudget : .summarize
+    }
+}
+
+/// `userPreferences.appearance.terminalBadgeConfig`, normalized like `normalizeTerminalBadgeConfig`.
+struct TerminalBadge: Equatable {
+    var enabled = false
+    var template = "{workspace} · {tab}"
+    var position = "top-right"
+    var opacity = 0.4
+    var fontSize = 16.0
+
+    static let positions = ["top-left", "top-right", "bottom-left", "bottom-right"]
+
+    init() {}
+
+    init(json: JSONValue?) {
+        guard let json, json.object != nil else { return }
+        if let b = json["enabled"]?.bool { enabled = b }
+        if let t = json["template"]?.string { template = t }
+        if let p = json["position"]?.string, Self.positions.contains(p) { position = p }
+        if let o = json["opacity"]?.double, o > 0, o <= 1 { opacity = o }
+        if let f = json["fontSize"]?.double, f > 0 { fontSize = f }
+    }
+}
+
+/// The behavior slice of `taskSettings`, clamped like `normalizeTaskSettings` (src/common/types/tasks.ts).
+struct TaskSettings: Equatable {
+    static let parallelRange = 1...256
+    static let depthRange = 1...5
+    var maxParallelAgentTasks = 32
+    var maxTaskNestingDepth = 5
+    var planImplementReplaces = false
+
+    init() {}
+
+    init(json: JSONValue?) {
+        if let n = json?["maxParallelAgentTasks"]?.double, n.isFinite {
+            maxParallelAgentTasks = min(max(Int(n), Self.parallelRange.lowerBound), Self.parallelRange.upperBound)
+        }
+        if let n = json?["maxTaskNestingDepth"]?.double, n.isFinite {
+            maxTaskNestingDepth = min(max(Int(n), Self.depthRange.lowerBound), Self.depthRange.upperBound)
+        }
+        planImplementReplaces = json?["proposePlanImplementReplacesChatHistory"]?.bool ?? false
+    }
+}
+
+/// The current server's `config.getConfig` snapshot plus writes that update it optimistically and
+/// then re-read it, as the web's AppConfigStore does after each `onConfigChanged`.
+@MainActor
+@Observable
+final class ServerSettingsStore {
+    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
+
+    private(set) var config: JSONValue?
+    private(set) var loadError: String?
+    /// The last failed write, shown by the page that made it.
+    var saveError: String?
+    private(set) var loadedServerID: String?
+    private let call: Call
+    private let callResult: Call
+    /// Writes run one after another so a quick toggle back cannot land before the toggle it
+    /// reverses (the web serializes its config writes the same way).
+    private var chain: Task<Void, Never>?
+
+    /// `callResult` returns a `{success: false}` body instead of throwing, for routes whose
+    /// failure carries data (an MCP test's OAuth challenge).
+    /// The server the calls go to now. A reply from an earlier server is dropped.
+    private let currentServerID: @MainActor () -> String?
+
+    init(call: @escaping Call, callResult: Call? = nil, currentServerID: @escaping @MainActor () -> String? = { nil }) {
+        self.call = call
+        self.callResult = callResult ?? call
+        self.currentServerID = currentServerID
+    }
+
+    /// A read or a write outside the config snapshot (lists, tests, sessions).
+    func perform(_ c: SettingsCall) async throws -> JSONValue {
+        try await sameServer { try await call(c.procedure, c.body) }
+    }
+
+    func performResult(_ c: SettingsCall) async throws -> JSONValue {
+        try await sameServer { try await callResult(c.procedure, c.body) }
+    }
+
+    /// A reply that lands after a server switch belongs to a page that is gone.
+    private func sameServer(_ run: () async throws -> JSONValue) async throws -> JSONValue {
+        let server = currentServerID()
+        let result = try await run()
+        guard currentServerID() == server else { throw CancellationError() }
+        return result
+    }
+
+    var preferences: JSONValue { config?["userPreferences"] ?? .object([:]) }
+
+    func preference(_ path: [String]) -> JSONValue? { preferences.at(path) }
+
+    func bool(_ toggle: ConfigToggle) -> Bool { config?[toggle.rawValue]?.bool == true }
+
+    func experiment(_ id: String) -> Bool { config?["experiments"]?[id]?.bool == true }
+
+    func load(serverID: String?) async {
+        do {
+            let c = try await call(SettingsCalls.getConfig.procedure, nil)
+            guard currentServerID() == serverID else { return }
+            config = c
+            loadError = nil
+            loadedServerID = serverID
+        } catch {
+            guard currentServerID() == serverID else { return }
+            if !APIClient.isCancellation(error) { loadError = error.localizedDescription }
+        }
+    }
+
+    /// Sends `calls` in order after `optimistic` updates the snapshot; a failure restores the
+    /// last server value and keeps the error for the page.
+    func send(_ calls: [SettingsCall], optimistic: ((inout JSONValue) -> Void)? = nil) async {
+        if var c = config, let optimistic {
+            optimistic(&c)
+            config = c
+        }
+        let previous = chain
+        let server = currentServerID()
+        let task = Task { [call] in
+            await previous?.value
+            // Writes made for a server must not reach the one picked since.
+            guard self.currentServerID() == server else { return }
+            do {
+                for c in calls {
+                    _ = try await call(c.procedure, c.body)
+                    guard self.currentServerID() == server else { return }
+                }
+                self.saveError = nil
+            } catch {
+                guard self.currentServerID() == server else { return }
+                self.saveError = error.localizedDescription
+            }
+            if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
+                self.config = fresh
+            }
+        }
+        chain = task
+        await task.value
+    }
+
+    func send(_ call: SettingsCall, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+        await send([call], optimistic: optimistic)
+    }
+
+    func setPreference(_ path: [String], _ value: JSONValue) async {
+        let patch = JSONValue.nested(path, value)
+        await send(SettingsCalls.preferences(patch)) { c in
+            c = c.mergePatched(with: ["userPreferences": patch])
+        }
+    }
+
+    func setToggle(_ toggle: ConfigToggle, _ enabled: Bool) async {
+        await send(SettingsCalls.toggle(toggle, enabled)) { c in
+            c = c.mergePatched(with: [toggle.rawValue: .bool(enabled)])
+        }
+    }
+}

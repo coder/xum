@@ -71,11 +71,26 @@ enum AppTab: Hashable { case workspaces, inbox, settings, search }
 /// App-wide state: saved servers, the live store of the current server, and navigation.
 @Observable
 final class AppModel {
-    let servers = ServerStore()
+    let servers: ServerStore
+    /// The current server's `config.getConfig`, shared by the Settings pages.
+    @ObservationIgnored private(set) lazy var serverSettings = ServerSettingsStore(call: { [weak self] procedure, body in
+        guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
+        return try await client.call(procedure, body)
+    }, callResult: { [weak self] procedure, body in
+        guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
+        return try await WorkspaceActions(client: client).callResult(procedure, body)
+    }, currentServerID: { [weak self] in self?.servers.currentID })
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 
-    var sheet: AppSheet?
+    var sheet: AppSheet? {
+        didSet {
+            // Closing or replacing a server sheet drops the screens pushed in it, however it was
+            // closed (RootView's set(nil) misses a direct assignment or an item swap).
+            if oldValue == .servers, sheet != .servers { serversPath = [] }
+            if case .signIn = oldValue, sheet != oldValue { signInSheetPath = [] }
+        }
+    }
     var tab: AppTab = .workspaces
     /// The chat on screen (set by ChatView): its alerts are not posted and its turns count as read.
     var visibleChatId: String?
@@ -97,13 +112,24 @@ final class AppModel {
     }
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
-    var defaultModel = "anthropic:claude-opus-5-5"
+    var defaultModel = AppModel.initialDefaultModel
+    static let initialDefaultModel = "anthropic:claude-opus-5-5"
     /// The current server's usable models (`ModelName.catalog`); the built-ins until it loads.
     private(set) var serverModels: [String] = []
     /// The current server's catalog and default have loaded. Until then `defaultModel` can still be
     /// the previous server's, which this one may not route.
     private(set) var modelsLoaded = false
     var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
+    /// The current server's `hiddenModels` from the last catalog load.
+    private var loadedHiddenModels: [String] = []
+    /// Settings > Models edits the shared config, so its copy is the newer one once loaded.
+    private var hiddenModels: [String] {
+        if serverSettings.loadedServerID == servers.currentID, let c = serverSettings.config { return ModelSettings.hiddenModels(c) }
+        return loadedHiddenModels
+    }
+    /// The composer's picker, as the web's: hidden models only behind "Show all models".
+    var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
+    var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
 
     /// A server with only local or custom models must not get a fixed Anthropic default: its
     /// first send would be refused. The server's own default wins, else its first usable model.
@@ -122,8 +148,13 @@ final class AppModel {
         // The server's own default is valid by its routing even when this catalog misses it.
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
         serverModels = models
+        loadedHiddenModels = ModelSettings.hiddenModels(config)
         modelsLoaded = true
-        guard !models.isEmpty else { return true }
+        // The web falls back to its built-in default too; the previous server's may not exist here.
+        guard !models.isEmpty else {
+            defaultModel = Self.initialDefaultModel
+            return true
+        }
         if let d = serverDefault, models.contains(d) {
             defaultModel = d
         } else if !models.contains(defaultModel) {
@@ -158,6 +189,13 @@ final class AppModel {
     var signInSheetPath: [ServersRoute] = [] { didSet { pathsChanged() } }
 
     func push(_ route: ServersRoute, in stack: ServersStack) {
+        // One GitHub sign-in at a time, as on the web: a code screen left in another stack would
+        // take the held flow back from this one (gitHubFlow(for:)) and leave its own spinner.
+        if route.isGitHub {
+            for path in [\AppModel.welcomePath, \AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
+                if let i = self[keyPath: path].firstIndex(where: \.isGitHub) { self[keyPath: path].removeSubrange(i...) }
+            }
+        }
         switch stack {
         case .welcome: welcomePath.append(route)
         case .servers: serversPath.append(route)
@@ -284,7 +322,7 @@ final class AppModel {
     private func probeChanged(_ id: String, before: ServerStatus?, activeChanged: Bool) {
         guard id == servers.currentID else { return }
         let now = servers.status[id]
-        if activeChanged, before != nil {
+        if activeChanged, before != nil, servers.current.map(servers.url(for:)) != list?.client.baseURL {
             connectCurrent()
         } else if now?.isConnected == true, before?.isConnected != true, before != nil {
             Task { await list?.refresh() }
@@ -295,7 +333,8 @@ final class AppModel {
         }
     }
 
-    init() {
+    init(servers: ServerStore = ServerStore()) {
+        self.servers = servers
         #if DEBUG
         UATLaunch.apply(to: servers)
         #endif
@@ -312,12 +351,18 @@ final class AppModel {
             }
         }
         LocalNotifications.shared.open = { [weak self] workspaceId, serverId in
-            guard let self else { return }
-            if let serverId, serverId != servers.currentID, servers.servers.contains(where: { $0.id == serverId }) {
-                switchServer(serverId)
-            }
-            open(workspaceId)
+            self?.openNotification(workspaceId, serverId: serverId)
         }
+    }
+
+    /// A tapped alert: its workspace, on the server that posted it.
+    func openNotification(_ workspaceId: String, serverId: String?) {
+        if let serverId, serverId != servers.currentID {
+            // A removed server's banner: its workspace ID means nothing on the current server.
+            guard servers.servers.contains(where: { $0.id == serverId }) else { return }
+            switchServer(serverId)
+        }
+        open(workspaceId)
     }
 
     var hasServers: Bool { !servers.servers.isEmpty }
@@ -330,14 +375,16 @@ final class AppModel {
 
     func connectCurrent() {
         list?.stop()
-        chatStores.values.forEach { $0.close() }
+        chatStores.forEach { close($0.value, of: $0.key) }
         chatStores = [:]
         chatOrder = []
         path = []
         selectedWorkspaceId = nil
+        // A dialog's actions go to the current list, which is about to be another one.
+        workspaceDialog = nil
         guard let c = servers.currentClient else { list = nil; return }
-        let l = WorkspaceListStore(client: c)
         let serverId = servers.currentID
+        let l = WorkspaceListStore(client: c, serverID: serverId)
         l.onAlert = { LocalNotifications.shared.post($0, serverId: serverId) }
         l.isOnScreen = { [weak self] id in UIApplication.shared.applicationState == .active && self?.visibleChatId == id }
         // An open chat whose workspace is gone would keep offering sends the server refuses.
@@ -348,6 +395,7 @@ final class AppModel {
         list = l
         l.start()
         serverModels = []
+        loadedHiddenModels = []
         modelsLoaded = false
         startLoadingModels()
     }
@@ -459,7 +507,7 @@ final class AppModel {
         let wasCurrent = id == servers.currentID
         servers.remove(id)
         if wasCurrent { connectCurrent() }
-        for path in [\AppModel.serversPath, \AppModel.signInSheetPath] {
+        for path in [\AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
             self[keyPath: path].removeAll { $0.serverID == id }
         }
         if !hasServers { closeServerFlows() }
@@ -490,14 +538,30 @@ final class AppModel {
         chatOrder.append(workspaceId)
         while chatOrder.count > Self.liveChatLimit {
             let old = chatOrder.removeFirst()
-            chatStores.removeValue(forKey: old)?.close()
+            if let s = chatStores.removeValue(forKey: old) { close(s, of: old) }
         }
         if let s = chatStores[workspaceId] { return s }
         guard let c = servers.currentClient else { return nil }
         let s = ChatStore(workspaceId: workspaceId, client: c)
         chatStores[workspaceId] = s
+        chatsServerID = servers.currentID
+        if let u = unsavedDrafts[workspaceId], u.serverID == servers.currentID {
+            unsavedDrafts[workspaceId] = nil
+            s.draft.carryOver(u.draft)
+        }
         s.start()
         return s
+    }
+
+    /// Composer text a closed store had not saved, by workspace. A failover's old address is down and a
+    /// sign-out's credential is gone, so flushing on close cannot save it; the next store for the chat does.
+    private var unsavedDrafts: [String: (draft: (text: String, overLoaded: Bool), serverID: String?)] = [:]
+    /// The server the open stores were made on (`servers.currentID` may already name the next one).
+    private var chatsServerID: String?
+
+    private func close(_ store: ChatStore, of workspaceId: String) {
+        if let u = store.draft.unsaved { unsavedDrafts[workspaceId] = (u, chatsServerID) }
+        store.close()
     }
 
     func open(_ workspaceId: String) {
@@ -512,8 +576,12 @@ final class AppModel {
     /// The source's draft is saved first because the server copies it into the fork.
     func forkAndOpen(_ sourceId: String, sourceMessageId: String? = nil) async throws {
         guard let list else { throw APIError.unauthorized }
+        let serverID = servers.currentID
         await chatStores[sourceId]?.draft.flush()
         let w = try await list.actions.fork(sourceId, sourceMessageId: sourceMessageId)
+        // The fork lives on the server it was made on (as NewChatView's create): after a switch,
+        // opening its ID would load whatever the current server has under it.
+        guard servers.currentID == serverID, self.list === list else { return }
         list.upsert(w)
         open(w.id)
     }

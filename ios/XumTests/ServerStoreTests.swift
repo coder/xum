@@ -145,6 +145,52 @@ struct ServerSaveTests {
         #expect(!reported.mayCarryCredentials)
     }
 
+    /// What a client for the server would send: its address and whether it carries the credential.
+    private func sent(_ store: ServerStore, _ id: String) throws -> (host: String?, credential: Bool) {
+        let rec = try #require(store.server(id))
+        let r = store.client(for: rec).request("projects/list", body: nil)
+        return (r.url?.host(), r.value(forHTTPHeaderField: "Authorization") != nil || r.value(forHTTPHeaderField: "Cookie") != nil)
+    }
+
+    @Test func removingTheHTTPSAddressDoesNotSendTheTokenOverUnallowedPlainHTTP() throws {
+        let store = makeStore()
+        let rec = try store.save(address: a, name: "a", version: nil, credential: .token("t"))
+        store.addReported([URL(string: "http://192.168.1.20:3000/")!], to: rec.id)
+        store.removeAddress(a.url, from: rec.id)
+        let out = try sent(store, rec.id)
+        #expect(out.host == "192.168.1.20")
+        #expect(!out.credential)
+    }
+
+    @Test func aBonjourMoveToUnallowedPlainHTTPKeepsCallsOnTheAllowedAddress() throws {
+        let store = makeStore()
+        let rec = try store.save(address: a, name: "mac", version: nil, credential: .githubSession("s"), bonjourName: "xum-mac")
+        store.noteNearby(name: "xum-mac", url: URL(string: "http://10.0.0.5:51877/")!)
+        let out = try sent(store, rec.id)
+        #expect(out.host == a.url.host())
+        #expect(out.credential)
+    }
+
+    @Test func signOutKeepsACredentialStoredWhileTheRevokeWasInFlight() async throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
+        let box = StoreBox()
+        let net = HTTPTransport { req in
+            let path = req.url?.path() ?? ""
+            let body = path.hasSuffix("listSessions") ? #"[{"id":"x","isCurrent":true}]"# : "{}"
+            // The user signs in again with a token while the revoke is on the wire.
+            if path.hasSuffix("revokeSession") { await MainActor.run { try? box.store?.setCredential(.token("new"), for: box.id) } }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = ServerStore(fileURL: file, secrets: MemorySecrets(), defaults: defaults, transport: net, routeClients: true)
+        let rec = try store.save(address: a, name: "a", version: nil, credential: .githubSession("old"))
+        box.store = store
+        box.id = rec.id
+        #expect(await store.signOut(rec.id))
+        #expect(store.credential(for: rec.id) == .token("new"))
+        #expect(store.status[rec.id]?.signInReason == nil)
+    }
+
     @Test func aBonjourMoveGoesFirst() throws {
         let store = makeStore()
         let old = ServerAddress(url: URL(string: "http://10.0.0.5:51234/")!, allowsPlainHTTP: true)
@@ -158,6 +204,21 @@ struct ServerSaveTests {
         #expect(first.allowsPlainHTTP)
         #expect(store.movedNearby[rec.id] == .init(oldPort: 51234, newPort: 51877))
     }
+}
+
+nonisolated final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+    var value: Bool {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+@MainActor
+final class StoreBox {
+    var store: ServerStore?
+    var id = ""
 }
 
 @MainActor
@@ -245,6 +306,33 @@ struct ServerProbeTests {
         #expect(plain.host() == "192.168.1.20")
         store.allowPlainHTTP(plain, for: rec.id)
         guard case .connected? = await probe(store, rec.id) else { Issue.record("not connected"); return }
+    }
+
+    @Test func aCancelledProbeLeavesTheStatusAsItWas() async throws {
+        let hang = LockedFlag()
+        let answer = xumServer("https://a.example.com/", token: "t")
+        let net = HTTPTransport { req in
+            // Waits until cancelled, as URLSession does for a request in flight.
+            if hang.value { try await Task.sleep(for: .seconds(30)) }
+            guard let (code, body) = answer(req) else { throw URLError(.cannotConnectToHost) }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = makeStore(transport: net)
+        let rec = try store.save(address: ServerAddress(url: URL(string: "https://a.example.com/")!), name: "a", version: nil, credential: .token("t"))
+        hang.value = true
+        let first = Task { await store.refresh(rec.id) }
+        while store.status[rec.id] != .checking { await Task.yield() }
+        first.cancel()
+        await first.value
+        #expect(store.status[rec.id] == nil)
+        hang.value = false
+        guard case .connected? = await probe(store, rec.id) else { Issue.record("not connected"); return }
+        hang.value = true
+        let second = Task { await store.refresh(rec.id) }
+        try await Task.sleep(for: .milliseconds(50))
+        second.cancel()
+        await second.value
+        guard case .connected? = store.status[rec.id] else { Issue.record("\(String(describing: store.status[rec.id]))"); return }
     }
 
     @Test func aCallThatLosesTheServerProbesIt() async throws {
@@ -383,5 +471,39 @@ struct LoginErrorTextTests {
     ])
     func mapsTheServersWording(message: String, status: Int, expected: ServerLoginError) {
         #expect(ServerLoginError.from(status: status, message: message) == expected)
+    }
+}
+
+struct KeychainTests {
+    @Test func savingAgainReplacesTheSecret() {
+        let id = "test-\(UUID().uuidString)"
+        defer { Keychain.delete(id: id) }
+        #expect(Keychain.save(token: "old", for: id))
+        #expect(Keychain.save(token: "new", for: id))
+        #expect(Keychain.token(for: id) == "new")
+    }
+}
+
+@MainActor
+struct AddressCheckerTests {
+    @Test func continueWaitsForTheCheckOfTheTextOnScreen() async throws {
+        let a = xumServer("https://a.example.com/", token: "ta")
+        let b = xumServer("https://b.example.com/", token: "tb")
+        let checker = AddressChecker(text: "https://a.example.com/?token=ta", transport: fakeNet { a($0) ?? b($0) })
+        for _ in 0..<100 where !checker.canContinue { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(checker.found?.tokenAccepted == true)
+        checker.text = "https://b.example.com/?token=tb"
+        // a's result is still on screen, but Continue would save a with b's token.
+        #expect(!checker.canContinue)
+        for _ in 0..<100 where !checker.canContinue { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(checker.found?.url.host() == "b.example.com")
+    }
+
+    @Test func plainHTTPConsentWithoutATokenEnablesContinue() async throws {
+        let checker = AddressChecker(text: "http://192.168.1.20:3000/", transport: fakeNet(xumServer("http://192.168.1.20:3000/", token: "t")))
+        for _ in 0..<100 where checker.found == nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!checker.canContinue)
+        checker.allowPlainHTTP = true
+        #expect(checker.canContinue)
     }
 }

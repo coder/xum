@@ -36,7 +36,12 @@ struct ArchivedWorkspacesView: View {
                 }
             }
         }
-        .task { await load() }
+        // The rows belong to the current server: after a switch, Restore would go to the new one.
+        .task(id: model.servers.currentID) {
+            items = nil
+            error = nil
+            await load()
+        }
     }
 
     private func list(_ items: [Workspace]) -> some View {
@@ -96,6 +101,7 @@ struct ArchivedWorkspacesView: View {
         guard let list = model.list else { return }
         do {
             let all = try await list.actions.listArchived()
+            guard list === model.list else { return }
             items = all.sorted { Workspace.ms($0.archivedAt) > Workspace.ms($1.archivedAt) }
             error = nil
         } catch {

@@ -45,7 +45,7 @@ final class ComposerDraft {
     /// Sends whose last answer was unknown or a failed lookup: still being resolved.
     var unresolvedCount: Int { pendingSends.filter { isUnresolved($0.sendId) }.count }
     /// A send the backend did not accept, with its reason (its text is back in the composer).
-    var onNotAccepted: ((String) -> Void)?
+    var onNotAccepted: ((_ reason: String, _ sendId: String) -> Void)?
 
     static let retryLimit = 5
     static let writeDelay: Duration = .milliseconds(400)
@@ -79,6 +79,11 @@ final class ComposerDraft {
     /// user edited it some other way.
     private var sendMark: (last: String, intact: Bool, edited: Bool)?
     private var resending: [String: String] = [:]
+    /// First sends whose request may not have reached their receiver yet (send id: receiver).
+    private var unconfirmed: [String: String] = [:]
+    /// A send between its tap and its request: Stop waits for it to reach `unconfirmed`.
+    private var startingSend = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastStatus: [String: String] = [:]
     /// Answers for sends whose reply just came back, kept until their sender reads them (the
     /// draft view drops a resolved entry, and with it its `lastStatus`).
@@ -108,6 +113,12 @@ final class ComposerDraft {
     }
 
     private var dirty: Bool { edit != savedEdit }
+    /// The text the backend does not have yet (cleared text included), and whether it was typed
+    /// over a loaded draft; a closing store hands it to the next one.
+    var unsaved: (text: String, overLoaded: Bool)? { dirty ? (text, loaded) : nil }
+    /// A handed-over edit made over a loaded draft: on load it replaces the stored text, as the
+    /// web's long-lived DraftStore writes its unsaved edit over the server's.
+    private var carriedOverLoaded = false
     private var attachmentsDirty: Bool { attachEdit != savedAttachEdit }
 
     // MARK: - Lifecycle
@@ -186,7 +197,9 @@ final class ComposerDraft {
             text = remote
         } else if first {
             // Text set before the draft loaded goes after the stored draft, once.
-            text = Self.holdsBlocks(remote, text) ? remote : Self.holdsBlocks(text, remote) ? text : Self.join(remote, text)
+            if !carriedOverLoaded {
+                text = Self.holdsBlocks(remote, text) ? remote : Self.holdsBlocks(text, remote) ? text : Self.join(remote, text)
+            }
             scheduleWrite()
         }
         if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
@@ -273,6 +286,14 @@ final class ComposerDraft {
         text = new
         edit += 1
         if loaded { scheduleWrite() }
+    }
+
+    /// The unsaved edit of a closed store for this workspace (`unsaved`), set before this draft loads.
+    func carryOver(_ carried: (text: String, overLoaded: Bool)) {
+        guard !loaded, carried.overLoaded else { return setText(carried.text) }
+        carriedOverLoaded = true
+        text = carried.text
+        edit += 1
     }
 
     /// Puts returned text in front of what the composer holds (the web's `restore` mode: a newer
@@ -465,11 +486,19 @@ final class ComposerDraft {
     /// Returns once the draft holds the send (the composer is usable again at once); throws only
     /// when nothing was taken. Whether the backend accepted it arrives later through the draft, and
     /// `onNotAccepted` says why it did not.
-    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue]) async throws {
+    @discardableResult
+    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue]) async throws -> String? {
         // The receiver lookup comes before the text leaves the composer, so a second tap while it
         // runs would send the same text again under another id.
-        guard !lookingUpReceiver else { return }
+        guard !lookingUpReceiver else { return nil }
         lookingUpReceiver = true
+        startingSend = true
+        defer {
+            startingSend = false
+            let w = startWaiters
+            startWaiters = []
+            w.forEach { $0.resume() }
+        }
         sendMark = (text, text == sentText, false)
         retriesStopped = false
         retryAttempt = 0
@@ -540,7 +569,9 @@ final class ComposerDraft {
             scheduleWrite()
             throw error
         }
+        unconfirmed[sendId] = receiver
         Task { [weak self] in await self?.issue(pending) }
+        return sendId
     }
 
     private func issue(_ send: PendingSend) async {
@@ -551,11 +582,12 @@ final class ComposerDraft {
             reply = error.localizedDescription
         }
         issuing.remove(send.sendId)
+        unconfirmed.removeValue(forKey: send.sendId)
         settling[send.sendId] = .some(nil)
         await resolve()
         let status = settling.removeValue(forKey: send.sendId) ?? nil
         if status == "not-accepted", !discardedIds.contains(send.sendId) {
-            onNotAccepted?(reply ?? "The server did not take the message.")
+            onNotAccepted?(reply ?? "The server did not take the message.", send.sendId)
         }
     }
 
@@ -606,6 +638,7 @@ final class ComposerDraft {
 
     /// A chat event that can change a send's status. A user row triggers only for a send pending here.
     func onSendEvent(rowSendIds: [String]? = nil) {
+        for id in rowSendIds ?? [] { unconfirmed.removeValue(forKey: id) }
         guard !pendingSends.isEmpty || !undone.isEmpty else { return }
         if let rowSendIds, !pendingSends.contains(where: { rowSendIds.contains($0.sendId) }) { return }
         triggerResolution()
@@ -613,7 +646,10 @@ final class ComposerDraft {
 
     /// The queue holds these ids, so their requests arrived: a lookup can no longer get ahead of them.
     func onQueuedSends(_ ids: [String]) {
-        for id in ids { issuing.remove(id) }
+        for id in ids {
+            issuing.remove(id)
+            unconfirmed.removeValue(forKey: id)
+        }
         onSendEvent()
     }
 
@@ -701,14 +737,16 @@ final class ComposerDraft {
         if !retriesStopped { await resolve() }
     }
 
-    /// Stop: no automatic re-send or lookup until the next load, reconnect or send. A re-send
-    /// already on its way is looked up at its receiver before the interrupt goes out: one that has
-    /// not arrived is refused for good, one that has is where the interrupt reaches it.
+    /// Stop: no automatic re-send or lookup until the next load, reconnect or send. A send or
+    /// re-send already on its way is looked up at its receiver before the interrupt goes out: one
+    /// that has not arrived is refused for good, one that has is where the interrupt reaches it.
+    /// A send still before its request is waited for first, so the interrupt cannot overtake it.
     func abortRetries() async {
         retriesStopped = true
         retryTask?.cancel()
         retryTask = nil
-        for (id, receiver) in resending {
+        if startingSend { await withCheckedContinuation { startWaiters.append($0) } }
+        for (id, receiver) in resending.merging(unconfirmed, uniquingKeysWith: { a, _ in a }) {
             _ = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": [.string(id)], "receiverId": .string(receiver)])
         }
     }

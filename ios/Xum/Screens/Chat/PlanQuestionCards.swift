@@ -236,9 +236,12 @@ struct QuestionCard: View {
     let question: PendingQuestion
     /// Full-height side panel on the Duo inner display.
     var panel = false
+    /// The store's copy, so the choices survive the card moving between panel and dock.
+    @Binding var form: QuestionForm
+    /// Its answer is on its way.
+    var busy = false
     var onSubmit: (QuestionAnswers) -> Void = { _ in }
 
-    @State private var form = QuestionForm()
     @State private var windowHeight: CGFloat = 0
     @State private var bodyHeight: CGFloat = 0
     @State private var chromeHeight: CGFloat = 0
@@ -410,6 +413,7 @@ struct QuestionCard: View {
                 .buttonStyle(CardChipStyle(kind: .primary))
                 .disabled(!form.canAdvance(index))
         }
+        .disabled(busy)
     }
 
     private func advance(skipping: Bool) {
@@ -647,10 +651,10 @@ struct TodoPill: View {
 /// choice and wording as the desktop SandboxApprovalCard.
 struct SandboxApprovalCard: View {
     let approval: SandboxApproval
+    /// The store holds one answer per block (a second could send the opposite choice); a failed
+    /// one lets the user choose again.
+    var busy = false
     var onAnswer: (Bool) async throws -> Void
-    /// One answer per block: a second tap while the first is in flight could send the opposite
-    /// choice. A failed answer lets the user choose again.
-    @State private var answering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -683,17 +687,13 @@ struct SandboxApprovalCard: View {
                 }
                 .primaryActionStyle(controlSize: .large)
             }
-            .disabled(answering)
+            .disabled(busy)
         }
         .padding(.init(top: 16, leading: 16, bottom: 14, trailing: 16))
         .glassRect(28)
     }
 
     private func answer(_ approved: Bool) {
-        guard !answering else { return }
-        answering = true
-        Task {
-            do { try await onAnswer(approved) } catch { answering = false }
-        }
+        Task { try? await onAnswer(approved) }
     }
 }

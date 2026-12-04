@@ -210,7 +210,7 @@ struct ComposerDraftTests {
         server.sendReply = .failure(APIError.transport("The network connection was lost."))
         let d = draft(server)
         var failures: [String] = []
-        d.onNotAccepted = { failures.append($0) }
+        d.onNotAccepted = { reason, _ in failures.append(reason) }
         try await d.send(text: "hi", options: [:])
         await settle()
         let id = try #require(server.pendingSends.first?["sendId"]?.string)
@@ -226,7 +226,7 @@ struct ComposerDraftTests {
         server.sendReply = .failure(APIError.rejected("Model not available"))
         let d = draft(server)
         var failures: [String] = []
-        d.onNotAccepted = { failures.append($0) }
+        d.onNotAccepted = { reason, _ in failures.append(reason) }
         try await d.send(text: "hi", options: [:])
         await settle()
         server.statuses[try #require(server.pendingSends.first?["sendId"]?.string)] = "not-accepted"
