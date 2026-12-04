@@ -20,4 +20,35 @@ struct AppModelProbeTests {
         #expect(servers.status[rec.id]?.isConnected == true)
         #expect(model.path == ["w1"])
     }
+
+    private func twoServers() throws -> (AppModel, x: String, y: String) {
+        let servers = store(fakeNet { _ in nil })
+        let y = try servers.save(address: ServerAddress(url: URL(string: "https://y.example.com/")!), name: "y", version: nil, credential: nil)
+        let x = try servers.save(address: ServerAddress(url: URL(string: "https://x.example.com/")!), name: "x", version: nil, credential: nil)
+        return (AppModel(servers: servers), x.id, y.id)
+    }
+
+    @Test func forgettingTheServerClosesItsGitHubCodeScreen() throws {
+        let (model, x, _) = try twoServers()
+        let target = try #require(model.signInTarget(x))
+        model.push(.github(target), in: .signIn)
+        _ = model.gitHubFlow(for: target.url)
+        model.removeServer(x)
+        #expect(!model.signInPath.contains { $0.isGitHub })
+        #expect(model.gitHubSignIn == nil)
+    }
+
+    @Test func aSecondGitHubCodeScreenReplacesTheFirst() throws {
+        let (model, x, y) = try twoServers()
+        let tx = try #require(model.signInTarget(x))
+        let ty = try #require(model.signInTarget(y))
+        model.push(.github(tx), in: .signIn)
+        _ = model.gitHubFlow(for: tx.url)
+        model.push(.github(ty), in: .servers)
+        // Only the sheet's code screen is left to ask for a flow, so nothing takes it back.
+        #expect(!model.signInPath.contains { $0.isGitHub })
+        _ = model.gitHubFlow(for: ty.url)
+        model.serversPath = []
+        #expect(model.gitHubSignIn == nil)
+    }
 }

@@ -158,6 +158,13 @@ final class AppModel {
     var signInSheetPath: [ServersRoute] = [] { didSet { pathsChanged() } }
 
     func push(_ route: ServersRoute, in stack: ServersStack) {
+        // One GitHub sign-in at a time, as on the web: a code screen left in another stack would
+        // take the held flow back from this one (gitHubFlow(for:)) and leave its own spinner.
+        if route.isGitHub {
+            for path in [\AppModel.welcomePath, \AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
+                if let i = self[keyPath: path].firstIndex(where: \.isGitHub) { self[keyPath: path].removeSubrange(i...) }
+            }
+        }
         switch stack {
         case .welcome: welcomePath.append(route)
         case .servers: serversPath.append(route)
@@ -460,7 +467,7 @@ final class AppModel {
         let wasCurrent = id == servers.currentID
         servers.remove(id)
         if wasCurrent { connectCurrent() }
-        for path in [\AppModel.serversPath, \AppModel.signInSheetPath] {
+        for path in [\AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
             self[keyPath: path].removeAll { $0.serverID == id }
         }
         if !hasServers { closeServerFlows() }
