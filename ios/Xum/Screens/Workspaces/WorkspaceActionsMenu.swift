@@ -107,40 +107,47 @@ extension AppModel {
 
     /// useArchiveWorkspaceConfirmation.requestArchive: preflight, then archive at once or ask first.
     func requestArchive(_ w: Workspace) async {
-        guard let list, !list.archiving.contains(w.id) else { return }
+        guard let list else { return }
         let streaming = list.activity[w.id]?.streaming == true
         do {
-            let preflight = try await list.actions.preflightArchive(w.id)
+            guard let preflight = try await list.preflightArchive(w.id) else { return }
             if case .lossy(let data) = preflight {
-                workspaceDialog = .archive(w, lossy: data, streaming: streaming)
+                show(.archive(w, lossy: data, streaming: streaming), for: list)
             } else if streaming {
-                workspaceDialog = .archive(w, lossy: nil, streaming: true)
+                show(.archive(w, lossy: nil, streaming: true), for: list)
             } else {
-                await performArchive(w)
+                await performArchive(w, on: list)
             }
         } catch {
-            workspaceDialog = .notice(title: "Couldn't archive", message: error.localizedDescription)
+            show(.notice(title: "Couldn't archive", message: error.localizedDescription), for: list)
         }
+    }
+
+    /// A dialog about `list`'s workspace, unless another server became current while it was
+    /// waiting: its actions would go to that server.
+    private func show(_ dialog: WorkspaceDialog, for list: WorkspaceListStore) {
+        if list === self.list { workspaceDialog = dialog }
     }
 
     /// performArchive: archive with the acknowledged paths; a new set of untracked files reopens
     /// the confirmation.
-    func performArchive(_ w: Workspace, acknowledging confirmation: JSONValue? = nil) async {
-        guard let list else { return }
+    /// `list`: the workspace's server, when the request started before a server switch.
+    func performArchive(_ w: Workspace, acknowledging confirmation: JSONValue? = nil, on list: WorkspaceListStore? = nil) async {
+        guard let list = list ?? self.list else { return }
         list.archiving.insert(w.id)
         defer { list.archiving.remove(w.id) }
         do {
             switch try await list.actions.archive(w.id, acknowledging: confirmation) {
             case .needsConfirmation(let data):
-                workspaceDialog = .archive(w, lossy: data, streaming: confirmation == nil && list.activity[w.id]?.streaming == true)
+                show(.archive(w, lossy: data, streaming: confirmation == nil && list.activity[w.id]?.streaming == true), for: list)
             case .archived:
                 await list.refresh()
             }
         } catch {
             if case .lossy(let data)? = try? await list.actions.preflightArchive(w.id), data != confirmation {
-                workspaceDialog = .archive(w, lossy: data, streaming: list.activity[w.id]?.streaming == true)
+                show(.archive(w, lossy: data, streaming: list.activity[w.id]?.streaming == true), for: list)
             } else {
-                workspaceDialog = .notice(title: "Couldn't archive", message: error.localizedDescription)
+                show(.notice(title: "Couldn't archive", message: error.localizedDescription), for: list)
             }
         }
     }
@@ -152,17 +159,17 @@ extension AppModel {
         do {
             let r = try await list.actions.remove(w.id, options)
             if r.success {
-                if !r.warnings.isEmpty { workspaceDialog = .notice(title: "Deleted with leftovers", message: r.warnings.joined(separator: "\n")) }
+                if !r.warnings.isEmpty { show(.notice(title: "Deleted with leftovers", message: r.warnings.joined(separator: "\n")), for: list) }
                 await list.refresh()
             } else if options.acknowledgedUnknownProcessRecords == nil, !r.unknownProcesses.isEmpty {
-                workspaceDialog = .unknownProcesses(w, options, r.unknownProcesses, forced: options.force)
+                show(.unknownProcesses(w, options, r.unknownProcesses, forced: options.force), for: list)
             } else if !options.force {
-                workspaceDialog = .forceDelete(w, r)
+                show(.forceDelete(w, r), for: list)
             } else {
-                workspaceDialog = .notice(title: "Couldn't delete", message: r.error ?? "Failed to remove workspace")
+                show(.notice(title: "Couldn't delete", message: r.error ?? "Failed to remove workspace"), for: list)
             }
         } catch {
-            workspaceDialog = .notice(title: "Couldn't delete", message: error.localizedDescription)
+            show(.notice(title: "Couldn't delete", message: error.localizedDescription), for: list)
         }
     }
 
