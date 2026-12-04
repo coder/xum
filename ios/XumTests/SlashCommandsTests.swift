@@ -33,7 +33,8 @@ struct SlashCommandsTests {
         #expect(!all.contains("skill:compact"))
         #expect(!all.contains("skill:hidden"))
         // A plugin command loses to a skill of the same name.
-        #expect(all.suffix(3) == ["skill:code-review", "skill:pstack:tdd", "plugin-command:deploy"])
+        let beforeAliases = all.filter { !$0.hasPrefix("model-oneshot:") }
+        #expect(beforeAliases.suffix(3) == ["skill:code-review", "skill:pstack:tdd", "plugin-command:deploy"])
     }
 
     @Test func matchingIsByNameOrSegmentPrefix() {

@@ -149,7 +149,13 @@ nonisolated enum SlashCommands {
             (c.name, SlashSuggestion(id: "plugin-command:\(c.name)", display: "/\(c.name)",
                                      description: "\(c.description ?? "Plugin command") (plugin:\(c.pluginName))", replacement: c.expansion))
         }
-        let candidates = commands + skillRows + pluginRows
+        // suggestions.ts buildModelAliasCandidates, in MODEL_ABBREVIATIONS order (sorted).
+        let aliasRows = ModelIdentity.aliases.keys.sorted().map { alias in
+            (alias, SlashSuggestion(id: "model-oneshot:\(alias)", display: "/\(alias)",
+                                    description: "Send with \(ModelName.display(ModelIdentity.aliases[alias])) (one message, +level for thinking)",
+                                    replacement: "/\(alias) "))
+        }
+        let candidates = commands + skillRows + pluginRows + aliasRows
         let byName = candidates.filter { matches($0.0, partial) }
         let byDescription = candidates.filter { !matches($0.0, partial) && matchesWords($0.1.description, partial) }
         return (byName + byDescription).map(\.1)
@@ -164,7 +170,58 @@ nonisolated enum SlashCommands {
         case unavailable(String)
         /// The web's toast text for a command it refuses.
         case invalid(String)
+        /// `/<alias>[+level] message`: this message only, with that model and/or thinking level.
+        case modelOneShot(OneShot)
     }
+
+    struct OneShot: Equatable, Sendable {
+        /// The alias's model, nil for a thinking-only `/+level`.
+        var model: String?
+        var thinking: ThinkingInput?
+        var message: String
+    }
+
+    /// thinking.ts ParsedThinkingInput: a named level, or an index into the model's ladder.
+    enum ThinkingInput: Equatable, Sendable {
+        case level(ThinkingLevel)
+        case index(Int)
+
+        /// policy.ts resolveThinkingInput: a named level passes through, an index picks from the
+        /// model's allowed levels (lowest first) and clamps at their ends.
+        @MainActor func resolve(for model: String) -> ThinkingLevel {
+            switch self {
+            case .level(let level): return level
+            case .index(let i):
+                let ladder = ThinkingPolicy.allowedLevels(for: model)
+                return ladder[max(0, min(i, ladder.count - 1))]
+            }
+        }
+
+        /// thinking.ts parseThinkingInput (DISPLAY_LABEL_TO_LEVEL, then 0...MAX_THINKING_INDEX).
+        static func parse(_ value: String) -> ThinkingInput? {
+            let v = value.trimmingCharacters(in: .whitespaces).lowercased()
+            let named: [String: ThinkingLevel] = ["off": .off, "low": .low, "med": .medium, "medium": .medium,
+                                                  "high": .high, "xhigh": .xhigh, "max": .max]
+            if let level = named[v] { return .level(level) }
+            if let n = Int(v), String(n) == v, (0...9).contains(n) { return .index(n) }
+            return nil
+        }
+    }
+
+    /// parser.ts parseOneshotCommandKey: `alias`, `alias+level` or `+level`.
+    private static func oneShotKey(_ key: String) -> (model: String?, thinking: ThinkingInput?)? {
+        guard let plus = key.firstIndex(of: "+") else {
+            return ModelIdentity.aliases[key].map { ($0, nil) }
+        }
+        let modelPart = String(key[..<plus])
+        guard let thinking = ThinkingInput.parse(String(key[key.index(after: plus)...])) else { return nil }
+        if modelPart.isEmpty { return (nil, thinking) }
+        guard let model = ModelIdentity.aliases[modelPart] else { return nil }
+        return (model, thinking)
+    }
+
+    /// The web's model-help toast for an alias sent without a message.
+    static let modelHelp = "Select AI model for this session or send a one-shot message"
 
     /// What a typed send of `text` is, or nil for a plain message (the web's parseCommand and
     /// resolveSkillInvocation).
@@ -187,6 +244,11 @@ nonisolated enum SlashCommands {
             return .unavailable("/\(key) is not available in the iOS app.")
         default:
             break
+        }
+        // After the built-ins and before skills, as the web's parseCommand runs before skill lookup.
+        if let o = oneShotKey(key) {
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .invalid(modelHelp) }
+            return .modelOneShot(OneShot(model: o.model, thinking: o.thinking, message: raw))
         }
         let after = String(text.drop(while: \.isWhitespace).dropFirst(key.count + 1))
         if after.isEmpty || after.first?.isWhitespace == true,

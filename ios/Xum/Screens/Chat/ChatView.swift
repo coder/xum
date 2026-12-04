@@ -928,6 +928,13 @@ struct ChatView: View {
                 try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
                                       thinking: effectiveThinking, dispatch: dispatch)
             }
+        case .modelOneShot(let oneShot)?:
+            // A send modifier, not a command: the store swaps in the one-shot model and level for
+            // this message and leaves the composer's choices as they are.
+            Task {
+                try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent,
+                                      thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot)
+            }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
         }
