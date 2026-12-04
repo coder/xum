@@ -54,6 +54,9 @@ struct APIClient: Sendable {
     /// Runs when a call or stream loses the server, so the app can check whether it went Offline
     /// instead of waiting for the next scheduled probe.
     var onTransportFailure: (@MainActor @Sendable () -> Void)?
+    /// The saved provider options (ModelSettings.sendProviderOptions) for every send and resume,
+    /// as the web's send options carry them; `nil` until the server's config is loaded.
+    var providerOptions: (@MainActor @Sendable () -> JSONValue?)?
 
     init(baseURL: URL, credential: ServerCredential?, transport: HTTPTransport? = nil, onUnauthorized: (@MainActor @Sendable () -> Void)? = nil) {
         self.baseURL = baseURL
@@ -139,6 +142,17 @@ struct APIClient: Sendable {
         return r
     }
 
+    private static let sendProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+
+    /// A send or resume body with `options.providerOptions`, unless its caller set its own.
+    static func withProviderOptions(_ procedure: String, _ body: JSONValue?, _ providerOptions: JSONValue?) -> JSONValue? {
+        guard sendProcedures.contains(procedure), let providerOptions, var b = body?.object, var options = b["options"]?.object,
+              options["providerOptions"] == nil else { return body }
+        options["providerOptions"] = providerOptions
+        b["options"] = .object(options)
+        return .object(b)
+    }
+
     /// Unary call. Pass `nil` for void-input procedures (they reject `{}`).
     @discardableResult
     func call(_ procedure: String, _ body: JSONValue? = nil) async throws -> JSONValue {
@@ -147,6 +161,8 @@ struct APIClient: Sendable {
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
             let send = transport?.send ?? { try await session.data(for: $0) }
+            let saved = Self.sendProcedures.contains(procedure) ? await providerOptions?() : nil
+            let body = Self.withProviderOptions(procedure, body, saved)
             (data, response) = try await send(request(procedure, body: body))
         } catch {
             if !Self.isCancellation(error) { onTransportFailure?() }

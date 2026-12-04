@@ -363,6 +363,10 @@ final class AppModel {
         UATLaunch.apply(to: servers)
         #endif
         connectCurrent()
+        servers.providerOptions = { [weak self] id in
+            guard let self, id == servers.currentID, let prefs = serverConfig?["userPreferences"] else { return nil }
+            return ModelSettings.sendProviderOptions(prefs)
+        }
         servers.onProbe = { [weak self] id, before, activeChanged in
             self?.probeChanged(id, before: before, activeChanged: activeChanged)
         }

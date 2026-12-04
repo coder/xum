@@ -303,6 +303,23 @@ enum ModelSettings {
         return o.models.contains(fullId) || (supports1MContext(fullId, providers) && o.global)
     }
 
+    /// The `providerOptions` the web adds to every send and resume (sendOptions.ts
+    /// getProviderOptions): the server reads the 1M switch from the request, not from preferences.
+    static func sendProviderOptions(_ preferences: JSONValue) -> JSONValue? {
+        let saved = preferences.at(["ai", "providerOptions"])
+        var out: [String: JSONValue] = [:]
+        if var anthropic = saved?["anthropic"]?.object {
+            let o = anthropicOptions(preferences)
+            if anthropic["use1MContext"]?.bool == true, !o.global {
+                anthropic["use1MContext"] = false
+                anthropic["use1MContextModels"] = .array(o.models.map { .string($0) })
+            }
+            out["anthropic"] = .object(anthropic)
+        }
+        if let google = saved?["google"], !google.isNull { out["google"] = google }
+        return out.isEmpty ? nil : .object(out)
+    }
+
     /// toggle1MContext's preference patch: the explicit list replaces the legacy global switch.
     static func toggling1MContext(_ preferences: JSONValue, _ fullId: String, _ providers: JSONValue?) -> JSONValue {
         let models = anthropicOptions(preferences).models
