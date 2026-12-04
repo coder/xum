@@ -17,7 +17,11 @@ TEAM_ID="$(security find-certificate -c "Apple Development" -p 2>/dev/null | ope
 BUNDLE_ID="dev.${TEAM_ID}.xum.uat"
 DEST="platform=iOS Simulator,id=$SIM"
 CTRL_PID="" B_PID=""
+# CoreSimulator cannot read the hardware-keyboard setting back, so the run restores
+# UAT_HW_KEYBOARD_AFTER (default 1, Simulator's own default) when it ends.
+KBD="$OUT/uat-simkbd" KBD_SET=0
 cleanup() {
+  [ "$KBD_SET" = 1 ] && { "$KBD" "$SIM" "${UAT_HW_KEYBOARD_AFTER:-1}" || echo "could not restore the hardware keyboard on $SIM" >&2; }
   curl -s -m 5 "http://127.0.0.1:$PC/quit" >/dev/null 2>&1 || true
   [ -n "$CTRL_PID" ] && { kill "$CTRL_PID" 2>/dev/null; wait "$CTRL_PID" 2>/dev/null; } || true
   [ -n "$B_PID" ] && { kill "$B_PID" 2>/dev/null; wait "$B_PID" 2>/dev/null; } || true
@@ -56,6 +60,12 @@ xcodebuild build-for-testing -project "$ROOT/ios/Xum.xcodeproj" -scheme XumUAT -
   -derivedDataPath "$DERIVED" "${IDS[@]}" >"$OUT/build.log" 2>&1 || { grep -E "error:" "$OUT/build.log" | head; exit 1; }
 echo "built"
 if [ -n "$REAL_PID" ]; then wait "$REAL_PID" || true; echo "seed B: $(cat "$OUT/seed-b.json" 2>/dev/null)"; fi
+# With the hardware keyboard on, iOS shows no software keyboard and keyboard tests see no change.
+clang -fobjc-arc -framework Foundation "$HERE/uat-simkbd.m" -o "$KBD"
+xcrun simctl boot "$SIM" 2>/dev/null || true
+xcrun simctl bootstatus "$SIM" >/dev/null 2>&1 || true
+KBD_SET=1
+"$KBD" "$SIM" 0
 FILTER=(); for o in "${ONLY[@]+"${ONLY[@]}"}"; do FILTER+=("-only-testing:XumUITests/$o"); done
 rm -rf "$OUT/UAT.xcresult"
 set +e
