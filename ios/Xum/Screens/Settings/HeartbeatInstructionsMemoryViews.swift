@@ -57,11 +57,16 @@ struct InstructionsSettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .surfaceListRow()
+                    // The save's completion clears the draft of the project it saved.
+                    .disabled(saving)
                 }
                 Section {
+                    // InstructionsSection.tsx disables the editor while saving: an edit typed
+                    // then would be dropped when the saved text replaces the draft.
                     TextEditor(text: Binding(get: { draft ?? saved }, set: { draft = $0 }))
                         .font(.system(.body, design: .monospaced))
                         .frame(minHeight: 220)
+                        .disabled(saving)
                         .surfaceListRow()
                 } header: {
                     SettingsHeader("Custom instructions")
