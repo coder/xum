@@ -242,10 +242,15 @@ final class ServerSettingsStore {
     /// The server the calls go to now. A reply from an earlier server is dropped.
     private let currentServerID: @MainActor () -> String?
 
-    init(call: @escaping Call, callResult: Call? = nil, currentServerID: @escaping @MainActor () -> String? = { nil }) {
+    /// A Settings page re-read `providers.getConfig` from the current server.
+    let onProvidersLoaded: @MainActor (JSONValue) -> Void
+
+    init(call: @escaping Call, callResult: Call? = nil, currentServerID: @escaping @MainActor () -> String? = { nil },
+         onProvidersLoaded: @escaping @MainActor (JSONValue) -> Void = { _ in }) {
         self.call = call
         self.callResult = callResult ?? call
         self.currentServerID = currentServerID
+        self.onProvidersLoaded = onProvidersLoaded
     }
 
     /// A read or a write outside the config snapshot (lists, tests, sessions).

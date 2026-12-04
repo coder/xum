@@ -9,7 +9,11 @@ final class ProvidersModel {
     var actionError: String?
 
     func load(_ s: ServerSettingsStore) async {
-        do { providers = try await s.perform(ProviderCalls.getConfig) } catch {
+        do {
+            let p = try await s.perform(ProviderCalls.getConfig)
+            providers = p
+            s.onProvidersLoaded(p)
+        } catch {
             if !APIClient.isCancellation(error) { actionError = error.localizedDescription }
         }
     }
