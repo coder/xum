@@ -523,6 +523,7 @@ final class ChatStore {
                 return
             }
             caughtUp = true
+            catchUps += 1
             heldTranscript = nil
             heldAnsweredQuestionIds = []
             // A cut-short turn that is not running any more: its open calls will not finish.
@@ -1091,6 +1092,26 @@ final class ChatStore {
 
     /// Files picked or pasted while they are being read, scaled or staged (Send waits for them).
     private(set) var processingAttachments = 0
+
+    // MARK: - Deferred send
+
+    /// A Send made while reconnecting (ChatView sends it once the replay is back). Kept here, so
+    /// leaving the chat does not forget it.
+    var deferredSend: QueuedMessage.DispatchMode?
+    /// Replays that caught up: a count, so a view sees one that began and caught up between two
+    /// of its updates, when `caughtUp` looks unchanged.
+    private(set) var catchUps = 0
+
+    /// The deferred Send to make now: it waits for files still being read, and an emptied
+    /// composer cancels it.
+    func deferredSendToMake() -> QueuedMessage.DispatchMode? {
+        guard let mode = deferredSend else { return nil }
+        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.visibleAttachments.isEmpty {
+            deferredSend = nil
+            return nil
+        }
+        return processingAttachments == 0 ? mode : nil
+    }
 
     /// A pick counts from the tap, before its files are read, so Send waits for photos that are
     /// still loading.
