@@ -92,6 +92,25 @@ struct ModelSettingsTests {
         #expect(ModelSettings.toggling1MContext(.object([:]), sonnet, nil) == ["use1MContext": false, "use1MContextModels": [.string(sonnet)]])
     }
 
+    /// The Settings 1M switch reaches the server only through each send's options (sendOptions.ts).
+    @Test func sendsCarryTheSavedProviderOptions() {
+        #expect(ModelSettings.sendProviderOptions(.object([:])) == nil)
+        let legacy: JSONValue = ["ai": ["providerOptions": ["anthropic": ["use1MContext": true], "google": ["x": 1]]]]
+        // No built-in takes the beta today, so the legacy switch goes out as saved (migrateGlobalToPerModel).
+        #expect(ModelSettings.sendProviderOptions(legacy) == legacy["ai"]?["providerOptions"])
+
+        let opts: JSONValue = ["anthropic": ["use1MContextModels": ["anthropic:claude-sonnet-4-5"]]]
+        let body: JSONValue = ["workspaceId": "w", "message": "hi", "options": ["model": "m"]]
+        let sent = APIClient.withProviderOptions("workspace/sendMessage", body, opts)
+        #expect(sent?["options"]?["providerOptions"] == opts)
+        #expect(sent?["options"]?["model"] == "m")
+        #expect(APIClient.withProviderOptions("workspace/resumeStream", body, opts)?["options"]?["providerOptions"] == opts)
+        #expect(APIClient.withProviderOptions("workspace/list", body, opts) == body)
+        #expect(APIClient.withProviderOptions("workspace/sendMessage", body, nil) == body)
+        let own: JSONValue = ["options": ["providerOptions": ["google": [:]]]]
+        #expect(APIClient.withProviderOptions("workspace/sendMessage", own, opts) == own)
+    }
+
     @Test func suggestionsDropAddedBuiltInAndAlreadyDiscoveredRows() {
         let catalog = [
             ModelSettings.CatalogEntry(id: "ollama:mistral", provider: "ollama", providerModelId: "mistral", contextWindowTokens: nil, builtIn: false),

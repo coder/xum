@@ -90,14 +90,51 @@ struct IsolationChoice: Hashable {
         return phoneRuntime == nil ? Self.notOnPhone : nil
     }
 
-    /// The project's `defaultIsolation` when the phone can create it, else Local with Worktree.
-    static func projectDefault(_ config: JSONValue?, availability: JSONValue? = nil) -> IsolationChoice {
-        let d = config?["defaultIsolation"]
-        if let p = d?["project"]?.string.flatMap(RunOn.init(rawValue:)),
-           let w = d?["workspace"]?.string.flatMap(Isolation.init(rawValue:)) {
-            let c = IsolationChoice(runOn: p, isolation: w)
-            if c.disabledReason(availability: availability) == nil { return c }
+    /// creationDraftProject.ts projectDefaultIsolation: the project's Settings → Runtimes override
+    /// (any override field set), else the global `defaultIsolation`, resolved against the
+    /// isolations those Settings enable.
+    static func settingsDefault(project: JSONValue?, global: JSONValue?) -> IsolationChoice {
+        let overrides = project?["runtimeOverridesEnabled"]?.bool == true || project?["runtimeEnablement"]?.object != nil
+            || project?["defaultIsolation"] != nil
+        let configured = (overrides ? parse(project?["defaultIsolation"]) : nil) ?? parse(global?["defaultIsolation"]) ?? .default
+        let enablement = overrides ? project?["runtimeEnablement"] : global?["runtimeEnablement"]
+        return configured.resolvedEnabled(enablement) ?? configured.nearestSupported
+    }
+
+    private static func parse(_ v: JSONValue?) -> IsolationChoice? {
+        guard let p = v?["project"]?.string.flatMap(RunOn.init(rawValue:)),
+              let w = v?["workspace"]?.string.flatMap(Isolation.init(rawValue:)) else { return nil }
+        return IsolationChoice(runOn: p, isolation: w)
+    }
+
+    /// isolation.ts resolveEnabledIsolation; a missing or non-boolean enablement key is on.
+    private func resolvedEnabled(_ enablement: JSONValue?) -> IsolationChoice? {
+        func on(_ key: String?) -> Bool { key.map { enablement?[$0]?.bool != false } ?? true }
+        func usable(_ c: IsolationChoice) -> Bool {
+            c.runtimeId != nil && on(c.runOn == .local ? nil : c.runOn.rawValue)
+                && on(c.isolation == .none ? "local" : c.isolation.rawValue)
         }
+        if usable(self) { return self }
+        let workspaces = [isolation, Self.default.isolation] + Isolation.allCases
+        for runOn in [runOn, .local] {
+            if let w = workspaces.first(where: { usable(IsolationChoice(runOn: runOn, isolation: $0)) }) {
+                return IsolationChoice(runOn: runOn, isolation: w)
+            }
+        }
+        return nil
+    }
+
+    /// isolation.ts nearestSupportedIsolation.
+    private var nearestSupported: IsolationChoice {
+        if runtimeId != nil { return self }
+        let w = ([Self.default.isolation] + Isolation.allCases).first { IsolationChoice(runOn: runOn, isolation: $0).runtimeId != nil }
+        return IsolationChoice(runOn: runOn, isolation: w ?? Self.default.isolation)
+    }
+
+    /// The Settings default when the phone can create it, else Local with Worktree, else None.
+    static func projectDefault(_ config: JSONValue?, global: JSONValue? = nil, availability: JSONValue? = nil) -> IsolationChoice {
+        let c = settingsDefault(project: config, global: global)
+        if c.disabledReason(availability: availability) == nil { return c }
         if Self.default.disabledReason(availability: availability) == nil { return .default }
         let none = IsolationChoice(runOn: .local, isolation: .none)
         return none.disabledReason(availability: availability) == nil ? none : .default

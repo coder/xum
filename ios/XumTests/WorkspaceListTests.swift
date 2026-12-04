@@ -167,6 +167,29 @@ struct WorkspaceListTests {
         #expect(IsolationChoice.projectDefault(nil, availability: ["worktree": ["available": false]]) == none)
     }
 
+    /// creationDraftProject.ts projectDefaultIsolation: the project's default, else the global
+    /// Settings default, resolved against the project's or the global enabled isolations.
+    @Test func projectDefaultFollowsTheGlobalSettingsDefault() {
+        let none = IsolationChoice(runOn: .local, isolation: .none)
+        let global: JSONValue = ["defaultIsolation": ["project": "local", "workspace": "none"]]
+        #expect(IsolationChoice.projectDefault([:], global: global) == none)
+        #expect(IsolationChoice.projectDefault(nil, global: global) == none)
+        // An override without its own default still inherits the global one.
+        #expect(IsolationChoice.projectDefault(["runtimeOverridesEnabled": true], global: global) == none)
+        #expect(IsolationChoice.projectDefault(["defaultIsolation": ["project": "local", "workspace": "worktree"]], global: global) == .default)
+        // A disabled default resolves to an enabled pair: Worktree off leaves None.
+        #expect(IsolationChoice.projectDefault(nil, global: ["runtimeEnablement": ["worktree": false]]) == none)
+        #expect(IsolationChoice.projectDefault(["runtimeEnablement": ["worktree": false]], global: [:]) == none)
+        // Project enablement replaces the global one when the project overrides.
+        #expect(IsolationChoice.projectDefault(["runtimeOverridesEnabled": true],
+                                               global: ["runtimeEnablement": ["worktree": false]]) == .default)
+        // SSH off moves an SSH default back to a Local pair; the phone then limits that.
+        #expect(IsolationChoice.projectDefault(nil, global: ["defaultIsolation": ["project": "ssh", "workspace": "none"],
+                                                             "runtimeEnablement": ["ssh": false]]) == none)
+        #expect(IsolationChoice.settingsDefault(project: nil, global: ["defaultIsolation": ["project": "coder", "workspace": "none"]])
+                == IsolationChoice(runOn: .coder, isolation: .worktree))
+    }
+
     @Test func recommendedTrunkComesFirst() {
         #expect(NewChatView.orderedBranches(["branches": ["a", "main", "b"], "recommendedTrunk": "main"]) == ["main", "a", "b"])
         #expect(NewChatView.orderedBranches(["branches": [["name": "a"]], "recommendedTrunk": "gone"]) == ["a"])

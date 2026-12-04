@@ -766,8 +766,10 @@ struct TypeSafeKeyView: View {
             Section {
                 LabeledContent("Status", value: status == nil ? "Checking" : configured ? "Configured" : "Not configured").surfaceListRow()
                 SecureField("Enter API key", text: $draft).textInputAutocapitalization(.never).onSubmit {
-                    if !draft.trimmed.isEmpty { Task { await write(draft.trimmed) } }
+                    if !busy, !draft.trimmed.isEmpty { Task { await write(draft.trimmed) } }
                 }
+                // The write clears the field when it lands: a key typed meanwhile would be lost.
+                .disabled(busy)
                 .surfaceListRow()
                 HStack {
                     Button("Save") { Task { await write(draft.trimmed) } }.disabled(busy || draft.trimmed.isEmpty)

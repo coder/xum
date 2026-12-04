@@ -57,11 +57,16 @@ struct InstructionsSettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .surfaceListRow()
+                    // The save's completion clears the draft of the project it saved.
+                    .disabled(saving)
                 }
                 Section {
+                    // InstructionsSection.tsx disables the editor while saving: an edit typed
+                    // then would be dropped when the saved text replaces the draft.
                     TextEditor(text: Binding(get: { draft ?? saved }, set: { draft = $0 }))
                         .font(.system(.body, design: .monospaced))
                         .frame(minHeight: 220)
+                        .disabled(saving)
                         .surfaceListRow()
                 } header: {
                     SettingsHeader("Custom instructions")
@@ -241,6 +246,7 @@ struct MemoryFileView: View {
     @State private var conflict = false
     @State private var confirmDelete = false
     @State private var pinned: Bool?
+    @State private var saving = false
 
     private var s: ServerSettingsStore { model.serverSettings }
 
@@ -251,6 +257,8 @@ struct MemoryFileView: View {
                     TextEditor(text: Binding(get: { draft ?? content }, set: { draft = $0 }))
                         .font(.system(.callout, design: .monospaced))
                         .frame(minHeight: 320)
+                        // The saved text replaces the draft: an edit typed meanwhile would be lost.
+                        .disabled(saving)
                         .surfaceListRow()
                 } footer: {
                     if conflict {
@@ -287,7 +295,7 @@ struct MemoryFileView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { Task { await save() } }.disabled(draft == nil || draft == content)
+                Button("Save") { Task { await save() } }.disabled(draft == nil || draft == content || saving)
             }
         }
         .confirmationDialog("Delete \(file.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -318,7 +326,9 @@ struct MemoryFileView: View {
     }
 
     private func save() async {
-        guard let d = draft else { return }
+        guard let d = draft, !saving else { return }
+        saving = true
+        defer { saving = false }
         do {
             let res = try await s.performResult(MemoryCalls.save(file.path, content: d, expectedSha256: sha))
             if res["success"]?.bool == false {

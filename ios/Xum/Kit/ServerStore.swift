@@ -216,8 +216,12 @@ final class ServerStore {
             self?.markUnauthorized(id, credential: credential)
         }
         c.onTransportFailure = { [weak self] in self?.lostConnection(id) }
+        c.providerOptions = { [weak self] in self?.providerOptions?(id) }
         return c
     }
+
+    /// The saved provider options of a server, by id (AppModel's server config).
+    var providerOptions: ((String) -> JSONValue?)?
 
     private var probing: Set<String> = []
 

@@ -139,6 +139,29 @@ enum AgentDefaults {
         }
     }
 
+    /// The composer's model and thinking below the workspace's saved picks
+    /// (workspaceAiSettingsSync.ts resolveWorkspaceAiSelection): the agent's Settings defaults,
+    /// then the project's defaults, then the global thinking level. `nil` leaves the caller's own fallback.
+    static func composerDefaults(_ config: JSONValue?, agentId: String, projectPath: String?,
+                                 bases: [String: String]) -> (model: String?, thinking: ThinkingLevel?) {
+        let agent = agentDefaults(config, agentId: agentId, bases: bases)
+        let ai = config?["userPreferences"]?["ai"]
+        let project = projectPath.flatMap { ai?["projectDefaults"]?[$0] }
+        return (agent.model ?? ModelIdentity.normalizeModelInput(project?["model"]?.string),
+                agent.thinking ?? [project?["thinkingLevel"], ai?["globalDefaults"]?["thinkingLevel"]].lazy
+                    .compactMap { $0?.string.flatMap(ThinkingLevel.init(rawValue:)) }.first)
+    }
+
+    /// An agent's Settings model and thinking (resolveConfiguredAiDefaults): its entry, then each
+    /// declared base's, the closest that sets each field.
+    static func agentDefaults(_ config: JSONValue?, agentId: String, bases: [String: String]) -> (model: String?, thinking: ThinkingLevel?) {
+        var chain = [agentId]
+        while let b = bases[chain[chain.count - 1]], !chain.contains(b) { chain.append(b) }
+        let entries = chain.compactMap { config?["agentAiDefaults"]?[$0] }
+        return (entries.lazy.compactMap { ModelIdentity.normalizeModelInput($0["modelString"]?.string) }.first,
+                entries.lazy.compactMap { $0["thinkingLevel"]?.string.flatMap(ThinkingLevel.init(rawValue:)) }.first)
+    }
+
     /// The closest base that sets the reasoning mode supplies a non-standard one
     /// (TasksSection.tsx `baseChainSuppliesNonStandardMode`).
     static func baseSuppliesNonStandard(_ defaults: JSONValue?, _ agentId: String, bases: [String: String]) -> Bool {
