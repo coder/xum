@@ -556,6 +556,9 @@ describe("CreationDraftStore", () => {
     store.setClient(harness.newClient());
     await waitFor(() => control.listCalls === 2 && store.getListState().status === "ready");
     await waitFor(() => store.getDraftsByProject()[PROJECT_A] === undefined);
+    // The list hides the draft as soon as its delete is pending, before the retried delete reaches
+    // the backend, so wait for that delete itself (agents kept seeing this test fail on the race).
+    await waitFor(() => control.deletesDone === 1);
     // The new connection deleted the record, so a reloaded window does not list it either.
     expect(await service.get(id)).toBeNull();
   });
