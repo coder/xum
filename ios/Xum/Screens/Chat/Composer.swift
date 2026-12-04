@@ -71,7 +71,8 @@ struct Composer: View {
                 HStack(alignment: .center, spacing: ComposerMetrics.spacing) {
                     agentChip
                     field.padding(.horizontal, 6)
-                    modelChip(full: false, showsLevel: true).layoutPriority(-1)
+                    // The field gives up width first: the chip keeps the whole model name.
+                    modelChip(full: true, showsLevel: true)
                     contextRing
                     attachButton
                     actionButtons
