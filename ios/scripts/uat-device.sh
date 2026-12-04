@@ -62,6 +62,7 @@ echo "UAT output: $OUT"
 echo "destination: $DEST, bundle $BUNDLE_ID, mock server $BASE"
 
 SERVER_PID="" REC_PID=""
+# shellcheck disable=SC2329 # run by the EXIT trap below
 cleanup() {
   [ -d "${VIDEO_FILE:-}" ] && touch "$VIDEO_FILE/STOP"
   [ -n "$REC_PID" ] && kill -INT "$REC_PID" 2>/dev/null && wait "$REC_PID" 2>/dev/null || true

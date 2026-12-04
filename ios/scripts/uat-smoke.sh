@@ -10,7 +10,7 @@ while [ $# -gt 0 ]; do case "$1" in --only) ONLY+=("$2"); shift 2 ;; --no-real) 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 HOST="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1)"
 PA=39727 PB=39728 PC=39729 TOKEN=devtoken
-for p in $PA $PB $PC; do lsof -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1 && { echo "port $p busy" >&2; exit 2; }; done
+for p in $PA $PB $PC; do lsof -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1 && { echo "port $p busy" >&2; exit 2; }; done
 mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 DERIVED="${DERIVED_DATA:-$OUT/../dd-uat}"
 TEAM_ID="$(security find-certificate -c "Apple Development" -p 2>/dev/null | openssl x509 -noout -subject -nameopt multiline 2>/dev/null | awk -F' = ' '/organizationalUnitName/ {print $2; exit}')"
@@ -20,6 +20,7 @@ CTRL_PID="" B_PID=""
 # CoreSimulator cannot read the hardware-keyboard setting back, so the run restores
 # UAT_HW_KEYBOARD_AFTER (default 1, Simulator's own default) when it ends.
 KBD="$OUT/uat-simkbd" KBD_SET=0
+# shellcheck disable=SC2329 # run by the EXIT trap below
 cleanup() {
   [ "$KBD_SET" = 1 ] && { "$KBD" "$SIM" "${UAT_HW_KEYBOARD_AFTER:-1}" || echo "could not restore the hardware keyboard on $SIM" >&2; }
   curl -s -m 5 "http://127.0.0.1:$PC/quit" >/dev/null 2>&1 || true
