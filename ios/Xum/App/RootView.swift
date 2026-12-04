@@ -35,15 +35,10 @@ struct RootView: View {
         }
     }
 
-    /// Closing a server sheet drops the screens pushed in it, so it opens on its root next time.
+    /// Closing a server sheet drops the screens pushed in it (`AppModel.sheet`), so it opens on
+    /// its root next time.
     private var sheetBinding: Binding<AppSheet?> {
-        Binding(get: { model.sheet == .scanner ? nil : model.sheet }, set: { new in
-            if new == nil {
-                if model.sheet == .servers { model.serversPath = [] }
-                if case .signIn = model.sheet { model.signInSheetPath = [] }
-            }
-            model.sheet = new
-        })
+        Binding(get: { model.sheet == .scanner ? nil : model.sheet }, set: { model.sheet = $0 })
     }
 
     private var scannerBinding: Binding<Bool> {

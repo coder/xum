@@ -75,7 +75,14 @@ final class AppModel {
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 
-    var sheet: AppSheet?
+    var sheet: AppSheet? {
+        didSet {
+            // Closing or replacing a server sheet drops the screens pushed in it, however it was
+            // closed (RootView's set(nil) misses a direct assignment or an item swap).
+            if oldValue == .servers, sheet != .servers { serversPath = [] }
+            if case .signIn = oldValue, sheet != oldValue { signInSheetPath = [] }
+        }
+    }
     var tab: AppTab = .workspaces
     /// The chat on screen (set by ChatView): its alerts are not posted and its turns count as read.
     var visibleChatId: String?
@@ -313,7 +320,9 @@ final class AppModel {
         }
         LocalNotifications.shared.open = { [weak self] workspaceId, serverId in
             guard let self else { return }
-            if let serverId, serverId != servers.currentID, servers.servers.contains(where: { $0.id == serverId }) {
+            if let serverId, serverId != servers.currentID {
+                // A removed server's banner: its workspace ID means nothing on the current server.
+                guard servers.servers.contains(where: { $0.id == serverId }) else { return }
                 switchServer(serverId)
             }
             open(workspaceId)
@@ -335,6 +344,8 @@ final class AppModel {
         chatOrder = []
         path = []
         selectedWorkspaceId = nil
+        // A dialog's actions go to the current list, which is about to be another one.
+        workspaceDialog = nil
         guard let c = servers.currentClient else { list = nil; return }
         let l = WorkspaceListStore(client: c)
         let serverId = servers.currentID
