@@ -64,6 +64,12 @@ final class ComposerDraft {
     private var taken: Set<String> = []
     private var loadingPayloads = false
     private var writeTask: Task<Void, Never>?
+    /// The write on its way: one at a time, and never cancelled, since the server may have it
+    /// already (DraftStore.drain).
+    private var writing: Task<Void, Never>?
+    /// The newest server view (a push, snapshot or write reply), as DraftStore keeps it: a write
+    /// reply older than a push that came first shows the push once the write is saved.
+    private var serverView: JSONValue?
     private var subscription: Task<Void, Never>?
     private var receiverId: String?
     private var issuing: Set<String> = []
@@ -146,7 +152,17 @@ final class ComposerDraft {
         switch ev["type"]?.string {
         case "snapshot":
             let mine = (ev["drafts"]?.array ?? []).first { $0["scope"]?["workspaceId"]?.string == workspaceId }
-            if let mine { applyView(mine) } else { applyDeleted(revision: nil) }
+            if let mine {
+                applyView(mine)
+            } else if loaded {
+                // No revision says whether this predates a write of ours that just landed: read it.
+                Task { [weak self] in
+                    guard let self, let v = try? await call("drafts/get", ["scope": scope]) else { return }
+                    applyView(v)
+                }
+            } else {
+                applyDeleted(revision: nil)
+            }
         case "changed" where ev["scope"]?["workspaceId"]?.string == workspaceId:
             applyView(ev)
         case "deleted" where ev["scope"]?["workspaceId"]?.string == workspaceId:
@@ -161,6 +177,7 @@ final class ComposerDraft {
     private func applyView(_ v: JSONValue) {
         guard let r = v["revision"]?.double, r >= revision else { return }
         revision = r
+        serverView = v
         let first = !loaded
         loaded = true
         pendingSends = (v["pendingSends"]?.array ?? []).compactMap(Self.pendingSend)
@@ -202,6 +219,10 @@ final class ComposerDraft {
             discarded.removeValue(forKey: id)
             discardedIds.remove(id)
         }
+    }
+
+    private func applyReply(_ v: JSONValue) {
+        if let r = v["revision"]?.double, r < revision, let newest = serverView { applyView(newest) } else { applyView(v) }
     }
 
     /// `drafts.get` lists payloads; writes and events list metadata only, and a list that no
@@ -376,13 +397,28 @@ final class ComposerDraft {
         writeTask = Task { [weak self] in
             try? await Task.sleep(for: Self.writeDelay)
             guard !Task.isCancelled else { return }
-            await self?.flush()
+            // Its own task: cancelling the next debounce must not cancel a write already sent.
+            await Task { await self?.flush() }.value
         }
     }
 
-    /// Writes the visible text now (a later edit schedules its own write).
+    /// Writes the visible text now (a later edit schedules its own write). Before the draft
+    /// loaded nothing is written: that would replace a draft another client holds.
     func flush() async {
-        guard dirty || attachmentsDirty else { return }
+        // A waiter can wake before the writer: clearing a finished write here keeps it from
+        // awaiting that task again forever.
+        while let w = writing {
+            await w.value
+            if writing == w { writing = nil }
+        }
+        guard loaded, dirty || attachmentsDirty else { return }
+        let t = Task { await write() }
+        writing = t
+        await t.value
+        if writing == t { writing = nil }
+    }
+
+    private func write() async {
         let written = edit, writtenAttach = attachEdit
         let wroteText = dirty, wroteAttach = attachmentsDirty
         var body: [String: JSONValue] = ["scope": scope, "basisSends": basisSends]
@@ -392,7 +428,7 @@ final class ComposerDraft {
             let v = try await call("drafts/update", .object(body))
             if wroteText, edit == written { savedEdit = written }
             if wroteAttach, attachEdit == writtenAttach { savedAttachEdit = writtenAttach }
-            applyView(v)
+            applyReply(v)
         } catch {
             // Keep the change and try again, as the web store does.
             if (wroteText && edit == written) || (wroteAttach && attachEdit == writtenAttach) { scheduleWrite() }
@@ -485,7 +521,7 @@ final class ComposerDraft {
         do {
             let v = try await call("drafts/beginSend", .object(body))
             if edit == taken { savedEdit = taken }
-            applyView(v)
+            applyReply(v)
             self.taken.subtract(pending.attachmentIds)
             if dirty || attachmentsDirty { scheduleWrite() }
         } catch {
