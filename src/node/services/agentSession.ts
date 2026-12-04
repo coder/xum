@@ -572,6 +572,14 @@ function overflowedModel(request: { modelString: string }, failedModel: string |
   return failedModel ?? request.modelString;
 }
 
+/** The rows' persisted historySequence values, skipping malformed ones. */
+function historySequencesOf(messages: readonly MuxMessage[]): number[] {
+  return messages.flatMap((message) => {
+    const sequence = message.metadata?.historySequence;
+    return isNonNegativeInteger(sequence) ? [sequence] : [];
+  });
+}
+
 function isProviderVisibleUserRow(message: MuxMessage): boolean {
   return (
     message.role === "user" && isProviderEligibleMessage(message) && !isModelHiddenMessage(message)
@@ -5687,6 +5695,14 @@ export class AgentSession {
 
       if (truncateResult.success) {
         editTailTruncated = true;
+        // historySequence values are never reused, so the edited message lands above the
+        // removed rows and the renderer cannot drop them by seeing a row at their sequence
+        // (handleMuxMessage's edit replacement). Remove them explicitly, before any row this
+        // edit appends.
+        this.emitChatEvent({
+          type: "delete",
+          historySequences: historySequencesOf(truncateResult.data.removedMessages),
+        });
         // RLM mode: summarize the truncated tail into a durable labeled row
         // BEFORE the edited user message is appended and this turn's request is
         // built (log purity by construction). Best-effort with a hard deadline —

@@ -58,6 +58,11 @@
       { "api": "readFile", "file": "chat-archive.jsonl.truncate.json" },
       { "api": "stat", "file": "chat.jsonl" },
       { "api": "stat", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },
@@ -157,6 +162,11 @@
       { "api": "handle.read", "file": "chat.jsonl" },
       { "api": "handle.close", "file": "chat.jsonl" },
       { "api": "stat", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },
@@ -264,6 +274,11 @@
       { "api": "handle.read", "file": "chat.jsonl" },
       { "api": "handle.close", "file": "chat.jsonl" },
       { "api": "stat", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },
@@ -622,6 +637,11 @@
       { "api": "handle.read", "file": "chat.jsonl" },
       { "api": "handle.close", "file": "chat.jsonl" },
       { "api": "stat", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },
@@ -1368,6 +1388,43 @@
       { "api": "readFile", "file": "chat-archive.jsonl.truncate.json" },
       { "api": "readFile", "file": "chat.jsonl" },
       { "api": "readFile", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
+      { "api": "stat", "file": "chat.jsonl" },
+      { "api": "open", "file": "chat.jsonl", "flags": "r" },
+      { "api": "handle.read", "file": "chat.jsonl" },
+      { "api": "handle.close", "file": "chat.jsonl" },
+      { "api": "stat", "file": "chat-archive.jsonl" },
+      { "api": "open", "file": "chat-archive.jsonl", "flags": "r" },
+      { "api": "handle.read", "file": "chat-archive.jsonl" },
+      { "api": "handle.close", "file": "chat-archive.jsonl" },
+      { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
+      { "api": "chmod", "file": ".", "mode": "0o700" },
+      { "api": "realpath", "file": "history-sequence-floor.json" },
+      { "api": "stat", "file": "history-sequence-floor.json" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json.<12 hex>",
+        "flags": "w",
+        "mode": "0o600"
+      },
+      { "api": "write", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "fsync", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "fstat", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "close", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "chmod", "file": "history-sequence-floor.json.<12 hex>", "mode": "0o600" },
+      {
+        "api": "rename",
+        "file": "history-sequence-floor.json.<12 hex>",
+        "to": "history-sequence-floor.json"
+      },
+      { "api": "open", "file": ".", "flags": "r" },
+      { "api": "fsync", "file": "." },
+      { "api": "close", "file": "." },
+      { "api": "unlink", "file": "history-sequence-floor.json.<12 hex>" },
       { "api": "realpath", "file": "continuous-compaction-generation.continuous-<uuid>" },
       { "api": "stat", "file": "continuous-compaction-generation.continuous-<uuid>" },
       {
@@ -1669,6 +1726,14 @@
       { "api": "handle.read", "file": "chat.jsonl" },
       { "api": "handle.close", "file": "chat.jsonl" },
       { "api": "stat", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
+      { "api": "handle.stat", "file": "history-sequence-floor.json" },
+      { "api": "handle.read", "file": "history-sequence-floor.json" },
+      { "api": "handle.close", "file": "history-sequence-floor.json" },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },
@@ -1869,6 +1934,14 @@
       { "api": "handle.read", "file": "chat.jsonl" },
       { "api": "handle.close", "file": "chat.jsonl" },
       { "api": "stat", "file": "chat-archive.jsonl" },
+      {
+        "api": "open",
+        "file": "history-sequence-floor.json",
+        "flags": "O_RDONLY|O_NOFOLLOW|O_NONBLOCK"
+      },
+      { "api": "handle.stat", "file": "history-sequence-floor.json" },
+      { "api": "handle.read", "file": "history-sequence-floor.json" },
+      { "api": "handle.close", "file": "history-sequence-floor.json" },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },

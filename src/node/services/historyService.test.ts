@@ -1009,7 +1009,7 @@ describe("HistoryService", () => {
       expect(messages[0].id).toBe("msg1");
     });
 
-    it("should update sequence counter after truncation", async () => {
+    it("continues above the removed sequences after truncation", async () => {
       const workspaceId = "workspace1";
       const msg1 = createMuxMessage("msg1", "user", "First");
       const msg2 = createMuxMessage("msg2", "assistant", "Second");
@@ -1026,12 +1026,13 @@ describe("HistoryService", () => {
       await service.appendToHistory(workspaceId, msg4);
 
       const messages = await collectFullHistory(service, workspaceId);
+      // msg2 and msg3 held 1 and 2; they are never reused.
       expect(messages).toHaveLength(2);
       expect(messages[0].metadata?.historySequence).toBe(0);
-      expect(messages[1].metadata?.historySequence).toBe(1);
+      expect(messages[1].metadata?.historySequence).toBe(3);
     });
 
-    it("should reset sequence counter when truncating all messages", async () => {
+    it("never reuses removed sequences when truncating all messages", async () => {
       const workspaceId = "workspace1";
       const msg1 = createMuxMessage("msg1", "user", "First");
       const msg2 = createMuxMessage("msg2", "assistant", "Second");
@@ -1046,7 +1047,7 @@ describe("HistoryService", () => {
 
       const messages = await collectFullHistory(service, workspaceId);
       expect(messages).toHaveLength(1);
-      expect(messages[0].metadata?.historySequence).toBe(0);
+      expect(messages[0].metadata?.historySequence).toBe(2);
     });
 
     it("should return error if message not found", async () => {
@@ -1499,13 +1500,14 @@ describe("HistoryService", () => {
         const cachedNext = counters.sequenceCounters.get(nextWorkspace);
         const next = row("next");
         expect((await restarted.appendToHistory(nextWorkspace, next)).success).toBe(true);
-        expect(next.metadata?.historySequence).toBe(method === "clear" ? 0 : 101);
+        // A clear removes the protected row too, but never reuses its sequence.
+        expect(next.metadata?.historySequence).toBe(101);
         const reloaded = new HistoryService(config);
         const later = row("later");
         expect((await reloaded.appendToHistory(nextWorkspace, later)).success).toBe(true);
-        expect(later.metadata?.historySequence).toBe(method === "clear" ? 1 : 102);
+        expect(later.metadata?.historySequence).toBe(102);
         if (method !== "archive delete") {
-          expect(cachedNext).toBe(method === "clear" ? 0 : 101);
+          expect(cachedNext).toBe(101);
         }
       }
     );
@@ -2652,7 +2654,7 @@ describe("HistoryService", () => {
       expect(exists).toBe(false);
     });
 
-    it("should reset sequence counter", async () => {
+    it("continues above the cleared sequences", async () => {
       const workspaceId = "workspace1";
       const msg1 = createMuxMessage("msg1", "user", "Hello");
 
@@ -2663,7 +2665,7 @@ describe("HistoryService", () => {
       await service.appendToHistory(workspaceId, msg2);
 
       const messages = await collectFullHistory(service, workspaceId);
-      expect(messages[0].metadata?.historySequence).toBe(0);
+      expect(messages[0].metadata?.historySequence).toBe(1);
     });
 
     it("should succeed when clearing non-existent history", async () => {
@@ -4250,10 +4252,10 @@ describe("HistoryService", () => {
         )
       ).toBe(false);
 
-      // The sequence counter continues from the cut point.
+      // The sequence counter continues above every removed row (seq 2..4), never from the cut.
       const msg = createMuxMessage("new-msg", "user", "fresh");
       await service.appendToHistory(wsId, msg);
-      expect(msg.metadata?.historySequence).toBe(2);
+      expect(msg.metadata?.historySequence).toBe(5);
     });
 
     it("never reuses archived sequences after truncating the whole active epoch", async () => {
@@ -4266,9 +4268,10 @@ describe("HistoryService", () => {
       const truncateResult = await service.truncateAfterMessage(wsId, "boundary-1");
       expect(truncateResult.success).toBe(true);
 
+      // Nor the removed active rows (seq 3..4).
       const msg = createMuxMessage("new-msg", "user", "fresh");
       await service.appendToHistory(wsId, msg);
-      expect(msg.metadata?.historySequence).toBe(3);
+      expect(msg.metadata?.historySequence).toBe(5);
     });
 
     it("deletes archived rows via deleteMessage", async () => {
@@ -4310,14 +4313,14 @@ describe("HistoryService", () => {
       await service.appendToHistory(wsId, boundaryMessage("boundary-1", 1)); // seq 3
 
       // Fresh process: no cached sequence counter. Deleting the lone active row
-      // must not cache a counter below the archived rows.
+      // must not cache a counter below the archived rows, nor reuse the deleted seq 3.
       const restarted = new HistoryService(config);
       const deleteResult = await restarted.deleteMessage(wsId, "boundary-1");
       expect(deleteResult.success).toBe(true);
 
       const msg = createMuxMessage("new-msg", "user", "fresh");
       await restarted.appendToHistory(wsId, msg);
-      expect(msg.metadata?.historySequence).toBe(3);
+      expect(msg.metadata?.historySequence).toBe(4);
     });
 
     it("seeds the counter from the archive when renaming an archive-only session", async () => {

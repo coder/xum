@@ -38,6 +38,13 @@ export const TIMELINE_FILE_NAME = "timeline.jsonl";
 export const CHAT_ARCHIVE_FILE_NAME = "chat-archive.jsonl";
 
 /**
+ * Session-dir file `{ "next": N }`: no historySequence below N is assigned again in this
+ * workspace. HistoryService raises it before every rewrite that removes rows, so a removed
+ * sequence is never reused across clears, truncations, deletes and restarts.
+ */
+export const HISTORY_SEQUENCE_FLOOR_FILE_NAME = "history-sequence-floor.json";
+
+/**
  * Per-workspace sidecar recording headless AI usage (status generation,
  * memory consolidation/harvest) that produces no chat.jsonl assistant row.
  * Appended by SessionUsageService.recordHeadlessUsage and ingested into the

@@ -381,6 +381,41 @@ describe("AgentSession.sendMessage (editMessageId)", () => {
     }
   });
 
+  it("tells the renderer which rows an edit removed before the edited message arrives", async () => {
+    // Sequences are never reused, so the edited message lands above the removed rows and the
+    // renderer cannot drop them by seeing a new row at their sequence.
+    const workspaceId = "ws-edit-delete-event";
+    const { session, historyService } = await createSessionHarness(workspaceId);
+    for (const [id, role] of [
+      ["user-0", "user"],
+      ["assistant-1", "assistant"],
+      ["user-2", "user"],
+      ["assistant-3", "assistant"],
+    ] as const) {
+      await historyService.appendToHistory(workspaceId, createMuxMessage(id, role, id));
+    }
+    const events: Array<{ type: string; historySequences?: number[]; sequence?: number }> = [];
+    session.onChatEvent(({ message }) => {
+      if (message.type === "delete") {
+        events.push({ type: "delete", historySequences: message.historySequences });
+      } else if (message.type === "message" && message.role === "user") {
+        events.push({ type: "user", sequence: message.metadata?.historySequence });
+      }
+    });
+
+    const result = await session.sendMessage("edited", {
+      model: TEST_MODEL,
+      agentId: "exec",
+      editMessageId: "user-2",
+    });
+
+    expect(result.success).toBe(true);
+    expect(events).toEqual([
+      { type: "delete", historySequences: [2, 3] },
+      { type: "user", sequence: 4 },
+    ]);
+  });
+
   it("clears image parts when editing with explicit empty fileParts", async () => {
     const workspaceId = "ws-test";
     const { session, historyService } = await createSessionHarness(workspaceId);

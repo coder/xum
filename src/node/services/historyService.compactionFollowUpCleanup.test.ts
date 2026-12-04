@@ -23,7 +23,8 @@ function summary() {
 
 function afterNextAtomicWrite(after: () => Promise<void>) {
   const write = atomicWrite.default;
-  spyOn(atomicWrite, "default").mockImplementationOnce(
+  let fired = false;
+  spyOn(atomicWrite, "default").mockImplementation(
     Object.assign(
       async (
         filename: string,
@@ -32,6 +33,9 @@ function afterNextAtomicWrite(after: () => Promise<void>) {
       ) => {
         assert(typeof options !== "function", "Cleanup uses the Promise write interface");
         await write(filename, contents, options);
+        // Only the staged cleanup file: a rollback raises the history sequence floor first.
+        if (fired || !filename.includes(".follow-up-")) return;
+        fired = true;
         await after();
       },
       { sync: write.sync }
@@ -346,15 +350,21 @@ describe("conditional compaction follow-up cleanup", () => {
         await store.historyService.appendToHistory(workspaceId, expected);
         let replacementSummary = expected;
         if (changed === "id") {
-          // updateHistory keeps row identity, so reach "same sequence, new id" the way it
-          // happens for real: an edit truncation, then a fresh append that reuses the sequence.
+          // updateHistory keeps row identity, so reach "same sequence, new id" the way an
+          // older build (or a foreign backend running one) still can: an edit truncation, then
+          // a fresh row that reuses the removed sequence. This build never reuses it.
           expect(
             (await store.historyService.truncateAfterMessage(workspaceId, expected.id)).success
           ).toBe(true);
-          replacementSummary = { ...summary(), id: "replacement" };
-          await store.historyService.appendToHistory(workspaceId, replacementSummary);
-          expect(replacementSummary.metadata?.historySequence).toBe(
-            expected.metadata?.historySequence
+          const base = summary();
+          replacementSummary = {
+            ...base,
+            id: "replacement",
+            metadata: { ...base.metadata, historySequence: expected.metadata?.historySequence },
+          };
+          await fs.appendFile(
+            path.join(store.config.sessionsDir, workspaceId, "chat.jsonl"),
+            JSON.stringify({ ...replacementSummary, workspaceId }) + "\n"
           );
         }
         if (changed === "sequence") {
