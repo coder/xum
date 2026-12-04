@@ -146,6 +146,15 @@ final class WorkspaceListStore {
         if let p = try? await client.call("projects/list") { setProjects(p) }
     }
 
+    /// ProjectContext's refreshProjects after a Settings write that changes a project's config
+    /// (trust, runtimes): New Chat reads these configs. The list read after the write is the
+    /// server's word on trust, so the trust made here earlier no longer stands in for it.
+    func syncProjects() async {
+        guard let p = try? await client.call("projects/list") else { return }
+        trustedNow.removeAll()
+        setProjects(p)
+    }
+
     private func setProjects(_ p: JSONValue) {
         var configs: [String: JSONValue] = [:]
         projects = (p.array ?? []).compactMap { pair in

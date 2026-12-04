@@ -57,7 +57,7 @@ struct AgentsSettingsView: View {
                         AgentDefaultsDetailView(agentId: agent.id, agent: agent,
                                                 enabled: enabledIDs.map { $0.contains(agent.id) } ?? true,
                                                 providers: providers,
-                                                bases: Dictionary(agents.compactMap { a in a.aiBase.map { (a.id, $0) } }, uniquingKeysWith: { a, _ in a }))
+                                                bases: AgentDescriptor.bases(agents))
                     } label: {
                         SettingTitle(title: agent.name, detail: summary(agent.id, s))
                     }

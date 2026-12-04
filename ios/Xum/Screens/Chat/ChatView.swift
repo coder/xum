@@ -296,7 +296,7 @@ struct ChatView: View {
 
     private func applySettings(for agentId: String) {
         // The saved bucket, then the Settings defaults of the agent, the project and the server.
-        let bases = Dictionary((store?.agents ?? []).compactMap { a in a.aiBase.map { (a.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        let bases = AgentDescriptor.bases(store?.agents)
         selection = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: workspace?.raw["projectPath"]?.string,
                                             bases: bases, saved: workspace?.raw["aiSettingsByAgent"]?[agentId])
         agent = agentId

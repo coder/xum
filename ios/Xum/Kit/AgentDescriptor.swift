@@ -61,6 +61,11 @@ struct AgentDescriptor: Identifiable, Hashable, Sendable {
     ]
 
     /// The agent menu's two sections: selectable built-ins, then custom agents (project or yours).
+    /// Agent id -> declared base id, for AgentDefaults' base-chain inheritance.
+    static func bases(_ agents: [AgentDescriptor]?) -> [String: String] {
+        Dictionary((agents ?? []).compactMap { a in a.aiBase.map { (a.id, $0) } }, uniquingKeysWith: { a, _ in a })
+    }
+
     static func menuSections(_ agents: [AgentDescriptor]?) -> (builtIn: [AgentDescriptor], custom: [AgentDescriptor]) {
         let selectable = (agents.map { $0.isEmpty ? fallback : $0 } ?? fallback).filter(\.uiSelectable)
         return (selectable.filter { $0.scope == .builtIn }, selectable.filter { $0.scope != .builtIn })

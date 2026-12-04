@@ -75,6 +75,24 @@ struct WorkspaceListMergeTests {
         #expect(s.sections.flatMap(\.items).map(\.id) == ["w1"])
     }
 
+    /// The web's syncProjects after a Settings write: New Chat reads the shared project configs.
+    @Test func syncingProjectsAfterASettingsWriteReplacesTheSharedConfigsAndTrust() async throws {
+        let net = HeldNet(held: ["projects/list"], replies: ["projects/setTrust": ["success": true]])
+        let s = store(net)
+        let trust = Task { try await s.trust("/p/app") }
+        try await net.waitFor("projects/list")
+        await net.release("projects/list", [["/p/app", ["trusted": true]]])
+        try await trust.value
+        #expect(s.isTrusted("/p/app") == true)
+        // Settings turned trust off and set a default isolation.
+        let sync = Task { await s.syncProjects() }
+        try await net.waitFor("projects/list")
+        await net.release("projects/list", [["/p/app", ["trusted": false, "defaultIsolation": "worktree"]]])
+        await sync.value
+        #expect(s.isTrusted("/p/app") == false)
+        #expect(s.projectConfigs["/p/app"]?["defaultIsolation"] == "worktree")
+    }
+
     @Test func aLostPinReplyDoesNotUndoTheServersNewerState() async throws {
         let net = HeldNet(held: ["workspace/setPinned"])
         let s = store(net, [workspaceJSON("w1")])
