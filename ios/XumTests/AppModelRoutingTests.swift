@@ -105,4 +105,17 @@ struct AppModelRoutingTests {
         m.switchServer("b")
         #expect(m.workspaceDialog?.id == nil)
     }
+
+    @Test func aServerSheetOpensOnItsRootAfterAnotherSheetReplacedIt() {
+        let m = model(TwoServers())
+        m.openServers(.detail(serverID: "a"))
+        m.sheet = .newChat(projectPath: nil)
+        m.sheet = nil
+        m.sheet = .servers
+        #expect(m.serversPath.isEmpty)
+        m.sheet = .signIn(serverID: "a")
+        m.signInSheetPath = [.access(serverID: "a")]
+        m.sheet = .signIn(serverID: "b")
+        #expect(m.signInSheetPath.isEmpty)
+    }
 }
