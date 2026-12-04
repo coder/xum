@@ -35,7 +35,7 @@ async function enabledFor(file: string, rule: string): Promise<boolean> {
     rules?: Record<string, unknown>;
   };
   const value = resolved.rules?.[rule];
-  const severity = Array.isArray(value) ? value[0] : value;
+  const severity: unknown = Array.isArray(value) ? (value as unknown[])[0] : value;
   return severity === 2 || severity === "error";
 }
 
