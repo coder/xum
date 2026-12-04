@@ -28,6 +28,8 @@ struct ServerAccessView: View {
     @State private var network: Load<Network> = .loading
     @State private var revoking: Session?
     @State private var confirmSignOut = false
+    @State private var confirmRevokeOthers = false
+    @State private var revokingOthers = false
     @State private var actionError: String?
 
     var body: some View {
@@ -46,6 +48,7 @@ struct ServerAccessView: View {
                     Text("Access token")
                 }
                 networkSection(server)
+                if showsLanAccess { LanAccessSection() }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Server Access")
@@ -56,6 +59,9 @@ struct ServerAccessView: View {
                 get: { revoking != nil }, set: { if !$0 { revoking = nil } }
             ), titleVisibility: .visible, presenting: revoking) { session in
                 Button("Revoke", role: .destructive) { Task { await revoke(session, server) } }
+            }
+            .confirmationDialog("Revoke other sessions?", isPresented: $confirmRevokeOthers, titleVisibility: .visible) {
+                Button("Revoke", role: .destructive) { Task { await revokeOthers(server) } }
             }
             .confirmationDialog("Sign out of \(server.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
                 Button("Sign Out", role: .destructive) {
@@ -128,6 +134,11 @@ struct ServerAccessView: View {
                         Button("Revoke", role: .destructive) { revoking = session }.buttonStyle(.borderless)
                     }
                 }
+                // Needs a current cookie session: bearer-token auth has none, so it would be a no-op.
+                if currentSession != nil, !others.isEmpty {
+                    Button(revokingOthers ? "Revoking..." : "Revoke other sessions", role: .destructive) { confirmRevokeOthers = true }
+                        .disabled(revokingOthers)
+                }
             }
         } header: {
             Text(others.isEmpty ? "Other sessions" : "Other sessions · \(others.count)")
@@ -153,7 +164,7 @@ struct ServerAccessView: View {
         } header: {
             Text("Network")
         } footer: {
-            Text("Change these in Xum on the computer.")
+            if !showsLanAccess { Text("Change these in Xum on the computer.") }
         }
     }
 
@@ -183,6 +194,25 @@ struct ServerAccessView: View {
         }
     }
 
+    /// LAN / VPN access is a setting of the server this device is on, while its experiment is on.
+    private var showsLanAccess: Bool {
+        serverID == model.servers.currentID && model.serverSettings.loadedServerID == serverID
+            && model.serverSettings.experiment(Experiment.configurableBindURL)
+    }
+
+    private func revokeOthers(_ server: ServerRecord) async {
+        // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:155 (serverAuth.revokeOtherSessions).
+        revokingOthers = true
+        do {
+            _ = try await model.servers.client(for: server).call("serverAuth/revokeOtherSessions")
+            actionError = nil
+        } catch {
+            actionError = error.localizedDescription
+        }
+        revokingOthers = false
+        await load(server)
+    }
+
     private func revoke(_ session: Session, _ server: ServerRecord) async {
         // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:126 (serverAuth.revokeSession).
         do {
@@ -202,6 +232,7 @@ struct CurrentServerAccessView: View {
     var body: some View {
         if let id = model.servers.currentID {
             ServerAccessView(serverID: id)
+                .task(id: id) { await model.serverSettings.load(serverID: id) }
         }
     }
 }

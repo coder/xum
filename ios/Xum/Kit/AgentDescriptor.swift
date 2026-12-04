@@ -11,6 +11,19 @@ struct AgentDescriptor: Identifiable, Hashable, Sendable {
     var uiSelectable: Bool
     /// `uiColor` when it is a hex color; other CSS values fall back to the agent's default.
     var colorHex: String?
+    var subagentRunnable = false
+    /// The agent whose AI settings this one inherits (`aiSettingsBase`, else `base`).
+    var aiBase: String?
+    /// The definition's own `ai.model` (`aiDefaults.model`), possibly an alias.
+    var definitionModel: String?
+    /// The `ai` layers a run resolves (`aiLayers`): its own, then each base's, child to root.
+    var aiLayers: AILayers?
+
+    struct AILayers: Hashable, Sendable {
+        struct Ancestor: Hashable, Sendable { let agentId: String; let model: String? }
+        let targetModel: String?
+        let ancestors: [Ancestor]
+    }
 
     init?(json: JSONValue) {
         guard let id = json["id"]?.string else { return nil }
@@ -20,6 +33,16 @@ struct AgentDescriptor: Identifiable, Hashable, Sendable {
         scope = Scope(rawValue: json["scope"]?.string ?? "") ?? .builtIn
         uiSelectable = json["uiSelectable"]?.bool ?? false
         colorHex = json["uiColor"]?.string.flatMap { $0.wholeMatch(of: /#?[0-9A-Fa-f]{6}/) != nil ? $0 : nil }
+        subagentRunnable = json["subagentRunnable"]?.bool ?? false
+        aiBase = json["aiSettingsBase"]?.string ?? json["base"]?.string
+        definitionModel = json["aiDefaults"]?["model"]?.string
+        if let layers = json["aiLayers"], layers.object != nil {
+            aiLayers = AILayers(
+                targetModel: layers["targetDefinitionAiDefaults"]?["model"]?.string,
+                ancestors: (layers["ancestors"]?.array ?? []).compactMap { a in
+                    a["agentId"]?.string.map { AILayers.Ancestor(agentId: $0, model: a["definitionAiDefaults"]?["model"]?.string) }
+                })
+        }
     }
 
     init(id: String, name: String, description: String? = nil, scope: Scope = .builtIn, uiSelectable: Bool = true, colorHex: String? = nil) {

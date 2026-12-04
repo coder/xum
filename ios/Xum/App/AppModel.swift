@@ -72,6 +72,14 @@ enum AppTab: Hashable { case workspaces, inbox, settings, search }
 @Observable
 final class AppModel {
     let servers = ServerStore()
+    /// The current server's `config.getConfig`, shared by the Settings pages.
+    @ObservationIgnored private(set) lazy var serverSettings = ServerSettingsStore(call: { [weak self] procedure, body in
+        guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
+        return try await client.call(procedure, body)
+    }, callResult: { [weak self] procedure, body in
+        guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
+        return try await WorkspaceActions(client: client).callResult(procedure, body)
+    })
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 

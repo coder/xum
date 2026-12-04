@@ -93,7 +93,16 @@ struct APIClient: Sendable {
     /// `sendMessage` and `resumeStream` answer only when the turn ends, with nothing before that.
     /// Their reply is not what decides a send (ComposerDraft asks the backend for the send id), but
     /// a 20-second idle timeout would still cut every longer turn's request.
-    private static let turnProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+    /// OAuth waits likewise answer only once the user finishes signing in in the browser.
+    private static let turnProcedures: Set<String> = [
+        "workspace/sendMessage", "workspace/resumeStream",
+        "mcpOauth/waitForServerFlow", "copilotOauth/waitForDeviceFlow", "codexOauth/waitForDeviceFlow",
+        "coderOauth/waitForDesktopFlow",
+        // Plugin previews, installs and update checks clone git repositories, which can stay
+        // silent longer than the default idle timeout.
+        "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
+        "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
+    ]
     private static let turnSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
@@ -155,6 +164,39 @@ struct APIClient: Sendable {
         // otherwise present them as success.
         if v["success"]?.bool == false { throw APIError.rejected(Self.resultError(v["error"])) }
         return v
+    }
+
+    /// "Login with Coder" from a browser or phone: a plain GET on the server's own origin, since
+    /// only the HTTP request carries the public host the OAuth redirect must return to
+    /// (ProvidersSection.tsx startCoderServerFlow). Returns `{flowId, authorizeUrl}`.
+    func startCoderServerFlow(deploymentUrl: String, flowId: String) async throws -> (flowId: String, authorizeUrl: String) {
+        var c = URLComponents(url: baseURL.appending(path: "auth/coder/start"), resolvingAgainstBaseURL: false)
+        c?.queryItems = [URLQueryItem(name: "deploymentUrl", value: deploymentUrl), URLQueryItem(name: "flowId", value: flowId)]
+        guard let url = c?.url else { throw APIError.decoding }
+        var r = URLRequest(url: url)
+        r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        credential?.authorize(&r)
+        let data: Data
+        let response: URLResponse
+        do {
+            let send = transport?.send ?? { try await Self.session.data(for: $0) }
+            (data, response) = try await send(r)
+        } catch {
+            throw APIError.transport(error.localizedDescription)
+        }
+        let http = response as? HTTPURLResponse
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? ""
+        guard contentType.contains("application/json"), let json = JSONValue.parse(data) else {
+            let prefix = String(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            throw APIError.rejected("Unexpected response from /auth/coder/start (expected JSON, got \(contentType.isEmpty ? "unknown" : contentType)): \(prefix)")
+        }
+        guard let code = http?.statusCode, (200..<300).contains(code) else {
+            throw APIError.rejected(json["error"]?.string ?? "HTTP \(http?.statusCode ?? 0)")
+        }
+        guard let id = json["flowId"]?.string, let authorize = json["authorizeUrl"]?.string else {
+            throw APIError.rejected("Invalid response from /auth/coder/start")
+        }
+        return (id, authorize)
     }
 
     /// A Result's `error` is a string or a typed object (SendMessageError and friends) whose
