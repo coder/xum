@@ -18,7 +18,7 @@ struct WorkspaceRowStateTests {
     private func watch(_ state: WorkspaceRowState) -> () -> Bool {
         let flag = Flag()
         withObservationTracking {
-            _ = (state.activity, state.attention, state.diff, state.unread, state.subAgents)
+            _ = (state.activity, state.attention, state.diff, state.unread, state.delegated)
         } onChange: { flag.fired = true }
         return { flag.fired }
     }
@@ -30,7 +30,8 @@ struct WorkspaceRowStateTests {
         guard case .object(var child) = workspaceJSON("c", parent: "a") else { throw CancellationError() }
         child["taskStatus"] = "running"
         s.upsert(try #require(Workspace(json: .object(child))))
-        #expect(a.subAgents == 1)
+        #expect(a.delegated.activeCount == 1)
+        #expect(s.listChildren["a"]?.map(\.id) == ["c"])
         #expect(aChanged())
         #expect(!bChanged())
     }

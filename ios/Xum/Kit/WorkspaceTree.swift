@@ -1,0 +1,321 @@
+import Foundation
+
+/// A best-of group or a workflow run's tasks under one parent
+/// (src/browser/components/ProjectSidebar/sidebarTaskGroups.ts SidebarTaskGroupModel).
+struct WorkspaceTaskGroup: Hashable, Sendable {
+    enum Kind: Hashable, Sendable { case bestOf, workflow }
+
+    /// The web's persisted-expansion key: `task:<parent>:<groupId>` or `workflow:<parent>:<runId>`.
+    var storageKey: String
+    var kind: Kind
+    var title: String
+    var totalCount: Int
+    var completedCount = 0
+    var runningCount = 0
+    var queuedCount = 0
+    var interruptedCount = 0
+    /// Members shown under the header, in display order.
+    var members: [Workspace]
+    /// While a member is queued or working the group starts expanded (D6).
+    var hasActiveMember: Bool { runningCount > 0 || queuedCount > 0 }
+
+    /// formatSidebarTaskGroupHeader.
+    var header: String { kind == .workflow ? "Workflow · \(title)" : "Best of \(totalCount) · \(title)" }
+
+    /// TaskGroupListItem's status line.
+    var statusLine: String {
+        var parts: [String] = []
+        if runningCount > 0 { parts.append("\(runningCount) running") }
+        if queuedCount > 0 { parts.append("\(queuedCount) queued") }
+        if completedCount > 0 { parts.append("\(completedCount) completed") }
+        if interruptedCount > 0 { parts.append("\(interruptedCount) interrupted") }
+        if members.count != totalCount { parts.append("\(members.count)/\(totalCount) visible") }
+        return parts.isEmpty ? "\(totalCount) \(kind == .workflow ? "tasks" : "candidates")" : parts.joined(separator: " · ")
+    }
+
+    /// Running wins over interrupted (getAggregateVisualState).
+    var isRunning: Bool { runningCount > 0 }
+    var isInterrupted: Bool { runningCount == 0 && interruptedCount > 0 }
+}
+
+/// One row under a root in the Workspaces list: an active sub-agent (with its own subtree) or a group.
+indirect enum WorkspaceTreeNode: Hashable, Sendable, Identifiable {
+    case workspace(Workspace, children: [WorkspaceTreeNode])
+    case group(WorkspaceTaskGroup)
+
+    var id: String {
+        switch self {
+        case .workspace(let w, _): w.id
+        case .group(let g): g.storageKey
+        }
+    }
+}
+
+/// A flattened row with its depth, for the list (see `WorkspaceTree.flatten`).
+struct WorkspaceTreeRow: Hashable, Sendable, Identifiable {
+    enum Content: Hashable, Sendable {
+        case workspace(Workspace)
+        case group(WorkspaceTaskGroup)
+    }
+
+    var content: Content
+    /// 1 for a root's direct children.
+    var depth: Int
+    /// nil when the row has nothing to expand.
+    var isExpanded: Bool?
+    /// The last row of its sibling run: its tree line ends at the row's middle.
+    var isLast: Bool
+    /// For each ancestor level above this row (outermost first): its line runs on past this row.
+    var continuing: [Bool] = []
+
+    var id: String {
+        switch content {
+        case .workspace(let w): w.id
+        case .group(let g): g.storageKey
+        }
+    }
+}
+
+/// The web sidebar's sub-agent tree (src/browser/utils/ui/workspaceFiltering.ts and
+/// src/browser/components/ProjectSidebar/sidebarTaskGroups.ts), from metadata and activity only.
+enum WorkspaceTree {
+    /// Children of each root that has any, in display order.
+    static func build(roots: [Workspace], all: [Workspace], activity: [String: WorkspaceActivity]) -> [String: [WorkspaceTreeNode]] {
+        let rows = all.filter { !$0.isSideChat && !$0.isArchived }
+        let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var childIds: Set<String> = []
+        for w in rows { if let p = w.parentWorkspaceId { childIds.insert(p) } }
+
+        // filterVisibleAgentRows: a child shows only while it is queued or working.
+        let visible = rows.filter { $0.parentWorkspaceId != nil && isShown($0, activity[$0.id]) }
+        let visibleIds = Set(visible.map(\.id))
+        let rootIds = Set(roots.map(\.id))
+
+        // computeAgentRowRenderMeta: an active descendant of an inactive sub-agent hangs off the
+        // nearest visible ancestor. A chain that never reaches a listed row is dropped
+        // (flattenWorkspaceTree drops orphans).
+        var kids: [String: [Workspace]] = [:]
+        for w in visible {
+            var parent = w.parentWorkspaceId
+            var seen: Set<String> = [w.id]
+            while let p = parent, !visibleIds.contains(p), !rootIds.contains(p) {
+                guard seen.insert(p).inserted, let up = byId[p] else { parent = nil; break }
+                parent = up.parentWorkspaceId
+            }
+            if let p = parent { kids[p, default: []].append(w) }
+        }
+
+        var allMembers: [String: [Workspace]] = [:]
+        for w in rows {
+            if let key = groupKey(w, hasChildren: childIds.contains(w.id)) { allMembers[key, default: []].append(w) }
+        }
+
+        func nodes(_ parentId: String, _ path: Set<String>) -> [WorkspaceTreeNode] {
+            let siblings = WorkspaceListStore.sortByRecency(kids[parentId] ?? [], activity)
+            let groups = taskGroups(siblings, childIds: childIds, allMembers: allMembers, activity: activity)
+            var out: [WorkspaceTreeNode] = []
+            var placed: Set<String> = []
+            for w in siblings {
+                if let key = groups.keyByMember[w.id], let g = groups.byKey[key] {
+                    if placed.insert(key).inserted { out.append(.group(g)) }
+                    continue
+                }
+                guard !path.contains(w.id) else { continue }
+                out.append(.workspace(w, children: nodes(w.id, path.union([w.id]))))
+            }
+            return out
+        }
+
+        var out: [String: [WorkspaceTreeNode]] = [:]
+        for r in roots {
+            let n = nodes(r.id, [r.id])
+            if !n.isEmpty { out[r.id] = n }
+        }
+        return out
+    }
+
+    /// The rows to draw under a root: a collapsed row hides its subtree. A workspace row starts
+    /// expanded, since the web sidebar always shows active sub-agents; a group starts expanded
+    /// while a member works (ProjectSidebar.tsx renderTaskGroupRows).
+    static func flatten(_ nodes: [WorkspaceTreeNode], expanded: [String: Bool], continuing: [Bool] = []) -> [WorkspaceTreeRow] {
+        var out: [WorkspaceTreeRow] = []
+        let depth = continuing.count + 1
+        for (i, node) in nodes.enumerated() {
+            let last = i == nodes.count - 1
+            switch node {
+            case .workspace(let w, let children):
+                let open = children.isEmpty ? nil : (expanded[w.id] ?? true)
+                out.append(WorkspaceTreeRow(content: .workspace(w), depth: depth, isExpanded: open, isLast: last, continuing: continuing))
+                if open == true { out += flatten(children, expanded: expanded, continuing: continuing + [!last]) }
+            case .group(let g):
+                let open = g.members.isEmpty ? nil : (expanded[g.storageKey] ?? g.hasActiveMember)
+                out.append(WorkspaceTreeRow(content: .group(g), depth: depth, isExpanded: open, isLast: last, continuing: continuing))
+                if open == true {
+                    for (j, m) in g.members.enumerated() {
+                        out.append(WorkspaceTreeRow(content: .workspace(m), depth: depth + 1, isExpanded: nil,
+                                                    isLast: j == g.members.count - 1, continuing: continuing + [!last]))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Rules
+
+    static func isShown(_ w: Workspace, _ a: WorkspaceActivity?) -> Bool {
+        isQueued(w) || isActive(w, a)
+    }
+
+    fileprivate static func taskStatus(_ w: Workspace) -> String? { w.raw["taskStatus"]?.string }
+    fileprivate static func executionStatus(_ w: Workspace) -> String? { w.raw["taskExecutionStatus"]?.string }
+
+    static func isQueued(_ w: Workspace) -> Bool { executionStatus(w) == "queued" || taskStatus(w) == "queued" }
+
+    /// agentTaskCompletion.ts hasCompletedAgentReport.
+    static func hasCompletedReport(_ w: Workspace) -> Bool {
+        let s = taskStatus(w)
+        return s == "reported" || (s == "interrupted" && !(w.raw["reportedAt"]?.string ?? "").isEmpty)
+    }
+
+    /// isWorkspaceDelegatedActivityActive.
+    static func isActive(_ w: Workspace, _ a: WorkspaceActivity?) -> Bool {
+        let exec = executionStatus(w), task = taskStatus(w)
+        if exec == "starting" || exec == "running" || task == "starting" || task == "running" || task == "awaiting_report" { return true }
+        // A report ends the agent turn, not its armed background monitors.
+        if (a?.activeBashMonitorCount ?? 0) > 0 { return true }
+        if hasCompletedReport(w) { return false }
+        return a?.isLiveActive == true
+    }
+
+    /// getGroupDescriptor: leaf members only; best-of wins over a workflow run.
+    static func groupKey(_ w: Workspace, hasChildren: Bool) -> String? {
+        guard let parent = w.parentWorkspaceId, !hasChildren else { return nil }
+        let bestOf = w.raw["bestOf"]
+        if let id = bestOf?["groupId"]?.string, !id.isEmpty {
+            guard (bestOf?["total"]?.double ?? 1) >= 2 else { return nil }
+            return "task:\(parent):\(id)"
+        }
+        if let run = w.raw["workflowTask"]?["runId"]?.string, !run.isEmpty { return "workflow:\(parent):\(run)" }
+        return nil
+    }
+
+    /// shortenWorkflowRunId: runs spawned before workflowName existed.
+    static func shortRunId(_ id: String) -> String { id.count > 12 ? String(id.prefix(12)) + "…" : id }
+
+    /// computeSidebarTaskGroups over one sibling run (already sorted for display).
+    private static func taskGroups(_ siblings: [Workspace], childIds: Set<String>, allMembers: [String: [Workspace]],
+                                   activity: [String: WorkspaceActivity]) -> (byKey: [String: WorkspaceTaskGroup], keyByMember: [String: String]) {
+        var visibleByKey: [String: [Workspace]] = [:]
+        var order: [String] = []
+        for w in siblings {
+            guard let key = groupKey(w, hasChildren: childIds.contains(w.id)) else { continue }
+            if visibleByKey[key] == nil { order.append(key) }
+            visibleByKey[key, default: []].append(w)
+        }
+        let index = Dictionary(siblings.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var byKey: [String: WorkspaceTaskGroup] = [:]
+        var keyByMember: [String: String] = [:]
+        for key in order {
+            let visible = visibleByKey[key] ?? []
+            let all = allMembers[key] ?? visible
+            let isWorkflow = key.hasPrefix("workflow:")
+            if !isWorkflow {
+                // Best-of members spawn together and sort next to each other; other rows in between break the group.
+                let idx = visible.compactMap { index[$0.id] }
+                guard visible.count >= 2, all.count >= 2, let lo = idx.min(), let hi = idx.max(), hi - lo + 1 == visible.count else { continue }
+            }
+            var g: WorkspaceTaskGroup
+            if isWorkflow {
+                let name = all.lazy.compactMap { $0.raw["workflowTask"]?["workflowName"]?.string }.first
+                let run = visible[0].raw["workflowTask"]?["runId"]?.string ?? ""
+                let members = visible.sorted { a, b in
+                    let (ca, cb) = (a.raw["createdAt"]?.string ?? "", b.raw["createdAt"]?.string ?? "")
+                    return ca != cb ? ca < cb : a.id < b.id
+                }
+                g = WorkspaceTaskGroup(storageKey: key, kind: .workflow, title: name ?? shortRunId(run), totalCount: all.count, members: members)
+            } else {
+                func bestOfIndex(_ w: Workspace) -> Double { w.raw["bestOf"]?["index"]?.double ?? .greatestFiniteMagnitude }
+                func byIndex(_ a: Workspace, _ b: Workspace) -> Bool { bestOfIndex(a) != bestOfIndex(b) ? bestOfIndex(a) < bestOfIndex(b) : a.id < b.id }
+                let sortedAll = all.sorted(by: byIndex)
+                let total = max(Int(sortedAll.first?.raw["bestOf"]?["total"]?.double ?? Double(all.count)), all.count)
+                g = WorkspaceTaskGroup(storageKey: key, kind: .bestOf, title: sortedAll.first?.displayName ?? "Task group",
+                                       totalCount: total, members: visible.sorted(by: byIndex))
+            }
+            for m in all {
+                // A reawakened child keeps its old report while it runs again: live state wins.
+                if isActive(m, activity[m.id]) { g.runningCount += 1 }
+                else if isQueued(m) { g.queuedCount += 1 }
+                else if hasCompletedReport(m) { g.completedCount += 1 }
+                else if taskStatus(m) == "interrupted" { g.interruptedCount += 1 }
+            }
+            byKey[key] = g
+            for m in visible { keyByMember[m.id] = key }
+        }
+        return (byKey, keyByMember)
+    }
+}
+
+/// Active and queued descendants of a row (workspaceFiltering.ts WorkspaceDelegatedActivity).
+struct DelegatedActivity: Hashable, Sendable {
+    var activeCount = 0
+    var queuedCount = 0
+    var workflowActiveCount = 0
+    var workflowQueuedCount = 0
+
+    /// AgentListItem.tsx formatDelegatedActivityText.
+    var text: String? {
+        func agents(_ n: Int, _ label: String) -> String { "\(n) sub-agent\(n == 1 ? "" : "s") \(label)" }
+        var parts: [String] = []
+        if activeCount > 0 {
+            if workflowActiveCount > 0 { parts.append("Workflow running") }
+            parts.append(agents(activeCount, "active"))
+            if queuedCount > 0 { parts.append("\(queuedCount) queued") }
+        } else if queuedCount > 0 {
+            if workflowQueuedCount > 0 { parts.append("Workflow queued") }
+            parts.append(agents(queuedCount, "queued"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+extension WorkspaceTree {
+    /// computeDelegatedActivityByWorkspaceId: each row counts all of its descendants, not itself.
+    static func delegatedActivity(_ all: [Workspace], activity: [String: WorkspaceActivity]) -> [String: DelegatedActivity] {
+        let rows = all.filter { !$0.isSideChat }
+        let ids = Set(rows.map(\.id))
+        var kids: [String: [Workspace]] = [:]
+        for w in rows { if let p = w.parentWorkspaceId, ids.contains(p) { kids[p, default: []].append(w) } }
+        var out: [String: DelegatedActivity] = [:]
+        var visited: Set<String> = []
+
+        func traverse(_ w: Workspace, _ workflowOwned: Bool, _ path: Set<String>) -> DelegatedActivity {
+            if path.contains(w.id) { return DelegatedActivity() }
+            if visited.contains(w.id) { return out[w.id] ?? DelegatedActivity() }
+            let own = workflowOwned || w.raw["workflowTask"].map { !$0.isNull } == true
+            var d = DelegatedActivity()
+            for c in kids[w.id] ?? [] {
+                let childOwned = own || c.raw["workflowTask"].map { !$0.isNull } == true
+                if isActive(c, activity[c.id]) {
+                    d.activeCount += 1
+                    if childOwned { d.workflowActiveCount += 1 }
+                } else if executionStatus(c) == "queued" || (!hasCompletedReport(c) && taskStatus(c) == "queued") {
+                    d.queuedCount += 1
+                    if childOwned { d.workflowQueuedCount += 1 }
+                }
+                let sub = traverse(c, childOwned, path.union([w.id]))
+                d.activeCount += sub.activeCount
+                d.queuedCount += sub.queuedCount
+                d.workflowActiveCount += sub.workflowActiveCount
+                d.workflowQueuedCount += sub.workflowQueuedCount
+            }
+            visited.insert(w.id)
+            if d.activeCount > 0 || d.queuedCount > 0 { out[w.id] = d }
+            return d
+        }
+        for w in rows where w.parentWorkspaceId.map({ !ids.contains($0) }) ?? true {
+            _ = traverse(w, w.raw["workflowTask"].map { !$0.isNull } == true, [])
+        }
+        return out
+    }
+}

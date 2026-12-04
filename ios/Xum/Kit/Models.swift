@@ -93,6 +93,10 @@ struct WorkspaceActivity: Hashable, Sendable {
     var hasTodos: Bool
     /// The streaming turn is a compaction (the web does not notify for those).
     var isCompaction: Bool
+    /// Pending, running or backgrounded top-level workflow runs of this workspace.
+    var activeWorkflowRunIds: [String] = []
+    /// Background bash processes with an armed wake-on-match monitor.
+    var activeBashMonitorCount = 0
 
     init(json: JSONValue) {
         recency = json["recency"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -107,7 +111,13 @@ struct WorkspaceActivity: Hashable, Sendable {
         todoStatus = status(json["todoStatus"])
         hasTodos = json["hasTodos"]?.bool ?? false
         isCompaction = json["isCompaction"]?.bool ?? false
+        activeWorkflowRunIds = json["activeWorkflowRunIds"]?.array?.compactMap(\.string) ?? []
+        activeBashMonitorCount = Int(json["activeBashMonitorCount"]?.double ?? 0)
     }
+
+    /// src/browser/utils/ui/workspaceFiltering.ts isWorkspaceSidebarStateWorking, from what the
+    /// activity stream carries: a stream, a workflow run or an armed bash monitor.
+    var isLiveActive: Bool { streaming || !activeWorkflowRunIds.isEmpty || activeBashMonitorCount > 0 }
 
     var statusLine: StatusLine? { displayStatus ?? todoStatus }
 }

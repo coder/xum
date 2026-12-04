@@ -1,0 +1,128 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// The web sidebar's sub-agent tree rules (workspaceFiltering.ts, sidebarTaskGroups.ts and their tests).
+struct WorkspaceTreeTests {
+    private func ws(_ id: String, parent: String? = nil, task: String? = nil, exec: String? = nil, reportedAt: String? = nil,
+                    run: String? = nil, workflow: String? = nil, bestOf: (group: String, index: Int, total: Int)? = nil,
+                    createdAt: String? = nil) -> Workspace {
+        guard case .object(var o) = workspaceJSON(id, parent: parent, createdAt: createdAt) else { fatalError() }
+        if let task { o["taskStatus"] = .string(task) }
+        if let exec { o["taskExecutionStatus"] = .string(exec) }
+        if let reportedAt { o["reportedAt"] = .string(reportedAt) }
+        if let run {
+            var t: [String: JSONValue] = ["runId": .string(run)]
+            if let workflow { t["workflowName"] = .string(workflow) }
+            o["workflowTask"] = .object(t)
+        }
+        if let b = bestOf { o["bestOf"] = ["groupId": .string(b.group), "index": .number(Double(b.index)), "total": .number(Double(b.total))] }
+        return Workspace(json: .object(o))!
+    }
+
+    private func act(streaming: Bool = false, monitors: Int = 0, recency: Double = 0) -> WorkspaceActivity {
+        WorkspaceActivity(json: ["recency": .number(recency), "streaming": .bool(streaming), "activeBashMonitorCount": .number(Double(monitors))])
+    }
+
+    private func tree(_ all: [Workspace], _ activity: [String: WorkspaceActivity] = [:]) -> [String: [WorkspaceTreeNode]] {
+        WorkspaceTree.build(roots: all.filter { $0.parentWorkspaceId == nil }, all: all, activity: activity)
+    }
+
+    @Test func onlyQueuedOrWorkingChildrenShow() {
+        let all = [ws("p"), ws("run", parent: "p", task: "running"), ws("q", parent: "p", task: "queued"),
+                   ws("done", parent: "p", task: "reported"), ws("idle", parent: "p"), ws("live", parent: "p")]
+        let ids = Set(tree(all, ["live": act(streaming: true)])["p"]?.map(\.id) ?? [])
+        #expect(ids == ["run", "q", "live"])
+    }
+
+    @Test func aReportedChildStaysWhileItsBashMonitorIsArmed() {
+        let all = [ws("p"), ws("c", parent: "p", task: "reported")]
+        #expect(tree(all, ["c": act(monitors: 1)])["p"]?.map(\.id) == ["c"])
+        #expect(tree(all, ["c": act(streaming: true)])["p"] == nil)
+    }
+
+    @Test func anActiveGrandchildOfAnIdleChildHangsOffTheNearestShownAncestor() {
+        let all = [ws("p"), ws("mid", parent: "p", task: "reported"), ws("leaf", parent: "mid", task: "running"),
+                   ws("orphan", parent: "gone", task: "running")]
+        let t = tree(all)
+        #expect(t["p"]?.map(\.id) == ["leaf"])
+        #expect(t["orphan"] == nil && t.values.flatMap { $0 }.allSatisfy { $0.id != "orphan" })
+    }
+
+    @Test func workflowTasksGroupPerRunWithTheWebsCounts() throws {
+        let all = [ws("p"),
+                   ws("a", parent: "p", task: "running", run: "r1", workflow: "sse-parser", createdAt: "2026-01-02T00:00:00Z"),
+                   ws("b", parent: "p", task: "queued", run: "r1", createdAt: "2026-01-01T00:00:00Z"),
+                   ws("c", parent: "p", task: "reported", run: "r1"),
+                   ws("d", parent: "p", task: "running", run: "inline-a9af5e5c3d")]
+        let nodes = try #require(tree(all)["p"])
+        let groups = nodes.compactMap { if case .group(let g) = $0 { g } else { nil } }
+        #expect(groups.count == 2)
+        let r1 = try #require(groups.first { $0.storageKey == "workflow:p:r1" })
+        #expect(r1.header == "Workflow · sse-parser")
+        // Spawn order, and the reported task counts but is not drawn.
+        #expect(r1.members.map(\.id) == ["b", "a"])
+        #expect(r1.statusLine == "1 running · 1 queued · 1 completed · 2/3 visible")
+        let other = try #require(groups.first { $0.storageKey == "workflow:p:inline-a9af5e5c3d" })
+        #expect(other.header == "Workflow · inline-a9af5…")
+    }
+
+    @Test func aMemberWithItsOwnSubAgentsLeavesTheGroup() {
+        let all = [ws("p"), ws("a", parent: "p", task: "running", run: "r"), ws("b", parent: "p", task: "running", run: "r"),
+                   ws("b1", parent: "b", task: "running")]
+        let nodes = tree(all)["p"] ?? []
+        #expect(nodes.contains { $0.id == "workflow:p:r" })
+        guard let b = nodes.first(where: { $0.id == "b" }), case .workspace(_, let kids) = b else {
+            Issue.record("b renders as its own subtree"); return
+        }
+        #expect(kids.map(\.id) == ["b1"])
+    }
+
+    @Test func bestOfNeedsTwoAdjacentMembersAndWinsOverAWorkflowRun() {
+        let pair = [ws("p"), ws("x", parent: "p", task: "running", run: "r", bestOf: ("g", 1, 2)),
+                    ws("y", parent: "p", task: "running", bestOf: ("g", 0, 2))]
+        let nodes = tree(pair)["p"] ?? []
+        guard case .group(let g)? = nodes.first, nodes.count == 1 else { Issue.record("one best-of group"); return }
+        #expect(g.header == "Best of 2 · y")
+        #expect(g.members.map(\.id) == ["y", "x"])
+        let lone = [ws("p"), ws("x", parent: "p", task: "running", bestOf: ("g", 0, 2)), ws("y", parent: "p", task: "reported", bestOf: ("g", 1, 2))]
+        #expect(tree(lone)["p"]?.map(\.id) == ["x"])
+    }
+
+    @Test func aReawakenedMemberCountsAsRunningOverItsOldReport() throws {
+        let all = [ws("p"), ws("a", parent: "p", task: "interrupted", exec: "running", reportedAt: "2026-01-01T00:00:00Z", run: "r")]
+        guard case .group(let g)? = tree(all)["p"]?.first else { Issue.record("group"); return }
+        #expect(g.runningCount == 1 && g.completedCount == 0)
+    }
+
+    @Test func rowsStartOpenAndGroupsOpenWhileAMemberWorks() {
+        let member = ws("m", parent: "c", task: "running")
+        let active = WorkspaceTaskGroup(storageKey: "workflow:p:r", kind: .workflow, title: "r", totalCount: 1, runningCount: 1, members: [member])
+        var idle = active
+        idle.storageKey = "workflow:p:s"
+        idle.runningCount = 0
+        idle.completedCount = 1
+        let nodes: [WorkspaceTreeNode] = [
+            .workspace(ws("c", parent: "p", task: "running"), children: [.workspace(ws("g", parent: "c", task: "running"), children: [])]),
+            .group(active), .group(idle),
+        ]
+        let open = WorkspaceTree.flatten(nodes, expanded: [:])
+        #expect(open.map(\.id) == ["c", "g", "workflow:p:r", "m", "workflow:p:s"])
+        #expect(open.map(\.depth) == [1, 2, 1, 2, 1])
+        // The first child's line runs on past its grandchild; the last row's ends at its middle.
+        #expect(open[1].continuing == [true])
+        #expect(open.last?.isLast == true && open[0].isLast == false)
+        let toggled = WorkspaceTree.flatten(nodes, expanded: ["c": false, "workflow:p:r": false, "workflow:p:s": true])
+        #expect(toggled.map(\.id) == ["c", "workflow:p:r", "workflow:p:s", "m"])
+    }
+
+    @Test func delegatedActivityCountsAllDescendantsAndWorkflowWork() {
+        let all = [ws("p"), ws("a", parent: "p", task: "running"), ws("w", parent: "a", task: "running", run: "r"),
+                   ws("q", parent: "p", task: "queued"), ws("done", parent: "p", task: "reported")]
+        let d = WorkspaceTree.delegatedActivity(all, activity: [:])
+        #expect(d["p"] == DelegatedActivity(activeCount: 2, queuedCount: 1, workflowActiveCount: 1, workflowQueuedCount: 0))
+        #expect(d["p"]?.text == "Workflow running · 2 sub-agents active · 1 queued")
+        #expect(d["a"]?.text == "Workflow running · 1 sub-agent active")
+        #expect(d["done"] == nil)
+    }
+}

@@ -108,7 +108,15 @@ struct WorkspacesView: View {
             ForEach(sections) { section in
                 Section {
                     ForEach(section.items) { w in
-                        WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil)
+                        let expanded = list.isExpanded(w.id)
+                        WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
+                                         disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) })
+                        if expanded == true {
+                            let rows = list.treeRows(w.id)
+                            ForEach(rows) { row in
+                                treeRow(row, list: list, endsTree: row.id == rows.last?.id)
+                            }
+                        }
                     }
                 } header: {
                     sectionHeader(section, first: section.id == sections.first?.id)
@@ -187,6 +195,21 @@ struct WorkspacesView: View {
         .accessibilityLabel("Filter")
     }
 
+    /// A sub-agent or task group under a root (the web sidebar's tree, `WorkspaceTree`).
+    @ViewBuilder private func treeRow(_ row: WorkspaceTreeRow, list: WorkspaceListStore, endsTree: Bool) -> some View {
+        let disclosure = row.isExpanded.map { e in (e, { list.toggleExpanded(row.id, showing: e) }) }
+        switch row.content {
+        case .workspace(let w):
+            WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
+                             disclosure: disclosure, tree: row, endsTree: endsTree)
+        case .group(let g):
+            TaskGroupRow(group: g, row: row, sidebar: sidebar, endsTree: endsTree, isExpanded: row.isExpanded) {
+                if let e = row.isExpanded { list.toggleExpanded(row.id, showing: e) }
+            }
+            .opacity(offline == nil ? 1 : 0.5)
+        }
+    }
+
     /// "All" reads no live dictionary, so an activity event does not re-render the list.
     private func filteredSections(_ list: WorkspaceListStore) -> [WorkspaceSection] {
         guard filter != .all else { return list.listSections }
@@ -205,6 +228,12 @@ private struct WorkspaceListRow: View {
     let state: WorkspaceRowState
     let sidebar: Bool
     let dimmed: Bool
+    /// The chevron's state and action, for a row with children.
+    var disclosure: (expanded: Bool, toggle: () -> Void)?
+    /// Set for a row under a root: its depth and tree lines.
+    var tree: WorkspaceTreeRow?
+    /// The last row under its root draws the separator under the tree.
+    var endsTree = false
 
     var body: some View {
         let w = workspace
@@ -216,13 +245,21 @@ private struct WorkspaceListRow: View {
             attention: state.attention,
             selected: selected,
             diff: state.diff,
-            subAgents: state.subAgents,
+            delegated: state.delegated,
             sidebar: sidebar,
-            unread: unread
+            unread: unread,
+            disclosure: disclosure,
+            compact: tree != nil
         )
-        Button { model.open(w.id) } label: { rowView }
+        Button { model.open(w.id) } label: {
+            HStack(spacing: 2) {
+                if let tree { TreeLines(row: tree, bleed: sidebar ? 0 : 10) }
+                rowView
+            }
+        }
             .accessibilityLabel(rowView.accessibilityText)
-            .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: w.isScratch ? 52 : 62))
+            .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: tree != nil ? 48 : w.isScratch ? 52 : 62))
+            .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
                 WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread))
@@ -264,14 +301,19 @@ struct WorkspaceRow: View {
     let attention: Attention?
     let selected: Bool
     var diff: (added: Int, removed: Int)?
-    var subAgents = 0
+    var delegated = DelegatedActivity()
     var sidebar = false
     /// The web's unread state: activity since this iPhone last showed the chat.
     var unread = false
+    /// The chevron of a row with sub-agents or tasks (Coder iOS ChatRowView's expand button).
+    var disclosure: (expanded: Bool, toggle: () -> Void)?
+    /// A row under a root: a smaller mark, no time or runtime prefix.
+    var compact = false
 
     private var mark: StatusAppearance {
         StatusAppearance.listMark(
-            streaming: activity?.streaming == true,
+            // AgentListItem getVisualState: a workflow run or a working sub-agent keeps the row active.
+            streaming: activity?.streaming == true || activity?.activeWorkflowRunIds.isEmpty == false || delegated.activeCount > 0,
             attention: attention,
             done: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
             scratch: workspace.isScratch
@@ -288,8 +330,8 @@ struct WorkspaceRow: View {
     }
 
     var body: some View {
-        HStack(spacing: XumMetrics.space12) {
-            StatusGlyph(appearance: mark)
+        HStack(spacing: compact ? XumMetrics.space8 : XumMetrics.space12) {
+            StatusGlyph(appearance: mark, size: compact ? 16 : XumMetrics.statusGlyph)
             VStack(alignment: .leading, spacing: 2) {
                 Text(workspace.displayName)
                     .textStyle(.rowTitle)
@@ -298,17 +340,22 @@ struct WorkspaceRow: View {
                 if let line = secondLine { line.textStyle(.caption).lineLimit(1) }
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 5) {
-                Text(time)
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .monospacedDigit()
-                if unread {
-                    StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
-                } else if let diff, diff.added + diff.removed > 0 {
-                    DiffStatText(additions: diff.added, deletions: diff.removed)
+            if compact {
+                if unread { StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread") }
+            } else {
+                VStack(alignment: .trailing, spacing: 5) {
+                    Text(time)
+                        .textStyle(.caption)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .monospacedDigit()
+                    if unread {
+                        StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
+                    } else if let diff, diff.added + diff.removed > 0 {
+                        DiffStatText(additions: diff.added, deletions: diff.removed)
+                    }
                 }
             }
+            if let disclosure { DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle) }
         }
         .contentShape(Rectangle())
     }
@@ -340,18 +387,32 @@ struct WorkspaceRow: View {
     /// The waiting or error text in its status color; otherwise the server's status message.
     private var secondLine: Text? {
         var parts: [Text] = []
-        if let runtimePrefix { parts.append(Text(runtimePrefix).foregroundStyle(XumColor.contentLink)) }
+        if !compact, let runtimePrefix { parts.append(Text(runtimePrefix).foregroundStyle(XumColor.contentLink)) }
         switch attention {
         case .error(let m)?: parts.append(Text("Stopped: \(m)").foregroundStyle(XumColor.destructive))
         case let a?: parts.append(Text(a.line).foregroundStyle(XumColor.warning))
         case nil:
-            if let m = activity?.statusLine?.message, !m.isEmpty { parts.append(Text(m).foregroundStyle(XumColor.contentSecondary)) }
+            if let m = activity?.statusLine?.message, !m.isEmpty {
+                parts.append(Text(m).foregroundStyle(XumColor.contentSecondary))
+            } else if let m = activityText {
+                parts.append(Text(m).foregroundStyle(XumColor.contentSecondary))
+            }
         }
-        if subAgents > 0 { parts.append(Text("\(subAgents) sub-agent\(subAgents == 1 ? "" : "s")").foregroundStyle(XumColor.contentSecondary)) }
         guard var line = parts.first else { return nil }
         let separator = Text(" · ").foregroundStyle(XumColor.contentSecondary)
         for p in parts.dropFirst() { line = Text("\(line)\(separator)\(p)") }
         return line
+    }
+
+    /// AgentListItem.tsx: with no status of its own, a row says what keeps it busy: its workflow
+    /// runs, then an armed background bash monitor, then its working sub-agents.
+    private var activityText: String? {
+        let runs = activity?.activeWorkflowRunIds.count ?? 0, monitors = activity?.activeBashMonitorCount ?? 0
+        if activity?.streaming != true {
+            if runs > 0 { return runs == 1 ? "Workflow running" : "\(runs) workflows running" }
+            if monitors > 0 { return monitors == 1 ? "Watching background bash" : "Watching \(monitors) background bashes" }
+        }
+        return delegated.text
     }
 
     /// A Coder workspace is `ssh` with a `coder` object (runtime.ts), so test for that first.
