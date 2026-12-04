@@ -21,24 +21,12 @@ make dev-server-sandbox
 
 ## What it does
 
-- Creates a fresh temporary `XUM_ROOT` directory
-- Copies these files into the sandbox if present (unless disabled by flags):
-  - `providers.jsonc` (provider config)
-  - `config.json` (project list)
-  - Each file is seeded independently from the first root that has it
-    (`$XUM_ROOT`, then leftover `$MUX_ROOT`, then `~/.xum[-dev]`, then
-    leftover `~/.mux[-dev]` / `~/.cmux`), so a root with only `config.json`
-    doesn't drop provider config
-- Provider credential env vars are stripped from the server's env when they
-  could silently override or mismatch the intended setup: all of them with
-  `--clean-providers` (including Bedrock's `AWS_REGION` and
-  `AWS_BEARER_TOKEN_BEDROCK`; shared AWS credentials like `AWS_PROFILE` are
-  kept); otherwise only `*_BASE_URL` env vars that would shadow a seeded
-  `providers.jsonc` entry that has an `apiKey` but no explicit `baseUrl`
-  (API key env vars are always kept so env-key fallback still works)
-- Picks free ports (`BACKEND_PORT`, `VITE_PORT`)
-- Disables tutorials by default inside the sandbox (`XUM_ENABLE_TUTORIALS_IN_SANDBOX=1` opts back in)
-- Makes Vite accept loopback Host headers only (`localhost` and IPs). On a Coder workspace it also accepts the one port-forward host for the sandbox's Vite port, built from `XUM_PROXY_URI`, else `VSCODE_PROXY_URI`. The startup banner prints an `Allowed hosts:` line, and a `WARNING` that names the variable when that template yields no host (set `XUM_VITE_ALLOWED_HOSTS=<host>` then)
+`scripts/dev-server-sandbox.ts` (seeding and env stripping: `scripts/sandboxUtils.ts`):
+
+- Creates a fresh temporary `XUM_ROOT` and seeds `providers.jsonc` and `config.json` into it, each from the first root that has it
+- Strips provider env vars that could silently override or mismatch the seeded setup (API key env vars stay unless `--clean-providers`)
+- Picks free ports (`BACKEND_PORT`, `VITE_PORT`) and turns tutorials off
+- Makes Vite accept loopback Host headers only, plus the sandbox's Coder port-forward host. The startup banner prints an `Allowed hosts:` line, and a `WARNING` when no port-forward host could be built (set `XUM_VITE_ALLOWED_HOSTS=<host>` then)
 - Runs `make dev-server` with those env overrides
 
 ## Agent usage with `bash.monitor`
@@ -120,31 +108,7 @@ The stream is on again in every new `agent-browser` daemon: after `agent-browser
 
 ## Options
 
-```bash
-# Start with a clean instance (do not copy providers or projects)
-make dev-server-sandbox DEV_SERVER_SANDBOX_ARGS="--clean-providers --clean-projects"
-
-# Skip copying providers.jsonc
-make dev-server-sandbox DEV_SERVER_SANDBOX_ARGS="--clean-providers"
-
-# Clear projects from config.json (preserves other config)
-make dev-server-sandbox DEV_SERVER_SANDBOX_ARGS="--clean-projects"
-
-# Use a specific root to seed from (default: per-file from $XUM_ROOT, leftover $MUX_ROOT, ~/.xum[-dev], leftover ~/.mux[-dev] / ~/.cmux)
-SEED_XUM_ROOT=~/.xum-dev make dev-server-sandbox
-
-# Keep the sandbox root directory after exit (useful for debugging)
-KEEP_SANDBOX=1 make dev-server-sandbox
-
-# Pin ports (must be different)
-BACKEND_PORT=3001 VITE_PORT=5174 make dev-server-sandbox
-
-# Re-enable tutorials for sandbox dogfooding
-XUM_ENABLE_TUTORIALS_IN_SANDBOX=1 make dev-server-sandbox
-
-# Override which make binary to use
-MAKE=gmake make dev-server-sandbox
-```
+Flags: `bun scripts/dev-server-sandbox.ts --help`. Env overrides (seed root, ports, `KEEP_SANDBOX`, `MAKE`): the header comment of `scripts/dev-server-sandbox.ts`.
 
 ## Security notes
 
@@ -154,4 +118,4 @@ MAKE=gmake make dev-server-sandbox
 - The sandbox root directory is created on disk (usually under your system temp dir).
 - This flow intentionally **does not** copy `secrets.json`.
 - Vite reaches the backend over a Unix socket in a private folder (`/tmp/xum-dev-<uid>/b<backend port>-<backend host>.sock`, or under `$XDG_RUNTIME_DIR`; when another account made that folder first, `make` prints why and uses a fresh private folder next to it), so no other account can take the backend's place while its TCP port is free during a restart. The TCP port stays for `xum api`, curl and scripts. Windows keeps TCP for the Vite hop.
-- A socket path over about 100 bytes makes the backend refuse to start, with a message that names the limit. Set `XUM_BACKEND_SOCKET` to a shorter path. Nothing falls back to TCP.
+- A socket path over 107 bytes (103 on macOS; `MAX_UNIX_SOCKET_PATH_BYTES` in `src/node/utils/privateUnixSocketFolder.ts`) makes the backend refuse to start, with a message that names the limit. Set `XUM_BACKEND_SOCKET` to a shorter path. Nothing falls back to TCP.

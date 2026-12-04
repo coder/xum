@@ -50,19 +50,10 @@ robust testing strategy.
 When fixing bugs, always start with the test (practice TDD). Reproduce the bug in the test, then fix
 the production code, then verify the test passes.
 
-## Test Runtime
-
-All tests in `tests/` are run under `bun x jest` with `TEST_INTEGRATION=1` set.
-
-Otherwise, tests that live in `src/` run under `bun test` (generally these are unit tests).
-
 ## Runtime & Checks
 
-- Never kill the running Xum process; rely on the following for local validation:
-  - `make typecheck`
-  - `make static-check` (fast local lint/typecheck/fmt path; oxlint only, no type-aware lint rules)
-  - `make static-check-full` (adds type-aware ESLint on all files, docs link and bench-agent validation used in CI)
-  - targeted test invocations (e.g. `bun x jest tests/ipc/sendMessage.test.ts -t "pattern"`)
+- Runners and check targets: `make help` and the `test-integration` target in `Makefile` (`src/` runs under `bun test`, `tests/` under `bun x jest` with `TEST_INTEGRATION=1`).
+- Never kill the running Xum process; validate with typecheck, static checks and targeted test invocations (e.g. `bun x jest tests/ipc/planReview.test.ts -t "pattern"`).
 - Only wait on CI to pass when local, targeted checks pass.
 - Prefer surgical test invocations over running full suites.
 - Keep utils pure or parameterize external effects for easier testing.
@@ -78,7 +69,7 @@ Otherwise, tests that live in `src/` run under `bun test` (generally these are u
 
 - Ensure all UI changes are captured by at least one story.
   - Many changes will already be captured by an existing story.
-- Only use full-app stories (`App.*.stories.tsx`). Do not add isolated component stories, even for small UI changes (they are not used/accepted in this repo).
+- Stories live where `.storybook/main.ts` collects them: full-app stories in `src/browser/stories/App.*.stories.tsx`, component stories beside the component under `src/browser/components/` or `src/browser/features/`.
 - Use play functions with `storybook/test` utilities (`within`, `userEvent`, `waitFor`) to interact with the UI and set up the desired visual state. Do not add props to production components solely for storybook convenience.
 - Keep story data deterministic: avoid `Math.random()`, `Date.now()`, or other non-deterministic values in story setup. Pass explicit values when ordering or timing matters for visual stability.
 - Scroll stabilization: After async operations that change element sizes (Shiki highlighting, Mermaid rendering, tool expansion), wait for `useAutoScroll`'s ResizeObserver RAF to complete. Use double-RAF: `await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`.

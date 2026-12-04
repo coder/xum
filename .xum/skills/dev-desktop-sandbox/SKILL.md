@@ -17,35 +17,10 @@ make dev-desktop-sandbox
 
 ## What it does
 
-- Creates a fresh temporary `XUM_ROOT` directory
-- Copies these files into the sandbox if present (unless disabled by flags):
-  - `providers.jsonc` (provider config)
-  - `config.json` (project list)
-  - Each file is seeded independently from the first root that has it
-    (`$XUM_ROOT`, then leftover `$MUX_ROOT`, then `~/.xum[-dev]`, then
-    leftover `~/.mux[-dev]` / `~/.cmux`), so a root with only `config.json`
-    doesn't drop provider config
-- Provider credential env vars are stripped from the child processes' env when
-  they could silently override or mismatch the intended setup: all of them with
-  `--clean-providers` (including Bedrock's `AWS_REGION` and
-  `AWS_BEARER_TOKEN_BEDROCK`; shared AWS credentials like `AWS_PROFILE` are
-  kept); otherwise only `*_BASE_URL` env vars that would shadow a seeded
-  `providers.jsonc` entry that has an `apiKey` but no explicit `baseUrl`
-  (API key env vars are always kept so env-key fallback still works)
-- Picks free ports:
-  - Vite devserver port (used by the renderer)
-  - Electron remote debugging port (optional)
-- Disables tutorials by default inside the sandbox (`XUM_ENABLE_TUTORIALS_IN_SANDBOX=1` opts back in)
-- Runs `make dev` with:
-  - `XUM_ROOT=<temp>`
-  - `XUM_VITE_PORT=<free-port>`
-- Waits for Vite to be reachable, then runs `make build-static` (Electron expects `dist/splash.html`)
-- Launches Electron (`bunx electron .`) with:
-  - `XUM_ROOT=<temp>`
-  - `XUM_DEVSERVER_HOST=127.0.0.1`
-  - `XUM_DEVSERVER_PORT=<vite-port>`
-  - `XUM_SERVER_PORT=0` by default (avoids `EADDRINUSE` if your `config.json` pins `apiServerPort`)
-  - `XUM_ALLOW_MULTIPLE_INSTANCES=1` and leftover `CMUX_ALLOW_MULTIPLE_INSTANCES=1`
+`scripts/dev-desktop-sandbox.ts` seeds a temporary `XUM_ROOT` and strips provider env vars as the [dev-server sandbox](../dev-server-sandbox/SKILL.md) does, then:
+
+- Runs `make dev` on a free Vite port, waits for Vite, and runs `make build-static` (Electron expects `dist/splash.html`)
+- Launches Electron with the sandbox root, multiple instances allowed, and `XUM_SERVER_PORT=0` by default (avoids `EADDRINUSE` if your `config.json` pins `apiServerPort`)
 
 ## Agent usage with `bash.monitor`
 
@@ -69,43 +44,7 @@ After a readiness wake, read the sandbox output with `task_await` to find the po
 
 ## Options
 
-```bash
-# Start with a clean instance (do not copy providers or projects)
-make dev-desktop-sandbox DEV_DESKTOP_SANDBOX_ARGS="--clean-providers --clean-projects"
-
-# Skip copying providers.jsonc
-make dev-desktop-sandbox DEV_DESKTOP_SANDBOX_ARGS="--clean-providers"
-
-# Clear projects from config.json (preserves other config)
-make dev-desktop-sandbox DEV_DESKTOP_SANDBOX_ARGS="--clean-projects"
-
-# Use a specific root to seed from (default: per-file from $XUM_ROOT, leftover $MUX_ROOT, ~/.xum[-dev], leftover ~/.mux[-dev] / ~/.cmux)
-SEED_XUM_ROOT=~/.xum-dev make dev-desktop-sandbox
-
-# Keep the sandbox root directory after exit (useful for debugging)
-KEEP_SANDBOX=1 make dev-desktop-sandbox
-
-# Pin Vite port
-VITE_PORT=5174 make dev-desktop-sandbox
-
-# Control how long we wait for Vite to come up (ms)
-VITE_READY_TIMEOUT_MS=120000 make dev-desktop-sandbox
-
-# Re-enable tutorials for sandbox dogfooding
-XUM_ENABLE_TUTORIALS_IN_SANDBOX=1 make dev-desktop-sandbox
-
-# Enable/pin Electron remote debugging port (defaults to an auto-picked free port)
-ELECTRON_DEBUG_PORT=9223 make dev-desktop-sandbox
-
-# Disable Electron remote debugging entirely
-ELECTRON_DEBUG_PORT=0 make dev-desktop-sandbox
-
-# Override the internal API server port (defaults to 0/random for sandboxes)
-XUM_SERVER_PORT=3772 make dev-desktop-sandbox
-
-# Override which make binary to use
-MAKE=gmake make dev-desktop-sandbox
-```
+Flags: `bun scripts/dev-desktop-sandbox.ts --help`. Env overrides (seed root, Vite port and timeout, `ELECTRON_DEBUG_PORT`, `KEEP_SANDBOX`, `MAKE`): the header comment of `scripts/dev-desktop-sandbox.ts`. `XUM_SERVER_PORT=<port>` pins the API server port.
 
 ## Optional: deeper Electron isolation (`XUM_E2E=1`)
 
@@ -119,6 +58,4 @@ XUM_E2E=1 make dev-desktop-sandbox
 
 ## Security notes
 
-- `providers.jsonc` may contain API keys.
-- The sandbox root directory is created on disk (usually under your system temp dir).
-- This flow intentionally **does not** copy `secrets.json`.
+See [dev-server-sandbox](../dev-server-sandbox/SKILL.md#security-notes): the same seeding applies, so the sandbox root holds `providers.jsonc` (which may contain API keys) and never `secrets.json`.

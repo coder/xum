@@ -39,15 +39,13 @@ _Automated by the `<workflow-name>` workflow (GitHub Actions)._
 - If a PR is already open for your change, keep it up to date with the latest commits; don't leave it stale.
 - When updating a PR, ensure the title and body describe the **entire** diff against the base branch—not just the most recent commit or push.
 - Never enable auto-merge or merge into `main` yourself. The user must explicitly merge PRs.
-- Open a PR ready for review when it is meant to land, not as a draft. `pr.yml` runs on `ready_for_review`, so `gh pr ready` reruns every PR job plus the story lane that skips drafts, and Codex reviews the head again.
+- Open a PR ready for review when it is meant to land, not as a draft: drafts skip the PR story lane, and `gh pr ready` reruns every PR job (see the `pull_request` triggers in `.github/workflows/pr.yml`).
 
 ## CI & Validation
 
 - Prefer local validation first (e.g., `make static-check` or a targeted test subset) because CI waiting can take 10+ minutes.
 - Before the first push of a fix, find every other code path that reads the same input or makes the same decision. Search for the function, the constant, the file name and the error text. Make each one agree with the fix and cover it with a test, or say in the PR body why it does not need the change. For a CI path filter, list every file that the job reads (configs, `Makefile`, `package.json`, `bun.lock`, the workflow file) and check that a change to each one triggers the job.
-- Use `./scripts/wait_pr_ready.sh <pr_number>` as the default last-step helper when there's no more useful local work left.
-- `wait_pr_ready.sh` polls the Codex, CI checks, and (when requested) `coder-agents-review` gates together and fails fast on the first terminal failure.
-- Use `./scripts/wait_pr_checks.sh <pr_number>` and `./scripts/wait_pr_codex.sh <pr_number>` directly only when you need to debug a specific gate. They print counts: `gh pr view <pr_number> --json statusCheckRollup` lists the checks, and `./scripts/check_codex_comments.sh <pr_number>` lists the Codex findings.
+- Use `./scripts/wait_pr_ready.sh <pr_number>` as the default last-step helper when there's no more useful local work left. Use the single-gate `./scripts/wait_pr_checks.sh` and `./scripts/wait_pr_codex.sh` only to debug one gate; each script's header says what it reads and prints.
 - If asked to fix an issue in CI, first replicate it locally, get it to pass locally, then use `wait_pr_ready.sh`.
 - When a required gate fails while the signal it checks is green (Codex approved, the tests pass), run `git fetch origin` and then `git log origin/main -- <the gate's scripts>` first, and read the gate at `origin/main`, not in your checkout. A rerun of the job replays the old merge commit, so it cannot pick up a gate fix on main. A new `pull_request` event (a push, or merging `origin/main` into the branch) runs on a fresh merge ref and does.
 
@@ -86,19 +84,12 @@ EOF
 
 ### Handling Codex Comments
 
-Use these scripts to check, resolve, and wait on Codex review comments:
-
-- `./scripts/check_codex_comments.sh <pr_number>` — Lists unresolved Codex comments (both regular comments and review threads). Outputs thread IDs needed for resolution.
-- `./scripts/resolve_pr_comment.sh <thread_id>` — Resolves a review thread by its ID (e.g., `PRRT_abc123`).
-- `./scripts/wait_pr_codex.sh <pr_number>` — Waits for Codex-only status (or one-shot status with `--once`).
-- `./scripts/wait_pr_ready.sh <pr_number>` — Unified Codex + CI gate poller (preferred for normal PR readiness loops).
-
-The PR readiness definition, the review loop, and its early-stop cases live in the PR Workflow section of AGENTS.md; follow them there.
+`./scripts/check_codex_comments.sh <pr_number>` lists unresolved Codex comments with their thread IDs; `./scripts/resolve_pr_comment.sh <thread_id>` resolves one. The readiness definition, the review loop and its early-stop cases are in [PR Readiness Loop](#pr-readiness-loop) below.
 
 #### Security review receipts and round cost
 
-- The `Codex Comments` check can wait for a Codex security review receipt that names the PR head. This happens only when the head's security review completed with no findings metadata (both findings flags null) and no clean receipt exists. Automatic reviews on PR open or on a push often end that way, because Codex posts a receipt mainly for a review that a comment asked for. In that state `check_codex_comments.sh` exits 10 with "No Codex security review was requested for <head>: request one".
-- `wait_pr_codex.sh` (and so `wait_pr_ready.sh`) posts that request itself, once per head, as `@codex security review`, a blank line, and `Head: <sha>`. It does this only when the PR already has a human `@codex review` comment. On a PR where only the automatic reviews ran, it stops earlier with "No '@codex review' comment found", and a hand-posted security request does not get past that check. Post `@codex review` first, then rerun the helper, so it can post the security request itself.
+- The `Codex Comments` check can wait for a Codex security review receipt that names the PR head (when and how: `scripts/check_codex_comments.sh`). Automatic reviews on PR open or on a push often end without one, because Codex posts a receipt mainly for a review that a comment asked for.
+- `wait_pr_codex.sh` posts the security review request itself, but only on a PR that already has a human `@codex review` comment, and a hand-posted security request does not get past that check. Post `@codex review` first, then rerun the helper.
 - A pushed head that reaches this state therefore costs two Codex review rounds: the automatic review and the security review request. Batch every fix for a round into one push.
 
 ## Coder Agents Review Workflow
@@ -140,7 +131,7 @@ PR bodies should generally follow this structure; omit sections that are N/A or 
   - Avoid boilerplate like `ran tests`; include this section only for novel, change-specific steps
   - Do not include steps implied by passing PR checks
 - Screenshots
-  - Required when the PR changes UI: cropped, dark-theme shots of each main change (see the PR Workflow section of AGENTS.md for capture and hosting)
+  - Required when the PR changes UI: cropped, dark-theme shots of each main change (see [PR Readiness Loop](#pr-readiness-loop) for capture and hosting)
 - Risks
   - PRs that touch intricate logic must include an assessment of regression risk
   - Explain regression risk in terms of severity and affected product areas
@@ -223,4 +214,4 @@ Deferred does not mean fixed. Every deferred fix must have a follow-up: a stacke
 
 ## Waiting on checks
 
-- To wait on PR checks, a stack or the merge queue, run `./scripts/watch_pr_state.sh <pr>... [--queue]` instead of a hand-written polling loop. It prints each state change, ends on every final state (merged, removed from the queue, closed, failed, ready) and exits 2 on a read it cannot classify. It prints states, counts and GitHub IDs, not check names: after `failed`, list the head commit's checks with `gh pr view <pr_number> --json statusCheckRollup`. The failed count also includes the failures on GitHub's merge commit, which that read does not list, so the count names how many of them there are.
+- To wait on PR checks, a stack or the merge queue, run `./scripts/watch_pr_state.sh <pr>... [--queue]` instead of a hand-written polling loop (states and output: the script's header). It prints no check names: after `failed`, list the head commit's checks with `gh pr view <pr_number> --json statusCheckRollup`.

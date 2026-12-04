@@ -5,71 +5,44 @@ description: Read and fix CRAP gate findings (crap-check, the commit hook report
 
 # CRAP gate
 
-CRAP = CC² × (1 − coverage)³ + CC per function, where CC is cyclomatic
-complexity. Complex code without tests scores high. The gate stops new debt and
-makes touched hotspots shrink. The scorer is Crapper (`make crap`), and the
-rules live in `scripts/crap/policy.ts` with thresholds in
-`scripts/crap/thresholds.ts`.
+The gate stops new complexity debt and makes touched hotspots shrink. The
+formula and every threshold live in `scripts/crap/thresholds.ts`, the rules
+(`floor-cc`, `floor-crap`, `new-function`, `crap-tax`) and both reliefs in
+`scripts/crap/policy.ts`; the report message names the rule and the limit hit.
 
 ## Where reports come from
 
-- `make crap-check` (or `bun scripts/crap/check.ts --base <ref>`): the files
-  changed since the merge-base with `origin/main`, in the working tree.
-  Exit 0 pass, 1 violations, 2 tool error.
-- The agent hook: after a `git commit` or `git push` bash call, Xum appends the
-  report to the tool result (warn mode). In block mode the hook stops the
-  command before it runs. `scripts/crap/agent-gate.sh` holds the mode. A bash
-  call that exits non-zero gets no report, even when a `git commit` in it
-  succeeded before a later command failed. Run `make crap-check` then.
-- CI: the `Quality / CRAP` job summary and its annotations. When the repo
-  variable `CRAP_MODE` is `block`, its violations fail `Required`. Otherwise it
-  is informational.
-
-Without coverage, scores are CC. With `--coverage <lcov>`, scores are CRAP.
+- `make crap-check` (`scripts/crap/check.ts`): the files changed since the
+  merge-base with `origin/main`, in the working tree.
+- The agent hook (`scripts/crap/agent-gate.sh`, which holds the mode): Xum
+  appends the report to a `git commit` or `git push` bash call. A call that
+  exits non-zero gets no report, even when its commit succeeded, so run
+  `make crap-check` then.
+- CI: the `Quality / CRAP` job summary and annotations. Whether it blocks
+  `Required` is the `CRAP_MODE` repo variable (see the `crap` job in
+  `.github/workflows/pr.yml`).
 
 ## Reading a finding
 
-```
-VIOLATION floor-cc     src/x.ts:10-25 route: CC 30 -> 31 (head CRAP 31 above 30: must not grow)
-```
-
-| Rule           | Meaning                                                                                  |
-| -------------- | ---------------------------------------------------------------------------------------- |
-| `floor-cc`     | An existing function gained CC and ends above the growth line.                           |
-| `floor-crap`   | With coverage on both sides, an existing function gained CRAP and ends above CRAP 30.    |
-| `new-function` | A new function (or a renamed one, or one moved to another file) is above CRAP 15 (CC 8). |
-| `crap-tax`     | A warning: you touched a function whose base score is above 30, and it did not drop.     |
-
-- The growth line is CRAP 30 with coverage, CC 10 without. An existing function
-  may grow while its head stays at or below the line. Above it, CC and CRAP
-  must not grow. A reduction always passes, at any size, so a hotspot can
-  shrink one step at a time.
-- The new-function limit is CRAP 15 with coverage and CC 8 without.
-- `crap-tax` is always a warning: a comment or one-line fix in a hotspot
-  passes, with a nudge to shrink it.
-- When the changed files' total CC drops, `new-function` findings are warnings
-  (net-extraction relief): splitting a hotspot is allowed even if one piece is
-  still above the limit.
-- Moving a step out of a function raises the total CC by 1. Such a move is
-  also a warning (move relief) when the kept functions lost at least as much
-  CC as the new functions hold decision points (CC − 1 each), and the new
-  function is at most CC 20. A rename gets no relief.
-- With coverage, both reliefs need the new function at CRAP 30 or less. An
-  untested piece above that stays a violation: test it or shrink it.
-- The function name and line range are in the report. Identity is
-  `path::namespace::name`, so renaming a function makes it new.
+- A reduction always passes, at any size, so a hotspot can shrink one step at
+  a time.
+- `crap-tax` only warns: a comment or one-line fix in a hotspot passes.
+- Splitting a hotspot gets relief even when one new piece stays above the
+  new-function limit (`netExtractionRelief` and `moveRelief` in
+  `thresholds.ts`); an untested piece above the relief cap still violates.
+- Identity is `path::namespace::name`, so a renamed or moved function counts
+  as new.
 
 ## The two repairs
 
 1. Shrink the function. Extract pure logic into a named function with its own
    tests. In React, move state and effects into a named hook, or a part of the
    tree into a child component, each with its own tests.
-2. Test it. Coverage lowers CRAP, so this repairs only reports with coverage
-   (`--coverage <lcov>`, the CI job's new-function findings). The hook and a
-   plain `make crap-check` score CC alone: tests cannot clear their `floor-cc`
-   or `new-function` findings, so shrink the function instead (or keep it at
-   CC 10 or less). A test must
-   assert behavior that would fail if the code broke.
+2. Test it. Coverage lowers CRAP, so this repairs only reports scored with
+   coverage (`--coverage <lcov>`, the CI job). The hook and a plain
+   `make crap-check` score CC alone: tests cannot clear their findings, so
+   shrink the function instead. A test must assert behavior that would fail if
+   the code broke.
 
 To shrink an async function, keep its awaits and locks where they are:
 

@@ -7,18 +7,10 @@ description: Read and fix DRY and mutation gate findings (make dry-check, make m
 
 These gates sit next to the CRAP gate (`crap-gate` skill). They score only
 the functions that your change touched, since the merge-base with
-`origin/main`. Locally they only report. In CI each gate has a mode, from a
-repo variable: `DRY_MODE` and `MUTATION_MODE`. Unset or any other value is
-warn mode, where the job only reports. With `block`:
-
-- `Quality / DRY` fails, and so does `Required`, while a new duplicate that no
-  marker accepts remains.
-- `Quality / Mutation` fails while a survivor that no marker accepts remains.
-  `Required` does not wait for it, in either mode.
-
-A tool error, a timeout, a baseline failure, an `error` row, a mutant that
-did not run, or a survivor in a source with more importing tests than the run
-used never blocks.
+`origin/main`. Locally they only report. In CI, whether `Quality / DRY` and
+`Quality / Mutation` block is the `DRY_MODE` and `MUTATION_MODE` repo
+variables (see the `dry` and `mutation` jobs and `Required` in
+`.github/workflows/pr.yml`).
 
 ## Accept markers
 
@@ -35,41 +27,24 @@ export function parseV2(input: string) {
 const cents = Number((m[2] ?? "").padEnd(2, "0"));
 ```
 
-- `dry-duplicate-ok: <reason>` goes inside the changed function or in the
-  comment lines right above it. A marker on the other, unchanged function
-  does not count: it would excuse every future copy.
-- `mutation-equivalent: <reason>` goes on the mutant's line or in the comment
-  lines right above it. It covers every surviving mutant on that line. A
-  killed mutant stays killed.
-- A marker without a reason accepts nothing, and only a real comment counts:
-  marker text inside a string accepts nothing. The report lists each accepted
+- Placement and parsing: `scripts/crap/markers.py`. A `dry-duplicate-ok:`
+  marker goes on the changed function; one on the other, unchanged function
+  does not count, because it would excuse every future copy.
+- A marker without a reason accepts nothing. The report lists each accepted
   finding with its reason.
 - Use a marker only after the repair below did not apply. A marker that only
   hides a missing test is gaming the gate.
 
 ## DRY gate
 
-`make dry-check` (or `bun scripts/dry/check.ts --base <ref>`) compares each
-changed function with every production function in `src/`. The scorer is
-[dryer](https://github.com/unclebob/dryer): it drops names, literals and
-locals, then scores the Jaccard similarity of the structure. Exit 0 no
-findings, 1 findings, 2 tool error. CI shows the same report in the
-`Quality / DRY` job summary.
+`make dry-check` (`scripts/dry/check.ts`) compares each changed function with
+every production function in `src/`, using
+[dryer](https://github.com/unclebob/dryer)'s structural similarity.
+Thresholds: `scripts/dry/dryer_report.py`.
 
-```
-warning  new-duplicate score 1.00 src/x.ts:41-46 feeBucket
-         matches src/x.ts:34-39 centsBucket
-```
-
-- A finding needs a score of 0.82 or more (the dryer default), at least 4
-  lines and 20 syntax nodes.
-- Only pairs that the change made are findings: a new function that copies
-  another one, or an edit that makes two functions match. An edit to one side
-  of a pair that already matched on main is quiet. The gate does not track
-  moves across files: a function moved into another file reports its old
-  pairs again. Say so in the PR; it is not a new duplicate.
-- Files under test, story and fixture paths do not count (the CRAP gate's
-  production-file rule).
+- Only pairs that the change made are findings. The gate does not track moves
+  across files: a function moved into another file reports its old pairs
+  again. Say so in the PR; it is not a new duplicate.
 
 ### Repair
 
@@ -85,39 +60,21 @@ costs more than a copy.
 
 ## Mutation gate
 
-`make mutate-check` (or `bun scripts/mutate/check.ts --base <ref>`) makes
-small changes ("mutants") in the functions you changed, one at a time: `===`
-to `!==`, `>` to `>=`, `&&` to `||`, `??` to `||`, `true` to `false`, `0` to
-`1`, and more ([mutator](https://github.com/unclebob/mutator)'s rules). For
-each mutant it runs the Bun unit tests that import the file. A mutant that no
-test fails on "survived": no test checks that behaviour. It runs on Linux and
-macOS only (it kills each test's process group); on Windows it is a tool error.
+`make mutate-check` (`scripts/mutate/check.ts`) makes small changes
+("mutants") in the functions you changed, one at a time, with
+[mutator](https://github.com/unclebob/mutator)'s rules, and runs the Bun unit
+tests that import the file. A mutant that no test fails on "survived": no test
+checks that behaviour. Test selection, timeouts and row statuses:
+`scripts/mutate/mutate_report.py`; CI caps: `scripts/mutate/ci.ts`.
 
-```
-mutate-check: 2 survived, 7 killed, 0 uncovered, 0 without a test, 0 not run
-  src/x.ts  (tests: src/x.test.ts, src/y.test.ts)
-    survived :61 === -> !==  parseCap
-```
-
-- Tests: the colocated test first, then the nearest other unit tests that
-  import the file directly, at most 10. When more files import it (a large
-  service), the run picks suites that may not reach the changed function, so
-  its survivors say little: run the mutants by hand against the suites that
-  drive the function, and report each survivor as killed, equivalent or a gap.
-  Each test file runs in its own
-  `bun test` process, in a private copy of the tracked files. The first
-  failing file kills the mutant. A timeout (10x the file's own time, at
-  least 2 s) also kills it.
-- `equivalent`: a survivor under a `mutation-equivalent:` marker.
-- Exit 0 no survivors, 1 survivors, 2 tool error, 3 baseline failure: a test
-  file failed without a mutant, so the run dropped it. Fix that test first.
-- `uncovered`: with `--coverage <lcov>` (CI uses the Test / Unit reports), a
-  site on a line that no test ran does not run. `no-test`: no passing unit
-  test imports the file. `not-run`: the run stopped at its limit (CI: 300
-  mutants or 15 minutes). `error`: the runner crashed on that one mutant; the
-  report gives the reason, and the other mutants still count.
-- Locally it runs on 4 workers at most (`--workers N`). Start with a small
-  change: every site in a touched function runs.
+- The run caps the importing test files it uses (`MAX_TEST_FILES`). When
+  more files import the source (a large service), it may pick suites that do not reach the
+  changed function, so its survivors say little: run the mutants by hand
+  against the suites that drive the function, and report each survivor as
+  killed, equivalent or a gap.
+- A baseline failure (exit 3) means a test file failed without a mutant, so
+  the run dropped it. Fix that test first.
+- Start with a small change: every site in a touched function runs.
 
 ### Repair
 
