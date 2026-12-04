@@ -103,8 +103,12 @@ final class ComposerDraft {
     }
 
     private var dirty: Bool { edit != savedEdit }
-    /// The text the backend does not have yet; a closing store hands it to the next one.
-    var unsavedText: String? { dirty && !text.isEmpty ? text : nil }
+    /// The text the backend does not have yet (cleared text included), and whether it was typed
+    /// over a loaded draft; a closing store hands it to the next one.
+    var unsaved: (text: String, overLoaded: Bool)? { dirty ? (text, loaded) : nil }
+    /// A handed-over edit made over a loaded draft: on load it replaces the stored text, as the
+    /// web's long-lived DraftStore writes its unsaved edit over the server's.
+    private var carriedOverLoaded = false
     private var attachmentsDirty: Bool { attachEdit != savedAttachEdit }
 
     // MARK: - Lifecycle
@@ -172,7 +176,9 @@ final class ComposerDraft {
             text = remote
         } else if first {
             // Text set before the draft loaded goes after the stored draft, once.
-            text = remote.components(separatedBy: "\n\n").contains(text) ? remote : Self.join(remote, text)
+            if !carriedOverLoaded {
+                text = remote.components(separatedBy: "\n\n").contains(text) ? remote : Self.join(remote, text)
+            }
             scheduleWrite()
         }
         if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
@@ -227,6 +233,14 @@ final class ComposerDraft {
         text = new
         edit += 1
         if loaded { scheduleWrite() }
+    }
+
+    /// The unsaved edit of a closed store for this workspace (`unsaved`), set before this draft loads.
+    func carryOver(_ carried: (text: String, overLoaded: Bool)) {
+        guard !loaded, carried.overLoaded else { return setText(carried.text) }
+        carriedOverLoaded = true
+        text = carried.text
+        edit += 1
     }
 
     /// Puts returned text in front of what the composer holds (the web's `restore` mode: a newer

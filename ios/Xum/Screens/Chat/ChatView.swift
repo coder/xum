@@ -20,8 +20,6 @@ struct ChatView: View {
     /// The user picked an agent, model or thinking level here: the workspace's saved settings
     /// no longer replace the composer's.
     @State private var settingsEdited = false
-    /// A thinking pick made after the last typed send: a stream-start echo of an earlier send must not undo it.
-    @State private var thinkingPickedSinceSend = false
     /// The inspected call is looked up in the store on each render, so a call that is still
     /// running keeps its output and state current in the open inspector.
     @State private var selectedToolId: String?
@@ -206,12 +204,9 @@ struct ChatView: View {
             // The saved agent may be a custom one, which is selectable only once the list is in.
             .onChange(of: store?.agents) { if !settingsEdited { seedSettings() } }
             .task(id: workspace?.projectPath) { await store?.loadAgents(projectPath: workspace?.projectPath) }
-            // The server's effective level (stream-start) updates the chip silently (docs/02 §11).
-            .onChange(of: streamThinkingKey) {
-                guard !thinkingPickedSinceSend, let st = store?.streamThinking, st.model == nil || st.model == modelId, st.level != thinking else { return }
-                thinking = st.level
-                if settingsEdited { rememberPick() }
-            }
+            // A stream-start's thinking level is not written back to the chip, as on the web (its
+            // currentThinkingLevel only describes the stream): a queued message's stream would put back
+            // its older level over a newer pick. The chip shows the clamp itself (effectiveThinking).
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: store?.caughtUp) { sendDeferred() }
@@ -229,8 +224,6 @@ struct ChatView: View {
                 Text("This will start a new context from this message and preserve earlier chat history.")
             }
     }
-
-    private var streamThinkingKey: String? { store?.streamThinking.map { "\($0.model ?? "")|\($0.level.rawValue)" } }
 
     // MARK: - Setup
 
@@ -743,7 +736,7 @@ struct ChatView: View {
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     modelId: Binding(get: { modelId }, set: { pickedModel = $0; rememberPick() }),
-                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; thinkingPickedSinceSend = true; rememberPick() }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; rememberPick() }),
                     agents: store.agents,
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
@@ -914,7 +907,6 @@ struct ChatView: View {
         }
         guard modelReady(store) else { return }
         revisingPlan = false
-        thinkingPickedSinceSend = false
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
