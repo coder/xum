@@ -51,4 +51,30 @@ struct AppModelProbeTests {
         model.serversPath = []
         #expect(model.gitHubSignIn == nil)
     }
+
+    private func tokenSignIn(leaveFirst: Bool) async throws -> AppModel {
+        let base = "https://n.example.com/"
+        let answer = xumServer(base, token: "t")
+        let net = HTTPTransport { req in
+            // The reply is already on its way when the user leaves: the wait ignores cancellation.
+            await withCheckedContinuation { c in DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { c.resume() } }
+            guard let (code, body) = answer(req) else { throw URLError(.cannotConnectToHost) }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let model = AppModel(servers: store(fakeNet { _ in nil }))
+        let target = SignInTarget(name: "n", address: ServerAddress(url: URL(string: base)!), version: "v1", serverID: nil,
+                                  bonjourName: nil, offersGitHub: false, reason: nil, rejectedToken: nil, credentialKind: nil)
+        let check = TokenCheck()
+        let task = check.start(.token("t"), at: target.url, transport: net) { answer in
+            if answer == .ok { _ = model.completeSignIn(target, credential: .token("t")) }
+        }
+        if leaveFirst { check.cancel() }
+        await task.value
+        return model
+    }
+
+    @Test func leavingTheTokenFormDuringItsCheckSavesNothing() async throws {
+        #expect(try await tokenSignIn(leaveFirst: true).servers.servers.isEmpty)
+        #expect(try await tokenSignIn(leaveFirst: false).servers.servers.map(\.name) == ["n"])
+    }
 }
