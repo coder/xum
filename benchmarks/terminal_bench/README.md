@@ -77,7 +77,7 @@ The 30-minute default provides comfortable headroom for complex tasks without ex
 TB_TIMEOUT=3600 make benchmark-terminal
 
 # Run with shorter 10 minute timeout for quick iteration
-TB_TIMEOUT=600 make benchmark-terminal TB_SAMPLE_SIZE=5
+TB_TIMEOUT=600 make benchmark-terminal TB_TASK_NAMES="hello-world"
 ```
 
 **Note:** We prefer global timeout defaults over per-task configuration to avoid complexity and maintenance burden. If you find tasks consistently timing out, increase `TB_TIMEOUT` rather than adding per-task configuration.
