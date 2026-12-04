@@ -376,7 +376,8 @@ final class ChatStore {
     /// auto-retry this one turned on for a resumed attempt, so turn it back off now.
     func close() {
         stop()
-        if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+        closed = true
+        spawnRollback()
     }
 
     private func run() async {
@@ -661,7 +662,7 @@ final class ChatStore {
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
             autoRetry = nil
             draft.onSendEvent()
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
         case "restore-to-input":
             draft.onSendEvent()
             // Per send: one this composer's draft still retains comes back through the draft
@@ -694,7 +695,7 @@ final class ChatStore {
             }
         case "stream-abort":
             sandboxApprovals = []
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
             lastAbortReason = ev["abortReason"]?.string ?? lastAbortReason
             mutate(ev["messageId"]?.string) { m in
                 m.isStreaming = false
@@ -705,7 +706,7 @@ final class ChatStore {
         case "auto-retry-abandoned":
             autoRetry = AutoRetryStatus(event: ev)
             // The retries ended without another stream-end or stream-abort.
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
         case "stream-error", "error":
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
@@ -1204,15 +1205,42 @@ final class ChatStore {
         retrying = true
         retryError = nil
         defer { retrying = false }
+        // The attempt's events are still to come: like a send, the turn shows as starting so the
+        // card offers no second Retry that would roll this attempt's auto-retry back.
+        let startsTurn = !isStreaming
+        if startsTurn {
+            awaitingStart = true
+            updateTurnClock()
+        }
+        var started = false
+        defer {
+            if startsTurn, !started, awaitingStart, !startingTurn {
+                awaitingStart = false
+                updateTurnClock()
+            }
+        }
         do {
-            let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
-            if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+            guard try await enableAutoRetryForOneAttempt() else { return }
             let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
-            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
+            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() } else { started = true }
         } catch {
             retryError = error.localizedDescription
             await rollbackAutoRetry()
         }
+    }
+
+    /// `setAutoRetryEnabled(true)` for one attempt, after any rollback of the attempt before
+    /// (which would otherwise land after this enable). False when the store closed meanwhile:
+    /// nothing would see the attempt end, so the enable is rolled back at once.
+    private func enableAutoRetryForOneAttempt() async throws -> Bool {
+        await rollbackTask?.value
+        let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
+        if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+        if closed {
+            await rollbackAutoRetry()
+            return false
+        }
+        return true
     }
 
     /// The Interrupted line's Continue (useResumeStream): a plain `resumeStream`. A user asked
@@ -1308,8 +1336,7 @@ final class ChatStore {
             throw error
         }
         do {
-            let enabled = try await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
-            if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+            guard try await enableAutoRetryForOneAttempt() else { return }
             let resumed = try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
             if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
         } catch {
@@ -1318,10 +1345,18 @@ final class ChatStore {
         }
     }
 
+    private var closed = false
+    private var rollbackTask: Task<Void, Never>?
+
+    private func spawnRollback() {
+        guard autoRetryRollbackPending else { return }
+        rollbackTask = Task { await rollbackAutoRetry() }
+    }
+
     private func rollbackAutoRetry() async {
         guard autoRetryRollbackPending else { return }
         autoRetryRollbackPending = false
-        _ = try? await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
+        _ = try? await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
     }
 
     /// propose_plan Implement, as the web card runs it: with the server's
