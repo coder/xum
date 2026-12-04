@@ -104,6 +104,26 @@ describe("checkWriteSources", () => {
       "---\nsources: [ws0:1, ws0:2, ws1:12]\ndescription: d\n---\nfact\n",
     ],
     [
+      "adds the key inside a flow mapping",
+      "---\n{description: Lock facts}\n---\nfact\n",
+      "---\n{description: Lock facts, sources: [ws1:12]}\n---\nfact\n",
+    ],
+    [
+      "adds the key to an empty flow mapping",
+      "---\n{}\n---\nfact\n",
+      "---\n{sources: [ws1:12]}\n---\nfact\n",
+    ],
+    [
+      "adds the key after a flow mapping's trailing comma",
+      "---\n{description: d,\n}\n---\nfact\n",
+      "---\n{description: d, sources: [ws1:12]\n}\n---\nfact\n",
+    ],
+    [
+      "replaces the key inside a flow mapping",
+      "---\n{sources: [ws0:1], description: d}\n---\nfact\n",
+      "---\n{sources: [ws0:1, ws1:12], description: d}\n---\nfact\n",
+    ],
+    [
       "keeps the space before a comment on an empty sources key",
       "---\nsources: # citations\ndescription: d\n---\nfact\n",
       "---\nsources: [ws1:12] # citations\ndescription: d\n---\nfact\n",

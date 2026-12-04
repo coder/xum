@@ -89,37 +89,65 @@ export function mergeMemorySources(
   return [...byKey.values()].slice(-MEMORY_SOURCES_MAX_PER_FILE);
 }
 
-/**
- * The span of the top-level `sources` key and its value in frontmatter `yaml`, from the key to the
- * value's last character, or null when `yaml` does not parse or has no such key. A multi-line flow
- * list ends at its `]` wherever that stands, so only the parser knows where the value ends.
- */
-function sourcesSpan(yaml: string): { start: number; end: number } | null {
-  const pair = sourcesPair(yaml);
-  if (!pair?.key.range) return null;
-  const start = pair.key.range[0];
-  const end = YAML.isNode(pair.value) && pair.value.range ? pair.value.range[1] : pair.key.range[1];
-  // A block list's range takes in the newline after its last item, and an empty value's range
-  // the space before a comment (`sources: # note`): the file keeps both.
-  return { start, end: start + yaml.slice(start, end).trimEnd().length };
+/** Where to put the `sources:` line in frontmatter `yaml`: replace `[start, end)` with `text`. */
+interface SourcesEdit {
+  start: number;
+  end: number;
+  text: string;
 }
 
-/** The top-level `sources` pair of frontmatter `yaml`; null when it does not parse or has none. */
-function sourcesPair(yaml: string): { key: YAML.Scalar; value: unknown } | null {
+/**
+ * The edit that sets `line` in frontmatter `yaml` that parses as a mapping: it replaces the
+ * `sources` key and its value, or adds the key inside a flow mapping (`{description: d}`), whose
+ * closing brace a line after the YAML would land outside. Null for a block mapping without the key
+ * (the line ends the frontmatter) and for YAML that does not parse.
+ */
+function sourcesEdit(yaml: string, line: string): SourcesEdit | null {
   const doc = YAML.parseDocument(yaml);
   if (doc.errors.length > 0 || !YAML.isMap(doc.contents)) return null;
-  for (const item of doc.contents.items) {
-    if (YAML.isScalar(item.key) && item.key.value === "sources") {
-      return { key: item.key, value: item.value };
-    }
-  }
-  return null;
+  const pair = doc.contents.items.find(
+    (item) => YAML.isScalar(item.key) && item.key.value === "sources"
+  );
+  if (pair && YAML.isScalar(pair.key)) return replacePairEdit(yaml, pair.key, pair.value, line);
+  return doc.contents.flow ? flowInsertEdit(yaml, doc.contents.range, line) : null;
+}
+
+/**
+ * The span from the `sources` key to its value's last character, so a multi-line flow list ends
+ * at its `]` wherever that stands. A block list's range takes in the newline after its last item,
+ * and an empty value's range the space before a comment (`sources: # note`): the file keeps both.
+ */
+function replacePairEdit(
+  yaml: string,
+  key: YAML.Scalar,
+  value: unknown,
+  line: string
+): SourcesEdit | null {
+  if (!key.range) return null;
+  const start = key.range[0];
+  const end = YAML.isNode(value) && value.range ? value.range[1] : key.range[1];
+  return { start, end: start + yaml.slice(start, end).trimEnd().length, text: line };
+}
+
+/** The `sources` pair added as a flow mapping's last entry, before its closing brace. */
+function flowInsertEdit(
+  yaml: string,
+  range: YAML.Range | null | undefined,
+  line: string
+): SourcesEdit | null {
+  const close = range ? yaml.lastIndexOf("}", range[1]) : -1;
+  if (close === -1) return null;
+  const at = yaml.slice(0, close).trimEnd().length;
+  const previous = yaml[at - 1];
+  const separator = previous === "{" ? "" : previous === "," ? " " : ", ";
+  return { start: at, end: at, text: `${separator}${line}` };
 }
 
 /**
  * `content` with its `sources:` line set to `sources`. The line replaces an existing `sources` key
- * (a hand-written block or multi-line flow list included) where it stands, or ends the
- * frontmatter; a file without frontmatter gets one. Every other byte stays as it was.
+ * (a hand-written block or multi-line flow list included) where it stands, joins a flow mapping
+ * before its closing brace, or ends the frontmatter; a file without frontmatter gets one. Every
+ * other byte stays as it was.
  */
 function withSourcesLine(content: string, sources: readonly MemorySource[]): string {
   const line = `sources: [${sources.map(formatMemorySource).join(", ")}]`;
@@ -128,9 +156,9 @@ function withSourcesLine(content: string, sources: readonly MemorySource[]): str
   const eol = match[0].includes("\r\n") ? "\r\n" : "\n";
   const yamlStart = content.indexOf("\n") + 1;
   const yamlEnd = yamlStart + match[1].length;
-  const span = sourcesSpan(match[1]);
-  if (span) {
-    return `${content.slice(0, yamlStart + span.start)}${line}${content.slice(yamlStart + span.end)}`;
+  const edit = sourcesEdit(match[1], line);
+  if (edit) {
+    return `${content.slice(0, yamlStart + edit.start)}${edit.text}${content.slice(yamlStart + edit.end)}`;
   }
   // Frontmatter YAML cannot parse: replace the key's line and its indented continuation lines.
   const lines = match[1].split(/\r?\n/);
