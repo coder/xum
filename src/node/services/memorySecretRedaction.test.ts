@@ -352,11 +352,44 @@ describe("redactSecretLike", () => {
     expect(redacted).toContain("[redacted]");
   });
 
-  // A placeholder of dots is no value.
-  it("keeps a placeholder after a key", () => {
+  // A placeholder of dots is no value to redact, but main's key read takes it, so the guard
+  // refuses it as main's does.
+  it("keeps a placeholder after a key, which the guard refuses", () => {
     const text = "Set the password = ... before the deploy.";
     expect(redactSecretLike(text)).toBe(text);
-    expect(containsSecretLike(text)).toBe(false);
+    expect(containsSecretLike(text)).toBe(true);
+  });
+
+  // The guards count what main's key read takes out, so they refuse at least what main's guard
+  // refuses, whatever the rules that leave a value out keep readable.
+  describe("refuses at least what main's guard refuses", () => {
+    it.each([
+      ["a quoted value behind Markdown and a blank", '**Token:** "hunter2"'],
+      ["a key's own closing quote", 'Set "API_KEY=" before deploy.'],
+      ["Markdown behind a key", "**Token:** rotate monthly."],
+      ["a key's own quote, escaped once", JSON.stringify('Set "API_KEY=" before deploy.')],
+      // Main's `Bearer` read takes a key on the next line as its token.
+      ["a key on the line under a bare Bearer", "Bearer\nAuthorization:"],
+    ])("refuses %s", (_label, text) => {
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+    });
+
+    it.each([
+      ["a quoted marker", '{"password": "[redacted]"}'],
+      ["a marker behind an auth scheme", "Authorization: Bearer [redacted]"],
+      ["a quoted marker, escaped once", JSON.stringify('{"password": "[redacted]"}')],
+    ])("accepts %s, which holds no value", (_label, text) => {
+      expect(containsSecretLike(text)).toBe(false);
+      expect(addsSecretLike("", text)).toBe(false);
+    });
+
+    it("refuses an edit below a key's own quote, whose read runs to the next quote, as main does", () => {
+      const note = 'Set "API_KEY=" before deploy.\n';
+
+      expect(addsSecretLike(note, note)).toBe(false);
+      expect(addsSecretLike(note, `${note}Notes from the run.\n`)).toBe(true);
+    });
   });
 
   // The value's escaped quote is not its end: what follows it was leaking to the harvest model.

@@ -250,6 +250,33 @@ const SECRET_KEY_VALUE_PATTERN = new RegExp(
   "gi"
 );
 
+// Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme
+// right after the separator, without the rules above that leave a value out. Redaction does not
+// use it. The guards count what it takes out, so they refuse at least what main's guard refuses:
+// each rule above that leaves a value out (a key's own quote, Markdown, a string's close) let a
+// credential through in some shape that main refused, and new shapes kept turning up. A value that
+// is only the marker (`"[redacted]"`, `Bearer [redacted`) holds none, so it does not count.
+// Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, on PR 8228. The cost is main's: a
+// note that leaves a value out behind its key's own quote (`Set "API_KEY=" before deploy.`) or
+// behind Markdown (`**Token:** rotate monthly.`) is refused, and so is an edit below such a quote,
+// whose read runs to the next quote in the text.
+const MAIN_KEY_VALUE_PATTERN = new RegExp(
+  String.raw`(${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)})` +
+    String.raw`(?![=]|\[redacted\])(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME})?[^${UNQUOTED_VALUE_END}]+)`,
+  "gi"
+);
+// Main's `Bearer` read, which takes a key on the next line as the token (NOT_A_KEY does not).
+const MAIN_BEARER_PATTERN = new RegExp(
+  String.raw`\bBearer\s{1,${GAP_MAX}}[A-Za-z0-9._~+/=-]{8,}`,
+  "gi"
+);
+// Main's reads that the guards count: each value is what follows the match's first group.
+const MAIN_READS = [MAIN_KEY_VALUE_PATTERN, MAIN_BEARER_PATTERN];
+const MAIN_MARKER_VALUE = new RegExp(
+  String.raw`^(?:${AUTH_SCHEME})?(?:\\*["'])?\[redacted\]?(?:\\*["'])?$`,
+  "i"
+);
+
 // A session cookie is a bearer credential that has no keyword and no token shape of its own, so the
 // header is the only thing that marks it. The value of a `Cookie` / `Set-Cookie` header goes, and
 // the header name stays. A header's value ends at its line break (raw, or the escape of one in
@@ -727,11 +754,12 @@ function redactCookieHeaders(
 }
 
 /**
- * Which passes took a value out: main's regex passes, or the reader that runs on their output. The
- * write guard compares each apart, so its verdict on the regex passes' values is main's own: a
- * value the reader takes out of the previous text never excuses one the regex takes out of the new.
+ * Which passes took a value out: main's regex passes, the reader that runs on their output, or
+ * main's key and `Bearer` reads (`MAIN_READS`, only for the guards). The write guard compares each
+ * apart, so its verdict on the regex passes' values is main's own: a value the reader takes out of
+ * the previous text never excuses one the regex takes out of the new.
  */
-type RemovalSource = "regex" | "reader";
+type RemovalSource = "regex" | "reader" | "main";
 
 /**
  * The standalone patterns, in order, and where each `]` that the signed-URL pattern added ended up in
@@ -784,7 +812,8 @@ function redactStandalone(
  */
 function runRedactionPasses(
   text: string,
-  onRemoved: (removed: string, source: RemovalSource) => void
+  onRemoved: (removed: string, source: RemovalSource) => void,
+  readsMain = false
 ): { text: string; artifacts: number[] } {
   const fromRegex = (removed: string): void => onRemoved(removed, "regex");
   // First, while the value is still whole: a standalone pattern that redacts the head of a cookie
@@ -799,6 +828,16 @@ function runRedactionPasses(
     }
   );
   let { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
+  // On the text the key pass reads, as main's key read read main's.
+  if (readsMain) {
+    for (const pattern of MAIN_READS) {
+      for (const match of redacted.matchAll(pattern)) {
+        // mutation-equivalent: only the key read has a group; the `Bearer` read's value is all of it
+        const value = match[0].slice(match[1]?.length ?? 0);
+        if (!MAIN_MARKER_VALUE.test(value)) onRemoved(value, "main");
+      }
+    }
+  }
   const replaceKeyValue = (match: string, prefix: string): string => {
     fromRegex(match.slice(prefix.length));
     return `${prefix}${REDACTED}`;
@@ -949,24 +988,37 @@ const isMarkerValue = (removed: string): boolean => MARKER_VALUE.test(removed);
  * not a count, refuses an edit that drops one credential and assembles another. The accepted cost:
  * an edit inside a matched span (rewording the rest of a quoted value beside `password:`, trimming a
  * key) makes a new value and is refused too, though it adds no secret.
+ * Main's key and `Bearer` reads (`MAIN_READS`) are compared the same way, apart from the passes.
  * It is also true when the output of the passes for `updated` holds a tail behind a marker (see
  * `markerTails`) that the output for `previous` does not hold, counting repeats.
  */
 export function addsSecretLike(previous: string, updated: string): boolean {
-  const held: Record<RemovalSource, Map<string, number>> = { regex: new Map(), reader: new Map() };
-  const previousPasses = runRedactionPasses(previous, (removed, source) => {
-    if (isMarkerValue(removed)) return;
-    // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
-    held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
-  });
+  const held: Record<RemovalSource, Map<string, number>> = {
+    regex: new Map(),
+    reader: new Map(),
+    main: new Map(),
+  };
+  const previousPasses = runRedactionPasses(
+    previous,
+    (removed, source) => {
+      if (isMarkerValue(removed)) return;
+      // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
+      held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
+    },
+    true
+  );
   let added = false;
-  const updatedPasses = runRedactionPasses(updated, (removed, source) => {
-    if (isMarkerValue(removed)) return;
-    // mutation-equivalent: a count of 0 and a missing one both read as 0
-    const left = held[source].get(removed) ?? 0;
-    if (left === 0) added = true;
-    else held[source].set(removed, left - 1);
-  });
+  const updatedPasses = runRedactionPasses(
+    updated,
+    (removed, source) => {
+      if (isMarkerValue(removed)) return;
+      // mutation-equivalent: a count of 0 and a missing one both read as 0
+      const left = held[source].get(removed) ?? 0;
+      if (left === 0) added = true;
+      else held[source].set(removed, left - 1);
+    },
+    true
+  );
   if (added) return true;
   const tails = markerTails(removeAt(updatedPasses.text, updatedPasses.artifacts));
   // mutation-equivalent: with no tail in `updated`, holdsNewTail is false whatever `previous` holds,
@@ -1022,11 +1074,19 @@ function prefixWithinCap(text: string, cap: number, whole: string): string {
 }
 
 /**
- * True when `text` holds a credential shape: redacting it would change it, or its output holds a
- * tail behind a marker (see `markerTails`).
+ * True when `text` holds a credential shape: redacting it would change it, main's key or `Bearer`
+ * read takes a value out of it (see `MAIN_READS`), or its output holds a tail behind a marker (see
+ * `markerTails`).
  */
 export function containsSecretLike(text: string): boolean {
-  const { text: passed } = runRedactionPasses(text, () => undefined);
+  let mainReads = false;
+  const { text: passed } = runRedactionPasses(
+    text,
+    (_removed, source) => {
+      mainReads ||= source === "main";
+    },
+    true
+  );
   // A text that the passes leave as it is has no added `]` to take out, so it is its own output.
-  return passed !== text || markerTails(text).length > 0;
+  return mainReads || passed !== text || markerTails(text).length > 0;
 }

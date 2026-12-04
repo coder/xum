@@ -8,7 +8,7 @@
  * ```ts
  * redactSecretLike("Use `DB_PASSWORD=` from the vault.\nkey sk-ABCDEFGHIJKLMNOP")
  *   // → "Use `DB_PASSWORD=` from the vault.\nkey [redacted]"
- * containsSecretLike('Set "API_KEY=" before deploy.') // → false
+ * containsSecretLike('Set "API_KEY=" before deploy.') // → true: main's guard refuses it
  * addsSecretLike(note, note + "\nsee the runbook") // → false: adds no credential
  * addsSecretLike(note, note + "\npassword=hunter2") // → true
  * redactWithinCap(text, cap, { cut }) // → a prefix of redactSecretLike(text), nothing past the cap
@@ -17,7 +17,8 @@
  * `password=hunter2` loses `hunter2`, so what does `Set "API_KEY=" before deploy.` lose? Its
  * closing quote sits where a quoted value would open, and a quoted value that never closes reads
  * to the end of the text, so the rest of the note would go, and every later edit to the file
- * would read as a new credential.
+ * would read as a new credential. So redaction keeps it, but the guards refuse it, as main's do: a
+ * guard refuses at least what main's key read takes out (decision of 2026-12-04, Option B).
  *
  * Three parts make the behavior: the key pair (a secret name, a separator, and one word or one
  * quoted run after it), the standalone shapes (provider prefixes, PEM blocks, JWTs, `Bearer`,
@@ -35,9 +36,11 @@
  * lines include a key name whose value is left out (at the end of a note or of a JSON-escaped
  * note's line, closed by the quote it sits in, or followed only by punctuation), and a provider
  * key, `Bearer`, a JWT or a cookie header with a word character glued right before it.
- * `containsSecretLike` is true exactly when the note holds a credential, and
- * `addsSecretLike(previous, updated)` is true exactly when the edit holds some credential more
- * often than the file did ("guards agree"), so a file stays editable where an edit adds none. A
+ * `containsSecretLike` is true exactly when the note holds a credential or a line that main's
+ * guard refuses (a key whose value is left out behind its own quote or behind Markdown), and
+ * `addsSecretLike(previous, updated)` is true when the edit holds some credential more often than
+ * the file did or the first such line, and false when neither file holds such a line and no
+ * credential is more often ("guards agree"), so a file stays editable where an edit adds none. A
  * note that quotes the marker where a value stood (`password=[redacted]`, `Cookie: [redacted]`)
  * comes back as it is and holds no credential, while a tail behind a marker
  * (`password=[redacted]SEKRIT`) is one ("a quoted marker is no credential"). These four hold for
@@ -141,6 +144,13 @@ const ORDINARY: readonly { text: string; tag: OrdinaryTag }[] = [
   { text: "Fill in <API_KEY=> later.", tag: "punctuation value" },
 ];
 const formOf = (tag: OrdinaryTag): number => ORDINARY.findIndex((form) => form.tag === tag);
+
+// The ordinary lines that main's guard refuses: its key read takes the key's own closing quote as
+// a value's opening one, and Markdown or a placeholder behind the separator as a value. Redaction
+// keeps them, and the guards refuse them, as main's do (MAIN_GUARD_DECISION).
+const MAIN_REFUSES: ReadonlySet<OrdinaryTag> = new Set(["quoted empty key", "punctuation value"]);
+const MAIN_GUARD_DECISION =
+  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, Option B on PR 8228: the guards refuse at least what main's key read takes out, a value that is only the marker excepted; redaction keeps its readable output.";
 
 // ---------------------------------------------------------------------------------------------
 // Credentials: one documented shape each (memorySecretRedaction.ts, STANDALONE_SECRET_PATTERNS,
@@ -1069,6 +1079,25 @@ function resolveEdit(history: EditHistory): EditPlan {
   };
 }
 
+/**
+ * What addsSecretLike owes: true when updated holds something to refuse more often than previous
+ * (`added`) or holds a line main's guard refuses where previous holds none, false when neither
+ * holds such a line and nothing is added, and nothing promised otherwise: main's key read of such a
+ * line's quoted value runs to the next quote in the text, so what it takes out depends on the
+ * lines after it.
+ */
+function addsOwed(
+  added: boolean,
+  previousRefused: boolean,
+  updatedRefused: boolean
+): boolean | null {
+  if (added || (updatedRefused && !previousRefused)) return true;
+  return previousRefused || updatedRefused ? null : false;
+}
+
+const refusedIn = (lines: readonly PlanLine[]): boolean =>
+  lines.some((line) => line.kind === "ordinary" && MAIN_REFUSES.has(line.tag));
+
 /** How often each secret occurs among the lines. */
 function secretCounts(lines: readonly PlanLine[]): Map<string, number> {
   const counts = new Map<string, number>();
@@ -1085,13 +1114,14 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every note, also JSON-escaped once or twice, containsSecretLike is true exactly when the note holds a credential. For every edit that keeps, moves, copies or deletes lines and adds ordinary lines or credentials, addsSecretLike(previous, updated) is true exactly when updated holds some credential more often than previous does.",
+      'For every note, also JSON-escaped once or twice, containsSecretLike is true exactly when the note holds a credential or a line that main\'s guard refuses (a key whose value is left out behind its own quote, `Set "API_KEY=" before deploy.`, or behind Markdown or a placeholder, `**Token:** rotate monthly.`). For every edit that keeps, moves, copies or deletes lines and adds ordinary lines or credentials, addsSecretLike(previous, updated) is true when updated holds some credential more often than previous does or holds such a line where previous holds none, and false when neither holds such a line and no credential is more often.',
     authority:
       'memorySecretRedaction.ts addsSecretLike\'s JSDoc (the values redaction takes out of updated are "not all among (as a multiset) those it takes out of previous"); memoryService.ts assertNoNewSecret (a file "stays editable where an edit adds none ... not a reason to freeze the file"); memorySecretRedaction.test.ts "passes edits that keep, move or remove the credentials a file held" and "flags a second copy of a credential the file held once". ' +
       DECISION +
+      MAIN_GUARD_DECISION +
       JSON_AUTHORITY,
     limits:
-      "No edit inside a line (the accepted false refusal of an edit inside a matched value), no renamed key that keeps its value; both files have the same JSON layers, at most two.",
+      "No edit inside a line (the accepted false refusal of an edit inside a matched value), no renamed key that keeps its value; both files have the same JSON layers, at most two. Where a file holds a line that main's guard refuses, addsSecretLike is promised only to refuse an added credential: main's key read of that line runs to the next quote in the text, so an edit after it can read as a new value and be refused, as on main.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -1216,10 +1246,12 @@ oracleProperty({
   model: (plan) => {
     const before = secretCounts(plan.previous);
     const after = secretCounts(plan.updated);
+    const [previousRefused, updatedRefused] = [refusedIn(plan.previous), refusedIn(plan.updated)];
+    const added = [...after].some(([secret, count]) => count > (before.get(secret) ?? 0));
     return {
-      previousHolds: before.size > 0,
-      updatedHolds: after.size > 0,
-      adds: [...after].some(([secret, count]) => count > (before.get(secret) ?? 0)),
+      previousHolds: before.size > 0 || previousRefused,
+      updatedHolds: after.size > 0 || updatedRefused,
+      adds: addsOwed(added, previousRefused, updatedRefused),
     };
   },
   driver: (plan, observe) => {
@@ -1238,7 +1270,7 @@ oracleProperty({
   },
   check: (_plan, observations, expected) => {
     const law = "guards agree";
-    const checks: [string, boolean][] = [
+    const checks: [string, boolean | null][] = [
       ["containsSecretLike(previous)", expected.previousHolds],
       ["containsSecretLike(updated)", expected.updatedHolds],
       ["addsSecretLike", expected.adds],
@@ -1246,12 +1278,24 @@ oracleProperty({
     for (const [checkpoint, owed] of checks) {
       const result = returnedOrThrew<boolean>(observations, checkpoint, law);
       if ("verdict" in result) return result.verdict;
+      if (owed === null) continue;
       const verdict = differs(checkpoint, law, result.value, owed);
       if (verdict) return verdict;
     }
     return pass;
   },
   calibrations: [
+    {
+      name: "a line main's guard refuses is let through",
+      law: "guards agree",
+      history: { constructed: "an ordinary line added below a quoted empty key" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "containsSecretLike(previous)"
+            ? { ...observation, value: { returned: false } }
+            : observation
+        ),
+    },
     {
       name: "a copied credential is let through",
       law: "guards agree",
@@ -1276,13 +1320,14 @@ oracleProperty({
 // header's value runs to the end of its frame, so anything after its marker is more value.
 // `quoted` says whether the line is generated with the marker alone, and `tail` whether the source
 // reads a tail behind the marker (the key pair and the signed URL, `markerTails`, and the cookie
-// header, whose reader takes the value out). A signed URL's marker alone is refused as on main (the
-// law's limits), so it comes only with a tail.
+// header, whose reader takes the value out). A signed URL's marker alone comes back from
+// redaction, and the guards refuse it as on main (`refused`, the law's limits).
 const MARKED: readonly {
   render: (after: string) => string;
   punctuation: boolean;
   quoted: boolean;
   tail: boolean;
+  refused?: true;
 }[] = [
   { render: (a) => `password=${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
   { render: (a) => `API_KEY: ${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
@@ -1301,8 +1346,10 @@ const MARKED: readonly {
   {
     render: (a) => `https://acct.blob.test/f.txt?sv=1&sig=${REDACTED_MARK}${a}`,
     punctuation: true,
-    quoted: false,
+    quoted: true,
     tail: true,
+    // Its marker alone comes back from redaction, and the guards refuse it, as main's do.
+    refused: true,
   },
   { render: (a) => `Cookie: ${REDACTED_MARK}${a}`, punctuation: false, quoted: true, tail: true },
   {
@@ -1355,6 +1402,9 @@ type MarkerLine =
 
 const TAILED = MARKED.flatMap((form, index) => (form.tail ? [index] : []));
 const QUOTED = MARKED.flatMap((form, index) => (form.quoted ? [index] : []));
+// The quoted markers that both guards accept.
+const ACCEPTED = QUOTED.filter((form) => MARKED[form].refused !== true);
+const SIGNED_URL_MARKER = MARKED.findIndex((form) => form.refused === true);
 const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
   { weight: 1, arbitrary: ordinaryLine },
   {
@@ -1380,18 +1430,24 @@ const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
 interface MarkerPlanLine {
   text: string;
   tail: string | null;
+  // An ordinary line that main's guard refuses (MAIN_REFUSES).
+  refused: boolean;
 }
 
 function planMarkerLine(line: MarkerLine, index: number): MarkerPlanLine {
-  if (line.kind === "ordinary") return { text: ORDINARY[line.form].text, tail: null };
+  if (line.kind === "ordinary") {
+    const { text, tag } = ORDINARY[line.form];
+    return { text, tail: null, refused: MAIN_REFUSES.has(tag) };
+  }
   const form = MARKED[line.form];
   if (line.kind === "marked") {
     const after = form.punctuation ? MARKER_PUNCTUATION[line.punctuation] : "";
-    return { text: form.render(after), tail: null };
+    return { text: form.render(after), tail: null, refused: form.refused === true };
   }
   // The index's tag makes each tail its own, as secretFor does for a secret.
   const tail = TAIL_LEADS[line.lead] + line.body + secretFor(0, "", index);
-  return { text: form.render(tail), tail };
+  // A signed URL's tail holds its marker too, which the guards count.
+  return { text: form.render(tail), tail, refused: form.refused === true };
 }
 
 type MarkerOp = { op: "keep"; at: number } | { op: "add"; line: MarkerLine };
@@ -1441,7 +1497,12 @@ function resolveMarkers(history: MarkerHistory): MarkerPlan {
       history.layers
     );
   const fit = (lines: readonly MarkerPlanLine[]) =>
-    keysWhereTheyStay(lines, history.layers, (line) => ({ ...line, text: ORDINARY[0].text }), true);
+    keysWhereTheyStay(
+      lines,
+      history.layers,
+      (line) => ({ ...line, text: ORDINARY[0].text, refused: false }),
+      true
+    );
   const [before, after] = [fit(previous), fit(updated)];
   return {
     previous: before,
@@ -1468,8 +1529,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every note of ordinary lines and lines that quote the marker where a credential's value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `\"password\": \"[redacted]\"`, `Cookie: [redacted]`, `postgres://[redacted]@host`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false. A tail (a letter or a digit between a key's, a signed URL's or a cookie header's marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`) is a credential: containsSecretLike is true exactly when a note holds one, and addsSecretLike(previous, updated) is true exactly when updated holds some tail more often than previous.",
-    authority: `memorySecretRedaction.ts markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker, \`Cookie: [redacted]\` included.${JSON_AUTHORITY}`,
+      "For every note of ordinary lines and lines that quote the marker where a credential's value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `\"password\": \"[redacted]\"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a signed URL's marker or an ordinary line that main's guard refuses (see guards agree), each of which the guards refuse as main's do. A tail (a letter or a digit between a key's, a signed URL's or a cookie header's marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.",
+    authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker, \`Cookie: [redacted]\` included.${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
     limits:
       "No claim on what redactSecretLike writes for a tail (the text as main writes it, #8143). A signed URL's marker alone (`?sig=[redacted]`) is refused as on main: the signed-URL pattern's read of the marker counts, which refuses a copy whose signature goes on past what the pattern reads (`&#43;`, `\\/`, `;`), and the guard refuses at least what main's regex passes refuse. A tail behind a URL's userinfo marker or a bare `Bearer [redacted]` is not read. No edit inside a line.",
   },
@@ -1479,13 +1540,19 @@ oracleProperty({
     arbitrary: markerHistory,
     runs: 100,
     fixedSeeds: [1],
-    states: ["quoted marker kept", "tail added", "tail copied", "escaped markers"],
+    states: [
+      "quoted marker kept",
+      "signed URL marker kept",
+      "tail added",
+      "tail copied",
+      "escaped markers",
+    ],
     constructed: [
       {
         name: "every quoted marker, once",
         enters: ["quoted marker kept"],
         build: (generated: MarkerHistory): MarkerHistory => {
-          const previous: MarkerLine[] = QUOTED.map((form) => ({
+          const previous: MarkerLine[] = ACCEPTED.map((form) => ({
             kind: "marked",
             form,
             punctuation: form % MARKER_PUNCTUATION.length,
@@ -1499,6 +1566,20 @@ oracleProperty({
             layers: generated.layers,
           };
         },
+      },
+      {
+        // The redaction takes out the `]` its signed-URL pattern adds behind the marker, and the
+        // text after it comes back.
+        name: "a signed URL's marker before more lines",
+        enters: ["signed URL marker kept"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [
+            { kind: "marked" as const, form: SIGNED_URL_MARKER, punctuation: 5 },
+            { kind: "ordinary" as const, form: 0 },
+          ],
+          edit: [{ op: "keep", at: 1 }],
+          layers: generated.layers,
+        }),
       },
       {
         name: "a tail after a Bearer marker added, then copied",
@@ -1538,6 +1619,11 @@ oracleProperty({
     const after = tailCounts(plan.updated);
     const states: string[] = [];
     if (plan.previous.length > 0 && before.size === 0) states.push("quoted marker kept");
+    if (
+      before.size === 0 &&
+      plan.previous.some((line) => line.refused && line.text.includes("sig="))
+    )
+      states.push("signed URL marker kept");
     if ([...after.keys()].some((tail) => !before.has(tail))) states.push("tail added");
     if ([...after.values()].some((count) => count > 1)) states.push("tail copied");
     if (plan.layers > 0 && before.size === 0) states.push("escaped markers");
@@ -1548,11 +1634,14 @@ oracleProperty({
   model: (plan) => {
     const before = tailCounts(plan.previous);
     const after = tailCounts(plan.updated);
+    const refused = (lines: readonly MarkerPlanLine[]) => lines.some((line) => line.refused);
+    const [previousRefused, updatedRefused] = [refused(plan.previous), refused(plan.updated)];
+    const added = [...after].some(([tail, count]) => count > (before.get(tail) ?? 0));
     return {
       unchanged: before.size === 0 ? plan.previousText : null,
-      previousHolds: before.size > 0,
-      updatedHolds: after.size > 0,
-      adds: [...after].some(([tail, count]) => count > (before.get(tail) ?? 0)),
+      previousHolds: before.size > 0 || previousRefused,
+      updatedHolds: after.size > 0 || updatedRefused,
+      adds: addsOwed(added, previousRefused, updatedRefused),
     };
   },
   driver: (plan, observe) => {
@@ -1586,7 +1675,7 @@ oracleProperty({
       );
       if (verdict) return verdict;
     }
-    const checks: [string, boolean][] = [
+    const checks: [string, boolean | null][] = [
       ["containsSecretLike(previous)", expected.previousHolds],
       ["containsSecretLike(updated)", expected.updatedHolds],
       ["addsSecretLike", expected.adds],
@@ -1594,6 +1683,7 @@ oracleProperty({
     for (const [checkpoint, owed] of checks) {
       const result = returnedOrThrew<boolean>(observations, checkpoint, law);
       if ("verdict" in result) return result.verdict;
+      if (owed === null) continue;
       const verdict = differs(checkpoint, law, result.value, owed);
       if (verdict) return verdict;
     }
@@ -1927,8 +2017,19 @@ oracleProperty({
     }),
     runs: 100,
     fixedSeeds: [1],
-    states: ["lone surrogate"],
+    states: ["lone surrogate", "bare Bearer over a key"],
     constructed: [
+      {
+        // Main's `Bearer` read (memorySecretRedaction.ts, MAIN_READS) takes the key as its token,
+        // which the redaction's own `Bearer` read leaves for the key pass.
+        name: "a bare Bearer over a key",
+        enters: ["bare Bearer over a key"],
+        build: (generated: AnyTextHistory): AnyTextHistory => ({
+          ...generated,
+          previous: "Bearer\npassword=x",
+          updated: `Bearer\npassword=y${generated.updated}`,
+        }),
+      },
       {
         name: "a lone surrogate after a key",
         enters: ["lone surrogate"],
@@ -1939,8 +2040,10 @@ oracleProperty({
       },
     ],
   },
-  reached: (plan) =>
-    /[\ud800-\udfff]/.test(plan.previous + plan.updated) ? ["lone surrogate"] : [],
+  reached: (plan) => [
+    ...(/[\ud800-\udfff]/.test(plan.previous + plan.updated) ? ["lone surrogate"] : []),
+    ...(/Bearer\s+password=/.test(plan.updated) ? ["bare Bearer over a key"] : []),
+  ],
   // The model: every call returns.
   model: () => null,
   driver: (plan, observe) => {
