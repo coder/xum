@@ -11,6 +11,11 @@ struct RuntimesSettingsView: View {
     @State private var defaultDir: String?
     @State private var defaultDirFailed = false
     @State private var actionError: String?
+    /// Runtime writes not yet read back, per scope ("" is All), like the web's override cache.
+    /// Every request sends the whole enablement map, so a toggle made while an earlier one saves
+    /// must build on it, or it sends the old value back.
+    @State private var pending: [String: (token: Int, body: [String: JSONValue])] = [:]
+    @State private var pendingToken = 0
 
     private var s: ServerSettingsStore { model.serverSettings }
 
@@ -18,10 +23,12 @@ struct RuntimesSettingsView: View {
         ServerSettingsPage(title: "Runtimes", load: reloadAll) { s in
             let list = RuntimeSettings.projects(projects)
             let projectPath: String? = scope.isEmpty ? nil : scope
-            let global = RuntimeSettings.enablement(s.config?["runtimeEnablement"])
-            let globalDefault = RuntimeSettings.Isolation(s.config?["defaultIsolation"])
+            let globalConfig = RuntimeSettings.withPending(s.config, pending[""]?.body)
+            let global = RuntimeSettings.enablement(globalConfig?["runtimeEnablement"])
+            let globalDefault = RuntimeSettings.Isolation(globalConfig?["defaultIsolation"])
             let project = projectPath.map { p in
-                RuntimeSettings.projectState(list.first { $0.path == p }?.config, global: global, globalDefault: globalDefault)
+                RuntimeSettings.projectState(RuntimeSettings.withPending(list.first { $0.path == p }?.config, pending[p]?.body),
+                                             global: global, globalDefault: globalDefault)
             }
             let overrideOn = project?.overrideEnabled == true
             let effective = overrideOn ? project!.enablement : global
@@ -184,9 +191,18 @@ struct RuntimesSettingsView: View {
 
     /// A write that also changes the project list re-reads it, as the web's `syncProjects` does.
     private func write(_ call: SettingsCall) async {
+        var held: (scope: String, token: Int)?
+        if call.procedure == RuntimeCalls.updateEnablementProcedure, let body = call.body?.object {
+            let scope = body["projectPath"]?.string ?? ""
+            pendingToken += 1
+            pending[scope] = (pendingToken, (pending[scope]?.body ?? [:]).merging(body) { $1 })
+            held = (scope, pendingToken)
+        }
         await s.send(call)
         actionError = nil
         if let p = try? await s.perform(RuntimeCalls.listProjects) { projects = p }
+        // Only the last write of a scope clears it: an earlier one reads back before the rest saved.
+        if let held, pending[held.scope]?.token == held.token { pending[held.scope] = nil }
         // New Chat reads the app's shared project configs (the web's syncProjects).
         await model.list?.syncProjects()
     }
