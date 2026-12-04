@@ -40,7 +40,7 @@ Preconditions:
 - **Open Review.** Run `agent-browser find role button click --name "Review" --exact` and
   `agent-browser wait --text "Uncommitted:"`. The tab `Review Close Review` is selected, and the
   panel reads `No changes found` with `Uncommitted:` unchecked. If the page reloads here instead
-  (a cold Vite cache, see Gotchas), the sidebar and the Review tab stay open. Run
+  (a cold Vite cache, see [SKILL.md](../SKILL.md#gotchas)), the sidebar and the Review tab stay open. Run
   `verify-xum.sh idle` and `agent-browser wait --text "Uncommitted:"`, then continue at
   **Include uncommitted edits**.
 - **Include uncommitted edits.** Run
@@ -90,12 +90,6 @@ Preconditions:
 
 ## Gotchas
 
-- `find role ... --name` matches substrings without `--exact`. The hunk itself is a button whose
-  name starts with `Mark as read (M)`, so the call without `--exact` selects the hunk and marks
-  nothing.
-- On a cold Vite cache the first open of Review reloads the page (see SKILL.md Gotchas). The
-  sidebar and the Review tab stay open after the reload, so the recipe goes on from the open tab.
-- A click on `Review` while the sidebar still slides open is lost. Keep the `idle` call before it.
 - Skip a Restore step and a rerun in the same run fails. A hunk's id comes from its content, so
   the same edit comes back already read. With `Uncommitted:` already checked, the panel did not
   show a new edit within 25 s, until `Refresh diff`. With the Review tab open,

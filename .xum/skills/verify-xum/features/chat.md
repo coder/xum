@@ -57,11 +57,6 @@ Preconditions:
 
 ## Gotchas
 
-- Enter pressed before `send-ready` returns is refused with the alert
-  `Transcript is still loading — wait until it is up to date before sending or editing.` The draft
-  stays in the box, and the alert stays until you choose `Dismiss`.
-- `verify-xum.sh idle` returns at once before a stream starts. Wait for the reply text or the
-  `Stop streaming` button first, then for idle.
 - The mock writes partial text to disk every 100 ms. A Stop in the first 100 ms of a stream can
   leave `INTERRUPTED` with no text after a reload. Wait for chunks before you stop.
 - A model picked in the composer stays in memory until a send. A reload before the send shows the
