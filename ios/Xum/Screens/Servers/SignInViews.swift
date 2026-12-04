@@ -100,7 +100,7 @@ struct SignInChoiceView: View {
                     if let id = t.serverID, let moved = model.servers.movedNearby[id] { MovedLine(moved: moved) }
                 }
             }
-            if github == true {
+            if github == true, t.address.mayCarryCredentials {
                 Section {
                     choiceCard(title: "GitHub", systemImage: "person.badge.key",
                                text: "This \(DeviceNoun.current) gets its own session on \(t.name). It lasts 30 days and can be revoked without touching your other devices.",
@@ -280,7 +280,7 @@ struct TokenForm: View {
             secret = t
         }
         guard target.address.mayCarryCredentials else {
-            error = "Only a plain HTTP address answers."
+            error = GitHubCodeView.plainHTTPOnly
             return
         }
         verifying = true
@@ -354,7 +354,21 @@ struct GitHubCodeView: View {
     @State private var copied = false
 
     var body: some View {
-        let flow = model.gitHubFlow(for: target.url)
+        if let flow = model.gitHubFlow(for: target) {
+            codeScreen(flow)
+        } else {
+            // The session would come back in cleartext; the token form says the same.
+            Text(Self.plainHTTPOnly)
+                .textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                .padding(20)
+                .navigationTitle(target.name)
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    static let plainHTTPOnly = "Only a plain HTTP address answers."
+
+    private func codeScreen(_ flow: GitHubSignIn) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
