@@ -96,7 +96,14 @@ final class ChatUAT: UATCase {
         report.notes["send.stopVisibleAfter"] = firstStop.map { String(format: "%.2f", $0.t - sendTap.timeIntervalSince1970) } ?? "never"
 
         event("keyboard hide")
-        app.swipeDown(velocity: .slow)
+        // Drag the transcript itself: with the keyboard up the composer covers the window's
+        // middle, where `app.swipeDown` starts, so that swipe drags the text field instead.
+        let up = sample("before drag", c)
+        let screenH = Double(report.screen.h)
+        let top = up.frames["navBar"].map { $0.y + $0.h } ?? screenH * 0.12
+        let bottom = up.frames["composer"]?.y ?? screenH * 0.5
+        let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: report.screen.w / 2, dy: (top + bottom) / 2))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: screenH * 0.5)))
         let kbHidden = waitGone(app.keyboards.firstMatch, timeout: 2)
         report.notes["keyboard.hiddenByDrag"] = "\(kbHidden)"
         if !kbHidden {
