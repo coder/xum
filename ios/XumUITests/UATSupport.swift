@@ -235,6 +235,12 @@ class UATCase: XCTestCase {
 
     func openTab(_ label: String) {
         let b = app.tabBars.buttons[label]
+        // .tabBarMinimizeBehavior(.onScrollDown) collapses the bar to the selected tab after a
+        // scroll; tapping that tab expands it again.
+        if !b.waitForExistence(timeout: 2) {
+            let collapsed = app.tabBars.buttons.matching(NSPredicate(format: "value == 'Collapsed'")).firstMatch
+            if collapsed.exists { collapsed.tap(); usleep(600_000) }
+        }
         if b.waitForExistence(timeout: 5) { b.tap() } else { app.buttons[label].firstMatch.tap() }
         event("tab \(label)")
     }
@@ -255,10 +261,35 @@ class UATCase: XCTestCase {
         let c = cell(named: title)
         var n = 0
         while !(c.exists && c.isHittable) && n < maxSwipes {
-            workspaceList.swipeUp(velocity: .slow)
+            listDrag(dy: -0.4)
             n += 1
         }
+        // A row scrolled under the floating filter bar still counts as hittable, but a tap at its
+        // center lands on the bar: drag it down below the chrome first.
+        let filter = app.buttons["All"].firstMatch
+        let chromeBottom = max(app.navigationBars.firstMatch.frame.maxY, filter.exists ? filter.frame.maxY : 0)
+        if c.exists, c.frame.minY < chromeBottom + 4 {
+            let start = listPoint(0.5)
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: chromeBottom - c.frame.minY + 60)))
+            usleep(600_000)
+        }
         return c
+    }
+
+    /// A point in the workspace list's column at a fraction of the window height. On a split view
+    /// (unfolded Duo, iPad) the list is the left column, so a drag at the window center would scroll
+    /// the detail pane instead.
+    func listPoint(_ y: CGFloat) -> XCUICoordinate {
+        let win = app.windows.firstMatch.frame
+        let anyCell = app.cells.firstMatch
+        let x = anyCell.exists && anyCell.frame.width > 0 ? anyCell.frame.midX : win.midX
+        return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: win.minY + win.height * y))
+    }
+
+    func listDrag(dy: CGFloat) {
+        let start = listPoint(dy < 0 ? 0.7 : 0.3)
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: app.windows.firstMatch.frame.height * dy)),
+                    withVelocity: .slow, thenHoldForDuration: 0.1)
     }
 
     /// Labels of the menu, context menu or swipe actions on screen now.
