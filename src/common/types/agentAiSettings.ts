@@ -161,6 +161,29 @@ export type AiSettingTier =
   | "fallback"
   | "default";
 
+/** Tiers that carry the calling chat's own choice (or a stale copy) rather than one for sub-agents. */
+const PARENT_CHOICE_AI_TIERS: ReadonlySet<AiSettingTier> = new Set([
+  "parent-workspace-exec",
+  "parent-runtime",
+  "fallback",
+]);
+
+/**
+ * A delegated run's speed, at creation and on every reawakening. Ultrafast (about 6x Standard)
+ * reaches a sub-agent only when the user chose it for sub-agents (Settings), in the sub-agent's
+ * own chat (a pin), or a caller passed it explicitly (never the task tool, whose schema refuses
+ * it). A calling chat's own Ultrafast runs its sub-agents at Standard, so a prompt-injected
+ * `task` or `task_send_message` call cannot multiply that cost across many children.
+ */
+export function delegatedServiceTier(resolved: ResolvedAgentAiSettings): ServiceTier | undefined {
+  const source = resolved.sources.serviceTier?.tier;
+  return resolved.selected.serviceTier === "ultrafast" &&
+    source != null &&
+    PARENT_CHOICE_AI_TIERS.has(source)
+    ? "default"
+    : resolved.selected.serviceTier;
+}
+
 export interface AiSettingSource {
   tier: AiSettingTier;
   /** For config/definition tiers: the agent whose entry supplied the value. */

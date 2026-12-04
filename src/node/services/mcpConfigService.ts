@@ -1,6 +1,4 @@
-import { ClaudeDesignService } from "./claudeDesignService";
 import { getOwn } from "@/common/utils/getOwn";
-import { CLAUDE_DESIGN_SERVER_NAME } from "@/common/constants/claudeDesign";
 import * as fs from "fs";
 import * as path from "path";
 import * as jsonc from "jsonc-parser";
@@ -129,15 +127,14 @@ function refuseSaveWithProblems(filePath: string, problems: MCPConfigProblem[]):
 const noConfig = (): ReadMCPConfig => ({ servers: {}, enabledPluginServers: [], problems: [] });
 
 /**
- * A skipped entry stays as a disabled server, so it still shadows a lower layer (a global server,
- * Claude Design) and an earlier duplicate, as when jsonc.parse normalized it: a typo must never
+ * A skipped entry stays as a disabled server, so it still shadows a lower layer (a global server)
+ * and an earlier duplicate, as when jsonc.parse normalized it: a typo must never
  * start another command (#2060). The problem list says why it is there.
  */
 const skippedServer = (): MCPServerInfo => ({ transport: "stdio", command: "", disabled: true });
 
 export class MCPConfigService {
   private readonly config: Config;
-  readonly claudeDesign: ClaudeDesignService;
   /**
    * Agent Plugin definitions are discovered, never persisted. Only global
    * enablement keys are saved; workspace overrides still take precedence.
@@ -150,7 +147,6 @@ export class MCPConfigService {
     config: Config,
     options?: {
       agentPluginsMcpProvider?: AgentPluginsMcpProvider;
-      claudeDesign?: ClaudeDesignService;
       telemetryService?: Pick<TelemetryService, "capture">;
       workspaceMetadataProvider?: Pick<AIService, "getWorkspaceMetadata">;
     }
@@ -161,9 +157,6 @@ export class MCPConfigService {
     );
 
     this.config = config;
-    this.claudeDesign =
-      options?.claudeDesign ??
-      new ClaudeDesignService({ rootDir: config.rootDir, isEnabled: () => false });
     this.agentPluginsMcpProvider = options?.agentPluginsMcpProvider ?? null;
     this.telemetryService = options?.telemetryService ?? null;
     this.workspaceMetadataProvider = options?.workspaceMetadataProvider ?? null;
@@ -185,9 +178,9 @@ export class MCPConfigService {
       }
     );
     // Tag the owning user layer (#4297) so the UI can attribute `disabled`
-    // without re-deriving precedence. Plugin and managed entries stay untagged.
+    // without re-deriving precedence. Plugin entries stay untagged.
     return Object.fromEntries(
-      Object.entries(await this.mergeServerLayers(layers)).map(([name, info]) => {
+      Object.entries(this.mergeServerLayers(layers)).map(([name, info]) => {
         const configLayer: MCPServerInfo["configLayer"] = Object.hasOwn(layers.project, name)
           ? "project"
           : Object.hasOwn(layers.global, name)
@@ -206,8 +199,6 @@ export class MCPConfigService {
     headers?: Record<string, MCPHeaderValue>;
   }): Promise<Result<void>> {
     const existingServer = getOwn(await this.listServers(), input.name);
-    if (existingServer?.transport !== "stdio" && existingServer?.managed)
-      return Err("Claude Design is managed in its settings card");
     const transport = input.transport ?? "stdio";
 
     const result = await this.addServer(input.name, {
@@ -693,7 +684,7 @@ export class MCPConfigService {
   private globalConfigGeneration = 0;
 
   get configGeneration(): number {
-    return this.globalConfigGeneration + this.claudeDesign.generation;
+    return this.globalConfigGeneration;
   }
 
   /**
@@ -718,16 +709,11 @@ export class MCPConfigService {
     return this.mergeServerLayers(await this.listServerLayers(projectPath, trusted, options));
   }
 
-  private async mergeServerLayers(
+  private mergeServerLayers(
     layers: Awaited<ReturnType<MCPConfigService["listServerLayers"]>>
-  ): Promise<Record<string, MCPServerInfo>> {
+  ): Record<string, MCPServerInfo> {
     // Repo overrides win by server name over global config, which wins over plugin servers.
-    const servers = { ...layers.plugin, ...layers.global, ...layers.project };
-    const design = await this.claudeDesign.serverInfo();
-    // Never replace an existing user/plugin server or lend it credentials.
-    if (design && !Object.hasOwn(servers, CLAUDE_DESIGN_SERVER_NAME))
-      servers[CLAUDE_DESIGN_SERVER_NAME] = design;
-    return servers;
+    return { ...layers.plugin, ...layers.global, ...layers.project };
   }
 
   /**
@@ -857,10 +843,6 @@ export class MCPConfigService {
           );
           return Ok(undefined);
         }
-        if (managed?.transport !== "stdio" && managed?.managed === "claude-design") {
-          await this.claudeDesign.configure({ serverEnabled: enabled });
-          return Ok(undefined);
-        }
         const cfg = await this.getGlobalConfig();
         const entry = getOwn(cfg.servers, name);
         if (!entry || isCanonicalPluginServerKey(name)) return Err(`Server ${name} not found`);
@@ -894,11 +876,6 @@ export class MCPConfigService {
     try {
       return await this.runExclusive(async () => {
         if (isCanonicalPluginServerKey(name)) return Err("Agent Plugin definitions are read-only");
-        const managed = getOwn(await this.listServers(), name);
-        if (managed?.transport !== "stdio" && managed?.managed === "claude-design") {
-          await this.claudeDesign.configure({ toolAllowlist });
-          return Ok(undefined);
-        }
         const cfg = await this.getGlobalConfig();
         const entry = getOwn(cfg.servers, name);
         if (!entry) return Err(`Server ${name} not found`);

@@ -1802,7 +1802,7 @@ describe("TaskService attempt identity and send admission (G1)", () => {
         parentRuntimeConfig: { type: "local" },
         configProjectPath: projectPath,
         taskModelString: "openai:gpt-5.2",
-        canonicalModel: "openai:gpt-5.2",
+        childAiSettings: { model: "openai:gpt-5.2" },
         skipInitHook: true,
       });
       const entry = entryOf(config, taskId);

@@ -231,6 +231,13 @@ const TaskToolBestOfCountSchema = z.number().int().min(1).max(20);
 // named levels OR numeric indices for thinking). A numeric thinking value may arrive
 // as a JSON number, so coerce it to a string before parsing in the handler.
 const TaskToolModelSchema = z.string().trim().min(1);
+/**
+ * A task's speed choice; the task tool maps it to the chat speed (ServiceTier) values. No
+ * Ultrafast: at about 6x Standard, an agent (possibly steered by repository content) must not
+ * pick it for children. The user can still set it in Settings or in the child's chat.
+ */
+export const TASK_TOOL_SPEEDS = ["standard", "fast"] as const;
+export type TaskToolSpeed = (typeof TASK_TOOL_SPEEDS)[number];
 const TaskToolThinkingSchema = z.preprocess(
   (value) => (typeof value === "number" ? String(value) : value),
   z.string().trim().min(1)
@@ -437,6 +444,12 @@ const taskToolBaseShape = {
   thinking: TaskToolThinkingSchema.nullish().describe(
     `Thinking override: ${THINKING_LEVELS.join(", ")}, or a numeric index for the chosen model. Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.`
   ),
+  speed: z
+    .enum(TASK_TOOL_SPEEDS)
+    .nullish()
+    .describe(
+      'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x and works only on models and routes that support it, else it is inert. Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
+    ),
 };
 
 // Canonical schema (always includes `isolation`) — used for the execute() re-parse and token
@@ -752,6 +765,11 @@ export const TaskAwaitToolCompletedResultSchema = z
     status: z.literal("completed"),
     taskId: z.string(),
     reportMarkdown: z.string(),
+    /**
+     * Set when this report came from a turn the sub-agent's own background monitor started after
+     * its final report (that report's ISO time). The parent never asked for it.
+     */
+    lateAfter: z.string().optional(),
     handleKind: TaskHandleKindSchema.optional(),
     workspaceId: z.string().optional(),
     messageId: z.string().optional(),
@@ -1223,6 +1241,31 @@ export const TaskRemoveToolArgsSchema = z
   })
   .strict();
 
+/**
+ * A process a removed sub-agent started that is still running after its removal. Removal does not
+ * stop it (leftoverProcesses.ts says why), and the entry holds no name or command line: argv can
+ * hold the project's secrets, and this result goes to the model and to disk.
+ */
+export const LeftoverProcessSchema = z
+  .object({
+    pid: z.number().int(),
+    /** The background task (bash:<id>) whose process group it is in. */
+    taskId: z.string().optional(),
+  })
+  .strict();
+export type LeftoverProcess = z.infer<typeof LeftoverProcessSchema>;
+
+/** The processes a removed sub-agent left running, which its removal did not stop. */
+const LeftoverProcessesResultFields = {
+  processes: z.array(LeftoverProcessSchema).optional(),
+  /** How many more are still running than `processes` lists (TASK_REMOVE_MAX_LISTED_PROCESSES). */
+  processesOmitted: z.number().int().optional(),
+  /** The check could not run or finish (no /proc, for one): unlisted processes may still run. */
+  processCheck: z.literal("unavailable").optional(),
+  /** The fields above in words, so the reader knows removal did not stop these processes. */
+  processNote: z.string().optional(),
+};
+
 const TaskRemoveToolBaseResultSchema = z.object({
   taskId: z.string(),
   workspaceId: z.string().optional(),
@@ -1230,6 +1273,7 @@ const TaskRemoveToolBaseResultSchema = z.object({
   paths: z.array(z.string()).optional(),
   /** What a forced removal deleted: the work, the checkout and the branch. */
   deletedWork: z.string().optional(),
+  ...LeftoverProcessesResultFields,
   error: z.string().optional(),
 });
 
@@ -1419,6 +1463,8 @@ const TaskWorkspaceLifecycleBaseResultSchema = z.object({
   deletedWork: z.string().optional(),
   activeTaskIds: z.array(z.string()).optional(),
   descendantTaskIds: z.array(z.string()).optional(),
+  // Set only by a sub-agent removal (TaskService.removeInactiveDescendantAgentTask).
+  ...LeftoverProcessesResultFields,
   note: z.string().optional(),
   error: z.string().optional(),
 });

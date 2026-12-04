@@ -783,7 +783,7 @@ describe("toolResultAttachments (via extractToolMediaAsUserMessagesFromModelMess
     if (text?.type !== "text") return;
     expect(text.text).toContain("<user_pasted_mux_plan_review>");
     expect(text.text).toContain("</user_pasted_mux_plan_review>");
-    expect(text.text).toContain("<user_pasted_mux_agent_message>");
+    expect(text.text).toContain("<quoted_mux_agent_message>");
     expect(text.text).not.toContain("<mux_plan_review>");
     expect(text.text).not.toContain("<mux_agent_message>");
     // Longest run inside is 4 backticks, so the fence is 5 and the body cannot close it.

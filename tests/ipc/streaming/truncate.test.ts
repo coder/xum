@@ -4,9 +4,9 @@ import {
   createStreamCollector,
   assertStreamSuccess,
   resolveOrpcClient,
-  modelString,
 } from "../helpers";
 import { HistoryService } from "../../../src/node/services/historyService";
+import { KNOWN_MODELS } from "../../../src/common/constants/knownModels";
 import { createMuxMessage } from "../../../src/common/types/message";
 import type { DeleteMessage } from "@/common/orpc/types";
 
@@ -222,7 +222,7 @@ describeIntegration("truncateHistory", () => {
           env,
           workspaceId,
           'Use bash to run: for i in {1..60}; do sleep 0.5; done && echo done. Set display_name="truncate-stream" and timeout_secs=120. Do not spawn a sub-agent.',
-          modelString("anthropic", "claude-sonnet-4-5"),
+          KNOWN_MODELS.SONNET.id,
           {
             toolPolicy: [{ regex_match: "bash", action: "require" }],
           }

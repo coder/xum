@@ -1,0 +1,15 @@
+{
+  "issuer": "https://superblink.coderite.app",
+  "authorization_endpoint": "https://superblink.coderite.app/oauth/authorize",
+  "token_endpoint": "https://superblink.coderite.app/oauth/token",
+  "registration_endpoint": "https://superblink.coderite.app/oauth/register",
+  "revocation_endpoint": "https://superblink.coderite.app/oauth/revoke",
+  "response_types_supported": ["code"],
+  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none"],
+  "revocation_endpoint_auth_methods_supported": ["none"],
+  "scopes_supported": ["chat"],
+  "client_id_metadata_document_supported": true,
+  "authorization_response_iss_parameter_supported": true
+}

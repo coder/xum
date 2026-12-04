@@ -2,8 +2,6 @@ import {
   readPluginMcpPolicy,
   PLUGIN_REGISTRY_FILE_NAME,
 } from "@/node/services/agentPlugins/registry";
-import { readPersistedExperimentEnabled } from "@/node/services/experimentsService";
-import { ClaudeDesignService } from "@/node/services/claudeDesignService";
 import * as path from "path";
 import { Context, Effect, Layer } from "effect";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
@@ -439,15 +437,6 @@ export const MCPConfigLive = Layer.effect(
     const mcpConfig = opts.mcpConfig ?? config;
     // Agent Plugins: read-only plugin MCP servers are merged into listings.
     return new MCPConfigService(mcpConfig, {
-      claudeDesign: new ClaudeDesignService({
-        rootDir: mcpConfig.rootDir,
-        readEnabled: () =>
-          readPersistedExperimentEnabled(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, {
-            xumHome: mcpConfig.rootDir,
-          }),
-        isEnabled: () =>
-          opts.experimentsService?.isExperimentEnabled(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP) === true,
-      }),
       agentPluginsMcpProvider: createAgentPluginsMcpProvider({ xumHome: mcpConfig.rootDir }),
       telemetryService: opts.telemetryService,
       workspaceMetadataProvider: yield* AI,

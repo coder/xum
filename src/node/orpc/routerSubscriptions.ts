@@ -1,4 +1,3 @@
-import type { ClaudeDesignExperimentSnapshot } from "@/common/orpc/schemas/claudeDesign";
 import type { FlightRecorderStatus } from "@/common/orpc/schemas/perfFlightRecorder";
 import type { ComputerUseStatus } from "@/common/orpc/schemas/computerUse";
 import type {
@@ -239,22 +238,6 @@ export function subscribeMcpInsufficientScope(
     subscribe: (emit) => oauth.onInsufficientScope((key) => emit.push(key)),
     initialize: (emit) => {
       for (const key of oauth.insufficientScopeKeys()) emit.push(key);
-    },
-  });
-}
-
-export function subscribeDesignExperiment(
-  context: ORPCContext,
-  signal?: AbortSignal
-): AsyncGenerator<ClaudeDesignExperimentSnapshot> {
-  const design = context.mcpConfigService.claudeDesign;
-  return runtimeSubscription(context, {
-    signal,
-    buffer: "latest",
-    subscribe: (emit) => design.onExperimentChange(emit.push),
-    initialize: async (emit) => {
-      await design.getStatus();
-      emit.push(design.experimentSnapshot());
     },
   });
 }

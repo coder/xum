@@ -12,7 +12,11 @@ import {
   ICONS_EXAMPLE_TLS,
 } from "../../../../tests/fixtures/tls/iconsExample";
 import { MCP_ICON_LIMITS } from "@/common/constants/mcpIcon";
-import { createPinnedHttpsFetch, type PinnedHttpsFetchTransport } from "./pinnedHttpsFetch";
+import {
+  createPinnedHttpsFetch,
+  createPinnedHttpsStatusProbe,
+  type PinnedHttpsFetchTransport,
+} from "./pinnedHttpsFetch";
 
 /** See src/common/types/undici.d.ts: the augmentation hides Agent's real Dispatcher type. */
 const RealAgent = Agent as new (options: Client.Options) => Dispatcher;
@@ -56,6 +60,15 @@ async function startHarness(): Promise<Harness> {
       case "/redirect":
         res.writeHead(301, { location: "/icon.png", "content-type": "text/plain" });
         res.end("moved");
+        return;
+      case "/authorize":
+        // An authorization endpoint that accepts the client: 303 to its consent page.
+        res.writeHead(303, { location: "/consent", "content-type": "text/html" });
+        res.end("<a href=/consent>consent</a>");
+        return;
+      case "/authorize-refused":
+        res.writeHead(400, { "content-type": "text/html" });
+        res.end("invalid client");
         return;
       case "/declared-oversize":
         // Declares more than the cap and then stalls: the client must reject on
@@ -362,5 +375,85 @@ describe("pinnedHttpsFetch", () => {
     expect(await createPinnedHttpsFetch(transport)(url("/icon.png"), controller.signal)).toBeNull();
     expect(state.lookupCalls).toEqual([]);
     expect(state.agentOptions).toEqual([]);
+  });
+
+  // Nested so the harness's leak check also covers the probe's connections.
+  describe("status probe", () => {
+    test("answers a redirect's status without following it, over the pinned connection", async () => {
+      const { transport, state } = createHarnessTransport();
+      const before = harness.requests.length;
+      expect(await createPinnedHttpsStatusProbe(transport)(url("/authorize"), signal())).toBe(303);
+
+      const seen = harness.requests.slice(before);
+      expect(seen.map((r) => r.url)).toEqual(["/authorize"]);
+      expect(seen[0].headers.accept).toBe("text/html");
+      expect(seen[0].headers.authorization).toBeUndefined();
+      expect(seen[0].headers.cookie).toBeUndefined();
+      // The fetcher's guard: one DNS lookup, then a socket pinned to its validated answers.
+      expect(state.lookupCalls).toEqual([ICONS_EXAMPLE_HOSTNAME]);
+      const connect = state.agentOptions[0].connect as Record<string, unknown>;
+      expect(Object.keys(connect).sort()).toEqual(["lookup", "servername"]);
+      expect(state.dials[0].answer).toEqual(PUBLIC_ANSWERS);
+      expect(state.lifecycle).toEqual(["destroy"]);
+      await seen[0].closed;
+    });
+
+    test("answers a refusal's status", async () => {
+      const { transport, state } = createHarnessTransport();
+      expect(
+        await createPinnedHttpsStatusProbe(transport)(url("/authorize-refused"), signal())
+      ).toBe(400);
+      expect(state.lifecycle).toEqual(["destroy"]);
+      await harness.requests.find((r) => r.url === "/authorize-refused")!.closed;
+    });
+
+    test("never dials a non-https, credentialed, blocked or literal-private target", async () => {
+      const { transport, state } = createHarnessTransport();
+      const probe = createPinnedHttpsStatusProbe(transport);
+      for (const target of [
+        `http://${ICONS_EXAMPLE_HOSTNAME}/authorize`,
+        `https://alice@${ICONS_EXAMPLE_HOSTNAME}/authorize`,
+        "https://localhost/authorize",
+        "https://metadata.google.internal/authorize",
+        "https://127.0.0.1/authorize",
+        "https://[::1]/authorize",
+        "https://169.254.169.254/authorize",
+        "https://10.1.2.3/authorize",
+      ]) {
+        expect(await probe(new URL(target), signal())).toBeNull();
+      }
+      expect(state.lookupCalls).toEqual([]);
+      expect(state.agentOptions).toEqual([]);
+    });
+
+    test("never dials when any resolved address is blocked", async () => {
+      const { transport, state } = createHarnessTransport([
+        PUBLIC_ANSWERS[0],
+        { address: "127.0.0.1", family: 4 },
+      ]);
+      expect(await createPinnedHttpsStatusProbe(transport)(url("/authorize"), signal())).toBeNull();
+      expect(state.lookupCalls).toEqual([ICONS_EXAMPLE_HOSTNAME]);
+      expect(state.agentOptions).toEqual([]);
+    });
+
+    test("an aborted signal short-circuits before DNS, and a later abort bounds DNS", async () => {
+      const aborted = createHarnessTransport();
+      const controller = new AbortController();
+      controller.abort();
+      expect(
+        await createPinnedHttpsStatusProbe(aborted.transport)(url("/authorize"), controller.signal)
+      ).toBeNull();
+      expect(aborted.state.lookupCalls).toEqual([]);
+
+      const hanging = createHarnessTransport(() => new Promise(() => undefined));
+      expect(
+        await createPinnedHttpsStatusProbe(hanging.transport)(
+          url("/authorize"),
+          AbortSignal.timeout(100)
+        )
+      ).toBeNull();
+      expect(hanging.state.lookupCalls).toEqual([ICONS_EXAMPLE_HOSTNAME]);
+      expect(hanging.state.agentOptions).toEqual([]);
+    });
   });
 });

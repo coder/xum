@@ -232,6 +232,32 @@ function sameExecutionMirror(a: ExecutionMirror, b: ExecutionMirror): boolean {
   return a.taskExecutionId === b.taskExecutionId && a.taskExecutionStatus === b.taskExecutionStatus;
 }
 
+/** The direct parent's report row for a completed sub-agent continuation. */
+function formatCompletedContinuationReport(
+  record: WorkspaceTurnTaskHandleRecord,
+  child: WorkspaceConfigEntry,
+  agentType: string,
+  deliveryVersion: string,
+  lateAfter: string | undefined
+): string {
+  return formatSubagentReportUserMessage({
+    executionVersion: deliveryVersion,
+    executionId: record.handleId,
+    childWorkspaceId: record.workspaceId,
+    agentType,
+    title:
+      coerceNonEmptyString(child.title) ??
+      coerceNonEmptyString(child.name) ??
+      record.title ??
+      "Subagent report",
+    reportMarkdown: record.reportMarkdown ?? "Workspace turn completed without final text output.",
+    status: "completed",
+    ...(lateAfter != null ? { lateAfter } : {}),
+    ...(record.modelString != null ? { model: record.modelString } : {}),
+    ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
+  });
+}
+
 function parseTerminalSubagentExecutionVersion(content: string): string | null {
   const report = parseSubagentReportEnvelope(content);
   if (report?.executionVersion != null) return report.executionVersion;
@@ -376,6 +402,8 @@ export interface WorkspaceTurnCreateArgs {
   agentId?: string;
   modelString?: string;
   thinkingLevel?: ParsedThinkingInput;
+  /** Explicit speed override; like model and thinking it outranks the target's saved choice. */
+  serviceTier?: ServiceTier;
   parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
   workspace?: {
     mode?: "new" | "fork" | "existing";
@@ -413,6 +441,20 @@ export interface WorkspaceTurnCreateArgs {
    * fold the prompt into a follow-up dispatched later without these ids.
    */
   sendIdentities?: SendIdentity[];
+  /**
+   * Internal-only: a reported sub-agent's own background monitor started this turn, after the
+   * final report at this time. The turn's reports reach the parent marked late.
+   */
+  lateAfter?: string;
+}
+
+/**
+ * A handle record plus what this process keeps about the turn in memory only (lateAfter). The
+ * record keeps the previous release's fields: that release parses records with a strict schema,
+ * and an unknown field makes it read the record as missing and drop an in-flight continuation.
+ */
+export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
+  lateAfter?: string;
 }
 
 export interface WorkspaceTurnCreateResult {
@@ -436,6 +478,7 @@ export interface WorkspaceTurnWaitResult {
   title?: string;
   messageId?: string;
   finalMessageRef?: WorkspaceTurnFinalMessageRef;
+  lateAfter?: string;
 }
 
 type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
@@ -814,6 +857,12 @@ function agentLookupFailure(error: unknown, agentId: string): string {
 
 export class WorkspaceTurnManager {
   private readonly workspaceTurnSettlementLocks = new MutexMap<string>();
+  /**
+   * WorkspaceTurnCreateArgs.lateAfter by handle, in memory only (see WorkspaceTurnSnapshot). A
+   * restart loses it; the restart also ends the turn, so only a later task_await of a completed
+   * late turn reads it unmarked. One short entry per late monitor wake, kept for task_await.
+   */
+  private readonly lateAfterByHandleId = new Map<string, string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
@@ -2045,6 +2094,7 @@ export class WorkspaceTurnManager {
           explicit: {
             model: coerceNonEmptyString(args.modelString) ?? undefined,
             thinkingLevel: args.thinkingLevel ?? undefined,
+            serviceTier: args.serviceTier,
           },
           targetWorkspaceSettings: targetLayer,
           parentRuntime: args.parentRuntimeAiSettings
@@ -2108,6 +2158,7 @@ export class WorkspaceTurnManager {
         ? { attentionPolicy: args.attentionPolicy }
         : {}),
     };
+    this.rememberLateAfter(handleId, args.lateAfter);
     // Serialize handle persistence with owned-workspace lifecycle mutations: archive holds the
     // same per-workspace locks for its active-turn check + archive call, so either this handle
     // is visible to that check (archive refuses/interrupts explicitly) or the archive completed
@@ -2618,7 +2669,27 @@ export class WorkspaceTurnManager {
       title: record.title,
       messageId: record.messageId,
       finalMessageRef: record.finalMessageRef,
+      ...this.lateAfterFields(record.handleId),
     };
+  }
+
+  /** The turn's lateAfter (WorkspaceTurnCreateArgs.lateAfter), or undefined when it is not late. */
+  getWorkspaceTurnLateAfter(handleId: string): string | undefined {
+    return this.lateAfterByHandleId.get(handleId);
+  }
+
+  /** The owner's own message joined the turn, which now answers it: the turn is not late. */
+  clearWorkspaceTurnLateAfter(handleId: string): void {
+    this.lateAfterByHandleId.delete(handleId);
+  }
+
+  private rememberLateAfter(handleId: string, lateAfter: string | undefined): void {
+    if (lateAfter != null) this.lateAfterByHandleId.set(handleId, lateAfter);
+  }
+
+  private lateAfterFields(handleId: string): { lateAfter?: string } {
+    const lateAfter = this.lateAfterByHandleId.get(handleId);
+    return lateAfter != null ? { lateAfter } : {};
   }
 
   /** Settle pending workspace-turn waiters and return the workspaces that consumed the result. */
@@ -2953,24 +3024,13 @@ export class WorkspaceTurnManager {
     const agentType = coerceNonEmptyString(childEntry.workspace.agentType) ?? "agent";
     const content =
       record.status === "completed"
-        ? formatSubagentReportUserMessage({
-            executionVersion: deliveryVersion,
-            executionId: record.handleId,
-            childWorkspaceId: record.workspaceId,
+        ? formatCompletedContinuationReport(
+            record,
+            childEntry.workspace,
             agentType,
-            title:
-              coerceNonEmptyString(childEntry.workspace.title) ??
-              coerceNonEmptyString(childEntry.workspace.name) ??
-              record.title ??
-              "Subagent report",
-            reportMarkdown:
-              record.reportMarkdown ?? "Workspace turn completed without final text output.",
-            status: "completed",
-            ...(record.modelString != null ? { model: record.modelString } : {}),
-            ...(childEntry.workspace.taskThinkingLevel != null
-              ? { thinkingLevel: childEntry.workspace.taskThinkingLevel }
-              : {}),
-          })
+            deliveryVersion,
+            this.lateAfterByHandleId.get(record.handleId)
+          )
         : formatSubagentFailureUserMessage({
             childWorkspaceId: record.workspaceId,
             agentType,
@@ -3955,7 +4015,7 @@ export class WorkspaceTurnManager {
     ownerWorkspaceId: string,
     handleId: string,
     options: { consumingWorkspaceId?: string } = {}
-  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+  ): Promise<WorkspaceTurnSnapshot | null> {
     if (!isWorkspaceTurnTaskId(handleId)) {
       return null;
     }
@@ -3974,10 +4034,13 @@ export class WorkspaceTurnManager {
     }
     // Snapshot reads back task_await, which must report the child's live state even when
     // a stale settlement (interrupted/error) was later corrected by a self-healed retry.
-    return await this.normalizeWorkspaceTurnRecord(record, {
+    const normalized = await this.normalizeWorkspaceTurnRecord(record, {
       repairSettledTurnsFromHistory: true,
       consumingWorkspaceId: options.consumingWorkspaceId,
     });
+    return normalized != null
+      ? { ...normalized, ...this.lateAfterFields(normalized.handleId) }
+      : null;
   }
 
   async listWorkspaceTurnTasks(

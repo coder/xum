@@ -38,39 +38,43 @@ describe("ExperimentsService", () => {
     return JSON.parse(raw) as { experiments?: unknown; overrides?: Record<string, unknown> };
   }
 
-  test("failed Design persistence rejects the toggle without publishing it", async () => {
+  test("failed persistence rejects the toggle without publishing it", async () => {
     const { telemetryService } = createTelemetryService();
     const service = new ExperimentsService({ telemetryService, xumHome: tempDir });
-    await service.setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, true);
+    await service.setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, true);
     const file = path.join(tempDir, OVERRIDES_FILE);
     const backup = `${file}.backup`;
     await fs.rename(file, backup);
     await fs.mkdir(file);
     try {
       const error: unknown = await service
-        .setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, false)
+        .setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, false)
         .then(
           () => undefined,
           (failure: unknown) => failure
         );
       expect(error).toBeInstanceOf(Error);
-      expect(service.isExperimentEnabled(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP)).toBe(true);
+      expect(service.isExperimentEnabled(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT)).toBe(true);
     } finally {
       await fs.rmdir(file);
       await fs.rename(backup, file);
     }
-    expect((await readOverridesFile()).overrides?.[EXPERIMENT_IDS.CLAUDE_DESIGN_MCP]).toBe(true);
+    expect((await readOverridesFile()).overrides?.[EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT]).toBe(
+      true
+    );
   });
 
-  test("stale sibling flag mutations preserve a durable Design disable", async () => {
+  test("stale sibling flag mutations preserve a durable disable", async () => {
     const { telemetryService } = createTelemetryService();
     const first = new ExperimentsService({ telemetryService, xumHome: tempDir });
-    await first.setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, true);
+    await first.setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, true);
     const sibling = new ExperimentsService({ telemetryService, xumHome: tempDir });
     await sibling.initialize();
-    await first.setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, false);
+    await first.setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, false);
     await sibling.setOverride(EXPERIMENT_IDS.AGENT_BROWSER, true);
-    expect((await readOverridesFile()).overrides?.[EXPERIMENT_IDS.CLAUDE_DESIGN_MCP]).toBe(false);
+    expect((await readOverridesFile()).overrides?.[EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT]).toBe(
+      false
+    );
     expect((await readOverridesFile()).overrides?.[EXPERIMENT_IDS.AGENT_BROWSER]).toBe(true);
   });
 
@@ -84,20 +88,20 @@ describe("ExperimentsService", () => {
       telemetryService: createTelemetryService().telemetryService,
       xumHome: tempDir,
     });
-    await service.setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, true);
-    await sibling.setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, false);
+    await service.setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, true);
+    await sibling.setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, false);
     await service.setOverride(EXPERIMENT_IDS.MEMORY, true);
     expect(first.setFeatureFlagVariant).toHaveBeenCalledWith(
-      EXPERIMENT_IDS.CLAUDE_DESIGN_MCP,
+      EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT,
       false
     );
-    await sibling.setOverride(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP, null);
+    await sibling.setOverride(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT, null);
     await service.setOverride(EXPERIMENT_IDS.AGENT_BROWSER, true);
     expect(first.setFeatureFlagVariant).toHaveBeenCalledWith(
-      EXPERIMENT_IDS.CLAUDE_DESIGN_MCP,
+      EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT,
       null
     );
-    expect(service.isExperimentEnabled(EXPERIMENT_IDS.CLAUDE_DESIGN_MCP)).toBe(false);
+    expect(service.isExperimentEnabled(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT)).toBe(false);
   });
 
   test("a read that adopts another backend's write notifies change listeners once", async () => {

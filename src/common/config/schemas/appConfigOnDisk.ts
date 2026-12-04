@@ -7,7 +7,7 @@ import { RuntimeEnablementOverridesSchema } from "../../schemas/runtimeEnablemen
 import { OpenAIReasoningModeSchema, ThinkingLevelSchema } from "../../types/thinking";
 import { CODER_ARCHIVE_BEHAVIORS } from "../coderArchiveBehavior";
 import { WORKTREE_ARCHIVE_BEHAVIORS } from "../worktreeArchiveBehavior";
-import { CacheTtlSchema } from "./providersConfig";
+import { CacheTtlSchema, ServiceTierSchema } from "./providersConfig";
 import { UserPreferencesSchema } from "./userPreferences";
 import { TaskSettingsSchema } from "./taskSettings";
 import { AgentResourceLimitsSchema } from "./agentResourceLimits";
@@ -39,6 +39,10 @@ export const AgentAiSubagentProfileSchema = z.object({
   modelString: z.string().optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
   reasoningMode: OpenAIReasoningModeSchema.optional(),
+  // Delegated speed (Fast = "priority"); absent inherits. Interactive runs never read it.
+  serviceTier: ServiceTierSchema.optional(),
+  // Lets delegated runs keep a different Anthropic prompt-cache TTL than interactive ones.
+  cacheTtl: CacheTtlSchema.optional(),
 });
 
 export const AgentAiDefaultsEntrySchema = z.object({
@@ -47,12 +51,15 @@ export const AgentAiDefaultsEntrySchema = z.object({
   // Sparse like the other fields: only explicit "pro" is persisted; absent
   // inherits the workspace's current reasoning mode.
   reasoningMode: OpenAIReasoningModeSchema.optional(),
+  // Speed for this agent's delegated runs only: interactive chats keep speed a per-chat choice,
+  // so the resolver ignores this field outside the sub-agent profile. Absent inherits.
+  serviceTier: ServiceTierSchema.optional(),
   // Auto routing is interactive-only; only `true` persists, while concrete values remain fallbacks.
   autoModelRouting: z.boolean().optional(),
   autoThinkingLevel: z.boolean().optional(),
   enabled: z.boolean().optional(),
-  // Anthropic prompt-cache TTL for this agent's runs (interactive and delegated alike);
-  // absent inherits the base chain, then the global providers.jsonc anthropic.cacheTtl.
+  // Anthropic prompt-cache TTL for this agent's runs; delegated runs read subagent.cacheTtl
+  // first. Absent inherits the base chain, then the global providers.jsonc anthropic.cacheTtl.
   cacheTtl: CacheTtlSchema.optional(),
   subagent: AgentAiSubagentProfileSchema.optional(),
 });

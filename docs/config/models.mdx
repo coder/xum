@@ -55,7 +55,7 @@ Toggle Fast off to return to Standard for that chat. Xum still uses your Codex s
 
 Turn on **Ultrafast mode** in the **Thinking** selector or type `/ultrafast`. You can also use **Toggle Ultrafast Mode** in the Command Palette or use its keyboard shortcut. To set a default for new chats, select **ultrafast** in **Settings → Providers → OpenAI**.
 
-Fast and Ultrafast are mutually exclusive. Turn either mode off to return to Standard. Xum saves your choice per chat, even when you switch models. Chats without a choice use the provider's service tier.
+Fast and Ultrafast are mutually exclusive. Turn either mode off to return to Standard. Xum saves your choice per chat, even when you switch models. Chats without a choice use the provider's service tier. A sub-agent inherits its calling chat's choice. To pick a speed for sub-agents, use the `task` tool's `speed` argument or a **Sub-agents** card in **Settings → Agents** (see [Run-context AI defaults](/agents#run-context-ai-defaults)).
 
 Ultrafast supports GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Sol, and GPT-6 Astra. It requires the Responses API. Supported routes include direct OpenAI (API key or Codex OAuth), Coder instances of type OpenAI, and custom OpenAI Responses providers. Chat Completions, Coder OpenAI-compatible instances, OpenRouter, and GitHub Copilot do not support Ultrafast. On unsupported models or routes, Xum omits Ultrafast instead of switching to Fast.
 

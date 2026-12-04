@@ -155,13 +155,15 @@ describeIntegration("resumeStream", () => {
         // Create a history service to write directly to chat.jsonl
         const historyService = new HistoryService(env.config);
 
-        // Simulate post-compaction state: single assistant message with summary
-        // The message promises to say a specific word next, allowing deterministic verification
+        // Simulate post-compaction state: single assistant message with summary.
+        // Like a real summary, it states the pending request, so a model that reads history
+        // has a task to continue. A summary that only promises to say the word next (no task)
+        // made Haiku 5.5 answer "I don't have any prior context" in most runs.
         const verificationWord = "ELEPHANT";
         const summaryMessage = createMuxMessage(
           "compaction-summary-msg",
           "assistant",
-          `I previously helped with a task. The conversation has been compacted for token efficiency. My next message will contain the word ${verificationWord} to confirm continuation works correctly.`,
+          `Summary of the conversation so far (compacted for token efficiency): the user asked me to reply with the single word ${verificationWord} to confirm that continuing after compaction works. I have not sent that reply yet.`,
           {
             compacted: true,
           }
