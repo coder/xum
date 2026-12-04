@@ -399,7 +399,6 @@ async function shellToolHookMiddleware(
         onSlowHook: (phase, elapsedMs) => {
           const seconds = (elapsedMs / 1000).toFixed(1);
           log.warn(`[withHooks] Slow ${phase}-hook for ${toolName}: ${seconds}s`);
-          console.warn(`⚠️  Slow tool hook (${phase}): ${toolName} took ${seconds}s`);
         },
       }
     );

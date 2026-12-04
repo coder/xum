@@ -128,3 +128,125 @@ test("the scan finds a model-driven repro in a nested folder", () => {
 test("no repro lets a model pick actions without the agent tag", () => {
   expect(modelDrivenFiles(REPROS)).toEqual([]);
 });
+
+// The tags that the repro runs select on (Makefile test-bugbash-repros, test-stories): a repro's
+// tags pick the app AI it runs against and whether a free run includes it.
+const LANE_TAGS = new Set(["bugbash", "mock-only", "known-failure", "agent", "tools-on"]);
+
+/** The string list a `tags` initializer names: a literal array, or a file-level const array. */
+function tagList(file: ts.SourceFile, node: ts.Expression): string[] | null {
+  let list: ts.Expression = node;
+  if (ts.isIdentifier(node)) {
+    const declaration = file.statements
+      .filter(ts.isVariableStatement)
+      .flatMap((statement) => [...statement.declarationList.declarations])
+      .find((d) => ts.isIdentifier(d.name) && d.name.text === node.text);
+    if (declaration?.initializer == null) return null;
+    list = declaration.initializer;
+  }
+  while (ts.isAsExpression(list)) list = list.expression;
+  if (!ts.isArrayLiteralExpression(list) || !list.elements.every(ts.isStringLiteralLike))
+    return null;
+  return list.elements.map((element) => (element as ts.StringLiteralLike).text);
+}
+
+/** Why each `test(...)` call in a repro breaks the tag rules. */
+function tagProblems(source: string): string[] {
+  const file = ts.createSourceFile("repro.e2e.ts", source, ts.ScriptTarget.Latest, true);
+  // File-level constants and functions that send a [mock:...] prompt (RATE_LIMIT_PROMPT, and a
+  // startRetryCountdown that sends it), found to a fixed point.
+  const mockNames = new Set<string>();
+  const sendsMockPrompt = (node: ts.Node): boolean =>
+    (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)
+      ? node.getText(file).includes("[mock:")
+      : ts.isIdentifier(node) && mockNames.has(node.text)) ||
+    (ts.forEachChild(node, (child) => sendsMockPrompt(child) || undefined) ?? false);
+  const declarations = file.statements.flatMap((statement): [string, ts.Node][] => {
+    if (ts.isFunctionDeclaration(statement) && statement.name && statement.body)
+      return [[statement.name.text, statement.body]];
+    if (!ts.isVariableStatement(statement)) return [];
+    return statement.declarationList.declarations.flatMap((d): [string, ts.Node][] =>
+      ts.isIdentifier(d.name) && d.initializer ? [[d.name.text, d.initializer]] : []
+    );
+  });
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [name, node] of declarations)
+      if (!mockNames.has(name) && sendsMockPrompt(node)) {
+        mockNames.add(name);
+        grew = true;
+      }
+  }
+  const problems: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "test"
+    ) {
+      const [title, options, body] = node.arguments;
+      const name = title != null && ts.isStringLiteralLike(title) ? title.text : "<untitled>";
+      const property =
+        options != null && ts.isObjectLiteralExpression(options)
+          ? options.properties
+              .filter(ts.isPropertyAssignment)
+              .filter((p) => ts.isIdentifier(p.name) && p.name.text === "tags")
+              .at(-1)
+          : undefined;
+      const tags = property == null ? null : tagList(file, property.initializer);
+      if (tags == null) problems.push(`${name}: tags are not a literal list`);
+      else {
+        if (!tags.includes("bugbash")) problems.push(`${name}: no bugbash tag`);
+        if (tags.every((tag) => LANE_TAGS.has(tag))) problems.push(`${name}: no bug ID tag`);
+        // The free run sends every repro without mock-only to the real app AI when a key works.
+        if (body != null && sendsMockPrompt(body) && !tags.includes("mock-only"))
+          problems.push(`${name}: sends a [mock:...] prompt without the mock-only tag`);
+        if (tags.includes("known-failure") && !tags.some((tag) => /^\d+$/.test(tag)))
+          problems.push(`${name}: known-failure without the open issue's number`);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return problems;
+}
+
+test("the tag rules catch each kind of mistake", () => {
+  const ok =
+    'test("a", { tags: ["bugbash", "6116", "mock-only"] }, async () => { send("[mock:x]"); });';
+  expect(tagProblems(ok)).toEqual([]);
+  expect(
+    tagProblems('const T = ["bugbash", "n1"] as const;\ntest("b", { tags: T }, async () => {});')
+  ).toEqual([]);
+  expect(tagProblems('test("c", { tags: ["6116"] }, async () => {});')).toEqual([
+    "c: no bugbash tag",
+  ]);
+  expect(tagProblems('test("d", { tags: ["bugbash", "mock-only"] }, async () => {});')).toEqual([
+    "d: no bug ID tag",
+  ]);
+  expect(
+    tagProblems('test("e", { tags: ["bugbash", "B1"] }, async () => { send("[mock:x]"); });')
+  ).toEqual(["e: sends a [mock:...] prompt without the mock-only tag"]);
+  const viaConstant =
+    'const P = `[mock:error:api] x`;\ntest("h", { tags: ["bugbash", "B1"] }, async () => { send(P); });';
+  expect(tagProblems(viaConstant)).toEqual([
+    "h: sends a [mock:...] prompt without the mock-only tag",
+  ]);
+  expect(
+    tagProblems('test("f", { tags: ["bugbash", "known-failure", "x"] }, async () => {});')
+  ).toEqual(["f: known-failure without the open issue's number"]);
+  expect(tagProblems('test("g", { tags: TAGS }, async () => {});')).toEqual([
+    "g: tags are not a literal list",
+  ]);
+});
+
+test("every repro carries the tags its runs select on", () => {
+  const files = fs
+    .readdirSync(REPROS, { recursive: true, encoding: "utf8" })
+    .filter((name) => name.endsWith(".e2e.ts"));
+  expect(files.length).toBeGreaterThan(0);
+  const problems = files.flatMap((name) =>
+    tagProblems(fs.readFileSync(path.join(REPROS, name), "utf8")).map((p) => `${name}: ${p}`)
+  );
+  expect(problems).toEqual([]);
+});

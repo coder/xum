@@ -14,6 +14,7 @@
  * todo_write and file_read, with fixed arguments, and file_read only reads the seeded README.md.
  * startApp.ts starts this scenario only in an exact-step job of the bug-bash sandbox: no network,
  * no provider proxy, no explorer model, and terminals and project automation stay off.
+ * Do not add tool calls to this script, or run it with a model, without a new security review.
  *
  * Requests without todo_write in their tools (title and status side requests) get a short text.
  */

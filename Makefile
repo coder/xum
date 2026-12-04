@@ -686,8 +686,8 @@ test-dry-scripts: tree-sitter-grammars ## Test the dryer adapter and dry-check e
 # Mutation gate (scripts/mutate/): mutants in the functions changed since BASE
 # that the unit tests do not kill (CI's mode: MUTATION_MODE; see
 # .xum/skills/gauntlet). The script exits 0 no survivors, 1 survivors that no
-# marker accepts, 2 tool error, 3 a test failed
-# without a mutant; CI calls it through scripts/mutate/ci.ts.
+# marker accepts, 2 tool error, 3 a dropped test file (failed without a mutant,
+# hung or out of time); CI calls it through scripts/mutate/ci.ts.
 mutate-check: ## Mutation gate on functions changed since BASE (default: merge-base with origin/main) [COVERAGE="<lcov>..."] [MUTATE_CHECK_ARGS=--json]
 	@bun scripts/mutate/check.ts --base "$(or $(BASE),$$(git merge-base origin/main HEAD))" \
 		$(foreach lcov,$(COVERAGE),--coverage $(lcov)) $(MUTATE_CHECK_ARGS)
@@ -1156,7 +1156,7 @@ check-phone-chrome: node_modules/.installed ## Fail when the built live phone wo
 test-layout-audit-browser: node_modules/.installed ## Run the shipped layout audit in Chromium over tests/fixtures/layout-audit at 390, 1440 and 768 px
 	@bun tests/layoutAudit/runFixtureAudit.ts $(LAYOUT_AUDIT_BROWSER_ARGS)
 
-benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (use TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_ARGS to customize)
+benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_TASK_NAMES/TB_ARGS; mux run flags in MUX_RUN_ARGS, goal runs with MUX_RUN_AS_GOAL=1)
 	@# Harbor and its Daytona SDK come from the harbor group in pyproject.toml; bump them there.
 	@# Harbor removed --task-name, so keep smoke-test task filtering on the current dataset filter flag.
 	@TB_DATASET=$${TB_DATASET:-terminal-bench@2.0}; \

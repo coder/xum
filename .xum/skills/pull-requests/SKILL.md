@@ -1,11 +1,11 @@
 ---
 name: pull-requests
-description: Guidelines for creating and managing Pull Requests in this repo
+description: Rules for opening, updating, reviewing and landing pull requests in this repo - attribution footer, titles and bodies, the readiness loop (Codex, CI, review threads), review-fix scope, and landing stacks through the merge queue
 ---
 
-# Pull Request Guidelines
+# Pull requests
 
-## Attribution Footer
+## Attribution footer
 
 Public work (issues/PRs/commits) must use 🤖 in the title and include this footer in the body:
 
@@ -29,150 +29,68 @@ _Automated by the `<workflow-name>` workflow (GitHub Actions)._
 <!-- xum-attribution: workflow=<workflow-name> -->
 ```
 
-## Lifecycle Rules
+## Titles and bodies
 
-- Before submitting a PR, ensure the branch name reflects the work and the base branch is correct.
-  - PRs are always squash-merged into `main`.
-  - Often, work begins from another PR's merged state; rebase onto `main` before submitting a new PR.
-- Reuse existing PRs; never close or recreate without instruction.
-- Force-push minor PR updates; otherwise add a new commit to preserve the change timeline.
-- If a PR is already open for your change, keep it up to date with the latest commits; don't leave it stale.
-- When updating a PR, ensure the title and body describe the **entire** diff against the base branch—not just the most recent commit or push.
-- Never enable auto-merge or merge into `main` yourself. The user must explicitly merge PRs.
-- Open a PR ready for review when it is meant to land, not as a draft. `pr.yml` runs on `ready_for_review`, so `gh pr ready` reruns every PR job plus the story lane that skips drafts, and Codex reviews the head again.
+- Title: `🤖 <prefix>: <summary>` with a prefix from `fix|feat|perf|refactor|tests|ci|docs|bench`. `tests:` covers test-only changes (helpers, flaky-test fixes, stories); `ci:` covers CI config.
+- PRs squash-merge into `main`: the title and body become the commit, so branch commits need no convention.
+- The title and body describe the whole diff against the base, not the last push. On updates, fold detail that no longer matters into a `<details>` toggle.
+- Body sections, each only when it says something the diff does not: Summary (one paragraph); Background (why, and links to issues or PRs); Implementation (novel or unclear parts, high level); Validation (change-specific steps, never "ran tests" or what PR checks already prove); Screenshots; Risks (required for intricate logic: severity and affected areas); Pains (only after several iteration cycles: what slowed planning, implementation or validation).
+- Build the body in `PR_BODY=$(mktemp /tmp/pr-XXXXXX.md)` and pass `--body-file "$PR_BODY"`. A fixed path such as `/tmp/pr-body.md` races with other agents.
+- A PR that changes UI shows it: cropped screenshots of each main change and its states (pending, error, done), dark theme, plus light theme only when colors or contrast matter and a 375px shot when the narrow layout changed. Capture from the real app (`verify-xum` skill) or a story. Host them on an orphan branch `pr-assets/<pr number>` that holds only the images, never on the PR branch (the squash merge would land them in main), embed them by commit SHA (`https://raw.githubusercontent.com/coder/xum/<sha>/<file>`), and keep that branch after the merge.
 
-## CI & Validation
+## Lifecycle
 
-- Prefer local validation first (e.g., `make static-check` or a targeted test subset) because CI waiting can take 10+ minutes.
-- Before the first push of a fix, find every other code path that reads the same input or makes the same decision. Search for the function, the constant, the file name and the error text. Make each one agree with the fix and cover it with a test, or say in the PR body why it does not need the change. For a CI path filter, list every file that the job reads (configs, `Makefile`, `package.json`, `bun.lock`, the workflow file) and check that a change to each one triggers the job.
-- Use `./scripts/wait_pr_ready.sh <pr_number>` as the default last-step helper when there's no more useful local work left.
-- `wait_pr_ready.sh` polls the Codex, CI checks, and (when requested) `coder-agents-review` gates together and fails fast on the first terminal failure.
-- Use `./scripts/wait_pr_checks.sh <pr_number>` and `./scripts/wait_pr_codex.sh <pr_number>` directly only when you need to debug a specific gate. They print counts: `gh pr view <pr_number> --json statusCheckRollup` lists the checks, and `./scripts/check_codex_comments.sh <pr_number>` lists the Codex findings.
-- If asked to fix an issue in CI, first replicate it locally, get it to pass locally, then use `wait_pr_ready.sh`.
-- When a required gate fails while the signal it checks is green (Codex approved, the tests pass), run `git fetch origin` and then `git log origin/main -- <the gate's scripts>` first, and read the gate at `origin/main`, not in your checkout. A rerun of the job replays the old merge commit, so it cannot pick up a gate fix on main. A new `pull_request` event (a push, or merging `origin/main` into the branch) runs on a fresh merge ref and does.
+- Before opening a PR, check that the branch name fits the work and the base is right; rebase onto `main` when the work started from another PR's branch.
+- Reuse the open PR; never close or recreate it without instruction. Once a branch is on the remote, commit and push each completed change set before you respond. Force-push minor updates; otherwise add a commit so the timeline stays readable.
+- Open a PR ready for review when it is meant to land, not as a draft: drafts skip the PR story lane, and `gh pr ready` reruns every PR job (the `pull_request` types in `.github/workflows/pr.yml`).
+- **Never merge, enqueue or enable auto-merge unless the user explicitly asked you to land the PR.**
+- Use `gh stack` for stacked PRs and keep every PR linked in the native stack, not only chained by base branch.
+- Compaction summaries and checkpoints record whether a PR exists and the remote state (CI, reviews, divergence).
 
-### Landing a stack through the merge queue
+## Before the first push of a fix
 
-- `gh stack merge <stack#> --yes` only adds the stack to the queue. "All or nothing" covers that step, not the landing. The queue merges in groups: a failed group removes its PR (`RemovedFromMergeQueueEvent.reason` reads `failed_checks`) and every PR above it (`stack_invalidated`), while the PRs below stay merged.
-- After the enqueue, watch every member until it is merged or removed. `gh pr view --json` has no merge-queue field, so read `mergeQueueEntry{state}` and the removal event through `gh api graphql`, and treat a failed query as an error, not as "still queued".
-- Read each removed member's `state`, head and base before you touch the stack. A member whose base branch was deleted can be closed instead of rebased: reopen it and retarget it to `main` before you push anything above it.
-- When a lower PR merged, GitHub rebases the removed PRs onto `main`: wait for `Required` and a new Codex review on their new heads. When the bottom PR failed, the heads do not change: fix the failure, or confirm it is a flake. Then run `gh stack merge` again. It re-adds only the PRs that did not merge.
+- Find every other code path that reads the same input or makes the same decision: search for the function, the constant, the file name and the error text. Make each one agree with the fix and cover it with a test, or say in the PR body why it does not need the change. For a CI path filter, list every file the job reads (configs, `Makefile`, `package.json`, `bun.lock`, the workflow file) and check that a change to each one triggers the job.
+- Asked to fix a CI failure: reproduce it locally and get it green there first.
+
+## Readiness loop
+
+> PR readiness is mandatory. A PR is fully ready only when (1) Codex approved it (a thumbs-up on the description or an approval comment), (2) every review thread from every reviewer is resolved, and (3) every required check passes. `./scripts/wait_pr_ready.sh <pr_number>` exiting 0 covers all three, except that its pass on Codex usage limits is no approval (early-stop case 4); `gh pr checks` does not (it dedups check names and can hide a failure). You MUST NOT report success or leave the loop before then, except in an early-stop case below. An early stop is never success: report it as incomplete.
+
+While a PR exists:
+
+1. Push your fixes, one push per review round. Each push starts a Codex review, and a pushed head that Codex reviews without a security receipt costs a second round (the security review that `wait_pr_codex.sh` requests), so batch every fix for a round into one push.
+2. Comment `@codex review`.
+3. Run `./scripts/wait_pr_ready.sh <pr_number>`. `wait_pr_checks.sh` and `wait_pr_codex.sh` run one gate each, for debugging; each script's header gives its exits and output.
+4. Read every review, review comment and issue comment from every reviewer and bot, not only Codex. Address each finding, or reply with the reason it is wrong (a reasoned rejection resolves it), then resolve the thread with `./scripts/resolve_pr_comment.sh <thread_id>`. Reply to `coder-agents-review` before resolving its threads (inline, or one PR comment listing each finding ID and your response), then request a new round with `/coder-agents-review`: the bot treats a resolved, unanswered finding as a blocked round.
+5. On failing checks or mergeability, fix locally, push, and repeat.
+
+**Never hand-write a `while … sleep` loop over `gh pr view`, `gh pr checks` or the Codex comments.** Wait with `wait_pr_ready.sh` (or `wait_pr_codex.sh`) for reviews and `./scripts/watch_pr_state.sh <pr>... [--queue]` for checks, a stack or the queue. Hand loops keep appearing in sessions and fail silently, for example by counting an invalid `gh pr view --json` field as "pending".
+
+When a required gate fails while the signal it checks is green (Codex approved, the tests pass), run `git fetch origin` and `git log origin/main -- <the gate's scripts>`, and read the gate at `origin/main`, not in your checkout. A rerun of the job replays the old merge commit, so it cannot pick up a gate fix on main; a new `pull_request` event (a push, or merging `origin/main` into the branch) runs on a fresh merge ref.
+
+Stop the loop early in four cases. In each, leave a PR comment that states the reason, then pause for human direction:
+
+1. The reviewer misunderstands the intended change, and more rounds will only add churn.
+2. The loop does not converge. Each round must shrink the set of findings. If the same area produces new findings round after round, the design is the problem: do not add more mechanism; simplify the design or reduce the scope.
+3. The next fix grows the scope (below). Report what you fixed, what you deferred, and how to split the PR.
+4. Only a human can clear the remaining blocker, such as a required approving review or Codex usage limits.
+
+### Review fixes and scope
+
+The PR must stay the change it started as. Classify each fix before you make it:
+
+1. It repairs a defect this PR introduced: fix it here, whatever its size. If that fix needs a new module, on-disk artifact, persisted field or subsystem, remove the surface from this PR instead of growing it.
+2. It is small and stays inside the behavior and files of the original change: fix it here.
+3. It adds a new module, on-disk artifact, persisted field or subsystem, or it is larger than the original change without repairing a defect this PR introduced: that is scope growth. Reply on the thread with the intended fix, resolve it, and deliver the fix as a stacked PR (`gh stack`) or a tracked follow-up.
+4. It needs corrupted persisted state, a narrow crash window or a second racing backend (for example `XUM_ALLOW_MULTIPLE_INSTANCES`): classify the defect, not its trigger. If this PR added the failing code or removed a defense, fix it here; if the defect predates the PR, defer it as in 3.
+5. The finding is wrong or the behavior is intended: reply with the reason and resolve the thread.
+
+Deferred does not mean fixed: every deferred fix needs a stacked PR, an issue, or a note in the PR description.
+
+## Landing a stack through the merge queue
+
+- `gh stack merge <stack#> --yes` only adds the stack to the queue; "all or nothing" covers that step, not the landing. The queue merges in groups: a failed group removes its PR (removal reason `failed_checks`) and every PR above it (`stack_invalidated`), while the PRs below stay merged.
+- After the enqueue, watch every member with `./scripts/watch_pr_state.sh <pr>... --queue` until each is merged or removed.
+- Before you touch the stack, read each removed member's state, head and base. A member whose base branch was deleted can be closed instead of rebased: reopen it and retarget it to `main` before you push anything above it.
+- When a lower PR merged, GitHub rebases the removed PRs onto `main`: wait for `Required` and a new Codex review on their new heads. When the bottom PR failed, the heads do not change: fix the failure or confirm it is a flake. Then run `gh stack merge` again; it re-adds only the PRs that did not merge.
 - An enqueue that exits 4 with `Required status check "Required" is expected` added nothing: one member's head has no `Required` run yet.
-
-## Status Decoding
-
-| Field              | Value         | Meaning             |
-| ------------------ | ------------- | ------------------- |
-| `mergeable`        | `MERGEABLE`   | Clean, no conflicts |
-| `mergeable`        | `CONFLICTING` | Needs resolution    |
-| `mergeStateStatus` | `CLEAN`       | Ready to merge      |
-| `mergeStateStatus` | `BLOCKED`     | Waiting for CI      |
-| `mergeStateStatus` | `BEHIND`      | Needs rebase        |
-| `mergeStateStatus` | `DIRTY`       | Has conflicts       |
-
-If behind: `git fetch origin && git rebase origin/main && git push --force-with-lease`.
-
-## Codex Review Workflow
-
-When posting multi-line comments with `gh` (e.g., `@codex review`), **do not** rely on `\n` escapes inside quoted `--body` strings (they will be sent as literal text). Prefer `--body-file -` with a heredoc to preserve real newlines:
-
-```bash
-gh pr comment <pr_number> --body-file - <<'EOF'
-@codex review
-
-<message>
-EOF
-```
-
-### Handling Codex Comments
-
-Use these scripts to check, resolve, and wait on Codex review comments:
-
-- `./scripts/check_codex_comments.sh <pr_number>` — Lists unresolved Codex comments (both regular comments and review threads). Outputs thread IDs needed for resolution.
-- `./scripts/resolve_pr_comment.sh <thread_id>` — Resolves a review thread by its ID (e.g., `PRRT_abc123`).
-- `./scripts/wait_pr_codex.sh <pr_number>` — Waits for Codex-only status (or one-shot status with `--once`).
-- `./scripts/wait_pr_ready.sh <pr_number>` — Unified Codex + CI gate poller (preferred for normal PR readiness loops).
-
-The PR readiness definition, the review loop, and its early-stop cases live in the PR Workflow section of AGENTS.md; follow them there.
-
-#### Security review receipts and round cost
-
-- The `Codex Comments` check can wait for a Codex security review receipt that names the PR head. This happens only when the head's security review completed with no findings metadata (both findings flags null) and no clean receipt exists. Automatic reviews on PR open or on a push often end that way, because Codex posts a receipt mainly for a review that a comment asked for. In that state `check_codex_comments.sh` exits 10 with "No Codex security review was requested for <head>: request one".
-- `wait_pr_codex.sh` (and so `wait_pr_ready.sh`) posts that request itself, once per head, as `@codex security review`, a blank line, and `Head: <sha>`. It does this only when the PR already has a human `@codex review` comment. On a PR where only the automatic reviews ran, it stops earlier with "No '@codex review' comment found", and a hand-posted security request does not get past that check. Post `@codex review` first, then rerun the helper, so it can post the security request itself.
-- A pushed head that reaches this state therefore costs two Codex review rounds: the automatic review and the security review request. Batch every fix for a round into one push.
-
-## Coder Agents Review Workflow
-
-When `/coder-agents-review` is used or the `coder-agents-review` bot has participated:
-
-1. Address each substantive finding.
-2. Reply to the bot before resolving threads: either inline on each finding or with a PR comment that explicitly lists the finding IDs and your response.
-3. Resolve addressed review threads.
-4. Re-request review with `/coder-agents-review`.
-5. Run `./scripts/wait_pr_ready.sh <pr_number>`.
-
-Do not silently resolve `coder-agents-review` threads. The bot treats resolved-but-unanswered findings as blocked review rounds.
-
-## PR Title Conventions
-
-- Title prefixes: `perf|refactor|fix|feat|ci|tests|bench`
-- Example: `🤖 fix: handle workspace rename edge cases`
-- Use `tests:` for test-only changes (test helpers, flaky test fixes, storybook)
-- Use `ci:` for CI config changes
-
-## PR Bodies
-
-### Structure
-
-PR bodies should generally follow this structure; omit sections that are N/A or trivially inferable from the code.
-
-- Summary
-  - Single-paragraph executive summary of the change
-- Background
-  - The "why" behind the change
-  - What problem this solves
-  - Relevant commits, issues, or PRs that capture more context
-- Implementation
-  - Explain anything novel or unclear about the implementation approach
-  - Keep it generally high-level and architectural
-- Validation
-  - Steps taken to prove the change works as intended
-  - Avoid boilerplate like `ran tests`; include this section only for novel, change-specific steps
-  - Do not include steps implied by passing PR checks
-- Screenshots
-  - Required when the PR changes UI: cropped, dark-theme shots of each main change (see the PR Workflow section of AGENTS.md for capture and hosting)
-- Risks
-  - PRs that touch intricate logic must include an assessment of regression risk
-  - Explain regression risk in terms of severity and affected product areas
-- Pains
-  - Only include for non-trivial changes that took multiple iteration cycles
-  - Explain codebase or environment pains that slowed down planning, implementation, or validation
-
-### Edits
-
-Always use `mktemp` to create a unique temp file for the PR body — never use a
-hard-coded path like `/tmp/pr-body.md` (concurrent agents will race):
-
-```bash
-PR_BODY=$(mktemp /tmp/pr-XXXXXX.md)
-```
-
-Use file edit tools to build the body in `$PR_BODY`, then:
-
-```bash
-gh pr edit <num> --body-file "$PR_BODY"
-rm -f "$PR_BODY"
-```
-
-When updating the PR body, consider condensing information that is no longer important
-into a toggle.
-
-## Upkeep
-
-Once the code is pushed to the remote (even if not yet a Pull Request), commit and push all
-changes before responding so they are visible to the user. Commits on the working branch
-are for yourself to understand the change, they do not have to follow repository conventions as the
-PR body and title become the commit subject and body respectively.
-
-Whenever generating a compaction summary, include whether or not a Pull Request was opened
-and the general state of the remote (e.g. CI checks, known reviews, divergence).

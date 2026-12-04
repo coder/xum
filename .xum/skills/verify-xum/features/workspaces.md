@@ -28,7 +28,7 @@ Preconditions:
 
 - Baseline state. No workspace is named `release-notes` or `scratch-notes`.
 - The app is open on `Verify playground` with the project expanded (see the
-  [driving conventions](./README.md#driving-conventions)), and `verify-xum.sh idle` returned.
+  [recipe rules](./README.md#running-the-recipes)), and `verify-xum.sh idle` returned.
 
 - **Open the composer.** Choose `New chat in demo-app`. Run
   `agent-browser find role button click --name "New chat in demo-app" --exact` and
@@ -110,17 +110,10 @@ Preconditions:
   row stays.
 - The project row's accessible name is `Create workspace in demo-app`, but choosing it opens the
   project page. It creates nothing.
-- Right after a create, the next new-workspace composer keeps `Send message` disabled for a few
-  seconds until its branch list has loaded and its draft is saved. `verify-xum.sh send-ready`
-  waits for it.
 - With `Workspace name` empty, Xum names the workspace with random words (`curvy-mangos-pull`).
   Fill the name so rows and branches have known names.
-- Xum marks a reply read only while `document.hasFocus()` is true (`src/browser/App.tsx:1386`).
-  An earlier run saw it false in agent-browser's Chromium: a reply that finished while the
-  workspace was open left an unread status dot on its row, and the dot took the archive icon's
-  place. On agent-browser 0.33.2 (2026-11-03) `agent-browser eval 'document.hasFocus()'` printed
-  `true`, and a workspace watched until its reply kept its archive icon. If it prints `false`,
-  open the workspace once more before you archive it from its row, as the recipe does.
-- A click on the archive icon selects the row instead in agent-browser's Chromium. The icon takes
-  clicks only on row hover, and that browser matches `(hover: none)`, so Tailwind's `group-hover`
-  never applies (see SKILL.md Gotchas). Focus the icon, as above.
+- Xum marks a reply read only while `document.hasFocus()` is true (`handleResponseComplete` in
+  `src/browser/App.tsx`). When `agent-browser eval 'document.hasFocus()'` prints `false`, a reply
+  that finishes while the workspace is open leaves an unread dot on its row, and the dot takes the
+  archive icon's place. Then open the workspace once more before you archive it from its row, as
+  the recipe does.

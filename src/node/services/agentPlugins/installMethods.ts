@@ -1,6 +1,13 @@
 /**
  * Install methods: how Xum reads a staged repository as a managed plugin.
  *
+ * Letting the user choose the install method is a Draft
+ * (rfc/20261106_plugin-install-method-choice.md at commit 4a1cf82e1da8 of branch
+ * plugin-install-method-choice-parked). Before anyone builds it, its design must cover what every
+ * other Xum build does to a plugin whose saved manifest that build does not load: hook trust, OAuth
+ * sign-ins, the registry row and updates. Never repair state that another build changed: fail
+ * closed and let a reinstall review it.
+ *
  * - `agent-plugin`: the repository's plugin.json (or .codex-plugin/plugin.json).
  * - `claude-plugin`: its .claude-plugin/plugin.json.
  * - `cursor-plugin`: its .cursor-plugin/plugin.json.

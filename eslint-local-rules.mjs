@@ -2961,6 +2961,144 @@ const localPlugin = {
         };
       },
     },
+    // Emoji render differently per platform and font, so UI icons and status marks are SVG
+    // (lucide-react or src/browser/components/icons/). Text that a tool or agent supplies goes
+    // through EmojiIcon, which maps each emoji to an SVG icon. Only emoji-presentation characters
+    // count: text symbols such as a star or a multiplication sign are ordinary glyphs.
+    "no-emoji-in-jsx": {
+      meta: {
+        type: "problem",
+        docs: { description: "Disallow emoji characters in rendered JSX text" },
+        messages: {
+          emoji:
+            "Do not render emoji as UI icons or status marks: use an SVG icon (lucide-react or src/browser/components/icons/). For emoji text that a tool or agent supplies, render it through EmojiIcon and extend its map.",
+        },
+      },
+      create(context) {
+        const EMOJI = /\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F/u;
+        const check = (node, text) => {
+          if (typeof text === "string" && EMOJI.test(text)) {
+            context.report({ node, messageId: "emoji" });
+          }
+        };
+        const inJsx = (node) =>
+          node.parent?.type === "JSXExpressionContainer" || node.parent?.type === "JSXAttribute";
+        return {
+          JSXText: (node) => check(node, node.value),
+          Literal: (node) => {
+            if (inJsx(node)) check(node, node.value);
+          },
+          TemplateLiteral: (node) => {
+            if (inJsx(node)) for (const quasi of node.quasis) check(node, quasi.value.cooked);
+          },
+        };
+      },
+    },
+    // HistoryService is plain local disk I/O, so tests use a real one from
+    // createTestHistoryService() (src/node/services/testHistoryService.ts): seed with
+    // appendToHistory, inject errors with spyOn(...).mockRejectedValueOnce, and assert by reading
+    // history back. A cast double drifts from the real partial/commit lifecycle.
+    "no-history-service-double": {
+      meta: {
+        type: "problem",
+        docs: { description: "Disallow hand-built HistoryService doubles in tests" },
+        messages: {
+          double:
+            "Do not build a HistoryService double. Use createTestHistoryService() from src/node/services/testHistoryService.ts; seed it with appendToHistory(), inject errors with spyOn(historyService, method).mockRejectedValueOnce(), and assert by reading history back.",
+        },
+      },
+      create(context) {
+        const namesHistoryService = (type) =>
+          type?.type === "TSTypeReference" &&
+          ((type.typeName.type === "Identifier" && type.typeName.name === "HistoryService") ||
+            (type.typeName.type === "Identifier" &&
+              ["Partial", "Pick", "Omit"].includes(type.typeName.name) &&
+              (type.typeArguments ?? type.typeParameters)?.params?.some(namesHistoryService)));
+        const check = (node) => {
+          if (namesHistoryService(node.typeAnnotation)) {
+            context.report({ node, messageId: "double" });
+          }
+        };
+        return { TSAsExpression: check, TSSatisfiesExpression: check, TSTypeAssertion: check };
+      },
+    },
+    // Raw HTML sinks take repo-controlled text (paths, diffs, branch names) as attacker input.
+    // Each sink needs a `SECURITY AUDIT` comment just above it that names its sanitizer or trust
+    // boundary. A sink whose value is a constant string has no input and needs none.
+    "require-html-sink-audit": {
+      meta: {
+        type: "problem",
+        docs: { description: "Require a SECURITY AUDIT comment at every raw HTML sink" },
+        messages: {
+          unaudited:
+            "Raw HTML sink without a `SECURITY AUDIT` comment in the {{lines}} lines above it. Prefer React element trees (React escapes them). If raw HTML is unavoidable, sanitize it and write a `// SECURITY AUDIT: ...` comment that names the sanitizer or trust boundary.",
+        },
+      },
+      create(context) {
+        const LOOKBACK_LINES = 15;
+        const sourceCode = context.sourceCode ?? context.getSourceCode();
+        const isConstant = (value) =>
+          value != null &&
+          ((value.type === "Literal" && typeof value.value === "string") ||
+            (value.type === "TemplateLiteral" && value.expressions.length === 0));
+        const audited = (node) => {
+          const line = node.loc.start.line;
+          return sourceCode
+            .getAllComments()
+            .some(
+              (comment) =>
+                comment.value.includes("SECURITY AUDIT") &&
+                comment.loc.end.line <= line &&
+                comment.loc.end.line >= line - LOOKBACK_LINES
+            );
+        };
+        const report = (node) => {
+          if (!audited(node)) {
+            context.report({ node, messageId: "unaudited", data: { lines: LOOKBACK_LINES } });
+          }
+        };
+        const memberName = (member) =>
+          member.type === "MemberExpression" &&
+          !member.computed &&
+          member.property.type === "Identifier"
+            ? member.property.name
+            : null;
+        return {
+          JSXAttribute: (node) => {
+            if (
+              node.name.type === "JSXIdentifier" &&
+              node.name.name === "dangerouslySetInnerHTML"
+            ) {
+              report(node);
+            }
+          },
+          Property: (node) => {
+            // `{ dangerouslySetInnerHTML: ... }` spread into JSX props.
+            if (
+              !node.computed &&
+              ((node.key.type === "Identifier" && node.key.name === "dangerouslySetInnerHTML") ||
+                (node.key.type === "Literal" && node.key.value === "dangerouslySetInnerHTML"))
+            ) {
+              report(node);
+            }
+          },
+          AssignmentExpression: (node) => {
+            const name = memberName(node.left);
+            if ((name === "innerHTML" || name === "outerHTML") && !isConstant(node.right)) {
+              report(node);
+            }
+          },
+          CallExpression: (node) => {
+            if (
+              memberName(node.callee) === "insertAdjacentHTML" &&
+              !isConstant(node.arguments[1])
+            ) {
+              report(node);
+            }
+          },
+        };
+      },
+    },
   },
 };
 
