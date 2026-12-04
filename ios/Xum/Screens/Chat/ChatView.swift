@@ -106,7 +106,11 @@ struct ChatView: View {
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
-        .onChange(of: savedSettings) { if !settingsEdited { seedSettings() } }
+        .onChange(of: savedSettings) {
+            // A sent pick the saved settings now show (or overtook) gives way to them.
+            if retireSentPick() { settingsEdited = false }
+            if !settingsEdited { seedSettings() }
+        }
         .modifier(ChatObservers(view: self))
         // The project's review base needs its path, which late metadata brings too.
         .onChange(of: workspace?.projectPath) {
@@ -271,7 +275,9 @@ struct ChatView: View {
     /// Agent/model/thinking start from the workspace's last selected agent (metadata `agentId`)
     /// and its saved per-agent settings, then app defaults.
     private func seedSettings() {
-        // A pick made here earlier (this view can be rebuilt) wins over the saved settings.
+        // A pick made here earlier (this view can be rebuilt) wins over the saved settings until
+        // a send with it is saved.
+        retireSentPick()
         if let pick = ComposerChoiceMemory.picks[workspaceId] {
             settingsEdited = true
             agent = pick.agent
@@ -284,6 +290,19 @@ struct ChatView: View {
         let selectable = Set((sections.builtIn + sections.custom).map(\.id))
         let saved = workspace?.raw["agentId"]?.string.flatMap { selectable.contains($0) ? $0 : nil }
         applySettings(for: saved ?? (selectable.contains(model.defaultAgent) ? model.defaultAgent : "exec"))
+    }
+
+    @discardableResult
+    private func retireSentPick() -> Bool {
+        ComposerChoiceMemory.retireIfSaved(workspaceId, agentId: workspace?.raw["agentId"]?.string,
+                                           aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
+    }
+
+    /// A send that saves the composer's settings (not a one-shot or command) marks its pick sent.
+    private func markPickSent() {
+        ComposerChoiceMemory.markSent(workspaceId, pick: ComposerChoiceMemory.picks[workspaceId], model: modelId,
+                                      thinking: effectiveThinking, agentId: workspace?.raw["agentId"]?.string,
+                                      aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
     }
 
     private func rememberPick() {
@@ -913,6 +932,7 @@ struct ChatView: View {
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
+            markPickSent()
             Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions) }
         case .clear(let soft)?:
             if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
@@ -929,6 +949,7 @@ struct ChatView: View {
             }
         case .skill(let skill, let message, let arguments)?:
             let metadata = SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments)
+            markPickSent()
             Task {
                 try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
                                       thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
