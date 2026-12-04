@@ -165,10 +165,23 @@ final class ActionsUAT: UATCase {
         a.press(forDuration: 0.05, thenDragTo: b, withVelocity: 600, thenHoldForDuration: 0.05)
     }
 
-    // A tap on the large title closes revealed swipe actions. A counter swipe can open the other
-    // edge's actions, and both edges allow a full swipe.
+    // A tap on empty nav bar space closes revealed swipe actions. A counter swipe can open the other
+    // edge's actions, and both edges allow a full swipe. The bar's centre is not always empty: on
+    // the iPhone Duo cover New chat sits there, so take the nearest point clear of every button.
     func closeSwipe() {
-        app.navigationBars.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
+        let bar = app.navigationBars.firstMatch.frame
+        let buttons = app.navigationBars.firstMatch.buttons.allElementsBoundByIndex.map { $0.frame.insetBy(dx: -6, dy: 0) }
+        let y = bar.minY + bar.height * 0.75
+        func clear(_ x: CGFloat) -> Bool {
+            let p = CGPoint(x: x, y: y)
+            return x > bar.minX + 8 && x < bar.maxX - 8 && !buttons.contains { $0.contains(p) }
+        }
+        var x = bar.midX
+        for d in stride(from: CGFloat(0), to: bar.width / 2, by: 8) {
+            if clear(bar.midX + d) { x = bar.midX + d; break }
+            if clear(bar.midX - d) { x = bar.midX - d; break }
+        }
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)).tap()
         usleep(500_000)
     }
 
