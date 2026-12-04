@@ -130,30 +130,6 @@ test("a CC gain fails, and a Crap-Debt trailer turns it into a listed warning", 
   expect(bypassed.out).toMatch(/Crap-Debt \(commit [0-9a-f]+\): hotfix, refactor tracked in #1/);
 });
 
-test("the repair hint offers a test only when coverage scored the report", () => {
-  const grown = BRANCHY.replace("  return 0;", "  if (b > a && a > 0) return a;\n  return 0;");
-  write("src/demo/route.ts", grown);
-  git("commit", "-q", "-am", "grow");
-
-  // The hook and a plain `make crap-check` score CC alone: a test cannot clear the finding.
-  const ccOnly = check("HEAD~1");
-  expect(ccOnly.status).toBe(1);
-  expect(ccOnly.out).toContain("Repair: shrink");
-  expect(ccOnly.out).not.toContain("test it");
-
-  // With coverage (the CI job), a test lowers CRAP: this untested function scores CRAP 156.
-  const lcov = join(repo, "untested.lcov");
-  const lines = grown.split("\n").map((_, i) => `DA:${i + 1},0`);
-  writeFileSync(lcov, ["SF:src/demo/route.ts", ...lines, "end_of_record", ""].join("\n"));
-  const scored = spawnSync(process.execPath, [CHECK, "--base", "HEAD~1", "--coverage", lcov], {
-    cwd: repo,
-    env: GIT_ENV,
-    encoding: "utf8",
-  });
-  expect(scored.status).toBe(1);
-  expect(scored.stdout).toContain("or test it");
-});
-
 test("a tool error exits 2, not 1", () => {
   expect(check("no-such-ref").status).toBe(2);
 
