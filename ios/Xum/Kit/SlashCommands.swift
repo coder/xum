@@ -112,31 +112,47 @@ nonisolated enum SlashCommands {
         return p.isEmpty || n.hasPrefix(p) || n.split(separator: /[-:]/, omittingEmptySubsequences: false).contains { $0.hasPrefix(p) }
     }
 
+    /// matchesTextByWordPrefix: every word of the partial starts a word of the text; a
+    /// partial with no words matches nothing.
+    static func matchesWords(_ text: String?, _ partial: String) -> Bool {
+        func words(_ s: String) -> [Substring] {
+            s.lowercased().split(whereSeparator: { !($0.isLetter || $0.isNumber) })
+        }
+        let partialWords = words(partial)
+        guard let text, !partialWords.isEmpty else { return false }
+        let textWords = words(text)
+        return partialWords.allSatisfy { p in textWords.contains { $0.hasPrefix(p) } }
+    }
+
     /// The menu for the composer text: only while it starts with "/" and the first word is
-    /// still being typed. Built-in commands, then skills, then plugin commands.
+    /// still being typed. Built-in commands, then skills, then plugin commands; name matches
+    /// come first, then rows found only by their shown description (selectMatchingSuggestions).
     static func suggestions(_ input: String, skills: [InvocableSkill], plugins: [PluginSlashCommand]) -> [SlashSuggestion] {
         guard input.hasPrefix("/") else { return [] }
         let rest = input.dropFirst()
         if rest.first == " " || rest.contains(where: \.isWhitespace) { return [] }
         let partial = String(rest)
-        let commands = builtins.filter { matches($0.key, partial) }.map { b in
-            SlashSuggestion(id: "command:\(b.key)", display: "/\(b.key)",
-                            description: b.supported ? b.description : "\(b.description) (\(unavailableNote))",
-                            replacement: "/\(b.key)\(b.appendSpace ? " " : "")", available: b.supported)
+        let commands = builtins.map { b in
+            (b.key, SlashSuggestion(id: "command:\(b.key)", display: "/\(b.key)",
+                                    description: b.supported ? b.description : "\(b.description) (\(unavailableNote))",
+                                    replacement: "/\(b.key)\(b.appendSpace ? " " : "")", available: b.supported))
         }
         let invocable = skills.filter { $0.userInvocable != false && !builtinKeys.contains($0.name) }
-        let skillRows = invocable.filter { matches($0.name, partial) }.map { s in
+        let skillRows = invocable.map { s in
             let scope = s.scope == "global" ? "user" : s.scope
-            return SlashSuggestion(id: "skill:\(s.name)", display: s.argumentHint.map { "/\(s.name) \($0)" } ?? "/\(s.name)",
-                                   description: "\(s.displayName.map { "\($0): " } ?? "")\(s.description) (\(scope))",
-                                   replacement: "/\(s.name) ")
+            return (s.name, SlashSuggestion(id: "skill:\(s.name)", display: s.argumentHint.map { "/\(s.name) \($0)" } ?? "/\(s.name)",
+                                            description: "\(s.displayName.map { "\($0): " } ?? "")\(s.description) (\(scope))",
+                                            replacement: "/\(s.name) "))
         }
         let claimed = Set(invocable.map(\.name))
-        let pluginRows = plugins.filter { !builtinKeys.contains($0.name) && !claimed.contains($0.name) && matches($0.name, partial) }.map { c in
-            SlashSuggestion(id: "plugin-command:\(c.name)", display: "/\(c.name)",
-                            description: "\(c.description ?? "Plugin command") (plugin:\(c.pluginName))", replacement: c.expansion)
+        let pluginRows = plugins.filter { !builtinKeys.contains($0.name) && !claimed.contains($0.name) }.map { c in
+            (c.name, SlashSuggestion(id: "plugin-command:\(c.name)", display: "/\(c.name)",
+                                     description: "\(c.description ?? "Plugin command") (plugin:\(c.pluginName))", replacement: c.expansion))
         }
-        return commands + skillRows + pluginRows
+        let candidates = commands + skillRows + pluginRows
+        let byName = candidates.filter { matches($0.0, partial) }
+        let byDescription = candidates.filter { !matches($0.0, partial) && matchesWords($0.1.description, partial) }
+        return (byName + byDescription).map(\.1)
     }
 
     enum Command: Equatable, Sendable {
