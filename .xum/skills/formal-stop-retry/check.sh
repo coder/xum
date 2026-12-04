@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Model-check StopRetry.tla with TLC: one run per config, each compared with expected_for below.
 #
-# Usage: formal/stop-retry/check.sh [config...]   (default: every config in ORDER)
+# Usage: .xum/skills/formal-stop-retry/check.sh [config...]   (default: every config in ORDER)
 # Env:   FORMAL_OUT       folder for the TLC logs (default: a new temp folder, kept so the
 #                         counterexample traces stay readable after the run)
 #        TLA2TOOLS_CACHE  folder for the pinned tla2tools.jar (default: <repo>/build/tla, git-ignored)
@@ -10,7 +10,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-root=$(cd "$here/../.." && pwd)
+root=$(cd "$here/../../.." && pwd)
 
 # TLA+ tools 1.7.4, the last stable release (1.8.0 is a prerelease that is republished about
 # daily). GitHub shows no digest for the 1.7.4 assets, which predate digests: the pin is the

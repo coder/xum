@@ -31,8 +31,8 @@ Surfaces:
     bun src/cli/index.ts run --dir "$VERIFY_XUM_PROJECT" --json "[mock:list-languages] hi"
   ```
 
-- Model-driven explorers and story tests run only in the bug-bash sandbox: `make bug-bash`,
-  `make test-stories` and `tests/bugbash/`.
+- Model-driven explorers and story tests run only in the bug-bash sandbox. See the
+  [bug-bash](../bug-bash/SKILL.md) skill.
 
 ## Threat model
 
