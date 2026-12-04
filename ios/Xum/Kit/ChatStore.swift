@@ -421,6 +421,8 @@ final class ChatStore {
             let s = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
             sleeper = s
             await s.value
+            // The sleeper does not inherit cancellation: a stopped run must not clear the countdown of the run after it.
+            if Task.isCancelled { return }
             nextAttemptAt = nil
         }
     }
@@ -822,10 +824,12 @@ final class ChatStore {
         loadingOlder = true
         defer { loadingOlder = false }
         do {
-            let res = try await client.call("workspace/history/loadMore", [
+            let res = try await call("workspace/history/loadMore", [
                 "workspaceId": .string(workspaceId),
                 "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)],
             ])
+            // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
+            guard rows.first?.id == first.id else { return }
             let known = Set(rows.map(\.id))
             let older = (res["messages"]?.array ?? []).compactMap(persistedMessage).filter { !known.contains($0.id) }
             rows.insert(contentsOf: older, at: 0)
