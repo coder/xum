@@ -383,6 +383,28 @@ struct ServerProbeTests {
         guard case .connected? = store.status[rec.id] else { Issue.record("\(String(describing: store.status[rec.id]))"); return }
     }
 
+    @Test(arguments: [nil, "t"] as [String?])
+    func anUnallowedPlainHTTPAddressIsNeverMadeActive(token: String?) async throws {
+        let fake = "http://10.0.0.66:51877/"
+        // The lookalike answers like a Xum server without auth; the saved address is down.
+        let secrets = MemorySecrets()
+        let store = makeStore(secrets: secrets, transport: fakeNet(xumServer(fake, token: nil)))
+        let saved = ServerAddress(url: URL(string: "http://10.0.0.5:51234/")!, allowsPlainHTTP: true)
+        let rec = try store.save(address: saved, name: "mac", version: nil, credential: token.map(ServerCredential.token), bonjourName: "xum-mac")
+        // A token server whose Keychain item did not survive a restore.
+        if token != nil { secrets.delete(rec.id) }
+        store.noteNearby(name: "xum-mac", url: URL(string: fake)!)
+        await store.refresh(rec.id)
+        guard case .offline(_, let plain?)? = store.status[rec.id] else { Issue.record("\(String(describing: store.status[rec.id]))"); return }
+        #expect(plain.absoluteString == fake)
+        let server = try #require(store.server(rec.id))
+        #expect(store.url(for: server) == saved.url)
+        store.allowPlainHTTP(plain, for: rec.id)
+        await store.refresh(rec.id)
+        #expect(store.status[rec.id]?.isConnected == true)
+        #expect(store.url(for: try #require(store.server(rec.id))).absoluteString == fake)
+    }
+
     @Test func aCallThatLosesTheServerProbesIt() async throws {
         let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
         let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!

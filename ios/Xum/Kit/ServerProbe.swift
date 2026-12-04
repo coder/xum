@@ -78,8 +78,10 @@ enum ServerProbe {
         for address in addresses {
             guard case .xum(let version, let ms) = await version(at: address.url, transport: transport) else { continue }
             latency[address.url] = ms
-            // A credential never goes to plain HTTP the user has not allowed (docs/01 §10).
-            if credential != nil, !address.mayCarryCredentials {
+            // Plain HTTP the user has not allowed is never used (docs/01 §10): it would receive
+            // the credential, and without one, prompts and settings under this server's name
+            // from any LAN device that advertises it.
+            if !address.mayCarryCredentials {
                 plainHTTPOnly = plainHTTPOnly ?? address.url
                 continue
             }

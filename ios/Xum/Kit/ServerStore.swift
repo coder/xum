@@ -203,12 +203,11 @@ final class ServerStore {
 
     func credentialKind(for id: String) -> CredentialKind { server(id)?.credentialKind ?? .none }
 
-    /// The address calls go to: the one that last answered, else the first. With a credential,
-    /// the first of those that may carry it (docs/01 §10).
+    /// The address calls go to: the one that last answered, else the first, skipping plain HTTP
+    /// the user has not allowed (docs/01 §10) unless no other address is left.
     func url(for server: ServerRecord) -> URL {
         let candidates = (activeURL[server.id].flatMap(server.address).map { [$0] } ?? []) + server.addresses
-        let signedIn = credential(for: server.id) != nil
-        return (candidates.first { !signedIn || $0.mayCarryCredentials } ?? candidates[0]).url
+        return (candidates.first(where: \.mayCarryCredentials) ?? candidates[0]).url
     }
 
     func client(for server: ServerRecord) -> APIClient {
