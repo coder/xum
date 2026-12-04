@@ -195,6 +195,8 @@ const SHAPES: readonly Shape[] = [
     name: "quoted value that starts with a JSON delimiter",
     render: (s) => `{"password": ", ${s}"}`,
   },
+  // A JSON key whose text ends in a separator (`"password="`) has its value after its own `:`.
+  { name: "json key that ends in a separator", render: (s) => `{"password=": "${s}"}` },
   // A key that ends its line takes the next line's first word as its value (memorySecretRedaction.ts,
   // gapOf), in raw text, as main reads it. A JSON-escaped note writes it on the key's line.
   {

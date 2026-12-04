@@ -205,8 +205,10 @@ const ESCAPED_QUOTED_VALUE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>
 // The value is a quoted run (to its closing quote, or to the end of an unterminated one) or one
 // unquoted word, optionally behind an auth scheme.
 // Already-redacted values are skipped so the passes compose, and so are comparisons (`token === x`).
-// Where a key pair's value starts, and the characters that end an unquoted one.
-const KEY_VALUE_PREFIX = String.raw`${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)}`;
+// Where a key pair's value starts, and the characters that end an unquoted one. A quoted key may
+// end in a separator of its own (`{"password=": "<value>"}`): its value is after the `:` that
+// follows its closing quote, so that quote is no value and no key's close.
+const KEY_VALUE_PREFIX = String.raw`${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:(?:${gapOf(0)}[:=])?\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)}`;
 const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
 // A quote right after the separator that closes the string the key sits in (`"API_KEY=" first`,
 // `'token:'`) leaves the value out. Read as a value's opening quote, it would pair with the next

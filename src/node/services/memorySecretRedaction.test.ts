@@ -193,6 +193,9 @@ describe("redactSecretLike", () => {
     ["a key name glued to a value", "password=hunter2_api_key:", "hunter2"],
     ["a key name glued to a value over a line", "password=hunter2_api_key:\nnotes", "hunter2"],
     ["a key name glued to a Bearer token", "Bearer abcdefgh-api_key:\nnotes", "abcdefgh"],
+    // A quoted key may end in a separator; its value follows its own `:`.
+    ["a JSON key that ends in a separator", '{"password=":"hunter2"}', "hunter2"],
+    ["a quoted key that ends in a separator", "{'token:' = 'hunter2'}", "hunter2"],
     // Symbols alone are a value; only Markdown's structure and a placeholder are not.
     ["a password of symbols alone", "password=!@#$%^*", "!@#$%^*"],
     ["a basic auth header", "authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="],
