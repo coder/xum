@@ -540,10 +540,12 @@ final class ComposerDraft {
                 rerun = false
                 await resolveOnce()
             } while rerun
+            // In the same step as the last `rerun` check: a trigger after it finds no task and
+            // starts its own, instead of joining one that has already ended.
+            resolving = nil
         }
         resolving = t
         await t.value
-        resolving = nil
     }
 
     private func resolveOnce() async {
@@ -592,6 +594,8 @@ final class ComposerDraft {
                 }
                 // Never sent (lost draft-write reply): moving it is enough, the lookup refuses it.
                 if undone[send.sendId] != nil { continue }
+                // Stop can land during the awaits above.
+                if retriesStopped { return }
                 issuing.insert(send.sendId)
                 resending[send.sendId] = receiver
                 defer {

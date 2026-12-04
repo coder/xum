@@ -18,8 +18,20 @@ final class FakeServer {
     /// Replies of other procedures.
     var answers: [String: JSONValue] = [:]
 
+    /// Calls of these procedures wait for `release` before they answer.
+    var held: Set<String> = []
+    private var heldCalls: [(String, CheckedContinuation<Void, Never>)] = []
+
+    func release(_ procedure: String) {
+        held.remove(procedure)
+        let ready = heldCalls.filter { $0.0 == procedure }
+        heldCalls.removeAll { $0.0 == procedure }
+        ready.forEach { $0.1.resume() }
+    }
+
     func call(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         calls.append((procedure, body))
+        if held.contains(procedure) { await withCheckedContinuation { heldCalls.append((procedure, $0)) } }
         switch procedure {
         case "workspace/getSendStatus":
             if holdLookups { await withCheckedContinuation { lookups.append($0) } }

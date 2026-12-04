@@ -749,7 +749,7 @@ struct ChatView: View {
                     processingAttachments: store.processingAttachments,
                     oneRow: question != nil,
                     maxLines: windowHeight < 700 ? 3 : 6,
-                    onPick: { files in Task { await store.attachFiles(files) } },
+                    onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },

@@ -1061,6 +1061,18 @@ final class ChatStore {
     /// Files picked or pasted while they are being read, scaled or staged (Send waits for them).
     private(set) var processingAttachments = 0
 
+    /// A pick counts from the tap, before its files are read, so Send waits for photos that are
+    /// still loading.
+    func attachFiles(count: Int, loading load: @escaping @MainActor () async -> [PickedFile]) {
+        processingAttachments += count
+        Task {
+            let files = await load()
+            // attachFiles counts the files it got in this same step.
+            processingAttachments = max(0, processingAttachments - count)
+            await attachFiles(files)
+        }
+    }
+
     /// The web's attachFiles: each file becomes an inline image/PDF or a staged file; the ones
     /// that worked join the composer together, and each failure is reported.
     func attachFiles(_ files: [PickedFile]) async {
