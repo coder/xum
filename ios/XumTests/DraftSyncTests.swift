@@ -6,6 +6,7 @@ import Testing
 @MainActor
 final class HeldDraftServer {
     var updates: [String] = []
+    var attachmentWrites: [[String]] = []
     var inFlight = 0
     var maxInFlight = 0
     var cancelledReplies = 0
@@ -17,6 +18,7 @@ final class HeldDraftServer {
         switch procedure {
         case "drafts/update":
             updates.append(body?["text"]?.string ?? "")
+            if let list = body?["attachments"]?.array { attachmentWrites.append(list.compactMap { $0["id"]?.string }) }
             inFlight += 1
             maxInFlight = max(maxInFlight, inFlight)
             await withCheckedContinuation { waiting.append($0) }
@@ -118,5 +120,51 @@ struct DraftSyncTests {
         d.setText("mine")
         await d.flush()
         #expect(server.updates.isEmpty)
+    }
+
+    private func provider(_ id: String, payload: Bool) -> JSONValue {
+        var o: [String: JSONValue] = ["id": .string(id), "kind": "provider", "mediaType": "image/png", "filename": .string("\(id).png")]
+        if payload { o["url"] = .string("data:image/png;base64,AAAA") }
+        return .object(o)
+    }
+
+    /// A view with metadata only, as a snapshot lists it: the payloads come from `drafts.get`.
+    private func savedDraft(_ server: HeldDraftServer, _ ids: [String]) -> JSONValue {
+        server.getReply = ["revision": 1, "text": "", "attachments": .array(ids.map { provider($0, payload: true) }), "pendingSends": []]
+        return ["type": "snapshot", "drafts": [[
+            "scope": ["kind": "workspace", "workspaceId": "ws"], "text": "", "attachments": .array(ids.map { provider($0, payload: false) }),
+            "revision": 1, "pendingSends": [],
+        ]]]
+    }
+
+    /// A file attached before the stored draft loaded goes after its saved attachments, which
+    /// the next write keeps.
+    @Test func anAttachmentAddedBeforeTheDraftLoadsKeepsTheSavedOnes() async {
+        let server = HeldDraftServer()
+        let d = draft(server)
+        d.addAttachments([DraftAttachment(json: provider("new", payload: true))!])
+        d.applyEvent(savedDraft(server, ["old"]))
+        await settle()
+        #expect(d.visibleAttachments.map(\.id) == ["old", "new"])
+        let write = Task { await d.flush() }
+        await settle()
+        server.releaseOne()
+        await write.value
+        #expect(server.attachmentWrites.last == ["old", "new"])
+    }
+
+    /// A remove before the payloads loaded applies to them, instead of to the empty list.
+    @Test func anAttachmentRemovedBeforeTheDraftLoadsStaysRemoved() async {
+        let server = HeldDraftServer()
+        let d = draft(server)
+        d.applyEvent(savedDraft(server, ["old", "keep"]))
+        d.removeAttachment("old")
+        await settle()
+        #expect(d.visibleAttachments.map(\.id) == ["keep"])
+        let write = Task { await d.flush() }
+        await settle()
+        server.releaseOne()
+        await write.value
+        #expect(server.attachmentWrites.last == ["keep"])
     }
 }
