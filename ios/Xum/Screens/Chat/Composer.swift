@@ -3,8 +3,9 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// The chat composer (docs/02 §5): the field, then separate compact controls: agent menu, model
-/// and thinking chips (one sheet), context ring, attach, Stop and Send. One row on regular width.
+/// The chat composer (docs/02 §5): the field, then compact controls: agent menu, one model chip
+/// with the thinking level (its popover sets both), context ring, attach, Stop and Send. One row
+/// on regular width.
 struct Composer: View {
     @Binding var text: String
     @Binding var agent: String
@@ -45,7 +46,6 @@ struct Composer: View {
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photoItems: [PhotosPickerItem] = []
-    @State private var width: CGFloat = 390
 
     private var canSend: Bool {
         ready && hasContent && processingAttachments == 0
@@ -71,8 +71,7 @@ struct Composer: View {
                 HStack(alignment: .center, spacing: ComposerMetrics.spacing) {
                     agentChip
                     field.padding(.horizontal, 6)
-                    modelChip.layoutPriority(-1)
-                    thinkingChip
+                    modelChip(full: false, showsLevel: true).layoutPriority(-1)
                     contextRing
                     attachButton
                     actionButtons
@@ -81,10 +80,12 @@ struct Composer: View {
                 field
                 // The model name reads in full whenever the row has room for it; only a row too
                 // narrow for the whole name truncates it.
+                // The level's word goes before the name truncates.
                 ViewThatFits(in: .horizontal) {
-                    controlBar(fullModelName: true, tight: false)
-                    controlBar(fullModelName: true, tight: true)
-                    controlBar(fullModelName: false, tight: true)
+                    controlBar(fullModelName: true, tight: false, showsLevel: true)
+                    controlBar(fullModelName: true, tight: true, showsLevel: true)
+                    controlBar(fullModelName: true, tight: true, showsLevel: false)
+                    controlBar(fullModelName: false, tight: true, showsLevel: false)
                 }
                 // The control bar reaches 8 pt into the composer's leading padding (the package's
                 // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
@@ -95,14 +96,6 @@ struct Composer: View {
         .glassRect(26)
         .onChange(of: focusRequest) { focused = true }
         .onChange(of: covered) { if covered { focused = false } }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-        .popover(isPresented: $showModels, arrowEdge: .bottom) {
-            ModelSheet(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                       defaultModel: app.defaultModel)
-                .frame(idealWidth: 360, idealHeight: 520)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-        }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -168,11 +161,10 @@ struct Composer: View {
     }
 
     /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
-    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
+    private func controlBar(fullModelName: Bool, tight: Bool, showsLevel: Bool) -> some View {
         HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
             agentChip
-            modelChip(full: fullModelName)
-            thinkingChip
+            modelChip(full: fullModelName, showsLevel: showsLevel)
             Spacer(minLength: 0)
             contextRing
             attachButton
@@ -181,13 +173,15 @@ struct Composer: View {
         .environment(\.composerChipsTight, tight)
     }
 
-    private var modelChip: some View { modelChip(full: false) }
-
-    private func modelChip(full: Bool) -> some View {
-        Button { showModels = true } label: {
-            HStack(spacing: 4) {
+    /// One chip for the model and its thinking level, as in the Coder app.
+    private func modelChip(full: Bool, showsLevel: Bool) -> some View {
+        let level = ThinkingPolicy.clamp(thinking, for: modelId)
+        return Button { showModels = true } label: {
+            HStack(spacing: 5) {
                 Text(ModelName.display(modelId)).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: full, vertical: false)
+                EffortBars(fraction: EffortBars.fraction(of: level))
+                if showsLevel { Text(level.shortLabel).fixedSize() }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(XumColor.contentSecondary)
@@ -197,22 +191,12 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .frame(minWidth: 64)
-        .accessibilityLabel("Model: \(ModelName.display(modelId))")
-    }
-
-    private var thinkingChip: some View {
-        let level = ThinkingPolicy.clamp(thinking, for: modelId)
-        return Button { showModels = true } label: {
-            HStack(spacing: 6) {
-                EffortBars(fraction: EffortBars.fraction(of: level))
-                // Stop beside Send needs the label's room on a phone.
-                if regular || (width >= 360 && !(isStreaming && hasContent)) { Text(level.shortLabel) }
-            }
-            .fixedSize()
-            .composerChip(isPresented: showModels)
+        .accessibilityLabel("Model: \(ModelName.display(modelId)), thinking \(level.label)")
+        .popover(isPresented: $showModels, arrowEdge: .bottom) {
+            ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
+                        defaultModel: app.defaultModel)
+                .presentationCompactAdaptation(.popover)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Thinking: \(level.label)")
     }
 
     private var contextRing: some View {

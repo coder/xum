@@ -91,19 +91,20 @@ struct AgentAndModelPickerTests {
         #expect(agents[3].colorHex == nil)
     }
 
-    @Test func modelSectionsGroupByProviderAndFilter() {
-        let catalog = ["anthropic:opus", "openai:gpt", "anthropic:sonnet"]
-        let all = ModelCatalog.sections(catalog, display: { $0 })
-        #expect(all.map(\.provider) == ["anthropic", "openai"])
-        #expect(all[0].models == ["anthropic:opus", "anthropic:sonnet"])
-        let found = ModelCatalog.sections(catalog, query: "Fancy", display: { $0 == "openai:gpt" ? "Fancy GPT" : $0 })
-        #expect(found.map(\.models) == [["openai:gpt"]])
+    @Test func modelSearchKeepsServerOrderAndMatchesIdsAliasesAndNames() {
+        let catalog = ["anthropic:claude-opus-5-5", "openai:gpt-6-luna", "anthropic:claude-sonnet-5-5", "google:gemini-3.1-pro-preview"]
+        #expect(ModelCatalog.filtered(catalog, query: "") == catalog)
+        // Only the alias "gemini-pro" contains this query.
+        #expect(ModelCatalog.filtered(catalog, query: "gemini-pro") == ["google:gemini-3.1-pro-preview"])
+        #expect(ModelCatalog.filtered(catalog, query: "claude") == ["anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5"])
+        #expect(ModelCatalog.filtered(catalog, query: "opus 5.5") == ["anthropic:claude-opus-5-5"])
+        #expect(ModelCatalog.filtered(catalog, query: "luna") == ["openai:gpt-6-luna"])
+        #expect(ModelCatalog.filtered(catalog, query: "nothing").isEmpty)
     }
 
-    @Test func recentPicksAreDedupedAndFiltered() {
-        let history = ModelCatalog.recording("b", in: ["a", "b", "c"])
-        #expect(history == ["b", "a", "c"])
-        #expect(ModelCatalog.recent(history, catalog: ["a", "c"], limit: 1) == ["a"])
+    @Test func providerIsNamedOnlyWhereTwoRowsShareAModelName() {
+        let shared = ModelCatalog.sharedNames(["anthropic:claude-opus-5-5", "openrouter:claude-opus-5-5", "openai:gpt-6-luna"])
+        #expect(shared == ["claude-opus-5-5"])
     }
 }
 
