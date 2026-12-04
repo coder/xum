@@ -268,7 +268,7 @@ final class ChatStore {
         self.client = client
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
-        draft.onNotAccepted = { [weak self] reason in self?.reportNotSent(reason) }
+        draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
@@ -278,6 +278,10 @@ final class ChatStore {
     var isStreaming: Bool { streamingMessageId != nil || preparing || awaitingStart }
     private(set) var preparing = false
     private(set) var awaitingStart = false
+    /// The send that set `awaitingStart` has not reached the server: a replay's snapshot predates
+    /// it, so only that send's own fate (its row, its refusal, a live event) ends the wait.
+    private var startingTurn = false
+    private var startingSendId: String?
     /// Stop was sent and the stream has not ended yet ("Stopping…").
     private(set) var interrupting = false
     /// `runtime-status` detail while the runtime starts ("Starting Coder workspace…").
@@ -445,7 +449,7 @@ final class ChatStore {
         hasOlder = false
         autoCompacting = false
         preparing = false
-        awaitingStart = false
+        awaitingStart = startingTurn
         interrupting = false
         runtimeDetail = nil
         lifecyclePhase = nil
@@ -523,6 +527,8 @@ final class ChatStore {
                 return
             }
             caughtUp = true
+            // The send kept waiting through the replay arrived and its turn already ended.
+            if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
             heldTranscript = nil
             heldAnsweredQuestionIds = []
             // A cut-short turn that is not running any more: its open calls will not finish.
@@ -542,7 +548,8 @@ final class ChatStore {
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
             preparing = phase == "preparing"
-            if phase != nil, phase != "preparing" { awaitingStart = false }
+            if phase == "preparing" || phase == "streaming" || caughtUp { startingSendArrived() }
+            if phase != nil, phase != "preparing", !startingTurn { awaitingStart = false }
             if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
             if let r = ev["abortReason"]?.string { lastAbortReason = r } else if phase == "preparing" || phase == "streaming" { lastAbortReason = nil }
         case "runtime-status":
@@ -563,6 +570,7 @@ final class ChatStore {
             }
             upsert(m)
             streamingMessageId = id
+            startingSendArrived()
             awaitingStart = false
             runtimeDetail = nil
             autoRetry = nil
@@ -716,7 +724,8 @@ final class ChatStore {
                 lastErrorFromStream = true
             }
             streamingMessageId = nil
-            awaitingStart = false
+            if caughtUp { startingSendArrived() }
+            if !startingTurn { awaitingStart = false }
             preparing = false
         case "usage-delta":
             if let n = ev["usage"]?["inputTokens"]?.int { contextTokens = n }
@@ -731,7 +740,9 @@ final class ChatStore {
             hasQueued = ev["hasQueuedMessages"]?.bool ?? (queued != nil)
             if sendingQueuedNowId != queued?.id { sendingQueuedNowId = nil }
             if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
-            draft.onQueuedSends((ev["sendIds"]?.array ?? []).compactMap(\.string))
+            let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
+            if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
+            draft.onQueuedSends(queuedIds)
         default:
             break
         }
@@ -739,8 +750,10 @@ final class ChatStore {
 
     private func upsertPersisted(_ ev: JSONValue) {
         // The row that accepts a send carries its id: resolve that send's draft entry.
-        if caughtUp, ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
-            draft.onSendEvent(rowSendIds: ids.compactMap(\.string))
+        if ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
+            let rowIds = ids.compactMap(\.string)
+            if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
+            if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
         }
         guard let m = persistedMessage(ev) else { return }
         if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
@@ -896,20 +909,37 @@ final class ChatStore {
         let startsTurn = !isStreaming
         if startsTurn {
             awaitingStart = true
+            startingTurn = true
+            startingSendId = nil
             updateTurnClock()
         }
         do {
-            try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            if startsTurn, startingTurn {
+                if let id { startingSendId = id } else { endStartingTurn() }
+            }
         } catch {
-            if startsTurn { awaitingStart = false; updateTurnClock() }
+            if startsTurn, startingTurn { endStartingTurn() }
             reportNotSent(error.localizedDescription)
             throw error
         }
     }
 
-    /// A refused send: its text is back in the field, its reason shows as the Not sent dock.
-    func reportNotSent(_ reason: String) {
+    private func startingSendArrived() {
+        startingTurn = false
+        startingSendId = nil
+    }
+
+    private func endStartingTurn() {
+        startingSendArrived()
         awaitingStart = false
+        updateTurnClock()
+    }
+
+    /// A refused send: its text is back in the field, its reason shows as the Not sent dock. Only
+    /// the send that started the wait for a turn ends it: another may still be on its way.
+    func reportNotSent(_ reason: String, sendId: String? = nil) {
+        if let sendId, sendId == startingSendId { endStartingTurn() }
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
@@ -1135,7 +1165,7 @@ final class ChatStore {
         await draft.abortRetries()
         if isStreaming { interrupting = true }
         do {
-            try await client.call("workspace/interruptStream", [
+            _ = try await call("workspace/interruptStream", [
                 "workspaceId": .string(workspaceId),
                 // A user Stop dismisses owed bash-monitor output instead of waking the agent on it.
                 "options": ["retireBashMonitorAttention": true],
