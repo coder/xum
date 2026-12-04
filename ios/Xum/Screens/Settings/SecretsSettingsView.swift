@@ -37,6 +37,9 @@ struct SecretsSettingsView: View {
                         ForEach(projects, id: \.path) { Text($0.name).tag($0.path) }
                     } label: { SettingTitle(title: "Project", detail: "Select a project to configure") }
                         .pickerStyle(.menu).tint(XumColor.contentSecondary).surfaceListRow(minHeight: 64)
+                        // A save in flight belongs to this project: switching would let its
+                        // completion show this project's rows under the next one.
+                        .disabled(saving)
                 }
             } footer: {
                 SettingsFooter("Secrets are stored in ~/.xum/secrets.json (kept out of source control). Toggle Inject on a global secret to automatically inject it into every project. Project secrets control injection. Use Type: Global to reference a global value.")
@@ -204,19 +207,27 @@ struct SecretsSettingsView: View {
         error = nil
         defer { saving = false }
         let valid = SecretSettings.valid(secrets)
+        let path = projectPath
+        // A reload (Refresh, a server switch) while saving starts another load: its result wins.
+        let version = loadVersion
         do {
-            _ = try await s.perform(SecretCalls.update(projectPath, valid))
+            _ = try await s.perform(SecretCalls.update(path, valid))
         } catch {
+            guard version == loadVersion else { return }
             self.error = error.localizedDescription
             return
         }
+        guard version == loadVersion else { return }
         loaded = valid
         secrets = valid
         visible = []
-        if let path = projectPath {
+        if let path {
             do {
-                injected = try await s.perform(SecretCalls.injectedGlobals(path)).array?.compactMap(\.string) ?? []
+                let keys = try await s.perform(SecretCalls.injectedGlobals(path)).array?.compactMap(\.string) ?? []
+                guard version == loadVersion else { return }
+                injected = keys
             } catch {
+                guard version == loadVersion else { return }
                 self.error = "Secrets saved, but failed to refresh injected globals: \(error.localizedDescription)"
             }
         } else {
