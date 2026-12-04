@@ -71,7 +71,7 @@ enum AppTab: Hashable { case workspaces, inbox, settings, search }
 /// App-wide state: saved servers, the live store of the current server, and navigation.
 @Observable
 final class AppModel {
-    let servers = ServerStore()
+    let servers: ServerStore
     /// The current server's `config.getConfig`, shared by the Settings pages.
     @ObservationIgnored private(set) lazy var serverSettings = ServerSettingsStore(call: { [weak self] procedure, body in
         guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
@@ -79,7 +79,7 @@ final class AppModel {
     }, callResult: { [weak self] procedure, body in
         guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
         return try await WorkspaceActions(client: client).callResult(procedure, body)
-    })
+    }, currentServerID: { [weak self] in self?.servers.currentID })
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
 
@@ -105,7 +105,8 @@ final class AppModel {
     }
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
-    var defaultModel = "anthropic:claude-opus-5-5"
+    var defaultModel = AppModel.initialDefaultModel
+    static let initialDefaultModel = "anthropic:claude-opus-5-5"
     /// The current server's usable models (`ModelName.catalog`); the built-ins until it loads.
     private(set) var serverModels: [String] = []
     /// The current server's catalog and default have loaded. Until then `defaultModel` can still be
@@ -131,7 +132,11 @@ final class AppModel {
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
         serverModels = models
         modelsLoaded = true
-        guard !models.isEmpty else { return true }
+        // The web falls back to its built-in default too; the previous server's may not exist here.
+        guard !models.isEmpty else {
+            defaultModel = Self.initialDefaultModel
+            return true
+        }
         if let d = serverDefault, models.contains(d) {
             defaultModel = d
         } else if !models.contains(defaultModel) {
@@ -303,7 +308,8 @@ final class AppModel {
         }
     }
 
-    init() {
+    init(servers: ServerStore = ServerStore()) {
+        self.servers = servers
         #if DEBUG
         UATLaunch.apply(to: servers)
         #endif
