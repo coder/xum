@@ -47,7 +47,8 @@ struct RootView: View {
     }
 
     private var scannerBinding: Binding<Bool> {
-        Binding(get: { model.sheet == .scanner }, set: { if !$0 { model.sheet = nil } })
+        // The scanner's own handler may already have opened another sheet in its place.
+        Binding(get: { model.sheet == .scanner }, set: { if !$0, model.sheet == .scanner { model.sheet = nil } })
     }
 }
 

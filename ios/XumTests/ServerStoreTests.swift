@@ -483,3 +483,27 @@ struct KeychainTests {
         #expect(Keychain.token(for: id) == "new")
     }
 }
+
+@MainActor
+struct AddressCheckerTests {
+    @Test func continueWaitsForTheCheckOfTheTextOnScreen() async throws {
+        let a = xumServer("https://a.example.com/", token: "ta")
+        let b = xumServer("https://b.example.com/", token: "tb")
+        let checker = AddressChecker(text: "https://a.example.com/?token=ta", transport: fakeNet { a($0) ?? b($0) })
+        for _ in 0..<100 where !checker.canContinue { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(checker.found?.tokenAccepted == true)
+        checker.text = "https://b.example.com/?token=tb"
+        // a's result is still on screen, but Continue would save a with b's token.
+        #expect(!checker.canContinue)
+        for _ in 0..<100 where !checker.canContinue { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(checker.found?.url.host() == "b.example.com")
+    }
+
+    @Test func plainHTTPConsentWithoutATokenEnablesContinue() async throws {
+        let checker = AddressChecker(text: "http://192.168.1.20:3000/", transport: fakeNet(xumServer("http://192.168.1.20:3000/", token: "t")))
+        for _ in 0..<100 where checker.found == nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!checker.canContinue)
+        checker.allowPlainHTTP = true
+        #expect(checker.canContinue)
+    }
+}

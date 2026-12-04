@@ -9,6 +9,9 @@ final class AddressChecker {
     var allowPlainHTTP = false { didSet { if allowPlainHTTP != oldValue, input?.token != nil { changed() } } }
     private(set) var check: AddressCheck = .idle
     private(set) var input: ServerAddressInput?
+    /// What `check` was probed with. A result stays on screen while the next one runs, but only
+    /// the current text's result may be continued with.
+    private var checked: (input: ServerAddressInput, allowPlainHTTP: Bool)?
     private var task: Task<Void, Never>?
     private let transport: HTTPTransport
 
@@ -25,7 +28,12 @@ final class AddressChecker {
         return !ServerAddress.isProtected(found.url)
     }
 
-    var canContinue: Bool { found != nil && (!needsPlainHTTPConsent || allowPlainHTTP) }
+    var canContinue: Bool {
+        // The consent changes the check only when a token is sent (see allowPlainHTTP).
+        guard found != nil, let checked, checked.input == input,
+              input?.token == nil || checked.allowPlainHTTP == allowPlainHTTP else { return false }
+        return !needsPlainHTTPConsent || allowPlainHTTP
+    }
 
     func recheck() { changed() }
 
@@ -51,6 +59,7 @@ final class AddressChecker {
             let result = await ServerProbe.inspect(parsed, allowPlainHTTP: allow, transport: transport)
             guard !Task.isCancelled else { return }
             check = result
+            checked = (parsed, allow)
         }
     }
 }
