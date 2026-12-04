@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One disposable, mock-AI Xum dev server per checkout, for verification runs (see ../SKILL.md).
+# One disposable, mock-AI Xum dev server per checkout, for verification runs.
 #
 #   verify-xum.sh launch           start and seed a sandbox, print its state
 #   verify-xum.sh doctor [RUN]     read-only health check of a run
@@ -379,7 +379,7 @@ check_bun() {
     || die "bun $have is first on PATH but package.json pins $want. Put Bun $want first on PATH (mise: PATH=\"\$(mise where bun@$want)/bin:\$PATH\")."
 }
 
-# The seed's git commands. The real HOME stays (see SKILL.md), so your global git config applies:
+# The seed's git commands. The real HOME stays, so your global git config applies:
 # an init.templateDir, a core.attributesFile or the system attributes could run a clean filter on
 # `git add`, and a hook or an fsmonitor could run on any command. None of them runs here, and each
 # command stops at the launch deadline.
@@ -417,7 +417,10 @@ seed() {
   VERIFY_XUM_WORKSPACE_ID=$(json_field_or_empty "$created" metadata.id)
   [[ -n $VERIFY_XUM_WORKSPACE_ID ]] || die "workspace/create returned no id: $(head -c 400 "$created")"
   status_file="$VERIFY_XUM_ROOT/sessions/$VERIFY_XUM_WORKSPACE_ID/init-status.json"
-  while status=$(json_field_or_empty "$status_file" status); [[ $status != success ]]; do
+  while
+    status=$(json_field_or_empty "$status_file" status)
+    [[ $status != success ]]
+  do
     [[ $status == error ]] && die "workspace setup failed, see $status_file"
     before_launch_deadline
     sleep 0.5
@@ -578,7 +581,10 @@ cmd_launch() {
     make -C "$CHECKOUT" dev-server-sandbox DEV_SERVER_SANDBOX_ARGS="--clean-providers --clean-projects" \
     >"$log" 2>&1 </dev/null &
   leader=$!
-  until VERIFY_XUM_PGID=$(recorded_pgid); [[ -n $VERIFY_XUM_PGID ]]; do
+  until
+    VERIFY_XUM_PGID=$(recorded_pgid)
+    [[ -n $VERIFY_XUM_PGID ]]
+  do
     before_launch_deadline
     # A leader that could not write its id exits before make: stop at once instead of waiting
     # for the deadline. $! is the leader, or a setsid that forked it and exited. The leader
@@ -874,7 +880,7 @@ cmd_idle() {
   # A failed module ends the wait through CHUNK_LOAD_FAILED_JS. What times out is a slow load or a
   # request that hangs, which raises no error. Say what to try, because "Wait timed out" does not.
   agent-browser --session "$AGENT_BROWSER_SESSION" wait --fn "$SETTLED_OR_CHUNK_FAILED_JS" >/dev/null || {
-    echo "verify-xum: the page did not settle. If it shows only 'Loading Xum', the load is slow or a request hangs: run idle once more, then agent-browser reload (SKILL.md Gotchas)." >&2
+    echo "verify-xum: the page did not settle. If it shows only 'Loading Xum', the load is slow or a request hangs: run idle once more, then agent-browser reload." >&2
     exit 1
   }
   if [[ $(agent-browser --session "$AGENT_BROWSER_SESSION" eval "$CHUNK_LOAD_FAILED_JS") == true ]]; then
@@ -946,7 +952,10 @@ webkit_in_docker() { # webkit_in_docker <token> <evidence folder> <helper args..
       return 125
     fi
   done
-  command -v docker >/dev/null || { WEBKIT_DOCKER_REASON="docker is not installed"; return 125; }
+  command -v docker >/dev/null || {
+    WEBKIT_DOCKER_REASON="docker is not installed"
+    return 125
+  }
   # The user's endpoint, resolved once, then an empty private client config: the CLI copies the
   # `proxies` of its config into every container's environment. A remote endpoint is refused:
   # --network host would name another machine's network and the token would travel to it.
@@ -955,7 +964,10 @@ webkit_in_docker() { # webkit_in_docker <token> <evidence folder> <helper args..
     WEBKIT_DOCKER_REASON="the Docker endpoint has a control character (not printed: it could drive your terminal)"
     return 125
   fi
-  [[ $endpoint == unix:///?* ]] || { WEBKIT_DOCKER_REASON="the Docker endpoint '${endpoint:-unknown}' is not a local socket"; return 125; }
+  [[ $endpoint == unix:///?* ]] || {
+    WEBKIT_DOCKER_REASON="the Docker endpoint '${endpoint:-unknown}' is not a local socket"
+    return 125
+  }
   installed=$(node -p 'require(process.argv[1]).version' "$CHECKOUT/node_modules/playwright-core/package.json" 2>/dev/null) || installed=
   if has_control_char "$installed"; then
     installed="a version with a control character (not printed: it could drive your terminal)"
@@ -966,7 +978,10 @@ webkit_in_docker() { # webkit_in_docker <token> <evidence folder> <helper args..
   fi
   # Not a command that can fail quietly: this function runs in a || list, where errexit is off, and
   # a Docker run without the private config would pass the user's proxies on.
-  config=$(mktemp -d "$VERIFY_XUM_RUN/tmp/docker-config.XXXXXX") || { WEBKIT_DOCKER_REASON="cannot make a folder in $VERIFY_XUM_RUN/tmp"; return 125; }
+  config=$(mktemp -d "$VERIFY_XUM_RUN/tmp/docker-config.XXXXXX") || {
+    WEBKIT_DOCKER_REASON="cannot make a folder in $VERIFY_XUM_RUN/tmp"
+    return 125
+  }
   docker_cli=(env -i PATH="$PATH" DOCKER_HOST="$endpoint" DOCKER_CONFIG="$config" docker)
   if [[ $("${docker_cli[@]}" version --format '{{.Server.Os}}' 2>/dev/null) != linux ]]; then
     rm -rf "$config"
@@ -976,7 +991,10 @@ webkit_in_docker() { # webkit_in_docker <token> <evidence folder> <helper args..
   # The pull has its own, longer limit: the first one fetches about 2 GB, and the run's limit would
   # call it a hung capture.
   if ! "${docker_cli[@]}" image inspect "$WEBKIT_IMAGE" >/dev/null 2>&1 \
-    && { echo "verify-xum: pulling $WEBKIT_IMAGE (about 2 GB, once)." >&2; ! timeout -k 10 1800 "${docker_cli[@]}" pull "$WEBKIT_IMAGE" >&2; }; then
+    && {
+      echo "verify-xum: pulling $WEBKIT_IMAGE (about 2 GB, once)." >&2
+      ! timeout -k 10 1800 "${docker_cli[@]}" pull "$WEBKIT_IMAGE" >&2
+    }; then
     rm -rf "$config"
     WEBKIT_DOCKER_REASON="docker could not pull $WEBKIT_IMAGE"
     return 125
@@ -1024,10 +1042,16 @@ cmd_webkit_capture() {
   if [[ $mode != docker ]]; then
     output=$(webkit_on_host "$token" "${helper_args[@]}" 2>&1) || rc=$?
     case $rc in
-      0) webkit_report "$base"; return 0 ;;
+      0)
+        webkit_report "$base"
+        return 0
+        ;;
       "$WEBKIT_NOT_LAUNCHED") host_reason=${output#webkit-capture: } ;;
       124) die "webkit-capture timed out on the host" ;;
-      *) printf '%s\n' "$output" | redact_token >&2; exit "$rc" ;;
+      *)
+        printf '%s\n' "$output" | redact_token >&2
+        exit "$rc"
+        ;;
     esac
   fi
   if [[ $mode != host ]]; then
@@ -1035,7 +1059,10 @@ cmd_webkit_capture() {
     rc=0
     webkit_in_docker "$token" "$(dirname "$base")" "${helper_args[@]}" || rc=$?
     case $rc in
-      0) webkit_report "$base"; return 0 ;;
+      0)
+        webkit_report "$base"
+        return 0
+        ;;
       "$WEBKIT_NOT_LAUNCHED" | 125 | 126 | 127) WEBKIT_DOCKER_REASON=${WEBKIT_DOCKER_REASON:-docker run exited $rc (its output is above)} ;;
       124) die "webkit-capture timed out in Docker" ;;
       *) exit "$rc" ;;

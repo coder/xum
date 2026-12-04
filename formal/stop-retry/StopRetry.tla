@@ -6,8 +6,8 @@
 (* One workspace, one AgentSession, one RetryManager, and one backend       *)
 (* restart before, during or after the Stop's lifetime (never inside the   *)
 (* Stop). Each action is the code between two awaits that can yield to     *)
-(* other work (I/O, an IPC call, a timer). SKILL.md maps every action to   *)
-(* its function.                                                           *)
+(* other work (I/O, an IPC call, a timer). The comment above each action  *)
+(* names its function.                                                     *)
 (***************************************************************************)
 EXTENDS Naturals
 

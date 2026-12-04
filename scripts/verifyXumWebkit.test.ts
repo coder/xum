@@ -8,7 +8,7 @@ import { Window } from "happy-dom";
 
 import { MERMAID_PENDING_TEXT } from "../src/browser/features/Messages/MermaidPendingFrame";
 
-const SKILL_SCRIPTS = path.join(import.meta.dir, "../.xum/skills/verify-xum/scripts");
+const SKILL_SCRIPTS = path.join(import.meta.dir, "verify-xum");
 const HELPER = path.join(SKILL_SCRIPTS, "webkit-capture.mjs");
 const TOKEN = "tok-3f9a/+=secret value";
 

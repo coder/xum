@@ -1,5 +1,5 @@
 // Opens one page of a verify-xum run in Playwright WebKit at a phone viewport and writes a
-// screenshot and a short report. Run by `verify-xum.sh webkit-capture` (see ../SKILL.md), on the
+// screenshot and a short report. Run by `verify-xum.sh webkit-capture`, on the
 // host or in the pinned Playwright image. Playwright talks to WebKit over a pipe, so no DevTools
 // port listens (only its `webkit-wsl` channel opens one, which this helper never selects).
 //
