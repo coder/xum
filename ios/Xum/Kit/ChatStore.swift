@@ -323,6 +323,10 @@ final class ChatStore {
     /// The approval to show, once the replay is caught up (a replayed request may be answered later in it).
     var openApproval: SandboxApproval? { caughtUp ? sandboxApprovals.first : nil }
     private(set) var heldInputs: [HeldInput] = []
+    /// Held inputs a composer took: off the dock until the server drops them, back on it if that
+    /// fails (WorkspaceStore.acceptRestoredHeldInputs).
+    private var takenHeldIds: Set<String> = []
+    var visibleHeldInputs: [HeldInput] { takenHeldIds.isEmpty ? heldInputs : heldInputs.filter { !takenHeldIds.contains($0.id) } }
     private(set) var restoredInput: RestoredInput?
     private var restoreSeq = 0
 
@@ -539,6 +543,7 @@ final class ChatStore {
                 return
             }
             caughtUp = true
+            catchUps += 1
             // The send kept waiting through the replay arrived and its turn already ended.
             if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
             heldTranscript = nil
@@ -970,27 +975,58 @@ final class ChatStore {
     // MARK: - Queued message (ChatPane's queued card handlers)
 
     /// Edit: the queue is cleared, then its content goes back into the composer.
+    /// The clear races the dispatch and its reply can be lost, so the sends' status decides:
+    /// one the agent already got is not restored, one the clear took is restored either way.
     func editQueued() async {
         guard let q = queued, !q.isArtifactSend else { return }
-        do {
-            _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
-        } catch {
-            queuedActionError = (q.id, error.localizedDescription)
+        let failure = await clearQueue()
+        if let failure, case APIError.rejected = failure {
+            queuedActionError = (q.id, failure.localizedDescription)
+            return
+        }
+        let fate = await queuedFate(q)
+        if fate == .sent { return }
+        if let failure, fate != .gone {
+            queuedActionError = (q.id, failure.localizedDescription)
             return
         }
         draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
     }
 
     /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
-    /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft).
+    /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft);
+    /// here the draft drops the sends it would get back.
     func removeQueued() async {
         guard let q = queued else { return }
         queuedActionError = nil
+        // Before the clear: its queue event can resolve the sends before the reply arrives.
+        draft.discardQueued(q.sendIds)
+        guard let failure = await clearQueue() else { return }
+        if case APIError.rejected = failure {} else if let fate = await queuedFate(q), fate != .held { return }
+        draft.keepQueued(q.sendIds)
+        queuedActionError = (q.id, failure.localizedDescription)
+    }
+
+    private func clearQueue() async -> Error? {
         do {
             _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+            return nil
         } catch {
-            queuedActionError = (q.id, error.localizedDescription)
+            return error
         }
+    }
+
+    private enum QueuedFate { case sent, held, gone }
+
+    /// Where a queued message's sends are now; nil when that cannot be told.
+    private func queuedFate(_ q: QueuedMessage) async -> QueuedFate? {
+        guard !q.sendIds.isEmpty,
+              let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(q.sendIds.map { .string($0) })])
+        else { return nil }
+        let statuses = ((v["data"] ?? v)["statuses"]?.array ?? []).compactMap { $0["status"]?.string }
+        if statuses.contains("accepted") { return .sent }
+        if statuses.contains("pending") { return .held }
+        return statuses.contains("not-accepted") ? .gone : nil
     }
 
     func setQueueDispatchMode(_ mode: QueuedMessage.DispatchMode) async {
@@ -1128,6 +1164,38 @@ final class ChatStore {
     /// Files picked or pasted while they are being read, scaled or staged (Send waits for them).
     private(set) var processingAttachments = 0
 
+    // MARK: - Deferred send
+
+    /// A Send made while reconnecting (ChatView sends it once the replay is back). Kept here, so
+    /// leaving the chat does not forget it.
+    var deferredSend: QueuedMessage.DispatchMode?
+    /// Replays that caught up: a count, so a view sees one that began and caught up between two
+    /// of its updates, when `caughtUp` looks unchanged.
+    private(set) var catchUps = 0
+
+    /// The deferred Send to make now: it waits for files still being read, and an emptied
+    /// composer cancels it.
+    func deferredSendToMake() -> QueuedMessage.DispatchMode? {
+        guard let mode = deferredSend else { return nil }
+        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.visibleAttachments.isEmpty {
+            deferredSend = nil
+            return nil
+        }
+        return processingAttachments == 0 ? mode : nil
+    }
+
+    /// A pick counts from the tap, before its files are read, so Send waits for photos that are
+    /// still loading.
+    func attachFiles(count: Int, loading load: @escaping @MainActor () async -> [PickedFile]) {
+        processingAttachments += count
+        Task {
+            let files = await load()
+            // attachFiles counts the files it got in this same step.
+            processingAttachments = max(0, processingAttachments - count)
+            await attachFiles(files)
+        }
+    }
+
     /// The web's attachFiles: each file becomes an inline image/PDF or a staged file; the ones
     /// that worked join the composer together, and each failure is reported.
     func attachFiles(_ files: [PickedFile]) async {
@@ -1164,10 +1232,26 @@ final class ChatStore {
         return restoredInput
     }
 
+    /// The composer took a restored input: once the draft holds it on the server, the held copy
+    /// goes; until then the dock does not offer it again.
+    @discardableResult
+    func acceptRestored(_ heldInputIds: [String]) -> Task<Void, Never> {
+        takenHeldIds.formUnion(heldInputIds)
+        return Task {
+            defer { takenHeldIds.subtract(heldInputIds) }
+            guard !heldInputIds.isEmpty else { return }
+            guard await draft.save() else {
+                lastError = "Could not save a returned message to the draft"
+                return
+            }
+            await discardHeld(heldInputIds)
+        }
+    }
+
     /// Sends a held input as it was queued (the web HeldInput banner's Send).
     func sendHeld(_ id: String) async {
         do {
-            try await client.call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+            try await call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
         } catch {
             lastError = "Could not send a returned message: \(error.localizedDescription)"
         }
@@ -1177,7 +1261,7 @@ final class ChatStore {
     func discardHeld(_ ids: [String]) async {
         for id in ids {
             do {
-                try await client.call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+                try await call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
                 heldInputs.removeAll { $0.id == id }
             } catch {
                 lastError = "Could not clear a returned message: \(error.localizedDescription)"

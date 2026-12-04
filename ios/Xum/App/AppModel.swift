@@ -666,11 +666,11 @@ final class AppModel {
         return id
     }
 
-    /// A first message that did not send: why, and its text unless the workspace's draft
-    /// confirmed it holds that text (a retry then sends it there instead of making another workspace).
+    /// A first message that did not send: why, and its text, which the chat puts back in the
+    /// workspace's draft (a retry then sends it there instead of making another workspace).
     struct UnsentFirstMessage {
         var reason: String
-        var text: String?
+        var text: String
         /// The server the workspace lives on: another server can list the same workspace ID.
         var serverID: String?
     }
@@ -682,32 +682,17 @@ final class AppModel {
         return unsentFirstMessages.removeValue(forKey: workspaceId)
     }
 
-    /// The web creation flow's first send: no client send id (the backend mints one) and no
-    /// draft entry. `sendMessage` returns only when the turn ends, so the new workspace opens
-    /// first: a first turn that asks a question or needs a sandbox approval waits on a card the
-    /// user must see. On failure the text goes to the workspace's empty draft (the web's
-    /// transferDraftToWorkspace), else back to the chat, which puts it in front of the draft.
+    /// The web creation flow's first send (FirstSend). `sendMessage` returns only when the turn
+    /// ends, so the new workspace opens first: a first turn that asks a question or needs a
+    /// sandbox approval waits on a card the user must see. On failure the text goes back to the
+    /// chat, which puts it in the workspace's draft (the web's transferDraftToWorkspace).
     /// `serverID` is the server `c` belongs to, read before the create call: a switch while it
     /// ran would otherwise tag an unsent message with the other server.
     private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ message: String, model: String, agentId: String, thinking: ThinkingLevel) {
         let opts: [String: JSONValue] = ["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]
         Task {
-            do {
-                try await c.call("workspace/sendMessage", ["workspaceId": .string(id), "message": .string(message), "options": .object(opts)])
-            } catch {
-                let scope: JSONValue = ["kind": "workspace", "workspaceId": .string(id)]
-                // The draft calls often fail for the same reason the send did. Until a write is
-                // confirmed, the text stays here and the chat restores it through its own draft,
-                // whose writes retry.
-                // A draft that already holds a follow-up typed during the turn keeps it: the chat
-                // puts the message in front of it instead of dropping the only copy.
-                var kept: String? = message
-                if let current = try? await c.call("drafts/get", ["scope": scope]),
-                   (current["text"]?.string ?? "").isEmpty, (current["attachments"]?.array ?? []).isEmpty,
-                   (try? await c.call("drafts/update", ["scope": scope, "text": .string(message)])) != nil {
-                    kept = nil
-                }
-                unsentFirstMessages[id] = UnsentFirstMessage(reason: error.localizedDescription, text: kept, serverID: serverID)
+            if let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts) {
+                unsentFirstMessages[id] = UnsentFirstMessage(reason: unsent.reason, text: unsent.text, serverID: serverID)
             }
         }
         Task { await list?.refresh() }

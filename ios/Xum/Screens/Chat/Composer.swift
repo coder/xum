@@ -23,7 +23,8 @@ struct Composer: View {
     /// The field's tallest size: 6 lines, 3 on a short window (docs/04 §2).
     var maxLines = 6
     /// Nil leaves the paperclip off.
-    var onPick: (([PickedFile]) -> Void)?
+    /// A pick: how many files it holds and how to read them (photos load for a while).
+    var onPick: ((Int, @escaping @MainActor () async -> [PickedFile]) -> Void)?
     var onRemoveAttachment: (String) -> Void = { _ in }
     var onSend: () -> Void
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
@@ -106,11 +107,12 @@ struct Composer: View {
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             photoItems = []
-            Task { onPick?(await Self.load(items)) }
+            onPick?(items.count) { await Self.load(items) }
         }
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
-            onPick?(urls.compactMap(Self.read))
+            let files = urls.compactMap(Self.read)
+            onPick?(files.count) { files }
         }
     }
 
@@ -145,11 +147,11 @@ struct Composer: View {
     private func pasteImage() {
         let board = UIPasteboard.general
         if let png = board.data(forPasteboardType: UTType.png.identifier) {
-            onPick?([PickedFile(data: png, filename: "image.png", mediaType: "image/png")])
+            onPick?(1) { [PickedFile(data: png, filename: "image.png", mediaType: "image/png")] }
         } else if let jpeg = board.data(forPasteboardType: UTType.jpeg.identifier) {
-            onPick?([PickedFile(data: jpeg, filename: "image.jpg", mediaType: "image/jpeg")])
+            onPick?(1) { [PickedFile(data: jpeg, filename: "image.jpg", mediaType: "image/jpeg")] }
         } else if let png = board.image?.pngData() {
-            onPick?([PickedFile(data: png, filename: "image.png", mediaType: "image/png")])
+            onPick?(1) { [PickedFile(data: png, filename: "image.png", mediaType: "image/png")] }
         }
     }
 

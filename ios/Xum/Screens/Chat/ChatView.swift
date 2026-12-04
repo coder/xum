@@ -61,7 +61,6 @@ struct ChatView: View {
     @State private var homeIndicatorInset: CGFloat = 0
     @State private var windowHeight: CGFloat = 1000
     /// A send typed while the server is away: it goes once the chat is back.
-    @State private var deferredSend: QueuedMessage.DispatchMode?
     /// "X is not available on <server>. Using <default>." once per missing pick.
     @State private var modelNotice: String?
     @State private var noticedMissingModel: String?
@@ -209,7 +208,7 @@ struct ChatView: View {
             // its older level over a newer pick. The chip shows the clamp itself (effectiveThinking).
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
-            .onChange(of: store?.caughtUp) { sendDeferred() }
+            .onChange(of: deferredSendKey) { sendDeferred() }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             // The window's height without the keyboard: the field is shorter on a short window (D1).
@@ -230,17 +229,14 @@ struct ChatView: View {
     private func takeRestoredInput() {
         guard let store, let r = store.takeRestoredInput(), !r.text.isEmpty || !r.fileParts.isEmpty else { return }
         store.draft.restore(r.text, fileParts: r.fileParts)
-        if r.textOnly { Task { await store.discardHeld(r.heldInputIds) } }
+        if r.textOnly { store.acceptRestored(r.heldInputIds) }
     }
 
     /// The first send runs after the chat opens, so its failure can arrive while it is shown. Its
-    /// text is back in this workspace's draft, or, when that write was not confirmed, comes back
-    /// here (AppModel.startFirstSend).
+    /// text comes back here (AppModel.startFirstSend) and goes in front of the draft.
     private func takeUnsentFirstMessage() {
         guard let store, let unsent = model.takeUnsentFirstMessage(workspaceId) else { return }
-        // Skip only a draft that holds it as a whole block (a write whose reply was lost), never
-        // a follow-up that merely contains the same words.
-        if let text = unsent.text, !store.draft.text.components(separatedBy: "\n\n").contains(text) { store.draft.restore(text) }
+        store.draft.restore(unsent.text)
         store.report("The first message did not send: \(unsent.reason)")
     }
 
@@ -696,7 +692,7 @@ struct ChatView: View {
         if store.reconnectAttempt > 0 { docks.insert(.connection) }
         if store.todos.contains(where: { $0.status != "completed" }) { docks.insert(.todo) }
         if store.queued != nil { docks.insert(.queued) }
-        if store.notSent != nil || !store.heldInputs.isEmpty { docks.insert(.notSent) }
+        if store.notSent != nil || !store.visibleHeldInputs.isEmpty { docks.insert(.notSent) }
         return docks
     }
 
@@ -746,7 +742,7 @@ struct ChatView: View {
                     processingAttachments: store.processingAttachments,
                     oneRow: question != nil,
                     maxLines: windowHeight < 700 ? 3 : 6,
-                    onPick: { files in Task { await store.attachFiles(files) } },
+                    onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
@@ -793,7 +789,7 @@ struct ChatView: View {
                            onMode: { mode in Task { await store.setQueueDispatchMode(mode) } })
             }
         case .notSent:
-            if let held = store.heldInputs.first {
+            if let held = store.visibleHeldInputs.first {
                 NotSentDock(reason: store.notSent?.reason, text: held.text, hidden: hidden,
                             onSendAgain: { Task { await store.sendHeld(held.id) } },
                             onDiscard: { Task { await store.discardHeld([held.id]) } })
@@ -850,9 +846,14 @@ struct ChatView: View {
     /// The server is away but the transcript is on screen: a send waits for it (docs/02 §5).
     private func canDefer(_ store: ChatStore) -> Bool { store.reconnectAttempt > 0 && store.hasLoaded && store.draft.loaded && model.modelsLoaded }
 
+    /// What can let a deferred Send go: a replay catching up, files finishing, the chat getting ready.
+    private var deferredSendKey: [Int] {
+        guard let store else { return [] }
+        return [store.catchUps, store.processingAttachments, canDispatch(store) ? 1 : 0]
+    }
+
     private func sendDeferred() {
-        guard let store, let dispatch = deferredSend, canDispatch(store) else { return }
-        deferredSend = nil
+        guard let store, canDispatch(store), let dispatch = store.deferredSendToMake() else { return }
         send(store, dispatch: dispatch)
     }
 
@@ -902,10 +903,11 @@ struct ChatView: View {
         let attachments = store.draft.visibleAttachments
         guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0 else { return }
         if canDefer(store) {
-            deferredSend = dispatch
+            store.deferredSend = dispatch
             return
         }
         guard modelReady(store) else { return }
+        store.deferredSend = nil
         revisingPlan = false
         let options = sendOptions
         switch SlashCommands.parse(text, skills: store.skills) {

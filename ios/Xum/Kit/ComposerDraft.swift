@@ -64,6 +64,12 @@ final class ComposerDraft {
     private var taken: Set<String> = []
     private var loadingPayloads = false
     private var writeTask: Task<Void, Never>?
+    /// The write on its way: one at a time, and never cancelled, since the server may have it
+    /// already (DraftStore.drain).
+    private var writing: Task<Void, Never>?
+    /// The newest server view (a push, snapshot or write reply), as DraftStore keeps it: a write
+    /// reply older than a push that came first shows the push once the write is saved.
+    private var serverView: JSONValue?
     private var subscription: Task<Void, Never>?
     private var receiverId: String?
     private var issuing: Set<String> = []
@@ -84,6 +90,10 @@ final class ComposerDraft {
     private var settling: [String: String?] = [:]
     /// Sends whose draft write reply was lost: shown again here, possibly still held by the backend.
     private var undone: [String: PendingSend] = [:]
+    /// Sends the user removed from the queue: their text and attachments go once the backend
+    /// gives them back to the draft, and their refusal is not reported.
+    private var discarded: [String: PendingSend] = [:]
+    private var discardedIds: Set<String> = []
     private var resolving: Task<Void, Never>?
     private var rerun = false
     private var retryTask: Task<Void, Never>?
@@ -153,7 +163,17 @@ final class ComposerDraft {
         switch ev["type"]?.string {
         case "snapshot":
             let mine = (ev["drafts"]?.array ?? []).first { $0["scope"]?["workspaceId"]?.string == workspaceId }
-            if let mine { applyView(mine) } else { applyDeleted(revision: nil) }
+            if let mine {
+                applyView(mine)
+            } else if loaded {
+                // No revision says whether this predates a write of ours that just landed: read it.
+                Task { [weak self] in
+                    guard let self, let v = try? await call("drafts/get", ["scope": scope]) else { return }
+                    applyView(v)
+                }
+            } else {
+                applyDeleted(revision: nil)
+            }
         case "changed" where ev["scope"]?["workspaceId"]?.string == workspaceId:
             applyView(ev)
         case "deleted" where ev["scope"]?["workspaceId"]?.string == workspaceId:
@@ -168,6 +188,7 @@ final class ComposerDraft {
     private func applyView(_ v: JSONValue) {
         guard let r = v["revision"]?.double, r >= revision else { return }
         revision = r
+        serverView = v
         let first = !loaded
         loaded = true
         pendingSends = (v["pendingSends"]?.array ?? []).compactMap(Self.pendingSend)
@@ -177,12 +198,44 @@ final class ComposerDraft {
         } else if first {
             // Text set before the draft loaded goes after the stored draft, once.
             if !carriedOverLoaded {
-                text = remote.components(separatedBy: "\n\n").contains(text) ? remote : Self.join(remote, text)
+                text = Self.holdsBlocks(remote, text) ? remote : Self.holdsBlocks(text, remote) ? text : Self.join(remote, text)
             }
             scheduleWrite()
         }
         if !attachmentsDirty, let list = v["attachments"]?.array { applyAttachments(list) }
+        dropReturnedDiscards()
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
+    }
+
+    private func dropReturnedDiscards() {
+        let back = discarded.values.filter { d in !pendingSends.contains { $0.sendId == d.sendId } }
+        guard !back.isEmpty else { return }
+        for d in back { discarded.removeValue(forKey: d.sendId) }
+        let returned = back.filter { lastStatus[$0.sendId] != "accepted" }
+        guard !returned.isEmpty else { return }
+        let rest = withoutSends(returned, text: text, attachments: visibleAttachments)
+        setText(rest.text)
+        setAttachments(rest.attachments)
+    }
+
+    /// Remove of a queued message: the sends of it this draft retains are dropped, not returned.
+    func discardQueued(_ sendIds: [String]) {
+        for p in pendingSends where sendIds.contains(p.sendId) {
+            discarded[p.sendId] = p
+            discardedIds.insert(p.sendId)
+        }
+    }
+
+    /// The Remove did not go through: the sends come back as usual.
+    func keepQueued(_ sendIds: [String]) {
+        for id in sendIds {
+            discarded.removeValue(forKey: id)
+            discardedIds.remove(id)
+        }
+    }
+
+    private func applyReply(_ v: JSONValue) {
+        if let r = v["revision"]?.double, r < revision, let newest = serverView { applyView(newest) } else { applyView(v) }
     }
 
     /// `drafts.get` lists payloads; writes and events list metadata only, and a list that no
@@ -297,9 +350,13 @@ final class ComposerDraft {
     /// DraftStore.withoutRetainedSends: what a restored input holds beyond these pending sends.
     /// Text goes only where removeSentText finds it, file parts by url, staged files by path.
     func withoutRetainedSends(_ sendIds: [String], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
+        withoutSends(pendingSends.filter { sendIds.contains($0.sendId) }, text: input, attachments: input2)
+    }
+
+    private func withoutSends(_ sends: [PendingSend], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
         var text = input
         var rest = input2
-        for send in pendingSends where sendIds.contains(send.sendId) {
+        for send in sends {
             let message = send.request["message"]?.string ?? send.text
             let without = Self.removeSentText(text, message)
             text = without != text ? without : Self.removeSentText(text, send.text)
@@ -345,6 +402,13 @@ final class ComposerDraft {
         return String(s)
     }
 
+    /// Whether `text` holds every paragraph of `part`, in order and next to each other.
+    static func holdsBlocks(_ text: String, _ part: String) -> Bool {
+        let hay = text.components(separatedBy: "\n\n"), needle = part.components(separatedBy: "\n\n")
+        guard !part.isEmpty, needle.count <= hay.count else { return false }
+        return (0...(hay.count - needle.count)).contains { Array(hay[$0..<$0 + needle.count]) == needle }
+    }
+
     static func join(_ a: String, _ b: String) -> String {
         a.isEmpty ? b : b.isEmpty ? a : a + "\n\n" + b
     }
@@ -354,13 +418,28 @@ final class ComposerDraft {
         writeTask = Task { [weak self] in
             try? await Task.sleep(for: Self.writeDelay)
             guard !Task.isCancelled else { return }
-            await self?.flush()
+            // Its own task: cancelling the next debounce must not cancel a write already sent.
+            await Task { await self?.flush() }.value
         }
     }
 
-    /// Writes the visible text now (a later edit schedules its own write).
+    /// Writes the visible text now (a later edit schedules its own write). Before the draft
+    /// loaded nothing is written: that would replace a draft another client holds.
     func flush() async {
-        guard dirty || attachmentsDirty else { return }
+        // A waiter can wake before the writer: clearing a finished write here keeps it from
+        // awaiting that task again forever.
+        while let w = writing {
+            await w.value
+            if writing == w { writing = nil }
+        }
+        guard loaded, dirty || attachmentsDirty else { return }
+        let t = Task { await write() }
+        writing = t
+        await t.value
+        if writing == t { writing = nil }
+    }
+
+    private func write() async {
         let written = edit, writtenAttach = attachEdit
         let wroteText = dirty, wroteAttach = attachmentsDirty
         var body: [String: JSONValue] = ["scope": scope, "basisSends": basisSends]
@@ -370,11 +449,23 @@ final class ComposerDraft {
             let v = try await call("drafts/update", .object(body))
             if wroteText, edit == written { savedEdit = written }
             if wroteAttach, attachEdit == writtenAttach { savedAttachEdit = writtenAttach }
-            applyView(v)
+            applyReply(v)
         } catch {
             // Keep the change and try again, as the web store does.
             if (wroteText && edit == written) || (wroteAttach && attachEdit == writtenAttach) { scheduleWrite() }
         }
+    }
+
+    /// Writes what the composer holds now and says whether the backend has it (the web's durable
+    /// restored draft, before a held copy of the text is dropped).
+    func save() async -> Bool {
+        guard loaded else { return false }
+        let target = edit, targetAttach = attachEdit
+        if dirty || attachmentsDirty {
+            writeTask?.cancel()
+            await flush()
+        }
+        return savedEdit >= target && savedAttachEdit >= targetAttach
     }
 
     /// The pending sends this composer's text was written against (BasisSendSchema).
@@ -459,7 +550,7 @@ final class ComposerDraft {
         do {
             let v = try await call("drafts/beginSend", .object(body))
             if edit == taken { savedEdit = taken }
-            applyView(v)
+            applyReply(v)
             self.taken.subtract(pending.attachmentIds)
             if dirty || attachmentsDirty { scheduleWrite() }
         } catch {
@@ -495,7 +586,7 @@ final class ComposerDraft {
         settling[send.sendId] = .some(nil)
         await resolve()
         let status = settling.removeValue(forKey: send.sendId) ?? nil
-        if status == "not-accepted" {
+        if status == "not-accepted", !discardedIds.contains(send.sendId) {
             onNotAccepted?(reply ?? "The server did not take the message.", send.sendId)
         }
     }
@@ -576,10 +667,12 @@ final class ComposerDraft {
                 rerun = false
                 await resolveOnce()
             } while rerun
+            // In the same step as the last `rerun` check: a trigger after it finds no task and
+            // starts its own, instead of joining one that has already ended.
+            resolving = nil
         }
         resolving = t
         await t.value
-        resolving = nil
     }
 
     private func resolveOnce() async {
@@ -628,6 +721,8 @@ final class ComposerDraft {
                 }
                 // Never sent (lost draft-write reply): moving it is enough, the lookup refuses it.
                 if undone[send.sendId] != nil { continue }
+                // Stop can land during the awaits above.
+                if retriesStopped { return }
                 issuing.insert(send.sendId)
                 resending[send.sendId] = receiver
                 defer {
