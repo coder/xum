@@ -46,7 +46,8 @@
  * note that quotes the marker where a value stood (`password=[redacted]`, `Cookie: [redacted]`)
  * comes back as it is and holds no credential (a quoted marker or `Bearer [redacted]` after a key
  * comes back too, and the guards refuse it as main's do), while a tail behind a marker
- * (`password=[redacted]SEKRIT`) is one ("a quoted marker is no credential"). These four hold for
+ * (`password=[redacted]SEKRIT`, `"Cookie: [redacted]",sid=SEKRIT`) is one ("a quoted marker is
+ * no credential"). These four hold for
  * notes JSON-escaped once or twice too. For every text and cap, `redactWithinCap` returns a prefix
  * of `redactSecretLike(text)`, all of it when the text fits, at least what the text and its first
  * cap characters redact alike, never a character that only the text past the cap holds, and never
@@ -1487,6 +1488,16 @@ const MARKED: readonly {
     quoted: true,
     tail: false,
   },
+  // A word glued to the quote that closes a cookie header's marker goes on the header's value, as
+  // the shell joins it (`"Cookie: [redacted]",sid=hunter2` is one argument). Behind a `,` the
+  // frame has closed (a JSON list of headers); other glue (`"[redacted]".x`) the reader already
+  // reads as more value, to the end of the line.
+  {
+    render: (a) => `curl -H "Cookie: ${REDACTED_MARK}",${a} https://example.com`,
+    punctuation: false,
+    quoted: true,
+    tail: true,
+  },
 ];
 // Punctuation behind a marker, which a note that quotes it may write; `]` too (`[redacted]]`).
 const MARKER_PUNCTUATION = ["", ".", "]", "\u3002", ")", ", then rotate it"];
@@ -1511,6 +1522,9 @@ const ACCEPTED = QUOTED.filter((form) => MARKED[form].refused !== true);
 const SIGNED_URL_MARKER = MARKED.findIndex((form) => form.render("").includes("&sig="));
 const SYMBOL_TAILED = MARKED.findIndex((form) => form.symbolTail === true);
 const COOKIE_MARKER = MARKED.findIndex((form) => form.render("").startsWith("Cookie:"));
+const GLUED_COOKIE_MARKER = MARKED.findIndex((form) =>
+  form.render("").includes(`Cookie: ${REDACTED_MARK}",`)
+);
 const ACCEPTED_TAILED = TAILED.filter((form) => MARKED[form].refused !== true);
 const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
   { weight: 1, arbitrary: ordinaryLine },
@@ -1644,7 +1658,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every note of ordinary lines and lines that quote the marker where a credential\'s value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `"password": "[redacted]"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a line that main\'s guard refuses, which the guards refuse as main\'s do: a signed URL\'s marker, a quoted marker after a key (`credential: "[redacted]"`, `"password": "[redacted]"`), `Bearer [redacted]` after a key, or an ordinary line of MAIN_REFUSES (see guards agree). A tail (a letter or a digit between a key\'s, a signed URL\'s or a cookie header\'s marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker\'s closing quote, any text glued to it but sentence punctuation: `"[redacted]"@%^+`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.',
+      'For every note of ordinary lines and lines that quote the marker where a credential\'s value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `"password": "[redacted]"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a line that main\'s guard refuses, which the guards refuse as main\'s do: a signed URL\'s marker, a quoted marker after a key (`credential: "[redacted]"`, `"password": "[redacted]"`), `Bearer [redacted]` after a key, or an ordinary line of MAIN_REFUSES (see guards agree). A tail (a letter or a digit between a key\'s, a signed URL\'s or a cookie header\'s marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker\'s closing quote, any text glued to it but sentence punctuation: `"[redacted]"@%^+`; behind the quote that closes a cookie header\'s marker, a word the shell glues to it: `"Cookie: [redacted]",sid=SEKRIT`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.',
     authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker, \`Cookie: [redacted]\` included; narrowed the same day (Option B, second round on PR 8228) to the markers that main's key and Bearer reads leave alone.${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
     limits:
       "No claim on what redactSecretLike writes for a tail (the text as main writes it, #8143). A signed URL's marker alone (`?sig=[redacted]`) is refused as on main: the signed-URL pattern's read of the marker counts, which refuses a copy whose signature goes on past what the pattern reads (`&#43;`, `\\/`, `;`), and the guard refuses at least what main's regex passes refuse. A tail behind a URL's userinfo marker or a bare `Bearer [redacted]` is not read. No edit inside a line.",
@@ -1761,6 +1775,27 @@ oracleProperty({
         enters: ["tail copied"],
         build: (generated: MarkerHistory): MarkerHistory => ({
           previous: [{ kind: "tail", form: 0, lead: 0, body: "SKRT", style: "letters", edge: 0 }],
+          edit: [
+            { op: "keep", at: 0 },
+            { op: "keep", at: 0 },
+          ],
+          layers: generated.layers,
+        }),
+      },
+      {
+        name: "a tail glued behind a cookie header's closing quote copied",
+        enters: ["tail copied"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [
+            {
+              kind: "tail",
+              form: GLUED_COOKIE_MARKER,
+              lead: 0,
+              body: "SKRT",
+              style: "letters",
+              edge: 0,
+            },
+          ],
           edit: [
             { op: "keep", at: 0 },
             { op: "keep", at: 0 },

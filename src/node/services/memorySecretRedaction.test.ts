@@ -1548,6 +1548,35 @@ describe("redactSecretLike", () => {
       expect(addsSecretLike("", text)).toBe(true);
     });
 
+    // The shell glues a word behind a quote onto the header: `"Cookie: [redacted]",sid=SEKRIT` is
+    // one argument, though the cookie reader ends the header's value at a quote that `,` follows.
+    it.each([
+      ["behind a comma", 'curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com'],
+      ["in single quotes", "curl -H 'Cookie: [redacted]',sid=SEKRIT"],
+      ["behind a bracket", 'curl -H "Set-Cookie: [redacted]"]SEKRIT'],
+      [
+        "escaped once",
+        JSON.stringify('curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com'),
+      ],
+    ])(
+      "refuses a word glued %s to the quote that closes a cookie header's marker",
+      (_label, text) => {
+        expect(containsSecretLike(text)).toBe(true);
+        expect(addsSecretLike("", text)).toBe(true);
+        expect(addsSecretLike(text, text)).toBe(false);
+      }
+    );
+
+    it.each([
+      ["a blank", 'curl -H "Cookie: [redacted]" https://example.com'],
+      ["a comma and a blank", 'Send "Cookie: [redacted]", then rotate it.'],
+      ["Markdown code", 'Run `curl -H "Cookie: [redacted]"` in CI.'],
+      ["a JSON list of headers", '["Cookie: [redacted]","Accept: */*"]'],
+    ])("accepts a cookie header's quoted marker that %s follows", (_label, text) => {
+      expect(containsSecretLike(text)).toBe(false);
+      expect(addsSecretLike("", text)).toBe(false);
+    });
+
     it("refuses a tail behind the marker of an auth scheme", () => {
       const text = "Authorization: Bearer [redacted]SEKRIT";
 

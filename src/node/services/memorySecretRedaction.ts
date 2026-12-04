@@ -885,7 +885,8 @@ export function redactSecretLike(text: string): string {
 // could make a text that main redacts stably unstable, and the readers' text is as main writes it.
 //
 // A tail starts at a marker (in any case) right after a value start of the key pattern or of the
-// signed-URL pattern (the same bounded prefix, read by the same patterns without the marker). It goes
+// signed-URL pattern (the same bounded prefix, read by the same patterns without the marker), or
+// right after the quote that closes a cookie header's marker (COOKIE_TAIL_START). It goes
 // on through more markers, and through a `]` when no end of a value follows it, and stops at the
 // first character that ends the value, or at the end of the text. It counts only when a letter or a
 // digit of any script (`\p{L}`, `\p{N}`) stands outside its markers: what a note that quotes a
@@ -897,9 +898,20 @@ const MARKER_ANYWHERE = /\[redacted\]/i;
 const MARKER_AT = /\[redacted\]/iy;
 const KEY_TAIL_START = new RegExp(`(?:${KEY_VALUE_PREFIX})(?:${AUTH_SCHEME})?\\[redacted\\]`, "gi");
 const SIGNED_URL_TAIL_START = new RegExp(`${SIGNED_URL_VALUE_START}\\[redacted\\]`, "gi");
+// A cookie header's marker that a quote closes: the shell glues a word behind the quote onto the
+// header (`curl -H "Cookie: [redacted]",sid=<value>` is one argument). The cookie reader ends the
+// header's value at a quote that `,`, `:`, `]` or `}` follows (a JSON list or object of headers),
+// so what goes on behind the quote is a tail, and it ends where a shell word does: at a blank, a
+// quote, a backslash (an escape in JSON text), a shell operator, or a backtick (closing Markdown
+// code, `` `curl -H "Cookie: [redacted]"` ``).
+const COOKIE_TAIL_START = new RegExp(
+  String.raw`(?:(?<![\w-])|(?<=\\[nr]))(?:Set-)?Cookie[ \t]{0,${GAP_MAX}}:[ \t]{0,${GAP_MAX}}\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["']`,
+  "gi"
+);
 const TAIL_STARTS: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [KEY_TAIL_START, new RegExp(`[${UNQUOTED_VALUE_END}]`)],
   [SIGNED_URL_TAIL_START, new RegExp(`[${SIGNED_URL_VALUE_END}]`)],
+  [COOKIE_TAIL_START, /[\s"'\\;&|<>()`]/],
 ];
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
