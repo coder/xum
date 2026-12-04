@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createMuxMessage, type MuxMessage, type MuxToolPart } from "@/common/types/message";
 import {
+  INDEX_TEXT_CHUNK_CHARS,
   INDEX_TOOL_INPUT_MAX_CHARS,
   INDEX_TOOL_OUTPUT_MAX_CHARS,
   projectMessageParts,
@@ -78,6 +79,38 @@ describe("projectMessageParts", () => {
     ]);
     // A quoted phrase across two deltas is now inside one entry.
     expect(entries[0].content).toBe("I'll design question");
+  });
+
+  test("stores a long streamed reply as chunks at its run's part indexes", () => {
+    // 40 deltas of about 1,000 characters each: one entry would outgrow a read's result budget.
+    const deltas = Array.from({ length: 40 }, (_, i) => ({
+      type: "text" as const,
+      text: `${Array.from({ length: 100 }, (_, j) => `w${i}x${j}`).join(" ")} `,
+    }));
+    const text = deltas.map((delta) => delta.text).join("");
+    const entries = projectMessageParts(
+      createMuxMessage("a", "assistant", "", { historySequence: 1 }, deltas)
+    );
+    expect(entries.length).toBeGreaterThan(1);
+    expect(entries.map((entry) => entry.part)).toEqual(entries.map((_, i) => i));
+    expect(entries.every((entry) => entry.content.length <= INDEX_TEXT_CHUNK_CHARS)).toBe(true);
+    // Each chunk ends at a word boundary, and together they are the reply.
+    expect(entries.slice(0, -1).every((entry) => entry.content.endsWith(" "))).toBe(true);
+    expect(entries.map((entry) => entry.content).join("")).toBe(text);
+  });
+
+  test("a single huge part stays one entry: its run has one part index", () => {
+    const text = "word ".repeat(3 * INDEX_TEXT_CHUNK_CHARS);
+    const entries = projectMessageParts(
+      createMuxMessage("a", "assistant", "", { historySequence: 1 }, [
+        { type: "text", text: "intro " },
+        { type: "text", text },
+      ])
+    );
+    // Two indexes for four chunks: the second index holds the remainder.
+    expect(entries.map((entry) => entry.part)).toEqual([0, 1]);
+    expect(entries[0].content.length).toBeLessThanOrEqual(INDEX_TEXT_CHUNK_CHARS);
+    expect(entries.map((entry) => entry.content).join("")).toBe(`intro ${text}`);
   });
 
   test("redacts a secret that a stream split across two deltas", () => {

@@ -266,6 +266,36 @@ describe("session_history scope project", () => {
     expect(after.parts?.map((part) => part.text)).toEqual(["after the big part"]);
   });
 
+  test("a long streamed reply reads completely through read pages", async () => {
+    // 40 deltas, about 40,000 characters: more than one read's result budget.
+    const deltas = Array.from({ length: 40 }, (_, i) => ({
+      type: "text" as const,
+      text: `${Array.from({ length: 100 }, (_, j) => `delta${i}word${j}`).join(" ")} `,
+    }));
+    await append("past", createMuxMessage("p3", "assistant", "", {}, deltas));
+    let texts: string[] = [];
+    let page = await call({
+      action: "read",
+      scope: "project",
+      workspace_id: "past",
+      from_item: "2",
+      to_item: "2",
+    });
+    for (let pages = 1; ; pages++) {
+      expect(page.truncated).toBeUndefined();
+      texts = [...texts, ...(page.parts ?? []).map((part) => part.text)];
+      if (page.next_cursor == null) break;
+      expect(pages).toBeLessThan(20);
+      page = await call({
+        action: "read",
+        scope: "project",
+        workspace_id: "past",
+        cursor: page.next_cursor,
+      });
+    }
+    expect(texts.join("")).toBe(deltas.map((delta) => delta.text).join(""));
+  });
+
   test("search falls back to any term when no part holds them all", async () => {
     const all = await call({ action: "search", scope: "project", query: "judgeHolder boot" });
     expect([all.match, all.hits?.length]).toEqual(["all", 1]);
