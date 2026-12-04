@@ -381,6 +381,60 @@ describe("AgentSession.sendMessage (editMessageId)", () => {
     }
   });
 
+  it("drops the rows an edit removed only when the edited message arrives", async () => {
+    // Sequences are never reused, so the edited message lands above the removed rows and the
+    // renderer cannot drop them by seeing a new row at their sequence. The delete waits for
+    // the edited row: emitted at the truncation, it left the renderer without the old tail and
+    // without the edit's pending stream start while the turn was still being accepted.
+    const workspaceId = "ws-edit-delete-event";
+    const { session, historyService } = await createSessionHarness(workspaceId);
+    for (const [id, role] of [
+      ["user-0", "user"],
+      ["assistant-1", "assistant"],
+      ["user-2", "user"],
+      ["assistant-3", "assistant"],
+    ] as const) {
+      await historyService.appendToHistory(workspaceId, createMuxMessage(id, role, id));
+    }
+    const events: Array<{ type: string; historySequences?: number[]; sequence?: number }> = [];
+    session.onChatEvent(({ message }) => {
+      if (message.type === "delete") {
+        events.push({ type: "delete", historySequences: message.historySequences });
+      } else if (message.type === "message" && message.role === "user") {
+        events.push({ type: "user", sequence: message.metadata?.historySequence });
+      }
+    });
+    // Hold the edited row's acceptance, which runs after the truncation.
+    const accept = historyService.acceptCompactionReplacement.bind(historyService);
+    const accepting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    spyOn(historyService, "acceptCompactionReplacement").mockImplementation(async (...args) => {
+      accepting.resolve();
+      await release.promise;
+      return accept(...args);
+    });
+
+    const sent = session.sendMessage("edited", {
+      model: TEST_MODEL,
+      agentId: "exec",
+      editMessageId: "user-2",
+    });
+    await accepting.promise;
+    const truncated = await historyService.getHistoryFromLatestBoundary(workspaceId);
+    expect(truncated.success && truncated.data.map((message) => message.id)).toEqual([
+      "user-0",
+      "assistant-1",
+    ]);
+    expect(events).toEqual([]);
+    release.resolve();
+
+    expect((await sent).success).toBe(true);
+    expect(events).toEqual([
+      { type: "delete", historySequences: [2, 3] },
+      { type: "user", sequence: 4 },
+    ]);
+  });
+
   it("clears image parts when editing with explicit empty fileParts", async () => {
     const workspaceId = "ws-test";
     const { session, historyService } = await createSessionHarness(workspaceId);

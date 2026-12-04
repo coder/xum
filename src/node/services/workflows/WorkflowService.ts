@@ -359,7 +359,7 @@ export class WorkflowService {
     try {
       await this.onRunStatusChanged({ workspaceId: run.workspaceId, runId: run.id, status });
     } catch (error) {
-      console.error("Workflow run activity notification failed:", error);
+      log.error("Workflow run activity notification failed:", error);
     }
   }
 
@@ -370,7 +370,7 @@ export class WorkflowService {
     try {
       await this.notifyRunStatusChanged(await this.runStore.getRunStatusSnapshot(runId));
     } catch (error) {
-      console.error("Failed to load workflow run for activity notification:", error);
+      log.error("Failed to load workflow run for activity notification:", error);
     }
   }
 
@@ -933,7 +933,7 @@ export class WorkflowService {
         this.scheduleCrashResumeRetry(input, Math.max(1, nextRetryDelayMs));
         return true;
       }
-      console.error(input.failureMessage, error);
+      log.error(input.failureMessage, error);
       return false;
     }
   }
@@ -1045,7 +1045,7 @@ export class WorkflowService {
     const timer = setTimeout(() => {
       pendingCrashResumeTimers.delete(input.runId);
       void this.resumeCrashRecoveredRun(input).catch((error: unknown) => {
-        console.error(input.failureMessage, error);
+        log.error(input.failureMessage, error);
       });
     }, delayMs);
     unrefTimer(timer);
@@ -1259,7 +1259,7 @@ export class WorkflowService {
           return;
         }
         if (!(await this.isInterruptedBackgroundRun(runId))) {
-          console.error(failureMessage, error);
+          log.error(failureMessage, error);
         }
         await this.notifyLatestRunStatus(runId);
         await this.notifyBackgroundRunTerminal(runId, null);
@@ -1294,7 +1294,7 @@ export class WorkflowService {
     try {
       run = await this.runStore.getRun(runId);
     } catch (error) {
-      console.error("Failed to load terminal workflow run for notification:", error);
+      log.error("Failed to load terminal workflow run for notification:", error);
       return;
     }
 
@@ -1308,7 +1308,7 @@ export class WorkflowService {
     try {
       await this.onBackgroundRunTerminal({ runId, status: run.status, result, run });
     } catch (error) {
-      console.error("Workflow background terminal notification failed:", error);
+      log.error("Workflow background terminal notification failed:", error);
     }
   }
 

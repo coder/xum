@@ -9,6 +9,13 @@ import {
 } from "../utils/concurrency/processLiveness";
 import { probeXumBackend } from "./xumBackendProbe";
 
+// Liveness is decided by process identity (judgeHolder in processLiveness.ts), except that a lock
+// with this process's own pid is live only if this process wrote it. The /version probe
+// (xumBackendProbe.ts) covers only what identity cannot decide (macOS, Windows, locks from older
+// builds, incomplete or unreadable identity). Do not add more liveness heuristics here or in the
+// probe (timeouts, extra probes, process-state guesses). A lock reader never deletes a lock:
+// acquire() replaces a stale one, and its owner's release() removes it.
+
 export const ServerLockDataSchema = z.object({
   pid: z.number(),
   /** Base URL for HTTP API (e.g., "http://localhost:3000" or "https://my.box.com/mux") */

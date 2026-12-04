@@ -2,16 +2,24 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing code shown by Xum on your computer.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Scan a pairing code from a screenshot.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Confirm it is you before an access token goes into a QR code.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- Xum servers are usually plain HTTP on a LAN or tailnet address. -->
+		<!-- Xum servers are usually plain HTTP on a LAN or tailnet address. The app asks for
+		     consent per address before it sends a sign-in over plain HTTP (ServerAddress).
+		     Do not add NSAllowsLocalNetworking: with it iOS ignores NSAllowsArbitraryLoads, and it
+		     covers only LAN IPs, .local and unqualified names, so ATS blocks Tailscale 100.64.0.0/10
+		     IPs and public names. NSExceptionDomains cannot replace this: a ts.net entry covers
+		     MagicDNS, but an IP entry covers that one address only (no ranges), so no list covers
+		     every tailnet IP or a server's own domain. TransportSecurityTests checks this. -->
 		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSBonjourServices</key>

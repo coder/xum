@@ -1,0 +1,172 @@
+import SwiftUI
+
+/// The composer's model popover (docs/02 §5.2), after the Coder app's picker: search, the server's
+/// models in its order with a checkmark on the current one, and Thinking pinned below. A pick keeps
+/// it open so Thinking can follow the new model.
+struct ModelPicker: View {
+    @Binding var modelId: String
+    @Binding var thinking: ThinkingLevel
+    let catalog: [String]
+    /// Models hidden in Settings > Models: listed only after "Show all models", as on the web.
+    var hidden: [String] = []
+    let defaultModel: String
+
+    @State private var query = ""
+    @State private var showAll = false
+
+    private var shownCatalog: [String] { showAll ? catalog + hidden : catalog }
+    private var rows: [String] { ModelCatalog.filtered(shownCatalog, query: query) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            searchField
+                .padding(.init(top: 12, leading: 12, bottom: 8, trailing: 12))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    list
+                }
+                .scrollDismissesKeyboard(.immediately)
+                .onAppear { proxy.scrollTo(modelId, anchor: .center) }
+            }
+            .overlay {
+                if rows.isEmpty {
+                    Text("No matching models").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                }
+            }
+            ThinkingControl(modelId: modelId, thinking: $thinking)
+        }
+        .frame(width: 340, height: 480)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(XumColor.contentSecondary)
+            TextField("Search \(shownCatalog.count) models", text: $query)
+                .textStyle(.body)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(XumColor.contentSecondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .background(XumColor.overlay(0.08), in: Capsule())
+    }
+
+    private var list: some View {
+        let shared = ModelCatalog.sharedNames(rows)
+        return LazyVStack(spacing: 0) {
+            ForEach(rows, id: \.self) { id in
+                row(id, showProvider: shared.contains(ModelName.modelPart(id)))
+                    .id(id)
+                Divider().padding(.leading, 16)
+            }
+            if !hidden.isEmpty {
+                Button {
+                    showAll.toggle()
+                    query = ""
+                } label: {
+                    Text(showAll ? "Show fewer models" : "Show all models…")
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func row(_ id: String, showProvider: Bool) -> some View {
+        let selected = id == modelId
+        return Button {
+            modelId = id
+            thinking = ThinkingPolicy.clamp(thinking, for: id)
+        } label: {
+            HStack(spacing: 10) {
+                Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                if showProvider {
+                    Text(ModelCatalog.providerName(ModelName.provider(id)))
+                        .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if id == defaultModel {
+                    Text("Default")
+                        .textStyle(.meta)
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(XumColor.surfaceQuaternary, in: Capsule())
+                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // The web dims a hidden model shown through "Show all models".
+        .opacity(hidden.contains(id) ? 0.5 : 1)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Thinking pinned under the model list: only the levels the model allows, a segmented control
+/// for up to four and a stepped slider past that, and one line on what the level does.
+struct ThinkingControl: View {
+    let modelId: String
+    @Binding var thinking: ThinkingLevel
+
+    private var allowed: [ThinkingLevel] { ThinkingPolicy.allowedLevels(for: modelId) }
+    private var level: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Thinking").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                Spacer()
+                Text("For \(ModelName.display(modelId))").textStyle(.label).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+            }
+            if allowed.count > 4 {
+                HStack(spacing: 14) {
+                    Slider(value: Binding(
+                        get: { Double(allowed.firstIndex(of: level) ?? 0) },
+                        set: { value in
+                            let next = allowed[min(max(Int(value.rounded()), 0), allowed.count - 1)]
+                            if next != level { thinking = next }
+                        }
+                    ), in: 0...Double(allowed.count - 1), step: 1)
+                    .tint(XumColor.contentPrimary)
+                    .accessibilityLabel("Thinking")
+                    .accessibilityValue(level.label)
+                    Text(level.label).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                        .frame(minWidth: 64, alignment: .trailing)
+                }
+            } else if allowed.count > 1 {
+                Picker("Thinking", selection: Binding(get: { level }, set: { thinking = $0 })) {
+                    ForEach(allowed, id: \.self) { Text($0.shortLabel).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            Text(allowed.count > 1 ? level.explanation : "\(ModelName.display(modelId)) always thinks at \(level.shortLabel).")
+                .textStyle(.caption)
+                .foregroundStyle(XumColor.contentSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .top) { Divider() }
+    }
+}

@@ -27,6 +27,10 @@ struct Workspace: Identifiable, Hashable, Sendable {
     /// Ephemeral side chat of another workspace: private to its owning flow, never listed.
     var isSideChat = false
     var createdAt: Date?
+    /// The web's pin ordering key (`pinnedAt`, ISO 8601); see `isPinned`.
+    var pinnedAt: String?
+    var archivedAt: String?
+    var unarchivedAt: String?
     var raw: JSONValue
 
     /// What rows and chat titles show: the branch-like name (`feature/docs`) for checkouts, the
@@ -49,7 +53,28 @@ struct Workspace: Identifiable, Hashable, Sendable {
         parentWorkspaceId = json["parentWorkspaceId"]?.string ?? json["sideChatParentWorkspaceId"]?.string
         isSideChat = json["sideChatParentWorkspaceId"]?.string != nil
         createdAt = json["createdAt"]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }
+        pinnedAt = json["pinnedAt"]?.string
+        archivedAt = json["archivedAt"]?.string
+        unarchivedAt = json["unarchivedAt"]?.string
         raw = json
+    }
+
+    /// src/common/utils/archive.ts isWorkspaceArchived: archived unless unarchived later.
+    var isArchived: Bool {
+        guard let a = archivedAt else { return false }
+        guard let u = unarchivedAt else { return true }
+        return Workspace.ms(a) > Workspace.ms(u)
+    }
+
+    /// src/common/utils/pin.ts isWorkspacePinnable: live root chats only.
+    var isPinnable: Bool { parentWorkspaceId == nil && !isArchived }
+    var isPinned: Bool { !(pinnedAt ?? "").isEmpty && isPinnable }
+
+    /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
+    static func ms(_ iso: String?) -> Double {
+        guard let iso else { return 0 }
+        let d = ISO8601DateFormatter.xum.date(from: iso) ?? ISO8601DateFormatter.xumWhole.date(from: iso)
+        return d.map { $0.timeIntervalSince1970 * 1000 } ?? 0
     }
 }
 
@@ -59,6 +84,11 @@ struct StatusLine: Hashable, Sendable {
 }
 
 struct WorkspaceActivity: Hashable, Sendable {
+    /// AgentListItem getVisualState: the row is active (its spinner, the Running tab and filter).
+    static func isRowActive(_ a: WorkspaceActivity?, delegated: DelegatedActivity) -> Bool {
+        a?.streaming == true || a?.activeWorkflowRunIds.isEmpty == false || delegated.activeCount > 0
+    }
+
     var recency: Date?
     var streaming: Bool
     var lastModel: String?
@@ -66,6 +96,12 @@ struct WorkspaceActivity: Hashable, Sendable {
     var displayStatus: StatusLine?
     var todoStatus: StatusLine?
     var hasTodos: Bool
+    /// The streaming turn is a compaction (the web does not notify for those).
+    var isCompaction: Bool
+    /// Pending, running or backgrounded top-level workflow runs of this workspace.
+    var activeWorkflowRunIds: [String] = []
+    /// Background bash processes with an armed wake-on-match monitor.
+    var activeBashMonitorCount = 0
 
     init(json: JSONValue) {
         recency = json["recency"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -79,7 +115,14 @@ struct WorkspaceActivity: Hashable, Sendable {
         displayStatus = status(json["displayStatus"])
         todoStatus = status(json["todoStatus"])
         hasTodos = json["hasTodos"]?.bool ?? false
+        isCompaction = json["isCompaction"]?.bool ?? false
+        activeWorkflowRunIds = json["activeWorkflowRunIds"]?.array?.compactMap(\.string) ?? []
+        activeBashMonitorCount = Int(json["activeBashMonitorCount"]?.double ?? 0)
     }
+
+    /// src/browser/utils/ui/workspaceFiltering.ts isWorkspaceSidebarStateWorking, from what the
+    /// activity stream carries: a stream, a workflow run or an armed bash monitor.
+    var isLiveActive: Bool { streaming || !activeWorkflowRunIds.isEmpty || activeBashMonitorCount > 0 }
 
     var statusLine: StatusLine? { displayStatus ?? todoStatus }
 }
@@ -114,6 +157,11 @@ extension ISO8601DateFormatter {
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
+    nonisolated(unsafe) static let xumWhole: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
 }
 
 enum RelativeTime {
@@ -124,31 +172,145 @@ enum RelativeTime {
         if s < 60 { return "now" }
         if s < 3600 { return "\(Int(s / 60))m" }
         if s < 86400 { return "\(Int(s / 3600))h" }
+        return (s < 6 * 86400 ? weekday : monthDay).string(from: date)
+    }
+
+    // Every Workspaces row formats its time on each render; a new DateFormatter per call was
+    // most of the list's own main-thread time at launch.
+    private static let weekday = formatter("EEE")
+    private static let monthDay = formatter("MMM d")
+
+    private static func formatter(_ format: String) -> DateFormatter {
         let f = DateFormatter()
-        f.dateFormat = s < 6 * 86400 ? "EEE" : "MMM d"
-        return f.string(from: date)
+        f.dateFormat = format
+        return f
     }
 }
 
-/// Model ids come as `provider:model`. Short display names for the composer chip.
-enum ModelName {
+/// Model ids come as `provider:model`. Short display names for the composer chip,
+/// ported from the web: `formatModelStringForDisplay` and
+/// `formatCompactModelStringForDisplay` (src/common/utils/ai/models.ts) wrap
+/// `formatModelDisplayName` / `formatCompactModelDisplayName`
+/// (src/common/utils/ai/modelDisplay.ts).
+nonisolated enum ModelName {
     static func display(_ id: String?) -> String {
         guard let id, !id.isEmpty else { return "Model" }
-        let model = id.split(separator: ":", maxSplits: 1).last.map(String.init) ?? id
-        let known: [String: String] = [
-            "claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5",
-            "claude-fable-5-2": "Fable 5.2", "gpt-6.2-sol": "GPT-6.2 Sol",
-            "gemini-3.1-pro-preview": "Gemini 3.1 Pro",
-        ]
-        if let k = known[model] { return k }
-        // Local quantized builds (`GLM-5.3-Flash-oQ4e-mtp`): keep the family and size.
-        if let r = model.range(of: #"-(o?Q\d.*|mtp|gguf|mlx.*)$"#, options: [.regularExpression, .caseInsensitive]) {
-            return display(String(model[..<r.lowerBound]))
-        }
-        var s = model.replacingOccurrences(of: "claude-", with: "")
-        if let slash = s.lastIndex(of: "/") { s = String(s[s.index(after: slash)...]) }
-        return s.split(separator: "-").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+        return formatName(modelPart(id))
     }
+
+    /// The composer chip's compact form: keep the distinguishing GPT tier when the
+    /// shared family prefix would truncate it, otherwise the full display name.
+    static func compact(_ id: String?) -> String {
+        guard let id, !id.isEmpty else { return "Model" }
+        let model = modelPart(id)
+        let lower = model.lowercased()
+        let tierPattern = #"^gpt-\d+(?:\.\d+)?-(sol|terra|luna|astra)(?:-\d{8}|-\d{4}-\d{2}-\d{2})?$"#
+        if let m = match(tierPattern, in: lower), let r = Range(m.range(at: 1), in: lower) {
+            return capitalize(String(lower[r]))
+        }
+        return formatName(model)
+    }
+
+    /// The model name after the provider prefix ("anthropic:claude-opus-5-5" ->
+    /// "claude-opus-5-5"); the first colon ends the provider ("ollama:gpt-oss:20b"
+    /// keeps "gpt-oss:20b").
+    static func modelPart(_ id: String) -> String {
+        guard let idx = id.firstIndex(of: ":") else { return id }
+        return String(id[id.index(after: idx)...])
+    }
+
+    /// src/common/utils/ai/modelDisplay.ts formatModelDisplayName, for a bare
+    /// model name (no provider prefix).
+    static func formatName(_ modelName: String) -> String {
+        if let bedrock = parseBedrockModelName(modelName) {
+            return formatName(bedrock)
+        }
+        if let bare = withoutGatewayPrefix(modelName) {
+            return formatName(bare)
+        }
+        let lower = modelName.lowercased()
+
+        if lower.hasPrefix("claude-") {
+            let stripped = lower.dropFirst("claude-".count)
+                .replacingOccurrences(of: #"-\d{8}$"#, with: "", options: .regularExpression)
+            let parts = splitParts(stripped)
+            let tiers = ["sonnet", "opus", "haiku", "fable", "mythos"]
+            // claude-{tier}-{major}-{minor}, e.g. "claude-sonnet-4-5" -> "Sonnet 4.5"
+            if parts.count >= 3, let tier = parts.first, tiers.contains(tier) {
+                return "\(capitalize(tier)) \(parts[1...].joined(separator: "."))"
+            }
+            // claude-{major}[-{minor}]-{tier}, e.g. "claude-3-5-sonnet" -> "Sonnet 3.5"
+            if parts.count >= 2, let idx = parts.firstIndex(where: { tiers.contains($0) }), idx > 0 {
+                return "\(capitalize(parts[idx])) \(parts[..<idx].joined(separator: "."))"
+            }
+            if parts.count == 2, let tier = parts.first, tiers.contains(tier) {
+                return "\(capitalize(tier)) \(parts[1])"
+            }
+        }
+
+        if lower.hasPrefix("glm-") {
+            let parts = splitParts(String(lower.dropFirst("glm-".count))).map(capitalize)
+            return "GLM \(parts.joined(separator: " "))"
+        }
+
+        if lower.hasPrefix("gpt-") {
+            let parts = splitParts(lower)
+            if parts.count >= 2 {
+                if let codexIdx = parts.firstIndex(of: "codex") {
+                    let before = codexIdx > 0 ? parts[codexIdx - 1] : nil
+                    let after = codexIdx + 1 < parts.count ? parts[codexIdx + 1] : nil
+                    let version = [before, after].compactMap { $0 }.first(where: isVersion) ?? parts[1]
+                    if parts.contains("spark") { return "Spark \(version)" }
+                    var qualifierSource = Array(parts[(codexIdx + 1)...])
+                    if qualifierSource.first == version { qualifierSource.removeFirst() }
+                    // A trailing date stamp starts at a 4+ digit year segment.
+                    let qualifierParts = qualifierSource.prefix { match(#"^\d{4,}$"#, in: $0) == nil }
+                    let qualifiers = qualifierParts.map(capitalize).joined(separator: " ")
+                    return qualifiers.isEmpty ? "Codex \(version)" : "Codex \(qualifiers) \(version)"
+                }
+                let base = "GPT-\(parts[1])"
+                let rest = parts[2...].map(capitalize).joined(separator: " ")
+                return rest.isEmpty ? base : "\(base) \(rest)"
+            }
+        }
+
+        if lower.hasPrefix("gemini-") {
+            var versionParts: [String] = []
+            var nameParts: [String] = []
+            for part in splitParts(String(lower.dropFirst("gemini-".count))) {
+                if versionParts.count < 2, match(#"^\d+$"#, in: part) != nil {
+                    versionParts.append(part)
+                } else {
+                    nameParts.append(capitalize(part))
+                }
+            }
+            let version = versionParts.joined(separator: ".")
+            let name = nameParts.joined(separator: " ")
+            if !version.isEmpty && !name.isEmpty { return "Gemini \(version) \(name)" }
+            if !version.isEmpty { return "Gemini \(version)" }
+            if !name.isEmpty { return "Gemini \(name)" }
+        }
+
+        if lower.hasPrefix("deepseek-"), !modelName.contains(":") {
+            let formatted = splitParts(String(lower.dropFirst("deepseek-".count))).map { part in
+                match(#"^[a-z]\d+(?:\.\d+)?$"#, in: part) != nil ? part.uppercased() : capitalize(part)
+            }.joined(separator: " ")
+            return formatted.isEmpty ? "DeepSeek" : "DeepSeek \(formatted)"
+        }
+
+        // Ollama-style size tags: "llama3.2:7b" -> "Llama 3.2 (7B)".
+        let colonParts = splitParts(modelName, separator: ":")
+        if colonParts.count > 1, !colonParts[1].isEmpty {
+            let size = colonParts[1].uppercased()
+            if colonParts[0].lowercased().hasPrefix("deepseek-") {
+                return "\(formatName(colonParts[0])) (\(size))"
+            }
+            return "\(digitSplitLabel(colonParts[0]).trimmingCharacters(in: .whitespaces)) (\(size))"
+        }
+
+        return splitParts(modelName).map(capitalize).joined(separator: " ")
+    }
+
     static func provider(_ id: String) -> String { id.split(separator: ":").first.map(String.init) ?? "" }
 
     /// Built-in choices, offered for the providers a server has configured: every model in
@@ -183,7 +345,10 @@ enum ModelName {
 
     /// Input token limit for the context ring, from `max_input_tokens` in
     /// src/common/utils/tokens/models-extra.ts; other models fall back to 200K.
-    static func contextWindow(_ id: String?) -> Int {
+    static func contextWindow(_ id: String?) -> Int { knownContextWindow(id) ?? 200_000 }
+
+    /// The window of a built-in model; nil for one the table does not know.
+    static func knownContextWindow(_ id: String?) -> Int? {
         let model = id?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
         // Every built-in (knownModels.test.ts checks these against models-extra.ts).
         let known: [String: Int] = [
@@ -195,7 +360,76 @@ enum ModelName {
             "deepseek-v4-flash": 1_000_000, "kimi-k3": 1_048_576, "muse-wonder-1.0": 1_048_576,
             "glm-5.3-flash": 1_048_576,
         ]
-        return known[model] ?? 200_000
+        return known[model]
+    }
+
+    private static func splitParts(_ s: String, separator: Character = "-") -> [String] {
+        s.split(separator: separator, omittingEmptySubsequences: false).map(String.init)
+    }
+
+    private static func match(_ pattern: String, in s: String) -> NSTextCheckingResult? {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
+    }
+
+    private static func isVersion(_ s: String) -> Bool { match(#"^\d+(?:\.\d+)?$"#, in: s) != nil }
+
+    private static func capitalize(_ s: String) -> String {
+        guard let first = s.first else { return s }
+        return String(first).uppercased() + s.dropFirst()
+    }
+
+    /// The model name after a gateway-scoped "vendor/" prefix
+    /// ("meta-llama/llama-3.1-405b" -> "llama-3.1-405b"); Ollama "name:tag" ids
+    /// keep their slash so the size-tag branch formats them whole.
+    private static func withoutGatewayPrefix(_ modelName: String) -> String? {
+        guard let idx = modelName.firstIndex(of: "/") else { return nil }
+        if idx == modelName.index(before: modelName.endIndex) || modelName.contains(":") { return nil }
+        return String(modelName[modelName.index(after: idx)...])
+    }
+
+    /// Bedrock format "[region.]vendor.model-name[-date]-vN:0" -> the core model
+    /// name, nil when the id is not Bedrock shaped.
+    private static func parseBedrockModelName(_ modelId: String) -> String? {
+        guard modelId.contains(".") else { return nil }
+        let dotParts = splitParts(modelId, separator: ".")
+        guard dotParts.count >= 2 else { return nil }
+        let knownVendors = ["anthropic", "amazon", "meta", "cohere", "mistral", "ai21"]
+        let knownRegionPrefixes = ["global", "us", "eu", "ap", "sa"]
+        let first = dotParts[0].lowercased()
+        let second = dotParts[1].lowercased()
+        let isVendor = knownVendors.contains(first)
+        let isRegionPrefix = knownRegionPrefixes.contains { first == $0 || first.hasPrefix("\($0)-") }
+        guard isVendor || (isRegionPrefix && knownVendors.contains(second)) else { return nil }
+        let raw = dotParts[dotParts.count - 1]
+        let withoutVersion = splitParts(raw, separator: ":").first ?? raw
+        return withoutVersion
+            .replacingOccurrences(of: #"-\d{8}-v\d+$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"-v\d+$"#, with: "", options: .regularExpression)
+    }
+
+    /// The web's digit-run split: each digit run becomes its own element so the
+    /// label keeps the version spacing ("llama3.2" -> "Llama 3.2").
+    private static func digitSplitLabel(_ baseName: String) -> String {
+        var parts: [String] = []
+        if let re = try? NSRegularExpression(pattern: #"\d+\.?\d*"#) {
+            let ns = baseName as NSString
+            var last = 0
+            for m in re.matches(in: baseName, range: NSRange(location: 0, length: ns.length)) {
+                if m.range.location > last {
+                    parts.append(ns.substring(with: NSRange(location: last, length: m.range.location - last)))
+                }
+                parts.append(ns.substring(with: m.range))
+                last = m.range.location + m.range.length
+            }
+            if last < ns.length { parts.append(ns.substring(from: last)) }
+        } else {
+            parts = [baseName]
+        }
+        return parts.enumerated().map { idx, part in
+            if idx == 0 { return capitalize(part) }
+            return match(#"^\d+\.?\d*$"#, in: part) != nil ? " \(part)" : part
+        }.joined()
     }
 }
 
@@ -209,6 +443,28 @@ enum ThinkingLevel: String, CaseIterable, Sendable {
         case .high: "HIGH"
         case .xhigh: "XHIGH"
         case .max: "MAX"
+        }
+    }
+    /// One line under the picker's Effort control.
+    var explanation: String {
+        switch self {
+        case .off: "Answers at once. Fastest and cheapest."
+        case .low: "Light reasoning for quick answers."
+        case .medium: "Balanced reasoning for most work."
+        case .high: "Deeper reasoning. Slower, costs more."
+        case .xhigh: "Very deep reasoning for hard problems."
+        case .max: "All the reasoning it allows. Slowest."
+        }
+    }
+    /// The composer chip and the model sheet's segments (docs/02 §5.2).
+    var shortLabel: String {
+        switch self {
+        case .off: "Off"
+        case .low: "Low"
+        case .medium: "Med"
+        case .high: "High"
+        case .xhigh: "XHigh"
+        case .max: "Max"
         }
     }
     var label: String {

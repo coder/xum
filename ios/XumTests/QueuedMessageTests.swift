@@ -1,0 +1,85 @@
+import Foundation
+import Testing
+@testable import Xum
+
+@MainActor
+struct QueuedMessageTests {
+    private func store(_ server: FakeServer) -> ChatStore {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.draft.retryDelay = { _ in .milliseconds(1) }
+        return s
+    }
+
+    private func settle() async {
+        for _ in 0..<40 { await Task.yield() }
+    }
+
+    private func queuedEvent(_ texts: [String], sendIds: [String] = []) -> JSONValue {
+        [
+            "type": "queued-message-changed", "workspaceId": "ws", "hasQueuedMessages": .bool(!texts.isEmpty),
+            "queuedMessages": .array(texts.map { .string($0) }), "displayText": .string(texts.joined(separator: "\n\n")),
+            "sendIds": .array(sendIds.map { .string($0) }), "fileParts": [],
+        ]
+    }
+
+    /// Remove drops a message this composer sent: its text does not come back when the backend
+    /// lets go of the send.
+    @Test func removeDropsAQueuedSendOfThisDraft() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        var failures: [String] = []
+        s.draft.onNotAccepted = { reason, _ in failures.append(reason) }
+        try await s.draft.send(text: "queued one", options: [:])
+        await settle()
+        let id = try #require(server.pendingSends.first?["sendId"]?.string)
+        s.apply(queuedEvent(["queued one"], sendIds: [id]))
+        await settle()
+        // The clear leaves the send held nowhere: the lookup refuses it.
+        server.statuses[id] = "not-accepted"
+        await s.removeQueued()
+        s.apply(queuedEvent([]))
+        server.finishSend()
+        await settle()
+        try await Task.sleep(for: .milliseconds(20))
+        await settle()
+        #expect(s.draft.text == "")
+        #expect(failures.isEmpty)
+    }
+
+    /// Edit races the dispatch: the message the agent already got does not come back too.
+    @Test func editOfAMessageThatWasJustSentRestoresNothing() async {
+        let server = FakeServer()
+        let s = store(server)
+        s.draft.setText("typing")
+        s.apply(queuedEvent(["later"], sendIds: ["s2"]))
+        server.statuses["s2"] = "accepted"
+        await s.editQueued()
+        #expect(s.draft.text == "typing")
+        #expect(s.queuedActionError == nil)
+    }
+
+    /// The clear went through but its reply was lost: the message still comes back.
+    @Test func editWithALostClearReplyStillRestoresTheMessage() async {
+        let server = FakeServer()
+        let s = store(server)
+        s.apply(queuedEvent(["later"], sendIds: ["s2"]))
+        server.failures["workspace/clearQueue"] = APIError.transport("The request timed out.")
+        server.statuses["s2"] = "not-accepted"
+        await s.editQueued()
+        #expect(s.draft.text == "later")
+        #expect(s.queuedActionError == nil)
+    }
+
+    /// A lost reply while the message is still queued keeps it there and says so.
+    @Test func editWithALostReplyOfAClearThatDidNotLandKeepsTheQueue() async {
+        let server = FakeServer()
+        let s = store(server)
+        s.apply(queuedEvent(["later"], sendIds: ["s2"]))
+        server.failures["workspace/clearQueue"] = APIError.transport("The request timed out.")
+        server.statuses["s2"] = "pending"
+        await s.editQueued()
+        #expect(s.draft.text == "")
+        #expect(s.queuedActionError != nil)
+    }
+}

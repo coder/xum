@@ -1,0 +1,123 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// Server a's draft and fork procedures; any other request is refused.
+private final class Backend: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = "old"
+    private var revision = 1
+    private var down = false
+    private var forks = 0
+
+    var text: String { lock.withLock { stored } }
+    var forkRequests: Int { lock.withLock { forks } }
+    func setDown(_ value: Bool) { lock.withLock { down = value } }
+
+    private func view() -> String {
+        let t = String(decoding: (try? JSONEncoder().encode(stored)) ?? Data(), as: UTF8.self)
+        return #"{"revision":\#(revision),"text":\#(t),"attachments":[],"pendingSends":[]}"#
+    }
+
+    func answer(_ req: URLRequest) async -> (Int, String) {
+        let url = req.url?.absoluteString ?? ""
+        if url == "http://a.test/api/workspace/fork" {
+            lock.withLock { forks += 1 }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return (200, #"{"success":true,"metadata":{"id":"fork1","name":"fork1","projectPath":"/p/app","projectName":"app"}}"#)
+        }
+        return lock.withLock {
+            switch url {
+            case "http://a.test/api/drafts/get":
+                return (200, view())
+            case "http://a.test/api/drafts/update":
+                if down { return (503, "{}") }
+                let body = req.httpBody.flatMap { JSONValue.parse($0) }
+                if let t = body?["text"]?.string { stored = t }
+                revision += 1
+                return (200, view())
+            default:
+                return (404, "{}")
+            }
+        }
+    }
+}
+
+@MainActor
+struct AppModelChatLifetimeTests {
+    private static let two = #"[{"id":"a","name":"A","baseURL":"http://a.test/","tokenLast4":"oken","addedAt":786000000},{"id":"b","name":"B","baseURL":"http://b.test/","tokenLast4":"oken","addedAt":786000001}]"#
+
+    private func model(_ backend: Backend) -> AppModel {
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        try? Data(Self.two.utf8).write(to: file)
+        let secrets = MemorySecrets()
+        secrets.items["a"] = "token"
+        secrets.items["b"] = "token"
+        let net = HTTPTransport { req in
+            let (code, body) = await backend.answer(req)
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
+                                transport: net, routeClients: true)
+        store.currentID = "a"
+        return AppModel(servers: store)
+    }
+
+    private func wait(_ until: () -> Bool) async {
+        let end = Date().addingTimeInterval(5)
+        while !until(), Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    private func openLoaded(_ m: AppModel, _ id: String) async throws -> ChatStore {
+        let s = try #require(m.chatStore(id))
+        await wait { s.draft.loaded }
+        #expect(s.draft.loaded)
+        return s
+    }
+
+    /// The old address is down during a reconnect, so only the next store can save the edit; the web
+    /// keeps an unsaved edit (an emptied composer too) and writes it over the stored draft.
+    @Test(arguments: ["old and new", ""])
+    func anEditTheServerLacksSurvivesAReconnect(typed: String) async throws {
+        let backend = Backend()
+        let m = model(backend)
+        let first = try await openLoaded(m, "w1")
+        backend.setDown(true)
+        first.draft.setText(typed)
+        await first.draft.flush()
+        m.connectCurrent()
+        backend.setDown(false)
+        let next = try await openLoaded(m, "w1")
+        #expect(next.draft.text == typed)
+        await next.draft.flush()
+        #expect(backend.text == typed)
+    }
+
+    @Test func anEditTheServerLacksSurvivesAnEviction() async throws {
+        let backend = Backend()
+        let m = model(backend)
+        let first = try await openLoaded(m, "w1")
+        backend.setDown(true)
+        first.draft.setText("typed")
+        await first.draft.flush()
+        for id in ["w2", "w3", "w4"] { _ = m.chatStore(id) }
+        backend.setDown(false)
+        let next = try await openLoaded(m, "w1")
+        #expect(next !== first)
+        #expect(next.draft.text == "typed")
+    }
+
+    @Test func aForkOpensOnlyOnTheServerItWasMadeOn() async throws {
+        let backend = Backend()
+        let m = model(backend)
+        try await m.forkAndOpen("w1")
+        #expect(m.path == ["fork1"])
+
+        m.path = []
+        let forking = Task { try await m.forkAndOpen("w1") }
+        await wait { backend.forkRequests == 2 }
+        m.switchServer("b")
+        try await forking.value
+        #expect(m.path.isEmpty)
+    }
+}

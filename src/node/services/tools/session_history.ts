@@ -1,11 +1,8 @@
 import { tool } from "ai";
-import { pluginHookContextTexts } from "@/common/utils/messages/pluginHookContext";
 import type { z } from "zod";
 import assert from "@/common/utils/assert";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import type { MuxMessage } from "@/common/types/message";
-import { isMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
-import { isDisplayOnlyFilePart } from "@/common/utils/attachments/displayOnlyFileParts";
 import { HISTORY_PROVENANCE_MAX_RECEIPT_BYTES } from "@/node/services/historyAppendProvenance";
 import {
   SESSION_HISTORY_TOOL_MAX_SCAN_BYTES,
@@ -22,80 +19,15 @@ import {
   SESSION_HISTORY_DEFAULT_READ_CHARS,
   SESSION_HISTORY_MAX_RESULT_BYTES,
 } from "@/common/constants/contextBudget";
-import {
-  getHistoryItemId,
-  isHiddenFromSessionHistory,
-} from "@/common/utils/messages/contextWindows";
+import { getHistoryItemId } from "@/common/utils/messages/contextWindows";
+import { projectHistory } from "@/node/services/historyIndex/projection";
+import { projectOnlyArgsError, runProjectHistory } from "./session_history_project";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import type { HistoryScanState } from "@/node/services/historyCursor";
 
 export type SessionHistoryArgs = z.infer<typeof TOOL_DEFINITIONS.session_history.schema>;
 export type SessionHistoryResult = z.infer<typeof TOOL_DEFINITIONS.session_history.resultSchema>;
-
-/** Traverse serialized tool payloads too: PTC records can contain nested history
- * calls or media. Do not recursively amplify a previous history-tool response.
- *
- * Tool names are collected from the same traversal so a tool_name filter can
- * only match canonical tool records (top-level parts and nestedCalls entries)
- * that survive sanitization; a `toolName` key inside ordinary input/output
- * JSON or an omitted history response never supplies a match.
- */
-function projectHistory(message: MuxMessage): { text: string; toolNames: Set<string> } {
-  const toolNames = new Set<string>();
-  if (isHiddenFromSessionHistory(message)) return { text: "", toolNames };
-  const sanitize = (
-    value: unknown,
-    depth: number,
-    kind: "json" | "tool" | "calls" | "output"
-  ): unknown => {
-    if (depth > 30) return "[nested data omitted]";
-    if (Array.isArray(value))
-      return value.map((item) => sanitize(item, depth + 1, kind === "calls" ? "tool" : kind));
-    if (!value || typeof value !== "object") return value;
-    const object = value as Record<string, unknown>;
-    if (object.toolName === "session_history") return "[session_history result omitted]";
-    if (object.type === "reasoning") return "[reasoning omitted]";
-    if (kind === "tool" && typeof object.toolName === "string") toolNames.add(object.toolName);
-    // Only canonical tool-output attachments have recursive media semantics.
-    // SDK-looking JSON and data URLs in ordinary tool arguments/results are text.
-    if (kind === "output" && (isMediaPart(value) || isDisplayOnlyFilePart(value)))
-      return "[media omitted]";
-    return Object.fromEntries(
-      Object.entries(object)
-        .filter(
-          ([key]) =>
-            !["providerMetadata", "providerOptions", "reasoning", "reasoningContent"].includes(key)
-        )
-        .map(([key, item]) => [
-          key,
-          sanitize(
-            item,
-            depth + 1,
-            kind === "tool" && key === "output"
-              ? "output"
-              : kind === "tool" && key === "nestedCalls"
-                ? "calls"
-                : kind === "output"
-                  ? "output"
-                  : "json"
-          ),
-        ])
-    );
-  };
-  const text = message.parts
-    .flatMap((part) => {
-      if (!part || typeof part !== "object") return [];
-      if (part.type === "reasoning") return [];
-      if (part.type === "file") return ["[media omitted]"];
-      if (part.type === "text") return typeof part.text === "string" ? [part.text] : [];
-      return [JSON.stringify(sanitize(part, 0, "tool"))];
-    })
-    .join("\n");
-  // A user row's prompt-hook context reached the model inside that row, so search and read_item
-  // return it too (Codex PRRT_kwDOPxxmWM6reh6Z).
-  return { text: [text, ...pluginHookContextTexts(message)].join("\n"), toolNames };
-}
 
 /**
  * Whether a caller row holds a canonical `task` creation receipt for `taskId`: a top-level
@@ -162,6 +94,28 @@ const FILTERABLE_ACTIONS: ReadonlySet<SessionHistoryArgs["action"]> = new Set([
   "search",
 ]);
 
+function missingArgError(args: SessionHistoryArgs): string | null {
+  if (args.action === "search" && !args.query) return "query_required";
+  if (args.action === "read_item" && !args.item_id) return "item_id_required";
+  return null;
+}
+
+// Reject rather than silently ignore filters on actions that cannot honor them.
+// read_item resolves one exact row, so ordering does not apply to it either.
+function hasUnsupportedFilter(args: SessionHistoryArgs): boolean {
+  const filtered = args.role != null || args.tool_name != null || args.max_chars_per_item != null;
+  return (
+    (!FILTERABLE_ACTIONS.has(args.action) && filtered) ||
+    (args.action === "read_item" && args.recent_first != null)
+  );
+}
+
+/** Own-workspace (scope "self") argument errors, found before any history is read. */
+function selfScopeArgsError(args: SessionHistoryArgs): string | null {
+  const filterError = hasUnsupportedFilter(args) ? "filters_unsupported" : null;
+  return missingArgError(args) ?? filterError ?? projectOnlyArgsError(args);
+}
+
 function surrogateSafeOffset(text: string, offset: number): number {
   const previous = text.charCodeAt(offset - 1);
   const current = text.charCodeAt(offset);
@@ -200,18 +154,17 @@ export const createSessionHistoryTool: ToolFactory = (config: ToolConfiguration)
       // provenance reads and handle cleanup run to completion, so it is not a wall-clock bound.
       const deadline = performance.now() + SESSION_HISTORY_TOOL_DEADLINE_MS;
       const args = TOOL_DEFINITIONS.session_history.schema.parse(input);
-      if (args.action === "search" && !args.query)
-        return { success: false, error: "query_required" };
-      if (args.action === "read_item" && !args.item_id)
-        return { success: false, error: "item_id_required" };
-      // Reject rather than silently ignore filters on actions that cannot honor them.
-      // read_item resolves one exact row, so ordering does not apply to it either.
-      if (
-        (!FILTERABLE_ACTIONS.has(args.action) &&
-          (args.role != null || args.tool_name != null || args.max_chars_per_item != null)) ||
-        (args.action === "read_item" && args.recent_first != null)
-      )
-        return { success: false, error: "filters_unsupported" };
+      // scope "project" goes to the project history index; the default ("self") is the
+      // bounded own-workspace scan below, which rejects the project-only actions and filters.
+      // Project history is an Agent Memory feature: Token Budget alone also offers this tool, for
+      // its own sealed windows, but must not reach other workspaces' transcripts.
+      if (args.scope === "project") {
+        if (config.experiments?.memory !== true)
+          return { success: false, error: "project_scope_unavailable" };
+        return runProjectHistory(config, args);
+      }
+      const argsError = selfScopeArgsError(args);
+      if (argsError != null) return { success: false, error: argsError };
       // Descendant history: only this workspace's own descendants, and only when
       // the caller's CURRENT privacy segment created the branch (a manual reset
       // preserves tasks, so ancestry alone would let the post-reset model read

@@ -70,13 +70,9 @@ Preconditions:
 ## Gotchas
 
 - The palette shortcuts do nothing while a modal dialog is open, and the Settings dialog stays in
-  the page for a moment after Escape (`isDialogOpen()` at `src/browser/utils/ui/keybinds.ts:291`,
-  checked by the shortcut handler at `src/browser/App.tsx:1133`). The wait after Escape uses the same
-  selectors. Without it, F4 is lost and the typed text goes to the composer.
-- The palette steps wait for the selected option before Enter. See
-  [command-palette](./command-palette.md) Gotchas.
-- `snapshot -i` lists only the dialog's buttons and switches. Use a full `snapshot` to read the
-  section text.
+  the page for a moment after Escape: App.tsx's global shortcut handler checks `isDialogOpen()`
+  (`src/browser/utils/ui/keybinds.ts`). The wait after Escape uses the same selectors. Without it,
+  F4 is lost and the typed text goes to the composer.
 - Flat mode renames sidebar rows to `Select workspace <title> (<project>)`. Restore it before you
   drive another recipe.
 - Read where a control saves before you name its side effect. `Flat chat list` calls

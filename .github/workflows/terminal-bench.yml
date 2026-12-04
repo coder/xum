@@ -260,7 +260,7 @@ jobs:
       # to BigQuery below.
 
       - name: Upload Terminal-Bench results to BigQuery
-        if: always() && github.repository == 'coder/mux' && startsWith(inputs.dataset, 'terminal-bench@')
+        if: always() && github.repository == 'coder/xum' && startsWith(inputs.dataset, 'terminal-bench@')
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           GCP_PROJECT_ID: mux-benchmarks
@@ -278,7 +278,7 @@ jobs:
           rm -f /tmp/gcp-sa.json
 
       - name: Upload Harbor results to BigQuery
-        if: always() && github.repository == 'coder/mux' && !startsWith(inputs.dataset, 'terminal-bench@')
+        if: always() && github.repository == 'coder/xum' && !startsWith(inputs.dataset, 'terminal-bench@')
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           GCP_PROJECT_ID: mux-benchmarks

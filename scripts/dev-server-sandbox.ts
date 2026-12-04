@@ -5,7 +5,7 @@
  * Why:
  * - `make dev-server` starts the mux backend server which uses a lockfile at:
  *     <xumHome>/server.lock
- *   (default xumHome is ~/.mux-dev in development)
+ *   (default xumHome is ~/.xum-dev in development)
  * - This prevents running multiple dev servers concurrently.
  *
  * This script creates a fresh temporary mux root dir, copies over the user's

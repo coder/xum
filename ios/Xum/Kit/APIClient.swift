@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum APIError: Error, LocalizedError, Equatable {
     case unauthorized
@@ -10,7 +11,7 @@ enum APIError: Error, LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .unauthorized: "Token rejected"
+        case .unauthorized: "Sign-in required"
         case .http(let code, let body): "Server error \(code): \(body.prefix(120))"
         case .transport(let m): m
         case .decoding: "Unexpected response"
@@ -19,15 +20,74 @@ enum APIError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Sends one request. Tests pass a stub; the app uses its URLSessions.
+struct HTTPTransport: Sendable {
+    let send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    static func session(_ s: URLSession) -> HTTPTransport { HTTPTransport { try await s.data(for: $0) } }
+}
+
+/// "iPhone" or "iPad", for copy and for the User-Agent the server labels sessions from.
+enum DeviceNoun {
+    /// Read from the model identifier rather than `UIDevice` (main-actor only), so error text
+    /// built off the main actor can use it too.
+    nonisolated static let current: String = {
+        var info = utsname()
+        uname(&info)
+        let machine = withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine
+        return model.hasPrefix("iPad") ? "iPad" : "iPhone"
+    }()
+}
+
 /// Talks to one Xum server over its OpenAPI REST surface: `POST /api/<ns>/<proc>` with JSON, and
 /// event-iterator procedures as Server-Sent Events. The app sends no `Origin` header, which the
 /// server's origin check allows for native clients.
 struct APIClient: Sendable {
     let baseURL: URL
-    let token: String
+    /// `nil` for a server saved by URL alone: a server without auth accepts that, others answer 401.
+    let credential: ServerCredential?
+    /// Runs on every 401, so the app can offer sign-in wherever the call came from.
+    var onUnauthorized: (@MainActor @Sendable () -> Void)?
+    /// `nil`: the shared URLSessions below.
+    var transport: HTTPTransport?
+    /// Runs when a call or stream loses the server, so the app can check whether it went Offline
+    /// instead of waiting for the next scheduled probe.
+    var onTransportFailure: (@MainActor @Sendable () -> Void)?
+    /// The saved provider options (ModelSettings.sendProviderOptions) for every send and resume,
+    /// as the web's send options carry them; `nil` until the server's config is loaded.
+    var providerOptions: (@MainActor @Sendable () -> JSONValue?)?
+
+    init(baseURL: URL, credential: ServerCredential?, transport: HTTPTransport? = nil, onUnauthorized: (@MainActor @Sendable () -> Void)? = nil) {
+        self.baseURL = baseURL
+        self.credential = credential
+        self.transport = transport
+        self.onUnauthorized = onUnauthorized
+    }
+
+    /// The server names a GitHub session after the User-Agent of its sign-in request, so it must
+    /// hold the device noun and must not hold `Safari/` (src/node/services/serverAuthService.ts).
+    static var userAgent: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        return "Xum-iOS/\(version) (\(DeviceNoun.current))"
+    }
+
+    init(baseURL: URL, token: String) {
+        self.init(baseURL: baseURL, credential: .token(token))
+    }
+
+    /// Auth travels only in the headers the credential sets: a cookie jar would add a stored
+    /// session to requests for a server that was signed out or edited.
+    private static func configuration() -> URLSessionConfiguration {
+        let c = URLSessionConfiguration.default
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.httpCookieAcceptPolicy = .never
+        return c
+    }
 
     private static let session: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = configuration()
         c.timeoutIntervalForRequest = 20
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
@@ -36,9 +96,18 @@ struct APIClient: Sendable {
     /// `sendMessage` and `resumeStream` answer only when the turn ends, with nothing before that.
     /// Their reply is not what decides a send (ComposerDraft asks the backend for the send id), but
     /// a 20-second idle timeout would still cut every longer turn's request.
-    private static let turnProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+    /// OAuth waits likewise answer only once the user finishes signing in in the browser.
+    private static let turnProcedures: Set<String> = [
+        "workspace/sendMessage", "workspace/resumeStream",
+        "mcpOauth/waitForServerFlow", "copilotOauth/waitForDeviceFlow", "codexOauth/waitForDeviceFlow",
+        "coderOauth/waitForDesktopFlow",
+        // Plugin previews, installs and update checks clone git repositories, which can stay
+        // silent longer than the default idle timeout.
+        "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
+        "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
+    ]
     private static let turnSession: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 24 * 3600
         c.waitsForConnectivity = false
@@ -46,9 +115,13 @@ struct APIClient: Sendable {
     }()
 
     private static let streamSession: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 7 * 24 * 3600
+        // Every stream holds its connection open for good. Over HTTP/1.1 the default per-host
+        // limit (6) is reached by the list's two streams plus a few open chats (each also follows
+        // its draft), and the next chat's replay then waits forever for a free connection.
+        c.httpMaximumConnectionsPerHost = 32
         return URLSession(configuration: c)
     }()
 
@@ -56,15 +129,28 @@ struct APIClient: Sendable {
         baseURL.appending(path: "api/" + procedure)
     }
 
-    private func request(_ procedure: String, body: JSONValue?) -> URLRequest {
+    func request(_ procedure: String, body: JSONValue?, stream: Bool = false) -> URLRequest {
         var r = URLRequest(url: url(procedure))
         r.httpMethod = "POST"
-        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        credential?.authorize(&r)
+        if stream { r.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try? JSONEncoder().encode(body)
         }
         return r
+    }
+
+    private static let sendProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+
+    /// A send or resume body with `options.providerOptions`, unless its caller set its own.
+    static func withProviderOptions(_ procedure: String, _ body: JSONValue?, _ providerOptions: JSONValue?) -> JSONValue? {
+        guard sendProcedures.contains(procedure), let providerOptions, var b = body?.object, var options = b["options"]?.object,
+              options["providerOptions"] == nil else { return body }
+        options["providerOptions"] = providerOptions
+        b["options"] = .object(options)
+        return .object(b)
     }
 
     /// Unary call. Pass `nil` for void-input procedures (they reject `{}`).
@@ -74,12 +160,19 @@ struct APIClient: Sendable {
         let response: URLResponse
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
-            (data, response) = try await session.data(for: request(procedure, body: body))
+            let send = transport?.send ?? { try await session.data(for: $0) }
+            let saved = Self.sendProcedures.contains(procedure) ? await providerOptions?() : nil
+            let body = Self.withProviderOptions(procedure, body, saved)
+            (data, response) = try await send(request(procedure, body: body))
         } catch {
+            if !Self.isCancellation(error) { onTransportFailure?() }
             throw APIError.transport(error.localizedDescription)
         }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 { throw APIError.unauthorized }
+        if code == 401 {
+            onUnauthorized?()
+            throw APIError.unauthorized
+        }
         guard (200..<300).contains(code) else { throw APIError.http(code, String(decoding: data, as: UTF8.self)) }
         if data.isEmpty { return .null }
         guard let v = JSONValue.parse(data) else { throw APIError.decoding }
@@ -87,6 +180,39 @@ struct APIClient: Sendable {
         // otherwise present them as success.
         if v["success"]?.bool == false { throw APIError.rejected(Self.resultError(v["error"])) }
         return v
+    }
+
+    /// "Login with Coder" from a browser or phone: a plain GET on the server's own origin, since
+    /// only the HTTP request carries the public host the OAuth redirect must return to
+    /// (ProvidersSection.tsx startCoderServerFlow). Returns `{flowId, authorizeUrl}`.
+    func startCoderServerFlow(deploymentUrl: String, flowId: String) async throws -> (flowId: String, authorizeUrl: String) {
+        var c = URLComponents(url: baseURL.appending(path: "auth/coder/start"), resolvingAgainstBaseURL: false)
+        c?.queryItems = [URLQueryItem(name: "deploymentUrl", value: deploymentUrl), URLQueryItem(name: "flowId", value: flowId)]
+        guard let url = c?.url else { throw APIError.decoding }
+        var r = URLRequest(url: url)
+        r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        credential?.authorize(&r)
+        let data: Data
+        let response: URLResponse
+        do {
+            let send = transport?.send ?? { try await Self.session.data(for: $0) }
+            (data, response) = try await send(r)
+        } catch {
+            throw APIError.transport(error.localizedDescription)
+        }
+        let http = response as? HTTPURLResponse
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? ""
+        guard contentType.contains("application/json"), let json = JSONValue.parse(data) else {
+            let prefix = String(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            throw APIError.rejected("Unexpected response from /auth/coder/start (expected JSON, got \(contentType.isEmpty ? "unknown" : contentType)): \(prefix)")
+        }
+        guard let code = http?.statusCode, (200..<300).contains(code) else {
+            throw APIError.rejected(json["error"]?.string ?? "HTTP \(http?.statusCode ?? 0)")
+        }
+        guard let id = json["flowId"]?.string, let authorize = json["authorizeUrl"]?.string else {
+            throw APIError.rejected("Invalid response from /auth/coder/start")
+        }
+        return (id, authorize)
     }
 
     /// A Result's `error` is a string or a typed object (SendMessageError and friends) whose
@@ -99,37 +225,33 @@ struct APIClient: Sendable {
     }
 
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
-    /// stream or the consuming task is cancelled.
-    func subscribe(_ procedure: String, _ body: JSONValue? = nil) -> AsyncThrowingStream<JSONValue, Error> {
-        let req = { () -> URLRequest in
-            var r = request(procedure, body: body)
-            r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            return r
-        }()
+    /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
+    /// before any event is read.
+    func subscribe(_ procedure: String, _ body: JSONValue? = nil,
+                   opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
+        let req = request(procedure, body: body, stream: true)
+        let session = Self.streamSession
+        let onUnauthorized = onUnauthorized
+        let onTransportFailure = onTransportFailure
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            // Off the main actor: with several chats streaming, reading and decoding every SSE
+            // line there competed with rendering.
+            let task = Task.detached {
                 do {
-                    let (bytes, response) = try await Self.streamSession.bytes(for: req)
+                    let (bytes, response) = try await session.bytes(for: req)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    if code == 401 { throw APIError.unauthorized }
-                    guard (200..<300).contains(code) else { throw APIError.http(code, "") }
-                    var dataLines: [String] = []
-                    for try await line in bytes.lines {
-                        if line.hasPrefix("data:") {
-                            dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
-                            // URLSession's `lines` drops the blank separator line, so dispatch each
-                            // complete JSON payload as soon as it parses.
-                            let joined = dataLines.joined(separator: "\n")
-                            if let v = JSONValue.parse(Data(joined.utf8)) {
-                                continuation.yield(v)
-                                dataLines.removeAll()
-                            }
-                        } else if line.isEmpty, !dataLines.isEmpty {
-                            dataLines.removeAll()
-                        }
+                    if code == 401 {
+                        await onUnauthorized?()
+                        throw APIError.unauthorized
                     }
+                    guard (200..<300).contains(code) else { throw APIError.http(code, "") }
+                    await opened?()
+                    try await Self.readEvents(bytes) { continuation.yield($0) }
+                    // A stream the server closed can mean it went away.
+                    if !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
                 } catch {
+                    if !Task.isCancelled, !(error is APIError), !Self.isCancellation(error) { await onTransportFailure?() }
                     continuation.finish(throwing: error)
                 }
             }
@@ -137,16 +259,27 @@ struct APIClient: Sendable {
         }
     }
 
-    /// `GET /version` with round-trip time, for "Reachable · 38 ms".
-    static func probe(_ baseURL: URL) async throws -> (version: ServerVersion, latencyMs: Int) {
-        var r = URLRequest(url: baseURL.appending(path: "version"))
-        r.timeoutInterval = 6
-        let start = Date()
-        let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: r) } catch { throw APIError.transport(error.localizedDescription) }
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, let v = JSONValue.parse(data) else { throw APIError.decoding }
-        return (ServerVersion(json: v), max(ms, 1))
+    /// Yields each SSE event's JSON payload from a response body.
+    nonisolated static func readEvents<Bytes: AsyncSequence>(_ bytes: Bytes, _ yield: (JSONValue) -> Void) async throws where Bytes.Element == UInt8 {
+        var decoder = SSEDecoder()
+        for try await byte in bytes {
+            if let v = decoder.feed(byte) { yield(v) }
+        }
+    }
+
+    /// Signs this GitHub session out on the server (the session cannot name itself, so find it
+    /// among the sessions the server lists as current for this cookie).
+    func revokeCurrentSession() async throws {
+        guard case .githubSession = credential else { return }
+        let sessions = try await call("serverAuth/listSessions")
+        guard let id = sessions.array?.first(where: { $0["isCurrent"]?.bool == true })?["id"]?.string else { return }
+        try await call("serverAuth/revokeSession", ["sessionId": .string(id)])
+    }
+
+    static let liveTransport = HTTPTransport.session(session)
+
+    nonisolated static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 }
 
@@ -156,6 +289,14 @@ struct ServerVersion: Codable, Hashable, Sendable {
     init(json: JSONValue) {
         gitDescribe = json["git_describe"]?.string ?? "unknown"
         gitCommit = json["git_commit"]?.string ?? ""
+    }
+
+    /// Xum's `/version` answers `{ git_commit, git_describe, buildTime, mode }`; anything without a
+    /// `git_describe` string is some other server.
+    init?(xumJSON json: JSONValue?) {
+        guard let d = json?["git_describe"]?.string, !d.isEmpty else { return nil }
+        gitDescribe = d
+        gitCommit = json?["git_commit"]?.string ?? ""
     }
     /// Short label for UI: `v0.32.3` from `v0.32.3-nightly.42-2-g70ab64f4d`.
     var short: String {

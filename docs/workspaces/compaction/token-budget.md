@@ -50,3 +50,15 @@ The newest manual `/clear --soft` is a privacy floor: the tool cannot retrieve m
 Rollover stops only after a tool step settles, preserving tool call/result pairs. Only one rollover may be pending; it is handled on the next send. Restart leaves the workspace paused rather than resurrecting a queued continuation, and the next message re-evaluates pressure from history.
 
 The boundary, lead-in, and triggering message or continuation are saved as one atomic, all-or-nothing batch. Recovery also tolerates incomplete batches in legacy or externally modified histories. Requests estimated to exceed a fresh window are blocked before contacting the provider; rollover cannot make oversized attachments or instructions fit. Text guards use real encodings, but provider-family, media, and framing estimates can still differ from the provider's accounting: hard guards prevent dispatches that exceed the known usable limit under Xum's counting, not a guarantee of agreement with every provider, and goal and cost controls remain authoritative for spending. Pasted data URLs and ordinary tool JSON count as text, not as image attachments. With Tool Search, deferred schemas count only when advertised; each provider step rechecks activated tools and transformed messages. A failed step preflight pauses without starting another rollover. Before a rollover clears the current context, the complete pinned future request—including system instructions, memory, and advertised tools—must also fit. If admission fails, the current window stays open. An admitted request is prepared once and reused after the boundary is saved.
+
+## Searching other workspaces in the project
+
+With **Agent Memory** on (Token Budget is not required), `session_history` also takes `scope: "project"`. The agent can then list, search and read the transcripts of every workspace in its project, archived and sub-agent workspaces included. It cannot read workspaces of other projects.
+
+- `list_sessions` lists the project's workspaces by last activity, newest first.
+- `search` ranks full-text matches of every word in the query. When no message part holds every word, it returns the parts that hold any of them and says so (`match: "any"`). Passing `match: "any"` asks for any word at once. Punctuation is safe, so `server.lock` works as typed. Use quotes for an exact phrase and a trailing `*` for a prefix. Filters narrow by role, tool, workspace, messages a person typed, and date.
+- `read` returns a workspace's transcript parts in order, from one item ID to another.
+
+Each workspace's privacy floor still applies: nothing before its latest manual reset (`/clear --soft`) is searchable. Secret-like values are redacted before they reach the index, and results carry no instructions.
+
+Xum keeps a derived full-text index of the transcripts at `~/.xum/index/history.sqlite`. Searches bring it up to date first, so results include the latest turns. When a search could not index every workspace in time, it leaves those workspaces out of its results and says how many are still pending. Deleting the file is safe: Xum rebuilds it from the transcripts.

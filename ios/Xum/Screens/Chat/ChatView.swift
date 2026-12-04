@@ -13,6 +13,7 @@ struct ChatView: View {
     /// The user's pick or the agent's saved model. The composer follows the current server's
     /// default until there is one the server offers: its catalog can still be loading.
     @State private var pickedModel: String?
+    @State private var selection = AgentDefaults.Selection()
     private var modelId: String {
         pickedModel.flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
     }
@@ -25,23 +26,45 @@ struct ChatView: View {
     @State private var selectedToolId: String?
     private var selectedTool: ToolCall? {
         guard let id = selectedToolId else { return nil }
-        for m in store?.messages.reversed() ?? [] { if let t = m.tools.first(where: { $0.id == id }) { return t } }
+        for m in store?.structuralMessages.reversed() ?? [] { if let t = m.tools.first(where: { $0.id == id }) { return t } }
         return nil
     }
     private var selectedToolBinding: Binding<ToolCall?> {
         Binding(get: { selectedTool }, set: { selectedToolId = $0?.id })
     }
     @State private var seeded = false
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
-    @State private var followBottom = true
-    @State private var lastAtBottom = true
-    @State private var userScrolling = false
+    @State private var transcript = TranscriptController()
+    @State private var transcriptScrolled = false
+    @State private var topSafeArea: CGFloat = 0
+    @State private var bottomSafeArea: CGFloat = 0
     @State private var showInfo = false
     @State private var info: WorkspaceInfoStore?
     /// The plan file's text for the latest plan (keyed by its tool call ID).
     @State private var planFile: (toolId: String, content: String)?
-    /// Implement was tapped and its send is not yet accepted: a second tap would queue it twice.
-    @State private var implementing = false
+    /// A response fork is in flight: a second tap would make a second workspace.
+    @State private var forking = false
+    /// The typed /clear waiting for its confirmation.
+    @State private var confirmingClear: String?
+    /// The slash pick that set the composer text: its menu stays closed until the text changes.
+    @State private var pickedSlash: String?
+    /// The plan card's Revise: the composer asks for plan changes until the next send.
+    @State private var revisingPlan = false
+    @State private var composerFocus = 0
+    /// Replies shown as their markdown source (the footer's More menu).
+    @State private var sourceShown: Set<String> = []
+    /// The reply whose Start Here waits for its confirmation.
+    @State private var startHereTarget: ChatMessage?
+    @State private var startingHere = false
+    /// The transcript's visible height and whether the keyboard is up (the one-dock rule).
+    @State private var transcriptHeight: CGFloat = 1000
+    @State private var keyboardUp = false
+    /// The window's bottom inset without the keyboard: the home indicator's room.
+    @State private var homeIndicatorInset: CGFloat = 0
+    @State private var windowHeight: CGFloat = 1000
+    /// A send typed while the server is away: it goes once the chat is back.
+    /// "X is not available on <server>. Using <default>." once per missing pick.
+    @State private var modelNotice: String?
+    @State private var noticedMissingModel: String?
 
     private var workspace: Workspace? { model.list?.workspace(workspaceId) }
     private var pendingQuestion: PendingQuestion? { store?.pendingQuestion }
@@ -53,16 +76,28 @@ struct ChatView: View {
                 if let store {
                     chat(store)
                 } else {
-                    Color.xBg
+                    XumColor.surfacePrimary
                 }
             }
-            .background { Color.xBg.ignoresSafeArea() }
+            .background { XumColor.surfacePrimary.ignoresSafeArea() }
+            .background {
+                Color.clear
+                    .ignoresSafeArea(.keyboard)
+                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { homeIndicatorInset = $0 }
+            }
             if sizeClass == .regular, showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
         .toolbar(.hidden, for: .tabBar)
-        .onAppear(perform: attach)
+        .onAppear {
+            attach()
+            store?.start()
+            model.visibleChatId = workspaceId
+            model.list?.markRead(workspaceId)
+        }
+        // useUnreadTracking: the visible chat is read again when the app regains focus.
+        .onChange(of: scenePhase) { if scenePhase == .active { model.list?.markRead(workspaceId) } }
         // Reload on return to the app too: the plan file may have been edited elsewhere.
         .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") { await loadPlanFile() }
         // The server hands back a queued message it did not run (Stop, a refused send): put it
@@ -71,26 +106,39 @@ struct ChatView: View {
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
-        .onChange(of: savedSettings) { if !settingsEdited { seedSettings() } }
+        .onChange(of: savedSettings) {
+            // A sent pick the saved settings now show (or overtook) gives way to them.
+            if retireSentPick() { settingsEdited = false }
+            if !settingsEdited { seedSettings() }
+        }
+        .modifier(ChatObservers(view: self))
         // The project's review base needs its path, which late metadata brings too.
         .onChange(of: workspace?.projectPath) {
             info?.projectPath = workspace?.projectPath
             if let info, info.changesLoaded { Task { await info.loadChanges() } }
         }
         // Opening a chat does not answer it: rescan so a question or plan stays in the Inbox.
-        .onDisappear { if let list = model.list { Task { await list.scan(workspaceId) } } }
+        .onDisappear {
+            // Only the shown chat keeps its onChat and drafts streams, as the web subscribes only
+            // the active workspace (WorkspaceStore.ts onChatControllers); the transcript stays
+            // on screen through the replay when it is opened again.
+            store?.stop()
+            if model.visibleChatId == workspaceId { model.visibleChatId = nil }
+            if let list = model.list {
+                list.markRead(workspaceId)
+                Task { await list.scan(workspaceId) }
+            }
+        }
         // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
         // beside the chat instead of a modal sheet; tapping another row swaps its content.
         .sheet(item: sizeClass == .regular ? .constant(nil) : selectedToolBinding) { tool in
-            ToolDetailSheet(tool: tool) { prefill in
-                store?.draft.setText(prefill)
-            }
+            ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
         }
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
             if let info {
-                WorkspaceInfoView(store: info, chat: store) { showInfo = false }
+                WorkspaceInfoView(store: info, chat: store, onClose: { showInfo = false }, onCompact: compactFromInfo)
                     .presentationDetents([.medium, .large])
-                    .presentationBackground(Color.xBg2)
+                    .presentationBackground(XumColor.surfacePrimary)
             }
         }
         .task(id: pendingQuestion?.toolCallId) {
@@ -105,12 +153,14 @@ struct ChatView: View {
             // A pending question takes the panel (read the plan while answering); a tapped tool
             // row replaces it until the panel is closed.
             if showInfo, let info {
-                WorkspaceInfoView(store: info, chat: store) { withAnimation { showInfo = false } }
+                WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo)
             } else if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: { store?.draft.setText($0) }, onClose: { selectedToolId = nil })
+                ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
+                                onNavigate: { selectedToolId = $0.id })
                     .id(tool.id)
             } else if let question = pendingQuestion, let store {
-                QuestionCard(question: question, panel: true) { answers in
+                QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
+                             busy: store.answersInFlight.contains(question.toolCallId)) { answers in
                     guard modelReady(store) else { return }
                     Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                 }
@@ -118,32 +168,80 @@ struct ChatView: View {
                 .padding(.top, 8)
             }
         }
-        .frame(width: 410)
+        .frame(width: 360)
         .frame(maxHeight: .infinity)
-        .background { Color.xBg2.ignoresSafeArea() }
+        .background { XumColor.surfacePrimary.ignoresSafeArea() }
+        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
+    }
+
+    /// Ask About This appends the quoted step to what is already typed.
+    private func askAbout(_ reference: String) {
+        guard let store else { return }
+        store.draft.setText(StepText.appending(reference, to: store.draft.text))
+        composerFocus += 1
+    }
+
+    private func steps(around tool: ToolCall) -> [ToolCall] {
+        ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
+    }
+
+    private func formBinding(_ store: ChatStore, _ toolCallId: String) -> Binding<QuestionForm> {
+        Binding(get: { store.questionForms[toolCallId] ?? QuestionForm() }, set: { store.questionForms[toolCallId] = $0 })
+    }
+
+    /// The info panel's Compact runs `/compact` as typed, without touching the draft.
+    private func compactFromInfo() {
+        guard let store, modelReady(store) else { return }
+        showInfo = false
+        let options = sendOptions
+        Task {
+            await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
+                                options: options, fromComposer: false)
+        }
+    }
+
+    /// The composer's choices follow the server (agents, effective thinking, missing models), and
+    /// the window's shape feeds the one-dock rule.
+    fileprivate func observing(_ content: some View) -> some View {
+        content
+            // The saved agent may be a custom one, which is selectable only once the list is in.
+            .onChange(of: store?.agents) { if !settingsEdited { seedSettings() } }
+            .task(id: workspace?.projectPath) { await store?.loadAgents(projectPath: workspace?.projectPath) }
+            // A stream-start's thinking level is not written back to the chip, as on the web (its
+            // currentThinkingLevel only describes the stream): a queued message's stream would put back
+            // its older level over a newer pick. The chip shows the clamp itself (effectiveThinking).
+            .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
+            .onChange(of: pickedModel) { noteMissingModel() }
+            .onChange(of: deferredSendKey) { sendDeferred() }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
+            // The window's height without the keyboard: the field is shorter on a short window (D1).
+            .background {
+                Color.clear.ignoresSafeArea()
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
+            }
+            .alert("Start Here", isPresented: Binding(get: { startHereTarget != nil }, set: { if !$0 { startHereTarget = nil } }), presenting: startHereTarget) { m in
+                Button("Cancel", role: .cancel) { startHereTarget = nil }
+                Button("OK") { startHere(from: m) }
+            } message: { _ in
+                Text("This will start a new context from this message and preserve earlier chat history.")
+            }
     }
 
     // MARK: - Setup
 
     private func takeRestoredInput() {
-        guard let store, let r = store.takeRestoredInput(), !r.text.isEmpty else { return }
-        restoreToComposer(r.text)
-        if r.textOnly { Task { await store.discardHeld(r.heldInputIds) } }
-    }
-
-    private func restoreToComposer(_ text: String) {
-        store?.draft.restore(text)
+        guard let store, let r = store.takeRestoredInput(), !r.text.isEmpty || !r.fileParts.isEmpty else { return }
+        store.draft.restore(r.text, fileParts: r.fileParts)
+        if r.textOnly { store.acceptRestored(r.heldInputIds) }
     }
 
     /// The first send runs after the chat opens, so its failure can arrive while it is shown. Its
-    /// text is back in this workspace's draft, or, when that write was not confirmed, comes back
-    /// here (AppModel.startFirstSend).
+    /// text comes back here (AppModel.startFirstSend) and goes in front of the draft.
     private func takeUnsentFirstMessage() {
         guard let store, let unsent = model.takeUnsentFirstMessage(workspaceId) else { return }
-        // Skip only a draft that holds it as a whole block (a write whose reply was lost), never
-        // a follow-up that merely contains the same words.
-        if let text = unsent.text, !store.draft.text.components(separatedBy: "\n\n").contains(text) { restoreToComposer(text) }
+        store.draft.restore(unsent.text)
         store.report("The first message did not send: \(unsent.reason)")
     }
 
@@ -177,21 +275,57 @@ struct ChatView: View {
     /// Agent/model/thinking start from the workspace's last selected agent (metadata `agentId`)
     /// and its saved per-agent settings, then app defaults.
     private func seedSettings() {
-        let saved = workspace?.raw["agentId"]?.string.flatMap { AgentOption.selectable.contains($0) ? $0 : nil }
-        applySettings(for: saved ?? model.defaultAgent)
+        // A pick made here earlier (this view can be rebuilt) wins over the saved settings until
+        // a send with it is saved.
+        retireSentPick()
+        if let pick = ComposerChoiceMemory.picks[workspaceId] {
+            settingsEdited = true
+            agent = pick.agent
+            pickedModel = pick.model
+            thinking = pick.thinking
+            selection = pick.selection
+            return
+        }
+        let sections = AgentDescriptor.menuSections(store?.agents)
+        let selectable = Set((sections.builtIn + sections.custom).map(\.id))
+        let saved = workspace?.raw["agentId"]?.string.flatMap { selectable.contains($0) ? $0 : nil }
+        applySettings(for: saved ?? (selectable.contains(model.defaultAgent) ? model.defaultAgent : "exec"))
     }
 
+    @discardableResult
+    private func retireSentPick() -> Bool {
+        ComposerChoiceMemory.retireIfSaved(workspaceId, agentId: workspace?.raw["agentId"]?.string,
+                                           aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
+    }
+
+    /// A send that saves the composer's settings (not a one-shot or command) marks its pick sent.
+    private func markPickSent() {
+        ComposerChoiceMemory.markSent(workspaceId, pick: ComposerChoiceMemory.picks[workspaceId], model: modelId,
+                                      thinking: effectiveThinking, agentId: workspace?.raw["agentId"]?.string,
+                                      aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
+    }
+
+    private func rememberPick() {
+        settingsEdited = true
+        ComposerChoiceMemory.picks[workspaceId] = .init(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
+    }
+
+    /// The thinking level the server accepts for this model (ThinkingPolicy).
+    private var effectiveThinking: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
+
     private func applySettings(for agentId: String) {
-        func setting(_ key: String) -> String? {
-            workspace?.raw["aiSettingsByAgent"]?[agentId]?[key]?.string
-        }
+        // The saved bucket, then the Settings defaults of the agent, the project and the server.
+        let bases = AgentDescriptor.bases(store?.agents)
+        selection = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: workspace?.raw["projectPath"]?.string,
+                                            bases: bases, saved: workspace?.raw["aiSettingsByAgent"]?[agentId])
         agent = agentId
-        pickedModel = setting("model")
-        if let s = setting("thinkingLevel"), let level = ThinkingLevel(rawValue: s) {
-            thinking = level
-        } else {
-            thinking = model.defaultThinking
-        }
+        pickedModel = selection.model
+        thinking = selection.thinking ?? model.defaultThinking
+    }
+
+    /// The reasoning, speed and Auto send options under the composer's picks.
+    private var selectionOptions: [String: JSONValue] {
+        selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)
     }
 
     // MARK: - Layout
@@ -199,86 +333,254 @@ struct ChatView: View {
     private func chat(_ store: ChatStore) -> some View {
         VStack(spacing: 0) {
             if let error = store.lastError {
-                banner(error, tint: .xBad, icon: "exclamationmark.triangle")
+                banner(error, style: .error, icon: "exclamationmark.triangle")
+                    .onTapGesture { store.dismissError() }
+                    .accessibilityHint("Dismisses the error")
             }
-            if store.autoCompacting {
-                banner("Compacting the conversation to free up context", tint: .xAccent, icon: "arrow.down.right.and.arrow.up.left")
+            if let notice = modelNotice {
+                banner(notice, style: .info, icon: "info.circle")
+                    .onTapGesture { modelNotice = nil }
+                    .accessibilityHint("Dismisses the notice")
             }
-            if let connection = store.connectionError {
-                banner(connection, tint: .xWarn, icon: "wifi.exclamationmark")
+            if let notice = store.commandNotice {
+                banner(notice.text, style: .success, icon: "checkmark.circle")
+                    .onTapGesture { store.dismissNotice(notice.id) }
+                    .task(id: notice.id) {
+                        try? await Task.sleep(for: .seconds(4))
+                        store.dismissNotice(notice.id)
+                    }
             }
-            messages(store)
+            // The transcript and the composer track the streamed text and the draft in their own
+            // scopes, so a delta or a keystroke does not re-render the whole chat.
+            ObservationScope { messages(store) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomArea(store) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { ObservationScope { bottomArea(store) } }
+        .task { await store.loadSlashSources() }
+        .alert("Clear Chat History?", isPresented: Binding(get: { confirmingClear != nil }, set: { if !$0 { confirmingClear = nil } })) {
+            Button("Clear", role: .destructive) {
+                let typed = confirmingClear ?? ""
+                confirmingClear = nil
+                Task { await store.clear(soft: false, typed: typed) }
+            }
+            Button("Cancel", role: .cancel) { confirmingClear = nil }
+        } message: {
+            Text("This will remove all messages from the conversation. This action cannot be undone.")
+        }
     }
 
-    /// Following the stream: while the user is at the bottom, content growth keeps the bottom
-    /// edge in place (the `.sizeChanges` anchor), with no animated scroll per delta. Scrolling up
-    /// stops following; only the user's own scroll gestures change that, never content growth.
+    /// What a message row shows besides its message: a change reconfigures its cell.
+    private struct RowValue: Hashable {
+        var message: ChatMessage
+        var footer: Bool
+        var context: RowContext
+        var showSource = false
+        var startHereDisabled = false
+    }
+
+    /// The rows that are not messages: error cards, the Interrupted line, the status line.
+    private enum ExtraRow: Hashable {
+        case error(StreamFailure, retry: AutoRetryStatus?, actionable: Bool, busy: Bool, retryError: String?)
+        case interrupted(canContinue: Bool, busy: Bool, error: String?)
+        case status(phrase: String, startedAt: Date?, model: String?)
+        case replayFailed
+    }
+
+    /// The chat state that rows read (plan cards, the inspected tool row).
+    private struct RowContext: Hashable {
+        var inspectedId: String?
+        var latestPlanToolId: String?
+        var planFileToolId: String?
+        var planFileContent: String?
+        var implementing: Bool
+        /// The newest user row: steps cards of older turns start collapsed.
+        var latestUserId: String?
+        var turnActive: Bool
+    }
+
+    /// The transcript follows the end while the reader is there (a streamed reply stays in
+    /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        ZStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if store.hasOlder {
-                        LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) }
-                    }
-                    ForEach(store.messages) { message in
-                        messageRow(message, store: store)
-                    }
+        let messages = store.messages
+        let context = RowContext(
+            inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+            latestPlanToolId: store.latestPlanToolId,
+            planFileToolId: planFile?.toolId,
+            planFileContent: planFile?.content,
+            implementing: store.latestPlanToolId.map(store.implementingPlanIds.contains) ?? false,
+            latestUserId: messages.last(where: { $0.role == .user })?.id,
+            turnActive: store.isStreaming || !store.caughtUp
+        )
+        var rows: [TranscriptRow] = []
+        if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
+        var shown: [String: RowValue] = [:]
+        var extras: [String: ExtraRow] = [:]
+        func add(_ id: String, _ row: ExtraRow) {
+            guard extras[id] == nil else { return }
+            extras[id] = row
+            rows.append(TranscriptRow(id: id, value: row))
+        }
+        let tailId = messages.last?.id
+        // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
+        let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
+        for (i, m) in messages.enumerated() {
+            let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
+                                 showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere)
+            rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
+            if shown[m.id] == nil { shown[m.id] = value }
+            let tail = m.id == tailId
+            if let failure = m.failure {
+                add("error." + m.id, .error(failure, retry: tail ? store.autoRetry : nil, actionable: tail && turnOver,
+                                            busy: store.retrying, retryError: tail ? store.retryError : nil))
+            } else if m.isPartial, !m.isStreaming {
+                add("interrupted." + m.id, .interrupted(canContinue: tail && turnOver, busy: store.retrying, error: tail ? store.retryError : nil))
+            }
+        }
+        // Stopped before the first token: the tail is the user's message.
+        if let last = messages.last, last.role == .user, !store.isStreaming, store.lifecyclePhase == "interrupted" {
+            add("interrupted.tail", .interrupted(canContinue: turnOver, busy: store.retrying, error: store.retryError))
+        }
+        if let phrase = activity(store).phrase {
+            add("status", .status(phrase: phrase, startedAt: store.turnStartedAt, model: store.streamThinking?.model ?? modelId))
+        }
+        if store.replayFailed { add("replayFailed", .replayFailed) }
+        return ZStack {
+            TranscriptCollection(
+                rows: rows,
+                controller: transcript,
+                topSafeArea: topSafeArea,
+                bottomSafeArea: bottomSafeArea,
+                onScrolledChange: { transcriptScrolled = $0 }
+            ) { id in
+                if id == TranscriptCollection.olderID {
+                    AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
+                } else if let value = shown[id] {
+                    AnyView(messageRow(value, store: store))
+                } else if let extra = extras[id] {
+                    AnyView(extraRow(extra, store: store))
+                } else {
+                    AnyView(EmptyView())
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
             }
-            .scrollPosition($scrollPosition)
-            .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(followBottom ? .bottom : .top, for: .sizeChanges)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 48
-            } action: { _, atBottom in
-                lastAtBottom = atBottom
-                if userScrolling { followBottom = atBottom }
-            }
-            .onScrollPhaseChange { _, phase in
-                userScrolling = phase == .interacting || phase == .decelerating
-                if phase == .idle { followBottom = lastAtBottom }
-            }
-            .onChange(of: store.messages.last(where: { $0.role == .user })?.id) { _, _ in
+            // Keyboard avoidance would shrink the frame while the bottom inset also grows by
+            // the keyboard; the collection view insets its content by the whole safe area.
+            .ignoresSafeArea(edges: .vertical)
+            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
+            .scrollTopFade(isScrolled: transcriptScrolled)
+            .onChange(of: messages.last(where: { $0.role == .user })?.id) { old, new in
                 // The user's own new message always brings the stream back into view.
-                followBottom = true
-                scrollPosition.scrollTo(edge: .bottom)
+                if new != nil { transcript.scrollToEnd(animated: old != nil) }
             }
             // Replaying a long transcript lays out in several passes; showing it only once the
             // server has caught up avoids watching the list jump to the bottom.
-            .opacity(store.caughtUp ? 1 : 0)
-            if !store.caughtUp {
+            // A reconnect keeps the last transcript on screen until the new replay swaps in.
+            .opacity(store.hasLoaded || store.replayFailed ? 1 : 0)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: { transcriptHeight = $0 }
+            if !store.hasLoaded, !store.replayFailed {
                 ProgressView().controlSize(.regular)
             }
         }
     }
 
+    @ViewBuilder private func extraRow(_ row: ExtraRow, store: ChatStore) -> some View {
+        switch row {
+        case .error(let failure, let retry, let actionable, let busy, let retryError):
+            StreamErrorCard(failure: failure, retry: retry, actionable: actionable, busy: busy, retryError: retryError,
+                            onRetry: { Task { await store.retry(options: sendOptions) } },
+                            onStopRetrying: { Task { await store.stopRetrying() } },
+                            onCompact: {
+                                Task {
+                                    await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "", attachments: [],
+                                                        options: sendOptions, fromComposer: false)
+                                }
+                            })
+        case .interrupted(let canContinue, let busy, let error):
+            InterruptedMarker(canContinue: canContinue, busy: busy, error: error) { continueTurn(store) }
+        case .status(let phrase, let startedAt, let model):
+            StatusLineView(phrase: phrase, startedAt: startedAt, model: model)
+                .accessibilityAddTraits(.updatesFrequently)
+        case .replayFailed:
+            ReplayFailedCard {
+                store.stop()
+                store.start()
+            }
+        }
+    }
+
+    /// InterruptedBarrier's Continue: a system abort retries as RetryBarrier does, a user stop
+    /// resumes (useResumeStream).
+    private func continueTurn(_ store: ChatStore) {
+        Task {
+            if store.lastAbortReason == "system" {
+                await store.retry(options: sendOptions)
+            } else {
+                await store.resume(options: sendOptions)
+            }
+        }
+    }
+
+    /// What the status line says now (docs/02 §4.1).
+    private func activity(_ store: ChatStore) -> ChatActivity {
+        let streaming = store.messages.last(where: \.isStreaming)
+        let runningTool = streaming?.tools.last(where: { $0.state == .running })
+        var a = ChatActivity()
+        a.turnActive = store.isStreaming || store.autoCompacting
+        a.reconnecting = store.reconnectAttempt > 0
+        a.interrupting = store.interrupting
+        a.compacting = store.autoCompacting || streaming?.compaction != nil
+        a.runtimeDetail = store.runtimeDetail
+        a.runningToolName = runningTool.map { $0.name }
+        // The row's own state: reading `activity` re-rendered the transcript on every workspace's activity event.
+        a.workspaceStatusMessage = model.list?.rowState(workspaceId).activity?.statusLine?.message
+        if let last = streaming?.parts.last {
+            switch last {
+            case .reasoning: a.isReasoning = true
+            case .text: a.isStreamingText = true
+            case .tool: break
+            }
+        }
+        a.waitingForAnswer = store.pendingQuestion != nil && agent == "exec"
+        a.hasOutput = !(streaming?.parts.isEmpty ?? true)
+        return a
+    }
+
     private func loadOlder(_ store: ChatStore) {
-        followBottom = false
+        // The rows being read stay put while the older page lands above them.
+        transcript.holdPlace()
         Task { await store.loadOlder() }
     }
 
-    @ViewBuilder private func messageRow(_ m: ChatMessage, store: ChatStore) -> some View {
+    @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {
+        let m = value.message
         if case .request(let command)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)
         } else if m.role == .user {
+            let shown = StagedAttachmentNotice.parse(m.text)
+            let images = m.files.filter(\.isImage).compactMap(\.filePart)
             VStack(spacing: 6) {
-                if !m.text.isEmpty { UserBubble(text: m.text) }
-                ForEach(Array(m.files.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                if !shown.text.isEmpty { UserBubble(text: shown.text) }
+                if !images.isEmpty {
+                    ImageThumbnailRow(parts: images)
+                        .frame(maxWidth: 300, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(bodyElements(m)) { element in
-                    elementView(element, message: m, store: store)
+                    elementView(element, message: m, showSource: value.showSource, store: store)
                 }
-                if showFooter(m, in: store.messages) {
-                    MessageFooter(message: m)
+                if value.footer {
+                    MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
+                                  forkDisabled: !store.caughtUp || forking,
+                                  onStartHere: { startHereTarget = m }, startHereDisabled: value.startHereDisabled,
+                                  showSource: Binding(get: { sourceShown.contains(m.id) }, set: { on in
+                                      if on { sourceShown.insert(m.id) } else { sourceShown.remove(m.id) }
+                                  }))
                 }
             }
         }
@@ -290,6 +592,7 @@ struct ChatView: View {
             case reasoning(String, live: Bool)
             case tools([ToolCall])
             case plan(ToolCall)
+            case answered(AnsweredQuestions)
         }
         let id: String
         let kind: Kind
@@ -312,6 +615,9 @@ struct ChatView: View {
                 if tool.name == "propose_plan" {
                     pushGroup()
                     out.append(BodyElement(id: tool.id, kind: .plan(tool)))
+                } else if let answered = AnsweredQuestions(tool: tool) {
+                    pushGroup()
+                    out.append(BodyElement(id: "ans-" + tool.id, kind: .answered(answered)))
                 } else if !ToolMeta.hidden.contains(tool.name) {
                     group.append(tool)
                 }
@@ -346,106 +652,194 @@ struct ChatView: View {
         return out
     }
 
-    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, store: ChatStore) -> some View {
+    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
-            AssistantTextView(text: text)
+            if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
         case .reasoning(let text, let live):
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
-            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil) { tool in
+            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+                          isLatestTurn: isLatestTurn(m, in: store.messages)) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
             }
+        case .answered(let answered):
+            AnsweredQuestionsLine(answered: answered)
         case .plan(let tool):
             PlanCard(
                 tool: tool,
                 modelName: m.model,
                 timestamp: m.timestamp,
-                canImplement: store.latestPlanToolId == tool.id && !implementing,
+                canImplement: store.latestPlanToolId == tool.id && !store.implementingPlanIds.contains(tool.id),
                 fileContent: planFile?.toolId == tool.id ? planFile?.content : nil,
                 onImplement: {
                     guard modelReady(store) else { return }
                     // The composer moves to Exec with it, so the next message does not go back to Plan.
-                    settingsEdited = true
                     applySettings(for: "exec")
-                    implementing = true
+                    rememberPick()
                     let file = planFile?.toolId == tool.id ? planFile?.content : nil
                     Task {
-                        defer { implementing = false }
                         try? await store.implement(plan: tool, planFile: file, options: sendOptions)
                     }
-                }
+                },
+                onRevise: {
+                    revisingPlan = true
+                    composerFocus += 1
+                },
+                onStartHere: {
+                    try await store.startHere(plan: tool, planFile: planFile?.toolId == tool.id ? planFile?.content : nil)
+                },
+                startHereDisabled: store.isStreaming || !store.caughtUp
             )
         }
     }
 
+    private func isLatestTurn(_ m: ChatMessage, in messages: [ChatMessage]) -> Bool {
+        guard let lastUser = messages.lastIndex(where: { $0.role == .user }) else { return true }
+        guard let i = messages.firstIndex(where: { $0.id == m.id }) else { return true }
+        return i > lastUser
+    }
+
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
-    private func showFooter(_ m: ChatMessage, in messages: [ChatMessage]) -> Bool {
+    private func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
+        let m = messages[i]
         guard m.role == .assistant, !m.isStreaming, !m.parts.isEmpty else { return false }
-        guard let i = messages.firstIndex(where: { $0.id == m.id }) else { return false }
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
+    /// The docks present now, in display order (docs/02 §4.2).
+    private func presentDocks(_ store: ChatStore) -> Set<ChatDock> {
+        var docks: Set<ChatDock> = []
+        if store.reconnectAttempt > 0 { docks.insert(.connection) }
+        if store.todos.contains(where: { $0.status != "completed" }) { docks.insert(.todo) }
+        if store.queued != nil { docks.insert(.queued) }
+        if store.notSent != nil || !store.visibleHeldInputs.isEmpty { docks.insert(.notSent) }
+        return docks
+    }
+
     @ViewBuilder private func bottomArea(_ store: ChatStore) -> some View {
+        let short = keyboardUp || transcriptHeight < ChatDock.shortTranscript
+        let docks = ChatDock.visible(presentDocks(store), short: short)
         VStack(spacing: 10) {
-            if store.todos.contains(where: { $0.status != "completed" }) {
-                TodoPill(todos: store.todos, isStreaming: store.isStreaming)
-                    .padding(.horizontal, 12)
-            }
-            ForEach(store.heldInputs, id: \.id) { held in
-                HeldInputRow(held: held) {
-                    Task { await store.sendHeld(held.id) }
-                } onDiscard: {
-                    Task { await store.discardHeld([held.id]) }
-                }
+            ForEach(docks.shown, id: \.self) { dock in
+                dockView(dock, store: store, hidden: dock == docks.shown.last ? docks.hidden : 0)
+                    .transition(.opacity)
             }
             if let approval = store.openApproval {
-                SandboxApprovalCard(approval: approval) { approved in
+                SandboxApprovalCard(approval: approval, busy: store.answersInFlight.contains(approval.toolCallId)) { approved in
                     try await store.answerSandbox(approval, approved: approved)
                 }
                 .id(approval.toolCallId)
-            } else if let question = store.pendingQuestion, sizeClass != .regular {
-                QuestionCard(question: question) { answers in
-                    guard modelReady(store) else { return }
-                    Task { try? await store.answer(question, answers: answers, options: sendOptions) }
-                }
-                // A new call gets fresh state: the old page index could be out of its range.
-                .id(question.toolCallId)
             } else {
+                let question = sizeClass == .regular ? nil : store.pendingQuestion
+                if let question {
+                    QuestionCard(question: question, form: formBinding(store, question.toolCallId),
+                                 busy: store.answersInFlight.contains(question.toolCallId)) { answers in
+                        guard modelReady(store) else { return }
+                        Task { try? await store.answer(question, answers: answers, options: sendOptions) }
+                    }
+                    // A new call gets fresh state: the old page index could be out of its range.
+                    .id(question.toolCallId)
+                }
+                let slash = pickedSlash == store.draft.text ? [] : SlashCommands.suggestions(store.draft.text, skills: store.skills, plugins: store.pluginCommands)
+                if !slash.isEmpty {
+                    SlashMenu(suggestions: slash) { s in
+                        pickedSlash = s.replacement
+                        store.draft.setText(s.replacement)
+                    }
+                }
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     // Each agent has its own saved model and thinking, as Implement applies them.
-                    agent: Binding(get: { agent }, set: { if $0 != agent { settingsEdited = true; applySettings(for: $0) } }),
-                    modelId: Binding(get: { modelId }, set: { settingsEdited = true; pickedModel = $0 }),
-                    thinking: Binding(get: { thinking }, set: { settingsEdited = true; thinking = $0 }),
-                    placeholder: store.isStreaming ? "Queue a follow-up" : "Message \(workspace?.displayName ?? "agent")",
+                    agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
+                    // A concrete pick ends Auto for its dimension, as the web composer's pick does.
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick() }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
+                    agents: store.agents,
+                    placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
                     contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
-                    ready: canDispatch(store),
+                    ready: canDispatch(store) || canDefer(store),
+                    attachments: store.draft.visibleAttachments,
+                    processingAttachments: store.processingAttachments,
+                    oneRow: question != nil,
+                    maxLines: windowHeight < 700 ? 3 : 6,
+                    onPick: { count, load in store.attachFiles(count: count, loading: load) },
+                    onRemoveAttachment: { store.draft.removeAttachment($0) },
                     onSend: { send(store) },
-                    onStop: { Task { try? await store.interrupt() } }
+                    onSendAfterTurn: { send(store, dispatch: .turnEnd) },
+                    onStop: { Task { try? await store.interrupt() } },
+                    focusRequest: composerFocus,
+                    covered: sizeClass != .regular && (showInfo || selectedTool != nil),
+                    onContext: { openInfo() }
                 )
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: docks.shown)
         .padding(.horizontal, 12)
         .padding(.top, 4)
-        .padding(.bottom, 8)
+        .padding(.bottom, composerBottomPadding)
+        .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
 
-    private func banner(_ text: String, tint: Color, icon: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 12))
-            Text(text).font(.system(size: 13)).lineLimit(2)
+    private var composerBottomPadding: CGFloat {
+        ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset)
+    }
+
+    @ViewBuilder private func dockView(_ dock: ChatDock, store: ChatStore, hidden: Int) -> some View {
+        switch dock {
+        case .connection:
+            ConnectionDock(serverName: serverName, attempt: store.reconnectAttempt, nextAttemptAt: store.nextAttemptAt, hidden: hidden) {
+                store.retryConnectionNow()
+            }
+        case .todo:
+            HStack(spacing: 8) {
+                TodoPill(todos: store.todos, isStreaming: store.isStreaming)
+                if hidden > 0 { HiddenDocksBadge(count: hidden) }
+            }
+        case .queued:
+            if let q = store.queued {
+                QueuedDock(queued: q, error: store.queuedActionError.flatMap { $0.queuedId == q.id ? $0.message : nil },
+                           sendingNow: store.sendingQueuedNowId == q.id, canSendNow: store.isStreaming, hidden: hidden,
+                           onSendNow: { Task { await store.sendQueuedNow() } },
+                           onRemove: { Task { await store.removeQueued() } },
+                           onEdit: { Task { await store.editQueued() } },
+                           onMode: { mode in Task { await store.setQueueDispatchMode(mode) } })
+            }
+        case .notSent:
+            if let held = store.visibleHeldInputs.first {
+                NotSentDock(reason: store.notSent?.reason, text: held.text, hidden: hidden,
+                            onSendAgain: { Task { await store.sendHeld(held.id) } },
+                            onDiscard: { Task { await store.discardHeld([held.id]) } })
+            } else if let notSent = store.notSent {
+                NotSentDock(reason: notSent.reason, hidden: hidden, onDiscard: { store.dismissNotSent() }, discardLabel: "Dismiss")
+            }
         }
-        .foregroundStyle(tint)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+    }
+
+    /// The field's placeholder by state (docs/02 §5).
+    private func placeholder(_ store: ChatStore, question: Bool) -> String {
+        if store.reconnectAttempt > 0, store.hasLoaded { return "Message, sent when \(serverName) is back" }
+        if !canDispatch(store) { return "Loading…" }
+        if question { return "Or reply in your own words" }
+        if store.isStreaming { return "Queue a follow-up" }
+        if revisingPlan || (store.latestPlanToolId != nil && agent == "plan") { return "Ask for changes to the plan" }
+        return "Message"
+    }
+
+    private func openInfo() {
+        withAnimation {
+            if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
+            showInfo = true
+        }
+    }
+
+    private func banner(_ text: String, style: ToastView.Style, icon: String) -> some View {
+        ToastView(style: style, text: text, systemImage: icon)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
     }
 
     // MARK: - Actions
@@ -453,7 +847,7 @@ struct ChatView: View {
     /// The composer's send options (the web's getSendOptionsFromStorage), for sends that are not
     /// typed: question answers, Implement, resumes.
     private var sendOptions: [String: JSONValue] {
-        ["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(thinking.rawValue)]
+        selectionOptions.merging(["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(effectiveThinking.rawValue)]) { _, new in new }
     }
 
     /// A send needs the whole transcript (the desktop's transcript barrier: a send on partial
@@ -469,13 +863,107 @@ struct ChatView: View {
         return false
     }
 
-    private func send(_ store: ChatStore) {
-        // The draft takes the text as typed and trims what it sends, as the web composer does:
-        // a trimmed take would not match the composer text the backend removes it from.
-        let text = store.draft.text
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, modelReady(store) else { return }
-        // The draft takes the text out of the composer and puts it back if it was not sent.
-        Task { try? await store.send(text, model: modelId, agentId: agent, thinking: thinking) }
+    /// The server is away but the transcript is on screen: a send waits for it (docs/02 §5).
+    private func canDefer(_ store: ChatStore) -> Bool { store.reconnectAttempt > 0 && store.hasLoaded && store.draft.loaded && model.modelsLoaded }
+
+    /// What can let a deferred Send go: a replay catching up, files finishing, the chat getting ready.
+    private var deferredSendKey: [Int] {
+        guard let store else { return [] }
+        return [store.catchUps, store.processingAttachments, canDispatch(store) ? 1 : 0]
+    }
+
+    private func sendDeferred() {
+        guard let store, canDispatch(store), let dispatch = store.deferredSendToMake() else { return }
+        send(store, dispatch: dispatch)
+    }
+
+    /// A picked model the server no longer offers falls back to its default, said once.
+    private func noteMissingModel() {
+        guard model.modelsLoaded, let picked = pickedModel, !model.modelChoices.contains(picked), noticedMissingModel != picked else { return }
+        noticedMissingModel = picked
+        modelNotice = "\(ModelName.display(picked)) is not available on \(serverName). Using \(ModelName.display(model.defaultModel))."
+    }
+
+    /// StartHereModal's OK (useStartHere.ts).
+    private func startHere(from m: ChatMessage) {
+        guard let store, !startingHere else { return }
+        startHereTarget = nil
+        startingHere = true
+        Task {
+            defer { startingHere = false }
+            do {
+                try await store.startHere(from: m)
+            } catch {
+                store.report("Failed to start here: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// AssistantMessage's "Fork": a new workspace from this response, then switch to it.
+    private func fork(from m: ChatMessage) {
+        guard !forking, store?.caughtUp == true else { return }
+        forking = true
+        Task {
+            defer { forking = false }
+            do {
+                try await model.forkAndOpen(workspaceId, sourceMessageId: m.id)
+            } catch {
+                store?.report("Failed to fork chat: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
+    /// a message (the draft takes it out of the composer and puts it back if it was not sent).
+    /// The draft takes the text as typed and trims what it sends, as the web composer does: a
+    /// trimmed take would not match the composer text the backend removes it from.
+    private func send(_ store: ChatStore, dispatch: QueuedMessage.DispatchMode = .toolEnd) {
+        let typed = store.draft.text
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = store.draft.visibleAttachments
+        guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0 else { return }
+        if canDefer(store) {
+            store.deferredSend = dispatch
+            return
+        }
+        guard modelReady(store) else { return }
+        store.deferredSend = nil
+        revisingPlan = false
+        let options = sendOptions
+        switch SlashCommands.parse(text, skills: store.skills) {
+        case nil:
+            markPickSent()
+            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions) }
+        case .clear(let soft)?:
+            if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
+                store.report("This command cannot include staged files. Remove them or send a normal message.")
+            } else if soft {
+                Task { await store.clear(soft: true, typed: typed) }
+            } else {
+                confirmingClear = typed
+            }
+        case .compact(let maxTokens, let model, let continueMessage)?:
+            Task {
+                await store.compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage, typed: typed,
+                                    attachments: attachments, options: options, dispatch: dispatch)
+            }
+        case .skill(let skill, let message, let arguments)?:
+            let metadata = SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments)
+            markPickSent()
+            Task {
+                try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
+                                      thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
+            }
+        case .modelOneShot(let oneShot)?:
+            // A send modifier, not a command: the store swaps in the one-shot model and level for
+            // this message and leaves the composer's choices as they are.
+            Task {
+                try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent,
+                                      thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
+            }
+        case .unavailable(let reason)?, .invalid(let reason)?:
+            store.report(reason)
+        }
     }
 
     // MARK: - Toolbar
@@ -484,8 +972,9 @@ struct ChatView: View {
         ToolbarItem(placement: .principal) {
             VStack(spacing: 1) {
                 Text(workspace?.displayName ?? workspaceId)
-                    .font(.xMono(15, weight: .semibold))
-                    .foregroundStyle(Color.xText)
+                    .textStyle(.rowTitle, size: 15)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                 subtitle
             }
@@ -493,21 +982,20 @@ struct ChatView: View {
         ToolbarItem(placement: .topBarTrailing) {
             HStack(spacing: 2) {
                 Button {
-                    withAnimation {
-                        if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
-                        showInfo.toggle()
-                    }
+                    if showInfo { withAnimation { showInfo = false } } else { openInfo() }
                 } label: {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 14))
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .foregroundStyle(showInfo ? Color.xAccent : Color.xText)
+                .foregroundStyle(XumColor.contentPrimary)
+                .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
                 .accessibilityLabel("Workspace info")
                 Menu {
-                    Button("Copy workspace name") {
-                        UIPasteboard.general.string = workspace?.displayName ?? workspaceId
+                    if let workspace {
+                        WorkspaceActionItems(workspace: workspace, surface: .chat)
+                        Divider()
                     }
                     Button("Refresh") {
                         store?.stop()
@@ -519,24 +1007,53 @@ struct ChatView: View {
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
-                .foregroundStyle(Color.xText)
+                .foregroundStyle(XumColor.contentPrimary)
                 .accessibilityLabel("More")
             }
 
         }
     }
 
-    /// `projectName · runtime · serverName`, with the `ssh` runtime word in `xSsh`.
-    private var subtitle: some View {
-        let ws = workspace
-        let runtime = ws?.runtime ?? .local
-        let base = Color.xText2
-        return HStack(spacing: 0) {
-            Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
-            Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? Color.xSsh : base)
-            Text(" · \(serverName)").foregroundStyle(base)
-        }
-        .font(.system(size: 12))
-        .lineLimit(1)
+    /// What the workspace waits on the user for, in the subtitle (H5, H6).
+    private var waitingOn: String? {
+        guard let store else { return nil }
+        if store.openApproval != nil { return "APPROVAL" }
+        if store.pendingQuestion != nil { return "QUESTION" }
+        if store.latestPlanToolId != nil, !store.isStreaming { return "PLAN READY" }
+        return nil
     }
+
+    /// `projectName · runtime · serverName` in mono, with the `ssh` runtime word in `content-link`,
+    /// or `WAITING ON YOU · …` in the warning color.
+    @ViewBuilder private var subtitle: some View {
+        if let waitingOn {
+            Text("WAITING ON YOU · \(waitingOn)")
+                .textStyle(.code, size: 11)
+                .foregroundStyle(XumColor.warning)
+                .lineLimit(1)
+        } else {
+            let ws = workspace
+            let runtime = ws?.runtime ?? .local
+            let base = XumColor.contentSecondary
+            HStack(spacing: 0) {
+                Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
+                Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
+                Text(" · \(serverName)").foregroundStyle(base)
+            }
+            .textStyle(.code, size: 11)
+            .lineLimit(1)
+        }
+    }
+}
+
+/// Runs `content` in its own body, so the observable reads in it re-render only this view.
+private struct ObservationScope<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
+private struct ChatObservers: ViewModifier {
+    let view: ChatView
+
+    func body(content: Content) -> some View { view.observing(content) }
 }

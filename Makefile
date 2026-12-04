@@ -141,6 +141,10 @@ ESBUILD_MCP_ICON_WORKER_FLAGS := --bundle --platform=node --target=node22 --form
 # The analytics worker loads DuckDB's native bindings, which esbuild cannot bundle; the
 # Docker runtime stage copies node_modules/@duckdb next to the other externalized modules.
 ESBUILD_ANALYTICS_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/analyticsWorker.js --external:@duckdb/* --external:electron --minify
+# The history index worker uses the runtime's built-in SQLite (node:sqlite), loaded through
+# createRequire, so the bundle has no native dependency. jsonc-parser takes the server bundle's
+# ESM alias: its UMD build requires ./impl/* at run time, which a bundle does not ship.
+ESBUILD_HISTORY_INDEX_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/historyIndexWorker.js --external:electron --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --minify
 
 # Include formatting rules
 include fmt.mk
@@ -513,7 +517,7 @@ build-static: ## Copy static assets to dist
 		cp "$$f" "dist/typescript-lib/$$(basename $$f).txt"; \
 	done
 
-build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/static/.copied ## Build Docker runtime artifacts
+build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/static/.copied ## Build Docker runtime artifacts
 
 verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker runtime artifacts exist
 	@$(SERVICE_WORKER_STAMP_CHECK)
@@ -525,6 +529,7 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	done
 	@test -f dist/runtime/mcpIconDecode.js
 	@test -f dist/runtime/analyticsWorker.js
+	@test -f dist/runtime/historyIndexWorker.js
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
 	@test -f dist/typescript-lib/lib.es2023.d.ts.txt
@@ -563,6 +568,13 @@ dist/runtime/analyticsWorker.js: build-main
 	@test -f dist/node/services/analytics/analyticsWorker.js
 	@mkdir -p dist/runtime
 	@$(ESBUILD_BIN) dist/node/services/analytics/analyticsWorker.js $(ESBUILD_ANALYTICS_WORKER_FLAGS)
+
+# HistoryIndexService also starts its worker beside the running server bundle.
+dist/runtime/historyIndexWorker.js: build-main
+	@echo "Bundling history index worker for Docker..."
+	@test -f dist/node/services/historyIndex/historyIndexWorker.js
+	@mkdir -p dist/runtime
+	@$(ESBUILD_BIN) dist/node/services/historyIndex/historyIndexWorker.js $(ESBUILD_HISTORY_INDEX_WORKER_FLAGS)
 
 .PHONY: test-mcp-icon-electron
 test-mcp-icon-electron: dist/runtime/mcpIconDecode.js ## Verify emitted and bundled icon workers with Electron's executable
@@ -674,8 +686,8 @@ test-dry-scripts: tree-sitter-grammars ## Test the dryer adapter and dry-check e
 # Mutation gate (scripts/mutate/): mutants in the functions changed since BASE
 # that the unit tests do not kill (CI's mode: MUTATION_MODE; see
 # .xum/skills/gauntlet). The script exits 0 no survivors, 1 survivors that no
-# marker accepts, 2 tool error, 3 a test failed
-# without a mutant; CI calls it through scripts/mutate/ci.ts.
+# marker accepts, 2 tool error, 3 a dropped test file (failed without a mutant,
+# hung or out of time); CI calls it through scripts/mutate/ci.ts.
 mutate-check: ## Mutation gate on functions changed since BASE (default: merge-base with origin/main) [COVERAGE="<lcov>..."] [MUTATE_CHECK_ARGS=--json]
 	@bun scripts/mutate/check.ts --base "$(or $(BASE),$$(git merge-base origin/main HEAD))" \
 		$(foreach lcov,$(COVERAGE),--coverage $(lcov)) $(MUTATE_CHECK_ARGS)
@@ -1161,7 +1173,7 @@ check-phone-chrome: node_modules/.installed ## Fail when the built live phone wo
 test-layout-audit-browser: node_modules/.installed ## Run the shipped layout audit in Chromium over tests/fixtures/layout-audit at 390, 1440 and 768 px
 	@bun tests/layoutAudit/runFixtureAudit.ts $(LAYOUT_AUDIT_BROWSER_ARGS)
 
-benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (use TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_ARGS to customize)
+benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_TASK_NAMES/TB_ARGS; mux run flags in MUX_RUN_ARGS, goal runs with MUX_RUN_AS_GOAL=1)
 	@# Harbor and its Daytona SDK come from the harbor group in pyproject.toml; bump them there.
 	@# Harbor removed --task-name, so keep smoke-test task filtering on the current dataset filter flag.
 	@TB_DATASET=$${TB_DATASET:-terminal-bench@2.0}; \

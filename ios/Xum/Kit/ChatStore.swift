@@ -1,7 +1,8 @@
 import Foundation
 import Observation
 
-enum ToolState: Hashable, Sendable { case running, done, failed }
+/// `interrupted`: cut short by Stop or a stream abort, not a tool failure (docs/02 §3.2).
+enum ToolState: Hashable, Sendable { case running, done, failed, interrupted }
 
 struct ToolCall: Identifiable, Hashable, Sendable {
     var id: String
@@ -59,6 +60,10 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var files: [AttachedFile] = []
     /// Question tool calls this row answers (`muxMetadata.askUserQuestionAnswer`).
     var answersQuestionIds: [String] = []
+    /// The turn ended on an error (`metadata.error`, or a live `stream-error`).
+    var failure: StreamFailure?
+    /// The turn was cut short (`metadata.partial`, or a `stream-abort`).
+    var isPartial = false
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -69,6 +74,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
 struct AttachedFile: Hashable, Sendable {
     var name: String
     var mediaType: String
+    /// The part's `data:` URL (images show as thumbnails).
+    var url: String?
 }
 
 extension AttachedFile {
@@ -76,6 +83,64 @@ extension AttachedFile {
         guard part["type"]?.string == "file" else { return nil }
         mediaType = part["mediaType"]?.string ?? ""
         name = part["filename"]?.string ?? (mediaType.hasPrefix("image/") ? "Image" : "File")
+        url = part["url"]?.string
+    }
+
+    var isImage: Bool { mediaType.hasPrefix("image/") && url != nil }
+    var filePart: FilePart? { url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
+}
+
+/// The queued follow-up as the web's WorkspaceStore builds it from `queued-message-changed`:
+/// the backend's visible queue joined into one message.
+struct QueuedMessage: Equatable, Sendable {
+    enum DispatchMode: String, Sendable, CaseIterable {
+        /// "Send after step": delivered at the next tool boundary.
+        case toolEnd = "tool-end"
+        /// "Send after turn": waits for the turn to end.
+        case turnEnd = "turn-end"
+
+        var menuLabel: String { self == .toolEnd ? "Send after step" : "Send after turn" }
+        var statusLabel: String { self == .toolEnd ? "Sends after this step" : "Sends after this turn" }
+    }
+
+    /// Changes whenever the visible projection does, so a per-card action (Send now) resets.
+    var id: String
+    var text: String
+    var fileParts: [FilePart]
+    var reviewCount: Int
+    var sendIds: [String]
+    var dispatchMode: DispatchMode
+    var isCompaction: Bool
+    /// A message sent from an artifact: the artifact's, not a draft, so it has no Edit.
+    var isArtifactSend: Bool
+
+    init?(event ev: JSONValue) {
+        let texts = ev["queuedMessages"]?.array ?? []
+        let parts = (ev["fileParts"]?.array ?? []).compactMap(FilePart.init(json:))
+        let reviews = ev["reviews"]?.array ?? []
+        guard !texts.isEmpty || !parts.isEmpty || !reviews.isEmpty else { return nil }
+        text = ev["displayText"]?.string ?? ""
+        fileParts = parts
+        reviewCount = reviews.count
+        sendIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
+        dispatchMode = DispatchMode(rawValue: ev["queueDispatchMode"]?.string ?? "") ?? .toolEnd
+        isCompaction = ev["hasCompactionRequest"]?.bool == true
+        isArtifactSend = ev["artifactInteraction"].map { !$0.isNull } ?? false
+        let key: JSONValue = [
+            .string(text), .array(parts.map { [.string($0.mediaType), .string($0.filename ?? ""), .number(Double($0.url.count))] }),
+            .array(reviews.map { [$0["filePath"] ?? .null, $0["lineRange"] ?? .null] }),
+            .string(dispatchMode.rawValue), .bool(isCompaction), ev["artifactInteraction"]?["id"] ?? .null,
+        ]
+        id = "queued-\(ev["workspaceId"]?.string ?? "")-\(key.prettyString)"
+    }
+
+    /// What the card shows: review blocks are left out when the message carries reviews.
+    var preview: String {
+        let shown = reviewCount > 0
+            ? text.replacing(/<review>[\s\S]*?<\/review>\s*/, with: "").replacing(/<artifact_annotation\b[^>]*>[\s\S]*?<\/artifact_annotation>\s*/, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            : text
+        return shown.isEmpty ? "Queued message ready" : shown
     }
 }
 
@@ -135,8 +200,9 @@ struct HeldInput: Hashable, Sendable {
 struct RestoredInput: Equatable, Sendable {
     var seq: Int
     var text: String
+    var fileParts: [FilePart] = []
     var heldInputIds: [String]
-    /// Attachments and review notes cannot be put back in this composer, so such an input stays held.
+    /// Review notes cannot be put back in this composer, so such an input stays held.
     var textOnly: Bool
 }
 
@@ -146,10 +212,67 @@ struct RestoredInput: Equatable, Sendable {
 @Observable
 final class ChatStore {
     let workspaceId: String
-    private(set) var messages: [ChatMessage] = []
-    private(set) var caughtUp = false
+    /// The replay being built. While a reconnect replays, `heldTranscript` keeps the last complete
+    /// transcript on screen and is swapped out at `caught-up` (docs/02 §3.3).
+    ///
+    /// Until the replay catches up, changes to it notify no one: the transcript is hidden until
+    /// then, yet each replayed row re-rendered the chat and applied a snapshot, so a chat with a
+    /// few hundred rows took over ten seconds to open at 5 fps. `caught-up` (or a failed replay)
+    /// publishes the whole replay at once.
+    private(set) var rows: [ChatMessage] {
+        get {
+            access(keyPath: \.rows)
+            return rowStorage
+        }
+        set {
+            if holdsRowUpdates {
+                rowStorage = newValue
+            } else {
+                withMutation(keyPath: \.rows) { rowStorage = newValue }
+            }
+            transcriptChanged()
+        }
+        _modify {
+            access(keyPath: \.rows)
+            if holdsRowUpdates {
+                yield &rowStorage
+            } else {
+                _$observationRegistrar.willSet(self, keyPath: \.rows)
+                defer { _$observationRegistrar.didSet(self, keyPath: \.rows) }
+                yield &rowStorage
+            }
+            transcriptChanged()
+        }
+    }
+    @ObservationIgnored private var rowStorage: [ChatMessage] = []
+    private var holdsRowUpdates: Bool { !caughtUp && !replayFailed }
+    private func publishReplay() {
+        withMutation(keyPath: \.rows) {}
+        structureVersion &+= 1
+    }
+    private(set) var heldTranscript: [ChatMessage]? { didSet { transcriptChanged() } }
+    var messages: [ChatMessage] { heldTranscript ?? rows }
+
+    /// `messages` for readers that do not show streamed text (open questions, plans, todos, the
+    /// inspected call): it changes with every event except text and reasoning deltas, so their
+    /// views do not re-render on each delta.
+    var structuralMessages: [ChatMessage] {
+        _ = structureVersion
+        return untrackedMessages
+    }
+    private(set) var structureVersion = 0
+    @ObservationIgnored private var untrackedMessages: [ChatMessage] = []
+    @ObservationIgnored private var applyingTextDelta = false
+
+    private func transcriptChanged() {
+        untrackedMessages = heldTranscript ?? rows
+        if !applyingTextDelta, !holdsRowUpdates { structureVersion &+= 1 }
+    }
+    /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
+    var hasLoaded: Bool { caughtUp || heldTranscript != nil }
+    private(set) var caughtUp = false { didSet { if caughtUp, !oldValue, !replayFailed { publishReplay() } } }
     /// The server ended the replay with `historyReplayStatus: "failed"`: the rows are incomplete.
-    private(set) var replayFailed = false
+    private(set) var replayFailed = false { didSet { if replayFailed, !oldValue, !caughtUp { publishReplay() } } }
     private(set) var streamingMessageId: String?
     private(set) var lastError: String? { didSet { lastErrorFromStream = false } }
     /// `lastError` is a replayed or live `stream-error`, which a full replay re-sends while it is
@@ -157,6 +280,11 @@ final class ChatStore {
     private var lastErrorFromStream = false
     private(set) var contextTokens: Int?
     private(set) var hasQueued = false
+    private(set) var queued: QueuedMessage?
+    /// The last queued action's failure, shown on the card it belongs to.
+    private(set) var queuedActionError: (queuedId: String, message: String)?
+    /// Send now went out for this queued message: blocked until the queue changes.
+    private(set) var sendingQueuedNowId: String?
     /// Rows exist before the oldest loaded one (an earlier compaction epoch).
     private(set) var hasOlder = false
     private(set) var loadingOlder = false
@@ -167,21 +295,55 @@ final class ChatStore {
     private var task: Task<Void, Never>?
     /// The composer's draft and its sends (the web client's DraftStore, for this workspace).
     let draft: ComposerDraft
+    /// Unary calls of the composer actions (a test answers them).
+    private let call: ComposerDraft.Call
 
-    init(workspaceId: String, client: APIClient) {
+    init(workspaceId: String, client: APIClient, call injected: ComposerDraft.Call? = nil) {
         self.workspaceId = workspaceId
         self.client = client
-        draft = ComposerDraft(workspaceId: workspaceId, client: client)
-        draft.onNotAccepted = { [weak self] reason in self?.lastError = "Message not sent: \(reason)" }
+        call = injected ?? { try await client.call($0, $1) }
+        draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
+        draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
     /// take a while before `stream-start`), so the composer offers Stop, not a second Send.
-    var isStreaming: Bool { streamingMessageId != nil || preparing }
+    /// `awaitingStart` covers the gap from Send to the server's first lifecycle event, so the
+    /// status line and Stop are there from the first moment (docs/02 §4.1).
+    var isStreaming: Bool { streamingMessageId != nil || preparing || awaitingStart }
     private(set) var preparing = false
+    private(set) var awaitingStart = false
+    /// The send that set `awaitingStart` has not reached the server: a replay's snapshot predates
+    /// it, so only that send's own fate (its row, its refusal, a live event) ends the wait.
+    private var startingTurn = false
+    private var startingSendId: String?
+    /// Stop was sent and the stream has not ended yet ("Stopping…").
+    private(set) var interrupting = false
+    /// `runtime-status` detail while the runtime starts ("Starting Coder workspace…").
+    private(set) var runtimeDetail: String?
+    /// The last `stream-lifecycle` phase and abort reason (`user`, `startup`, `system`).
+    private(set) var lifecyclePhase: String?
+    private(set) var lastAbortReason: String?
+    private(set) var autoRetry: AutoRetryStatus?
+    /// When the running turn started, for the status line's elapsed time.
+    private(set) var turnStartedAt: Date?
+    /// The effective thinking level the server reported in the last `stream-start`, with its model.
+    private(set) var streamThinking: (model: String?, agentId: String?, level: ThinkingLevel)?
+    /// A refused send's reason, shown as the Not sent dock (the text is back in the field).
+    private(set) var notSent: (id: Int, reason: String)?
+    private var notSentSeq = 0
+
+    /// The subscription is down: 0 while connected, else the attempt about to run.
+    private(set) var reconnectAttempt = 0
+    private(set) var nextAttemptAt: Date?
+    private var sleeper: Task<Void, Never>?
+    /// Question answers known when the held transcript was taken (the replay rebuilds its own).
+    private var heldAnsweredQuestionIds: Set<String> = []
+    /// Replayed `stream-error`s whose rows have not arrived yet.
+    private var replayedFailures: [String: StreamFailure] = [:]
 
     var todos: [TodoItem] {
-        for m in messages.reversed() {
+        for m in structuralMessages.reversed() {
             for t in m.tools.reversed() where t.name == "todo_write" {
                 return (t.input["todos"]?.array ?? []).compactMap {
                     guard let c = $0["content"]?.string else { return nil }
@@ -196,23 +358,36 @@ final class ChatStore {
     /// The approval to show, once the replay is caught up (a replayed request may be answered later in it).
     var openApproval: SandboxApproval? { caughtUp ? sandboxApprovals.first : nil }
     private(set) var heldInputs: [HeldInput] = []
+    /// Held inputs a composer took: off the dock until the server drops them, back on it if that
+    /// fails (WorkspaceStore.acceptRestoredHeldInputs).
+    private var takenHeldIds: Set<String> = []
+    var visibleHeldInputs: [HeldInput] { takenHeldIds.isEmpty ? heldInputs : heldInputs.filter { !takenHeldIds.contains($0.id) } }
     private(set) var restoredInput: RestoredInput?
     private var restoreSeq = 0
 
     /// Tool call IDs answered by a later user message (`muxMetadata.askUserQuestionAnswer`).
     private(set) var answeredQuestionIds: Set<String> = []
+    /// Answers this store sent that no row shows yet: a replay without that row keeps them answered.
+    private var sentAnswers: Set<String> = []
+    /// Approvals and blocking questions (by tool call id) whose answer is on its way: one answer
+    /// each, whichever card (panel, dock, a remount) asks.
+    private(set) var answersInFlight: Set<String> = []
+    /// Approvals the server took: a replay of their request does not reopen them.
+    private var answeredApprovals: Set<String> = []
+    /// The question cards' choices by tool call id, kept while a card moves between panel and dock.
+    var questionForms: [String: QuestionForm] = [:]
 
     /// The newest open question. A later user row ends a blocking question's turn, but a
     /// message-delivered question stays open until a message carries its answer, so answering
     /// one moves on to the next open one.
     /// Nil until the replay is caught up: a later row may still show the question answered.
     var pendingQuestion: PendingQuestion? {
-        guard caughtUp else { return nil }
+        guard hasLoaded else { return nil }
         var laterUserRow = false
-        for m in messages.reversed() {
+        for m in structuralMessages.reversed() {
             if m.role == .user { laterUserRow = true; continue }
             for t in m.tools.reversed() where t.name == "ask_user_question" {
-                guard let q = PendingQuestion(tool: t), !answeredQuestionIds.contains(q.toolCallId) else { continue }
+                guard let q = PendingQuestion(tool: t), !(heldTranscript != nil ? heldAnsweredQuestionIds : answeredQuestionIds).contains(q.toolCallId) else { continue }
                 if laterUserRow && !q.answerByMessage { continue }
                 return q
             }
@@ -223,13 +398,13 @@ final class ChatStore {
     /// The last proposed plan, when it is the newest output and no message answered it yet (so
     /// the card shows Implement).
     var latestPlanToolId: String? {
-        guard let last = messages.last(where: { $0.role != .system }), last.role == .assistant else { return nil }
+        guard let last = structuralMessages.last(where: { $0.role != .system }), last.role == .assistant else { return nil }
         // A failed call saved no plan, so there is nothing to implement.
         guard let plan = last.tools.last(where: { $0.name == "propose_plan" }), plan.state == .done else { return nil }
         return plan.id
     }
 
-    var lastModel: String? { messages.last(where: { $0.role == .assistant && $0.model != nil })?.model }
+    var lastModel: String? { structuralMessages.last(where: { $0.role == .assistant && $0.model != nil })?.model }
 
     func start() {
         guard task == nil else { return }
@@ -241,6 +416,7 @@ final class ChatStore {
     func stop() {
         task?.cancel()
         task = nil
+        flushDeltas()
         draft.stop()
     }
 
@@ -248,21 +424,28 @@ final class ChatStore {
     /// auto-retry this one turned on for a resumed attempt, so turn it back off now.
     func close() {
         stop()
-        if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+        closed = true
+        spawnRollback()
     }
 
     private func run() async {
-        var backoff: UInt64 = 1
         while !Task.isCancelled {
+            var fresh = true
             do {
-                resetForReplay()
                 for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]]) {
-                    connectionError = nil
-                    backoff = 1
-                    apply(ev)
+                    // Reset on the first event, not before subscribing: while the server is away
+                    // the last transcript, docks and turn state stay on screen.
+                    if fresh {
+                        fresh = false
+                        beginReplay()
+                    }
+                    // Observation notifies on every write, equal or not, and this runs per event.
+                    if connectionError != nil { connectionError = nil }
+                    if reconnectAttempt != 0 { reconnectAttempt = 0 }
+                    if nextAttemptAt != nil { nextAttemptAt = nil }
+                    receive(ev)
                     if replayFailed { break }
                 }
-                // A failed replay leaves partial history, so resubscribe instead of showing it.
                 if replayFailed { connectionError = "The server could not load this chat's history." }
             } catch is CancellationError {
                 return
@@ -270,29 +453,117 @@ final class ChatStore {
                 if Task.isCancelled { return }
                 connectionError = error.localizedDescription
             }
-            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-            backoff = min(backoff * 2, 15)
+            if Task.isCancelled { return }
+            reconnectAttempt += 1
+            let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
+            nextAttemptAt = Date().addingTimeInterval(TimeInterval(delay))
+            let s = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            sleeper = s
+            await s.value
+            // The sleeper does not inherit cancellation: a stopped run must not clear the countdown of the run after it.
+            if Task.isCancelled { return }
+            nextAttemptAt = nil
         }
     }
 
+    /// The connection dock's Try Now: ends the wait before the next attempt.
+    func retryConnectionNow() {
+        sleeper?.cancel()
+        if task == nil { start() }
+    }
+
+    /// A new replay starts: the transcript on screen stays until it reaches `caught-up`.
+    func beginReplay() {
+        if caughtUp {
+            heldTranscript = rows
+            heldAnsweredQuestionIds = answeredQuestionIds
+        }
+        resetForReplay()
+    }
+
     private func resetForReplay() {
+        // The replay sends them again.
+        pendingDeltas = []
+        deltaFlush?.cancel()
+        deltaFlush = nil
         // Another client may have retried or truncated the failed turn while this one was away.
         if lastErrorFromStream { lastError = nil }
-        messages = []
-        answeredQuestionIds = []
+        rows = []
+        replayedFailures = [:]
+        answeredQuestionIds = sentAnswers
         sandboxApprovals = []
         heldInputs = []
+        queued = nil
+        hasQueued = false
         caughtUp = false
         replayFailed = false
         hasOlder = false
         autoCompacting = false
         preparing = false
+        awaitingStart = startingTurn
+        interrupting = false
+        runtimeDetail = nil
+        lifecyclePhase = nil
+        lastAbortReason = nil
+        autoRetry = nil
         streamingMessageId = nil
+    }
+
+    /// Keeps `turnStartedAt` in step with whether a turn runs.
+    private func updateTurnClock(start: Date? = nil) {
+        if isStreaming {
+            if turnStartedAt == nil { turnStartedAt = start ?? Date() }
+        } else {
+            if turnStartedAt != nil { turnStartedAt = nil }
+            if interrupting { interrupting = false }
+        }
     }
 
     // MARK: - Event application
 
+    /// Live text and reasoning deltas that are not in `rows` yet.
+    @ObservationIgnored private var pendingDeltas: [JSONValue] = []
+    @ObservationIgnored private var deltaFlush: Task<Void, Never>?
+    /// Every applied delta re-renders the transcript and re-measures the growing row; a few
+    /// chats streaming at once kept the main thread busy. Like the web's WorkspaceStore
+    /// (scheduleIdleStateBump), deltas reach the UI at most this often.
+    static let deltaInterval: Duration = .milliseconds(50)
+
+    /// A live event: text and reasoning deltas are applied together, at most every
+    /// `deltaInterval`; any other event applies the held deltas first, so the order holds.
+    func receive(_ ev: JSONValue) {
+        let type = ev["type"]?.string
+        if type == "stream-delta" || type == "reasoning-delta" {
+            pendingDeltas.append(ev)
+            if deltaFlush == nil {
+                deltaFlush = Task { [weak self] in
+                    try? await Task.sleep(for: Self.deltaInterval)
+                    guard !Task.isCancelled else { return }
+                    self?.flushDeltas()
+                }
+            }
+            return
+        }
+        flushDeltas()
+        apply(ev)
+    }
+
+    /// Applies the held deltas now.
+    func flushDeltas() {
+        deltaFlush?.cancel()
+        deltaFlush = nil
+        guard !pendingDeltas.isEmpty else { return }
+        let held = pendingDeltas
+        pendingDeltas = []
+        for ev in held { apply(ev) }
+    }
+
     func apply(_ ev: JSONValue) {
+        applyEvent(ev)
+        updateTurnClock(start: ev["type"]?.string == "stream-start" ? date(ev["startTime"]) : nil)
+    }
+
+    private func applyEvent(_ ev: JSONValue) {
         let type = ev["type"]?.string
         if type == nil || type == "message", ev["role"] != nil {
             upsertPersisted(ev)
@@ -300,24 +571,44 @@ final class ChatStore {
         }
         switch type {
         case "message-batch":
-            for m in ev["messages"]?.array ?? [] { apply(m) }
+            for m in ev["messages"]?.array ?? [] { applyEvent(m) }
         case "caught-up":
             if ev["historyReplayStatus"]?.string == "failed" {
                 replayFailed = true
                 return
             }
             caughtUp = true
+            catchUps += 1
+            // The send kept waiting through the replay arrived and its turn already ended.
+            if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
+            heldTranscript = nil
+            heldAnsweredQuestionIds = []
+            settleUnconfirmedAfterReplay()
+            // A cut-short turn that is not running any more: its open calls will not finish.
+            for i in rows.indices where rows[i].isPartial && rows[i].id != streamingMessageId {
+                rows[i].parts = Self.interruptingRunningTools(rows[i].parts)
+            }
             // A reconnect: pending sends may have settled while the stream was down.
             draft.triggerResolution(afterStop: true)
             // Servers send hasOlderHistory only to windowed clients; otherwise the replay holds
             // the active epoch, and rows before a compaction boundary are older pages.
             if let older = ev["hasOlderHistory"]?.bool {
                 hasOlder = older
-            } else if let first = messages.first {
+            } else if let first = rows.first {
                 hasOlder = (first.historySequence ?? 0) > 0
             }
         case "stream-lifecycle":
-            preparing = ev["phase"]?.string == "preparing"
+            let phase = ev["phase"]?.string
+            lifecyclePhase = phase
+            preparing = phase == "preparing"
+            if phase == "preparing" || phase == "streaming" || caughtUp { startingSendArrived() }
+            if phase != nil, phase != "preparing", !startingTurn { awaitingStart = false }
+            if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
+            if let r = ev["abortReason"]?.string { lastAbortReason = r } else if phase == "preparing" || phase == "streaming" { lastAbortReason = nil }
+        case "runtime-status":
+            runtimeDetail = ev["phase"]?.string == "ready" ? nil : ev["detail"]?.string
+        case "auto-retry-scheduled", "auto-retry-starting":
+            autoRetry = AutoRetryStatus(event: ev)
         case "auto-compaction-triggered":
             autoCompacting = true
         case "auto-compaction-completed":
@@ -332,8 +623,18 @@ final class ChatStore {
             }
             upsert(m)
             streamingMessageId = id
-            lastError = nil
+            startingSendArrived()
+            awaitingStart = false
+            runtimeDetail = nil
+            autoRetry = nil
+            lastAbortReason = nil
+            if let level = ev["thinkingLevel"]?.string.flatMap(ThinkingLevel.init(rawValue:)) {
+                streamThinking = (m.model, m.agentId, level)
+            }
+            if lastErrorFromStream { lastError = nil }
         case "stream-delta":
+            applyingTextDelta = true
+            defer { applyingTextDelta = false }
             mutate(ev["messageId"]?.string) { m in
                 let delta = ev["delta"]?.string ?? ""
                 if case .text(let pid, let t)? = m.parts.last {
@@ -344,6 +645,8 @@ final class ChatStore {
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
         case "reasoning-delta":
+            applyingTextDelta = true
+            defer { applyingTextDelta = false }
             mutate(ev["messageId"]?.string) { m in
                 let delta = ev["delta"]?.string ?? ""
                 if m.reasoningStartedAt == nil { m.reasoningStartedAt = date(ev["timestamp"]) ?? Date() }
@@ -383,10 +686,10 @@ final class ChatStore {
             }
         case "bash-output":
             guard let tid = ev["toolCallId"]?.string, let text = ev["text"]?.string else { return }
-            for mi in messages.indices.reversed() {
-                if let pi = messages[mi].parts.firstIndex(where: { $0.id == tid }), case .tool(var t) = messages[mi].parts[pi] {
+            for mi in rows.indices.reversed() {
+                if let pi = rows[mi].parts.firstIndex(where: { $0.id == tid }), case .tool(var t) = rows[mi].parts[pi] {
                     t.liveOutput += text
-                    messages[mi].parts[pi] = .tool(t)
+                    rows[mi].parts[pi] = .tool(t)
                     return
                 }
             }
@@ -409,21 +712,24 @@ final class ChatStore {
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
+            autoRetry = nil
             draft.onSendEvent()
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
         case "restore-to-input":
             draft.onSendEvent()
             // Per send: one this composer's draft still retains comes back through the draft
             // (not accepted) instead, so inserting it here would show it twice.
             var restored = ev["text"]?.string ?? ""
-            var textOnly = (ev["fileParts"]?.array ?? []).isEmpty && (ev["reviews"]?.array ?? []).isEmpty
+            var parts = (ev["fileParts"]?.array ?? []).compactMap(FilePart.init(json:))
+            var textOnly = (ev["reviews"]?.array ?? []).isEmpty
             if let inputs = ev["inputs"]?.array {
                 let rest = inputs.filter { !($0["sendIds"]?.array ?? []).compactMap(\.string).contains(where: draft.retains) }
                 restored = rest.compactMap { $0["text"]?.string }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-                textOnly = rest.allSatisfy { ($0["fileParts"]?.array ?? []).isEmpty && ($0["reviews"]?.array ?? []).isEmpty }
+                parts = rest.flatMap { ($0["fileParts"]?.array ?? []).compactMap(FilePart.init(json:)) }
+                textOnly = rest.allSatisfy { ($0["reviews"]?.array ?? []).isEmpty }
             }
             restoreSeq += 1
-            restoredInput = RestoredInput(seq: restoreSeq, text: restored,
+            restoredInput = RestoredInput(seq: restoreSeq, text: restored, fileParts: parts,
                                           heldInputIds: (ev["heldInputIds"]?.array ?? []).compactMap(\.string),
                                           textOnly: textOnly)
         case "held-inputs-changed":
@@ -436,39 +742,61 @@ final class ChatStore {
         case "bash-sandbox-approval":
             guard let tid = ev["toolCallId"]?.string else { return }
             sandboxApprovals.removeAll { $0.toolCallId == tid }
-            if ev["pending"]?.bool == true {
+            if ev["pending"]?.bool == true, !answeredApprovals.contains(tid) {
                 sandboxApprovals.append(SandboxApproval(toolCallId: tid, script: ev["script"]?.string ?? "", reason: ev["reason"]?.string ?? ""))
             }
         case "stream-abort":
             sandboxApprovals = []
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
+            lastAbortReason = ev["abortReason"]?.string ?? lastAbortReason
             mutate(ev["messageId"]?.string) { m in
                 m.isStreaming = false
-                m.parts = m.parts.map { p in
-                    if case .tool(var t) = p, t.state == .running { t.state = .failed; t.endedAt = Date(); return .tool(t) }
-                    return p
-                }
+                m.isPartial = true
+                m.parts = Self.interruptingRunningTools(m.parts)
             }
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
         case "auto-retry-abandoned":
+            autoRetry = AutoRetryStatus(event: ev)
             // The retries ended without another stream-end or stream-abort.
-            if autoRetryRollbackPending { Task { await rollbackAutoRetry() } }
+            spawnRollback()
         case "stream-error", "error":
-            lastError = ev["error"]?.string ?? "Stream failed"
-            lastErrorFromStream = true
-            mutate(ev["messageId"]?.string) { m in m.isStreaming = false }
+            let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
+            if let id = ev["messageId"]?.string {
+                if !caughtUp, !rows.contains(where: { $0.id == id }) {
+                    // A replay sends the turn's error before the history: its row comes later.
+                    replayedFailures[id] = failure
+                } else {
+                    mutate(id) { m in
+                        m.isStreaming = false
+                        m.failure = failure
+                        m.parts = Self.interruptingRunningTools(m.parts)
+                    }
+                }
+            } else {
+                lastError = failure.message
+                lastErrorFromStream = true
+            }
             streamingMessageId = nil
+            if caughtUp { startingSendArrived() }
+            if !startingTurn { awaitingStart = false }
+            preparing = false
         case "usage-delta":
             if let n = ev["usage"]?["inputTokens"]?.int { contextTokens = n }
         case "delete":
             let seqs = Set((ev["historySequences"]?.array ?? []).compactMap(\.int))
-            let deleted = messages.filter { $0.historySequence.map(seqs.contains) ?? false }
-            messages.removeAll { $0.historySequence.map(seqs.contains) ?? false }
+            let deleted = rows.filter { $0.historySequence.map(seqs.contains) ?? false }
+            rows.removeAll { $0.historySequence.map(seqs.contains) ?? false }
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
+            sentAnswers.subtract(deleted.flatMap(\.answersQuestionIds))
         case "queued-message-changed":
-            hasQueued = ev["hasQueuedMessages"]?.bool ?? false
-            draft.onQueuedSends((ev["sendIds"]?.array ?? []).compactMap(\.string))
+            queued = QueuedMessage(event: ev)
+            hasQueued = ev["hasQueuedMessages"]?.bool ?? (queued != nil)
+            if sendingQueuedNowId != queued?.id { sendingQueuedNowId = nil }
+            if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
+            let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
+            if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
+            draft.onQueuedSends(queuedIds)
         default:
             break
         }
@@ -476,13 +804,15 @@ final class ChatStore {
 
     private func upsertPersisted(_ ev: JSONValue) {
         // The row that accepts a send carries its id: resolve that send's draft entry.
-        if caughtUp, ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
-            draft.onSendEvent(rowSendIds: ids.compactMap(\.string))
+        if ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
+            let rowIds = ids.compactMap(\.string)
+            if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
+            if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
         }
         guard let m = persistedMessage(ev) else { return }
-        if m.parts.isEmpty, m.role == .assistant, messages.contains(where: { $0.id == m.id }) { return }
+        if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
         var merged = m
-        if let existing = messages.first(where: { $0.id == m.id }) {
+        if let existing = rows.first(where: { $0.id == m.id }) {
             merged.isStreaming = existing.isStreaming && streamingMessageId == m.id
             merged.reasoningStartedAt = existing.reasoningStartedAt
             merged.reasoningEndedAt = existing.reasoningEndedAt
@@ -502,12 +832,19 @@ final class ChatStore {
         if roleS == "user", let t = ev["parts"]?[0]?["text"]?.string, t.hasPrefix("<notification>") { return nil }
         let answered = (meta?["muxMetadata"]?["askUserQuestionAnswer"]).map { a in (a.array ?? [a]).compactMap { $0["toolCallId"]?.string } } ?? []
         answeredQuestionIds.formUnion(answered)
+        sentAnswers.subtract(answered)
         let role = ChatRole(rawValue: roleS) ?? .system
         guard role != .system else { return nil }
         var m = ChatMessage(id: id, role: role, parts: Self.parseParts(ev["parts"]?.array ?? [], messageId: id),
                             model: meta?["model"]?.string, agentId: meta?["agentId"]?.string,
                             timestamp: date(meta?["timestamp"]), historySequence: meta?["historySequence"]?.int)
         m.files = (ev["parts"]?.array ?? []).compactMap(AttachedFile.init(part:))
+        if role == .assistant {
+            m.isPartial = meta?["partial"]?.bool == true
+            if let e = meta?["error"]?.string, !e.isEmpty { m.failure = StreamFailure(message: e, type: meta?["errorType"]?.string ?? "unknown") }
+            if m.failure == nil, let f = replayedFailures.removeValue(forKey: id) { m.failure = f }
+            if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
+        }
         m.answersQuestionIds = answered
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
@@ -523,17 +860,19 @@ final class ChatStore {
 
     /// Prepends the page of history before the oldest loaded row (`workspace.history.loadMore`).
     func loadOlder() async {
-        guard hasOlder, !loadingOlder, let first = messages.first, let seq = first.historySequence else { return }
+        guard hasOlder, !loadingOlder, let first = rows.first, let seq = first.historySequence else { return }
         loadingOlder = true
         defer { loadingOlder = false }
         do {
-            let res = try await client.call("workspace/history/loadMore", [
+            let res = try await call("workspace/history/loadMore", [
                 "workspaceId": .string(workspaceId),
                 "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)],
             ])
-            let known = Set(messages.map(\.id))
+            // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
+            guard rows.first?.id == first.id else { return }
+            let known = Set(rows.map(\.id))
             let older = (res["messages"]?.array ?? []).compactMap(persistedMessage).filter { !known.contains($0.id) }
-            messages.insert(contentsOf: older, at: 0)
+            rows.insert(contentsOf: older, at: 0)
             hasOlder = res["hasOlder"]?.bool ?? false
         } catch {
             lastError = error.localizedDescription
@@ -541,22 +880,30 @@ final class ChatStore {
     }
 
     private func upsert(_ m: ChatMessage) {
-        if let i = messages.firstIndex(where: { $0.id == m.id }) { messages[i] = m } else { messages.append(m) }
+        if let i = rows.firstIndex(where: { $0.id == m.id }) { rows[i] = m } else { rows.append(m) }
     }
 
     private func mutate(_ id: String?, _ f: (inout ChatMessage) -> Void) {
         guard let id else { return }
-        if messages.firstIndex(where: { $0.id == id }) == nil {
+        if rows.firstIndex(where: { $0.id == id }) == nil {
             var m = ChatMessage(id: id, role: .assistant, parts: [])
             m.isStreaming = true
-            messages.append(m)
+            rows.append(m)
         }
-        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
-        f(&messages[i])
+        guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
+        f(&rows[i])
     }
 
     private func date(_ v: JSONValue?) -> Date? { Self.date(v) }
     private static func date(_ v: JSONValue?) -> Date? { v?.double.map { Date(timeIntervalSince1970: $0 / 1000) } }
+
+    /// A call still marked running in a turn that ended will not finish: Interrupted, not Failed.
+    static func interruptingRunningTools(_ parts: [ChatPart]) -> [ChatPart] {
+        parts.map { p in
+            if case .tool(var t) = p, t.state == .running, t.name != "ask_user_question" { t.state = .interrupted; t.endedAt = t.endedAt ?? Date(); return .tool(t) }
+            return p
+        }
+    }
 
     static func failed(_ output: JSONValue?) -> Bool {
         guard let o = output else { return false }
@@ -574,7 +921,11 @@ final class ChatStore {
                 if case .text(let pid, let prev)? = out.last { out[out.count - 1] = .text(id: pid, prev + t) }
                 else { out.append(.text(id: "\(messageId)-t\(i)", t)) }
             case "reasoning":
-                out.append(.reasoning(id: "\(messageId)-r\(i)", p["text"]?.string ?? ""))
+                // History stores one reasoning part per streamed delta; adjacent ones are one block,
+                // joined with no separator (web: mergeAdjacentParts in displayedMessageBuilder.ts).
+                let t = p["text"]?.string ?? ""
+                if case .reasoning(let pid, let prev)? = out.last { out[out.count - 1] = .reasoning(id: pid, prev + t) }
+                else { out.append(.reasoning(id: "\(messageId)-r\(i)", t)) }
             case "dynamic-tool":
                 let state = p["state"]?.string
                 let output = p["output"]
@@ -603,31 +954,364 @@ final class ChatStore {
 
     /// A composer send, as the web composer makes it: recorded in the draft, then sent; the
     /// draft reports whether the backend took it (ComposerDraft).
-    func send(_ text: String, model: String, agentId: String, thinking: ThinkingLevel?) async throws {
-        var options: [String: JSONValue] = [
-            "model": .string(model), "agentId": .string(agentId),
-            "muxMetadata": ["type": "normal", "requestedModel": .string(model)],
-        ]
+    /// `attachments` are the composer's (provider ones go as file parts, staged ones as the
+    /// message's `<attached-files>` notice); `dispatch` is the web's "Send after turn" choice
+    /// while a turn runs (the default, after step, sends no mode).
+    /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
+    func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
+              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
+              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:]) async throws {
+        // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
+        let model = oneShot?.model ?? model
+        let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
+        var meta = metadata?.object ?? ["type": "normal"]
+        meta["requestedModel"] = .string(model)
+        var options: [String: JSONValue] = selection.merging(["model": .string(model), "agentId": .string(agentId)]) { _, new in new }
         if let thinking { options["thinkingLevel"] = .string(thinking.rawValue) }
+        if let oneShot {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = String(trimmed.dropLast(oneShot.message.count)).replacing(/\s+$/, with: "")
+            if !prefix.isEmpty {
+                meta["rawCommand"] = .string(StagedAttachmentNotice.append(trimmed, attachments))
+                meta["commandPrefix"] = .string(prefix)
+            }
+            options["skipAiSettingsPersistence"] = true
+            if oneShot.model != nil { options["autoModelRouting"] = false }
+            if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
+        }
+        options["muxMetadata"] = .object(meta)
+        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        let parts = attachments.compactMap(\.filePart)
+        if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
+        let startsTurn = !isStreaming
+        if startsTurn {
+            awaitingStart = true
+            startingTurn = true
+            startingSendId = nil
+            updateTurnClock()
+        }
         do {
-            try await draft.send(message: text, options: options)
+            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            if startsTurn, startingTurn {
+                if let id { startingSendId = id } else { endStartingTurn() }
+            }
         } catch {
-            lastError = "Message not sent: \(error.localizedDescription)"
+            if startsTurn, startingTurn { endStartingTurn() }
+            reportNotSent(error.localizedDescription)
             throw error
         }
     }
 
+    private func startingSendArrived() {
+        startingTurn = false
+        startingSendId = nil
+    }
+
+    private func endStartingTurn() {
+        startingSendArrived()
+        awaitingStart = false
+        updateTurnClock()
+    }
+
+    /// A refused send: its text is back in the field, its reason shows as the Not sent dock. Only
+    /// the send that started the wait for a turn ends it: another may still be on its way.
+    func reportNotSent(_ reason: String, sendId: String? = nil) {
+        if let sendId, sendId == startingSendId { endStartingTurn() }
+        updateTurnClock()
+        notSentSeq += 1
+        notSent = (notSentSeq, reason)
+    }
+
+    func dismissNotSent() { notSent = nil }
+
     func report(_ error: String) { lastError = error }
+    func dismissError() { lastError = nil }
+
+    // MARK: - Queued message (ChatPane's queued card handlers)
+
+    /// Edit: the queue is cleared, then its content goes back into the composer.
+    /// The clear races the dispatch and its reply can be lost, so the sends' status decides:
+    /// one the agent already got is not restored, one the clear took is restored either way.
+    func editQueued() async {
+        guard let q = queued, !q.isArtifactSend else { return }
+        let failure = await clearQueue()
+        if let failure, case APIError.rejected = failure {
+            queuedActionError = (q.id, failure.localizedDescription)
+            return
+        }
+        let fate = await queuedFate(q)
+        if fate == .sent { return }
+        if let failure, fate != .gone {
+            queuedActionError = (q.id, failure.localizedDescription)
+            return
+        }
+        draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+    }
+
+    /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
+    /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft);
+    /// here the draft drops the sends it would get back.
+    func removeQueued() async {
+        guard let q = queued else { return }
+        queuedActionError = nil
+        // Before the clear: its queue event can resolve the sends before the reply arrives.
+        draft.discardQueued(q.sendIds)
+        guard let failure = await clearQueue() else { return }
+        if case APIError.rejected = failure {} else if let fate = await queuedFate(q), fate != .held { return }
+        draft.keepQueued(q.sendIds)
+        queuedActionError = (q.id, failure.localizedDescription)
+    }
+
+    private func clearQueue() async -> Error? {
+        do {
+            _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    private enum QueuedFate { case sent, held, gone }
+
+    /// Where a queued message's sends are now; nil when that cannot be told.
+    private func queuedFate(_ q: QueuedMessage) async -> QueuedFate? {
+        guard !q.sendIds.isEmpty,
+              let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(q.sendIds.map { .string($0) })])
+        else { return nil }
+        let statuses = ((v["data"] ?? v)["statuses"]?.array ?? []).compactMap { $0["status"]?.string }
+        if statuses.contains("accepted") { return .sent }
+        if statuses.contains("pending") { return .held }
+        return statuses.contains("not-accepted") ? .gone : nil
+    }
+
+    func setQueueDispatchMode(_ mode: QueuedMessage.DispatchMode) async {
+        guard let q = queued else { return }
+        queuedActionError = nil
+        do {
+            let r = try await call("workspace/setQueuedMessageDispatchMode", ["workspaceId": .string(workspaceId), "queueDispatchMode": .string(mode.rawValue)])
+            if r["data"]?.bool == false { queuedActionError = (q.id, "The queued message is no longer available.") }
+        } catch {
+            queuedActionError = (q.id, error.localizedDescription)
+        }
+    }
+
+    /// Send now: interrupts the turn so the queue runs at once. Only while a turn runs, once per
+    /// queued message (the interrupt can answer before the queue change arrives).
+    func sendQueuedNow() async {
+        guard let q = queued, isStreaming, sendingQueuedNowId != q.id else { return }
+        queuedActionError = nil
+        sendingQueuedNowId = q.id
+        do {
+            _ = try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
+        } catch {
+            if sendingQueuedNowId == q.id { sendingQueuedNowId = nil }
+            queuedActionError = (q.id, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Slash commands
+
+    private(set) var skills: [InvocableSkill] = []
+    private(set) var pluginCommands: [PluginSlashCommand] = []
+
+    /// The slash menu's sources, as the web composer loads them for a workspace.
+    func loadSlashSources() async {
+        if let r = try? await call("agentSkills/list", ["workspaceId": .string(workspaceId)]) {
+            skills = InvocableSkill.list(r)
+        }
+        if let r = try? await call("workspace/plugins/slashCommands/list", ["workspaceId": .string(workspaceId)]) {
+            pluginCommands = (r.array ?? []).compactMap(PluginSlashCommand.init(json:))
+        }
+    }
+
+    /// What the web's toast would say after a command ran.
+    private(set) var commandNotice: (id: Int, text: String)?
+    private var noticeSeq = 0
+
+    private func notice(_ text: String) {
+        noticeSeq += 1
+        commandNotice = (noticeSeq, text)
+    }
+
+    func dismissNotice(_ id: Int) {
+        if commandNotice?.id == id { commandNotice = nil }
+    }
+
+    /// /clear: `workspace.truncateHistory` of all of it, or with --soft `workspace.resetContext`.
+    /// The composer is cleared first and gets its text back on a failure (the web's restore).
+    func clear(soft: Bool, typed: String) async {
+        guard caughtUp else {
+            lastError = Self.transcriptLoading
+            return
+        }
+        draft.setText("")
+        do {
+            if soft {
+                let r = try await call("workspace/resetContext", ["workspaceId": .string(workspaceId)])
+                if r["data"]?.string == "reset" { draft.setAttachments([]) }
+                notice(r["data"]?.string == "noop" ? "No context to reset" : "Context reset; history preserved")
+            } else {
+                _ = try await call("workspace/truncateHistory", ["workspaceId": .string(workspaceId), "percentage": .number(1)])
+                draft.setAttachments([])
+                notice("Chat history cleared")
+            }
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
+        }
+    }
+
+    static let transcriptLoading = "Transcript is still loading. Wait until it is up to date before sending or editing."
+
+    /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
+    func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
+                 attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
+                 fromComposer: Bool = true) async {
+        // One at a time: a second Send while this one starts would compact twice.
+        guard !compacting else { return }
+        compacting = true
+        defer { compacting = false }
+        // Cleared before the first await, so text typed meanwhile stays.
+        if fromComposer { draft.setText("") }
+        let requestsBefore = compactionMarker
+        let config = try? await call("config/getConfig", nil)
+        var options = base
+        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        // applyCompactionOverrides: the compact agent's Settings reasoning (or its implicit Exec
+        // base's) outranks the chat's.
+        if let mode = AgentDefaults.configured(config, agentId: "compact", bases: [:]).reasoningMode {
+            options["reasoningMode"] = .string(mode)
+        }
+        let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
+                                                   continueMessage: continueMessage, attachments: attachments, base: options,
+                                                   compactDefaults: config?["agentAiDefaults"]?["compact"])
+        do {
+            _ = try await call("workspace/sendMessage", body)
+            if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
+            notice(continueMessage != nil ? "Compaction started. Will continue automatically after completion."
+                                          : "Compaction started. AI will summarize the conversation.")
+        } catch {
+            let reason = error.localizedDescription
+            settleUnconfirmed(taken: { s in s.compactionMarker != requestsBefore || s.queued?.isCompaction == true },
+                              notTaken: { s in
+                                  if fromComposer { s.draft.restore(typed) }
+                                  s.lastError = reason
+                              })
+        }
+    }
+
+    private var compacting = false
+    /// Changes when a compaction request or summary row arrives.
+    private var compactionMarker: [String] {
+        rows.compactMap { m in
+            switch m.compaction {
+            case .request?, .summary?: m.id
+            default: nil
+            }
+        }
+    }
+
+    // MARK: - Attachments
+
+    /// Stages a file that is not an image or PDF into the workspace (`workspace.stageAttachment`).
+    func stageAttachment(data: Data, filename: String, mediaType: String?) async throws -> DraftAttachment {
+        let r = try await call("workspace/stageAttachment", AttachmentRules.stageRequest(workspaceId: workspaceId, data: data, filename: filename, mediaType: mediaType))
+        guard let d = r["data"], let path = d["stagedPath"]?.string else { throw APIError.decoding }
+        return DraftAttachment(kind: .staged(stagedPath: path, sizeBytes: d["sizeBytes"]?.int ?? data.count),
+                               mediaType: d["mediaType"]?.string ?? "application/octet-stream", filename: d["filename"]?.string ?? filename)
+    }
+
+    /// Files picked or pasted while they are being read, scaled or staged (Send waits for them).
+    private(set) var processingAttachments = 0
+
+    // MARK: - Deferred send
+
+    /// A Send made while reconnecting (ChatView sends it once the replay is back). Kept here, so
+    /// leaving the chat does not forget it.
+    var deferredSend: QueuedMessage.DispatchMode?
+    /// Replays that caught up: a count, so a view sees one that began and caught up between two
+    /// of its updates, when `caughtUp` looks unchanged.
+    private(set) var catchUps = 0
+
+    /// The deferred Send to make now: it waits for files still being read, and an emptied
+    /// composer cancels it.
+    func deferredSendToMake() -> QueuedMessage.DispatchMode? {
+        guard let mode = deferredSend else { return nil }
+        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.visibleAttachments.isEmpty {
+            deferredSend = nil
+            return nil
+        }
+        return processingAttachments == 0 ? mode : nil
+    }
+
+    /// A pick counts from the tap, before its files are read, so Send waits for photos that are
+    /// still loading.
+    func attachFiles(count: Int, loading load: @escaping @MainActor () async -> [PickedFile]) {
+        processingAttachments += count
+        Task {
+            let files = await load()
+            // attachFiles counts the files it got in this same step.
+            processingAttachments = max(0, processingAttachments - count)
+            await attachFiles(files)
+        }
+    }
+
+    /// The web's attachFiles: each file becomes an inline image/PDF or a staged file; the ones
+    /// that worked join the composer together, and each failure is reported.
+    func attachFiles(_ files: [PickedFile]) async {
+        processingAttachments += files.count
+        let tasks = files.map { f in
+            Task { () -> Result<DraftAttachment, Error> in
+                defer { processingAttachments = max(0, processingAttachments - 1) }
+                do {
+                    if let type = AttachmentRules.providerMediaType(mediaType: f.mediaType, filename: f.filename) {
+                        return .success(try await Task.detached { try AttachmentRules.providerAttachment(data: f.data, mediaType: type, filename: f.filename) }.value)
+                    }
+                    return .success(try await stageAttachment(data: f.data, filename: f.filename, mediaType: f.mediaType))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+        var outcomes: [Result<DraftAttachment, Error>] = []
+        for t in tasks { outcomes.append(await t.value) }
+        let added = outcomes.compactMap { try? $0.get() }
+        let failures = outcomes.compactMap { o -> String? in if case .failure(let e) = o { e.localizedDescription } else { nil } }
+        draft.addAttachments(added)
+        let resized = added.compactMap(\.resizeInfo)
+        if resized.count == 1, let r = resized.first {
+            notice("Image resized from \(r["originalWidth"]?.int ?? 0)×\(r["originalHeight"]?.int ?? 0) to \(r["newWidth"]?.int ?? 0)×\(r["newHeight"]?.int ?? 0)")
+        } else if resized.count > 1 {
+            notice("\(resized.count) images resized to fit provider limits")
+        }
+        if let f = failures.first { lastError = f }
+    }
 
     func takeRestoredInput() -> RestoredInput? {
         defer { restoredInput = nil }
         return restoredInput
     }
 
+    /// The composer took a restored input: once the draft holds it on the server, the held copy
+    /// goes; until then the dock does not offer it again.
+    @discardableResult
+    func acceptRestored(_ heldInputIds: [String]) -> Task<Void, Never> {
+        takenHeldIds.formUnion(heldInputIds)
+        return Task {
+            defer { takenHeldIds.subtract(heldInputIds) }
+            guard !heldInputIds.isEmpty else { return }
+            guard await draft.save() else {
+                lastError = "Could not save a returned message to the draft"
+                return
+            }
+            await discardHeld(heldInputIds)
+        }
+    }
+
     /// Sends a held input as it was queued (the web HeldInput banner's Send).
     func sendHeld(_ id: String) async {
         do {
-            try await client.call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+            try await call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
         } catch {
             lastError = "Could not send a returned message: \(error.localizedDescription)"
         }
@@ -637,7 +1321,7 @@ final class ChatStore {
     func discardHeld(_ ids: [String]) async {
         for id in ids {
             do {
-                try await client.call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+                try await call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
                 heldInputs.removeAll { $0.id == id }
             } catch {
                 lastError = "Could not clear a returned message: \(error.localizedDescription)"
@@ -646,11 +1330,17 @@ final class ChatStore {
     }
 
     func answerSandbox(_ approval: SandboxApproval, approved: Bool) async throws {
+        let id = approval.toolCallId
+        // One answer per block: a second could send the opposite choice.
+        guard !answersInFlight.contains(id), !answeredApprovals.contains(id) else { return }
+        answersInFlight.insert(id)
+        defer { answersInFlight.remove(id) }
         do {
-            try await client.call("workspace/answerSandboxApproval", [
+            _ = try await call("workspace/answerSandboxApproval", [
                 "workspaceId": .string(workspaceId), "toolCallId": .string(approval.toolCallId), "approved": .bool(approved),
             ])
-            sandboxApprovals.removeAll { $0.toolCallId == approval.toolCallId }
+            answeredApprovals.insert(id)
+            sandboxApprovals.removeAll { $0.toolCallId == id }
         } catch {
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
@@ -660,16 +1350,126 @@ final class ChatStore {
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
         await draft.abortRetries()
+        if isStreaming { interrupting = true }
         do {
-            try await client.call("workspace/interruptStream", [
+            _ = try await call("workspace/interruptStream", [
                 "workspaceId": .string(workspaceId),
                 // A user Stop dismisses owed bash-monitor output instead of waking the agent on it.
                 "options": ["retireBashMonitorAttention": true],
             ])
         } catch {
+            interrupting = false
             lastError = "Could not stop: \(error.localizedDescription)"
             throw error
         }
+    }
+
+    // MARK: - Retry and continue (RetryBarrier, InterruptedBarrier)
+
+    /// Why the last retry or continue did not start, shown on its card.
+    private(set) var retryError: String?
+    private(set) var retrying = false
+
+    /// RetryBarrier's Stop while an automatic retry is armed: stopStream with disableAutoRetry.
+    func stopRetrying() async {
+        retryError = nil
+        await draft.abortRetries()
+        do {
+            _ = try await call("workspace/interruptStream", [
+                "workspaceId": .string(workspaceId),
+                "options": ["disableAutoRetry": true, "retireBashMonitorAttention": true],
+            ])
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// RetryBarrier's Retry: auto-retry on for this attempt (rolled back once it ends), then
+    /// `resumeStream` with the composer's options.
+    func retry(options: [String: JSONValue]) async {
+        guard !retrying else { return }
+        retrying = true
+        retryError = nil
+        defer { retrying = false }
+        // The attempt's events are still to come: like a send, the turn shows as starting so the
+        // card offers no second Retry that would roll this attempt's auto-retry back.
+        let startsTurn = !isStreaming
+        if startsTurn {
+            awaitingStart = true
+            updateTurnClock()
+        }
+        var started = false
+        defer {
+            if startsTurn, !started, awaitingStart, !startingTurn {
+                awaitingStart = false
+                updateTurnClock()
+            }
+        }
+        do {
+            guard try await enableAutoRetryForOneAttempt() else { return }
+            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() } else { started = true }
+        } catch {
+            retryError = error.localizedDescription
+            await rollbackAutoRetry()
+        }
+    }
+
+    /// `setAutoRetryEnabled(true)` for one attempt, after any rollback of the attempt before
+    /// (which would otherwise land after this enable). False when the store closed meanwhile:
+    /// nothing would see the attempt end, so the enable is rolled back at once.
+    private func enableAutoRetryForOneAttempt() async throws -> Bool {
+        await rollbackTask?.value
+        let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
+        if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
+        if closed {
+            await rollbackAutoRetry()
+            return false
+        }
+        return true
+    }
+
+    /// The Interrupted line's Continue (useResumeStream): a plain `resumeStream`. A user asked
+    /// to stop, so the auto-retry preference is left as it is.
+    func resume(options: [String: JSONValue]) async {
+        guard !retrying else { return }
+        retrying = true
+        retryError = nil
+        defer { retrying = false }
+        do {
+            _ = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+        } catch {
+            retryError = error.localizedDescription
+        }
+    }
+
+    /// The Start Here confirmation's OK (useStartHere): this reply becomes a compaction boundary
+    /// that later requests start from; the history before it stays.
+    func startHere(from m: ChatMessage) async throws {
+        guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
+        let id = "start-here-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(9).lowercased())"
+        var meta: [String: JSONValue] = ["timestamp": .number(Date().timeIntervalSince1970 * 1000), "compacted": "user"]
+        if let a = m.agentId { meta["agentId"] = .string(a) }
+        let summary: JSONValue = [
+            "id": .string(id), "role": "assistant",
+            "parts": m.text.isEmpty ? [] : [["type": "text", "text": .string(m.text), "state": "done"]],
+            "metadata": .object(meta),
+        ]
+        _ = try await call("workspace/replaceChatHistory", [
+            "workspaceId": .string(workspaceId), "summaryMessage": summary, "mode": "append-compaction-boundary",
+        ])
+    }
+
+    // MARK: - Agents
+
+    /// `agents.list` for this workspace, as AgentContext loads it; nil until it loads.
+    private(set) var agents: [AgentDescriptor]?
+
+    func loadAgents(projectPath: String?) async {
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        if let projectPath, !projectPath.isEmpty { body["projectPath"] = .string(projectPath) }
+        guard let r = try? await call("agents/list", .object(body)) else { return }
+        agents = (r.array ?? []).compactMap(AgentDescriptor.init(json:))
     }
 
     /// Answers a question card as the web card does. A message-delivered question takes a normal
@@ -679,6 +1479,7 @@ final class ChatStore {
     func answer(_ q: PendingQuestion, answers: QuestionAnswers, options: [String: JSONValue]) async throws {
         guard q.answerByMessage else { return try await answer(toolCallId: q.toolCallId, answers: answers.answers, options: options) }
         answeredQuestionIds.insert(q.toolCallId)
+        sentAnswers.insert(q.toolCallId)
         let message = answers.message(toolCallId: q.toolCallId)
         // A retry of the unconfirmed answer reuses its send id, so a lost reply of an accepted
         // send cannot add a second answer row (the web's useNonBlockingAnswerSender).
@@ -693,12 +1494,13 @@ final class ChatStore {
         opts["sendId"] = .string(sendId)
         opts["muxMetadata"] = ["type": "normal", "askUserQuestionAnswer": ["toolCallId": .string(q.toolCallId), "answers": .object(answers.answers.mapValues { .string($0) })]]
         do {
-            try await client.call("workspace/sendMessage", [
+            _ = try await call("workspace/sendMessage", [
                 "workspaceId": .string(workspaceId), "message": .string(message), "options": .object(opts),
             ])
             if pendingAnswer?.sendId == sendId { pendingAnswer = nil }
         } catch {
             answeredQuestionIds.remove(q.toolCallId)
+            sentAnswers.remove(q.toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
         }
@@ -712,19 +1514,25 @@ final class ChatStore {
     private var autoRetryRollbackPending = false
 
     func answer(toolCallId: String, answers: [String: String], options: [String: JSONValue]) async throws {
+        guard !answersInFlight.contains(toolCallId) else { return }
+        answersInFlight.insert(toolCallId)
         do {
-            try await client.call("workspace/answerAskUserQuestion", [
+            _ = try await call("workspace/answerAskUserQuestion", [
                 "workspaceId": .string(workspaceId), "toolCallId": .string(toolCallId),
                 "answers": .object(answers.mapValues { .string($0) }),
             ])
         } catch {
+            answersInFlight.remove(toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
             throw error
         }
+        answersInFlight.remove(toolCallId)
+        // Taken: the card goes, as the turn will end the call.
+        answeredQuestionIds.insert(toolCallId)
+        sentAnswers.insert(toolCallId)
         do {
-            let enabled = try await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
-            if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
-            let resumed = try await client.call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            guard try await enableAutoRetryForOneAttempt() else { return }
+            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
             if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
         } catch {
             lastError = "Answer sent, but the agent did not continue: \(error.localizedDescription)"
@@ -732,10 +1540,18 @@ final class ChatStore {
         }
     }
 
+    private var closed = false
+    private var rollbackTask: Task<Void, Never>?
+
+    private func spawnRollback() {
+        guard autoRetryRollbackPending else { return }
+        rollbackTask = Task { await rollbackAutoRetry() }
+    }
+
     private func rollbackAutoRetry() async {
         guard autoRetryRollbackPending else { return }
         autoRetryRollbackPending = false
-        _ = try? await client.call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
+        _ = try? await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
     }
 
     /// propose_plan Implement, as the web card runs it: with the server's
@@ -743,10 +1559,14 @@ final class ChatStore {
     /// boundary ("Start Here"), then "Implement the plan" goes to Exec with the model and thinking
     /// pinned (classifying that prompt would reroute them on text that says nothing of the plan).
     func implement(plan: ToolCall, planFile: String?, options: [String: JSONValue]) async throws {
-        let config = try? await client.call("config/getConfig")
+        // Held by the store, not the view: a view made again while the message is on its way
+        // (or queued) must not send a second one.
+        guard !implementingPlanIds.contains(plan.id) else { return }
+        implementingPlanIds.insert(plan.id)
+        let config = try? await call("config/getConfig", nil)
         if config?["taskSettings"]?["proposePlanImplementReplacesChatHistory"]?.bool == true {
             let summary = Self.startHereMessage(plan: plan, planFile: planFile)
-            _ = try? await client.call("workspace/replaceChatHistory", [
+            _ = try? await call("workspace/replaceChatHistory", [
                 "workspaceId": .string(workspaceId), "summaryMessage": summary,
                 "mode": "append-compaction-boundary", "deletePlanFile": false,
             ])
@@ -757,11 +1577,46 @@ final class ChatStore {
         opts["autoThinkingLevel"] = false
         opts["savedAutoRouting"] = ["model": false, "thinkingLevel": false]
         do {
-            try await client.call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": "Implement the plan", "options": .object(opts)])
+            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(Self.implementMessage), "options": .object(opts)])
         } catch {
-            lastError = "Could not start the plan: \(error.localizedDescription)"
+            let reason = "Could not start the plan: \(error.localizedDescription)"
+            settleUnconfirmed(taken: { s in s.latestPlanToolId != plan.id || s.queued?.text.contains(Self.implementMessage) == true },
+                              notTaken: { s in
+                                  s.implementingPlanIds.remove(plan.id)
+                                  s.lastError = reason
+                              })
             throw error
         }
+    }
+
+    static let implementMessage = "Implement the plan"
+    /// Plans whose Implement was sent; the card offers it again only when it was not taken.
+    private(set) var implementingPlanIds: Set<String> = []
+
+    /// A turn-long request whose reply was cut does not say whether the server took it (APIClient's
+    /// turnSession). Decide from the transcript and queue: now, or once the replay has caught up.
+    private func settleUnconfirmed(taken: @escaping (ChatStore) -> Bool, notTaken: @escaping (ChatStore) -> Void) {
+        if taken(self) { return }
+        if caughtUp { notTaken(self) } else { unconfirmedCommands.append((taken, notTaken)) }
+    }
+
+    private var unconfirmedCommands: [(taken: (ChatStore) -> Bool, notTaken: (ChatStore) -> Void)] = []
+
+    private func settleUnconfirmedAfterReplay() {
+        let pending = unconfirmedCommands
+        unconfirmedCommands = []
+        for c in pending where !c.taken(self) { c.notTaken(self) }
+    }
+
+    /// The plan card's Start Here: useStartHere's appendStartHereBoundary with the plan as the
+    /// summary and the plan file kept (`deletePlanFile` left out, as ProposePlanToolCall does).
+    func startHere(plan: ToolCall, planFile: String?) async throws {
+        guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
+        let r = try await call("workspace/replaceChatHistory", [
+            "workspaceId": .string(workspaceId), "summaryMessage": Self.startHereMessage(plan: plan, planFile: planFile),
+            "mode": "append-compaction-boundary",
+        ])
+        if r["success"]?.bool == false { throw APIError.rejected(r["error"]?.string ?? "Start Here failed") }
     }
 
     /// The web's Start Here summary (ProposePlanToolCall startHereContent) as an assistant row,

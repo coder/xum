@@ -30,6 +30,17 @@ Usage:
         ./leaderboard_submission/submissions submissions \\
         --repo-type dataset --create-pr --commit-message "Mux submission"
 
+    # If `hf upload` times out on a large submission, upload with the Python API
+    # under a longer HTTP timeout instead:
+    #   configure_http_backend(backend_factory=lambda: httpx.Client(
+    #       timeout=httpx.Timeout(300.0, connect=60.0)))
+    #   HfApi().upload_folder(repo_id=LEADERBOARD_REPO, repo_type="dataset",
+    #       folder_path="./leaderboard_submission/submissions",
+    #       path_in_repo="submissions", create_pr=True, commit_message=...)
+    # To update an open submission PR, pass revision="refs/pr/<N>" instead of
+    # create_pr=True; remove stale files there with HfApi().delete_folder(...,
+    # revision="refs/pr/<N>"). The leaderboard bot validates the PR.
+
 Output structure (per leaderboard requirements):
     submissions/terminal-bench/2.0/Mux__<Model>/
         metadata.yaml

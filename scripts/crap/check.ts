@@ -116,8 +116,13 @@ function formatReport(report: Report): string {
     ...report.debt.map((use) => `  Crap-Debt (${use.source}): ${use.reason}`),
   ];
   if (report.findings.length > 0) {
+    const shrink = "shrink the function (extract pure logic, a named hook or a child component)";
+    // Without --coverage (the commit hook, plain `make crap-check`) the score is CC,
+    // which no test lowers, so offering a test would send the agent the wrong way.
     lines.push(
-      "Repair: shrink the function (extract pure logic, a named hook or a child component) or test it."
+      report.coverage.head
+        ? `Repair: ${shrink} or test it.`
+        : `Repair: ${shrink}. This report scores complexity only, so a test cannot clear it.`
     );
   }
   return lines.join("\n");

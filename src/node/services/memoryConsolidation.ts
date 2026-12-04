@@ -3,7 +3,9 @@
  *
  * Deep module: given a model + scope context, runs a headless agent loop
  * (direct streamText, same seam as workspaceTitleGenerator — no StreamManager,
- * no chat history, no UI events) whose only tool is a guarded memory tool.
+ * no chat history, no UI events) whose tools are a guarded memory tool and, for a
+ * run with a project, a read-only history tool (memoryDreamHistory.ts) that checks
+ * the transcript rows memory files cite.
  *
  * Rails live HERE in code, not in the agent prompt:
  * - scope restriction: by default consolidates workspace + global, plus project
@@ -69,10 +71,20 @@ import {
   type MemoryMetaEntry,
   type MemoryMetaService,
 } from "@/node/services/memoryMeta";
+import {
+  dreamHistoryRunParts,
+  type DreamHistoryIndex,
+  type DreamSourceLedger,
+} from "@/node/services/memoryDreamHistory";
 import { containsSecretLike, redactSecretLike } from "@/node/services/memorySecretRedaction";
 import { parseMemoryPath, type MemoryScopeContext } from "@/node/services/memoryService";
 import type { MemoryService, MemoryWriteOptions } from "@/node/services/memoryService";
-import { executeMemoryCommand, type MemoryCommandInput } from "@/node/services/tools/memory";
+import { readMemorySources, type MemorySource } from "@/node/services/memorySources";
+import {
+  executeMemoryCommand,
+  memoryCommandTakesSources,
+  type MemoryCommandInput,
+} from "@/node/services/tools/memory";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 
 // Re-exported for journal consumers; defined next to the oRPC schema so the
@@ -286,6 +298,8 @@ interface MutationRails {
   projectAvailable: boolean;
   deniedCommands?: ReadonlyArray<MemoryConsolidationOp["command"]>;
   rejectSecretLike?: boolean;
+  /** The dream's source checks; a run without one (harvest, refine) adds no citation. */
+  sourceLedger?: DreamSourceLedger;
 }
 
 /** Whether a run may modify `scope`. */
@@ -381,7 +395,65 @@ function staticRejection(
   if (rails.deniedCommands?.includes(target.command) === true) {
     return deniedCommandRejection(target.command, rails.deniedCommands);
   }
+  const citationRejection = sourcesRejection(rails, input);
+  if (citationRejection !== null) return citationRejection;
   return rails.rejectSecretLike === true ? secretRejection(target, input) : null;
+}
+
+/** Why a command's `sources` may not be recorded, or null when it names none or may. */
+function sourcesRejection(
+  rails: Pick<MutationRails, "sourceLedger">,
+  input: MemoryCommandInput
+): string | null {
+  if (input.sources == null || input.sources.length === 0) return null;
+  if (rails.sourceLedger === undefined) return "This run cannot record sources; leave sources out.";
+  if (!memoryCommandTakesSources(input.command)) {
+    return "sources applies only to create, str_replace and insert.";
+  }
+  const resolved = rails.sourceLedger.resolveCitations(input.sources);
+  return resolved.ok ? null : resolved.error;
+}
+
+/**
+ * The rails a run's dry run and its write both hand to MemoryService, so a preview refuses what
+ * the write would. The secret pre-check (staticRejection) sees only the new text; this one sees
+ * the file the write would leave. The run may cite only rows it read and found, in the `sources`
+ * input and in the text alike; a run without a ledger (harvest, refine) adds no citation.
+ */
+function writeRails(rails: MutationRails, input: MemoryCommandInput): MemoryWriteOptions {
+  const ledger = rails.sourceLedger;
+  return {
+    rejectSecretLike: rails.rejectSecretLike,
+    sources: input.sources,
+    checkSources: ledger ? (raw) => ledger.resolveCitations(raw) : undefined,
+  };
+}
+
+/** A memory file's citations as it stands, [] when it cannot be read (missing, a directory). */
+async function citationsOf(rails: MutationRails, virtualPath: string): Promise<MemorySource[]> {
+  const read = await rails.memoryService.readFileWithSha(rails.ctx, virtualPath);
+  return read.success ? readMemorySources(read.data.content) : [];
+}
+
+/**
+ * Run an accepted command and return the note its journal row keeps: the error of a failed one,
+ * and for a dream run with source checks, which citations of the file (before and after) it
+ * checked. The dream's transcript is not stored, so this note is the audit record of each check.
+ */
+async function runWithSourcesNote(
+  rails: MutationRails,
+  target: MutationTarget,
+  run: () => Promise<MemoryToolResult>
+): Promise<{ result: MemoryToolResult; note: string | undefined }> {
+  const ledger = rails.sourceLedger;
+  const before = ledger === undefined ? [] : await citationsOf(rails, target.path);
+  const result = await run();
+  if (!result.success) return { result, note: persistedNote(rails, result.error) };
+  if (ledger === undefined) return { result, note: undefined };
+  const after =
+    target.command === "delete" ? [] : await citationsOf(rails, target.newPath ?? target.path);
+  const note = ledger.describe(before, after);
+  return { result, note: note === undefined ? undefined : persistedNote(rails, note) };
 }
 
 /**
@@ -584,6 +656,12 @@ export function createConsolidationMemoryTool(args: {
    * describes the dream pass ("you are consolidating").
    */
   description?: string;
+  /**
+   * The dream's source checks (see createDreamHistory): the run may cite only rows it read and
+   * found, and each applied op's note lists the file's citations it checked. Without it, a
+   * command that names `sources`, or whose text adds an entry to a `sources:` line, is refused.
+   */
+  sourceLedger?: DreamSourceLedger;
 }): { tool: Tool; getMutationCount: () => number; isBudgetExhausted: () => boolean } {
   const { memoryService, metaService, ctx, dryRun, journal } = args;
   const budget = args.budget ?? createMutationBudget(MEMORY_CONSOLIDATION_OP_BUDGET);
@@ -596,6 +674,7 @@ export function createConsolidationMemoryTool(args: {
     projectAvailable: ctx.projectPath !== "",
     deniedCommands: args.deniedCommands,
     rejectSecretLike: args.rejectSecretLike,
+    sourceLedger: args.sourceLedger,
   };
 
   const memoryTool = tool({
@@ -650,9 +729,12 @@ export function createConsolidationMemoryTool(args: {
         // invalid/oversized proposal be staged, rendered in full into chat,
         // and only rejected by the real handler at /refine apply AFTER the
         // user approved, consuming the staged set as a silent no-op.
-        const invalid = await validateMutationForStaging(memoryService, ctx, input, {
-          rejectSecretLike: args.rejectSecretLike,
-        });
+        const invalid = await validateMutationForStaging(
+          memoryService,
+          ctx,
+          input,
+          writeRails(rails, input)
+        );
         // Stored like every other row (persistedTarget, persistedNote): a redacting dry run (the
         // debug CLI's --dry-run) must not keep a credential that names a file, and the refusal
         // note quotes the path.
@@ -669,18 +751,15 @@ export function createConsolidationMemoryTool(args: {
         return { success: true, output: `[dry-run] recorded ${target.command} ${target.path}` };
       }
 
-      const result = await executeMemoryCommand(memoryService, ctx, input, () => null, toolCallId, {
-        expectedTargetFingerprint: args.expectedTargetFingerprints?.get(toolCallId),
-        abortSignal: args.abortSignal,
-        rejectPinned: true,
-        // The pre-check above sees only the new text; this one sees the file the write would leave.
-        rejectSecretLike: args.rejectSecretLike,
-      });
-      journal.push({
-        ...persistedTarget(rails, target),
-        applied: result.success,
-        note: result.success ? undefined : persistedNote(rails, result.error),
-      });
+      const { result, note } = await runWithSourcesNote(rails, target, () =>
+        executeMemoryCommand(memoryService, ctx, input, () => null, toolCallId, {
+          ...writeRails(rails, input),
+          expectedTargetFingerprint: args.expectedTargetFingerprints?.get(toolCallId),
+          abortSignal: args.abortSignal,
+          rejectPinned: true,
+        })
+      );
+      journal.push({ ...persistedTarget(rails, target), applied: result.success, note });
       return result;
     },
   });
@@ -710,6 +789,8 @@ export function organizerEditBudget(editLimit: number | null | undefined): {
   budget: MutationBudget;
   promptLine: string;
   stepCeiling: Array<StopCondition<ToolSet>>;
+  /** The ceiling's step count, which the dream's history calls also spend (createDreamHistory). */
+  maxSteps: number;
 } {
   const limit = Math.min(
     editLimit === undefined || Number.isNaN(editLimit)
@@ -717,14 +798,15 @@ export function organizerEditBudget(editLimit: number | null | undefined): {
       : (editLimit ?? Number.POSITIVE_INFINITY),
     MEMORY_DREAM_EDIT_LIMIT_MAX
   );
+  const maxSteps = Math.min(
+    MEMORY_DREAM_MAX_STEPS,
+    Math.max(MEMORY_CONSOLIDATION_MAX_STEPS, 4 * limit)
+  );
   return {
     budget: createMutationBudget(limit),
     promptLine: `You have ${limit} mutating commands this run.`,
-    stepCeiling: [
-      stepCountIs(
-        Math.min(MEMORY_DREAM_MAX_STEPS, Math.max(MEMORY_CONSOLIDATION_MAX_STEPS, 4 * limit))
-      ),
-    ],
+    stepCeiling: [stepCountIs(maxSteps)],
+    maxSteps,
   };
 }
 
@@ -783,11 +865,24 @@ export async function runMemoryConsolidation(args: {
    * MEMORY_CONSOLIDATION_OP_BUDGET.
    */
   editLimit?: number | null;
+  /**
+   * The project history index: with it, a run that has a project reads the transcripts its
+   * memory cites (see createDreamHistory). Absent (the debug CLI), the run has no history tool.
+   */
+  historyIndex?: DreamHistoryIndex;
 }): Promise<MemoryConsolidationResult> {
   assert(args.agentBody.trim().length > 0, "dream agent body must not be empty");
   const editBudget = organizerEditBudget(args.editLimit);
   const journal: MemoryConsolidationOp[] = [];
+  const history = dreamHistoryRunParts({
+    index: args.historyIndex,
+    workspaceId: args.ctx.workspaceId,
+    projectPath: args.ctx.projectPath,
+    maxSteps: editBudget.maxSteps,
+    abortSignal: args.abortSignal,
+  });
   const { tool: memoryTool, isBudgetExhausted } = createConsolidationMemoryTool({
+    sourceLedger: history.ledger,
     budget: editBudget.budget,
     memoryService: args.memoryService,
     metaService: args.metaService,
@@ -822,9 +917,10 @@ export async function runMemoryConsolidation(args: {
     prompt:
       `Run a memory-consolidation pass now. ${editBudget.promptLine}` +
       " Survey the memory directories, then apply the highest-value cleanups within budget." +
+      history.promptLine +
       finalPassPrompt,
-    tools: { memory: memoryTool },
-    stopWhen: [...editBudget.stepCeiling, meter.stopIfCeilingReached],
+    tools: { memory: memoryTool, ...history.tools },
+    stopWhen: [...editBudget.stepCeiling, meter.stopIfCeilingReached, ...history.stopWhen],
     onStepEnd: meter.recordStep,
     maxOutputTokens: meter.maxOutputTokens,
     abortSignal: args.abortSignal,

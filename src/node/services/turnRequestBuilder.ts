@@ -1073,6 +1073,8 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   requestAnalyticsIngest?: (workspaceId: string) => void;
   workspaceHeartbeatService?: ToolConfiguration["workspaceHeartbeatService"];
   analyticsService?: { executeRawQuery(sql: string): Promise<unknown> };
+  /** Project history index behind session_history scope "project" (desktop and server roots). */
+  historyIndexService?: ToolConfiguration["historyIndexService"];
   desktopSessionManager?: DesktopSessionManager;
   computerUseService?: ComputerUseService;
   /** Routes AI calls from bash commands through Xum so their spend is accounted. */
@@ -3252,6 +3254,7 @@ export class TurnRequestBuilder {
         );
       },
       analyticsService: this.dependencies.bindings.analyticsService,
+      historyIndexService: this.dependencies.bindings.historyIndexService,
       desktopSessionManager: this.dependencies.bindings.desktopSessionManager,
       computerUseService: this.dependencies.bindings.computerUseService,
       // Agent memory (memory experiment): per-scope write policy derived from

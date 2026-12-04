@@ -31,6 +31,7 @@ import {
   SESSION_HISTORY_MAX_QUERY_CHARS,
   SESSION_HISTORY_MAX_ID_CHARS,
   SESSION_HISTORY_MAX_READ_CHARS,
+  SESSION_HISTORY_MAX_DATE_CHARS,
 } from "@/common/constants/contextBudget";
 import {
   SUBAGENT_REUSABLE_BENCH_EXCLUSIVE_LIMIT,
@@ -2490,10 +2491,20 @@ export const TOOL_DEFINITIONS = {
       "item_id is a returned itemId or a message's [id: ...] value; window IDs are w:<n> (w:0 = root). " +
       "Only list_items and search take role and tool_name (exact, includes nested calls; AND-combined) and max_chars_per_item (per-snippet cap). Lists are oldest-first; recent_first reverses them (IDs unchanged). " +
       "task_id reads a descendant sub-agent spawned in an earlier, settled turn, from its latest manual reset. " +
-      "has_more means more matches: narrow by window_id, filters, or a smaller limit instead of paging. Retry history_changed; narrow and retry history_timeout; search again when an item_id stops resolving.",
+      "has_more means more matches: narrow by window_id, filters, or a smaller limit instead of paging. Retry history_changed; narrow and retry history_timeout; search again when an item_id stops resolving. " +
+      'scope "project" reads every workspace of this project (archived and sub-agent ones too) from a full-text index: list_sessions (newest first; since/until ISO dates; cursor; max_chars_per_item caps first_ask), search (ranked terms or "quoted phrases", all in one part, else any term; match "any" skips to any term; role, tool_name, human_only, since, until, workspace_id, max_chars_per_item), read (workspace_id, from_item..to_item; cursor; max_chars_per_item caps each part). ' +
+      "Project results name each row's workspace_id and report coverage: pending > 0 means some sessions were not indexed yet, so retry for complete results; indexed_since means history before that time was dropped from the index and cannot be found.",
     schema: z
       .object({
-        action: z.enum(["list_windows", "list_items", "search", "read_item"]),
+        action: z.enum([
+          "list_windows",
+          "list_items",
+          "search",
+          "read_item",
+          "list_sessions",
+          "read",
+        ]),
+        scope: z.enum(["self", "project"]).nullish(),
         query: z.string().max(SESSION_HISTORY_MAX_QUERY_CHARS).nullish(),
         window_id: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
         item_id: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
@@ -2510,6 +2521,15 @@ export const TOOL_DEFINITIONS = {
         limit: z.number().int().positive().max(SESSION_HISTORY_MAX_WINDOW_LIMIT).nullish(),
         offset_chars: z.number().int().nonnegative().safe().nullish(),
         limit_chars: z.number().int().positive().max(SESSION_HISTORY_MAX_READ_CHARS).nullish(),
+        workspace_id: z.string().min(1).max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        human_only: z.boolean().nullish(),
+        since: z.string().max(SESSION_HISTORY_MAX_DATE_CHARS).nullish(),
+        until: z.string().max(SESSION_HISTORY_MAX_DATE_CHARS).nullish(),
+        cursor: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        from_item: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        to_item: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        // Project search: "all" (default) tries every term in one part first, then any term.
+        match: z.enum(["all", "any"]).nullish(),
       })
       .strict(),
     resultSchema: z.object({
@@ -2517,6 +2537,8 @@ export const TOOL_DEFINITIONS = {
       // query_required | item_id_required | filters_unsupported | task_not_found |
       // session_unavailable | item_not_found | history_changed | history_timeout | history_unavailable
       error: z.string().optional(),
+      // filters_unsupported in scope "project": the arguments the action does not take.
+      unsupported_args: z.array(z.string()).optional(),
       notice: z.string().optional(),
       // list_windows / list_items / search only: at least one further matching window/row exists
       // beyond this response (limit reached or the response budget filled). Absent for read_item.
@@ -2549,6 +2571,70 @@ export const TOOL_DEFINITIONS = {
         )
         .optional(),
       truncated: z.boolean().optional(),
+      // scope "project" only. coverage: sessions in scope, how many the index holds up to date,
+      // and how many it has not caught up yet (results are partial while pending > 0).
+      // indexed_since (ISO time): the index's size cap dropped everything older, so older history
+      // cannot be found.
+      coverage: z
+        .object({
+          sessions: z.number().int().nonnegative(),
+          indexed: z.number().int().nonnegative(),
+          pending: z.number().int().nonnegative(),
+          indexed_since: z.string().optional(),
+        })
+        .optional(),
+      sessions: z
+        .array(
+          z.object({
+            workspace_id: z.string(),
+            title: z.string().optional(),
+            name: z.string().optional(),
+            created: z.string().optional(),
+            last_active: z.string().optional(),
+            archived: z.boolean(),
+            agent_id: z.string().optional(),
+            parent: z.string().optional(),
+            parts: z.number().int().nonnegative(),
+            human_parts: z.number().int().nonnegative(),
+            first_ask: z.string().optional(),
+          })
+        )
+        .optional(),
+      // search: "all" when every hit holds every term; "any" when no row held them all, so the
+      // hits are rows that hold at least one term.
+      match: z.enum(["all", "any"]).optional(),
+      hits: z
+        .array(
+          z.object({
+            workspace_id: z.string(),
+            title: z.string().optional(),
+            item_id: z.string(),
+            part: z.number().int().nonnegative(),
+            ts: z.string().optional(),
+            role: z.string(),
+            kind: z.string(),
+            tool: z.string().optional(),
+            snippet: z.string(),
+          })
+        )
+        .optional(),
+      // read: the workspace the parts belong to.
+      workspace_id: z.string().optional(),
+      parts: z
+        .array(
+          z.object({
+            item_id: z.string(),
+            part: z.number().int().nonnegative(),
+            ts: z.string().optional(),
+            role: z.string(),
+            kind: z.string(),
+            tool: z.string().optional(),
+            text: z.string(),
+          })
+        )
+        .optional(),
+      // list_sessions / read: pass back as cursor to continue.
+      next_cursor: z.string().optional(),
     }),
   },
   new_context: {
@@ -2618,6 +2704,12 @@ export const TOOL_DEFINITIONS = {
           .nullish()
           .describe("view on a file: 1-based start line"),
         limit: z.number().int().positive().nullish().describe("view on a file: number of lines"),
+        sources: z
+          .array(z.string())
+          .nullish()
+          .describe(
+            "create, str_replace, insert: transcript rows the fact came from, as self:<n> (this chat's [id: n] marker) or <workspace_id>:<item_id> (a session_history scope \"project\" row); added to the file's frontmatter sources: line"
+          ),
       })
     ),
   },
@@ -3544,7 +3636,10 @@ export function getAvailableTools(
     enableDynamicWorkflows?: boolean;
     /** Whether the agent memory tool is available (memory experiment enabled). */
     enableMemory?: boolean;
+    /** session_history: token budget (sealed windows) or agent memory (project history search). */
     enableSessionHistory?: boolean;
+    /** new_context: token-budget rollover only. */
+    enableNewContext?: boolean;
     enableTimelineEvent?: boolean;
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
@@ -3599,7 +3694,8 @@ export function getAvailableTools(
     "file_edit_replace_string",
     // "file_edit_replace_lines", // DISABLED: causes models to break repo state
     "file_edit_insert",
-    ...whenEnabled(options.enableSessionHistory, ["session_history", "new_context"]),
+    ...whenEnabled(options.enableSessionHistory, ["session_history"]),
+    ...whenEnabled(options.enableNewContext, ["new_context"]),
     ...whenEnabled(options.enableMemory, ["memory"]),
     ...whenEnabled(options.enableTimelineEvent, ["timeline_event"]),
     ...whenEnabled(options.enableArtifacts, ["artifact_list", "artifact", "artifact_read"]),
