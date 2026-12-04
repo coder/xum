@@ -183,6 +183,8 @@ const SHAPES: readonly Shape[] = [
   { name: "api key pair", render: (s) => `API_KEY: ${s}` },
   { name: "db password pair", render: (s) => `DB_PASSWORD = ${s}` },
   { name: "client secret pair", render: (s) => `client_secret:${s}` },
+  // A key name glued to the end of a value does not make the value a nested key.
+  { name: "password with a key name glued to its value", render: (s) => `password=${s}_api_key:` },
   // A value of symbols alone is a value too (secretFor writes this shape's secret in SYMBOLS).
   { name: "password pair of symbols", render: (s) => `password=${s}` },
   { name: "quoted credential pair", render: (s) => `credential: "${s}"` },
@@ -657,7 +659,7 @@ oracleProperty({
         build: (generated: NoteHistory): NoteHistory =>
           withLine(generated, {
             kind: "credential",
-            shape: 11,
+            shape: shapeNamed("password pair"),
             body: "bcdfghjklmnpqrstvwxyz012",
             lead: 1,
           }),
@@ -1143,7 +1145,7 @@ oracleProperty({
               op: "add" as const,
               line: {
                 kind: "credential" as const,
-                shape: 11,
+                shape: shapeNamed("password pair"),
                 body: "bcdfghjklmnpqrstvwxyz012",
                 lead: 0,
               },
@@ -1730,7 +1732,11 @@ oracleProperty({
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           ...generated,
-          credential: { shape: 11, body: "bcdfghjklmnpqrstvwxyz012", lead: 0 },
+          credential: {
+            shape: shapeNamed("password pair"),
+            body: "bcdfghjklmnpqrstvwxyz012",
+            lead: 0,
+          },
         }),
       },
       {

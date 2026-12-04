@@ -116,7 +116,7 @@ const BLANK_CHAR = String.raw`[^\S\r\n\u2028\u2029]`;
 // reads it. So a key that ends its line takes the next line's first word as its value (`password:`
 // over `hunter2`, and a heading's `## Deploy token:` over prose too). Every narrower read a review
 // tried (an indented line only, one word only) left a credential on the next line readable, and
-// the guard refuses at least what main's passes refuse. A key on the next line is never the value
+// the guard refuses at least what main's passes refuse. A key on a later line is never the value
 // (NOT_A_KEY).
 const gapOf = (min: number): string => String.raw`\s{${min},${GAP_MAX}}`;
 
@@ -125,15 +125,18 @@ const gapOf = (min: number): string => String.raw`\s{${min},${GAP_MAX}}`;
 // backslashes: five layers. A pair nested deeper is not recognized.
 const ESCAPE_RUN_MAX = 31;
 
-// A key pair is never a value. Under a key that ends its line, a key pair on the next line is the
-// key's nested value (YAML `token:` over `  api_key: <value>`) or a key of its own. Read as the
-// value, its name would go and its own value stay readable, so the scan goes on and takes the
-// next pair's value instead. The name may start inside a word (`DB_PASSWORD`), as the key
+// A key pair on a later line is never a value. Under a key that ends its line, a key pair on the
+// next line is the key's nested value (YAML `token:` over `  api_key: <value>`) or a key of its own.
+// Read as the value, its name would go and its own value stay readable, so the scan goes on and
+// takes the next pair's value instead. The name may start inside a word (`DB_PASSWORD`), as the key
 // pattern's does, behind a key's escaped quote (a run of backslashes and a quote), and behind a
 // few characters of punctuation that lead a line (`(API_KEY: <value>`). Not behind a backslash: in
 // JSON-escaped text a value's end (`\n`) would glue the next line's key to it.
+// On the key's own line a key name in the value is the value's text (`password=hunter2_api_key:`):
+// skipped, the value would stay readable whenever no value follows the name, or the next line's
+// first word would be taken in its place.
 const LEAD_RUN_MAX = 8;
-const NOT_A_KEY = String.raw`(?![^\s\w\\"']{0,${LEAD_RUN_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[\w-]{0,${NAME_RUN_MAX}}?${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=])`;
+const NOT_A_KEY = String.raw`(?!(?<=[\r\n\u2028\u2029]\s{0,${GAP_MAX}})[^\s\w\\"']{0,${LEAD_RUN_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[\w-]{0,${NAME_RUN_MAX}}?${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=])`;
 
 // In JSON-escaped text a line break is written `\n`, so a credential at the start of a line has the
 // escape's letter right before it, and a start rule that wants no word character there would

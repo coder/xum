@@ -189,6 +189,10 @@ describe("redactSecretLike", () => {
       "password=\n(API_KEY: s3cret-value",
       "s3cret-value",
     ],
+    // On the key's own line a key name glued to the value is the value's text, not a nested key.
+    ["a key name glued to a value", "password=hunter2_api_key:", "hunter2"],
+    ["a key name glued to a value over a line", "password=hunter2_api_key:\nnotes", "hunter2"],
+    ["a key name glued to a Bearer token", "Bearer abcdefgh-api_key:\nnotes", "abcdefgh"],
     // Symbols alone are a value; only Markdown's structure and a placeholder are not.
     ["a password of symbols alone", "password=!@#$%^*", "!@#$%^*"],
     ["a basic auth header", "authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="],
