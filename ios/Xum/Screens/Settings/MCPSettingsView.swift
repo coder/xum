@@ -64,6 +64,28 @@ final class MCPSettingsModel {
     }
 
     func server(_ name: String) -> MCPServer? { servers.first { $0.name == name } }
+
+    /// ToolAllowlistSection's optimistic allowlist, by server, while its save runs.
+    private var pendingAllowlists: [String: [String]] = [:]
+    private(set) var savingAllowlist: Set<String> = []
+
+    /// The allowlist to show: the one being saved, else the saved one (none: every tool).
+    func allowlist(_ server: MCPServer, tools: [String]) -> [String] {
+        pendingAllowlists[server.name] ?? server.toolAllowlist ?? tools
+    }
+
+    /// ToolAllowlistSection: shows the write at once and refuses another until it and the reload
+    /// end (the web disables the controls); a failure shows the saved list again.
+    func setAllowlist(_ name: String, _ tools: [String], _ s: ServerSettingsStore) async {
+        guard !savingAllowlist.contains(name) else { return }
+        pendingAllowlists[name] = tools
+        savingAllowlist.insert(name)
+        defer {
+            pendingAllowlists[name] = nil
+            savingAllowlist.remove(name)
+        }
+        _ = await run(MCPCalls.setToolAllowlist(name, tools), s)
+    }
 }
 
 /// Server > MCP (src/browser/features/Settings/Sections/MCPSettingsSection.tsx).
@@ -246,27 +268,30 @@ struct MCPServerDetailView: View {
     }
 
     private func toolsSection(_ server: MCPServer, _ tools: [String]) -> some View {
-        let allowed = Set(server.toolAllowlist ?? tools)
+        let allowed = Set(mcp.allowlist(server, tools: tools))
+        let saving = mcp.savingAllowlist.contains(name)
         return Section {
             if server.editable {
                 // MCPSettingsSection.tsx:128, :154, :177
                 HStack {
-                    Button("Select all") { Task { _ = await mcp.run(MCPCalls.setToolAllowlist(name, tools), s) } }
+                    Button("Select all") { Task { await mcp.setAllowlist(name, tools, s) } }
                     Spacer()
-                    Button("Select none") { Task { _ = await mcp.run(MCPCalls.setToolAllowlist(name, []), s) } }
+                    Button("Select none") { Task { await mcp.setAllowlist(name, [], s) } }
                 }
                 .buttonStyle(.borderless)
+                .disabled(saving)
                 .surfaceListRow()
             }
             ForEach(tools, id: \.self) { tool in
                 if server.editable {
                     Toggle(isOn: Binding(get: { allowed.contains(tool) }, set: { on in
                         let next = tools.filter { $0 == tool ? on : allowed.contains($0) }
-                        Task { _ = await mcp.run(MCPCalls.setToolAllowlist(name, next), s) }
+                        Task { await mcp.setAllowlist(name, next, s) }
                     })) {
                         Text(tool).textStyle(.code, size: 13)
                     }
                     .toggleStyle(.xumSwitch)
+                    .disabled(saving)
                     .surfaceListRow()
                 } else {
                     Text(tool).textStyle(.code, size: 13).surfaceListRow()
