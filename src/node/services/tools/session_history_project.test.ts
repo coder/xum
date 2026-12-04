@@ -99,6 +99,37 @@ describe("session_history scope project", () => {
     expect(snippet).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
   });
 
+  test("an index its size cap emptied reports the horizon on every action", async () => {
+    await index.dispose();
+    // A one-byte cap drops every row: the horizon lands just past the newest one (p2).
+    index = new HistoryIndexService(
+      {
+        rootDir: fixture.config.rootDir,
+        sessionsDir: fixture.config.sessionsDir,
+        loadConfigOrDefault: (): ProjectsConfig => ({ projects }),
+      },
+      () => true,
+      { limits: { maxBytes: 1 } }
+    );
+    const coverage = {
+      sessions: 2,
+      indexed: 2,
+      pending: 0,
+      indexed_since: "2026-11-01T10:05:00.001Z",
+    };
+    const found = await call({ action: "search", scope: "project", query: "server.lock" });
+    expect(found).toMatchObject({ success: true, coverage, hits: [] });
+    const listed = await call({ action: "list_sessions", scope: "project" });
+    expect(listed).toMatchObject({ success: true, coverage, sessions: [] });
+    // A read narrows its scope to its one workspace.
+    const read = await call({ action: "read", scope: "project", workspace_id: "past" });
+    expect(read).toMatchObject({
+      success: true,
+      coverage: { ...coverage, sessions: 1, indexed: 1 },
+      parts: [],
+    });
+  });
+
   // A query that matches the token itself put snippet marks inside it (`ghp_«abc…»`), where
   // output-time redaction no longer recognized it.
   for (const query of ["abcdefghijklmnopqrstuvwxyz0123456789", "ghp", "token"]) {
@@ -233,6 +264,36 @@ describe("session_history scope project", () => {
       cursor: big.next_cursor,
     });
     expect(after.parts?.map((part) => part.text)).toEqual(["after the big part"]);
+  });
+
+  test("a long streamed reply reads completely through read pages", async () => {
+    // 40 deltas, about 40,000 characters: more than one read's result budget.
+    const deltas = Array.from({ length: 40 }, (_, i) => ({
+      type: "text" as const,
+      text: `${Array.from({ length: 100 }, (_, j) => `delta${i}word${j}`).join(" ")} `,
+    }));
+    await append("past", createMuxMessage("p3", "assistant", "", {}, deltas));
+    let texts: string[] = [];
+    let page = await call({
+      action: "read",
+      scope: "project",
+      workspace_id: "past",
+      from_item: "2",
+      to_item: "2",
+    });
+    for (let pages = 1; ; pages++) {
+      expect(page.truncated).toBeUndefined();
+      texts = [...texts, ...(page.parts ?? []).map((part) => part.text)];
+      if (page.next_cursor == null) break;
+      expect(pages).toBeLessThan(20);
+      page = await call({
+        action: "read",
+        scope: "project",
+        workspace_id: "past",
+        cursor: page.next_cursor,
+      });
+    }
+    expect(texts.join("")).toBe(deltas.map((delta) => delta.text).join(""));
   });
 
   test("search falls back to any term when no part holds them all", async () => {

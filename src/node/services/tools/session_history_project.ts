@@ -15,7 +15,7 @@ import type {
   SessionCursor,
   SessionSummary,
 } from "@/node/services/historyIndex/historyIndexQueries";
-import type { ScopeEntry } from "@/node/services/historyIndex/historyIndexStore";
+import type { Coverage, ScopeEntry } from "@/node/services/historyIndex/historyIndexStore";
 import { clipWithMarker } from "@/node/services/historyIndex/projection";
 import { log } from "@/node/services/log";
 import type { SessionHistoryArgs, SessionHistoryResult } from "./session_history";
@@ -234,7 +234,7 @@ async function listSessions(
   const result: SessionHistoryResult = {
     success: true,
     notice: PROJECT_HISTORY_NOTICE,
-    coverage: page.coverage,
+    coverage: coverageResult(page.coverage),
     sessions,
   };
   const firstAskChars = itemCap(args, FIRST_ASK_CHARS);
@@ -246,6 +246,14 @@ async function listSessions(
 }
 
 /** The fields a hit and a part share: where the indexed part sits and what it is. */
+/** The index's coverage as the tool reports it, with the size cap's horizon as an ISO time. */
+function coverageResult(coverage: Coverage): NonNullable<SessionHistoryResult["coverage"]> {
+  const { indexedSince, ...counts } = coverage;
+  return indexedSince == null
+    ? counts
+    : { ...counts, indexed_since: new Date(indexedSince).toISOString() };
+}
+
 function partFields(row: {
   seq: number;
   part: number;
@@ -309,7 +317,7 @@ async function search(
   const result: SessionHistoryResult = {
     success: true,
     notice: PROJECT_HISTORY_NOTICE,
-    coverage: found.coverage,
+    coverage: coverageResult(found.coverage),
     match: found.match,
     hits,
   };
@@ -417,7 +425,7 @@ async function read(
     success: true,
     notice: PROJECT_HISTORY_NOTICE,
     workspace_id: request.workspaceId,
-    coverage: page.coverage,
+    coverage: coverageResult(page.coverage),
     parts,
   };
   const textChars = itemCap(args, SESSION_HISTORY_MAX_READ_CHARS);

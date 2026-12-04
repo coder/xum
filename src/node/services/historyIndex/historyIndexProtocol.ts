@@ -5,7 +5,7 @@ import type {
   SessionCursor,
   SessionSummary,
 } from "./historyIndexQueries";
-import type { Coverage, ScopeEntry } from "./historyIndexStore";
+import type { Coverage, HistoryIndexLimits, ScopeEntry } from "./historyIndexStore";
 
 /**
  * Messages between HistoryIndexService (main thread) and historyIndexWorker.ts, which owns the
@@ -19,11 +19,19 @@ interface ScopedRequest {
 }
 
 export interface HistoryIndexRequests {
-  init: { request: { dbPath: string }; response: null };
-  catchUp: { request: ScopedRequest; response: Coverage };
+  init: { request: { dbPath: string; limits?: HistoryIndexLimits }; response: null };
+  // evicting (here and on each query): the size cap has work left, so the service schedules
+  // more slices.
+  catchUp: { request: ScopedRequest; response: { coverage: Coverage; evicting: boolean } };
   search: {
     request: ScopedRequest & { params: Omit<SearchParams, "workspaceIds"> };
-    response: { coverage: Coverage; hits: SearchHit[]; hasMore: boolean; match: "all" | "any" };
+    response: {
+      coverage: Coverage;
+      evicting: boolean;
+      hits: SearchHit[];
+      hasMore: boolean;
+      match: "all" | "any";
+    };
   };
   listSessions: {
     request: ScopedRequest & {
@@ -34,7 +42,12 @@ export interface HistoryIndexRequests {
         limit: number;
       };
     };
-    response: { coverage: Coverage; sessions: SessionSummary[]; next: SessionCursor | null };
+    response: {
+      coverage: Coverage;
+      evicting: boolean;
+      sessions: SessionSummary[];
+      next: SessionCursor | null;
+    };
   };
   read: {
     request: ScopedRequest & {
@@ -45,7 +58,7 @@ export interface HistoryIndexRequests {
         limit: number;
       };
     };
-    response: { coverage: Coverage; parts: IndexedPartRow[]; hasMore: boolean };
+    response: { coverage: Coverage; evicting: boolean; parts: IndexedPartRow[]; hasMore: boolean };
   };
   remove: { request: { workspaceIds: string[] }; response: null };
   retain: { request: { workspaceIds: string[] }; response: null };

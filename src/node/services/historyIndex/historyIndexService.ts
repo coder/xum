@@ -12,7 +12,7 @@ import type {
   HistoryIndexWorkerResponse,
 } from "./historyIndexProtocol";
 import { allScopeEntries, projectScopeOf } from "./historyIndexScope";
-import type { ScopeEntry } from "./historyIndexStore";
+import type { HistoryIndexLimits, ScopeEntry } from "./historyIndexStore";
 
 // A query catches its scope up for at most this long, then answers from what is indexed and
 // reports the rest as pending coverage.
@@ -48,12 +48,14 @@ export class HistoryIndexService {
   private readonly dirty = new Set<string>();
   private draining: Promise<void> | null = null;
   private backfill: Promise<void> | null = null;
+  private maintenance: Promise<void> | null = null;
   private disposed = false;
 
   constructor(
     private readonly config: Pick<Config, "rootDir" | "sessionsDir" | "loadConfigOrDefault">,
     private readonly isEnabled: () => boolean,
-    private readonly options: { shutdownGraceMs?: number } = {}
+    // limits: the index's size cap (HISTORY_INDEX_MAX_BYTES unless a test passes small ones).
+    private readonly options: { shutdownGraceMs?: number; limits?: HistoryIndexLimits } = {}
   ) {}
 
   private get dbPath(): string {
@@ -92,7 +94,40 @@ export class HistoryIndexService {
   ): Promise<Response<T>> {
     this.ensureBackfill();
     const request = { scope, budgetMs: HISTORY_INDEX_QUERY_BUDGET_MS, params };
-    return this.dispatch(task, request as Request<T>);
+    return this.dispatch(task, request as Request<T>).then((response) => {
+      this.continueEviction(response.evicting);
+      return response;
+    });
+  }
+
+  /**
+   * Catch-up slices that also run the size cap's eviction, until it reports no work left. A
+   * slice gives eviction a bounded share of its time, so a catch-up that spent its budget on
+   * indexing (or a backfill or drain that stopped) can leave eviction unfinished; this keeps
+   * the index from staying over budget until some later write. Each slice is one worker
+   * request, so queries queue behind at most one of them.
+   */
+  private continueEviction(evicting: boolean): void {
+    if (!evicting || this.disposed || this.maintenance != null) return;
+    this.maintenance = this.runEviction().finally(() => {
+      this.maintenance = null;
+    });
+  }
+
+  private async runEviction(): Promise<void> {
+    try {
+      let evicting = true;
+      while (evicting && !this.disposed) {
+        // No scope: the slice indexes nothing and spends its time on eviction.
+        ({ evicting } = await this.dispatch("catchUp", {
+          scope: [],
+          budgetMs: HISTORY_INDEX_BACKGROUND_SLICE_MS,
+        }));
+      }
+    } catch (error) {
+      if (!this.disposed)
+        log.warn("[HistoryIndex] Background eviction stopped", { error: getErrorMessage(error) });
+    }
   }
 
   /** Push hint after a transcript write (stream end): catch that session up in the background. */
@@ -140,10 +175,11 @@ export class HistoryIndexService {
       await this.dispatch("retain", { workspaceIds: entries.map((entry) => entry.workspaceId) });
       let indexed = -1;
       while (!this.disposed) {
-        const coverage = await this.dispatch("catchUp", {
+        const { coverage, evicting } = await this.dispatch("catchUp", {
           scope: entries,
           budgetMs: HISTORY_INDEX_BACKGROUND_SLICE_MS,
         });
+        this.continueEviction(evicting);
         // Stop when done, or when a slice made no progress (a session that keeps failing).
         if (coverage.pending === 0 || coverage.indexed <= indexed) break;
         indexed = coverage.indexed;
@@ -162,7 +198,11 @@ export class HistoryIndexService {
         this.dirty.clear();
         const scope = this.allEntries().filter((entry) => ids.has(entry.workspaceId));
         if (scope.length === 0) continue;
-        await this.dispatch("catchUp", { scope, budgetMs: HISTORY_INDEX_BACKGROUND_SLICE_MS });
+        const { evicting } = await this.dispatch("catchUp", {
+          scope,
+          budgetMs: HISTORY_INDEX_BACKGROUND_SLICE_MS,
+        });
+        this.continueEviction(evicting);
       }
     } catch (error) {
       if (!this.disposed)
@@ -192,7 +232,7 @@ export class HistoryIndexService {
     });
     this.worker = worker;
     try {
-      await this.post(worker, "init", { dbPath: this.dbPath });
+      await this.post(worker, "init", { dbPath: this.dbPath, limits: this.options.limits });
     } catch (error) {
       // A failed open (a lock another backend held, a file it could not open) is not kept: the
       // worker goes, so the next request starts a fresh one and opens the index again.

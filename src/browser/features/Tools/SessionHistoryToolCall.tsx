@@ -563,6 +563,15 @@ function coverageLine(result: SessionHistoryDisplayResult): NoteLine | null {
   };
 }
 
+/** The index's size cap dropped everything before this time, so older history cannot be found. */
+function horizonLine(result: SessionHistoryDisplayResult): NoteLine | null {
+  const since = result.coverage?.indexed_since;
+  if (since == null) return null;
+  // The ISO date part: the day is what a reader needs, and it reads the same in every locale.
+  const day = since.slice(0, 10);
+  return { key: "horizon", warn: false, text: `History before ${day} is no longer indexed.` };
+}
+
 function noteLines(
   action: SessionHistoryAction,
   project: boolean,
@@ -582,6 +591,7 @@ function noteLines(
     hasMoreLine(action, project, result),
     truncated,
     coverageLine(result),
+    horizonLine(result),
     ...warnings,
   ].filter((line): line is NoteLine => line != null);
 }

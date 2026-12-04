@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import { HISTORY_INDEX_MAX_BYTES } from "@/common/constants/historyIndex";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
 import { redactSecretLike } from "@/node/services/memorySecretRedaction";
@@ -28,6 +29,7 @@ import {
   statIfPresent,
   type OpenHistoryFile,
 } from "./historyFiles";
+import { HistoryIndexEviction, type HistoryIndexSize } from "./historyIndexEviction";
 import { historySequenceOf, projectMessageParts, type IndexedPart } from "./projection";
 import {
   openSqliteDatabase,
@@ -55,8 +57,10 @@ import {
 
 // Bump to drop and rebuild every index on the next open (schema or projection change).
 // 2: content, titles and names are redacted when written. 3: chat.jsonl resumes (chat_bytes).
-// 4: tool calls clipped to 1,000/600 characters.
-export const HISTORY_INDEX_SCHEMA_VERSION = 4;
+// 4: tool calls clipped to 1,000/600 characters. 5: adjacent text parts (stream deltas) join into one
+// entry; the file is created with auto_vacuum = INCREMENTAL and has the size cap's meta table and
+// ts index (historyIndexEviction.ts).
+export const HISTORY_INDEX_SCHEMA_VERSION = 5;
 // Rows above this are not parsed: they count as unreadable, and an unreadable row that may be a
 // reset hides everything before it (fail closed).
 export const HISTORY_INDEX_MAX_ROW_BYTES = 32 * 1024 * 1024;
@@ -84,6 +88,8 @@ export interface Coverage {
   sessions: number;
   indexed: number;
   pending: number;
+  /** Set once the size cap dropped old rows: nothing older than this (ms) is indexed. */
+  indexedSince?: number;
 }
 
 export interface CatchUpResult {
@@ -94,6 +100,16 @@ export interface CatchUpResult {
    * reset or /clear.
    */
   current: string[];
+  /** The size cap has eviction work left: the caller schedules more catch-up slices. */
+  evicting: boolean;
+}
+
+/** The size cap's limits; tests pass small ones. */
+export interface HistoryIndexLimits {
+  /** HISTORY_INDEX_MAX_BYTES by default. */
+  maxBytes?: number;
+  /** How long the eviction work after one catch-up may run (HISTORY_INDEX_EVICTION_SLICE_MS). */
+  evictionSliceMs?: number;
 }
 
 const SCHEMA_SQL = `
@@ -129,6 +145,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
   content, content='events', content_rowid='id', tokenize='porter unicode61'
 );
+CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
   INSERT INTO events_fts(rowid, content) VALUES (new.id, new.content);
 END;
@@ -152,6 +169,10 @@ CREATE TABLE IF NOT EXISTS watermarks (
   chat_digest TEXT NOT NULL,
   chat_resume_floor INTEGER NOT NULL,
   chat_resume_max_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
 );
 `;
 
@@ -210,6 +231,7 @@ function rowToWatermark(row: SqlRow): StoredWatermark {
 // How long a statement waits for a lock another connection holds (a second backend on the same
 // XUM_ROOT writing one session's catch-up) before it fails with SQLITE_BUSY.
 const BUSY_TIMEOUT_MS = 5_000;
+const WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 // SQLITE_CORRUPT and SQLITE_NOTADB: the file itself is bad, so the derived index is rebuilt.
 const CORRUPT_RESULT_CODES: ReadonlySet<number> = new Set([11, 26]);
 
@@ -229,7 +251,15 @@ function openAtVersion(dbPath: string): SqliteDatabase {
       removeDatabaseFiles(dbPath);
       return openAtVersion(dbPath);
     }
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    // auto_vacuum takes effect only before the first table exists, so the size cap can free
+    // the pages of a file this creates only (historyIndexEviction.ts).
+    if (empty) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    // journal_size_limit truncates the WAL after a checkpoint, which would otherwise keep the
+    // size of the largest transaction it ever held.
+    db.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; " +
+        `PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`
+    );
     db.exec(SCHEMA_SQL);
     // The only write an open of a current index would make: skipped, so the open takes no write
     // lock and never waits for another connection's catch-up.
@@ -302,8 +332,9 @@ export class HistoryIndexStore {
   private readonly insertEvent: SqliteStatement;
   private readonly upsertSession: SqliteStatement;
   private readonly selectWatermark: SqliteStatement;
+  private readonly eviction: HistoryIndexEviction;
 
-  private constructor(db: SqliteDatabase) {
+  private constructor(db: SqliteDatabase, limits: HistoryIndexLimits) {
     this.db = db;
     this.insertEvent = db.prepare(
       "INSERT INTO events (ws_id, seq, part, ts, role, human, kind, tool_name, source, content) " +
@@ -320,25 +351,35 @@ export class HistoryIndexStore {
         "parent_ws_id = excluded.parent_ws_id, created_at = excluded.created_at, archived_at = excluded.archived_at"
     );
     this.selectWatermark = db.prepare("SELECT * FROM watermarks WHERE ws_id = ?");
+    this.eviction = new HistoryIndexEviction({
+      db,
+      maxBytes: limits.maxBytes ?? HISTORY_INDEX_MAX_BYTES,
+      sliceMs: limits.evictionSliceMs,
+      transaction: (fn) => this.transaction(fn),
+      refreshSessions: (workspaceIds) => {
+        for (const workspaceId of workspaceIds) this.refreshCounts(workspaceId, null);
+      },
+    });
   }
 
   /**
    * Opens the index at `dbPath`, rebuilding it from nothing when its version is old or its file
    * is corrupt. Any other failure (a lock held past the busy timeout, a file it cannot open)
    * throws and keeps the files, which another backend may be using: the query answers
-   * index_unavailable and the next one opens again.
+   * index_unavailable and the next one opens again. `limits` set the size cap (tests pass
+   * small ones).
    */
-  static open(dbPath: string): HistoryIndexStore {
+  static open(dbPath: string, limits: HistoryIndexLimits = {}): HistoryIndexStore {
     // eslint-disable-next-line local/no-sync-fs-methods -- runs on the index worker's own thread, which node:sqlite blocks anyway.
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     try {
-      return new HistoryIndexStore(openAtVersion(dbPath));
+      return new HistoryIndexStore(openAtVersion(dbPath), limits);
     } catch (error) {
       const code = sqliteResultCode(error);
       if (code == null || !CORRUPT_RESULT_CODES.has(code)) throw error;
       // The index is derived: a corrupt file is deleted and rebuilt rather than repaired.
       removeDatabaseFiles(dbPath);
-      return new HistoryIndexStore(openAtVersion(dbPath));
+      return new HistoryIndexStore(openAtVersion(dbPath), limits);
     }
   }
 
@@ -368,9 +409,14 @@ export class HistoryIndexStore {
    */
   catchUp(scope: readonly ScopeEntry[], budgetMs: number): CatchUpResult {
     const deadline = performance.now() + budgetMs;
-    this.transaction(() => {
-      for (const entry of scope) this.upsertMeta(entry);
-    });
+    // A maintenance slice (empty scope) takes no write lock here.
+    if (scope.length > 0) {
+      this.transaction(() => {
+        for (const entry of scope) this.upsertMeta(entry);
+      });
+    }
+    // Another backend may have moved the horizon; coverage reports the stored one.
+    this.eviction.refresh();
     // A session whose files cannot be stat'ed (EACCES) stays pending; it must not fail the others.
     const unobservable: string[] = [];
     const stale = scope
@@ -404,11 +450,36 @@ export class HistoryIndexStore {
         });
       }
     }
+    const evicting = this.enforceSizeCap(deadline);
     const current = scope.map((entry) => entry.workspaceId).filter((id) => !pending.has(id));
-    return {
-      coverage: { sessions: scope.length, indexed: current.length, pending: pending.size },
-      current,
+    const coverage: Coverage = {
+      sessions: scope.length,
+      indexed: current.length,
+      pending: pending.size,
     };
+    const horizon = this.eviction.horizon;
+    if (horizon != null) coverage.indexedSince = horizon;
+    return { coverage, current, evicting };
+  }
+
+  /**
+   * A slice of the size cap's work, and whether work is left. A failure leaves the index over
+   * budget, never the caller failed, and reports none left, so no caller retries it in a loop:
+   * the next catch-up tries again.
+   */
+  private enforceSizeCap(deadline: number): boolean {
+    try {
+      this.eviction.enforce(deadline);
+      return this.eviction.unfinished;
+    } catch (error) {
+      log.warn("[HistoryIndex] Size cap eviction failed", { error: getErrorMessage(error) });
+      return false;
+    }
+  }
+
+  /** Live bytes, horizon and whether eviction work is pending. */
+  size(): HistoryIndexSize {
+    return this.eviction.size();
   }
 
   private upsertMeta(entry: ScopeEntry): void {
@@ -433,6 +504,8 @@ export class HistoryIndexStore {
     const chatPrefix = chat == null ? undefined : new PrefixDigest(chat.fd);
     const files: SessionFiles = { archive, chat, chatPrefix };
     this.transaction(() => {
+      // Under the write lock: the horizon another backend stored is the one this read obeys.
+      this.eviction.refresh();
       const prev = this.watermarkOf(workspaceId);
       const plan = decideCatchUp(prev, observeFiles(files, prev));
       if (plan.kind === "noop") return;
@@ -555,7 +628,9 @@ export class HistoryIndexStore {
         if (entries.length === 0) return;
         const floor = Math.max(pass.tracker.floor, pass.knownFloor);
         for (const entry of entries) {
-          if (entry.seq >= floor) this.insert(workspaceId, entry, pass.source);
+          // Never below the size cap's horizon: a rewritten file must not bring evicted rows back.
+          if (entry.seq >= floor && this.eviction.admits(entry.ts))
+            this.insert(workspaceId, entry, pass.source);
         }
         // A readable row ended any unreadable run, so the tracker holds no unsettled state here.
         read.resume = { bytes: rowEnd, floor: pass.tracker.floor, maxSeq: pass.tracker.maxSeq };
@@ -584,25 +659,8 @@ export class HistoryIndexStore {
   private finishSession(workspaceId: string, next: StoredWatermark): void {
     const floor = Math.max(next.archiveFloor, next.chatFloor);
     this.db.prepare("DELETE FROM events WHERE ws_id = ? AND seq < ?").run(workspaceId, floor);
-    const lastFileTs = lastModified(next);
-    this.db
-      .prepare(
-        "UPDATE sessions SET floor_seq = ?, " +
-          "part_count = (SELECT count(*) FROM events WHERE ws_id = ?), " +
-          "human_count = (SELECT count(*) FROM events WHERE ws_id = ? AND human = 1), " +
-          "last_ts = coalesce((SELECT max(ts) FROM events WHERE ws_id = ?), ?), " +
-          "first_ask = (SELECT content FROM events WHERE ws_id = ? AND human = 1 ORDER BY seq, part LIMIT 1) " +
-          "WHERE ws_id = ?"
-      )
-      .run(
-        floor,
-        workspaceId,
-        workspaceId,
-        workspaceId,
-        Math.round(lastFileTs),
-        workspaceId,
-        workspaceId
-      );
+    this.db.prepare("UPDATE sessions SET floor_seq = ? WHERE ws_id = ?").run(floor, workspaceId);
+    this.refreshCounts(workspaceId, Math.round(lastModified(next)));
     this.db
       .prepare(
         "INSERT OR REPLACE INTO watermarks (ws_id, archive_ino, archive_size, archive_mtime, archive_bytes, " +
@@ -624,6 +682,23 @@ export class HistoryIndexStore {
         next.chatResumeFloor,
         next.chatResumeMaxSeq
       );
+  }
+
+  /**
+   * Recounts a session's aggregates from its rows. last_ts falls back to `fallbackTs` (the files'
+   * mtime), else keeps its value: a session whose rows the size cap dropped stays dated.
+   */
+  private refreshCounts(workspaceId: string, fallbackTs: number | null): void {
+    this.db
+      .prepare(
+        "UPDATE sessions SET " +
+          "part_count = (SELECT count(*) FROM events WHERE ws_id = ?1), " +
+          "human_count = (SELECT count(*) FROM events WHERE ws_id = ?1 AND human = 1), " +
+          "last_ts = coalesce((SELECT max(ts) FROM events WHERE ws_id = ?1), ?2, last_ts), " +
+          "first_ask = (SELECT content FROM events WHERE ws_id = ?1 AND human = 1 ORDER BY seq, part LIMIT 1) " +
+          "WHERE ws_id = ?1"
+      )
+      .run(workspaceId, fallbackTs);
   }
 
   /** Drops every row of these workspaces (a removed workspace). */

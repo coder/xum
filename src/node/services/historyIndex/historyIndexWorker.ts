@@ -36,18 +36,21 @@ type Handlers = {
 function answerFromCurrent<T>(
   data: { scope: ScopeEntry[]; budgetMs: number },
   query: (workspaceIds: string[]) => T
-): T & { coverage: Coverage } {
-  const { coverage, current } = openStore().catchUp(data.scope, data.budgetMs);
-  return { coverage, ...query(current) };
+): T & { coverage: Coverage; evicting: boolean } {
+  const { coverage, current, evicting } = openStore().catchUp(data.scope, data.budgetMs);
+  return { coverage, evicting, ...query(current) };
 }
 
 const handlers: Handlers = {
   init: (data) => {
     store?.close();
-    store = HistoryIndexStore.open(data.dbPath);
+    store = HistoryIndexStore.open(data.dbPath, data.limits);
     return null;
   },
-  catchUp: (data) => openStore().catchUp(data.scope, data.budgetMs).coverage,
+  catchUp: (data) => {
+    const { coverage, evicting } = openStore().catchUp(data.scope, data.budgetMs);
+    return { coverage, evicting };
+  },
   search: (data) =>
     answerFromCurrent(data, (workspaceIds) =>
       searchIndex(openStore(), { ...data.params, workspaceIds })

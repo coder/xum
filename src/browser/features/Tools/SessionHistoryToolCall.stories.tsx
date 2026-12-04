@@ -85,7 +85,10 @@ export const SearchMatches: Story = {
   },
 };
 
-/** search with scope "project" · ranked hits from other workspaces, with partial coverage. */
+/**
+ * search with scope "project" · ranked hits from other workspaces, with partial coverage and the
+ * size cap's horizon.
+ */
 export const ProjectSearch: Story = {
   args: {
     args: { action: "search", scope: "project", query: "server.lock", limit: 10 },
@@ -95,7 +98,12 @@ export const ProjectSearch: Story = {
       success: true,
       notice: NOTICE,
       has_more: false,
-      coverage: { sessions: 42, indexed: 39, pending: 3 },
+      coverage: {
+        sessions: 42,
+        indexed: 39,
+        pending: 3,
+        indexed_since: "2026-06-01T08:00:00.000Z",
+      },
       hits: [
         {
           workspace_id: "a1b2c3d4e5",

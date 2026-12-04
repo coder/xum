@@ -251,18 +251,68 @@ function rowContext(message: MuxMessage): RowContext | null {
   };
 }
 
-function textEntry(part: MuxTextPart, index: number, row: RowContext): IndexedPart | null {
-  if (typeof part.text !== "string" || part.text.length === 0) return null;
-  return {
+// A joined text run is stored in chunks of at most this many characters, one entry each. A
+// project read returns whole entries and clips one larger than its result budget (16 KiB) with
+// no continuation, so a long streamed reply joined into one entry lost its tail. A chunk this
+// size fits a read page beside its neighbors and still holds a quoted phrase whole, except at
+// a chunk boundary.
+export const INDEX_TEXT_CHUNK_CHARS = 4_000;
+// A chunk ends after the last whitespace within this many characters of its limit, if any.
+const CHUNK_BREAK_WINDOW = 400;
+
+/** `text` in chunks of at most `maxChars`, broken at whitespace near the limit when possible. */
+function chunkText(text: string, maxChars: number = INDEX_TEXT_CHUNK_CHARS): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (text.length - start > maxChars) {
+    const end = chunkEnd(text, start, maxChars);
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  chunks.push(text.slice(start));
+  return chunks;
+}
+
+/** Where the chunk that starts at `start` ends: after a whitespace near the limit, else at it. */
+function chunkEnd(text: string, start: number, maxChars: number): number {
+  const limit = start + maxChars;
+  for (let i = limit - 1; i > Math.max(start, limit - CHUNK_BREAK_WINDOW); i--) {
+    if (/\s/.test(text[i])) return i + 1;
+  }
+  // Never between the two halves of a surrogate pair.
+  const code = text.charCodeAt(limit - 1);
+  return code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+}
+
+/**
+ * The entries of one joined text run (parts `first` to `last`): redacted whole, so a secret
+ * split across deltas is caught, then chunked into the run's part indexes in order. A run with
+ * fewer indexes than chunks gives the rest to its last index (a single huge part stays one
+ * entry, as it was before deltas were joined).
+ */
+function textRunEntries(
+  part: MuxTextPart,
+  first: number,
+  last: number,
+  row: RowContext
+): IndexedPart[] {
+  if (part.text.length === 0) return [];
+  const chunks = chunkText(redactSecretLike(part.text));
+  const slots = last - first + 1;
+  const contents =
+    chunks.length <= slots
+      ? chunks
+      : [...chunks.slice(0, slots - 1), chunks.slice(slots - 1).join("")];
+  return contents.map((content, offset) => ({
     seq: row.seq,
-    part: index,
+    part: first + offset,
     ts: finiteOrNull(part.timestamp) ?? row.rowTs,
     role: row.role,
     human: row.human,
     kind: row.textKind,
     toolName: null,
-    content: redactSecretLike(part.text),
-  };
+    content,
+  }));
 }
 
 function toolEntry(part: MuxToolPart, index: number, row: RowContext): IndexedPart | null {
@@ -282,16 +332,58 @@ function toolEntry(part: MuxToolPart, index: number, row: RowContext): IndexedPa
   };
 }
 
-function partEntry(
-  part: MuxMessage["parts"][number],
-  index: number,
-  row: RowContext
-): IndexedPart | null {
-  // Persisted rows are untrusted: a null or non-object part is skipped, not dereferenced.
-  if (typeof part !== "object" || part === null) return null;
-  if (part.type === "text") return textEntry(part, index, row);
-  if (part.type === "dynamic-tool") return toolEntry(part, index, row);
-  return null;
+function partEntries({ part, index, lastIndex }: JoinedPart, row: RowContext): IndexedPart[] {
+  if (isTextPart(part)) return textRunEntries(part, index, lastIndex, row);
+  // Persisted rows are untrusted: a null or non-object part has no type and is skipped.
+  const candidate: MessagePart | null = part;
+  if (candidate?.type !== "dynamic-tool") return [];
+  const entry = toolEntry(candidate, index, row);
+  return entry == null ? [] : [entry];
+}
+
+type MessagePart = MuxMessage["parts"][number];
+
+function isTextPart(part: unknown): part is MuxTextPart {
+  return (
+    typeof part === "object" &&
+    part !== null &&
+    (part as { type?: unknown }).type === "text" &&
+    typeof (part as { text?: unknown }).text === "string"
+  );
+}
+
+/** A part, or a run of adjacent text parts joined into one, with the indexes it spans. */
+interface JoinedPart {
+  part: MessagePart;
+  index: number;
+  lastIndex: number;
+}
+
+/**
+ * A row's parts with each run of adjacent text parts joined into one part spanning the run's
+ * indexes, with the first part's timestamp (textRunEntries chunks it back into entries). A streamed reply is persisted as one text part per
+ * delta, often a single token: an entry per delta made most of the index's rows (and its size)
+ * a few characters each, and split phrases and secrets across rows, so neither a quoted-phrase
+ * search nor redactSecretLike saw them whole.
+ */
+function joinedTextRuns(parts: readonly MessagePart[]): JoinedPart[] {
+  const joined: JoinedPart[] = [];
+  let run: { part: MuxTextPart; index: number; lastIndex: number } | null = null;
+  parts.forEach((part, index) => {
+    if (!isTextPart(part)) {
+      run = null;
+      joined.push({ part, index, lastIndex: index });
+      return;
+    }
+    if (run === null) {
+      run = { part: { ...part }, index, lastIndex: index };
+      joined.push(run);
+      return;
+    }
+    run.part.text += part.text;
+    run.lastIndex = index;
+  });
+  return joined;
 }
 
 /**
@@ -303,7 +395,7 @@ function partEntry(
 export function projectMessageParts(message: MuxMessage): IndexedPart[] {
   const row = rowContext(message);
   if (row == null) return [];
-  const entries = message.parts.flatMap((part, index) => partEntry(part, index, row) ?? []);
+  const entries = joinedTextRuns(message.parts).flatMap((joined) => partEntries(joined, row));
   const hookContext = pluginHookContextTexts(message).map(
     (content, offset): IndexedPart => ({
       seq: row.seq,

@@ -116,7 +116,11 @@ function readStatus(
 ): SourceCheckStatus {
   if (!result.success) return failedReadStatus(source, result.error, index);
   if (result.parts?.some((part) => part.item_id === source.itemId) === true) return "resolved";
-  return (result.coverage?.pending ?? 1) > 0 ? "unchecked" : "missing";
+  // Once the size cap dropped old rows (indexed_since), an absent row may be one of them.
+  const coverage = result.coverage;
+  return coverage == null || coverage.pending > 0 || coverage.indexed_since != null
+    ? "unchecked"
+    : "missing";
 }
 
 function failedReadStatus(
