@@ -13,7 +13,7 @@ import { installDom } from "../../../../tests/ui/dom";
 // fails to load, so these tests run that very script against index.html's own boot screen markup.
 // happy-dom does not run scripts it parses, so the test hands the script text a fresh window.
 
-const VERIFY_XUM_SCRIPT = path.join(process.cwd(), "scripts/verify-xum/verify-xum.sh");
+const VERIFY_XUM_SCRIPT = path.join(process.cwd(), ".xum/skills/verify-xum/scripts/verify-xum.sh");
 
 // What the app's own screens render once React replaced the static boot screen: the classes of
 // index.html's boot loader, and no id. LoadingScreen.tsx and StartupConnectionError.tsx are the

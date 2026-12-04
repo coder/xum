@@ -10,7 +10,7 @@ import * as path from "node:path";
 // real verify-xum.sh in a throwaway git repo. A stub `make` stands in for `make
 // dev-server-sandbox`: it prints the sandbox's banner and serves a fake backend and Vite, so
 // launch gets as far as the checks under test.
-const SKILL_SCRIPT = "scripts/verify-xum/verify-xum.sh";
+const SKILL_SCRIPT = ".xum/skills/verify-xum/scripts/verify-xum.sh";
 const isLinux = process.platform === "linux";
 
 interface Fake {
