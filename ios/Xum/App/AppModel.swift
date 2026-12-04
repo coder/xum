@@ -512,8 +512,12 @@ final class AppModel {
     /// The source's draft is saved first because the server copies it into the fork.
     func forkAndOpen(_ sourceId: String, sourceMessageId: String? = nil) async throws {
         guard let list else { throw APIError.unauthorized }
+        let serverID = servers.currentID
         await chatStores[sourceId]?.draft.flush()
         let w = try await list.actions.fork(sourceId, sourceMessageId: sourceMessageId)
+        // The fork lives on the server it was made on (as NewChatView's create): after a switch,
+        // opening its ID would load whatever the current server has under it.
+        guard servers.currentID == serverID, self.list === list else { return }
         list.upsert(w)
         open(w.id)
     }

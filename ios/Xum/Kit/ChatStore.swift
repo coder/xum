@@ -541,6 +541,7 @@ final class ChatStore {
             if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
             heldTranscript = nil
             heldAnsweredQuestionIds = []
+            settleUnconfirmedAfterReplay()
             // A cut-short turn that is not running any more: its open calls will not finish.
             for i in rows.indices where rows[i].isPartial && rows[i].id != streamingMessageId {
                 rows[i].parts = Self.interruptingRunningTools(rows[i].parts)
@@ -1071,22 +1072,42 @@ final class ChatStore {
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
                  fromComposer: Bool = true) async {
+        // One at a time: a second Send while this one starts would compact twice.
+        guard !compacting else { return }
+        compacting = true
+        defer { compacting = false }
+        // Cleared before the first await, so text typed meanwhile stays.
+        if fromComposer { draft.setText("") }
+        let requestsBefore = compactionMarker
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"])
-        // A card's Compact leaves what the user is typing alone.
-        if fromComposer { draft.setText("") }
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
             notice(continueMessage != nil ? "Compaction started. Will continue automatically after completion."
                                           : "Compaction started. AI will summarize the conversation.")
         } catch {
-            if fromComposer { draft.restore(typed) }
-            lastError = error.localizedDescription
+            let reason = error.localizedDescription
+            settleUnconfirmed(taken: { s in s.compactionMarker != requestsBefore || s.queued?.isCompaction == true },
+                              notTaken: { s in
+                                  if fromComposer { s.draft.restore(typed) }
+                                  s.lastError = reason
+                              })
+        }
+    }
+
+    private var compacting = false
+    /// Changes when a compaction request or summary row arrives.
+    private var compactionMarker: [String] {
+        rows.compactMap { m in
+            switch m.compaction {
+            case .request?, .summary?: m.id
+            default: nil
+            }
         }
     }
 
@@ -1390,10 +1411,14 @@ final class ChatStore {
     /// boundary ("Start Here"), then "Implement the plan" goes to Exec with the model and thinking
     /// pinned (classifying that prompt would reroute them on text that says nothing of the plan).
     func implement(plan: ToolCall, planFile: String?, options: [String: JSONValue]) async throws {
-        let config = try? await client.call("config/getConfig")
+        // Held by the store, not the view: a view made again while the message is on its way
+        // (or queued) must not send a second one.
+        guard !implementingPlanIds.contains(plan.id) else { return }
+        implementingPlanIds.insert(plan.id)
+        let config = try? await call("config/getConfig", nil)
         if config?["taskSettings"]?["proposePlanImplementReplacesChatHistory"]?.bool == true {
             let summary = Self.startHereMessage(plan: plan, planFile: planFile)
-            _ = try? await client.call("workspace/replaceChatHistory", [
+            _ = try? await call("workspace/replaceChatHistory", [
                 "workspaceId": .string(workspaceId), "summaryMessage": summary,
                 "mode": "append-compaction-boundary", "deletePlanFile": false,
             ])
@@ -1404,17 +1429,42 @@ final class ChatStore {
         opts["autoThinkingLevel"] = false
         opts["savedAutoRouting"] = ["model": false, "thinkingLevel": false]
         do {
-            try await client.call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": "Implement the plan", "options": .object(opts)])
+            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(Self.implementMessage), "options": .object(opts)])
         } catch {
-            lastError = "Could not start the plan: \(error.localizedDescription)"
+            let reason = "Could not start the plan: \(error.localizedDescription)"
+            settleUnconfirmed(taken: { s in s.latestPlanToolId != plan.id || s.queued?.text.contains(Self.implementMessage) == true },
+                              notTaken: { s in
+                                  s.implementingPlanIds.remove(plan.id)
+                                  s.lastError = reason
+                              })
             throw error
         }
+    }
+
+    static let implementMessage = "Implement the plan"
+    /// Plans whose Implement was sent; the card offers it again only when it was not taken.
+    private(set) var implementingPlanIds: Set<String> = []
+
+    /// A turn-long request whose reply was cut does not say whether the server took it (APIClient's
+    /// turnSession). Decide from the transcript and queue: now, or once the replay has caught up.
+    private func settleUnconfirmed(taken: @escaping (ChatStore) -> Bool, notTaken: @escaping (ChatStore) -> Void) {
+        if taken(self) { return }
+        if caughtUp { notTaken(self) } else { unconfirmedCommands.append((taken, notTaken)) }
+    }
+
+    private var unconfirmedCommands: [(taken: (ChatStore) -> Bool, notTaken: (ChatStore) -> Void)] = []
+
+    private func settleUnconfirmedAfterReplay() {
+        let pending = unconfirmedCommands
+        unconfirmedCommands = []
+        for c in pending where !c.taken(self) { c.notTaken(self) }
     }
 
     /// The plan card's Start Here: useStartHere's appendStartHereBoundary with the plan as the
     /// summary and the plan file kept (`deletePlanFile` left out, as ProposePlanToolCall does).
     func startHere(plan: ToolCall, planFile: String?) async throws {
-        let r = try await client.call("workspace/replaceChatHistory", [
+        guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
+        let r = try await call("workspace/replaceChatHistory", [
             "workspaceId": .string(workspaceId), "summaryMessage": Self.startHereMessage(plan: plan, planFile: planFile),
             "mode": "append-compaction-boundary",
         ])

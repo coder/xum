@@ -40,8 +40,6 @@ struct ChatView: View {
     @State private var info: WorkspaceInfoStore?
     /// The plan file's text for the latest plan (keyed by its tool call ID).
     @State private var planFile: (toolId: String, content: String)?
-    /// Implement was tapped and its send is not yet accepted: a second tap would queue it twice.
-    @State private var implementing = false
     /// A response fork is in flight: a second tap would make a second workspace.
     @State private var forking = false
     /// The typed /clear waiting for its confirmation.
@@ -394,7 +392,7 @@ struct ChatView: View {
             latestPlanToolId: store.latestPlanToolId,
             planFileToolId: planFile?.toolId,
             planFileContent: planFile?.content,
-            implementing: implementing,
+            implementing: store.latestPlanToolId.map(store.implementingPlanIds.contains) ?? false,
             latestUserId: messages.last(where: { $0.role == .user })?.id,
             turnActive: store.isStreaming || !store.caughtUp
         )
@@ -660,17 +658,15 @@ struct ChatView: View {
                 tool: tool,
                 modelName: m.model,
                 timestamp: m.timestamp,
-                canImplement: store.latestPlanToolId == tool.id && !implementing,
+                canImplement: store.latestPlanToolId == tool.id && !store.implementingPlanIds.contains(tool.id),
                 fileContent: planFile?.toolId == tool.id ? planFile?.content : nil,
                 onImplement: {
                     guard modelReady(store) else { return }
                     // The composer moves to Exec with it, so the next message does not go back to Plan.
                     applySettings(for: "exec")
                     rememberPick()
-                    implementing = true
                     let file = planFile?.toolId == tool.id ? planFile?.content : nil
                     Task {
-                        defer { implementing = false }
                         try? await store.implement(plan: tool, planFile: file, options: sendOptions)
                     }
                 },
