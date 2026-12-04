@@ -71,7 +71,7 @@ enum AppTab: Hashable { case workspaces, inbox, settings, search }
 /// App-wide state: saved servers, the live store of the current server, and navigation.
 @Observable
 final class AppModel {
-    let servers = ServerStore()
+    let servers: ServerStore
     /// The current server's `config.getConfig`, shared by the Settings pages.
     @ObservationIgnored private(set) lazy var serverSettings = ServerSettingsStore(call: { [weak self] procedure, body in
         guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
@@ -166,6 +166,13 @@ final class AppModel {
     var signInSheetPath: [ServersRoute] = [] { didSet { pathsChanged() } }
 
     func push(_ route: ServersRoute, in stack: ServersStack) {
+        // One GitHub sign-in at a time, as on the web: a code screen left in another stack would
+        // take the held flow back from this one (gitHubFlow(for:)) and leave its own spinner.
+        if route.isGitHub {
+            for path in [\AppModel.welcomePath, \AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
+                if let i = self[keyPath: path].firstIndex(where: \.isGitHub) { self[keyPath: path].removeSubrange(i...) }
+            }
+        }
         switch stack {
         case .welcome: welcomePath.append(route)
         case .servers: serversPath.append(route)
@@ -292,7 +299,7 @@ final class AppModel {
     private func probeChanged(_ id: String, before: ServerStatus?, activeChanged: Bool) {
         guard id == servers.currentID else { return }
         let now = servers.status[id]
-        if activeChanged, before != nil {
+        if activeChanged, before != nil, servers.current.map(servers.url(for:)) != list?.client.baseURL {
             connectCurrent()
         } else if now?.isConnected == true, before?.isConnected != true, before != nil {
             Task { await list?.refresh() }
@@ -303,7 +310,8 @@ final class AppModel {
         }
     }
 
-    init() {
+    init(servers: ServerStore = ServerStore()) {
+        self.servers = servers
         #if DEBUG
         UATLaunch.apply(to: servers)
         #endif
@@ -467,7 +475,7 @@ final class AppModel {
         let wasCurrent = id == servers.currentID
         servers.remove(id)
         if wasCurrent { connectCurrent() }
-        for path in [\AppModel.serversPath, \AppModel.signInSheetPath] {
+        for path in [\AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
             self[keyPath: path].removeAll { $0.serverID == id }
         }
         if !hasServers { closeServerFlows() }

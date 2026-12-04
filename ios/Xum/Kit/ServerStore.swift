@@ -199,15 +199,20 @@ final class ServerStore {
 
     func credentialKind(for id: String) -> CredentialKind { server(id)?.credentialKind ?? .none }
 
-    /// The address calls go to: the one that last answered, else the first.
+    /// The address calls go to: the one that last answered, else the first. With a credential,
+    /// the first of those that may carry it (docs/01 §10).
     func url(for server: ServerRecord) -> URL {
-        activeURL[server.id].flatMap { server.address($0)?.url } ?? server.baseURL
+        let candidates = (activeURL[server.id].flatMap(server.address).map { [$0] } ?? []) + server.addresses
+        let signedIn = credential(for: server.id) != nil
+        return (candidates.first { !signedIn || $0.mayCarryCredentials } ?? candidates[0]).url
     }
 
     func client(for server: ServerRecord) -> APIClient {
-        let credential = credential(for: server.id)
+        let url = url(for: server)
+        // No address may carry it: call without it, which a server with auth answers with 401.
+        let credential = server.address(url)?.mayCarryCredentials == true ? credential(for: server.id) : nil
         let id = server.id
-        var c = APIClient(baseURL: url(for: server), credential: credential, transport: clientTransport) { [weak self] in
+        var c = APIClient(baseURL: url, credential: credential, transport: clientTransport) { [weak self] in
             self?.markUnauthorized(id, credential: credential)
         }
         c.onTransportFailure = { [weak self] in self?.lostConnection(id) }
@@ -321,10 +326,12 @@ final class ServerStore {
     @discardableResult
     func signOut(_ id: String) async -> Bool {
         var revoked = true
-        if let s = server(id), case .githubSession = credential(for: id) {
+        let signedOut = credential(for: id)
+        if let s = server(id), case .githubSession = signedOut {
             revoked = (try? await client(for: s).revokeCurrentSession()) != nil
         }
-        clearCredential(id)
+        // A sign-in that finished during the revoke stored a newer credential: keep it.
+        if credential(for: id) == signedOut { clearCredential(id) }
         return revoked
     }
 
@@ -424,11 +431,17 @@ final class ServerStore {
     /// it while the probe runs.
     func refresh(_ id: String) async {
         guard let rec = server(id) else { return }
-        if status[id] == nil { status[id] = .checking }
+        let firstCheck = status[id] == nil
+        if firstCheck { status[id] = .checking }
         let credential = credential(for: id)
         let addresses = activeFirst(rec)
         let outcome = await ServerProbe.run(addresses: addresses, credential: credential, sessionCreatedAt: rec.sessionCreatedAt,
                                             now: now(), transport: transport)
+        // Cancelling fails the requests in flight, which reads as no answer: not a sign of Offline.
+        if Task.isCancelled {
+            if firstCheck, status[id] == .checking { status[id] = nil }
+            return
+        }
         // Forgotten, or signed in again, while the probe ran.
         guard let i = servers.firstIndex(where: { $0.id == id }), self.credential(for: id) == credential else { return }
         apply(outcome, at: i)

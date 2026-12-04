@@ -257,13 +257,22 @@ final class WorkspaceInfoStore {
         return result["output"]?.string ?? ""
     }
 
+    /// Loads overlap (the tab's task, pull to refresh, a late projectPath); only the newest writes.
+    private var changesLoad = 0
+
     func loadChanges() async {
+        changesLoad += 1
+        let load = changesLoad
         do {
-            if let projectPath { reviewBase = await Self.reviewBases(client)[projectPath] }
-            let out = try await bash(Self.base(reviewBase: reviewBase) + #"; printf 'BASE %s\0' "$b"; git diff --numstat -z "$b"; printf 'UNTRACKED\0'; git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"#)
+            var base = reviewBase
+            if let projectPath { base = await Self.reviewBases(client)[projectPath] }
+            let out = try await bash(Self.base(reviewBase: base) + #"; printf 'BASE %s\0' "$b"; git diff --numstat -z "$b"; printf 'UNTRACKED\0'; git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"#)
+            guard load == changesLoad else { return }
+            reviewBase = base
             (changesBase, changes) = Self.parseChanges(out)
             changesError = nil
         } catch {
+            guard load == changesLoad else { return }
             changesError = error.localizedDescription
         }
         changesLoaded = true
