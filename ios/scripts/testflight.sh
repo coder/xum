@@ -71,7 +71,7 @@ if [ -n "$KEYCHAIN" ]; then
   KEYCHAIN="$(cd "$(dirname "$KEYCHAIN")" && pwd -P)/$(basename "$KEYCHAIN")"
   security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//' | grep -qxF "$KEYCHAIN" ||
     fail "XUM_SIGNING_KEYCHAIN is not in the user keychain search list."
-  [ -f "$PASSWORD_FILE" ] && [ -O "$PASSWORD_FILE" ] ||
+  { [ -f "$PASSWORD_FILE" ] && [ -O "$PASSWORD_FILE" ]; } ||
     fail "XUM_SIGNING_KEYCHAIN_PASSWORD_FILE must be a file you own."
   (( (8#$(stat -f %Lp "$PASSWORD_FILE") & 8#077) == 0 )) ||
     fail "XUM_SIGNING_KEYCHAIN_PASSWORD_FILE must have mode 600 or stricter."

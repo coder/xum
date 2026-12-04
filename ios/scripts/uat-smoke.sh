@@ -24,8 +24,8 @@ KBD="$OUT/uat-simkbd" KBD_SET=0
 cleanup() {
   [ "$KBD_SET" = 1 ] && { "$KBD" "$SIM" "${UAT_HW_KEYBOARD_AFTER:-1}" || echo "could not restore the hardware keyboard on $SIM" >&2; }
   curl -s -m 5 "http://127.0.0.1:$PC/quit" >/dev/null 2>&1 || true
-  [ -n "$CTRL_PID" ] && { kill "$CTRL_PID" 2>/dev/null; wait "$CTRL_PID" 2>/dev/null; } || true
-  [ -n "$B_PID" ] && { kill "$B_PID" 2>/dev/null; wait "$B_PID" 2>/dev/null; } || true
+  if [ -n "$CTRL_PID" ]; then kill "$CTRL_PID" 2>/dev/null || true; wait "$CTRL_PID" 2>/dev/null || true; fi
+  if [ -n "$B_PID" ]; then kill "$B_PID" 2>/dev/null || true; wait "$B_PID" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 rm -rf "$OUT/root-a" "$OUT/root-b" "$OUT/repos"

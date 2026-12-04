@@ -49,7 +49,7 @@ if [ -n "$SIM" ]; then DEST="platform=iOS Simulator,id=$SIM"; else DEST="platfor
 if [ -z "$HOST" ]; then
   HOST="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
 fi
-[ -n "$HOST" ] && [ "$HOST" != "127.0.0.1" ] || { echo "no reachable host address; pass --host" >&2; exit 2; }
+{ [ -n "$HOST" ] && [ "$HOST" != "127.0.0.1" ]; } || { echo "no reachable host address; pass --host" >&2; exit 2; }
 lsof -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 && { echo "port $PORT is busy; pass --port" >&2; exit 2; }
 
 OUT="${OUT:-${XUM_SCRATCH_DIR:-${TMPDIR:-/tmp}}/uat/$(date +%Y%m%d-%H%M%S)}"
@@ -65,8 +65,8 @@ SERVER_PID="" REC_PID=""
 # shellcheck disable=SC2329 # run by the EXIT trap below
 cleanup() {
   [ -d "${VIDEO_FILE:-}" ] && touch "$VIDEO_FILE/STOP"
-  [ -n "$REC_PID" ] && kill -INT "$REC_PID" 2>/dev/null && wait "$REC_PID" 2>/dev/null || true
-  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null || true
+  if [ -n "$REC_PID" ]; then kill -INT "$REC_PID" 2>/dev/null || true; wait "$REC_PID" 2>/dev/null || true; fi
+  if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 
