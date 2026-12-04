@@ -121,6 +121,15 @@ describe("dream history tool", () => {
     expect(ledger.resolveCitations(["a1:999"]).ok).toBe(false);
   });
 
+  it("reads a citation of a cleared row as missing, not as the row that came after", async () => {
+    expect((await fixture.historyService.truncateHistory("a1", 1.0)).success).toBe(true);
+    const after = createMuxMessage("a1-after", "user", "A new chat after /clear.");
+    expect((await fixture.historyService.appendToHistory("a1", after)).success).toBe(true);
+    const { tool, ledger } = dreamHistory();
+    expect((await readRow(tool, "a1", String(staleSeq))).source_status).toBe("missing");
+    expect(ledger.resolveCitations([`a1:${staleSeq}`]).ok).toBe(false);
+  });
+
   it("is absent for a run without a project of its own", () => {
     expect(
       createDreamHistory({ index, workspaceId: "a1", projectPath: "", maxSteps: 32 })
