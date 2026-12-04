@@ -230,8 +230,9 @@ struct MovedLine: View {
     }
 }
 
-/// Only plain HTTP answers for a server reached over HTTPS before: it stays Offline until the user
-/// allows that address (docs/01 §10).
+/// Only a plain HTTP address the user has not allowed answers (a server reached over HTTPS before,
+/// or one found again nearby on a new port): it stays Offline until the user allows that exact
+/// address (docs/01 §10).
 struct PlainHTTPOnlyRow: View {
     @Environment(AppModel.self) private var model
     let url: URL
@@ -239,7 +240,8 @@ struct PlainHTTPOnlyRow: View {
 
     var body: some View {
         HStack {
-            Text("Only a plain HTTP address answers.").textStyle(.caption).foregroundStyle(XumColor.warning)
+            Text("Only plain HTTP answers, at \(ServerAddress.label(url)). Allow it to sign in there?")
+                .textStyle(.caption).foregroundStyle(XumColor.warning)
             Spacer()
             Button("Allow") {
                 model.servers.allowPlainHTTP(url, for: serverID)

@@ -218,10 +218,40 @@ struct ServerSaveTests {
         let first = try #require(store.server(rec.id)?.addresses.first)
         #expect(first.url.port == 51877)
         #expect(first.source == .bonjour)
-        // The consent was given for this host already.
-        #expect(first.allowsPlainHTTP)
+        // Anyone on the LAN can advertise the same name: the consent was for the old port only.
+        #expect(!first.allowsPlainHTTP)
         #expect(store.movedNearby[rec.id] == .init(oldPort: 51234, newPort: 51877))
     }
+
+    @Test func aBonjourMoveToANewPlainHTTPPortGetsNoCredentialUntilAllowed() async throws {
+        let moved = "http://10.0.0.5:51877/"
+        let seen = LockedLog()
+        let answer = xumServer(moved, token: "t")
+        let net = HTTPTransport { req in
+            if req.url?.absoluteString.hasPrefix(moved) == true { seen.append(req.value(forHTTPHeaderField: "Authorization")) }
+            guard let (code, body) = answer(req) else { throw URLError(.cannotConnectToHost) }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = makeStore(transport: net)
+        let old = ServerAddress(url: URL(string: "http://10.0.0.5:51234/")!, allowsPlainHTTP: true)
+        let rec = try store.save(address: old, name: "mac", version: nil, credential: .token("t"), bonjourName: "xum-mac")
+        store.noteNearby(name: "xum-mac", url: URL(string: moved)!)
+        await store.refresh(rec.id)
+        guard case .offline(_, let plain?)? = store.status[rec.id] else { Issue.record("not offline"); return }
+        #expect(plain.absoluteString == moved)
+        #expect(seen.values.allSatisfy { $0 == nil })
+        store.allowPlainHTTP(plain, for: rec.id)
+        await store.refresh(rec.id)
+        guard case .connected? = store.status[rec.id] else { Issue.record("not connected"); return }
+        #expect(seen.values.contains("Bearer t"))
+    }
+}
+
+nonisolated final class LockedLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String?] = []
+    var values: [String?] { lock.withLock { stored } }
+    func append(_ v: String?) { lock.withLock { stored.append(v) } }
 }
 
 nonisolated final class LockedFlag: @unchecked Sendable {

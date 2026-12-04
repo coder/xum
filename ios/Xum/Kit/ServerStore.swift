@@ -420,8 +420,9 @@ final class ServerStore {
     func noteNearby(name: String, url: URL) -> String? {
         guard let rec = servers.first(where: { $0.bonjourName == name }), rec.address(url) == nil else { return nil }
         let old = rec.addresses.first { $0.url.host() == url.host() }?.url ?? rec.baseURL
-        let consent = rec.addresses.contains { $0.url.host() == url.host() && $0.allowsPlainHTTP }
-        addAddress(ServerAddress(url: url, source: .bonjour, allowsPlainHTTP: consent), to: rec.id, first: true)
+        // Plain-HTTP consent is for one exact URL: any device on the LAN can advertise this name,
+        // so the new port carries no credential until the user allows it (PlainHTTPOnlyRow).
+        addAddress(ServerAddress(url: url, source: .bonjour), to: rec.id, first: true)
         movedNearby[rec.id] = MovedAddress(oldPort: old.port, newPort: url.port)
         activeURL[rec.id] = nil
         return rec.id
