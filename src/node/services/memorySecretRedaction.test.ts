@@ -177,9 +177,18 @@ describe("redactSecretLike", () => {
     ["a YAML pair nested under a key", "token:\n  api_key: s3cret-value", "s3cret-value"],
     ["a nested pair with blanks around its separator", "secret:\n  DB_PASSWORD = s3cret", "s3cret"],
     ["a pair indented under Bearer", "Bearer\n  client_secret:s3cret-value", "s3cret-value"],
-    // A value alone on the next unindented line is the key's, as main reads it.
+    // A key that ends its line takes the next line's first word as its value, as main reads it,
+    // whatever follows the word on that line.
     ["a value alone on the line under its key", "password:\nhunter2-correct-horse", "hunter2"],
+    ["a value and a comment under its key", "password:\nhunter2pw # rotate monthly", "hunter2"],
+    ["a value and a command under its key", "password:\nhunter2pw; echo done", "hunter2"],
     ["a token alone on the line under Bearer", "Bearer\ns3cret-value-123", "s3cret-value"],
+    // The next line's first word is a key behind punctuation, so it is no value of the key above.
+    [
+      "a key pair behind punctuation under a key",
+      "password=\n(API_KEY: s3cret-value",
+      "s3cret-value",
+    ],
     // Symbols alone are a value; only Markdown's structure and a placeholder are not.
     ["a password of symbols alone", "password=!@#$%^*", "!@#$%^*"],
     ["a basic auth header", "authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="],
@@ -333,26 +342,11 @@ describe("redactSecretLike", () => {
     expect(redacted).toContain("[redacted]");
   });
 
-  // Only a line of one word under a key that ends its line is the key's value: prose under a
-  // heading that names a secret stays readable, and the guard does not count it. A placeholder of
-  // dots is no value either.
-  it.each([
-    ["a heading", "## Deploy token:\nRotate every password each quarter."],
-    ["an empty assignment", "API_KEY=\nSee the team vault."],
-    ["Bearer", "The scheme is Bearer\nRotate it monthly."],
-    ["a placeholder", "Set the password = ... before the deploy."],
-  ])("keeps the text under or after %s that holds no value", (_label, text) => {
+  // A placeholder of dots is no value.
+  it("keeps a placeholder after a key", () => {
+    const text = "Set the password = ... before the deploy.";
     expect(redactSecretLike(text)).toBe(text);
     expect(containsSecretLike(text)).toBe(false);
-  });
-
-  // An earlier pass leaves a one-word line under the key; read as its value, the text before the
-  // marker would go and a `]` would stay behind.
-  it.each([
-    ["a provider key", `API_KEY=\n(${FAKE.openai}`],
-    ["a Bearer token", `## Deploy token:\n(Bearer ${FAKE.bearer}`],
-  ])("keeps the text before %s redacted on the line under a key", (_label, text) => {
-    expect(redactSecretLike(text)).toBe(`${text.slice(0, text.indexOf("(") + 1)}[redacted]`);
   });
 
   // The value's escaped quote is not its end: what follows it was leaking to the harvest model.
