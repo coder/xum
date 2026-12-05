@@ -11,21 +11,26 @@ struct PinnedOrderTests {
         recency.mapValues { WorkspaceActivity(json: ["recency": .number($0), "streaming": false]) }
     }
 
-    @Test func pinnedRowsLeadInPinOrderAcrossProjectsAndLeaveTheirSections() {
+    private func sections(_ all: [Workspace], _ act: [String: WorkspaceActivity] = [:]) -> [WorkspaceSection] {
+        var prefs = ListPreferences()
+        prefs.ageGrouping = false
+        return WorkspaceListLayout.sections(projects: projects, workspaces: all, activity: act, preferences: prefs)
+    }
+
+    @Test func pinnedRowsLeadTheirOwnSectionInPinOrder() {
         let all = ws([
             workspaceJSON("late", pinnedAt: "2026-03-01T00:00:00.000Z"),
             workspaceJSON("early", project: "/p/web", pinnedAt: "2026-01-01T00:00:00.000Z"),
             workspaceJSON("tie-b", pinnedAt: "2026-02-01T00:00:00.000Z"),
-            workspaceJSON("tie-a", project: "/p/web", pinnedAt: "2026-02-01T00:00:00.000Z"),
+            workspaceJSON("tie-a", pinnedAt: "2026-02-01T00:00:00.000Z"),
             workspaceJSON("chat", kind: "scratch"),
             workspaceJSON("plain"),
         ])
         // Activity never reshuffles pinned rows: the most recent pin is the newest activity here.
-        let sections = WorkspaceListStore.makeSections(projects: projects, workspaces: all, activity: activity(["late": 9e12]))
-        #expect(sections.map(\.id) == ["pinned", "project:/p/app", "scratch"])
-        #expect(sections[0].title == "Pinned")
-        #expect(sections[0].items.map(\.id) == ["early", "tie-a", "tie-b", "late"])
-        #expect(sections[1].items.map(\.id) == ["plain"])
+        let s = sections(all, activity(["late": 9e12, "plain": 9.5e12]))
+        #expect(s.map(\.id) == ["scratch", "project:/p/app", "project:/p/web"])
+        #expect(s[1].items.map(\.id) == ["tie-a", "tie-b", "late", "plain"])
+        #expect(s[2].items.map(\.id) == ["early"])
     }
 
     @Test func subAgentsAndArchivedRowsAreNeverPinned() {
@@ -46,7 +51,6 @@ struct PinnedOrderTests {
             workspaceJSON("newer", createdAt: "2026-01-05T00:00:00.000Z"),
             workspaceJSON("active", createdAt: "2025-01-01T00:00:00.000Z"),
         ])
-        let sections = WorkspaceListStore.makeSections(projects: projects, workspaces: all, activity: activity(["active": 1.9e12]))
-        #expect(sections.first?.items.map(\.id) == ["active", "newer", "a", "b"])
+        #expect(sections(all, activity(["active": 1.9e12])).first?.items.map(\.id) == ["active", "newer", "a", "b"])
     }
 }

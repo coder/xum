@@ -1,13 +1,6 @@
 import Foundation
 import Observation
 
-struct WorkspaceSection: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let projectPath: String?
-    let items: [Workspace]
-}
-
 /// Workspaces, projects and live activity for the current server.
 @Observable
 final class WorkspaceListStore {
@@ -39,6 +32,7 @@ final class WorkspaceListStore {
         var badge = 0
     }
     @ObservationIgnored private var rowStates: [String: WorkspaceRowState] = [:]
+    @ObservationIgnored private var hiddenSummaries: [String: SubAgentsSummary] = [:]
     @ObservationIgnored private var rowSync: Task<Void, Never>?
     /// Live changes reach the list at most this often; changes to the rows themselves (a
     /// refresh, a pin, a rename) apply at once.
@@ -96,6 +90,18 @@ final class WorkspaceListStore {
     /// Whether a root row shows its children (a row with none has no chevron).
     func isExpanded(_ rootId: String) -> Bool? {
         listChildren[rootId].map { _ in expanded[rootId] ?? true }
+    }
+
+    /// A section's "Older than" headers; tiers start closed like the web's `expandedOldWorkspaces`.
+    func tierHeaders(_ section: WorkspaceSection) -> [AgeTierHeader] {
+        WorkspaceListLayout.tierHeaders(section.tiers) { expanded[Self.tierKey(section.id, $0.index)] ?? false }
+    }
+
+    static func tierKey(_ sectionId: String, _ index: Int) -> String { "tier:\(sectionId):\(index)" }
+
+    /// The flat list's project avatar for a root row; nil in project sections.
+    func badge(_ w: Workspace) -> ProjectBadge? {
+        preferences.flat && w.parentWorkspaceId == nil ? ProjectBadge.of(w, configs: projectConfigs) : nil
     }
 
     /// The chevron: flips from what the row shows now, which may be its default.
@@ -170,23 +176,11 @@ final class WorkspaceListStore {
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
 
-    /// The flat web sidebar's order: "Pinned" first, then project sections in server order and
-    /// scratch chats last (src/browser/utils/ui/workspaceFiltering.ts sortWorkspaceRows).
-    var sections: [WorkspaceSection] { Self.makeSections(projects: projects, workspaces: workspaces, activity: activity) }
+    /// The chat list preferences of this server (`ListPreferences`), set by the app from its config.
+    var preferences = ListPreferences() { didSet { if preferences != oldValue { syncRows() } } }
 
-    static func makeSections(projects: [Project], workspaces: [Workspace], activity: [String: WorkspaceActivity]) -> [WorkspaceSection] {
-        var out: [WorkspaceSection] = []
-        let pinned = workspaces.filter(\.isPinned).sorted(by: pinnedOrder)
-        if !pinned.isEmpty { out.append(WorkspaceSection(id: "pinned", title: "Pinned", projectPath: nil, items: pinned)) }
-        let unpinned = workspaces.filter { !$0.isPinned }
-        for p in projects {
-            let ws = unpinned.filter { $0.projectPath == p.path && !$0.isScratch && $0.parentWorkspaceId == nil }
-            if ws.isEmpty { continue }
-            out.append(WorkspaceSection(id: "project:" + p.path, title: p.name, projectPath: p.path, items: sortByRecency(ws, activity)))
-        }
-        let scratch = unpinned.filter { $0.isScratch && $0.parentWorkspaceId == nil }
-        if !scratch.isEmpty { out.append(WorkspaceSection(id: "scratch", title: "Chats", projectPath: nil, items: sortByRecency(scratch, activity))) }
-        return out
+    var sections: [WorkspaceSection] {
+        WorkspaceListLayout.sections(projects: projects, workspaces: workspaces, activity: activity, preferences: preferences)
     }
 
     /// src/common/utils/pin.ts comparePinnedOrder: pinnedAt ascending (new pins append), then id.
@@ -198,17 +192,19 @@ final class WorkspaceListStore {
     /// Recency descending, then createdAt descending, name and id (the web's tie-breakers).
     /// Without activity the web's recency is the creation or unarchive time.
     static func sortByRecency(_ ws: [Workspace], _ activity: [String: WorkspaceActivity]) -> [Workspace] {
-        func recency(_ w: Workspace) -> Double {
-            activity[w.id]?.recency.map { $0.timeIntervalSince1970 * 1000 }
-                ?? max((w.createdAt?.timeIntervalSince1970 ?? 0) * 1000, Workspace.ms(w.unarchivedAt))
-        }
-        return ws.sorted { a, b in
-            let (ra, rb) = (recency(a), recency(b))
+        ws.sorted { a, b in
+            let (ra, rb) = (recencyMs(a, activity), recencyMs(b, activity))
             if ra != rb { return ra > rb }
             let (ca, cb) = (a.createdAt ?? .distantPast, b.createdAt ?? .distantPast)
             if ca != cb { return ca > cb }
             return a.name != b.name ? a.name < b.name : a.id < b.id
         }
+    }
+
+    /// The web's `workspaceRecency` (epoch ms).
+    static func recencyMs(_ w: Workspace, _ activity: [String: WorkspaceActivity]) -> Double {
+        activity[w.id]?.recency.map { $0.timeIntervalSince1970 * 1000 }
+            ?? max((w.createdAt?.timeIntervalSince1970 ?? 0) * 1000, Workspace.ms(w.unarchivedAt))
     }
 
     func start() {
@@ -732,8 +728,11 @@ final class WorkspaceListStore {
         delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
         let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
-        let children = WorkspaceTree.build(roots: sections.flatMap(\.items), all: workspaces, activity: activity,
-                                           retained: retention.headers(activity: activity))
+        // ui.sidebarHideSubAgents: no rows under a root; each says what its hidden ones do instead.
+        let children = preferences.hideSubAgents ? [:]
+            : WorkspaceTree.build(roots: sections.flatMap(\.allItems), all: workspaces, activity: activity,
+                                  retained: retention.headers(activity: activity))
+        hiddenSummaries = preferences.hideSubAgents ? WorkspaceTree.subAgentsSummary(workspaces, activity: activity) : [:]
         var kept = retention
         kept.update(children, activity: activity)
         if kept != retention { retention = kept }
@@ -745,7 +744,8 @@ final class WorkspaceListStore {
 
     private func fill(_ state: WorkspaceRowState, _ id: String) {
         state.update(activity: activity[id], attention: attention[id], diff: diffStats[id],
-                     unread: isUnread(id), delegated: delegated[id] ?? DelegatedActivity())
+                     unread: isUnread(id), delegated: delegated[id] ?? DelegatedActivity(),
+                     hiddenSubAgents: hiddenSummaries[id]?.text(ownRunIds: activity[id]?.activeWorkflowRunIds ?? []))
     }
 
     /// Adds a workspace the server just made (a fork) before its metadata event arrives.
@@ -763,13 +763,16 @@ final class WorkspaceRowState {
     private(set) var diff: (added: Int, removed: Int)?
     private(set) var unread = false
     private(set) var delegated = DelegatedActivity()
+    /// What the row's hidden sub-agents and workflows do, with `ui.sidebarHideSubAgents` on.
+    private(set) var hiddenSubAgents: String?
 
     fileprivate func update(activity: WorkspaceActivity?, attention: Attention?, diff: (added: Int, removed: Int)?,
-                            unread: Bool, delegated: DelegatedActivity) {
+                            unread: Bool, delegated: DelegatedActivity, hiddenSubAgents: String?) {
         if self.activity != activity { self.activity = activity }
         if self.attention != attention { self.attention = attention }
         if self.diff?.added != diff?.added || self.diff?.removed != diff?.removed { self.diff = diff }
         if self.unread != unread { self.unread = unread }
         if self.delegated != delegated { self.delegated = delegated }
+        if self.hiddenSubAgents != hiddenSubAgents { self.hiddenSubAgents = hiddenSubAgents }
     }
 }

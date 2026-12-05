@@ -30,6 +30,12 @@ struct SSEReadTests {
         #expect(got == [["a": 1]])
     }
 
+    /// The server's bytes for a `config.onConfigChanged` notification.
+    @Test func aVoidStreamsMessagesArriveWithoutData() async throws {
+        let got = try await events(": \n\nevent: message\n\nevent: message\n\nevent: done\n\n")
+        #expect(got == [.null, .null])
+    }
+
     @Test func aPayloadThatDoesNotParseCostsOnlyItsOwnEvent() async throws {
         let got = try await events("data: {\"a\":\n\ndata: {\"b\":1}\n\n")
         #expect(got == [["b": 1]])
