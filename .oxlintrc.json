@@ -1725,6 +1725,30 @@
           }
         ]
       }
+    },
+    {
+      "files": [
+        "**/*oracle*.ts",
+        "**/*oracle*.tsx",
+        "**/*oracle*.js",
+        "**/*oracle*.mjs",
+        "**/*oracle*.jsx"
+      ],
+      "jsPlugins": [{ "name": "oracle", "specifier": "@tanstack/eslint-plugin-oracles" }],
+      "rules": {
+        "oracle/no-disabled": "error",
+        "oracle/no-unit-test": "error",
+        "oracle/oracle-property-only": "error",
+        "oracle/pure-model": "error",
+        "oracle/replayable-seed": "error"
+      }
+    },
+    {
+      "files": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.js", "src/**/*.jsx", "src/**/*.mjs"],
+      "jsPlugins": [{ "name": "oracle", "specifier": "@tanstack/eslint-plugin-oracles" }],
+      "rules": {
+        "oracle/probe-form": "error"
+      }
     }
   ],
   "settings": {

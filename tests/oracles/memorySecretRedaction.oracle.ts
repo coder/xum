@@ -1,0 +1,2442 @@
+/**
+ * This oracle owns the memory secret detector's promise for memory notes: every credential
+ * shape it documents goes, every ordinary line stays, the two write guards agree with the note, a
+ * quoted marker is no credential, and a capped window shows only its own text. It owns
+ * `redactSecretLike`, `redactWithinCap`, `containsSecretLike` and `addsSecretLike` in
+ * `src/node/services/memorySecretRedaction.ts`.
+ *
+ * ```ts
+ * redactSecretLike("Use `DB_PASSWORD=` from the vault.\nkey sk-ABCDEFGHIJKLMNOP")
+ *   // → "Use `DB_PASSWORD=` from the vault.\nkey [redacted]"
+ * containsSecretLike('Set "API_KEY=" before deploy.') // → true: main's guard refuses it
+ * addsSecretLike(note, note + "\nsee the runbook") // → false: adds no credential
+ * addsSecretLike(note, note + "\npassword=hunter2") // → true
+ * addsSecretLike("password=hunter2\n", "API_KEY: hunter2\n") // → false: the same credential
+ * redactWithinCap(text, cap, { cut }) // → a prefix of redactSecretLike(text), nothing past the cap
+ * ```
+ *
+ * `password=hunter2` loses `hunter2`, so what does `Set "API_KEY=" before deploy.` lose? Its
+ * closing quote sits where a quoted value would open, and a quoted value that never closes reads
+ * to the end of the text, so the rest of the note would go, and every later edit to the file
+ * would read as a new credential. So redaction keeps it, but the guards refuse it, as main's do: a
+ * guard refuses at least what main's key read takes out (decision of 2026-12-04, Option B).
+ *
+ * Three parts make the behavior: the key pair (a secret name, a separator, and one word or one
+ * quoted run after it), the standalone shapes (provider prefixes, PEM blocks, JWTs, `Bearer`,
+ * signed-URL `sig=`, `user:pass@`, Slack webhooks), and the cookie header, whose value runs to the
+ * end of its line. The guard compares the values the passes take out of the old and the new text
+ * as multisets.
+ *
+ * For every note of ordinary lines and documented credentials, each credential after a non-word
+ * character with its value on its key's line (or first on the next line in raw text, or on an
+ * indented line under a key that ends the line above: a YAML nested key), no six-character run of any secret survives `redactSecretLike`
+ * ("secrets go"). Every ordinary line comes back unchanged and in order, and on a credential's
+ * line the text before it and the text its shape keeps (a URL's host, a cookie header's name and
+ * what follows the frame that closes its value) come back too, and where the value was stands one
+ * marker with at most the credential's own text around it ("ordinary text stays"). Ordinary
+ * lines include a key name whose value is left out (at the end of a note or of a JSON-escaped
+ * note's line, closed by the quote it sits in, or followed only by punctuation), and a provider
+ * key, `Bearer`, a JWT or a cookie header with a word character glued right before it.
+ * `containsSecretLike` is true exactly when the note holds a credential or a line that main's
+ * guard refuses (a key whose value is left out behind its own quote or behind Markdown), and
+ * `addsSecretLike(previous, updated)` is true when the edit holds some credential more often than
+ * the file did or the first such line, and false when neither file holds such a line and no
+ * credential is more often ("guards agree"), so a file stays editable where an edit adds none: a
+ * pair whose key is renamed and whose value stays as written is the same credential. A
+ * note that quotes the marker where a value stood (`password=[redacted]`, `API_KEY: [redacted]`)
+ * comes back as it is and holds no credential (a quoted marker or `Bearer [redacted]` after a key
+ * and a cookie header's marker come back too, and the guards refuse them as main's do), while a
+ * tail behind a marker (`password=[redacted]SEKRIT`) is one ("a quoted marker is no
+ * credential"). These four hold for
+ * notes JSON-escaped once or twice too. For every text and cap, `redactWithinCap` returns a prefix
+ * of `redactSecretLike(text)`, all of it when the text fits, at least what the text and its first
+ * cap characters redact alike, never a character that only the text past the cap holds, and never
+ * part of a credential that starts inside the cap ("cap shows only its own text"). None of the
+ * four throws on any string ("no throw").
+ *
+ * The model is the generated note itself: a list of lines, each ordinary (from a table of lines
+ * that hold no credential, or a credential shape glued to a word), a credential (a shape and a
+ * secret that the plan makes unique), a quoted marker or a tail. It predicts the secrets that must
+ * go, the text that must stay (built as a template, then escaped as the note is), and each
+ * credential's or tail's count before and after an edit, without any of production's patterns.
+ * The histories are notes, edits of notes (keep, move, copy and delete lines, rename a pair's
+ * key, add lines), and
+ * capped windows over fragments of credentials, quotes, escapes and markers. Constructed histories
+ * put each key-without-value form, a multi-line PEM block, a nested YAML key, every quoted-marker
+ * form, a copied credential and tail, twice-escaped notes and a secret that crosses the cap into
+ * every campaign. The driver records what each call returns.
+ *
+ * Limits: no more than two JSON layers, and no JSON-escaped capped window. A word character, `_`
+ * or `-` right before a key pair or a PEM block does not keep it readable (`DB_PASSWORD`). One
+ * word right after `name:` on its line is a value, and so is the first word of the line under a
+ * key that ends its line in raw text, as main reads it: where a law needs the other lines to stay,
+ * such a key ends a raw note. In a JSON-escaped note the string's closing quote after such a key
+ * opens a value, as on main, so there the key ends any line but an unbroken note's last. A key's value may continue on an indented next line (a YAML value),
+ * so only "secrets go" generates indented lines. A signed
+ * URL's marker alone is refused as on main, and so is a cookie header with no value (`Set-Cookie:`
+ * alone on its line): the guard refuses at least what main's regex passes refuse. A cookie header
+ * after other text inside a JSON string is not generated. Redacting twice is not promised to be
+ * stable.
+ */
+
+import fc from "fast-check";
+import { differs, oracleProperty, pass, violation, type Verdict } from "@tanstack/oracles";
+import {
+  addsSecretLike,
+  containsSecretLike,
+  redactSecretLike,
+  redactWithinCap,
+} from "@/node/services/memorySecretRedaction";
+
+// Where JSON-escaped notes come from, and how deep the source reads them.
+const JSON_AUTHORITY =
+  ' JSON-escaped notes: memoryToolText.ts serializeToolValue writes a tool result as JSON for the memory harvest, and memorySecretRedaction.ts ESCAPE_RUN_MAX reads "a pair nested in JSON strings" to "five layers". Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: the laws hold on notes escaped once or twice.';
+
+const DECISION =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-03: a key name whose value is left out (at the end of a note or of a JSON-escaped note's line, closed by the quote it sits in, or followed only by punctuation) is ordinary text, and one word right after `name:` on its line stays a value. Narrowed 2026-12-04 after the Codex security review of PR 8228: in raw text a key that ends its line takes the next line's first word as its value, as main does; and a quote after a key's separator always opens a value, so a key at the end of a JSON-escaped note takes the string's closing quote as its value's opening one, as main does (a quoted value may start with `,`, `}` or `]`).";
+
+// Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
+// word of an ordinary line or of the `[redacted]` marker.
+const SECRET_CHARS = "BCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz0123456789";
+// Symbols a password may be written in: none ends an unquoted value, escapes in JSON, starts a
+// URL's userinfo or is Markdown's structure.
+const SYMBOLS = "!#$%+?^@(";
+
+// ---------------------------------------------------------------------------------------------
+// Ordinary lines: text that holds no credential. Each has the reach tag of the boundary it sits
+// on. No line starts with a blank, so a key at the end of a line is never followed by an indented
+// one (the indented continuation is a stated limit).
+// ---------------------------------------------------------------------------------------------
+
+type OrdinaryTag =
+  | "prose"
+  | "quoted empty key"
+  | "key at line end"
+  | "punctuation value"
+  | "glued credential";
+
+const ORDINARY: readonly { text: string; tag: OrdinaryTag }[] = [
+  { text: "Notes from the deploy run.", tag: "prose" },
+  // The refusal message's own advice: say what the credential is for and where it lives.
+  { text: "The deploy token lives in 1Password under CI deploy.", tag: "prose" },
+  { text: "Rotate every password each quarter.", tag: "prose" },
+  // `token` excludes its plural (memorySecretRedaction.ts, SECRET_NAME).
+  { text: "Token budgets reset each turn; max_tokens: 4096.", tag: "prose" },
+  { text: "See `make deploy` and `make test`.", tag: "prose" },
+  { text: "| deploy token | 1Password |", tag: "prose" },
+  { text: "- [ ] rotate the signing key", tag: "prose" },
+  { text: "1. Run make deploy.", tag: "prose" },
+  { text: "## Deploy", tag: "prose" },
+  { text: "> The signature check runs in CI.", tag: "prose" },
+  { text: '{"region": "us-east-1", "retries": 3}', tag: "prose" },
+  { text: "https://h.test/p?sv=1&se=2", tag: "prose" },
+  { text: "", tag: "prose" },
+  // Quotes, apostrophes and escapes that the cookie reader tracks, with no header after them.
+  { text: 'Run `say "hi"` first.', tag: "prose" },
+  { text: "It's in the team vault, isn't it?", tag: "prose" },
+  { text: "Use (parens), [brackets] and {braces}.", tag: "prose" },
+  { text: "A literal \\n and \\t in text.", tag: "prose" },
+  { text: 'Set "API_KEY=" before deploy.', tag: "quoted empty key" },
+  { text: "Leave 'token:' empty for local runs.", tag: "quoted empty key" },
+  { text: 'Export "GITHUB_TOKEN=" in CI.', tag: "quoted empty key" },
+  { text: "## Deploy token:", tag: "key at line end" },
+  { text: "API_KEY=", tag: "key at line end" },
+  { text: "Set the password =", tag: "key at line end" },
+  { text: "The scheme is Bearer", tag: "key at line end" },
+  { text: "Use `DB_PASSWORD=` from the team vault.", tag: "punctuation value" },
+  { text: "**Token:** rotate monthly.", tag: "punctuation value" },
+  { text: "~~secret:~~ moved to the vault", tag: "punctuation value" },
+  { text: "Fill in <API_KEY=> later.", tag: "punctuation value" },
+];
+const formOf = (tag: OrdinaryTag): number => ORDINARY.findIndex((form) => form.tag === tag);
+
+// The ordinary lines that main's guard refuses: its key read takes the key's own closing quote as
+// a value's opening one, and Markdown or a placeholder behind the separator as a value. Redaction
+// keeps them, and the guards refuse them, as main's do (MAIN_GUARD_DECISION).
+const MAIN_REFUSES: ReadonlySet<OrdinaryTag> = new Set(["quoted empty key", "punctuation value"]);
+const MAIN_GUARD_DECISION =
+  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, Option B on PR 8228, twice: the guards refuse at least what main's key and Bearer reads take out, a value that is only the marker included; redaction keeps its readable output.";
+
+// ---------------------------------------------------------------------------------------------
+// Credentials: one documented shape each (memorySecretRedaction.ts, STANDALONE_SECRET_PATTERNS,
+// the key pair and the cookie header). `secret` is what must go.
+// ---------------------------------------------------------------------------------------------
+
+// `kept` is the text on a credential's line that the redaction keeps around the value: what the
+// source promises stays readable (a URL's scheme and host, a signed URL up to its signature, a
+// cookie header's name and what follows the frame that closes its value).
+interface Shape {
+  name: string;
+  render: (secret: string) => string;
+  kept?: { before: string; after: string };
+  // How a JSON-escaped note writes the shape, when the source reads it in raw text only.
+  escaped?: (secret: string) => string;
+}
+const SHAPES: readonly Shape[] = [
+  { name: "openai key", render: (s) => `sk-${s}` },
+  { name: "github token", render: (s) => `ghp_${s}` },
+  { name: "slack token", render: (s) => `xoxb-${s}` },
+  { name: "aws key", render: (s) => `AKIA${s}` },
+  { name: "stripe key", render: (s) => `sk_live_${s}` },
+  { name: "slack webhook", render: (s) => `https://hooks.slack.com/services/${s}` },
+  {
+    name: "url userinfo",
+    render: (s) => `postgres://admin:${s}@db.internal/app`,
+    kept: { before: "postgres://", after: "@db.internal/app" },
+  },
+  { name: "bearer", render: (s) => `Bearer ${s}` },
+  {
+    name: "signed url",
+    render: (s) => `https://acct.blob.test/c/f.txt?sv=2024-01-01&sig=${s}`,
+    kept: { before: "https://acct.blob.test/c/f.txt?sv=2024-01-01&sig=", after: "" },
+  },
+  { name: "jwt", render: (s) => `eyJ${s}` },
+  {
+    name: "pem block",
+    render: (s) => `-----BEGIN RSA PRIVATE KEY-----\n${s}\n-----END RSA PRIVATE KEY-----`,
+  },
+  { name: "password pair", render: (s) => `password=${s}` },
+  { name: "api key pair", render: (s) => `API_KEY: ${s}` },
+  { name: "db password pair", render: (s) => `DB_PASSWORD = ${s}` },
+  { name: "client secret pair", render: (s) => `client_secret:${s}` },
+  // A key name glued to the end of a value does not make the value a nested key.
+  { name: "password with a key name glued to its value", render: (s) => `password=${s}_api_key:` },
+  // A value of symbols alone is a value too (secretFor writes this shape's secret in SYMBOLS).
+  { name: "password pair of symbols", render: (s) => `password=${s}` },
+  { name: "quoted credential pair", render: (s) => `credential: "${s}"` },
+  // A quoted value may start with what ends a JSON string (`,`, `}`, `]`): its opening quote is
+  // still the value's.
+  {
+    name: "quoted value that starts with a JSON delimiter",
+    render: (s) => `{"password": ", ${s}"}`,
+  },
+  // A shell word that markup starts and a quoted run continues (`_"<value>"` is `_<value>`) is a
+  // value. JSON.stringify leaves single quotes alone; double quotes it escapes.
+  { name: "shell value glued behind markup", render: (s) => `password=_'${s}'` },
+  {
+    name: "shell value glued behind markup in double quotes",
+    render: (s) => `password=_"${s}"`,
+    escaped: (s) => `password=_'${s}'`,
+  },
+  // A JSON key whose text ends in a separator (`"password="`) has its value after its own `:`.
+  { name: "json key that ends in a separator", render: (s) => `{"password=": "${s}"}` },
+  // A key that ends its line takes the next line's first word as its value (memorySecretRedaction.ts,
+  // gapOf), in raw text, as main reads it. A JSON-escaped note writes it on the key's line.
+  {
+    name: "password with its value on the next line",
+    render: (s) => `password:\n${s} # rotate monthly`,
+    escaped: (s) => `password: ${s} # rotate monthly`,
+  },
+  {
+    name: "cookie header",
+    render: (s) => `Cookie: sid=${s}`,
+    kept: { before: "Cookie: ", after: "" },
+  },
+  {
+    name: "set-cookie header",
+    render: (s) => `Set-Cookie: session=${s}; Path=/; HttpOnly`,
+    kept: { before: "Set-Cookie: ", after: "" },
+  },
+  // The header's other frames (memorySecretRedaction.ts, the cookie header and its reader): a
+  // quoted curl argument, a JSON key, Node's list of set-cookie values, several pairs, a Python dict.
+  {
+    name: "curl cookie",
+    render: (s) => `curl -H "Cookie: sid=${s}" https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
+  },
+  {
+    name: "curl cookie in single quotes",
+    render: (s) => `curl -H 'Cookie: sid=${s}' https://example.com`,
+    kept: { before: "curl -H 'Cookie: ", after: "' https://example.com" },
+  },
+  {
+    name: "json cookie key",
+    render: (s) => `{"cookie": "sid=${s}", "host": "h"}`,
+    kept: { before: '{"cookie": "', after: '", "host": "h"}' },
+  },
+  {
+    name: "json set-cookie list",
+    render: (s) => `{"set-cookie": ["sid=${s}", "theme=dark"]}`,
+    kept: { before: '{"set-cookie": ', after: "}" },
+  },
+  // A quote that `;` follows is the value's own, so the value runs to the end of the line.
+  {
+    name: "curl cookie before a command",
+    render: (s) => `curl -H "Cookie: sid=${s}"; echo done`,
+    kept: { before: 'curl -H "Cookie: ', after: "" },
+  },
+  // A list item that holds a `]`: the list still ends at its own `]`.
+  {
+    name: "json set-cookie list with a bracket in an item",
+    render: (s) => `{"set-cookie": ["a=]b", "sid=${s}"]}`,
+    kept: { before: '{"set-cookie": ', after: "}" },
+  },
+  // The same list behind a bare header name: after a tab (JSON writes `\t`) only the reader sees it.
+  {
+    name: "set-cookie list with a bracket in an item",
+    render: (s) => `Set-Cookie: ["a=]b", "sid=${s}"]`,
+    kept: { before: "Set-Cookie: ", after: "" },
+  },
+  {
+    name: "cookie pairs",
+    render: (s) => `Cookie: theme=dark; sid=${s}; lang=en`,
+    kept: { before: "Cookie: ", after: "" },
+  },
+  {
+    name: "python cookie header",
+    render: (s) => `headers = {'Cookie': 'sid=${s}'}`,
+    kept: { before: "headers = {'Cookie': '", after: "'}" },
+  },
+];
+const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
+const API_KEY_PAIR = SHAPES.findIndex((shape) => shape.name === "api key pair");
+const VALUE_ON_NEXT_LINE = SHAPES.findIndex(
+  (shape) => shape.name === "password with its value on the next line"
+);
+const shapeNamed = (name: string): number => SHAPES.findIndex((shape) => shape.name === name);
+
+// Shapes that start only after a non-word character, and what glued right before one keeps it
+// ordinary text: a letter, a digit or `_` (the `\b` before a provider prefix and `Bearer`), and
+// `-` too before a cookie header (`X-Cookie:` is not a header) or a JWT (it starts a character run).
+const WORD_GLUES = ["x", "_", "9"];
+const GLUED: readonly { shape: number; glues: readonly string[] }[] = [
+  ...["openai key", "github token", "slack token", "aws key", "stripe key", "bearer"].map(
+    (name) => ({ shape: shapeNamed(name), glues: WORD_GLUES })
+  ),
+  ...["jwt", "cookie header", "set-cookie header"].map((name) => ({
+    shape: shapeNamed(name),
+    glues: [...WORD_GLUES, "-"],
+  })),
+];
+// Bodies of glued shapes: vowels only, so no run of them is a run of a secret (SECRET_CHARS).
+const GLUED_CHARS = "AEIOUaeiou";
+// What may stand right before a credential: nothing, or a non-word character. The last two leads
+// indent the line, so under a key that ends the line above, the credential is that key's nested
+// value (YAML `token:` over `  api_key: <value>`). Only "secrets go" generates them: the indented line
+// may be the value of the key above, so which lines are ordinary and which values a pass takes out
+// depend on what the line above is.
+const LEADS = ["", "- ", "> ", "(", "`", "* ", "\t", "  "];
+// The indenting leads: a tab (JSON writes it `\t`, an escape a header may start right behind) and
+// two spaces.
+const FIRST_INDENT = LEADS.length - 2;
+const INDENT = LEADS.length - 1;
+
+/** A secret of the shape's own form, made unique in its note by the line's index. */
+/** A secret of SYMBOLS alone, with a tag of its index as secretFor writes one. */
+function symbolsFor(body: string, index: number): string {
+  const symbol = (n: number): string => SYMBOLS[n % SYMBOLS.length];
+  const symbolTag = [0, 1, 2, 3, 4, 5]
+    .map((digit) => symbol(Math.floor(index / SYMBOLS.length ** digit)))
+    .join("");
+  return [...body].map((char) => symbol(SECRET_CHARS.indexOf(char))).join("") + symbolTag;
+}
+
+function secretFor(shape: number, body: string, index: number): string {
+  // Four letters of the index keep secrets apart, so a credential's count is its own.
+  const tag = [0, 1, 2, 3]
+    .map((digit) => "BCDFGHJKLMNPQRSTVWXZ"[Math.floor(index / 20 ** digit) % 20])
+    .join("");
+  const name = SHAPES[shape].name;
+  // AWS access key ids are 16 upper-case letters and digits after the prefix.
+  if (name === "aws key") return (body.toUpperCase().slice(0, 12) + tag).padEnd(16, "7");
+  // A JWT is three base64url segments; the header segment after `eyJ` is part of the secret.
+  if (name === "jwt") return `${body.slice(0, 8)}${tag}.${body.slice(8, 16)}.${body.slice(16)}`;
+  if (name === "password pair of symbols") return symbolsFor(body, index);
+  return body + tag;
+}
+
+type NoteLine =
+  | { kind: "ordinary"; form: number }
+  | { kind: "credential"; shape: number; body: string; lead: number }
+  | { kind: "glued"; glued: number; body: string; glue: number };
+
+const ordinaryLine = fc.record({
+  kind: fc.constant("ordinary" as const),
+  form: fc.nat({ max: ORDINARY.length - 1 }),
+});
+/** A credential line whose lead is one of the first `leads` of LEADS. */
+const credentialLine = (leads: number) =>
+  fc.record({
+    kind: fc.constant("credential" as const),
+    shape: fc.nat({ max: SHAPES.length - 1 }),
+    body: fc.string({ unit: fc.constantFrom(...SECRET_CHARS), minLength: 24, maxLength: 32 }),
+    lead: fc.nat({ max: leads - 1 }),
+  });
+const gluedLine = fc.record({
+  kind: fc.constant("glued" as const),
+  glued: fc.nat({ max: GLUED.length - 1 }),
+  body: fc.string({ unit: fc.constantFrom(...GLUED_CHARS), minLength: 24, maxLength: 32 }),
+  glue: fc.nat({ max: 3 }),
+});
+const noteLine: fc.Arbitrary<NoteLine> = fc.oneof(
+  ordinaryLine,
+  credentialLine(FIRST_INDENT),
+  gluedLine
+);
+const MAX_LINES = 8;
+const noteLines = fc.array(noteLine, { minLength: 1, maxLength: MAX_LINES });
+const indentedNoteLines = fc.array(
+  fc.oneof(ordinaryLine, credentialLine(LEADS.length), gluedLine),
+  {
+    minLength: 1,
+    maxLength: MAX_LINES,
+  }
+);
+
+/** A line of the plan: its text, and for a credential the secret that must go. */
+type PlanLine =
+  | { kind: "ordinary"; text: string; tag: OrdinaryTag }
+  | { kind: "credential"; text: string; secret: string; shape: number; lead: string };
+
+function planLine(line: NoteLine, index: number): PlanLine {
+  if (line.kind === "ordinary") return { kind: "ordinary", ...ORDINARY[line.form] };
+  if (line.kind === "glued") {
+    const { shape, glues } = GLUED[line.glued];
+    const text =
+      glues[line.glue % glues.length] + SHAPES[shape].render(secretFor(shape, line.body, index));
+    return { kind: "ordinary", text, tag: "glued credential" };
+  }
+  const secret = secretFor(line.shape, line.body, index);
+  const lead = LEADS[line.lead];
+  return {
+    kind: "credential",
+    text: lead + SHAPES[line.shape].render(secret),
+    secret,
+    shape: line.shape,
+    lead,
+  };
+}
+
+const endsInAKey = (line: PlanLine | undefined): boolean =>
+  line?.kind === "ordinary" && line.tag === "key at line end";
+
+const KEYS_AT_LINE_END = new Set(
+  ORDINARY.flatMap((form) => (form.tag === "key at line end" ? [form.text] : []))
+);
+
+/**
+ * In raw text a key that ends its line takes the next line's first word as its value
+ * (memorySecretRedaction.ts, gapOf), so where a law needs every line but credentials to stay, such
+ * a key stands only at the end of a raw note: elsewhere it is written as ORDINARY[0]. In a
+ * JSON-escaped note the next line starts behind `\n`, which is no gap, so the key stays on every
+ * line but the note's last: there its value position holds the quote that closes the note's
+ * string, which reads as a value's opening quote, as on main. A file's last line ends in a break,
+ * so in a JSON-escaped file the key stays on every line.
+ */
+function keysWhereTheyStay<T extends { text: string }>(
+  lines: readonly T[],
+  layers: number,
+  plain: (line: T) => T,
+  endsInBreak: boolean
+): T[] {
+  return lines.map((line, index) => {
+    const last = index === lines.length - 1;
+    const stays = layers === 0 ? last : !last || endsInBreak;
+    return !stays && KEYS_AT_LINE_END.has(line.text) ? plain(line) : line;
+  });
+}
+
+const plainLine = (line: PlanLine): PlanLine =>
+  line.kind === "credential" ? line : { kind: "ordinary", ...ORDINARY[0] };
+
+/** The note's lines as a note of `layers` JSON layers writes them. */
+function fitNote(lines: readonly PlanLine[], layers: number): PlanLine[] {
+  return lines.map((line): PlanLine => {
+    const escaped = line.kind === "credential" ? SHAPES[line.shape].escaped : undefined;
+    if (line.kind !== "credential" || layers === 0 || escaped === undefined) return line;
+    return { ...line, text: line.lead + escaped(line.secret) };
+  });
+}
+
+/** fitNote, for the laws that need every line but credentials to stay. */
+const fitOrdinaryNote = (
+  lines: readonly PlanLine[],
+  layers: number,
+  endsInBreak: boolean
+): PlanLine[] => keysWhereTheyStay(fitNote(lines, layers), layers, plainLine, endsInBreak);
+
+// A note can quote a tool result, which memoryToolText.ts serializeToolValue writes as JSON, and a
+// string in it can hold JSON again: the note's text as JSON.stringify writes it `layers` times.
+const MAX_LAYERS = 2;
+const layersArb = fc.nat({ max: MAX_LAYERS });
+function encoded(text: string, layers: number): string {
+  let result = text;
+  for (let layer = 0; layer < layers; layer++) result = JSON.stringify(result);
+  return result;
+}
+
+const textOf = (lines: readonly PlanLine[]): string => lines.map((line) => line.text).join("\n");
+
+/** Every six-character run of `secret`: a shown run is a leaked part of it. */
+function runsOf(secret: string): string[] {
+  const runs: string[] = [];
+  for (let at = 0; at + 6 <= secret.length; at++) runs.push(secret.slice(at, at + 6));
+  return runs;
+}
+
+function leakedRun(output: string, secrets: readonly string[]): string | undefined {
+  for (const secret of secrets)
+    for (const run of runsOf(secret)) if (output.includes(run)) return run;
+  return undefined;
+}
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const REDACTED_MARK = "[redacted]";
+// Stands where a credential's value was; no line, shape or marker holds it.
+const VALUE_SLOT = "\uE000";
+
+/** `text` as it reads inside a string that JSON.stringify wrote `layers` times. */
+function escapedInside(text: string, layers: number): string {
+  let result = text;
+  for (let layer = 0; layer < layers; layer++) result = JSON.stringify(result).slice(1, -1);
+  return result;
+}
+
+const anyOf = (texts: readonly string[]): string => `(?:${texts.map(escapeRegExp).join("|")})`;
+const prefixesOf = (text: string): string[] =>
+  Array.from({ length: text.length + 1 }, (_, length) => text.slice(0, length));
+const suffixesOf = (text: string): string[] =>
+  Array.from({ length: text.length + 1 }, (_, start) => text.slice(start));
+
+/**
+ * What may stand where a credential's value was: one marker, with at most the start of the
+ * credential's own text before its secret (a pair's key, a webhook's scheme) and the end of its
+ * own text after it. Nothing else: no other line, no copy of the note.
+ */
+function valueSlot(line: PlanLine & { kind: "credential" }, layers: number): string {
+  const shape = SHAPES[line.shape];
+  const kept = shape.kept ?? { before: "", after: "" };
+  const full = line.text.slice(line.lead.length);
+  const at = full.indexOf(line.secret);
+  const before = escapedInside(full.slice(kept.before.length, at), layers);
+  const after = escapedInside(
+    full.slice(at + line.secret.length, full.length - kept.after.length),
+    layers
+  );
+  return `${anyOf(prefixesOf(before))}${escapeRegExp(REDACTED_MARK)}${anyOf(suffixesOf(after))}`;
+}
+
+/**
+ * What a redacted note must look like: each ordinary line as it was, and on a credential's line
+ * the text before the credential and what its shape keeps, around what may stand where the value
+ * was, joined by the note's line breaks.
+ */
+function shapeOfRedacted(lines: readonly PlanLine[], layers: number): RegExp {
+  const slots: string[] = [];
+  const template = lines
+    .map((line) => {
+      if (line.kind === "ordinary") return line.text;
+      const kept = SHAPES[line.shape].kept ?? { before: "", after: "" };
+      slots.push(valueSlot(line, layers));
+      return `${line.lead}${kept.before}${VALUE_SLOT}${kept.after}`;
+    })
+    .join("\n");
+  // JSON.stringify leaves VALUE_SLOT as it is, so it marks the value in the escaped text too.
+  const pieces = encoded(template, layers).split(VALUE_SLOT).map(escapeRegExp);
+  return new RegExp(
+    `^${pieces.map((piece, index) => (index === 0 ? piece : slots[index - 1] + piece)).join("")}$`
+  );
+}
+
+/** The driver's record of one call: its result, or the error it threw. */
+type Outcome<T> = { returned: T } | { threw: string };
+function attempt<T>(call: () => T): Outcome<T> {
+  try {
+    return { returned: call() };
+  } catch (error) {
+    return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+  }
+}
+
+/** The observation at `checkpoint`. */
+function observed(
+  observations: readonly { checkpoint: string; value: unknown }[],
+  checkpoint: string
+): unknown {
+  return observations.find((observation) => observation.checkpoint === checkpoint)?.value;
+}
+
+/** A call that threw breaks "no throw" before any other law can judge its result. */
+function returnedOrThrew<T>(
+  observations: readonly { checkpoint: string; value: unknown }[],
+  checkpoint: string,
+  law: string
+): { value: T } | { verdict: Verdict } {
+  const outcome = observed(observations, checkpoint) as Outcome<T> | undefined;
+  if (outcome === undefined)
+    return { verdict: violation(checkpoint, "the driver recorded no result", law) };
+  if ("threw" in outcome)
+    return { verdict: violation(checkpoint, `the call threw ${outcome.threw}`, "no throw") };
+  return { value: outcome.returned };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notes: "secrets go" and "ordinary text stays" share the grammar, the plan and the driver.
+// ---------------------------------------------------------------------------------------------
+
+interface NoteHistory {
+  lines: NoteLine[];
+  layers: number;
+}
+interface NotePlan {
+  lines: PlanLine[];
+  layers: number;
+  text: string;
+}
+
+const noteHistory: fc.Arbitrary<NoteHistory> = fc.record({ lines: noteLines, layers: layersArb });
+const indentedNoteHistory: fc.Arbitrary<NoteHistory> = fc.record({
+  lines: indentedNoteLines,
+  layers: layersArb,
+});
+const resolveNote = (history: NoteHistory): NotePlan => {
+  const lines = fitNote(history.lines.map(planLine), history.layers);
+  return { lines, layers: history.layers, text: encoded(textOf(lines), history.layers) };
+};
+const resolveOrdinaryNote = (history: NoteHistory): NotePlan => {
+  const lines = fitOrdinaryNote(history.lines.map(planLine), history.layers, false);
+  return { lines, layers: history.layers, text: encoded(textOf(lines), history.layers) };
+};
+const driveNote = (plan: NotePlan, observe: (checkpoint: string, value: unknown) => void) => {
+  observe(
+    "redactSecretLike",
+    attempt(() => redactSecretLike(plan.text))
+  );
+};
+/** Put `line` first, keeping the note within the grammar's bounds. */
+const withLine = (generated: NoteHistory, ...lines: NoteLine[]): NoteHistory => ({
+  lines: [...lines, ...generated.lines].slice(0, MAX_LINES),
+  layers: generated.layers,
+});
+
+oracleProperty({
+  id: "memory-redaction-secrets-go",
+  owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
+  law: {
+    statement:
+      "For every note of ordinary lines and documented credentials (provider keys, Slack webhooks, user:pass@, Bearer, signed-URL sig=, JWTs, PEM blocks, name=value and name: value pairs, cookie headers), each after a non-word character with its value on its key's line (or, in raw text, as the first word of the next line), redactSecretLike leaves no six-character run of any secret. A note may also be JSON-escaped once or twice (JSON.stringify of it, as a quoted tool result reads). That holds on an indented line under a key that ends the line above too: a key pair there is that key's nested value (YAML `token:` over `  api_key: <value>`), not the value itself.",
+    authority:
+      'memorySecretRedaction.ts: redactSecretLike\'s JSDoc ("Replaces common credential shapes with `[redacted]`") and the shape comments on STANDALONE_SECRET_PATTERNS, SECRET_KEY_VALUE_PATTERN and the cookie header. The nested key: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.' +
+      JSON_AUTHORITY,
+    limits:
+      'No word character, `_` or `-` right before a credential ("ordinary text stays" owns those that stay readable). No more than two JSON layers.',
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: indentedNoteHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [
+      "multi-line credential",
+      "credential after a lead",
+      "nested key under a key",
+      "value on the next line",
+      "JSON-escaped note",
+    ],
+    constructed: [
+      // The escape of the line break between them must not glue the second key to the first value.
+      {
+        name: "a password of symbols over a key pair in a note escaped once",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(
+            generated,
+            {
+              kind: "credential",
+              shape: shapeNamed("password pair of symbols"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential",
+              shape: shapeNamed("password pair"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: 0,
+            }
+          ),
+          layers: 1,
+        }),
+      },
+      // Behind `\t`, the escape of the tab, only the cookie reader sees the header.
+      {
+        name: "a set-cookie list after a tab in a note escaped once",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(generated, {
+            kind: "credential",
+            shape: shapeNamed("set-cookie list with a bracket in an item"),
+            body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+            lead: FIRST_INDENT,
+          }),
+          layers: 1,
+        }),
+      },
+      {
+        name: "a password with its value first on the next line",
+        enters: ["value on the next line"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(generated, {
+            kind: "credential",
+            shape: VALUE_ON_NEXT_LINE,
+            body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+            lead: 0,
+          }),
+          layers: 0,
+        }),
+      },
+      {
+        name: "a PEM block between ordinary lines",
+        enters: ["multi-line credential"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(generated, {
+            kind: "credential",
+            shape: PEM,
+            body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+            lead: 0,
+          }),
+      },
+      {
+        name: "a key pair after a list marker",
+        enters: ["credential after a lead"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(generated, {
+            kind: "credential",
+            shape: shapeNamed("password pair"),
+            body: "bcdfghjklmnpqrstvwxyz012",
+            lead: 1,
+          }),
+      },
+      {
+        name: "a quoted pair and a cookie in a note escaped twice",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(
+            generated,
+            {
+              kind: "credential",
+              shape: shapeNamed("quoted credential pair"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential",
+              shape: shapeNamed("json cookie key"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: 0,
+            }
+          ),
+          layers: MAX_LAYERS,
+        }),
+      },
+      {
+        name: "a key pair indented under a key at the end of a line",
+        enters: ["nested key under a key"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(
+            generated,
+            { kind: "ordinary", form: formOf("key at line end") },
+            {
+              kind: "credential",
+              shape: API_KEY_PAIR,
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: INDENT,
+            }
+          ),
+      },
+    ],
+  },
+  resolve: resolveNote,
+  reached: (plan) => [
+    ...(plan.lines.some(
+      (line, index) =>
+        line.kind === "credential" &&
+        LEADS.indexOf(line.lead) >= FIRST_INDENT &&
+        endsInAKey(plan.lines[index - 1])
+    )
+      ? ["nested key under a key"]
+      : []),
+    ...(plan.layers > 0 ? ["JSON-escaped note"] : []),
+    ...(plan.layers === 0 &&
+    plan.lines.some((line) => line.kind === "credential" && line.shape === VALUE_ON_NEXT_LINE)
+      ? ["value on the next line"]
+      : []),
+    ...(plan.lines.some((line) => line.kind === "credential" && line.shape === PEM)
+      ? ["multi-line credential"]
+      : []),
+    ...(plan.lines.some((line) => line.kind === "credential" && line.lead !== "")
+      ? ["credential after a lead"]
+      : []),
+  ],
+  // The model: the secrets the note's credentials carry.
+  model: (plan) => plan.lines.flatMap((line) => (line.kind === "credential" ? [line.secret] : [])),
+  driver: driveNote,
+  check: (_plan, observations, secrets) => {
+    const result = returnedOrThrew<string>(observations, "redactSecretLike", "secrets go");
+    if ("verdict" in result) return result.verdict;
+    const run = leakedRun(result.value, secrets);
+    return run === undefined
+      ? pass
+      : violation(
+          "redactSecretLike",
+          `the redacted note shows ${JSON.stringify(run)} of a secret`,
+          "secrets go"
+        );
+  },
+  calibrations: [
+    {
+      name: "the note comes back unredacted",
+      law: "secrets go",
+      history: { constructed: "a key pair after a list marker" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) => ({ ...observation, value: { returned: plan.text } })),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "memory-redaction-ordinary-text-stays",
+  owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
+  law: {
+    statement:
+      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a raw note or of a JSON-escaped note's line other than the note's last, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value. Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
+    authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.${JSON_AUTHORITY}`,
+    limits:
+      "One word right after `name:` on its line is a value, so such a line is not ordinary, and so is the first word of the line under a key that ends its line in raw text: there the histories write such a key only as a note's last line. In a JSON-escaped note the quote that closes the note's string is read as a value's opening quote, so there such a key ends any line but the last, unless the note ends in a line break. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: noteHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [
+      "quoted empty key",
+      "key at line end",
+      "punctuation value",
+      "glued credential",
+      "credential beside ordinary text",
+      "text kept around a value",
+      "JSON-escaped note",
+    ],
+    constructed: [
+      {
+        name: "a quoted empty key before more lines",
+        enters: ["quoted empty key"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(
+            generated,
+            { kind: "ordinary", form: formOf("quoted empty key") },
+            { kind: "ordinary", form: 0 }
+          ),
+      },
+      {
+        name: "a key at the end of a line before another line",
+        enters: ["key at line end"],
+        // JSON-escaped: in raw text the next line's first word would be the key's value.
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(
+            generated,
+            { kind: "ordinary", form: formOf("key at line end") },
+            { kind: "ordinary", form: 2 }
+          ),
+          layers: Math.max(1, generated.layers),
+        }),
+      },
+      {
+        name: "a key closed by Markdown punctuation",
+        enters: ["punctuation value"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(generated, { kind: "ordinary", form: formOf("punctuation value") }),
+      },
+      {
+        name: "a quoted empty key and a curl cookie in a note escaped once",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(
+            generated,
+            { kind: "ordinary", form: formOf("quoted empty key") },
+            {
+              kind: "credential",
+              shape: shapeNamed("curl cookie"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            { kind: "ordinary", form: formOf("punctuation value") }
+          ),
+          layers: 1,
+        }),
+      },
+      // Last in the note, the value's line ends at the close of a string around its frame.
+      {
+        name: "a curl cookie before a command at the end of a note escaped twice",
+        enters: ["JSON-escaped note"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          lines: [
+            ...generated.lines.slice(0, MAX_LINES - 1),
+            {
+              kind: "credential",
+              shape: shapeNamed("curl cookie before a command"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+          ],
+          layers: MAX_LAYERS,
+        }),
+      },
+      {
+        name: "a cookie header and a JWT glued to a word",
+        enters: ["glued credential"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(
+            generated,
+            { kind: "glued", glued: GLUED.length - 2, body: "AEIOUaeiouAEIOUaeiouAEIOU", glue: 3 },
+            { kind: "glued", glued: GLUED.length - 3, body: "aeiouAEIOUaeiouAEIOUaeiou", glue: 1 }
+          ),
+      },
+      {
+        name: "a curl cookie and a URL with userinfo",
+        enters: ["text kept around a value"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(
+            generated,
+            {
+              kind: "credential",
+              shape: shapeNamed("curl cookie"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential",
+              shape: shapeNamed("url userinfo"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: 2,
+            }
+          ),
+      },
+      {
+        name: "a credential between ordinary lines",
+        enters: ["credential beside ordinary text"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(
+            generated,
+            { kind: "ordinary", form: 1 },
+            { kind: "credential", shape: 0, body: "BCDFGHJKLMNPQRSTVWXYZ0123", lead: 0 },
+            { kind: "ordinary", form: 3 }
+          ),
+      },
+    ],
+  },
+  resolve: resolveOrdinaryNote,
+  reached: (plan) => {
+    const tags = new Set(
+      plan.lines.flatMap((line) => (line.kind === "ordinary" ? [line.tag] : []))
+    );
+    const states: string[] = [];
+    for (const tag of [
+      "quoted empty key",
+      "key at line end",
+      "punctuation value",
+      "glued credential",
+    ] as const)
+      if (tags.has(tag)) states.push(tag);
+    if (tags.size > 0 && plan.lines.some((line) => line.kind === "credential"))
+      states.push("credential beside ordinary text");
+    const keepsText = (line: PlanLine): boolean => {
+      if (line.kind !== "credential") return false;
+      const kept = SHAPES[line.shape].kept;
+      return kept !== undefined && kept.after !== "";
+    };
+    if (plan.lines.some(keepsText)) states.push("text kept around a value");
+    if (plan.layers > 0) states.push("JSON-escaped note");
+    return states;
+  },
+  // The model: the ordinary lines in order, and where a credential's value stood one marker with
+  // at most the credential's own text around it.
+  model: (plan) => ({
+    shape: shapeOfRedacted(plan.lines, plan.layers).source,
+    unchanged: plan.lines.every((line) => line.kind === "ordinary") ? plan.text : null,
+  }),
+  driver: driveNote,
+  check: (plan, observations, expected) => {
+    const result = returnedOrThrew<string>(observations, "redactSecretLike", "ordinary text stays");
+    if ("verdict" in result) return result.verdict;
+    if (expected.unchanged !== null)
+      return (
+        differs("redactSecretLike", "ordinary text stays", result.value, expected.unchanged) ?? pass
+      );
+    return new RegExp(expected.shape).test(result.value)
+      ? pass
+      : violation(
+          "redactSecretLike",
+          "an ordinary line did not come back as it was",
+          "ordinary text stays",
+          {
+            actual: result.value,
+            expected: plan.lines
+              .map((line) => (line.kind === "ordinary" ? line.text : "<credential>"))
+              .join("\n"),
+          }
+        );
+  },
+  calibrations: [
+    {
+      name: "an ordinary line is redacted",
+      law: "ordinary text stays",
+      history: { constructed: "a credential between ordinary lines" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: { returned: "[redacted]\n[redacted]\n[redacted]" },
+        })),
+    },
+    {
+      name: "a glued credential is redacted",
+      law: "ordinary text stays",
+      history: { constructed: "a cookie header and a JWT glued to a word" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: { returned: [REDACTED_MARK, ...plan.text.split("\n").slice(1)].join("\n") },
+        })),
+    },
+    {
+      name: "the text kept around a value goes with it",
+      law: "ordinary text stays",
+      history: { constructed: "a curl cookie and a URL with userinfo" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: {
+            returned: plan.lines
+              .map((line) => (line.kind === "ordinary" ? line.text : REDACTED_MARK))
+              .join("\n"),
+          },
+        })),
+    },
+    {
+      name: "an ordinary line shows again where a value was",
+      law: "ordinary text stays",
+      history: { constructed: "a credential between ordinary lines" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const outcome = observation.value as Outcome<string>;
+          if (!("returned" in outcome)) return observation;
+          const copy = `${REDACTED_MARK}\n${ORDINARY[0].text}`;
+          return {
+            ...observation,
+            value: { returned: outcome.returned.replace(REDACTED_MARK, copy) },
+          };
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// The write guards: "guards agree".
+// ---------------------------------------------------------------------------------------------
+
+type EditOp =
+  | { op: "keep"; at: number }
+  | { op: "add"; line: NoteLine }
+  // Renames the key of the pair at `at` to RENAMED_KEYS[key]; any other line is kept as it is.
+  | { op: "rename"; at: number; key: number };
+
+// The keys of the unquoted pairs, which write a value the same way behind each, so a rename keeps
+// the value as written. A pair of symbols renders as a password pair, so it is renamed too.
+const RENAMED_KEYS = [
+  "password pair",
+  "api key pair",
+  "db password pair",
+  "client secret pair",
+].map(shapeNamed);
+const RENAMES_FROM = new Set([...RENAMED_KEYS, shapeNamed("password pair of symbols")]);
+
+/** The line with its pair's key renamed to `shape`'s, its lead and secret kept. */
+function renamed(line: PlanLine, shape: number): PlanLine {
+  if (line.kind !== "credential" || !RENAMES_FROM.has(line.shape)) return line;
+  return { ...line, shape, text: line.lead + SHAPES[shape].render(line.secret) };
+}
+interface EditHistory {
+  previous: NoteLine[];
+  edit: EditOp[];
+  layers: number;
+}
+interface EditPlan {
+  previous: PlanLine[];
+  updated: PlanLine[];
+  layers: number;
+  previousText: string;
+  updatedText: string;
+}
+
+const editOp: fc.Arbitrary<EditOp> = fc.oneof(
+  {
+    weight: 3,
+    arbitrary: fc.record({ op: fc.constant("keep" as const), at: fc.nat({ max: MAX_LINES - 1 }) }),
+  },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("add" as const), line: noteLine }) },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      op: fc.constant("rename" as const),
+      at: fc.nat({ max: MAX_LINES - 1 }),
+      key: fc.nat({ max: RENAMED_KEYS.length - 1 }),
+    }),
+  }
+);
+const editHistory: fc.Arbitrary<EditHistory> = fc.record({
+  previous: noteLines,
+  edit: fc.array(editOp, { maxLength: MAX_LINES + 2 }),
+  layers: layersArb,
+});
+
+function resolveEdit(history: EditHistory): EditPlan {
+  const previous = history.previous.map(planLine);
+  // A kept line is the previous line itself, so a kept credential keeps its secret, and so does a
+  // renamed one; an added line gets an index past every previous one, so its secret is new.
+  const updated = history.edit.map((op, index) => {
+    if (op.op === "add") return planLine(op.line, MAX_LINES + index);
+    const line = previous[op.at % previous.length];
+    return op.op === "rename" ? renamed(line, RENAMED_KEYS[op.key]) : line;
+  });
+  // Both are files: each line ends in a line break.
+  const file = (lines: PlanLine[]) =>
+    encoded(lines.length === 0 ? "" : `${textOf(lines)}\n`, history.layers);
+  const [before, after] = [
+    fitOrdinaryNote(previous, history.layers, true),
+    fitOrdinaryNote(updated, history.layers, true),
+  ];
+  return {
+    previous: before,
+    updated: after,
+    layers: history.layers,
+    previousText: file(before),
+    updatedText: file(after),
+  };
+}
+
+/**
+ * What addsSecretLike owes: true when updated holds something to refuse more often than previous
+ * (`added`) or holds a line main's guard refuses where previous holds none, false when neither
+ * holds such a line and nothing is added, and nothing promised otherwise: main's key read of such a
+ * line's quoted value runs to the next quote in the text, so what it takes out depends on the
+ * lines after it.
+ */
+function addsOwed(
+  added: boolean,
+  previousRefused: boolean,
+  updatedRefused: boolean
+): boolean | null {
+  if (added || (updatedRefused && !previousRefused)) return true;
+  return previousRefused || updatedRefused ? null : false;
+}
+
+const refusedIn = (lines: readonly PlanLine[]): boolean =>
+  lines.some((line) => line.kind === "ordinary" && MAIN_REFUSES.has(line.tag));
+
+/** How often each secret occurs among the lines. */
+function secretCounts(lines: readonly PlanLine[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const line of lines)
+    if (line.kind === "credential") counts.set(line.secret, (counts.get(line.secret) ?? 0) + 1);
+  return counts;
+}
+
+oracleProperty({
+  id: "memory-redaction-guards-agree",
+  owns: [
+    "src/node/services/memorySecretRedaction.ts#containsSecretLike",
+    "src/node/services/memorySecretRedaction.ts#addsSecretLike",
+  ],
+  law: {
+    statement:
+      'For every note, also JSON-escaped once or twice, containsSecretLike is true exactly when the note holds a credential or a line that main\'s guard refuses (a key whose value is left out behind its own quote, `Set "API_KEY=" before deploy.`, or behind Markdown or a placeholder, `**Token:** rotate monthly.`). For every edit that keeps, moves, copies or deletes lines, renames the key of a `name=value` or `name: value` pair and keeps its value as written (`password=hunter2` to `API_KEY: hunter2`, the same credential), and adds ordinary lines or credentials, addsSecretLike(previous, updated) is true when updated holds some credential more often than previous does or holds such a line where previous holds none, and false when neither holds such a line and no credential is more often.',
+    authority:
+      'memorySecretRedaction.ts addsSecretLike\'s JSDoc (the values redaction takes out of updated are "not all among (as a multiset) those it takes out of previous"); memoryService.ts assertNoNewSecret (a file "stays editable where an edit adds none ... not a reason to freeze the file"); memorySecretRedaction.test.ts "passes edits that keep, move or remove the credentials a file held" and "flags a second copy of a credential the file held once", and "passes a secret key renamed that keeps its value". Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: a pair whose key is renamed and whose value stays as written adds no secret. ' +
+      DECISION +
+      MAIN_GUARD_DECISION +
+      JSON_AUTHORITY,
+    limits:
+      "No edit inside a line (the accepted false refusal of an edit inside a matched value), and no rename that changes how the value is written: quoting it or moving it into a cookie header changes the value the passes take out, and is refused. Both files have the same JSON layers, at most two. Where a file holds a line that main's guard refuses, addsSecretLike is promised only to refuse an added credential: main's key read of that line runs to the next quote in the text, so an edit after it can read as a new value and be refused, as on main.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: editHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [
+      "edit below a quoted empty key",
+      "credential copied",
+      "credential added",
+      "credential deleted",
+      "key renamed",
+      "JSON-escaped file",
+    ],
+    constructed: [
+      {
+        name: "an ordinary line added below a quoted empty key",
+        enters: ["edit below a quoted empty key"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: generated.layers,
+          previous: [
+            { kind: "ordinary", form: formOf("quoted empty key") },
+            { kind: "ordinary", form: 0 },
+          ],
+          edit: [
+            { op: "keep", at: 0 },
+            { op: "keep", at: 1 },
+            { op: "add", line: { kind: "ordinary", form: 2 } },
+          ],
+        }),
+      },
+      {
+        name: "a credential copied",
+        enters: ["credential copied"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: generated.layers,
+          previous: [
+            { kind: "credential" as const, shape: 0, body: "BCDFGHJKLMNPQRSTVWXYZ0123", lead: 0 },
+            ...generated.previous,
+          ].slice(0, MAX_LINES),
+          edit: [
+            { op: "keep", at: 0 },
+            { op: "keep", at: 0 },
+          ],
+        }),
+      },
+      {
+        name: "a cookie copied in a file escaped twice",
+        enters: ["JSON-escaped file", "credential copied"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: MAX_LAYERS,
+          previous: [
+            {
+              kind: "credential" as const,
+              shape: shapeNamed("json cookie key"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            ...generated.previous,
+          ].slice(0, MAX_LINES),
+          edit: [
+            { op: "keep", at: 1 },
+            { op: "keep", at: 0 },
+            { op: "keep", at: 0 },
+          ],
+        }),
+      },
+      {
+        name: "a credential added to a file",
+        enters: ["credential added"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: generated.layers,
+          previous: generated.previous,
+          edit: [
+            ...generated.previous.map((_, at) => ({ op: "keep" as const, at })),
+            {
+              op: "add" as const,
+              line: {
+                kind: "credential" as const,
+                shape: shapeNamed("password pair"),
+                body: "bcdfghjklmnpqrstvwxyz012",
+                lead: 0,
+              },
+            },
+          ].slice(-(MAX_LINES + 2)),
+        }),
+      },
+      {
+        // A pair renamed to another key, and a pair of symbols renamed too: the values stay, so
+        // the edit adds no credential.
+        name: "a pair's key renamed, its value kept",
+        enters: ["key renamed"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: generated.layers,
+          previous: [
+            {
+              kind: "credential" as const,
+              shape: RENAMED_KEYS[0],
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential" as const,
+              shape: shapeNamed("password pair of symbols"),
+              body: "bcdfghjklmnpqrstvwxyz0123",
+              lead: 1,
+            },
+            { kind: "ordinary", form: 0 },
+          ],
+          edit: [
+            { op: "rename", at: 0, key: 1 },
+            { op: "keep", at: 2 },
+            { op: "rename", at: 1, key: RENAMED_KEYS.length - 1 },
+          ],
+        }),
+      },
+      {
+        name: "a credential deleted from a file",
+        enters: ["credential deleted"],
+        build: (generated: EditHistory): EditHistory => ({
+          layers: generated.layers,
+          previous: [
+            { kind: "credential" as const, shape: PEM, body: "BCDFGHJKLMNPQRSTVWXYZ0123", lead: 0 },
+            ...generated.previous,
+          ].slice(0, MAX_LINES),
+          edit: generated.previous
+            .slice(0, MAX_LINES - 1)
+            .map((_, index) => ({ op: "keep" as const, at: index + 1 })),
+        }),
+      },
+    ],
+  },
+  resolve: resolveEdit,
+  reached: (plan) => {
+    const before = secretCounts(plan.previous);
+    const after = secretCounts(plan.updated);
+    const states: string[] = [];
+    const editedBelowQuote =
+      plan.previous.some((line) => line.kind === "ordinary" && line.tag === "quoted empty key") &&
+      plan.updatedText !== plan.previousText;
+    if (editedBelowQuote) states.push("edit below a quoted empty key");
+    if ([...after].some(([secret, count]) => count > 1 && (before.get(secret) ?? 0) > 0))
+      states.push("credential copied");
+    if ([...after.keys()].some((secret) => !before.has(secret))) states.push("credential added");
+    if ([...before.keys()].some((secret) => !after.has(secret))) states.push("credential deleted");
+    const shapeOf = new Map(
+      plan.previous.flatMap((line) =>
+        line.kind === "credential" ? [[line.secret, line.shape]] : []
+      )
+    );
+    const renamedKey = plan.updated.some(
+      (line) =>
+        line.kind === "credential" &&
+        shapeOf.has(line.secret) &&
+        shapeOf.get(line.secret) !== line.shape
+    );
+    if (renamedKey) states.push("key renamed");
+    if (plan.layers > 0) states.push("JSON-escaped file");
+    return states;
+  },
+  // The model: whether each note holds a credential, and whether some secret occurs more often
+  // after the edit than before it.
+  model: (plan) => {
+    const before = secretCounts(plan.previous);
+    const after = secretCounts(plan.updated);
+    const [previousRefused, updatedRefused] = [refusedIn(plan.previous), refusedIn(plan.updated)];
+    const added = [...after].some(([secret, count]) => count > (before.get(secret) ?? 0));
+    return {
+      previousHolds: before.size > 0 || previousRefused,
+      updatedHolds: after.size > 0 || updatedRefused,
+      adds: addsOwed(added, previousRefused, updatedRefused),
+    };
+  },
+  driver: (plan, observe) => {
+    observe(
+      "containsSecretLike(previous)",
+      attempt(() => containsSecretLike(plan.previousText))
+    );
+    observe(
+      "containsSecretLike(updated)",
+      attempt(() => containsSecretLike(plan.updatedText))
+    );
+    observe(
+      "addsSecretLike",
+      attempt(() => addsSecretLike(plan.previousText, plan.updatedText))
+    );
+  },
+  check: (_plan, observations, expected) => {
+    const law = "guards agree";
+    const checks: [string, boolean | null][] = [
+      ["containsSecretLike(previous)", expected.previousHolds],
+      ["containsSecretLike(updated)", expected.updatedHolds],
+      ["addsSecretLike", expected.adds],
+    ];
+    for (const [checkpoint, owed] of checks) {
+      const result = returnedOrThrew<boolean>(observations, checkpoint, law);
+      if ("verdict" in result) return result.verdict;
+      if (owed === null) continue;
+      const verdict = differs(checkpoint, law, result.value, owed);
+      if (verdict) return verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a renamed key is refused",
+      law: "guards agree",
+      history: { constructed: "a pair's key renamed, its value kept" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { returned: true } }
+            : observation
+        ),
+    },
+    {
+      name: "a line main's guard refuses is let through",
+      law: "guards agree",
+      history: { constructed: "an ordinary line added below a quoted empty key" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "containsSecretLike(previous)"
+            ? { ...observation, value: { returned: false } }
+            : observation
+        ),
+    },
+    {
+      name: "a copied credential is let through",
+      law: "guards agree",
+      history: { constructed: "a credential copied" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { returned: false } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// Markers in notes: "a quoted marker is no credential".
+// ---------------------------------------------------------------------------------------------
+
+// Lines that quote the marker where a credential's value stood, as a note that copies redacted
+// text writes them. `after` follows the marker: punctuation, or a tail of letters and digits.
+// `punctuation` says whether punctuation may follow the marker inside the value: a cookie
+// header's value runs to the end of its frame, so anything after its marker is more value.
+// `quoted` says whether the line is generated with the marker alone, and `tail` whether the source
+// reads a tail behind the marker (the key pair and the signed URL, `markerTails`, and the cookie
+// header, whose reader takes the value out). A signed URL's marker alone comes back from
+// redaction, and the guards refuse it as on main (`refused`, the law's limits).
+const MARKED: readonly {
+  render: (after: string) => string;
+  punctuation: boolean;
+  quoted: boolean;
+  tail: boolean;
+  // Main's guard refuses the line, so the guards do (MAIN_GUARD_DECISION), and redaction still
+  // returns it as it is: a signed URL's marker, and a marker that main's key or Bearer read takes as
+  // a value (a quoted marker after a key, `Bearer [redacted]` after a key).
+  refused?: true;
+  // A cookie header's marker, which the cookie pattern takes out as the header's value and writes
+  // back: the guards count it as main's do, as one copy of the marker, the same in every header.
+  cookie?: true;
+  symbolTail?: true;
+}[] = [
+  { render: (a) => `password=${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
+  { render: (a) => `API_KEY: ${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
+  {
+    render: (a) => `Authorization: Bearer ${REDACTED_MARK}${a}`,
+    punctuation: true,
+    quoted: true,
+    tail: true,
+    refused: true,
+  },
+  {
+    render: (a) => `Use \`DB_PASSWORD=${REDACTED_MARK}${a}\` in CI.`,
+    punctuation: true,
+    quoted: true,
+    tail: true,
+  },
+  {
+    render: (a) => `https://acct.blob.test/f.txt?sv=1&sig=${REDACTED_MARK}${a}`,
+    punctuation: true,
+    quoted: true,
+    tail: true,
+    refused: true,
+  },
+  {
+    render: (a) => `Cookie: ${REDACTED_MARK}${a}`,
+    punctuation: false,
+    quoted: true,
+    tail: true,
+    cookie: true,
+  },
+  {
+    render: (a) => `Set-Cookie: ${REDACTED_MARK}${a}`,
+    punctuation: false,
+    quoted: true,
+    tail: true,
+    cookie: true,
+  },
+  {
+    render: (a) => `curl -H "Cookie: ${REDACTED_MARK}${a}" https://example.com`,
+    punctuation: false,
+    quoted: true,
+    tail: true,
+    cookie: true,
+  },
+  {
+    render: (a) => `credential: "${REDACTED_MARK}"${a}`,
+    punctuation: true,
+    quoted: true,
+    // A tail right after the closing quote goes on the value (`"[redacted]"hunter2`), as a shell
+    // word does, and so does one of symbols alone (`"[redacted]"@%^+`).
+    tail: true,
+    symbolTail: true,
+    refused: true,
+  },
+  {
+    render: (a) => `{"password": "${REDACTED_MARK}"}${a}`,
+    punctuation: true,
+    quoted: true,
+    tail: false,
+    refused: true,
+  },
+  {
+    render: (a) => `{"cookie": "${REDACTED_MARK}", "host": "h"}${a}`,
+    punctuation: true,
+    quoted: true,
+    tail: false,
+    cookie: true,
+  },
+  {
+    render: (a) => `postgres://${REDACTED_MARK}@db.internal/app${a}`,
+    punctuation: true,
+    quoted: true,
+    tail: false,
+  },
+];
+// Punctuation behind a marker, which a note that quotes it may write; `]` too (`[redacted]]`).
+const MARKER_PUNCTUATION = ["", ".", "]", "\u3002", ")", ", then rotate it"];
+// What may stand between a marker and a tail's first letter or digit.
+const TAIL_LEADS = ["", ".", "-", "_", "]"];
+
+type MarkerLine =
+  | { kind: "ordinary"; form: number }
+  | { kind: "marked"; form: number; punctuation: number }
+  | { kind: "tail"; form: number; lead: number; body: string; style: TailStyle; edge: number };
+
+// A tail's letters: a body and a tag (`letters`), symbols alone glued to a quoted marker's closing
+// quote (`symbols`, only where the form allows it), or one letter or digit at the edge of its range
+// or outside ASCII (`edge`): a tail counts with a single letter or digit of any script.
+type TailStyle = "letters" | "symbols" | "edge";
+const EDGE_CHARS = ["0", "9", "a", "z", "A", "Z", "\u00e9", "\u0663", "\u79d8"];
+
+const TAILED = MARKED.flatMap((form, index) => (form.tail ? [index] : []));
+const QUOTED = MARKED.flatMap((form, index) => (form.quoted ? [index] : []));
+// The quoted markers that both guards accept.
+// The forms both guards accept: neither main refuses them nor are they a cookie header's marker.
+const isAccepted = (form: number): boolean =>
+  MARKED[form].refused !== true && MARKED[form].cookie !== true;
+const ACCEPTED = QUOTED.filter(isAccepted);
+const SIGNED_URL_MARKER = MARKED.findIndex((form) => form.render("").includes("&sig="));
+const SYMBOL_TAILED = MARKED.findIndex((form) => form.symbolTail === true);
+const COOKIE_FORMS = MARKED.flatMap((form, index) => (form.cookie === true ? [index] : []));
+const ACCEPTED_TAILED = TAILED.filter(isAccepted);
+const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
+  { weight: 1, arbitrary: ordinaryLine },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      kind: fc.constant("marked" as const),
+      form: fc.constantFrom(...QUOTED),
+      punctuation: fc.nat({ max: MARKER_PUNCTUATION.length - 1 }),
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      kind: fc.constant("tail" as const),
+      form: fc.constantFrom(...TAILED),
+      lead: fc.nat({ max: TAIL_LEADS.length - 1 }),
+      body: fc.string({ unit: fc.constantFrom(...SECRET_CHARS), minLength: 4, maxLength: 12 }),
+      style: fc.constantFrom<TailStyle>("letters", "symbols", "edge"),
+      edge: fc.nat({ max: EDGE_CHARS.length - 1 }),
+    }),
+  }
+);
+
+/** A line of a marker plan: its text, and for a tail the value that goes on behind the marker. */
+interface MarkerPlanLine {
+  text: string;
+  tail: string | null;
+  // An ordinary line that main's guard refuses (MAIN_REFUSES), or a form's line that it refuses.
+  refused: boolean;
+  // A cookie header that starts with the marker, alone or before a tail: it holds one copy of it.
+  cookieMarker: boolean;
+}
+
+function planMarkerLine(line: MarkerLine, index: number): MarkerPlanLine {
+  if (line.kind === "ordinary") {
+    const { text, tag } = ORDINARY[line.form];
+    return { text, tail: null, refused: MAIN_REFUSES.has(tag), cookieMarker: false };
+  }
+  const form = MARKED[line.form];
+  if (line.kind === "marked") {
+    const after = form.punctuation ? MARKER_PUNCTUATION[line.punctuation] : "";
+    return {
+      text: form.render(after),
+      tail: null,
+      refused: form.refused === true,
+      cookieMarker: form.cookie === true,
+    };
+  }
+  // The index's tag makes each tail its own, as secretFor does for a secret. A tail of symbols
+  // starts right at the closing quote.
+  const tail =
+    line.style === "symbols" && form.symbolTail === true
+      ? symbolsFor(line.body, index)
+      : line.style === "edge"
+        ? TAIL_LEADS[line.lead] + EDGE_CHARS[line.edge]
+        : TAIL_LEADS[line.lead] + line.body + secretFor(0, "", index);
+  // A signed URL's tail holds its marker too, which the guards count.
+  return {
+    text: form.render(tail),
+    tail,
+    refused: form.refused === true,
+    cookieMarker: form.cookie === true,
+  };
+}
+
+type MarkerOp = { op: "keep"; at: number } | { op: "add"; line: MarkerLine };
+interface MarkerHistory {
+  previous: MarkerLine[];
+  edit: MarkerOp[];
+  layers: number;
+}
+interface MarkerPlan {
+  previous: MarkerPlanLine[];
+  updated: MarkerPlanLine[];
+  layers: number;
+  previousText: string;
+  updatedText: string;
+}
+
+// Room for every quoted-marker form in one note.
+const MARKER_LINES_MAX = MARKED.length;
+const markerHistory: fc.Arbitrary<MarkerHistory> = fc.record({
+  previous: fc.array(markerLine, { minLength: 1, maxLength: MARKER_LINES_MAX }),
+  edit: fc.array(
+    fc.oneof(
+      {
+        weight: 3,
+        arbitrary: fc.record({
+          op: fc.constant("keep" as const),
+          at: fc.nat({ max: MARKER_LINES_MAX - 1 }),
+        }),
+      },
+      { weight: 1, arbitrary: fc.record({ op: fc.constant("add" as const), line: markerLine }) }
+    ),
+    { maxLength: MARKER_LINES_MAX + 2 }
+  ),
+  layers: layersArb,
+});
+
+function resolveMarkers(history: MarkerHistory): MarkerPlan {
+  const previous = history.previous.map(planMarkerLine);
+  const updated = history.edit.map((op, index) =>
+    op.op === "keep"
+      ? previous[op.at % previous.length]
+      : planMarkerLine(op.line, MARKER_LINES_MAX + index)
+  );
+  const file = (lines: MarkerPlanLine[]) =>
+    encoded(
+      lines.length === 0 ? "" : `${lines.map((line) => line.text).join("\n")}\n`,
+      history.layers
+    );
+  const fit = (lines: readonly MarkerPlanLine[]) =>
+    keysWhereTheyStay(
+      lines,
+      history.layers,
+      (line) => ({ ...line, text: ORDINARY[0].text, refused: false, cookieMarker: false }),
+      true
+    );
+  const [before, after] = [fit(previous), fit(updated)];
+  return {
+    previous: before,
+    updated: after,
+    layers: history.layers,
+    previousText: file(before),
+    updatedText: file(after),
+  };
+}
+
+const cookieMarkers = (lines: readonly MarkerPlanLine[]): number =>
+  lines.filter((line) => line.cookieMarker).length;
+
+function tailCounts(lines: readonly MarkerPlanLine[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const line of lines)
+    if (line.tail !== null) counts.set(line.tail, (counts.get(line.tail) ?? 0) + 1);
+  return counts;
+}
+
+oracleProperty({
+  id: "memory-redaction-markers-stay",
+  owns: [
+    "src/node/services/memorySecretRedaction.ts#redactSecretLike",
+    "src/node/services/memorySecretRedaction.ts#containsSecretLike",
+    "src/node/services/memorySecretRedaction.ts#addsSecretLike",
+  ],
+  law: {
+    statement:
+      'For every note of ordinary lines and lines that quote the marker where a credential\'s value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `"password": "[redacted]"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a line that main\'s guard refuses, which the guards refuse as main\'s do: a signed URL\'s marker, a quoted marker after a key (`credential: "[redacted]"`, `"password": "[redacted]"`), `Bearer [redacted]` after a key, or an ordinary line of MAIN_REFUSES (see guards agree). A cookie header\'s marker (`Cookie: [redacted]`, `{"cookie": "[redacted]"}`), alone or with a tail behind it, is one copy of the marker, the same in every header, as main\'s guard counts it: containsSecretLike is true for a note that holds one, and addsSecretLike is true when updated holds more of them than previous. A tail (a letter or a digit between a key\'s, a signed URL\'s or a cookie header\'s marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker\'s closing quote, any text glued to it but sentence punctuation: `"[redacted]"@%^+`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.',
+    authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker; narrowed the same day on PR 8228 to the markers that main's key and Bearer reads leave alone (Option B, second round), and to markers outside a cookie header, whose marker the guards refuse as main's do (Option A, third round).${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
+    limits:
+      "No claim on what redactSecretLike writes for a tail (the text as main writes it, #8143). A signed URL's marker alone (`?sig=[redacted]`) is refused as on main: the signed-URL pattern's read of the marker counts, which refuses a copy whose signature goes on past what the pattern reads (`&#43;`, `\\/`, `;`), and the guard refuses at least what main's regex passes refuse. A tail behind a URL's userinfo marker or a bare `Bearer [redacted]` is not read. No edit inside a line.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: markerHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [
+      "quoted marker kept",
+      "signed URL marker kept",
+      "tail added",
+      "tail copied",
+      "tails kept",
+      "cookie markers counted",
+      "escaped markers",
+    ],
+    constructed: [
+      {
+        name: "every quoted marker, once",
+        enters: ["quoted marker kept"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const previous: MarkerLine[] = ACCEPTED.map((form) => ({
+            kind: "marked",
+            form,
+            punctuation: form % MARKER_PUNCTUATION.length,
+          }));
+          return {
+            previous,
+            edit: [
+              ...previous.map((_, at) => ({ op: "keep" as const, at })),
+              { op: "add", line: { kind: "ordinary", form: 0 } },
+            ],
+            layers: generated.layers,
+          };
+        },
+      },
+      {
+        // The redaction takes out the `]` its signed-URL pattern adds behind the marker, and the
+        // text after it comes back.
+        name: "a signed URL's marker before more lines",
+        enters: ["signed URL marker kept"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [
+            { kind: "marked" as const, form: SIGNED_URL_MARKER, punctuation: 5 },
+            { kind: "ordinary" as const, form: 0 },
+          ],
+          edit: [{ op: "keep", at: 1 }],
+          layers: generated.layers,
+        }),
+      },
+      {
+        // A tail of symbols glued to a quoted marker's closing quote, swapped for another.
+        name: "a symbol tail behind a quoted marker swapped",
+        enters: ["tail added"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [
+            {
+              kind: "tail" as const,
+              form: SYMBOL_TAILED,
+              lead: 0,
+              body: "BCDF",
+              style: "symbols",
+              edge: 0,
+            },
+          ],
+          edit: [
+            {
+              op: "add",
+              line: {
+                kind: "tail",
+                form: SYMBOL_TAILED,
+                lead: 0,
+                body: "GHJK",
+                style: "symbols",
+                edge: 0,
+              },
+            },
+          ],
+          layers: generated.layers,
+        }),
+      },
+      // A file with a tail of each edge character, and an edit that copies one: only that tail
+      // tells the guard that the edit adds one.
+      ...EDGE_CHARS.map((char, edge) => ({
+        name: `a tail of ${JSON.stringify(char)} alone copied`,
+        enters: ["tail copied"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const previous = EDGE_CHARS.map(
+            (_, other): MarkerLine => ({
+              kind: "tail",
+              form: 0,
+              lead: 0,
+              // Unused by an edge tail; the arbitrary writes bodies of four or more.
+              body: "SKRT",
+              style: "edge",
+              edge: other,
+            })
+          );
+          return {
+            previous,
+            edit: [
+              ...previous.map((_, at) => ({ op: "keep" as const, at })),
+              { op: "keep", at: edge },
+            ],
+            layers: generated.layers,
+          };
+        },
+      })),
+      {
+        // Main's reads take nothing out of a key's marker and its tail, so the tails decide.
+        name: "a tail after a key's marker copied",
+        enters: ["tail copied"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [{ kind: "tail", form: 0, lead: 0, body: "SKRT", style: "letters", edge: 0 }],
+          edit: [
+            { op: "keep", at: 0 },
+            { op: "keep", at: 0 },
+          ],
+          layers: generated.layers,
+        }),
+      },
+      {
+        name: "a tail after a Bearer marker added, then copied",
+        enters: ["tail added", "tail copied"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: [
+            {
+              kind: "tail" as const,
+              form: 2,
+              lead: 0,
+              body: "SKRT",
+              style: "letters" as const,
+              edge: 0,
+            },
+            ...generated.previous,
+          ].slice(0, MARKER_LINES_MAX),
+          edit: [
+            { op: "keep", at: 0 },
+            { op: "keep", at: 0 },
+            {
+              op: "add",
+              line: { kind: "tail", form: 4, lead: 1, body: "9xBC", style: "letters", edge: 0 },
+            },
+          ],
+          layers: generated.layers,
+        }),
+      },
+      {
+        // Each accepted form with a tail, and edge tails held twice (after a key's marker, which
+        // the tails decide, and a cookie header's, whose reader takes the value out), moved and
+        // none added: what the file held, counting repeats, is what lets the edit through.
+        name: "tails moved, none added",
+        enters: ["tails kept"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const edgeOf = (form: number): MarkerLine => ({
+            kind: "tail",
+            form,
+            lead: 0,
+            body: "SKRT",
+            style: "edge",
+            edge: 0,
+          });
+          const [key, otherKey] = [edgeOf(0), edgeOf(1)];
+          const previous: MarkerLine[] = [
+            ...ACCEPTED_TAILED.map(
+              (form): MarkerLine => ({
+                kind: "tail",
+                form,
+                lead: form % TAIL_LEADS.length,
+                body: "SKRT",
+                style: "letters",
+                edge: 0,
+              })
+            ),
+            key,
+            key,
+            otherKey,
+            otherKey,
+          ];
+          return {
+            previous,
+            edit: previous.map((_, at) => ({ op: "keep" as const, at: previous.length - 1 - at })),
+            layers: generated.layers,
+          };
+        },
+      },
+      // Every cookie header's marker, moved with another header's in place of one: the count stays,
+      // so the edit adds none; then the same with one more copy, which adds one.
+      ...[false, true].map((copied) => ({
+        name: copied ? "a cookie header's marker copied" : "cookie headers' markers moved",
+        enters: ["cookie markers counted"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const previous: MarkerLine[] = COOKIE_FORMS.map((form) => ({
+            kind: "marked",
+            form,
+            punctuation: 1,
+          }));
+          const moved: MarkerOp[] = previous.map((_, at) => ({
+            op: "keep",
+            at: (at + 1) % previous.length,
+          }));
+          return {
+            previous,
+            edit: copied ? [...moved, { op: "keep", at: 0 }] : moved,
+            layers: generated.layers,
+          };
+        },
+      })),
+      // Every cookie header's marker, then copies of one header's in their place: the count stays,
+      // so the edit adds none, whichever header the copies are of.
+      ...COOKIE_FORMS.map((form) => ({
+        name: `copies of one cookie header's marker in place of the others: ${form}`,
+        enters: ["cookie markers counted"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: COOKIE_FORMS.map((other) => ({
+            kind: "marked" as const,
+            form: other,
+            punctuation: 0,
+          })),
+          edit: COOKIE_FORMS.map(() => ({
+            op: "add" as const,
+            line: { kind: "marked" as const, form, punctuation: 0 },
+          })),
+          layers: generated.layers,
+        }),
+      })),
+      // A cookie header's tail swapped for another behind the same header: the markers stay, and
+      // the new tail is a new value.
+      ...COOKIE_FORMS.filter((form) => MARKED[form].tail).map((form) => ({
+        name: `a cookie header's tail swapped: ${form}`,
+        enters: ["tail added", "cookie markers counted"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const tail = (body: string): MarkerLine => ({
+            kind: "tail",
+            form,
+            lead: 0,
+            body,
+            style: "letters",
+            edge: 0,
+          });
+          return {
+            previous: [tail("BCDF")],
+            edit: [{ op: "add", line: tail("GHJK") }],
+            layers: generated.layers,
+          };
+        },
+      })),
+      {
+        name: "quoted markers in a note escaped twice",
+        enters: ["escaped markers"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          ...generated,
+          previous: [
+            { kind: "marked" as const, form: 9, punctuation: 0 },
+            { kind: "marked" as const, form: 5, punctuation: 0 },
+            { kind: "marked" as const, form: 3, punctuation: 1 },
+            ...generated.previous.filter((line) => line.kind !== "tail"),
+          ].slice(0, MARKER_LINES_MAX),
+          layers: MAX_LAYERS,
+        }),
+      },
+    ],
+  },
+  resolve: resolveMarkers,
+  reached: (plan) => {
+    const before = tailCounts(plan.previous);
+    const after = tailCounts(plan.updated);
+    const states: string[] = [];
+    if (plan.previous.length > 0 && before.size === 0) states.push("quoted marker kept");
+    if (
+      before.size === 0 &&
+      plan.previous.some((line) => line.refused && line.text.includes("sig="))
+    )
+      states.push("signed URL marker kept");
+    if ([...after.keys()].some((tail) => !before.has(tail))) states.push("tail added");
+    if ([...after.values()].some((count) => count > 1)) states.push("tail copied");
+    if (after.size > 0 && [...after].every(([tail, count]) => count <= (before.get(tail) ?? 0)))
+      states.push("tails kept");
+    if (plan.layers > 0 && before.size === 0) states.push("escaped markers");
+    if (cookieMarkers(plan.previous) > 0 && cookieMarkers(plan.updated) > 0)
+      states.push("cookie markers counted");
+    return states;
+  },
+  // The model: the previous note when it holds no tail (it must come back as it is), and the
+  // tail counts that decide the guards.
+  model: (plan) => {
+    const before = tailCounts(plan.previous);
+    const after = tailCounts(plan.updated);
+    const refused = (lines: readonly MarkerPlanLine[]) => lines.some((line) => line.refused);
+    const [previousRefused, updatedRefused] = [refused(plan.previous), refused(plan.updated)];
+    const [previousCookies, updatedCookies] = [
+      cookieMarkers(plan.previous),
+      cookieMarkers(plan.updated),
+    ];
+    const added =
+      [...after].some(([tail, count]) => count > (before.get(tail) ?? 0)) ||
+      updatedCookies > previousCookies;
+    return {
+      unchanged: before.size === 0 ? plan.previousText : null,
+      previousHolds: before.size > 0 || previousRefused || previousCookies > 0,
+      updatedHolds: after.size > 0 || updatedRefused || updatedCookies > 0,
+      adds: addsOwed(added, previousRefused, updatedRefused),
+    };
+  },
+  driver: (plan, observe) => {
+    observe(
+      "redactSecretLike(previous)",
+      attempt(() => redactSecretLike(plan.previousText))
+    );
+    observe(
+      "containsSecretLike(previous)",
+      attempt(() => containsSecretLike(plan.previousText))
+    );
+    observe(
+      "containsSecretLike(updated)",
+      attempt(() => containsSecretLike(plan.updatedText))
+    );
+    observe(
+      "addsSecretLike",
+      attempt(() => addsSecretLike(plan.previousText, plan.updatedText))
+    );
+  },
+  check: (_plan, observations, expected) => {
+    const law = "a quoted marker is no credential";
+    const redacted = returnedOrThrew<string>(observations, "redactSecretLike(previous)", law);
+    if ("verdict" in redacted) return redacted.verdict;
+    if (expected.unchanged !== null) {
+      const verdict = differs(
+        "redactSecretLike(previous)",
+        law,
+        redacted.value,
+        expected.unchanged
+      );
+      if (verdict) return verdict;
+    }
+    const checks: [string, boolean | null][] = [
+      ["containsSecretLike(previous)", expected.previousHolds],
+      ["containsSecretLike(updated)", expected.updatedHolds],
+      ["addsSecretLike", expected.adds],
+    ];
+    for (const [checkpoint, owed] of checks) {
+      const result = returnedOrThrew<boolean>(observations, checkpoint, law);
+      if ("verdict" in result) return result.verdict;
+      if (owed === null) continue;
+      const verdict = differs(checkpoint, law, result.value, owed);
+      if (verdict) return verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a quoted marker is refused",
+      law: "a quoted marker is no credential",
+      history: { constructed: "every quoted marker, once" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "containsSecretLike(previous)"
+            ? { ...observation, value: { returned: true } }
+            : observation
+        ),
+    },
+    {
+      name: "a copied cookie header's marker is let through",
+      law: "a quoted marker is no credential",
+      history: { constructed: "a cookie header's marker copied" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { returned: false } }
+            : observation
+        ),
+    },
+    {
+      name: "a copied tail is let through",
+      law: "a quoted marker is no credential",
+      history: { constructed: "a tail after a Bearer marker added, then copied" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { returned: false } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// Capped windows: "cap shows only its own text".
+// ---------------------------------------------------------------------------------------------
+
+// Fragments that start, end and nest credential shapes, quotes, escapes and markers.
+const PIECES = [
+  "password=",
+  "api_key: ",
+  "token=",
+  "Authorization: Bearer ",
+  "Bearer ",
+  "sk-",
+  "ghp_",
+  "AKIA",
+  "eyJ",
+  "eyJhbGciOi",
+  ".",
+  "[redacted]",
+  "]",
+  "[",
+  '"',
+  "'",
+  "\\",
+  '\\"',
+  " ",
+  "\n",
+  "=",
+  ":",
+  "Cookie: ",
+  "Set-Cookie: ",
+  "sid=",
+  "; ",
+  "https://h.test/p?sig=",
+  "&",
+  "postgres://u:",
+  "@h",
+  "bcdfGHJK12",
+  "ZZZZZZZZZZ",
+  "-----BEGIN PRIVATE KEY-----",
+  "-----END PRIVATE KEY-----",
+  "xoxb-",
+  "{",
+  "}",
+  ",",
+  "x",
+];
+// What a window that is cut may stop before: a run that could start a JWT and ends the text.
+const OPEN_JWT_RUN = /^eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
+// A character no piece, shape or marker holds: shown only if the output reaches past the cap.
+const CANARY = "\u00a7";
+
+interface CapHistory {
+  head: number[];
+  credential: { shape: number; body: string; lead: number } | null;
+  tail: number[];
+  cap: number;
+  cut: boolean;
+}
+interface CapPlan {
+  text: string;
+  cap: number;
+  cut: boolean;
+  secret: string | null;
+  canary: boolean;
+}
+
+const piecesArb = fc.array(fc.nat({ max: PIECES.length - 1 }), { maxLength: 12 });
+const capHistory: fc.Arbitrary<CapHistory> = fc.record({
+  head: piecesArb,
+  credential: fc.option(
+    fc.record({
+      shape: fc.nat({ max: SHAPES.length - 1 }),
+      body: fc.string({ unit: fc.constantFrom(...SECRET_CHARS), minLength: 24, maxLength: 32 }),
+      lead: fc.nat({ max: LEADS.length - 1 }),
+    }),
+    { nil: null }
+  ),
+  tail: piecesArb,
+  cap: fc.nat({ max: 400 }),
+  cut: fc.boolean(),
+});
+
+function resolveCap(history: CapHistory): CapPlan {
+  const head = history.head.map((piece) => PIECES[piece]).join("");
+  const tail = history.tail.map((piece) => PIECES[piece]).join("");
+  if (history.credential !== null) {
+    // The credential stands on a line of its own, so the pieces around it cannot extend it, and
+    // the cap falls inside it: it starts inside the cap and ends inside the window.
+    const secret = secretFor(history.credential.shape, history.credential.body, 0);
+    const credential = SHAPES[history.credential.shape].render(secret);
+    const start = head.length + 1 + LEADS[history.credential.lead].length;
+    const text = `${head}\n${LEADS[history.credential.lead]}${credential}\n${tail}`;
+    const cap = start + 1 + (history.cap % (credential.length - 1));
+    return { text, cap, cut: history.cut, secret, canary: false };
+  }
+  const base = head + tail;
+  const cap = history.cap % (base.length + 6);
+  // A canary at the cap is the first character past it.
+  if (cap <= base.length)
+    return {
+      text: base.slice(0, cap) + CANARY + base.slice(cap),
+      cap,
+      cut: history.cut,
+      secret: null,
+      canary: true,
+    };
+  return { text: base, cap, cut: history.cut, secret: null, canary: false };
+}
+
+oracleProperty({
+  id: "memory-redaction-cap-shows-only-its-own-text",
+  owns: ["src/node/services/memorySecretRedaction.ts#redactWithinCap"],
+  law: {
+    statement:
+      "For every text, cap and cut flag, redactWithinCap(text, cap, { cut }) returns a prefix of redactSecretLike(text), all of it when the text fits in the cap, never a character that only the text past the cap holds, and never part of a credential that starts inside the cap and ends inside the text. It holds at least what redactSecretLike(text) and redactSecretLike of the text's first cap characters agree on (their common prefix), except that, with cut, it may stop where a run that could start a JWT (`eyJ`, letters, digits, `_`, `-` and at most one dot) ends the redacted text.",
+    authority:
+      'memorySecretRedaction.ts redactWithinCap\'s JSDoc: "a secret that starts inside the cap is matched whole, and no output from past the cap is shown"; the text is "cut at its first `cap` characters", and "redacting its first `cap` characters alone shows only those"; with `cut`, "the output stops where a run that could be the start of a JWT begins". The lower bound: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.',
+    limits:
+      "A credential that goes on past the end of the window (a JWT the window cuts) is out of the domain: the text holds the whole credential. No JSON-escaped text.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: capHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: ["secret crossing the cap", "character past the cap", "text fits the cap"],
+    constructed: [
+      {
+        name: "a key pair that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          ...generated,
+          credential: {
+            shape: shapeNamed("password pair"),
+            body: "bcdfghjklmnpqrstvwxyz012",
+            lead: 0,
+          },
+        }),
+      },
+      {
+        name: "a canary right past the cap",
+        enters: ["character past the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          ...generated,
+          credential: null,
+          head: [0, 30],
+          tail: [30, 15],
+          cap: 10,
+        }),
+      },
+      {
+        name: "a text shorter than the cap",
+        enters: ["text fits the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          ...generated,
+          credential: null,
+          head: [5, 30],
+          tail: [],
+          cap: 17,
+        }),
+      },
+    ],
+  },
+  resolve: resolveCap,
+  reached: (plan) => [
+    ...(plan.secret !== null ? ["secret crossing the cap"] : []),
+    ...(plan.canary ? ["character past the cap"] : []),
+    ...(plan.text.length <= plan.cap ? ["text fits the cap"] : []),
+  ],
+  // The model: what the window must not show, and whether the text fits.
+  model: (plan) => ({
+    fits: plan.text.length <= plan.cap,
+    canary: plan.canary,
+    secret: plan.secret,
+    cut: plan.cut,
+  }),
+  driver: (plan, observe) => {
+    observe(
+      "redactSecretLike",
+      attempt(() => redactSecretLike(plan.text))
+    );
+    observe(
+      "redactSecretLike(first cap characters)",
+      attempt(() => redactSecretLike(plan.text.slice(0, plan.cap)))
+    );
+    observe(
+      "redactWithinCap",
+      attempt(() => redactWithinCap(plan.text, plan.cap, { cut: plan.cut }))
+    );
+  },
+  check: (_plan, observations, expected) => {
+    const law = "cap shows only its own text";
+    const whole = returnedOrThrew<string>(observations, "redactSecretLike", law);
+    if ("verdict" in whole) return whole.verdict;
+    const shown = returnedOrThrew<string>(observations, "redactWithinCap", law);
+    if ("verdict" in shown) return shown.verdict;
+    if (expected.fits) return differs("redactWithinCap", law, shown.value, whole.value) ?? pass;
+    if (!whole.value.startsWith(shown.value))
+      return violation("redactWithinCap", "the window is not a prefix of the redacted text", law, {
+        actual: shown.value,
+        expected: whole.value,
+      });
+    if (expected.canary && shown.value.includes(CANARY))
+      return violation("redactWithinCap", "the window shows a character from past the cap", law);
+    const run = expected.secret === null ? undefined : leakedRun(shown.value, [expected.secret]);
+    if (run !== undefined)
+      return violation(
+        "redactWithinCap",
+        `the window shows ${JSON.stringify(run)} of a secret that crosses the cap`,
+        law
+      );
+    const head = returnedOrThrew<string>(
+      observations,
+      "redactSecretLike(first cap characters)",
+      law
+    );
+    if ("verdict" in head) return head.verdict;
+    let agreed = 0;
+    while (agreed < head.value.length && head.value[agreed] === whole.value[agreed]) agreed++;
+    if (shown.value.length >= agreed) return pass;
+    const dropped = whole.value.slice(shown.value.length);
+    return expected.cut && OPEN_JWT_RUN.test(dropped)
+      ? pass
+      : violation(
+          "redactWithinCap",
+          "the window drops text that its first cap characters keep",
+          law,
+          {
+            actual: shown.value,
+            expected: whole.value.slice(0, agreed),
+          }
+        );
+  },
+  calibrations: [
+    {
+      name: "the window shows the canary",
+      law: "cap shows only its own text",
+      history: { constructed: "a canary right past the cap" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) => ({ ...observation, value: { returned: plan.text } })),
+    },
+    {
+      name: "the window is empty",
+      law: "cap shows only its own text",
+      history: { constructed: "a canary right past the cap" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "redactWithinCap"
+            ? { ...observation, value: { returned: "" } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "no throw": every string.
+// ---------------------------------------------------------------------------------------------
+
+interface AnyTextHistory {
+  previous: string;
+  updated: string;
+  cap: number;
+  cut: boolean;
+}
+// Any string: whole pieces, any code point, and the halves of surrogate pairs on their own.
+const anyText = fc.string({
+  unit: fc.oneof(
+    fc.constantFrom(...PIECES),
+    fc.constantFrom("\ud800", "\udfff"),
+    fc.string({ unit: "binary", maxLength: 1 })
+  ),
+  maxLength: 40,
+});
+
+oracleProperty({
+  id: "memory-redaction-no-throw",
+  owns: [
+    "src/node/services/memorySecretRedaction.ts#redactSecretLike",
+    "src/node/services/memorySecretRedaction.ts#redactWithinCap",
+    "src/node/services/memorySecretRedaction.ts#containsSecretLike",
+    "src/node/services/memorySecretRedaction.ts#addsSecretLike",
+  ],
+  law: {
+    statement:
+      "For every string (and every pair of strings, and every cap), redactSecretLike, redactWithinCap, containsSecretLike and addsSecretLike return without throwing.",
+    authority:
+      "Their signatures return a string or a boolean for every string; the module's JSDoc says the guard runs on model-supplied text.",
+    limits: "Strings of at most 40 pieces; caps up to 200.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: fc.record({
+      previous: anyText,
+      updated: anyText,
+      cap: fc.nat({ max: 200 }),
+      cut: fc.boolean(),
+    }),
+    runs: 100,
+    fixedSeeds: [1],
+    states: ["lone surrogate", "bare Bearer over a key"],
+    constructed: [
+      {
+        // Main's `Bearer` read (memorySecretRedaction.ts, MAIN_READS) takes the key as its token,
+        // which the redaction's own `Bearer` read leaves for the key pass.
+        name: "a bare Bearer over a key",
+        enters: ["bare Bearer over a key"],
+        build: (generated: AnyTextHistory): AnyTextHistory => ({
+          ...generated,
+          previous: "Bearer\npassword=x",
+          updated: `Bearer\npassword=y${generated.updated}`,
+        }),
+      },
+      {
+        name: "a lone surrogate after a key",
+        enters: ["lone surrogate"],
+        build: (generated: AnyTextHistory): AnyTextHistory => ({
+          ...generated,
+          updated: `password=\ud800${generated.updated}`,
+        }),
+      },
+    ],
+  },
+  reached: (plan) => [
+    ...(/[\ud800-\udfff]/.test(plan.previous + plan.updated) ? ["lone surrogate"] : []),
+    ...(/Bearer\s+password=/.test(plan.updated) ? ["bare Bearer over a key"] : []),
+  ],
+  // The model: every call returns.
+  model: () => null,
+  driver: (plan, observe) => {
+    observe(
+      "redactSecretLike",
+      attempt(() => redactSecretLike(plan.updated))
+    );
+    observe(
+      "redactWithinCap",
+      attempt(() => redactWithinCap(plan.updated, plan.cap, { cut: plan.cut }))
+    );
+    observe(
+      "containsSecretLike",
+      attempt(() => containsSecretLike(plan.updated))
+    );
+    observe(
+      "addsSecretLike",
+      attempt(() => addsSecretLike(plan.previous, plan.updated))
+    );
+  },
+  check: (_plan, observations) => {
+    for (const checkpoint of [
+      "redactSecretLike",
+      "redactWithinCap",
+      "containsSecretLike",
+      "addsSecretLike",
+    ]) {
+      const result = returnedOrThrew<unknown>(observations, checkpoint, "no throw");
+      if ("verdict" in result) return result.verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the guard throws",
+      law: "no throw",
+      history: { constructed: "a lone surrogate after a key" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { threw: "Error: boom" } }
+            : observation
+        ),
+    },
+  ],
+});
