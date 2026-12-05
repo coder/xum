@@ -64,6 +64,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var failure: StreamFailure?
     /// The turn was cut short (`metadata.partial`, or a `stream-abort`).
     var isPartial = false
+    /// A machine-authored row's presentation (sub-agent report, wake, nudge, peer message).
+    var special: SpecialMessage?
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -851,12 +853,9 @@ final class ChatStore {
     private func persistedMessage(_ ev: JSONValue) -> ChatMessage? {
         guard let id = ev["id"]?.string, let roleS = ev["role"]?.string else { return nil }
         let meta = ev["metadata"]
-        // Synthetic user rows (TODO nudges, system notifications) are not shown unless the server
-        // marks them visible, matching the web UI.
         let muxType = meta?["muxMetadata"]?["type"]?.string
         let isCompactionRequest = roleS == "user" && muxType == "compaction-request"
-        if roleS == "user", !isCompactionRequest, meta?["synthetic"]?.bool == true, meta?["uiVisible"]?.bool != true { return nil }
-        if roleS == "user", let t = ev["parts"]?[0]?["text"]?.string, t.hasPrefix("<notification>") { return nil }
+        if SpecialMessage.isHidden(role: roleS, meta: meta) { return nil }
         let answered = (meta?["muxMetadata"]?["askUserQuestionAnswer"]).map { a in (a.array ?? [a]).compactMap { $0["toolCallId"]?.string } } ?? []
         answeredQuestionIds.formUnion(answered)
         sentAnswers.subtract(answered)
@@ -873,6 +872,7 @@ final class ChatStore {
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
+        if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
             let raw = meta?["muxMetadata"]?["commandPrefix"]?.string ?? meta?["muxMetadata"]?["rawCommand"]?.string

@@ -422,7 +422,7 @@ struct ChatView: View {
     /// The transcript follows the end while the reader is there (a streamed reply stays in
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        let messages = store.messages
+        let messages = SpecialMessage.foldingPeerTriggers(store.messages)
         let context = RowContext(
             inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
@@ -578,6 +578,8 @@ struct ChatView: View {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)
+        } else if let special = m.special {
+            SpecialMessageView(special: special, message: m)
         } else if m.role == .user {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
@@ -729,7 +731,7 @@ struct ChatView: View {
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
     private func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
         let m = messages[i]
-        guard m.role == .assistant, !m.isStreaming, !m.parts.isEmpty else { return false }
+        guard m.role == .assistant, m.special == nil, !m.isStreaming, !m.parts.isEmpty else { return false }
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
