@@ -778,7 +778,7 @@ struct ChatView: View {
     @ViewBuilder private func bottomArea(_ store: ChatStore) -> some View {
         let short = keyboardUp || ChatDock.isShort(transcript: transcriptHeight, docks: docksHeight, expandedDocks: expandedDocksHeight)
         let docks = ChatDock.visible(presentDocks(store), short: short)
-        VStack(spacing: 10) {
+        VStack(spacing: ComposerBottomPadding.gap) {
             // Shown with the transcript, not before: chips mounting after it would move it.
             if store.hasLoaded {
                 ObservationScope { ActivityLine(state: activityState(store), open: activityBinding) }
