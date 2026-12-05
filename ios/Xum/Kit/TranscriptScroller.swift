@@ -37,6 +37,8 @@ protocol TranscriptViewport: AnyObject {
     func laidOutItems() -> [(id: String, frame: CGRect)]
     /// The streaming answer's row, which grows only at its end.
     func isLiveItem(_ id: String) -> Bool
+    /// Extra space under the last row, part of `geometry.insetBottom`.
+    func setEndSlack(_ slack: CGFloat)
 }
 
 /// The transcript's scroll state. A SwiftUI lazy stack estimates the rows it has not laid out,
@@ -52,6 +54,19 @@ final class TranscriptScroller {
     /// The anchor row's height when last seen, so a change in it can be told apart from a
     /// change elsewhere.
     private var anchorHeight: (id: String, height: CGFloat)?
+    /// While a turn runs, rows near the end shrink and grow back within a few frames: a
+    /// finished command's live output closes, then the next command's opens. Pinning the end
+    /// through that moved everything above down and back up, so the chat flashed on every
+    /// tool call. A shrink while following leaves this much space under the last row instead,
+    /// and growth uses it up before anything moves.
+    private(set) var endSlack: CGFloat = 0
+    /// The content height the end was last pinned at, so a change can be measured.
+    private var pinnedHeight: CGFloat?
+    /// Set while a row streams. Clearing it gives the space back; the inset change lays out
+    /// again, and that pass pins the real end.
+    var holdsEnd = false {
+        didSet { if !holdsEnd, oldValue { dropSlack() } }
+    }
 
     /// The end within this distance counts as reaching it.
     static let endTolerance: CGFloat = 2
@@ -90,6 +105,8 @@ final class TranscriptScroller {
         guard let viewport else { return }
         for _ in 0..<8 {
             let before = viewport.geometry
+            // Rows measuring themselves for the first time are not a shrink to absorb.
+            pinnedHeight = nil
             layoutDidChange()
             viewport.layoutNow()
             let after = viewport.geometry
@@ -100,6 +117,7 @@ final class TranscriptScroller {
     func scrollToEnd(animated: Bool) {
         mode = .following
         guard let viewport else { return }
+        dropSlack()
         guard animated else {
             settle()
             return
@@ -127,14 +145,49 @@ final class TranscriptScroller {
             ?? items.first(where: { $0.frame.maxY > top }) else { return }
         mode = .reading(anchorID: item.id, distanceFromTop: item.frame.minY - top)
         anchorHeight = (item.id, item.frame.height)
+        pinnedHeight = nil
     }
 
     private func pin() {
         guard let viewport else { return }
+        absorbHeightChange()
         let geometry = viewport.geometry
         if abs(geometry.offset - geometry.maxOffset) > 0.25 {
             viewport.setOffset(geometry.maxOffset, animated: false)
         }
+    }
+
+    private func absorbHeightChange() {
+        guard let viewport else { return }
+        let geometry = viewport.geometry
+        let height = geometry.contentHeight
+        defer { pinnedHeight = height }
+        guard let pinned = pinnedHeight, abs(height - pinned) > 0.25 else { return }
+        var slack = max(0, endSlack - max(0, height - pinned))
+        if holdsEnd, height < pinned {
+            // A collapse taller than half the screen moves the end: a gap that size reads as
+            // the chat having ended.
+            let limit = (geometry.visibleHeight + endSlack) / 2
+            slack = min(endSlack + pinned - height, limit)
+        }
+        setSlack(slack)
+    }
+
+    /// Rows were added or removed. A new row's estimated height is corrected over the next
+    /// layout passes, so neither can be told from a shrink: the end goes back to the last row.
+    func rowsDidChange() {
+        dropSlack()
+    }
+
+    private func dropSlack() {
+        setSlack(0)
+        pinnedHeight = nil
+    }
+
+    private func setSlack(_ slack: CGFloat) {
+        guard slack != endSlack else { return }
+        endSlack = slack
+        viewport?.setEndSlack(slack)
     }
 
     private func restore(anchorID: String, distance: CGFloat) {

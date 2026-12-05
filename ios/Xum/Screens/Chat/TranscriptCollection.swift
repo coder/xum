@@ -115,6 +115,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var awaitsCorrection = false
     private var isApplying = false
     private var isScrolled = false
+    private var endSlack: CGFloat = 0
 
     private struct LayoutSignature: Equatable {
         var contentSize: CGSize
@@ -174,7 +175,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     /// visible area sits at its bottom, above the composer: the top inset takes the rest.
     private func updateInsets() {
         guard let collectionView else { return }
-        let bottom = max(0, bottomSafeArea - view.safeAreaInsets.bottom)
+        let bottom = max(0, bottomSafeArea - view.safeAreaInsets.bottom) + endSlack
         let top = max(0, topSafeArea - view.safeAreaInsets.top)
         let systemTop = collectionView.adjustedContentInset.top - collectionView.contentInset.top
         let systemBottom = collectionView.adjustedContentInset.bottom - collectionView.contentInset.bottom
@@ -196,7 +197,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
         rows = byID
+        scroller.holdsEnd = newRows.contains(where: \.isLive)
         guard ids != itemIDs || !changed.isEmpty else { return }
+        if ids != itemIDs { scroller.rowsDidChange() }
         var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
         snapshot.appendSections([0])
         snapshot.appendItems(ids)
@@ -298,6 +301,11 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     func isLiveItem(_ id: String) -> Bool { rows[id]?.isLive ?? false }
+
+    func setEndSlack(_ slack: CGFloat) {
+        endSlack = slack
+        updateInsets()
+    }
 
     // MARK: UIScrollViewDelegate
 

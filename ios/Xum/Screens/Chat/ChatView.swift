@@ -628,8 +628,10 @@ struct ChatView: View {
         func flush() {
             var group: [ToolCall] = []
             func pushGroup() {
-                if !group.isEmpty {
-                    out.append(BodyElement(id: "grp-" + group.map(\.id).joined(separator: "-"), kind: .tools(group)))
+                if let first = group.first {
+                    // Named by its first call only: a new call must not make it a new card,
+                    // which dropped the reader's toggle and restarted every spinner in it.
+                    out.append(BodyElement(id: "grp-" + first.id, kind: .tools(group)))
                     group = []
                 }
             }
