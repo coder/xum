@@ -649,6 +649,49 @@ class TruncateRecoveryError extends Error {}
 /** Size of each chunk when scanning the file in reverse (256KB covers typical post-compaction content). */
 const REVERSE_READ_CHUNK_SIZE = 256 * 1024;
 
+/** One line of a history file: its bytes without the newline, and where they start. */
+interface HistoryFileLine {
+  offset: number;
+  bytes: Buffer;
+}
+
+/**
+ * The lines of the first `size` bytes of an open history file, newest first, in one batch per
+ * chunk read (the file's first line comes last, alone). Lines split on raw 0x0A bytes, which never
+ * occur inside a multi-byte UTF-8 sequence, so a chunk boundary that splits a character corrupts
+ * neither a line nor its offset. Empty lines are yielded too; every reader skips them as no row.
+ */
+async function* historyLinesBackward(
+  handle: fs.FileHandle,
+  size: number
+): AsyncGenerator<HistoryFileLine[]> {
+  let readEnd = size;
+  // The start of a line whose rest a later chunk held. It holds no newline.
+  let carryover = Buffer.alloc(0);
+  while (readEnd > 0) {
+    const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
+    const chunk = Buffer.alloc(readEnd - readStart);
+    await handle.read(chunk, 0, chunk.length, readStart);
+    // Contiguous file bytes [readStart, readStart + buffer.length).
+    const buffer = Buffer.concat([chunk, carryover]);
+    const newlines: number[] = [];
+    for (let at = buffer.indexOf(0x0a); at !== -1; at = buffer.indexOf(0x0a, at + 1)) {
+      newlines.push(at);
+    }
+    const lines: HistoryFileLine[] = [];
+    let end = buffer.length;
+    for (const newline of newlines.reverse()) {
+      lines.push({ offset: readStart + newline + 1, bytes: buffer.subarray(newline + 1, end) });
+      end = newline;
+    }
+    // A copy, so the carried bytes do not keep the whole chunk alive.
+    carryover = Buffer.from(buffer.subarray(0, end));
+    readEnd = readStart;
+    if (lines.length > 0) yield lines;
+  }
+  if (carryover.length > 0) yield [{ offset: 0, bytes: carryover }];
+}
+
 /** String-search needles for context boundary lines. */
 const BOUNDARY_NEEDLES = [
   // Shared with the provider scanner so rotation and provider reads recognize the same rows.
@@ -1976,85 +2019,20 @@ export class HistoryService {
     } catch {
       return null;
     }
-    if (fileSize === 0) return null;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let readEnd = fileSize;
-      // Raw bytes of the incomplete first line from the previous (rightward) chunk.
-      // Kept as Buffer (not string) so multi-byte chars split at chunk boundaries
-      // don't corrupt byte offsets via UTF-8 replacement characters.
-      let carryoverBytes = Buffer.alloc(0);
       let skipped = 0;
-
-      while (readEnd > 0) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        // Combine with carryover (the start of a line whose tail was in the previous chunk).
-        // The combined buffer represents contiguous file bytes [readStart, readStart + buffer.length).
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        // Find \n byte positions in the raw buffer for accurate byte offsets.
-        // 0x0A never appears inside multi-byte UTF-8 sequences, so this is byte-safe
-        // even when a chunk boundary splits a multibyte character.
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          // No newlines — entire buffer is one partial line, carry it all forward
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        // Bytes before the first \n are an incomplete line — carry forward
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Scan complete lines in reverse. Each line occupies
-        // [newlinePositions[nl] + 1, nextNewline) in the buffer.
-        for (let nl = newlinePositions.length - 1; nl >= 0; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue; // empty line
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8");
-          if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-            // The provider read's row rule: rotation seals only behind a boundary it can see.
-            const msg = parseHistoryRow(line);
-            if (msg && isDurableContextBoundaryMarker(msg)) {
-              if (skipped < skip) {
-                skipped++;
-              } else {
-                return readStart + lineStart;
-              }
-            }
-          }
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line (accumulated in carryover)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8");
-        if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-          const msg = parseHistoryRow(line);
-          if (msg && isDurableContextBoundaryMarker(msg)) {
-            // Not enough boundaries in the file to satisfy skip
-            return skipped < skip ? null : 0;
-          }
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        for (const line of lines) {
+          const text = line.bytes.toString("utf-8");
+          if (!BOUNDARY_NEEDLES.some((needle) => text.includes(needle))) continue;
+          // The provider read's row rule: rotation seals only behind a boundary it can see.
+          const msg = parseHistoryRow(text);
+          if (!msg || !isDurableContextBoundaryMarker(msg)) continue;
+          if (skipped >= skip) return line.offset;
+          skipped++;
         }
       }
-
       return null;
     } finally {
       await fh.close();
@@ -2089,8 +2067,8 @@ export class HistoryService {
    * Read the last N messages from a history file by scanning it in reverse.
    * Much cheaper than a full read when only the tail is needed.
    *
-   * Uses raw byte scanning for \n positions (same approach as findLastBoundaryByteOffset)
-   * so that chunk boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
+   * Reads the lines of historyLinesBackward, as findLastBoundaryByteOffset does, so chunk
+   * boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
    */
   private async readLastMessagesFromFile(filePath: string, n: number): Promise<MuxMessage[]> {
     let fileSize: number;
@@ -2100,59 +2078,19 @@ export class HistoryService {
     } catch {
       return [];
     }
-    if (fileSize === 0) return [];
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
       const collected: MuxMessage[] = [];
-      let readEnd = fileSize;
-      let carryoverBytes = Buffer.alloc(0);
-
-      while (readEnd > 0 && collected.length < n) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Parse complete lines in reverse, stopping once we have enough
-        for (let nl = newlinePositions.length - 1; nl >= 0 && collected.length < n; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          const message = parseHistoryRow(buffer.subarray(lineStart, lineEnd).toString("utf-8"));
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        for (const line of lines) {
+          // Stop reading once there are enough.
+          if (collected.length >= n) return collected.reverse();
+          const message = parseHistoryRow(line.bytes.toString("utf-8"));
           if (message) collected.push(message);
         }
-
-        readEnd = readStart;
       }
-
-      // Check the very first line if we still need more
-      if (collected.length < n) {
-        const message = parseHistoryRow(carryoverBytes.toString("utf-8"));
-        if (message) collected.push(message);
-      }
-
       // Reverse to restore chronological order
-      collected.reverse();
-      return collected;
+      return collected.reverse();
     } finally {
       await fh.close();
     }
@@ -2200,7 +2138,7 @@ export class HistoryService {
 
   /**
    * Read a history file from start to end in chunks, calling visitor with each
-   * batch of parsed messages and the original trimmed lines. Uses raw byte scanning for \n to handle
+   * batch of parsed messages and the raw bytes of its lines. Uses raw byte scanning for \n to handle
    * multi-byte UTF-8 safely at chunk boundaries.
    *
    * Returns false when the visitor stopped iteration early, true otherwise —
@@ -2208,11 +2146,7 @@ export class HistoryService {
    */
   private async iterateForward(
     filePath: string,
-    visitor: (
-      messages: MuxMessage[],
-      rawLines: readonly string[],
-      rawBytes: Buffer
-    ) => boolean | void | Promise<boolean | void>
+    visitor: (messages: MuxMessage[], rawBytes: Buffer) => boolean | void | Promise<boolean | void>
   ): Promise<boolean> {
     let fileSize: number;
     try {
@@ -2224,8 +2158,6 @@ export class HistoryService {
       }
       throw error;
     }
-    if (fileSize === 0) return true;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
       let readPos = 0;
@@ -2242,18 +2174,11 @@ export class HistoryService {
         const rawChunk = allocation.subarray(0, bytesRead);
         readPos += bytesRead;
 
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([carryoverBytes, rawChunk]) : rawChunk;
+        const buffer = Buffer.concat([carryoverBytes, rawChunk]);
 
         // Find the last \n to split complete lines from the trailing incomplete line.
         // 0x0A is byte-safe (never inside multi-byte UTF-8 sequences).
-        let lastNewline = -1;
-        for (let b = buffer.length - 1; b >= 0; b--) {
-          if (buffer[b] === 0x0a) {
-            lastNewline = b;
-            break;
-          }
-        }
+        const lastNewline = buffer.lastIndexOf(0x0a);
 
         if (lastNewline === -1) {
           // No newline in entire buffer — carry everything forward
@@ -2265,31 +2190,23 @@ export class HistoryService {
         const completeText = buffer.subarray(0, lastNewline).toString("utf-8");
         carryoverBytes = Buffer.from(buffer.subarray(lastNewline + 1));
 
-        const rawLines = completeText
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean);
         // Lines that are no row are skipped (self-healing).
-        const messages = rawLines
+        const messages = completeText
+          .split("\n")
           .map(parseHistoryRow)
           .filter((message): message is MuxMessage => message !== null);
 
         if (messages.length > 0) {
-          const shouldContinue = await visitor(
-            messages,
-            rawLines,
-            buffer.subarray(0, lastNewline + 1)
-          );
+          const shouldContinue = await visitor(messages, buffer.subarray(0, lastNewline + 1));
           if (shouldContinue === false) return false;
         }
       }
 
       // Handle remaining carryover (last line without trailing newline). A line that is no row
       // is skipped, but a visitor's I/O failure is never swallowed.
-      const line = carryoverBytes.toString("utf-8").trim();
-      const msg = parseHistoryRow(line);
+      const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
       if (msg) {
-        const shouldContinue = await visitor([msg], [line], carryoverBytes);
+        const shouldContinue = await visitor([msg], carryoverBytes);
         if (shouldContinue === false) return false;
       }
       return true;
@@ -2300,8 +2217,8 @@ export class HistoryService {
 
   /**
    * Read a history file from end to start in chunks, calling visitor with each
-   * batch of parsed messages (newest first within each chunk). Uses the same
-   * raw-byte \n scanning as findLastBoundaryByteOffset.
+   * batch of parsed messages (newest first within each chunk), from the lines of
+   * historyLinesBackward.
    *
    * Returns false when the visitor stopped iteration early, true otherwise.
    */
@@ -2319,61 +2236,18 @@ export class HistoryService {
       }
       throw error;
     }
-    if (fileSize === 0) return true;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let readEnd = fileSize;
-      let carryoverBytes = Buffer.alloc(0);
-
-      while (readEnd > 0) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Parse complete lines in reverse (newest → oldest for backward iteration)
-        const messages: MuxMessage[] = [];
-        for (let nl = newlinePositions.length - 1; nl >= 0; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          const message = parseHistoryRow(buffer.subarray(lineStart, lineEnd).toString("utf-8"));
-          if (message) messages.push(message);
-        }
-
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        // Newest first; a line that is no row is skipped, and a visitor's failure is not
+        // swallowed.
+        const messages = lines
+          .map((line) => parseHistoryRow(line.bytes.toString("utf-8")))
+          .filter((message): message is MuxMessage => message !== null);
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages);
           if (shouldContinue === false) return false;
         }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line (accumulated in carryover). As in iterateForward, a line that
-      // is no row is skipped and a visitor's failure is not swallowed.
-      const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
-      if (msg) {
-        const shouldContinue = await visitor([msg]);
-        if (shouldContinue === false) return false;
       }
       return true;
     } finally {
@@ -3275,7 +3149,7 @@ export class HistoryService {
     });
     const verifiedCopies = new Set<string>();
     if (candidates.size > 0) {
-      await this.iterateForward(archivePath, (_messages, _rawLines, rawBytes) => {
+      await this.iterateForward(archivePath, (_messages, rawBytes) => {
         for (const line of splitHistoryLines(rawBytes)) {
           const key = fingerprint(line);
           if (candidates.delete(key)) verifiedCopies.add(key);

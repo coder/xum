@@ -1012,13 +1012,18 @@ async function observeReads(
   root: Root,
   service: HistoryService,
   label: string,
-  plan: { window: number; last: number },
+  plan: FilePlan & { ops?: readonly unknown[] },
   observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
+  // No read owes more rows than the files have lines plus the appends; a read that goes on past
+  // that (a loop that never ends) is stopped there, so its trace stays small and still differs.
+  const bound =
+    (plan.archive?.length ?? 0) + (plan.chat?.length ?? 0) + (plan.ops?.length ?? 0) + 1;
   const collect = (direction: "forward" | "backward") => async () => {
     const seen: unknown[] = [];
     const result = await service.iterateFullHistory(WS, direction, (chunk) => {
       seen.push(...chunk);
+      return seen.length <= bound;
     });
     return result.success ? { success: true as const, data: seen } : result;
   };
