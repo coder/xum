@@ -52,16 +52,15 @@ struct ChatActivityTests {
     }
 
     @Test func allDocksShowWhenThereIsRoom() {
-        let r = ChatDock.visible([.notSent, .todo, .connection], short: false)
-        #expect(r.shown == [.connection, .todo, .notSent])
+        let r = ChatDock.visible([.notSent, .queued, .connection], short: false)
+        #expect(r.shown == [.connection, .queued, .notSent])
         #expect(r.hidden == 0)
     }
 
     @Test func shortWindowKeepsTheMostImportantDock() {
-        #expect(ChatDock.visible([.todo, .queued, .notSent], short: true) == ([.notSent], 2))
-        #expect(ChatDock.visible([.todo, .queued], short: true) == ([.queued], 1))
-        #expect(ChatDock.visible([.todo, .connection], short: true) == ([.connection], 1))
-        #expect(ChatDock.visible([.todo], short: true) == ([.todo], 0))
+        #expect(ChatDock.visible([.connection, .queued, .notSent], short: true) == ([.connection], 2))
+        #expect(ChatDock.visible([.queued, .notSent], short: true) == ([.notSent], 1))
+        #expect(ChatDock.visible([.queued], short: true) == ([.queued], 0))
     }
 
     @Test func reconnectBackoff() {

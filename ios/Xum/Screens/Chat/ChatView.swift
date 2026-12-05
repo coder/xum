@@ -39,6 +39,10 @@ struct ChatView: View {
     @State private var bottomSafeArea: CGFloat = 0
     @State private var showInfo = false
     @State private var info: WorkspaceInfoStore?
+    /// The activity line's background bashes and Chat Instructions.
+    @State private var lineStore: ActivityLineStore?
+    /// The activity chip whose panel is open (one at a time).
+    @State private var openActivity: ActivityChipKind?
     /// The plan file's text for the latest plan (keyed by its tool call ID).
     @State private var planFile: (toolId: String, content: String)?
     /// A response fork is in flight: a second tap would make a second workspace.
@@ -85,7 +89,7 @@ struct ChatView: View {
                     .ignoresSafeArea(.keyboard)
                     .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { homeIndicatorInset = $0 }
             }
-            if sizeClass == .regular, showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
+            if sizeClass == .regular, openActivity != nil || showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
@@ -103,6 +107,8 @@ struct ChatView: View {
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
+        // The side column shows one panel: a tapped tool row takes it from the activity panel.
+        .onChange(of: selectedToolId) { if selectedToolId != nil, sizeClass == .regular { openActivity = nil } }
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
@@ -141,6 +147,17 @@ struct ChatView: View {
                     .presentationBackground(XumColor.surfacePrimary)
             }
         }
+        .sheet(isPresented: Binding(get: { sizeClass != .regular && openActivity != nil }, set: { if !$0 { openActivity = nil } })) {
+            if let store, let lineStore {
+                ObservationScope {
+                    ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
+                }
+                .presentationDetents([.medium, .large])
+                .presentationBackground(XumColor.surfacePrimary)
+            }
+        }
+        .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
+        .task(id: lineStore == nil) { await lineStore?.followBashes() }
         .task(id: pendingQuestion?.toolCallId) {
             if sizeClass == .regular, pendingQuestion != nil { withAnimation { model.splitColumns = .detailOnly } }
         }
@@ -152,7 +169,11 @@ struct ChatView: View {
         Group {
             // A pending question takes the panel (read the plan while answering); a tapped tool
             // row replaces it until the panel is closed.
-            if showInfo, let info {
+            if openActivity != nil, let store, let lineStore {
+                ObservationScope {
+                    ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
+                }
+            } else if showInfo, let info {
                 WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo)
             } else if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
@@ -252,6 +273,7 @@ struct ChatView: View {
         takeUnsentFirstMessage()
         info = model.servers.currentClient.map { WorkspaceInfoStore(workspaceId: workspaceId, client: $0) }
         info?.projectPath = workspace?.projectPath
+        lineStore = model.servers.currentClient.map { ActivityLineStore(workspaceId: workspaceId, client: $0) }
         seedSettings()
     }
 
@@ -713,7 +735,6 @@ struct ChatView: View {
     private func presentDocks(_ store: ChatStore) -> Set<ChatDock> {
         var docks: Set<ChatDock> = []
         if store.reconnectAttempt > 0 { docks.insert(.connection) }
-        if store.todos.contains(where: { $0.status != "completed" }) { docks.insert(.todo) }
         if store.queued != nil { docks.insert(.queued) }
         if store.notSent != nil || !store.visibleHeldInputs.isEmpty { docks.insert(.notSent) }
         return docks
@@ -723,6 +744,10 @@ struct ChatView: View {
         let short = keyboardUp || transcriptHeight < ChatDock.shortTranscript
         let docks = ChatDock.visible(presentDocks(store), short: short)
         VStack(spacing: 10) {
+            // Shown with the transcript, not before: chips mounting after it would move it.
+            if store.hasLoaded {
+                ObservationScope { ActivityLine(state: activityState(store), open: activityBinding) }
+            }
             ForEach(docks.shown, id: \.self) { dock in
                 dockView(dock, store: store, hidden: dock == docks.shown.last ? docks.hidden : 0)
                     .transition(.opacity)
@@ -772,7 +797,7 @@ struct ChatView: View {
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
                     focusRequest: composerFocus,
-                    covered: sizeClass != .regular && (showInfo || selectedTool != nil),
+                    covered: sizeClass != .regular && (showInfo || selectedTool != nil || openActivity != nil),
                     onContext: { openInfo() }
                 )
             }
@@ -784,6 +809,26 @@ struct ChatView: View {
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
 
+    private func activityState(_ store: ChatStore) -> ActivityLineState {
+        ActivityLineState(todos: store.lineTodos,
+                          tray: SubAgentTray(workspaces: model.list?.workspaces ?? [], parentId: workspaceId, activity: model.list?.activity ?? [:]),
+                          bashes: lineStore?.visibleProcesses ?? [],
+                          instructions: lineStore?.instructions)
+    }
+
+    /// On regular width the panel takes the side column, in place of the info or tool panel.
+    private var activityBinding: Binding<ActivityChipKind?> {
+        Binding(get: { openActivity }, set: { kind in
+            if kind != nil, sizeClass == .regular {
+                showInfo = false
+                selectedToolId = nil
+                // List, chat and panel do not fit side by side, as for the info and tool panels.
+                model.splitColumns = .detailOnly
+            }
+            withAnimation { openActivity = kind }
+        })
+    }
+
     private var composerBottomPadding: CGFloat {
         ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset)
     }
@@ -793,11 +838,6 @@ struct ChatView: View {
         case .connection:
             ConnectionDock(serverName: serverName, attempt: store.reconnectAttempt, nextAttemptAt: store.nextAttemptAt, hidden: hidden) {
                 store.retryConnectionNow()
-            }
-        case .todo:
-            HStack(spacing: 8) {
-                TodoPill(todos: store.todos, isStreaming: store.isStreaming)
-                if hidden > 0 { HiddenDocksBadge(count: hidden) }
             }
         case .queued:
             if let q = store.queued {
@@ -832,6 +872,7 @@ struct ChatView: View {
     private func openInfo() {
         withAnimation {
             if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
+            openActivity = nil
             showInfo = true
         }
     }
@@ -997,6 +1038,7 @@ struct ChatView: View {
                         WorkspaceActionItems(workspace: workspace, surface: .chat)
                         Divider()
                     }
+                    Button("Chat Instructions") { activityBinding.wrappedValue = .instructions }
                     Button("Refresh") {
                         store?.stop()
                         store?.start()

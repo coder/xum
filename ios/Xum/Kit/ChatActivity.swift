@@ -100,7 +100,7 @@ struct ChatActivity: Equatable {
 
 /// The rounded rows above the composer, in display order (docs/02 §4.2).
 enum ChatDock: Int, CaseIterable, Hashable, Sendable {
-    case connection, todo, queued, notSent
+    case connection, queued, notSent
 
     /// Which one stays when only one fits.
     private var priority: Int {
@@ -108,7 +108,6 @@ enum ChatDock: Int, CaseIterable, Hashable, Sendable {
         case .connection: 0
         case .notSent: 1
         case .queued: 2
-        case .todo: 3
         }
     }
 
