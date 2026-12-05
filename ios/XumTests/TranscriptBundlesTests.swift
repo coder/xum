@@ -23,6 +23,14 @@ struct TranscriptBundlesTests {
         return m
     }
 
+    /// GLM pads its reasoning with newlines and sends a lone one after each tool call: the
+    /// Thinking block must show the thoughts without that padding as blank space around them.
+    @Test func thinkingDropsTheModelsBlankPadding() {
+        #expect(ThinkingBlock.tidy("\n") == "")
+        #expect(ThinkingBlock.tidy(" \n\nDeployed 155fc920fc5, healthz 200.\n\n\n") == "Deployed 155fc920fc5, healthz 200.")
+        #expect(ThinkingBlock.tidy("Plan.\n\n \n\n\nAct.\nCheck.") == "Plan.\n\nAct.\nCheck.")
+    }
+
     @Test func unknownDensityIsNormal() {
         #expect(TranscriptDensity(preference: nil) == .normal)
         #expect(TranscriptDensity(preference: "dense") == .normal)

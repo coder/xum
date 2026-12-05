@@ -681,11 +681,14 @@ struct ChatView: View {
         for part in m.parts {
             switch part {
             case .text(_, let t):
+                // Whitespace-only text between reasoning and a tool call is hidden, as on the web.
+                guard !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                 if !run.isEmpty { flush() }
-                if !t.isEmpty { out.append(BodyElement(id: part.id, kind: .text(t))) }
-            case .reasoning(_, let t):
+                out.append(BodyElement(id: part.id, kind: .text(t)))
+            case .reasoning(_, let raw):
                 // All of a turn's reasoning shows as one Thinking block where it first began, so
                 // tool calls separated only by more thinking stay in one group (as designed).
+                let t = ThinkingBlock.tidy(raw)
                 guard !t.isEmpty else { continue }
                 if let i = thinkingIndex, case .reasoning(let prev, _) = out[i].kind {
                     out[i] = BodyElement(id: out[i].id, kind: .reasoning(prev + "\n\n" + t, live: false))

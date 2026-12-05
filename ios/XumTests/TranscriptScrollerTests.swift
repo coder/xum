@@ -302,6 +302,98 @@ struct TranscriptScrollerTests {
     }
 }
 
+/// The reader's expand and collapse, and how long the end's slack lasts.
+@MainActor
+struct TranscriptToggleTests {
+    private func make(_ heights: [CGFloat]) -> (TranscriptScroller, FakeViewport) {
+        let viewport = FakeViewport(heights)
+        let scroller = TranscriptScroller()
+        scroller.viewport = viewport
+        scroller.settle()
+        return (scroller, viewport)
+    }
+
+    /// Following the end through an expand moved the tapped header up by the row's growth.
+    @Test func expandingARowAboveTheEndKeepsItsHeaderUnderTheFinger() {
+        let (scroller, viewport) = make([900, 60, 200, 100])
+        let header = viewport.screenY("r2")
+        scroller.userToggled("r2", revealEnd: false)
+        viewport.resize("r2", to: 260)
+        scroller.layoutDidChange()
+        #expect(viewport.screenY("r2") == header)
+        #expect(viewport.animatedTo == nil)
+    }
+
+    @Test func collapsingNearTheEndStaysWhereTheEndLeavesIt() {
+        let (scroller, viewport) = make([900, 60, 400, 100])
+        scroller.userToggled("r2", revealEnd: false)
+        viewport.resize("r2", to: 60)
+        scroller.layoutDidChange()
+        #expect(viewport.offset == viewport.geometry.maxOffset)
+        let settled = viewport.screenY("r2")
+        // New output below does not pull the collapsed row back up to where it was.
+        viewport.rows.append((id: "more", height: 300))
+        scroller.layoutDidChange()
+        #expect(viewport.screenY("r2") == settled)
+    }
+
+    /// An expand that runs past the composer scrolls the opened content into view.
+    @Test func anExpandPastTheVisibleAreaRevealsTheRow() throws {
+        let (scroller, viewport) = make([900, 60, 100])
+        scroller.userToggled("r2", revealEnd: true)
+        viewport.resize("r2", to: 300)
+        scroller.layoutDidChange()
+        let target = try #require(viewport.animatedTo)
+        #expect(target == viewport.geometry.maxOffset)
+        #expect(scroller.mode == .following)
+    }
+
+    /// A row that opens taller than the screen shows its top, not its end.
+    @Test func aTallExpandRevealsItsTop() throws {
+        let (scroller, viewport) = make([900, 60, 100, 40])
+        scroller.userToggled("r2", revealEnd: true)
+        viewport.resize("r2", to: 2_000)
+        scroller.layoutDidChange()
+        let target = try #require(viewport.animatedTo)
+        #expect(target == viewport.frame(ofItem: "r2")!.minY - viewport.insetTop)
+        #expect(scroller.mode == .reading(anchorID: "r2", distanceFromTop: 0))
+    }
+
+    /// The slack under a streaming row that shrank does not outlive the regrowth it waits for:
+    /// left in place it showed as a gap under "Thinking…" until output arrived.
+    @Test func expiredSlackGlidesTheEndBackDown() {
+        let (scroller, viewport) = make([200, 900, 300])
+        viewport.live = ["r2"]
+        scroller.liveRows = ["r2"]
+        scroller.layoutDidChange()
+        scroller.layoutDidChange()
+        viewport.resize("r2", to: 250)
+        scroller.layoutDidChange()
+        #expect(scroller.endSlack == 50)
+
+        scroller.slackExpired()
+        #expect(scroller.endSlack == 0)
+        #expect(viewport.animatedTo == viewport.geometry.maxOffset)
+        #expect(scroller.mode == .following)
+    }
+
+    @Test func slackExpiringWhileReadingMovesNothing() {
+        let (scroller, viewport) = make([200, 900, 300])
+        viewport.live = ["r2"]
+        scroller.liveRows = ["r2"]
+        scroller.layoutDidChange()
+        scroller.layoutDidChange()
+        viewport.resize("r2", to: 250)
+        scroller.layoutDidChange()
+        viewport.offset -= 300
+        scroller.userDidScroll(from: viewport.offset + 300, isDragging: true)
+        let offset = viewport.offset
+        scroller.slackExpired()
+        #expect(viewport.offset == offset)
+        #expect(viewport.animatedTo == nil)
+    }
+}
+
 struct DragKeyboardDismissTests {
     /// Only a finger moving down (toward older messages) past the slack collapses the keyboard.
     @Test(arguments: [(CGFloat(0), false), (-40, false), (DragKeyboardDismiss.threshold, false), (DragKeyboardDismiss.threshold + 1, true), (200, true)])

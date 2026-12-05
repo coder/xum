@@ -72,6 +72,7 @@ private struct RowLabel: View {
 struct MachineRowView: View {
     let row: MachineRow
     @State private var expanded = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var icon: String {
         switch row.kind {
@@ -87,6 +88,7 @@ struct MachineRowView: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
             Button {
+                layoutIntent?(revealEnd: !expanded)
                 expanded.toggle()
             } label: {
                 HStack(spacing: 6) {
@@ -128,10 +130,12 @@ struct SubagentReportCard: View {
     let report: SubagentReport
     @State private var expanded = false
     @State private var structuredExpanded = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
+                layoutIntent?(revealEnd: !expanded)
                 expanded.toggle()
             } label: {
                 HStack(alignment: .top, spacing: 10) {
@@ -158,6 +162,7 @@ struct SubagentReportCard: View {
                 if let structured = report.structuredOutput {
                     Divider()
                     Button {
+                        layoutIntent?(revealEnd: !structuredExpanded)
                         structuredExpanded.toggle()
                     } label: {
                         HStack(spacing: 6) {
@@ -236,6 +241,7 @@ private struct TightLabel: LabelStyle {
 struct SubagentFailureCard: View {
     let failure: SubagentFailure
     @State private var details = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -250,6 +256,7 @@ struct SubagentFailureCard: View {
                 }
                 Text(failure.body).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).textSelection(.enabled)
                 Button {
+                    layoutIntent?(revealEnd: !details)
                     details.toggle()
                 } label: {
                     HStack(spacing: 4) {
@@ -324,10 +331,12 @@ struct GoalCardView: View {
 struct PeerMessageCard: View {
     let peer: PeerMessage
     @State private var expanded = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
+                layoutIntent?(revealEnd: !expanded)
                 expanded.toggle()
             } label: {
                 HStack(spacing: 6) {
