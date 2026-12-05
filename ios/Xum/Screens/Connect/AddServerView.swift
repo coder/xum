@@ -62,6 +62,14 @@ struct AddServerView: View {
             if let error {
                 Section { Text(error).foregroundStyle(XumColor.destructive) }
             }
+            // Welcome has its own button; here the demo is offered beside the first empty field.
+            if stack != .welcome, checker.text.isEmpty, !model.servers.servers.contains(where: \.isDemo) {
+                Section {
+                    Button("Try the demo") { model.enterDemo() }
+                } footer: {
+                    Text("Sample projects and chats that come with the app. No server needed.")
+                }
+            }
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Add Server")

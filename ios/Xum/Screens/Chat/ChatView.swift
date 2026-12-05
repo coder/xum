@@ -1055,11 +1055,14 @@ struct ChatView: View {
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .principal) {
             VStack(spacing: 1) {
-                Text(workspace?.displayName ?? workspaceId)
-                    .textStyle(.rowTitle, size: 15)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(workspace?.displayName ?? workspaceId)
+                        .textStyle(.rowTitle, size: 15)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .lineLimit(1)
+                    if model.inDemo { DemoChip() }
+                }
                 subtitle
             }
         }
@@ -1123,7 +1126,8 @@ struct ChatView: View {
             HStack(spacing: 0) {
                 Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
                 Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
-                Text(" · \(serverName)").foregroundStyle(base)
+                // The demo's name is the chip beside the title.
+                if !model.inDemo { Text(" · \(serverName)").foregroundStyle(base) }
             }
             .textStyle(.code, size: 11)
             .lineLimit(1)

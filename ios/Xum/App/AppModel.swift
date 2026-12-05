@@ -568,7 +568,6 @@ final class AppModel {
     /// Leaves the demo: its record is forgotten and what the session changed is dropped.
     func exitDemo() {
         for id in servers.servers.filter(\.isDemo).map(\.id) { removeServer(id) }
-        servers.endDemoSession()
     }
 
     /// Closes the add and sign-in flows once a server is ready.
@@ -643,8 +642,10 @@ final class AppModel {
 
     func removeServer(_ id: String) {
         let wasCurrent = id == servers.currentID
+        let wasDemo = servers.server(id)?.isDemo == true
         servers.remove(id)
         if wasCurrent { connectCurrent() }
+        if wasDemo { servers.endDemoSession() }
         for path in [\AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
             self[keyPath: path].removeAll { $0.serverID == id }
         }
