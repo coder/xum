@@ -129,6 +129,45 @@ final class AppModel {
         return loadedConfig
     }
     private var hiddenModels: [String] { serverConfig.map(ModelSettings.hiddenModels) ?? [] }
+    /// The web sidebar's list preferences from the current server's config.
+    var listPreferences: ListPreferences { ListPreferences(config: serverConfig) }
+
+    /// Keeps the list on `listPreferences`, whichever copy of the config changed: the connect
+    /// load, a Settings edit or a change made elsewhere (`followConfig`).
+    private func trackListPreferences() {
+        let prefs = withObservationTracking { listPreferences } onChange: { [weak self] in
+            Task { @MainActor in self?.trackListPreferences() }
+        }
+        list?.preferences = prefs
+    }
+
+    @ObservationIgnored private var configTask: Task<Void, Never>?
+
+    /// AppConfigStore: each `config.onConfigChanged` re-reads the config, so a preference changed
+    /// on the web or another device shows here without reopening Settings. A (re)opened stream
+    /// re-reads it too, for changes made while it was down.
+    private func followConfig(_ c: APIClient, serverID: String?) {
+        configTask?.cancel()
+        let retry = configRetryDelay
+        configTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    for try await _ in c.subscribe("config/onConfigChanged", nil, opened: { await self?.reloadConfig(c, serverID: serverID) }) {
+                        await self?.reloadConfig(c, serverID: serverID)
+                    }
+                } catch {}
+                try? await Task.sleep(for: retry)
+            }
+        }
+    }
+
+    @ObservationIgnored var configRetryDelay: Duration = .seconds(3)
+
+    func reloadConfig(_ c: APIClient, serverID: String?) async {
+        guard let config = try? await c.call("config/getConfig"), servers.currentID == serverID else { return }
+        loadedConfig = config
+        serverSettings.applyRemote(config, serverID: serverID)
+    }
     /// The composer's picker, as the web's: hidden models only behind "Show all models".
     var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
     var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
@@ -363,6 +402,7 @@ final class AppModel {
         UATLaunch.apply(to: servers)
         #endif
         connectCurrent()
+        trackListPreferences()
         servers.providerOptions = { [weak self] id in
             guard let self, id == servers.currentID, let prefs = serverConfig?["userPreferences"] else { return nil }
             return ModelSettings.sendProviderOptions(prefs)
@@ -403,6 +443,7 @@ final class AppModel {
 
     func connectCurrent() {
         list?.stop()
+        configTask?.cancel()
         chatStores.forEach { close($0.value, of: $0.key) }
         chatStores = [:]
         chatOrder = []
@@ -426,6 +467,8 @@ final class AppModel {
         loadedConfig = nil
         modelsLoaded = false
         startLoadingModels()
+        followConfig(c, serverID: serverId)
+        l.preferences = listPreferences
     }
 
     func switchServer(_ id: String) {
