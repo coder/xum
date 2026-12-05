@@ -166,7 +166,7 @@ final class ServerStore {
     /// Tests route the store's API clients through `transport` too.
     private let clientTransport: HTTPTransport?
     /// Answers every request for the demo record in process; no other server reaches it.
-    let demo: DemoServer
+    @ObservationIgnored private(set) var demo: DemoServer
     private let now: () -> Date
 
     enum SaveError: Error, Equatable, LocalizedError {
@@ -394,6 +394,14 @@ final class ServerStore {
         activeURL[id] = nil
         if currentID == id { currentID = servers.first?.id }
         persist()
+    }
+
+    /// Leaving the demo drops what its session changed: the next one gets a new server, and the
+    /// old one ends its turns and streams.
+    func endDemoSession() {
+        let ended = demo
+        demo = DemoServer(pace: ended.pace)
+        Task { await ended.reset() }
     }
 
     /// Removes the server at once; a GitHub session is revoked on the server in the background,

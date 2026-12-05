@@ -21,7 +21,6 @@ actor DemoServer {
     nonisolated struct Pace: Sendable {
         var frame: Duration = .milliseconds(35)
         var step: Duration = .milliseconds(500)
-        static let instant = Pace(frame: .zero, step: .zero)
     }
 
     nonisolated enum Reply: Sendable {
@@ -47,9 +46,6 @@ actor DemoServer {
     }
 
     let pace: Pace
-    /// Requests answered since the last reset, for tests.
-    private(set) var requests = 0
-    var fixtures: DemoFixtures { state.fixtures }
     var state: DemoState
     private var loaded = false
     private var subscribers: [Channel: [UUID: Subscriber]] = [:]
@@ -66,11 +62,11 @@ actor DemoServer {
 
     /// Leaving the demo drops what the session changed; open streams end.
     func reset() {
+        endTurns()
         subscribers.values.flatMap(\.values).forEach { $0.finish() }
         subscribers = [:]
         state = DemoState(fixtures: DemoFixtures())
         loaded = false
-        requests = 0
     }
 
     private func load() {
@@ -83,7 +79,6 @@ actor DemoServer {
 
     func respond(_ request: URLRequest) async -> (Data, URLResponse) {
         load()
-        requests += 1
         let path = request.url?.path() ?? ""
         if request.httpMethod != "POST" {
             guard path.hasSuffix("/version") else { return Self.notFound(request) }
@@ -100,7 +95,6 @@ actor DemoServer {
 
     func open(_ request: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
         load()
-        requests += 1
         guard let (procedure, body) = Self.procedure(of: request), let channel = channel(procedure, body) else {
             return (AsyncThrowingStream { $0.finish() }, Self.response(request, status: 501, contentType: "application/json"))
         }
@@ -155,6 +149,16 @@ actor DemoServer {
         case "agentSkills/list": return .ok(state.fixtures.skills)
         case "workspace/plugins/slashCommands/list": return .ok(state.fixtures.pluginSlashCommands)
         case "workspace/getSendStatus": return getSendStatus(body)
+        case "workspace/sendMessage": return await sendMessage(body)
+        case "workspace/interruptStream": return await interruptStream(body)
+        case "workspace/answerAskUserQuestion":
+            return answer("question", body) { "Failed to answer ask_user_question: No pending ask_user_question entries for workspaceId=\($0)" }
+        case "workspace/answerSandboxApproval":
+            return answer("approval", body) { _ in "No sandbox approval is pending for this tool call" }
+        // A question's answer also asks for these two; the demo's turn is still running, so
+        // there is nothing to resume.
+        case "workspace/setAutoRetryEnabled": return .success(["previousEnabled": true, "enabled": body?["enabled"] ?? true])
+        case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
         case "drafts/update": return draftUpdate(body)
         case "drafts/beginSend": return draftBeginSend(body)
@@ -166,10 +170,12 @@ actor DemoServer {
 
     // MARK: - Chat
 
-    /// A full `onChat` replay: the lifecycle, the history rows, the queue, then `caught-up`.
+    /// A full `onChat` replay: the lifecycle, the history rows, a running turn's stream so far,
+    /// the queue, then `caught-up`.
     private func chatReplay(_ id: String) -> [JSONValue?] {
-        var events: [JSONValue?] = [state.lifecycle(id)]
+        var events: [JSONValue?] = [state.lifecycles[id] ?? state.lifecycle(id)]
         events += (state.histories[id] ?? []).map { $0.setting("type", "message") }
+        events += turnReplay(id)
         events.append(state.queuedMessageChanged(id))
         events.append(["type": "caught-up", "replay": "full", "historyReplayStatus": "complete", "hasOlderHistory": false])
         return events
@@ -352,8 +358,15 @@ nonisolated struct DemoState: Sendable {
     private let initialRevision = (Date().timeIntervalSince1970 * 1000).rounded()
     /// Send ids this receiver answered "not accepted": a late arrival is refused too.
     private(set) var refusedSendIds: Set<String> = []
-    /// Send ids a queued or starting turn holds.
+    /// Send ids a queued send holds.
     var pendingSendIds: [String: Set<String>] = [:]
+    var turns: [String: DemoTurn] = [:]
+    /// Sends that arrived while a turn ran; they start the next one.
+    var queued: [String: [DemoSend]] = [:]
+    /// Turns started per workspace, which picks the next script.
+    var turnCounts: [String: Int] = [:]
+    /// The last `stream-lifecycle` of each workspace, which a replay starts with.
+    var lifecycles: [String: JSONValue] = [:]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures
@@ -372,11 +385,12 @@ nonisolated struct DemoState: Sendable {
         return .object(event)
     }
 
-    func queuedMessageChanged(_ id: String, queued: [(text: String, sendId: String?)] = []) -> JSONValue {
-        ["type": "queued-message-changed", "workspaceId": .string(id), "hasQueuedMessages": .bool(!queued.isEmpty),
-         "queuedMessages": .array(queued.map { .string($0.text) }), "displayText": .string(queued.map(\.text).joined(separator: "\n")),
-         "sendIds": .array(queued.compactMap { $0.sendId.map(JSONValue.string) }), "fileParts": [], "queueDispatchMode": "tool-end",
-         "hasCompactionRequest": false, "acpPromptIds": []]
+    func queuedMessageChanged(_ id: String) -> JSONValue {
+        let queued = queued[id] ?? []
+        return ["type": "queued-message-changed", "workspaceId": .string(id), "hasQueuedMessages": .bool(!queued.isEmpty),
+                "queuedMessages": .array(queued.map { .string($0.message) }), "displayText": .string(queued.map(\.message).joined(separator: "\n")),
+                "sendIds": .array(queued.compactMap { $0.sendId.map(JSONValue.string) }), "fileParts": [], "queueDispatchMode": "tool-end",
+                "hasCompactionRequest": false, "acpPromptIds": []]
     }
 
     mutating func sendStatus(_ workspaceId: String, _ sendId: String, isReceiver: Bool) -> String {

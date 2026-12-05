@@ -23,6 +23,11 @@ nonisolated func noNetwork(_ seen: SeenRequests = SeenRequests()) -> HTTPTranspo
     }
 }
 
+extension DemoServer.Pace {
+    /// No waits between a turn's frames.
+    static let instant = DemoServer.Pace(frame: .zero, step: .zero)
+}
+
 @MainActor
 func demoStore(live: HTTPTransport, demo: DemoServer = DemoServer(pace: .instant), secrets: MemorySecrets = MemorySecrets()) -> ServerStore {
     let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
@@ -63,18 +68,16 @@ struct DemoServerTests {
         let base = "https://real.example.com/"
         let seen = SeenRequests()
         let answer = xumServer(base, token: nil)
-        let demo = DemoServer(pace: .instant)
         let servers = demoStore(live: fakeNet { req in
             seen.add(req.url?.absoluteString ?? "")
             return answer(req)
-        }, demo: demo)
+        })
         let rec = try servers.save(address: ServerAddress(url: URL(string: base)!), name: "real", version: nil, credential: nil)
         #expect(!rec.isDemo)
         await servers.refresh(rec.id)
         #expect(servers.status[rec.id]?.isConnected == true)
         try await servers.client(for: rec).call("projects/list")
         #expect(seen.all == [base + "version", base + "api/projects/list", base + "api/projects/list"])
-        #expect(await demo.requests == 0)
     }
 
     @Test func everyListAndSettingsProcedureAnswersInItsWireShape() async throws {

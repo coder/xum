@@ -568,8 +568,7 @@ final class AppModel {
     /// Leaves the demo: its record is forgotten and what the session changed is dropped.
     func exitDemo() {
         for id in servers.servers.filter(\.isDemo).map(\.id) { removeServer(id) }
-        let demo = servers.demo
-        Task { await demo.reset() }
+        servers.endDemoSession()
     }
 
     /// Closes the add and sign-in flows once a server is ready.
