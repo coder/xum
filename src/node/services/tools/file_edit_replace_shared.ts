@@ -65,9 +65,9 @@ export function whitespaceMismatchHint(content: string, needle: string): string 
   return `It matches the text at line ${line} only when whitespace is ignored: the indentation (tabs vs spaces), trailing spaces or line breaks differ. Read the file around line ${line}, copy its exact whitespace, then retry.`;
 }
 
-function oldStringNotFoundNote(content: string, oldString: string): string {
-  const next = whitespaceMismatchHint(content, oldString) ?? NOTE_READ_FILE_FIRST_RETRY;
-  return `${EDIT_FAILED_NOTE_PREFIX} The old_string does not exist in the file. ${next}`;
+/** A refused edit: its error, and the agent note that the file is unchanged and what to do next. */
+function editFailed(error: string, next: string): OperationError {
+  return { success: false, error, note: `${EDIT_FAILED_NOTE_PREFIX} ${next}` };
 }
 
 function escapeRegExp(text: string): string {
@@ -103,11 +103,10 @@ export function handleStringReplace(
 
   const first = pattern.exec(originalContent);
   if (first === null) {
-    return {
-      success: false,
-      error: "old_string not found in file. The text to replace must exist in the file.",
-      note: oldStringNotFoundNote(originalContent, args.old_string),
-    };
+    return editFailed(
+      "old_string not found in file. The text to replace must exist in the file.",
+      `The old_string does not exist in the file. ${whitespaceMismatchHint(originalContent, args.old_string) ?? NOTE_READ_FILE_FIRST_RETRY}`
+    );
   }
   // The copies replace_count counts, left to right without overlap.
   const copies = originalContent.split(pattern).length - 1;
@@ -116,19 +115,17 @@ export function handleStringReplace(
   // `aaa`) is a second place too, so the search for one starts a character after the first.
   pattern.lastIndex = first.index + 1;
   if (replaceCount === 1 && pattern.exec(originalContent) !== null) {
-    return {
-      success: false,
-      error: `old_string matches more than one place in the file (${copies} without counting overlaps). Either expand the context to make it unique or set replace_count to -1 to replace every copy.`,
-      note: `${EDIT_FAILED_NOTE_PREFIX} The old_string matched more than one location. Add more surrounding context to make it unique, or set replace_count=-1 to replace all occurrences.`,
-    };
+    return editFailed(
+      `old_string matches more than one place in the file (${copies} without counting overlaps). Either expand the context to make it unique or set replace_count to -1 to replace every copy.`,
+      "The old_string matched more than one location. Add more surrounding context to make it unique, or set replace_count=-1 to replace all occurrences."
+    );
   }
 
   if (replaceCount > copies) {
-    return {
-      success: false,
-      error: `replace_count is ${replaceCount} but old_string only appears ${copies} time(s) in the file.`,
-      note: `${EDIT_FAILED_NOTE_PREFIX} The replace_count=${replaceCount} is too high. Retry with replace_count=${copies} or -1.`,
-    };
+    return editFailed(
+      `replace_count is ${replaceCount} but old_string only appears ${copies} time(s) in the file.`,
+      `The replace_count=${replaceCount} is too high. Retry with replace_count=${copies} or -1.`
+    );
   }
 
   // The replacement goes in as a literal (no `$&`), and the copies are found in the original text,

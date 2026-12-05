@@ -22,7 +22,8 @@ type FileEditOperationResult<TMetadata> =
   | {
       success: true;
       newContent: string;
-      metadata: TMetadata;
+      /** What the tool's result adds; an operation without any omits it. */
+      metadata?: TMetadata;
     }
   | {
       success: false;
@@ -207,17 +208,14 @@ export async function executeFileEditOperation<TMetadata>({
 
       const read = await readEditableFile(config.runtime, resolvedPath, abortSignal);
       if (!read.success) {
-        return { success: false, error: read.error };
+        return read;
       }
       const originalContent = read.text;
 
       const operationResult = await operation(originalContent);
+      // The refusal as the operation built it, agent-only note included.
       if (!operationResult.success) {
-        return {
-          success: false,
-          error: operationResult.error,
-          note: operationResult.note, // Pass through agent-only message
-        };
+        return operationResult;
       }
 
       const abortedBeforeWrite = getAbortedFileEditResult(abortSignal);

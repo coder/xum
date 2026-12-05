@@ -23,7 +23,6 @@ const READ_AND_RETRY_NOTE = `${EDIT_FAILED_NOTE_PREFIX} ${NOTE_READ_FILE_RETRY}`
 interface InsertOperationSuccess {
   success: true;
   newContent: string;
-  metadata: Record<string, never>;
 }
 
 interface InsertOperationFailure {
@@ -75,7 +74,7 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
         if (!exists) {
           return await insertIntoMissingFile(
             config,
-            { path, resolvedPath, pathWarning },
+            { resolvedPath, pathWarning },
             content,
             { insert_before, insert_after },
             abortSignal
@@ -113,14 +112,20 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
 /** The tool's result for an insert into a missing file, the created file recorded. */
 async function insertIntoMissingFile(
   config: ToolConfiguration,
-  file: { path: string; resolvedPath: string; pathWarning?: string },
+  file: { resolvedPath: string; pathWarning?: string },
   content: string,
   anchors: InsertContentOptions,
   abortSignal?: AbortSignal
 ): Promise<FileEditInsertToolResult> {
   let created: InsertOperationSuccess | InsertOperationFailure;
   try {
-    created = await createMissingFile(config.runtime, file, content, anchors, abortSignal);
+    created = await createMissingFile(
+      config.runtime,
+      file.resolvedPath,
+      content,
+      anchors,
+      abortSignal
+    );
   } catch (err) {
     if (err instanceof RuntimeError) {
       return {
@@ -162,24 +167,20 @@ async function insertIntoMissingFile(
 
 /**
  * An insert into a missing file, which reads as empty: without an anchor it creates the file
- * holding exactly the content, and an anchor finds nothing, so the insert is refused and the
- * path stays missing instead of being created as if the anchor were not there.
+ * holding exactly the content, and an anchor is refused, so the path stays missing instead of
+ * being created as if the anchor were not there.
  */
 async function createMissingFile(
   runtime: Runtime,
-  file: { path: string; resolvedPath: string },
+  resolvedPath: string,
   content: string,
   anchors: InsertContentOptions,
   abortSignal?: AbortSignal
 ): Promise<InsertOperationSuccess | InsertOperationFailure> {
   const created = insertContent("", content, anchors);
-  if (!created.success) {
-    return {
-      success: false,
-      error: `File not found: ${file.path}. An anchor needs an existing file; omit insert_before and insert_after to create it with the content.`,
-    };
+  if (created.success) {
+    await writeFileString(runtime, resolvedPath, created.newContent, abortSignal);
   }
-  await writeFileString(runtime, file.resolvedPath, created.newContent, abortSignal);
   return created;
 }
 
@@ -196,12 +197,17 @@ function insertContent(
   // The schema refuses both anchors at once, so at most one is set.
   const after = insert_after != null;
   const anchor = after ? insert_after : insert_before;
+  if (originalContent.length === 0) {
+    // An empty or missing file has no anchor to match: a guardless insert fills it (or creates
+    // it), and an anchor is refused rather than ignored.
+    return anchor == null
+      ? { success: true, newContent: contentToInsert }
+      : guardFailure(
+          "Guard mismatch: the file is empty or missing, so no anchor can match.",
+          "Omit insert_before and insert_after to write the content into it."
+        );
+  }
   if (anchor == null) {
-    // Empty files have no anchors to match against, so a guardless insert fills them (as it
-    // creates a missing file).
-    if (originalContent.length === 0) {
-      return { success: true, newContent: contentToInsert, metadata: {} };
-    }
     return guardFailure(
       "Provide either insert_before or insert_after guard when editing existing files."
     );
@@ -228,6 +234,5 @@ function insertContent(
   return {
     success: true,
     newContent: originalContent.slice(0, at) + insertion + originalContent.slice(at),
-    metadata: {},
   };
 }

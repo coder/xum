@@ -741,6 +741,7 @@ const TAGS = [
   "no near match",
   "needle at the token cap",
   "needle over the token cap",
+  "needle of whitespace only",
 ] as const;
 type Tag = (typeof TAGS)[number];
 
@@ -782,6 +783,7 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
   tag("directory", file.kind === "directory");
   tag("not UTF-8", file.kind === "invalid");
   tag("random bytes", file.kind === "random");
+  tag("needle of whitespace only", needle !== "" && needle.trim() === "");
   tag("edit text with CRLF", (editText + needle).includes("\r\n"));
   tag("edit text with a lone CR", /\r(?!\n)/.test(editText + needle));
   if (edit.tool === "file_edit_replace_string") {
@@ -1787,6 +1789,7 @@ oracleProperty({
       "no near match",
       "needle at the token cap",
       "needle over the token cap",
+      "needle of whitespace only",
       "CRLF file",
     ]),
     constructed: [
@@ -1840,6 +1843,13 @@ oracleProperty({
           fileOf("lf", ["alpha", "beta"]),
           replaceOf(vocab("not in any file"), editText("X"))
         ),
+      },
+      {
+        // A needle of whitespace only has no token, so it has no near match, even in an empty
+        // file, where an empty pattern would match once.
+        name: "a line break as old_string in an empty file",
+        enters: ["needle of whitespace only", "no near match"],
+        build: built("text", fileOf("lf", []), replaceOf(vocab("\n"), editText("X"))),
       },
       {
         name: "a needle at the token cap",
@@ -1930,6 +1940,10 @@ oracleProperty({
       "missing file",
       "empty file",
       "not UTF-8",
+      "not unique",
+      "replace_count above the copies",
+      "anchor on a missing or empty file",
+      "no anchor",
     ]),
     constructed: [
       {
@@ -1974,6 +1988,44 @@ oracleProperty({
         name: "an insert into an empty file",
         enters: ["empty file"],
         build: built("empty", fileOf("lf", []), insertOf("none", lfSlice(0, 0), editText("X"))),
+      },
+      // Each refusal the edit itself returns, so a refusal that is not a result object shows.
+      {
+        name: "an ambiguous replace",
+        enters: ["not unique"],
+        build: built("text", fileOf("lf", ["k", "k"]), replaceOf(lfSlice(0, 1), editText("X"))),
+      },
+      {
+        name: "replace_count above the copies",
+        enters: ["replace_count above the copies"],
+        build: built("text", fileOf("lf", ["k", "v"]), replaceOf(lfSlice(0, 1), editText("X"), 2)),
+      },
+      {
+        name: "an ambiguous anchor",
+        enters: ["not unique"],
+        build: built(
+          "text",
+          fileOf("lf", ["k", "k"]),
+          insertOf("after", lfSlice(0, 1), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor on an empty file",
+        enters: ["anchor on a missing or empty file", "empty file"],
+        build: built(
+          "empty",
+          fileOf("lf", ["alpha"]),
+          insertOf("before", lfSlice(0, 5), editText("X"))
+        ),
+      },
+      {
+        name: "no anchor in a file with text",
+        enters: ["no anchor"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"]),
+          insertOf("none", lfSlice(0, 0), editText("X"))
+        ),
       },
       {
         name: "a Latin-1 byte on another line",
