@@ -46,34 +46,54 @@ const MAX_WHITESPACE_HINT_TOKENS = 200;
  * text. The edit itself stays exact: the hint never applies the near match.
  */
 export function whitespaceMismatchHint(content: string, needle: string): string | undefined {
-  // Without whitespace the needle is a literal that the exact search already missed.
-  if (!/\s/u.test(needle) || needle.trim() === "") return undefined;
-  const tokens = needle.trim().split(/\s+/u);
+  // A needle without whitespace is one token, a literal the exact search already missed, so it
+  // has no place here either. One of whitespace only has no token, and so no place.
+  const tokens = needle.match(/\S+/gu);
+  if (tokens === null) return undefined;
   // The search costs about file length x token count on a failed edit, so a huge needle gets the
-  // generic note instead of a slow (or stack-overflowing) regex.
+  // generic note instead of a slow search.
   if (tokens.length > MAX_WHITESPACE_HINT_TOKENS) return undefined;
-  // Each whitespace run in the needle may be any whitespace (or none) in the file. Tokens hold
-  // no whitespace, so no two `\s*` are adjacent. No `u` flag: the search for a second match
-  // starts one UTF-16 unit on, and in unicode mode a start inside an emoji's surrogate pair
-  // finds the first match again.
-  const pattern = new RegExp(tokens.map(escapeRegExp).join("\\s*"), "g");
-  const match = pattern.exec(content);
-  if (match === null) return undefined;
+  const first = looseIndex(content, tokens, 0);
+  if (first === -1) return undefined;
   // Two near matches: naming the first could send the retry to the wrong block. The search for
   // the second starts one character in, so one that overlaps the first (`a a` in `aaa`) counts.
-  pattern.lastIndex = match.index + 1;
-  if (pattern.exec(content) !== null) return undefined;
-  const line = content.slice(0, match.index).split("\n").length;
+  if (looseIndex(content, tokens, first + 1) !== -1) return undefined;
+  const line = content.slice(0, first).split("\n").length;
   return `It matches the text at line ${line} only when whitespace is ignored: the indentation (tabs vs spaces), trailing spaces or line breaks differ. Read the file around line ${line}, copy its exact whitespace, then retry.`;
+}
+
+// A run of whitespace (or none) read from `lastIndex` on: sticky, so it never skips other text.
+const WHITESPACE_RUN = /\s*/y;
+
+/**
+ * The first index from `from` on where the tokens follow one another with any whitespace (or
+ * none) between them, or -1. There is at least one token, and none is empty or holds whitespace.
+ * They are searched for as text, not as a pattern: V8 refuses a pattern that holds a word of some
+ * 40 000 characters.
+ */
+function looseIndex(content: string, tokens: readonly string[], from: number): number {
+  const [head, ...rest] = tokens;
+  // `++start`: the next search starts one character on, so places that overlap count.
+  for (
+    let start = content.indexOf(head, from);
+    start >= 0;
+    start = content.indexOf(head, ++start)
+  ) {
+    let at = start + head.length;
+    const fits = rest.every((token) => {
+      WHITESPACE_RUN.lastIndex = at;
+      WHITESPACE_RUN.exec(content);
+      at = WHITESPACE_RUN.lastIndex + token.length;
+      return content.startsWith(token, WHITESPACE_RUN.lastIndex);
+    });
+    if (fits) return start;
+  }
+  return -1;
 }
 
 /** A refused edit: its error, and the agent note that the file is unchanged and what to do next. */
 function editFailed(error: string, next: string): OperationError {
   return { success: false, error, note: `${EDIT_FAILED_NOTE_PREFIX} ${next}` };
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
 /**

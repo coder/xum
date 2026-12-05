@@ -188,3 +188,14 @@ test("file_edit_replace_string refuses an old_string of 200 000 line breaks", ()
 
   expect(result.success).toBe(false);
 });
+
+test("file_edit_replace_string names the line of a near match that holds a 50 000-character word", () => {
+  const word = "x".repeat(50_000);
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: `${word}\ty`, new_string: "z" },
+    `a\n${word} y\n`
+  );
+
+  expect(result.success).toBe(false);
+  if (!result.success) expect(result.note).toMatch(/line 2\b/u);
+});
