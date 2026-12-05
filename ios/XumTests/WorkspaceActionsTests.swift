@@ -57,10 +57,11 @@ struct WorkspaceActionsTests {
         try await s.setPinned("b", true)
         #expect(server.bodies("workspace/setPinned") == [["workspaceId": "b", "pinned": true]])
         // A new pin sorts after every existing pin, even one dated in the future.
-        #expect(s.sections.first?.items.map(\.id) == ["a", "b"])
+        #expect(s.sections.first?.allItems.map(\.id) == ["a", "b"])
         try await s.setPinned("a", false)
         #expect(server.bodies("workspace/setPinned").last == ["workspaceId": "a", "pinned": false])
-        #expect(s.sections.first?.items.map(\.id) == ["b"])
+        // Pinned rows lead their own section (the web's comparePinnedPlacement).
+        #expect(s.sections.first?.allItems.map(\.id) == ["b", "a"])
     }
 
     @Test func aRefusedPinPutsTheRowBack() async {

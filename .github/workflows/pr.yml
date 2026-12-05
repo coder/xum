@@ -108,6 +108,8 @@ jobs:
               - 'bun.lock'
               - 'tsconfig*.json'
               - 'vite*.ts'
+              # The oracles' Vitest config (Test / Unit runs make check-oracles).
+              - 'vitest.oracle.config.mts'
               - 'Makefile'
               # The entitlements that Sign / macOS gives the app.
               - 'build/**'
@@ -417,6 +419,11 @@ jobs:
       - name: Host proof (own process)
         if: matrix.shard == 1 && github.event.inputs.test_filter == ''
         run: make test-host-proof
+      # The oracles (tests/oracles/*.oracle.ts) run under Vitest, not bun test, so the shards
+      # above never load them. Their laws run once, here; the gap check stays a local tool.
+      - name: Oracle laws
+        if: matrix.shard == 1 && github.event.inputs.test_filter == ''
+        run: make check-oracles
       # A shard writes one report per process: coverage/lcov.info for the shared
       # process, plus coverage/isolated/<n>/ and coverage/tooling/ (see
       # scripts/test-unit-ci.sh). Upload them all.

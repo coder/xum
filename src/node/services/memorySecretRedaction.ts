@@ -111,7 +111,46 @@ const SECRET_NAME = String.raw`(?:api[_-]?key|account[_-]?key|shared[_-]?access[
 // Longest run after the name (`secret_access_key`, `token_endpoint_auth_method`) and widest gap
 // of spaces around the separator that still count. Past these a pair is not recognized.
 const NAME_SUFFIX_MAX = 48;
+// The longest run of name characters from a quote to a separator (`"GITHUB_TOKEN="`).
+const NAME_RUN_MAX = 120;
 const GAP_MAX = 48;
+
+// Whitespace that is not a line break.
+const BLANK_CHAR = String.raw`[^\S\r\n\u2028\u2029]`;
+// The gap around a key's separator, and after `Bearer`: whitespace, line breaks included, as main
+// reads it. So a key that ends its line takes the next line's first word as its value (`password:`
+// over `hunter2`, and a heading's `## Deploy token:` over prose too). Every narrower read a review
+// tried (an indented line only, one word only) left a credential on the next line readable, and
+// the guard refuses at least what main's passes refuse. A key on a later line is never the value
+// (NOT_A_KEY).
+const gapOf = (min: number): string => String.raw`\s{${min},${GAP_MAX}}`;
+
+// Text that went through JSON.stringify `d` times writes a quote as `2^d - 1` backslashes and a quote
+// (`\"`, `\\\"`, `\\\\\\\"`), so a pair nested in JSON strings has delimiters of 1, 3, 7, 15 or 31
+// backslashes: five layers. A pair nested deeper is not recognized.
+const ESCAPE_RUN_MAX = 31;
+
+// A key pair on a later line is never a value. Under a key that ends its line, a key pair on the
+// next line is the key's nested value (YAML `token:` over `  api_key: <value>`) or a key of its own.
+// Read as the value, its name would go and its own value stay readable, so the scan goes on and
+// takes the next pair's value instead. The name may start inside a word (`DB_PASSWORD`), as the key
+// pattern's does, behind a key's escaped quote (a run of backslashes and a quote), and behind a
+// few characters of punctuation that lead a line (`(API_KEY: <value>`). Not behind a backslash: in
+// JSON-escaped text a value's end (`\n`) would glue the next line's key to it.
+// On the key's own line a key name in the value is the value's text (`password=hunter2_api_key:`):
+// skipped, the value would stay readable whenever no value follows the name, or the next line's
+// first word would be taken in its place.
+const LEAD_RUN_MAX = 8;
+const NOT_A_KEY = String.raw`(?!(?<=[\r\n\u2028\u2029]\s{0,${GAP_MAX}})[^\s\w\\"']{0,${LEAD_RUN_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[\w-]{0,${NAME_RUN_MAX}}?${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=])`;
+
+// In JSON-escaped text a line break is written `\n`, so a credential at the start of a line has the
+// escape's letter right before it, and a start rule that wants no word character there would
+// leave it readable. The escape of a line break or a tab counts as a start, as it does for the
+// cookie header's name.
+const AFTER_ESCAPED_BREAK = String.raw`(?<=\\[nrt])`;
+// Anchored to the start of a character run: `\b` also matches after `-`, so `eyJ-eyJ-eyJ-...`
+// would start a scan to the end of the run at every `eyJ`.
+const JWT_START = String.raw`(?:(?<![A-Za-z0-9_-])|${AFTER_ESCAPED_BREAK})`;
 
 const SIGNED_URL_PARAM = "(?:sig|signature|x-amz-signature|x-goog-signature)";
 // Where a signed URL's value starts, and the characters that end it.
@@ -124,33 +163,34 @@ const STANDALONE_SECRET_PATTERNS: RegExp[] = [
   // A PGP armor header ends `PRIVATE KEY BLOCK-----`.
   /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)/g,
   // Provider key prefixes: OpenAI/Anthropic, GitHub, Slack, AWS, Stripe, GitLab, Google, npm.
-  /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{35}|npm_[A-Za-z0-9]{30,})/g,
+  new RegExp(
+    String.raw`(?:\b|${AFTER_ESCAPED_BREAK})(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{35}|npm_[A-Za-z0-9]{30,})`,
+    "g"
+  ),
   // A Slack incoming-webhook URL is a bearer secret in its path.
   /\bhooks\.slack\.com\/services\/[A-Za-z0-9/_-]{8,}/g,
   // `scheme://user:password@host`: only the userinfo goes, so the host stays readable. The user
   // may be empty (`redis://:password@host`).
   /(?<=:\/\/)[^\s:/@]{0,64}:[^\s/@]{1,256}(?=@)/g,
-  new RegExp(String.raw`\bBearer\s{1,${GAP_MAX}}[A-Za-z0-9._~+/=-]{8,}`, "gi"),
+  new RegExp(
+    String.raw`(?:\b|${AFTER_ESCAPED_BREAK})Bearer${gapOf(1)}${NOT_A_KEY}[A-Za-z0-9._~+/=-]{8,}`,
+    "gi"
+  ),
   // A signed URL's signature is the credential: Azure SAS `sig`, `signature`, AWS `X-Amz-Signature`,
   // Google `X-Goog-Signature`. Only the value goes, and only in query position (after `?` or `&`,
   // `&amp;` too, as in XML listings). `signature` stays out of SECRET_NAME: the memory-write guard
   // reuses it, and prose such as `signature: foo(a, b)` must stay writable.
   new RegExp(String.raw`${SIGNED_URL_VALUE_START}[^${SIGNED_URL_VALUE_END}]+`, "gi"),
-  // Anchored to the start of a character run: `\b` also matches after `-`, so `eyJ-eyJ-eyJ-...`
-  // would start a scan to the end of the run at every `eyJ`.
-  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
+  // A JWT starts a character run (JWT_START).
+  new RegExp(String.raw`${JWT_START}eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`, "g"),
 ];
 
 // A quoted value reads through backslash escapes, so an escaped quote inside the string does not
 // end it: `{"password":"abc\"DEF"}` (what `JSON.stringify` makes of `abc"DEF`) must lose `DEF` too.
 // Every position can take a character, except a closing delimiter and the end of the text, which
 // end the value. So a match never fails and backtracks into the body, and the scan stays linear.
-const QUOTED_VALUE = String.raw`(["'])(?:\\[\s\S]|(?!\2)[^\\]|\\$)*(?:\2|$)`;
-
-// Text that went through JSON.stringify `d` times writes a quote as `2^d - 1` backslashes and a quote
-// (`\"`, `\\\"`, `\\\\\\\"`), so a pair nested in JSON strings has delimiters of 1, 3, 7, 15 or 31
-// backslashes: five layers. A pair nested deeper is not recognized.
-const ESCAPE_RUN_MAX = 31;
+// Its quote is a named group: the key pattern captures another quote before it (`keyQuote`).
+const QUOTED_VALUE = String.raw`(?<valueQuote>["'])(?:\\[\s\S]|(?!\k<valueQuote>)[^\\]|\\$)*(?:\k<valueQuote>|$)`;
 
 // Where a nested value ends: its quote behind the opener's run of backslashes (`n`), or behind `n`
 // plus a multiple of `2 * (n + 1)`, since a backslash the value itself ends in is written as that
@@ -170,32 +210,101 @@ const ESCAPED_QUOTED_VALUE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>
 // The value is a quoted run (to its closing quote, or to the end of an unterminated one) or one
 // unquoted word, optionally behind an auth scheme.
 // Already-redacted values are skipped so the passes compose, and so are comparisons (`token === x`).
-// Where a key pair's value starts, and the characters that end an unquoted one.
-const KEY_VALUE_PREFIX = String.raw`${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?\s{0,${GAP_MAX}}[:=]\s{0,${GAP_MAX}}`;
+// Where a key pair's value starts, and the characters that end an unquoted one. A quoted key may
+// end in a separator of its own (`{"password=": "<value>"}`): its value is after the `:` that
+// follows its closing quote, so that quote is no value and no key's close.
+const KEY_VALUE_PREFIX = String.raw`${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:(?:${gapOf(0)}[:=])?\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)}`;
 const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
+// A quote right after the separator that closes the string the key sits in (`"API_KEY=" first`,
+// `'token:'`) leaves the value out. Read as a value's opening quote, it would pair with the next
+// quote of its kind in the text: the value would take the text up to it, and a quoted value that
+// the next quote opens (`credential: "<value>"` on a later line) would stay readable. A quote that
+// a value character follows opens a value even there (`"password: "<value>"`).
+const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
+// A quote that closes the JSON string the key's line sits in (`{"title": "## Deploy token:"}`) still
+// opens a value, which takes the rest of the text, as on main: a quoted value may start with `,`,
+// `}` or `]` (`{"password": ", <value>"}`), so no rule here can tell that close from a value's
+// opening quote, and reading it as the close would leave the value readable.
+// The auth scheme a key's value may start with, and the gap behind it.
+const AUTH_SCHEME = String.raw`(?:Basic|Bearer|Token|Digest)${gapOf(1)}`;
+// A value that is the marker, quoted or behind an auth scheme (`"password": "[redacted]"`,
+// `Authorization: Bearer [redacted]`), is a note that quotes redacted text, so it stays as it is.
+// What goes on behind a marker is a tail (see `markerTails`), which the guards read. A quoted marker
+// is the whole value only when brackets, punctuation that ends a sentence, or the end of the value
+// follow its closing quote (MARKER_FOLLOW): text glued to the quote goes on the value, as a shell
+// word does (`"[redacted]"hunter2`, `"[redacted]"@%^+`), and a symbol is a value too.
+// What ends the text behind a quoted marker that a tail could be in: what ends an unquoted value,
+// except the brackets, which a tail may follow (`"[redacted]"]<tail>`).
+const AFTER_QUOTED_MARKER_END = String.raw`\s"'\\,;&}`;
+const MARKER_FOLLOW = String.raw`[\])]*[.\u3002]?(?:[${AFTER_QUOTED_MARKER_END}]|$)`;
+const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?=${MARKER_FOLLOW}))`;
+// Text glued to a quoted value's closing quote goes on the value, as a shell word does, except
+// punctuation that ends a sentence (`"<value>".`).
+const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END}.\u3002])?`;
+// An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
+// placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
+// `**Token:**`, `~~secret:~~`, `password = ...`). Any other symbol makes a value: a password may be
+// symbols alone (`password=!@#$%^`). A quote right after the run is no end: the run starts a shell
+// word that the quoted text goes on (`password=_"<value>"` assigns `_<value>`).
+const MARKUP_END = String.raw`(?:[\s,;&}\])]|\\[nrt]|$)`;
+const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
+// An unquoted value is a shell word: quoted runs glued to it on its line are part of it
+// (`ab"<value>"`, `_'<value>'`). Each piece starts with a quote, so the scan stays linear.
+const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=]|\[redacted\])(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:(?:Basic|Bearer|Token|Digest)\s{1,${GAP_MAX}})?[^${UNQUOTED_VALUE_END}]+)`,
+    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
+
+// Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme
+// right after the separator, without the rules above that leave a value out. Redaction does not
+// use it. The guards count what it takes out, so they refuse at least what main's guard refuses:
+// each rule above that leaves a value out (a key's own quote, Markdown, a string's close) let a
+// credential through in some shape that main refused, and new shapes kept turning up. A value that
+// is only the marker counts too (`"[redacted]"`, `Bearer [redacted`): any end rule for it left a
+// shell word glued to its quote readable (`"[redacted]",<value>`).
+// Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, on PR 8228. The cost is main's: a
+// note that leaves a value out behind its key's own quote (`Set "API_KEY=" before deploy.`) or
+// behind Markdown (`**Token:** rotate monthly.`) is refused, and so is an edit below such a quote,
+// whose read runs to the next quote in the text, and so is a note that quotes a marker after a key
+// (`"password": "[redacted]"`, `Authorization: Bearer [redacted]`). Redaction keeps all of them.
+const MAIN_KEY_VALUE_PATTERN = new RegExp(
+  String.raw`(${SECRET_NAME}[\w-]{0,${NAME_SUFFIX_MAX}}(?:\\{0,${ESCAPE_RUN_MAX}}["']\]?)?${gapOf(0)}[:=]${gapOf(0)})` +
+    String.raw`(?![=]|\[redacted\])(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE}|(?:${AUTH_SCHEME})?[^${UNQUOTED_VALUE_END}]+)`,
+  "gi"
+);
+// Main's `Bearer` read, which takes a key on the next line as the token (NOT_A_KEY does not).
+const MAIN_BEARER_PATTERN = new RegExp(
+  String.raw`\bBearer\s{1,${GAP_MAX}}[A-Za-z0-9._~+/=-]{8,}`,
+  "gi"
+);
+// Main's reads that the guards count: each value is what follows the match's first group.
+const MAIN_READS = [MAIN_KEY_VALUE_PATTERN, MAIN_BEARER_PATTERN];
 
 // A session cookie is a bearer credential that has no keyword and no token shape of its own, so the
 // header is the only thing that marks it. The value of a `Cookie` / `Set-Cookie` header goes, and
 // the header name stays. A header's value ends at its line break (raw, or the escape of one in
 // JSON text: `\n`, `\r`) or at the quote that closes it (a JSON string, a `curl -H "..."`), so the
-// body takes everything but those, and a backslash that does not start an escape. The header may
-// also be a JSON key (`"cookie": "a=b"`, its opening quote kept so the quotes stay paired), whose
-// value may be an array (`"set-cookie": ["a=b", "c=d"]`, Node's shape), read to its `]`.
+// body takes everything but those, and a backslash run that no quote or line-break letter follows
+// (a quote's whole run stays, so a close one or more layers deep, `\\\"`, is left whole). The
+// header may also be a JSON key (`"cookie": "a=b"`, its opening quote kept so the quotes stay
+// paired), whose value may be an array (`"set-cookie": ["a=b", "c=d"]`, Node's shape), read to its
+// `]`. A quote (behind any run of backslashes, as JSON-escaped text writes it) opens an item only at
+// an item's start, as the reader reads it (the `'` of `[it's x]` is content), and an item is read
+// whole to its quote or its line's end, so a `]` in it (`["a=]b", "sid=S"]`) does not end the
+// array, and an unbalanced one cannot swallow the rest of the text.
 // A name starts after a non-word character, so `getCookie:` and `X-Cookie:` are not headers; after
 // an escaped line break it starts behind the letter of `\n`. A prose line that begins with
 // `cookie:` is redacted to its end: the name and the colon are all this rule can see.
 // Linear: the body and the array never fail and never backtrack, as `QUOTED_VALUE` is (a run of
-// body characters is one step); the name, the key's quote and the gaps are bounded, and the value
-// is read once, since the match ends it.
+// body characters is one step, and the backslash run that ends the body is tried once at each of
+// its lengths); the name, the key's quote and the gaps are bounded, and the value is read once,
+// since the match ends it.
 const COOKIE_HEADER_PATTERN = new RegExp(
   String.raw`(?:(?<![\w-])|(?<=\\[nr]))` +
     String.raw`((?:Set-)?Cookie(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[ \t]{0,${GAP_MAX}}:[ \t]{0,${GAP_MAX}})` +
-    String.raw`(?:\[[^\]]*\]?|((?:\\{0,${ESCAPE_RUN_MAX}}["'])?)(?:[^\r\n"'\\]+|\\(?![nr"']))*)`,
+    String.raw`(?:\[(?:(?<=[[,\s])\\{0,${ESCAPE_RUN_MAX}}(?:"[^"\r\n]*"?|'[^'\r\n]*'?)|[^\]])*\]?|((?:\\{0,${ESCAPE_RUN_MAX}}["'])?)(?:[^\r\n"'\\]+|\\+(?![\\nr"']))*)`,
   "gi"
 );
 
@@ -263,9 +372,9 @@ const ESCAPED_BREAK = /[nr]/;
 const ESCAPED_SPACE = /[nrt]/;
 const WORD_CHAR = /[A-Za-z0-9_-]/;
 const HEADER_NAME = /(?:set-)?cookie/iy;
-// What a Markdown list, quote, emphasis or code span, a numbered list or a curl trace (`> `) puts
-// between a frame's opening and the header: up to this many keep the frame.
-const LINE_MARKER = /[ \t>*_+#.0-9)`\-<]/;
+// What a Markdown list, quote, emphasis or code span, a numbered list, a curl trace (`> `) or an
+// opening parenthesis puts between a frame's opening and the header: up to this many keep the frame.
+const LINE_MARKER = /[ \t>*_+#.0-9()`\-<]/;
 const LINE_MARKER_MAX = 16;
 // A quote opens a frame only after these (or at the start of the text): `"x" Cookie:` and
 // `say \"hi\" Cookie:` pass a closing quote, after which the header sits in raw text.
@@ -293,10 +402,18 @@ function isDepthRun(run: number, depthRun: number): boolean {
   return run >= depthRun && (run - depthRun) % (2 * (depthRun + 1)) === 0;
 }
 
-function followsClose(text: string, at: number): boolean {
+// After a close at depth `d`, the close of a string around it (a quote behind fewer backslashes)
+// may follow at once: `"\"Cookie: sid=S\""` is what JSON.stringify writes twice of `Cookie: sid=S`.
+function followsClose(text: string, at: number, depthRun: number): boolean {
   const follower = text.charAt(at);
-  if (follower !== "\\") return follower === "" || CLOSE_FOLLOWER.test(follower);
-  return ESCAPE_AFTER_CLOSE.test(text.charAt(at + runLength(text, at)));
+  if (follower !== "\\") {
+    return (
+      follower === "" || CLOSE_FOLLOWER.test(follower) || (depthRun > 0 && QUOTE.test(follower))
+    );
+  }
+  const run = runLength(text, at);
+  const after = text.charAt(at + run);
+  return ESCAPE_AFTER_CLOSE.test(after) || (run < depthRun && QUOTE.test(after));
 }
 
 /** True when the backslash run at `at` and the quote after it close `frame`. */
@@ -304,7 +421,7 @@ function closesFrame(text: string, at: number, run: number, frame: QuotedFrame):
   return (
     text.charAt(at + run) === frame.quote &&
     isDepthRun(run, frame.run) &&
-    followsClose(text, at + run + 1)
+    followsClose(text, at + run + 1, frame.run)
   );
 }
 
@@ -314,8 +431,43 @@ function frameEnd(text: string, at: number, run: number, frame: Frame): number {
   if (char === "" || LINE_BREAK.test(char)) return at + run;
   if (frame === null) return -1;
   if (closesFrame(text, at, run, frame)) return at + run - frame.run;
-  // An escaped line break at this depth: `n` or `r` behind one more escape than the quote.
-  return ESCAPED_BREAK.test(char) && isDepthRun(run - 1, frame.run) ? at + run - frame.run - 1 : -1;
+  if (char === '"') return shallowerCloseEnd(at, run, frame.run);
+  return ESCAPED_BREAK.test(char) ? escapedBreakEnd(at, run, frame.run) : -1;
+}
+
+// The quote runs of JSON depths: a string at depth `d` escapes its quote with `2^d - 1` backslashes.
+const DEPTH_RUNS = [0, 1, 3, 7, 15, 31];
+
+/** The depth run, at most `frameRun`, that the backslash run `run` delimits at, else -1. */
+function depthRunOf(run: number, frameRun: number): number {
+  for (const depthRun of DEPTH_RUNS) {
+    if (depthRun > frameRun) break;
+    if (isDepthRun(run, depthRun)) return depthRun;
+  }
+  return -1;
+}
+
+/**
+ * Where a `"` behind the run at `at` ends a frame whose quote run is `frameRun`, as the close of a
+ * string around it, else -1. JSON.stringify escapes every `"` of a deeper string, so a `"` at a
+ * shallower depth closes a string around the frame: a value whose own close the frame did not take
+ * (`\"Cookie: sid=S\"; echo`, a `;` after it) ends there, not at the end of the text.
+ */
+function shallowerCloseEnd(at: number, run: number, frameRun: number): number {
+  const depthRun = frameRun === 0 ? -1 : depthRunOf(run, frameRun - 1);
+  return depthRun === -1 ? -1 : at + run - depthRun;
+}
+
+/**
+ * Where an escaped line break (`n` or `r` behind the run at `at`) ends a frame whose quote run is
+ * `frameRun`, else -1. A break at the frame's depth is `n` behind one more escape than its quote. A
+ * break of a string around the frame ends it too, as a raw line break ends a frame in raw text: a
+ * quoted argument that a note escaped (`curl -H \"Cookie: ...\"; echo` and the next line) does not
+ * read on past the line it sits on.
+ */
+function escapedBreakEnd(at: number, run: number, frameRun: number): number {
+  const depthRun = depthRunOf(run - 1, frameRun);
+  return depthRun === -1 ? -1 : at + run - depthRun - 1;
 }
 
 /** A list's frame ends only at the end of the text or its close quote: lists cross line breaks. */
@@ -441,8 +593,8 @@ function readQuotedValue(
   // never the unit's
   if (!header.keyForm || unit.kind !== "closed" || value.end !== unit.end) return value;
   // A quoted key's value that ends at its own close goes with both its quotes. A kept quote pair
-  // around the marker would not read back the same: the regex pass eats all but one backslash of
-  // a close quote's run (`\\"`), and a lone kept quote would close at the frame's quote after it.
+  // around the marker would not read back the same: a lone kept quote would close at the frame's
+  // quote after it.
   // The pair around the marker alone is what the regex pass writes, and it stays.
   const marker = text.slice(contentStart, unit.end) === REDACTED;
   return marker ? { start: unit.next, end: unit.next } : { start, end: unit.next };
@@ -519,7 +671,10 @@ function noteQuote(text: string, runStart: number, quote: string, run: number, s
   // The `]` of a marker written here opens nothing, so a second pass reads this quote as the first.
   trackOpenQuote(state.openQuotes, quote, run);
   const before = runStart === state.redactedEnd ? "]" : text.charAt(runStart - 1);
-  const opens = runStart === 0 || QUOTE_OPENS_AFTER.test(before);
+  // A string opens right after the opening quote of a string around it, as JSON.stringify of a
+  // JSON string writes it (`"\"Cookie: ...`).
+  const opensInside = QUOTE.test(before) && state.frame !== null && run > state.frame.run;
+  const opens = runStart === 0 || QUOTE_OPENS_AFTER.test(before) || opensInside;
   setHint(state, opens ? { quote, run } : null);
 }
 
@@ -604,11 +759,12 @@ function redactCookieHeaders(
 }
 
 /**
- * Which passes took a value out: main's regex passes, or the reader that runs on their output. The
- * write guard compares each apart, so its verdict on the regex passes' values is main's own: a
- * value the reader takes out of the previous text never excuses one the regex takes out of the new.
+ * Which passes took a value out: main's regex passes, the reader that runs on their output, or
+ * main's key and `Bearer` reads (`MAIN_READS`, only for the guards). The write guard compares each
+ * apart, so its verdict on the regex passes' values is main's own: a value the reader takes out of
+ * the previous text never excuses one the regex takes out of the new.
  */
-type RemovalSource = "regex" | "reader";
+type RemovalSource = "regex" | "reader" | "main";
 
 /**
  * The standalone patterns, in order, and where each `]` that the signed-URL pattern added ended up in
@@ -661,7 +817,8 @@ function redactStandalone(
  */
 function runRedactionPasses(
   text: string,
-  onRemoved: (removed: string, source: RemovalSource) => void
+  onRemoved: (removed: string, source: RemovalSource) => void,
+  readsMain = false
 ): { text: string; artifacts: number[] } {
   const fromRegex = (removed: string): void => onRemoved(removed, "regex");
   // First, while the value is still whole: a standalone pattern that redacts the head of a cookie
@@ -676,6 +833,16 @@ function runRedactionPasses(
     }
   );
   let { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
+  // On the text the key pass reads, as main's key read read main's.
+  if (readsMain) {
+    for (const pattern of MAIN_READS) {
+      for (const match of redacted.matchAll(pattern)) {
+        // Only the key read has a group; the `Bearer` read's value is all of its match.
+        const value = match[0].slice(match[1]?.length ?? 0);
+        onRemoved(value, "main");
+      }
+    }
+  }
   const replaceKeyValue = (match: string, prefix: string): string => {
     fromRegex(match.slice(prefix.length));
     return `${prefix}${REDACTED}`;
@@ -728,7 +895,7 @@ export function redactSecretLike(text: string): string {
 // regex of the `u` flag over a long tail fails silently in Bun.
 const MARKER_ANYWHERE = /\[redacted\]/i;
 const MARKER_AT = /\[redacted\]/iy;
-const KEY_TAIL_START = new RegExp(`(?:${KEY_VALUE_PREFIX})\\[redacted\\]`, "gi");
+const KEY_TAIL_START = new RegExp(`(?:${KEY_VALUE_PREFIX})(?:${AUTH_SCHEME})?\\[redacted\\]`, "gi");
 const SIGNED_URL_TAIL_START = new RegExp(`${SIGNED_URL_VALUE_START}\\[redacted\\]`, "gi");
 const TAIL_STARTS: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [KEY_TAIL_START, new RegExp(`[${UNQUOTED_VALUE_END}]`)],
@@ -813,28 +980,48 @@ function holdsNewTail(held: string[], now: string[]): boolean {
   return false;
 }
 
+// A marker that a pattern reads as a value counts, as on main: the cookie pattern takes the marker
+// of `Cookie: [redacted]` out and writes it back, and the signed-URL pattern reads `[redacted` of
+// `?sig=[redacted]`. So a note that adds a cookie header's marker, or a copy of a redacted signed
+// URL, is refused. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, Option A on PR
+// 8228: each rule that accepted a cookie header's marker left a way to glue a value onto it (a word
+// or a second quoted segment behind its closing quote, which the shell joins onto the header).
+
 /**
  * True when `updated` holds a credential shape `previous` did not: the values redaction takes out
  * of `updated` are not all among (as a multiset) those it takes out of `previous`. Comparing values,
  * not a count, refuses an edit that drops one credential and assembles another. The accepted cost:
  * an edit inside a matched span (rewording the rest of a quoted value beside `password:`, trimming a
  * key) makes a new value and is refused too, though it adds no secret.
+ * Main's key and `Bearer` reads (`MAIN_READS`) are compared the same way, apart from the passes.
  * It is also true when the output of the passes for `updated` holds a tail behind a marker (see
  * `markerTails`) that the output for `previous` does not hold, counting repeats.
  */
 export function addsSecretLike(previous: string, updated: string): boolean {
-  const held: Record<RemovalSource, Map<string, number>> = { regex: new Map(), reader: new Map() };
-  const previousPasses = runRedactionPasses(previous, (removed, source) => {
-    // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
-    held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
-  });
+  const held: Record<RemovalSource, Map<string, number>> = {
+    regex: new Map(),
+    reader: new Map(),
+    main: new Map(),
+  };
+  const previousPasses = runRedactionPasses(
+    previous,
+    (removed, source) => {
+      // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
+      held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
+    },
+    true
+  );
   let added = false;
-  const updatedPasses = runRedactionPasses(updated, (removed, source) => {
-    // mutation-equivalent: a count of 0 and a missing one both read as 0
-    const left = held[source].get(removed) ?? 0;
-    if (left === 0) added = true;
-    else held[source].set(removed, left - 1);
-  });
+  const updatedPasses = runRedactionPasses(
+    updated,
+    (removed, source) => {
+      // mutation-equivalent: a count of 0 and a missing one both read as 0
+      const left = held[source].get(removed) ?? 0;
+      if (left === 0) added = true;
+      else held[source].set(removed, left - 1);
+    },
+    true
+  );
   if (added) return true;
   const tails = markerTails(removeAt(updatedPasses.text, updatedPasses.artifacts));
   // mutation-equivalent: with no tail in `updated`, holdsNewTail is false whatever `previous` holds,
@@ -847,7 +1034,7 @@ export function addsSecretLike(previous: string, updated: string): boolean {
 // second dot. The JWT pattern (in STANDALONE_SECRET_PATTERNS) needs both dots, so such a run is not
 // matched and stays readable. The character class and the anchor to the start of a run are the JWT
 // pattern's own.
-const OPEN_JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
+const OPEN_JWT = new RegExp(String.raw`${JWT_START}eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$`);
 
 /**
  * `text` redacted, and cut at its first `cap` characters, with the rest of `text` as a lookahead: a
@@ -890,11 +1077,20 @@ function prefixWithinCap(text: string, cap: number, whole: string): string {
 }
 
 /**
- * True when `text` holds a credential shape: redacting it would change it, or its output holds a
- * tail behind a marker (see `markerTails`).
+ * True when `text` holds a credential shape: the passes or main's key or `Bearer` read take a value
+ * out of it (see `MAIN_READS`; a marker that a pattern reads as a value counts, as in
+ * `addsSecretLike`), or its output holds a tail behind a marker (see `markerTails`).
  */
 export function containsSecretLike(text: string): boolean {
-  const { text: passed } = runRedactionPasses(text, () => undefined);
-  // A text that the passes leave as it is has no added `]` to take out, so it is its own output.
-  return passed !== text || markerTails(text).length > 0;
+  let removes = false;
+  runRedactionPasses(
+    text,
+    () => {
+      removes = true;
+    },
+    true
+  );
+  // Every change the passes make takes a value out, so a text they take nothing out of comes back
+  // as it is, with no added `]`: it is its own output.
+  return removes || markerTails(text).length > 0;
 }

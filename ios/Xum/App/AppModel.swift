@@ -93,7 +93,13 @@ final class AppModel {
     }
     var tab: AppTab = .workspaces
     /// The chat on screen (set by ChatView): its alerts are not posted and its turns count as read.
-    var visibleChatId: String?
+    var visibleChatId: String? {
+        didSet {
+            if let id = visibleChatId, id != oldValue, let serverID = servers.currentID {
+                servers.defaults.set(id, forKey: Self.lastWorkspaceKey(serverID))
+            }
+        }
+    }
     var workspaceDialog: WorkspaceDialog?
     /// Compact layout: the Workspaces tab's navigation path (workspace IDs).
     var path: [String] = []
@@ -108,7 +114,7 @@ final class AppModel {
     /// also when the selected workspace is gone (archived or removed elsewhere).
     var shownWorkspaceId: String? {
         if let id = selectedWorkspaceId, list?.loaded != true || list?.workspace(id) != nil { return id }
-        return list?.sections.first?.items.first?.id
+        return list?.sections.first?.allItems.first?.id
     }
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
@@ -129,6 +135,48 @@ final class AppModel {
         return loadedConfig
     }
     private var hiddenModels: [String] { serverConfig.map(ModelSettings.hiddenModels) ?? [] }
+    private var appearancePreferences: JSONValue? { serverConfig?["userPreferences"]?["appearance"] }
+    var bashSummaryMode: BashSummaryMode { BashSummaryMode(preference: appearancePreferences?["bashCollapsedSummaryMode"]?.string) }
+    var transcriptDensity: TranscriptDensity { TranscriptDensity(preference: appearancePreferences?["transcriptDensity"]?.string) }
+    /// The web sidebar's list preferences from the current server's config.
+    var listPreferences: ListPreferences { ListPreferences(config: serverConfig) }
+
+    /// Keeps the list on `listPreferences`, whichever copy of the config changed: the connect
+    /// load, a Settings edit or a change made elsewhere (`followConfig`).
+    private func trackListPreferences() {
+        let prefs = withObservationTracking { listPreferences } onChange: { [weak self] in
+            Task { @MainActor in self?.trackListPreferences() }
+        }
+        list?.preferences = prefs
+    }
+
+    @ObservationIgnored private var configTask: Task<Void, Never>?
+
+    /// AppConfigStore: each `config.onConfigChanged` re-reads the config, so a preference changed
+    /// on the web or another device shows here without reopening Settings. A (re)opened stream
+    /// re-reads it too, for changes made while it was down.
+    private func followConfig(_ c: APIClient, serverID: String?) {
+        configTask?.cancel()
+        let retry = configRetryDelay
+        configTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    for try await _ in c.subscribe("config/onConfigChanged", nil, opened: { await self?.reloadConfig(c, serverID: serverID) }) {
+                        await self?.reloadConfig(c, serverID: serverID)
+                    }
+                } catch {}
+                try? await Task.sleep(for: retry)
+            }
+        }
+    }
+
+    @ObservationIgnored var configRetryDelay: Duration = .seconds(3)
+
+    func reloadConfig(_ c: APIClient, serverID: String?) async {
+        guard let config = try? await c.call("config/getConfig"), servers.currentID == serverID else { return }
+        loadedConfig = config
+        serverSettings.applyRemote(config, serverID: serverID)
+    }
     /// The composer's picker, as the web's: hidden models only behind "Show all models".
     var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
     var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
@@ -198,6 +246,50 @@ final class AppModel {
         AgentChoices.resolveDefaultAgent(serverConfig?["userPreferences"]?["ai"]?["globalDefaults"]?["agentId"]?.string)
     }
     var defaultThinking: ThinkingLevel = .medium
+
+    // MARK: Personalization
+
+    /// The server's `appearance.theme`. Until this launch has read the config, the value last
+    /// seen for this server, so a cold launch does not flash the default theme first.
+    var serverTheme: String? {
+        guard let id = servers.currentID else { return nil }
+        guard let config = serverConfig else { return servers.defaults.string(forKey: Self.serverThemeKey(id)) }
+        return config["userPreferences"]?["appearance"]?["theme"]?.string
+    }
+
+    func rememberServerTheme() {
+        guard let id = servers.currentID, serverConfig != nil else { return }
+        servers.defaults.set(serverTheme, forKey: Self.serverThemeKey(id))
+    }
+
+    private static func serverThemeKey(_ serverID: String) -> String { "xum.serverTheme.\(serverID)" }
+    private static func lastWorkspaceKey(_ serverID: String) -> String { "xum.lastWorkspace.\(serverID)" }
+
+    /// Launch behavior applies once, on a cold launch with a server saved. A notification, a
+    /// deep link, a server switch or the user's own navigation before it is ready wins.
+    private var launchPending = false
+    /// The last workspace as this launch found it: a regular-width layout shows a fallback chat
+    /// before the config loads, and that chat replaces the saved one.
+    private var launchLastWorkspaceId: String?
+
+    /// The list and the config (which holds the preference) have both loaded.
+    var launchReady: Bool { list?.loaded == true && modelsLoaded }
+
+    func applyLaunchBehavior() {
+        guard launchPending, launchReady, let list else { return }
+        launchPending = false
+        guard tab == .workspaces, path.isEmpty, selectedWorkspaceId == nil, sheet == nil else { return }
+        let target = LaunchTarget.choose(
+            behavior: serverConfig?["userPreferences"]?["navigation"]?["launchBehavior"]?.string,
+            lastWorkspaceId: launchLastWorkspaceId,
+            workspaceExists: { list.workspace($0) != nil },
+            recentProjectPath: LaunchTarget.recentProjectPath(projects: list.projects, workspaces: list.visibleWorkspaces, activity: list.activity))
+        switch target {
+        case .list: break
+        case .newChat(let projectPath): sheet = .newChat(projectPath: projectPath)
+        case .workspace(let id): open(id)
+        }
+    }
 
     // MARK: Servers
 
@@ -362,7 +454,10 @@ final class AppModel {
         #if DEBUG
         UATLaunch.apply(to: servers)
         #endif
+        launchPending = servers.currentID != nil
+        launchLastWorkspaceId = servers.currentID.flatMap { servers.defaults.string(forKey: Self.lastWorkspaceKey($0)) }
         connectCurrent()
+        trackListPreferences()
         servers.providerOptions = { [weak self] id in
             guard let self, id == servers.currentID, let prefs = serverConfig?["userPreferences"] else { return nil }
             return ModelSettings.sendProviderOptions(prefs)
@@ -403,6 +498,7 @@ final class AppModel {
 
     func connectCurrent() {
         list?.stop()
+        configTask?.cancel()
         chatStores.forEach { close($0.value, of: $0.key) }
         chatStores = [:]
         chatOrder = []
@@ -426,10 +522,13 @@ final class AppModel {
         loadedConfig = nil
         modelsLoaded = false
         startLoadingModels()
+        followConfig(c, serverID: serverId)
+        l.preferences = listPreferences
     }
 
     func switchServer(_ id: String) {
         guard id != servers.currentID, let target = servers.server(id) else { return }
+        launchPending = false
         servers.currentID = id
         signInPath = []
         connectCurrent()
@@ -593,6 +692,7 @@ final class AppModel {
     }
 
     func open(_ workspaceId: String) {
+        launchPending = false
         tab = .workspaces
         selectedWorkspaceId = workspaceId
         path = [workspaceId]
@@ -616,6 +716,7 @@ final class AppModel {
 
     /// `http(s)://host/?token=…` opens the link sheet prefilled; a `xum://` link never carries a token.
     func handle(url: URL) {
+        launchPending = false
         let raw = url.absoluteString
         if url.scheme == "xum", url.host() == "open", let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "workspace" })?.value {
             open(id)

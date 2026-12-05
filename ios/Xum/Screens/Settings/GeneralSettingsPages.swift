@@ -3,11 +3,7 @@ import SwiftUI
 /// Server > Appearance: the web's General section (src/browser/features/Settings/Sections/GeneralSection.tsx).
 /// These are the server's user preferences, shared by Xum on the computer and in browsers.
 struct ServerAppearanceSettingsView: View {
-    static let themes = [
-        SettingOption(value: "auto", label: "Auto"), SettingOption(value: "light", label: "Light"),
-        SettingOption(value: "dark", label: "Dark"), SettingOption(value: "flexoki-light", label: "Flexoki Light"),
-        SettingOption(value: "flexoki-dark", label: "Flexoki Dark"),
-    ]
+    static let themes = ServerTheme.allCases.map { SettingOption(value: $0.rawValue, label: $0.label) }
     static let launch = [
         SettingOption(value: "dashboard", label: "Recent project"),
         SettingOption(value: "new-chat", label: "New chat on recent project"),
@@ -34,7 +30,7 @@ struct ServerAppearanceSettingsView: View {
                     await s.setPreference(["navigation", "launchBehavior"], .string($0))
                 }
             } footer: {
-                SettingsFooter("Applies to Xum on the computer and in browsers. This iPhone's look is under This iPhone > Appearance.")
+                SettingsFooter("Applies to Xum on the computer, in browsers and on this iPhone. This iPhone > Appearance can override the theme here.")
             }
             Section {
                 // GeneralSection.tsx:142, :151, :162

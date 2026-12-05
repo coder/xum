@@ -301,6 +301,12 @@ final class ServerSettingsStore {
         }
     }
 
+    /// A config the app re-read after `onConfigChanged`. A write in flight re-reads it again when done.
+    func applyRemote(_ fresh: JSONValue, serverID: String?) {
+        guard loadedServerID == serverID, currentServerID() == serverID else { return }
+        config = fresh
+    }
+
     /// Sends `calls` in order after `optimistic` updates the snapshot; a failure restores the
     /// last server value and keeps the error for the page.
     func send(_ calls: [SettingsCall], optimistic: ((inout JSONValue) -> Void)? = nil) async {

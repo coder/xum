@@ -1,5 +1,6 @@
 // For more info, see https://github.com/storybookjs/eslint-plugin-storybook#configuration-flat-config-format
 import storybook from "eslint-plugin-storybook";
+import oracles from "@tanstack/eslint-plugin-oracles";
 
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
@@ -1242,4 +1243,9 @@ export default defineConfig([
     },
   },
   ...storybook.configs["flat/recommended"],
+  // Oracle files (tests/oracles/*.oracle.ts, @tanstack/oracles): the rules that report an oracle
+  // that passes without enforcing its law. Inline disables have no effect in oracle files.
+  oracles.configs.recommended,
+  // State probes in production source must keep the one form the production build strips.
+  oracles.configs.production,
 ]);

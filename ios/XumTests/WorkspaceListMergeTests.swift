@@ -72,7 +72,7 @@ struct WorkspaceListMergeTests {
         s.applyMetadata(["type": "snapshot", "workspaces": [w]])
         await net.release("projects/list", [["/p/app", [:]]])
         await refresh.value
-        #expect(s.sections.flatMap(\.items).map(\.id) == ["w1"])
+        #expect(s.sections.flatMap(\.allItems).map(\.id) == ["w1"])
     }
 
     /// The web's syncProjects after a Settings write: New Chat reads the shared project configs.

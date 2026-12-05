@@ -56,6 +56,8 @@ struct ChatView: View {
     @State private var composerFocus = 0
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
+    /// The reader's own toggles of hyper density's work bundles, by message id.
+    @State private var workBundleExpanded: [String: Bool] = [:]
     /// The reply whose Start Here waits for its confirmation.
     @State private var startHereTarget: ChatMessage?
     @State private var startingHere = false
@@ -400,6 +402,7 @@ struct ChatView: View {
         var context: RowContext
         var showSource = false
         var startHereDisabled = false
+        var workBundleExpanded: Bool?
     }
 
     /// The rows that are not messages: error cards, the Interrupted line, the status line.
@@ -420,12 +423,16 @@ struct ChatView: View {
         /// The newest user row: steps cards of older turns start collapsed.
         var latestUserId: String?
         var turnActive: Bool
+        var bashSummaryMode: BashSummaryMode
+        var density: TranscriptDensity
+        /// The transcript's last tool call when it is a plan: its work bundle opens by default.
+        var tailPlanToolId: String?
     }
 
     /// The transcript follows the end while the reader is there (a streamed reply stays in
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        let messages = store.messages
+        let messages = SpecialMessage.foldingPeerTriggers(store.messages)
         let context = RowContext(
             inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
@@ -433,7 +440,10 @@ struct ChatView: View {
             planFileContent: planFile?.content,
             implementing: store.latestPlanToolId.map(store.implementingPlanIds.contains) ?? false,
             latestUserId: messages.last(where: { $0.role == .user })?.id,
-            turnActive: store.isStreaming || !store.caughtUp
+            turnActive: store.isStreaming || !store.caughtUp,
+            bashSummaryMode: model.bashSummaryMode,
+            density: model.transcriptDensity,
+            tailPlanToolId: messages.last(where: { !$0.tools.isEmpty })?.tools.last.flatMap { $0.name == "propose_plan" ? $0.id : nil }
         )
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
@@ -449,7 +459,8 @@ struct ChatView: View {
         let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
         for (i, m) in messages.enumerated() {
             let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
-                                 showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere)
+                                 showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
+                                 workBundleExpanded: workBundleExpanded[m.id])
             rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
             if shown[m.id] == nil { shown[m.id] = value }
             let tail = m.id == tailId
@@ -582,6 +593,8 @@ struct ChatView: View {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)
+        } else if let special = m.special {
+            SpecialMessageView(special: special, message: m)
         } else if m.role == .user {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
@@ -596,9 +609,16 @@ struct ChatView: View {
                 ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
             }
         } else {
+            let elements = bodyElements(m)
+            let work = elements.map(\.workElement)
+            let bundle = value.context.density == .hyper ? WorkBundle.of(work, message: m) : nil
+            let expanded = bundle.map { value.workBundleExpanded ?? $0.defaultExpanded(work, tailPlanToolId: value.context.tailPlanToolId) } ?? true
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(bodyElements(m)) { element in
-                    elementView(element, message: m, showSource: value.showSource, store: store)
+                if let bundle {
+                    WorkBundleHeader(bundle: bundle, expanded: expanded) { workBundleExpanded[m.id] = !expanded }
+                }
+                ForEach(elements[bundle?.shown(elements.count, expanded: expanded) ?? 0..<elements.count]) { element in
+                    elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode, store: store)
                 }
                 if value.footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
@@ -622,6 +642,11 @@ struct ChatView: View {
         }
         let id: String
         let kind: Kind
+
+        var workElement: WorkBundle.Element {
+            if case .text = kind { return .init(id: id, isText: true) }
+            return .init(id: id, isText: false)
+        }
     }
 
     /// Message parts with consecutive tool calls collapsed into group / plan elements.
@@ -632,8 +657,10 @@ struct ChatView: View {
         func flush() {
             var group: [ToolCall] = []
             func pushGroup() {
-                if !group.isEmpty {
-                    out.append(BodyElement(id: "grp-" + group.map(\.id).joined(separator: "-"), kind: .tools(group)))
+                if let first = group.first {
+                    // Named by its first call only: a new call must not make it a new card,
+                    // which dropped the reader's toggle and restarted every spinner in it.
+                    out.append(BodyElement(id: "grp-" + first.id, kind: .tools(group)))
                     group = []
                 }
             }
@@ -678,7 +705,8 @@ struct ChatView: View {
         return out
     }
 
-    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, store: ChatStore) -> some View {
+    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, bashSummaryMode: BashSummaryMode,
+                                         store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
             if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
@@ -686,7 +714,7 @@ struct ChatView: View {
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
-                          isLatestTurn: isLatestTurn(m, in: store.messages)) { tool in
+                          isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
@@ -731,7 +759,7 @@ struct ChatView: View {
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
     private func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
         let m = messages[i]
-        guard m.role == .assistant, !m.isStreaming, !m.parts.isEmpty else { return false }
+        guard m.role == .assistant, m.special == nil, !m.isStreaming, !m.parts.isEmpty else { return false }
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
