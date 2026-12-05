@@ -3757,25 +3757,23 @@ export class HistoryService {
       const workspaceDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(workspaceDir);
 
-      // A message without a sequence takes the next one; one that brings its own keeps it.
-      const explicit = message.metadata?.historySequence;
-      // An unsafe sequence (2^53, 1e300) would leave the counter where n + 1 can equal n.
-      if (explicit !== undefined && !isSafeNonNegativeInteger(explicit)) {
-        return Err(
-          `Refusing to append historySequence ${String(explicit)}; it is not a safe non-negative integer`
-        );
-      }
-      // The next sequence comes from the persisted max, so a stale recovered row cannot regress
-      // the counter and make the next live append look like a user edit/truncation in the renderer.
+      // A message without a sequence takes the next one; one that brings its own keeps it. The
+      // next comes from the persisted max, so a stale recovered row cannot regress the counter and
+      // make the next live append look like a user edit/truncation in the renderer.
       const next = this.getNextHistorySequence(workspaceId);
-      if (explicit !== undefined && explicit < next) {
+      const sequence = message.metadata?.historySequence ?? next;
+      if (sequence < next) {
         return Err(
-          `Refusing to append stale historySequence ${explicit}; next sequence is ${next}`
+          `Refusing to append stale historySequence ${sequence}; next sequence is ${next}`
         );
       }
-      const sequence = explicit ?? next;
-      // Past Number.MAX_SAFE_INTEGER the sequences are exhausted: the append fails (Err).
-      assert(isSafeNonNegativeInteger(sequence), "the next history sequence must be safe");
+      // An unsafe sequence (2^53, 1e300, or past Number.MAX_SAFE_INTEGER once the sequences are
+      // exhausted) would leave the counter where n + 1 can equal n.
+      if (!isSafeNonNegativeInteger(sequence)) {
+        return Err(
+          `Refusing to append historySequence ${String(sequence)}; it is not a safe non-negative integer`
+        );
+      }
       message.metadata = { ...message.metadata, historySequence: sequence };
       this.sequenceCounters.set(workspaceId, sequence + 1);
 

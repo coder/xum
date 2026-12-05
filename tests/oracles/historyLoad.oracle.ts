@@ -57,9 +57,10 @@
  * oversized file in its place); then appends (with and without an explicit sequence), appends on
  * a second live backend over the same files, and restarts. Constructed histories put the rotated
  * BOM boundary, every non-message JSON value, sequences at 2^53 - 2, 2^53 and 1e300 in a row, the
- * floor file and the input, a torn tail with two appends, a second backend's append between two
- * appends, an oversized boundary, both reset floors, a garbage-only file and a boundary with
- * malformed parts into every campaign. The driver runs a real HistoryService on a temporary root
+ * floor file and the input, a floor that leaves just the room the appends need, floor files no
+ * build wrote, appends with no chat.jsonl or an empty one, a torn tail with two appends, a second
+ * backend's append between two appends, an oversized boundary, both reset floors, a garbage-only
+ * file and a boundary with malformed parts into every campaign. The driver runs a real HistoryService on a temporary root
  * and records every read and every append's result.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
@@ -646,8 +647,11 @@ const FLOORS = [
   "fraction",
   "not JSON",
   "not an object",
-  // No floor file this build wrote: over 256 bytes, a directory, or a symbolic link to a floor
-  // (readHistorySequenceFloor opens with O_NOFOLLOW). Each holds a next above the rows.
+  // At the size bound: a floor padded with spaces to exactly 256 bytes still counts.
+  "256 bytes",
+  // No floor file this build wrote: over 256 bytes (its first 256 bytes a floor), a directory, or
+  // a symbolic link to a floor (readHistorySequenceFloor opens with O_NOFOLLOW). Each holds a next
+  // past the room the appends need, so a read that took it would run the sequences out.
   "oversized",
   "a directory",
   "a symlink",
@@ -845,9 +849,10 @@ function resolveFile(history: FileHistory, room: number): FilePlan {
     fraction: JSON.stringify({ next: 2.5 }),
     "not JSON": "{",
     "not an object": "7",
-    oversized: JSON.stringify({ next: Math.min(rows + 6, ceiling), pad: "x".repeat(300) }),
-    "a directory": JSON.stringify({ next: Math.min(rows + 6, ceiling) }),
-    "a symlink": JSON.stringify({ next: Math.min(rows + 6, ceiling) }),
+    "256 bytes": JSON.stringify({ next: Math.min(rows + 6, ceiling) }).padEnd(256),
+    oversized: JSON.stringify({ next: ceiling + 1 }).padEnd(300),
+    "a directory": JSON.stringify({ next: ceiling + 1 }),
+    "a symlink": JSON.stringify({ next: ceiling + 1 }),
   };
   return {
     archive: archive.length > 0 ? archive : null,
@@ -979,8 +984,8 @@ const modelLines = (plan: FilePlan): ModelLine[] =>
 // The driver.
 // ---------------------------------------------------------------------------------------------
 
-/** A call's record: what it returned, its Err, or what it threw. */
-type Outcome<T> = { ok: T } | { err: string } | { threw: string };
+/** A call's record: what it returned, its Err, what it threw, or that it never settled. */
+type Outcome<T> = { ok: T } | { err: string } | { threw: string } | { hung: string };
 
 interface Root {
   service: HistoryService;
@@ -992,13 +997,29 @@ interface Root {
 
 const scrub = (text: string, root: string) => text.split(root).join("<root>").slice(0, 300);
 
+/**
+ * A call that has not settled by then never will: a lock the service waits on itself bricks the
+ * workspace as surely as a throw. Legal calls settle in seconds, even over a 3 MiB line under the
+ * gap check's instrumentation. The history stops there (every later call would wait on the same
+ * lock), so its failure comes before half its test's limit and is reported in time.
+ */
+const SETTLE_MS = 30_000;
+
 async function attempt<T, R>(
   root: string,
   call: () => Promise<{ success: true; data: T } | { success: false; error: string }>,
   view: (data: T) => R
 ): Promise<Outcome<R>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pending = (async () => call())();
+  // The call may still settle after the deadline, against a root that cleanup removed.
+  pending.catch(() => undefined);
+  const hung = new Promise<"hung">((resolve) => {
+    timer = setTimeout(() => resolve("hung"), SETTLE_MS);
+  });
   try {
-    const result = await call();
+    const result = await Promise.race([pending, hung]);
+    if (result === "hung") return { hung: `the call did not settle in ${SETTLE_MS / 1000} s` };
     return result.success ? { ok: view(result.data) } : { err: scrub(result.error, root) };
   } catch (error) {
     return {
@@ -1007,7 +1028,14 @@ async function attempt<T, R>(
         root
       ),
     };
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+/** A call that hung ends the history, once its outcome is recorded. */
+function endIfHung(outcome: Outcome<unknown>): void {
+  if ("hung" in outcome) throw new Error(outcome.hung);
 }
 
 async function openRoot(plan: FilePlan): Promise<Root> {
@@ -1109,7 +1137,11 @@ async function observeReads(
         (data) => data.map(fingerprint)
       ),
   };
-  for (const read of READS) observe(`${label}: ${read}`, await reads[read]());
+  for (const read of READS) {
+    const outcome = await reads[read]();
+    observe(`${label}: ${read}`, outcome);
+    endIfHung(outcome);
+  }
 }
 
 const expectedFor = (expected: ExpectedReads, read: Read): unknown =>
@@ -1137,6 +1169,7 @@ function outcomeAt<T>(
     return { verdict: violation(checkpoint, "the driver recorded no result", law) };
   if ("threw" in outcome)
     return { verdict: violation(checkpoint, `the call threw ${outcome.threw}`, "no brick") };
+  if ("hung" in outcome) return { verdict: violation(checkpoint, outcome.hung, "no brick") };
   return { outcome };
 }
 
@@ -1404,7 +1437,7 @@ oracleProperty({
   law: {
     statement:
       "For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the rows from the latest durable boundary on (or past the latest reset floor), archive first, in file order; getHistoryWindowFromLatestBoundary the newest of them (the whole epoch when its lines fit maxRows, else the kept newest lines trimmed to the first user row after an assistant row, or not-windowable); iterateFullHistory (forward and backward) every row and getLastMessages(n) the last n. A row is a line that, after trim(), parses as a message (string id, role user, assistant or system, metadata absent or a plain object, parts passing the parts schema), read back with the documented normalizations; the same holds on a new service over the same files.",
-    authority: `${AGENTS} historyService.ts, the docs of getHistoryFromLatestBoundary ("Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), getHistoryWindowFromLatestBoundary (with the readProviderHistoryWindow contract in historyScanner.ts) and iterateFullHistory ("Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts:28-29 ("malformed persisted boundary metadata should be ignored"); historyService.test.ts "should skip malformed JSON lines" and "does not treat malformed compactionBoundary rows as structural boundaries"; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound). ${DECISION_TRIM} ${DECISION_FILTER}`,
+    authority: `${AGENTS} historyService.ts, the docs of getHistoryFromLatestBoundary ("Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), getHistoryWindowFromLatestBoundary (with the readProviderHistoryWindow contract in historyScanner.ts) and iterateFullHistory ("Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts isDurableCompactionBoundaryMarker ("malformed persisted boundary metadata should be ignored"); historyService.test.ts "should skip malformed JSON lines" and "does not treat malformed compactionBoundary rows as structural boundaries"; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound). ${DECISION_TRIM} ${DECISION_FILTER}`,
     limits:
       "Reset floors come only from a user row of reset kind or an unreadable line holding the reset marker, and none is over the line limit. No row repeats byte for byte across the archive and chat.jsonl. The archive ends in a newline. No file is replaced during a read (providerPrivacy:385 expects an error there). maxBytes never binds the window.",
   },
@@ -1765,6 +1798,7 @@ async function driveOps(
           filesChanged: before !== (await filesDigest(root)),
         };
         observe(`op ${index}: append`, record);
+        endIfHung(outcome);
         if ("ok" in outcome && Number.isSafeInteger(assigned))
           held = Math.max(held, assigned as number);
       }
@@ -1834,6 +1868,12 @@ const opsReached = (plan: OpsPlan): string[] => {
   const restartIndex = plan.ops.findIndex((op) => op.kind === "restart");
   return [
     ...(staleCounter(plan) ? ["a second backend appended between two appends"] : []),
+    ...(appends.length > 0 && (plan.chat === null || plan.chat.length === 0)
+      ? ["append to a missing or empty chat.jsonl"]
+      : []),
+    ...(NO_FLOOR_FILE.has(plan.floorName) && appends.some(({ op }) => consumes(op.sequence))
+      ? ["append past a floor file no build wrote"]
+      : []),
     ...(outOfOrder(plan.chat ?? []) ? ["out-of-order sequences in chat.jsonl"] : []),
     ...(appends.some(({ op }) => op.boundary && consumes(op.sequence))
       ? ["boundary appended"]
@@ -1871,6 +1911,8 @@ const opsReached = (plan: OpsPlan): string[] => {
 };
 const OPS_MEASURED = [
   "a second backend appended between two appends",
+  "append to a missing or empty chat.jsonl",
+  "append past a floor file no build wrote",
   "out-of-order sequences in chat.jsonl",
   "boundary appended",
   "append after a restart",
@@ -1909,6 +1951,9 @@ const ROUND_TRIP_STATES = [
   "torn tail then two appends",
   "normalized append",
   "explicit sequence accepted",
+  "append to a missing or empty chat.jsonl",
+  "floor above the rows",
+  "append past a floor file no build wrote",
 ];
 
 oracleProperty({
@@ -1987,6 +2032,37 @@ oracleProperty({
             op("append", appendNamed("user text"), "near the maximum")
           ),
       },
+      // The first append of a workspace with no history files, then to an empty chat.jsonl.
+      ...[false, true].map((empty) => ({
+        name: empty ? "appends to an empty chat.jsonl" : "appends with no history files",
+        enters: ["append to a missing or empty chat.jsonl"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+          archive: [],
+          chat: [],
+          tornEnd: empty,
+          floor: floorNamed("absent"),
+        }),
+      })),
+      {
+        // The floor leaves exactly the room the appends need: one sequence skipped runs them out.
+        name: "a floor just below the maximum, then two appends",
+        enters: ["floor above the rows"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+          floor: floorNamed("near the maximum"),
+          base: 0,
+        }),
+      },
+      ...(["oversized", "a symlink"] as const).map((floor) => ({
+        name: `${floor === "a symlink" ? "a linked" : "an oversized"} floor file, then two appends`,
+        enters: ["append past a floor file no build wrote"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+          floor: floorNamed(floor),
+          base: 0,
+        }),
+      })),
     ],
   },
   resolve: resolveOps,
@@ -2005,6 +2081,7 @@ oracleProperty({
           return violation(checkpoint, "the driver recorded no append", "append round-trips");
         if ("threw" in record.outcome)
           return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
+        if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
         if (refused(op.sequence)) {
           if ("ok" in record.outcome)
             return violation(
@@ -2215,6 +2292,7 @@ oracleProperty({
         return violation(checkpoint, "the driver recorded no append", "sequences are fresh");
       if ("threw" in record.outcome)
         return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
+      if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
       if (refused(op.sequence)) {
         if ("ok" in record.outcome)
           return violation(
@@ -2339,6 +2417,7 @@ oracleProperty({
         (observation.value as Outcome<unknown>);
       if ("threw" in outcome)
         return violation(observation.checkpoint, `the call threw ${outcome.threw}`, "no brick");
+      if ("hung" in outcome) return violation(observation.checkpoint, outcome.hung, "no brick");
       const index = /^op (\d+): append$/.exec(observation.checkpoint)?.[1];
       const op = index === undefined ? undefined : plan.ops[Number(index)];
       const mayRefuse = op?.kind === "append" && refused(op.sequence);
