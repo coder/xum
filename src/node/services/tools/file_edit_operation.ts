@@ -16,7 +16,7 @@ import type { Runtime } from "@/node/runtime/Runtime";
 import { readFileBytes, writeFileString } from "@/node/utils/runtime/helpers";
 import { getErrorMessage } from "@/common/utils/errors";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
-import { decodeEditableText } from "./editableText";
+import { decodeEditableText, type EditableText } from "./editableText";
 
 type FileEditOperationResult<TMetadata> =
   | {
@@ -104,6 +104,29 @@ async function waitForFileEditOrAbort<TMetadata>(
 }
 
 /**
+ * The file's text for an edit, or why it cannot be edited. The bytes are decoded here, not by a
+ * lenient reader: the edit writes back every byte it read, so only text that decodes exactly may
+ * be edited (every runtime's readFile streams the stored bytes, so SSH and Docker files decode
+ * the same way).
+ */
+async function readEditableFile(
+  runtime: Runtime,
+  path: string,
+  abortSignal?: AbortSignal
+): Promise<EditableText> {
+  let bytes: Uint8Array;
+  try {
+    bytes = await readFileBytes(runtime, path, abortSignal);
+  } catch (err) {
+    if (err instanceof RuntimeError) {
+      return { success: false, error: err.message };
+    }
+    throw err;
+  }
+  return decodeEditableText(bytes);
+}
+
+/**
  * Shared execution pipeline for file edit tools.
  * Handles validation, file IO, diff generation, and common error handling.
  */
@@ -182,26 +205,11 @@ export async function executeFileEditOperation<TMetadata>({
         };
       }
 
-      // Read the bytes and decode them here, not in a lenient reader: the edit writes back
-      // every byte it read, so only text that decodes exactly may be edited (every runtime's
-      // readFile streams the stored bytes, so SSH and Docker files decode the same way).
-      let bytes: Uint8Array;
-      try {
-        bytes = await readFileBytes(config.runtime, resolvedPath, abortSignal);
-      } catch (err) {
-        if (err instanceof RuntimeError) {
-          return {
-            success: false,
-            error: err.message,
-          };
-        }
-        throw err;
+      const read = await readEditableFile(config.runtime, resolvedPath, abortSignal);
+      if (!read.success) {
+        return { success: false, error: read.error };
       }
-      const decoded = decodeEditableText(bytes);
-      if (!decoded.success) {
-        return { success: false, error: decoded.error };
-      }
-      const originalContent = decoded.text;
+      const originalContent = read.text;
 
       const operationResult = await operation(originalContent);
       if (!operationResult.success) {

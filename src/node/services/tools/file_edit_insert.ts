@@ -73,52 +73,13 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
         const exists = await fileExists(config.runtime, resolvedPath, abortSignal);
 
         if (!exists) {
-          let created: InsertOperationSuccess | InsertOperationFailure;
-          try {
-            created = await createMissingFile(
-              config.runtime,
-              { path, resolvedPath },
-              content,
-              { insert_before, insert_after },
-              abortSignal
-            );
-          } catch (err) {
-            if (err instanceof RuntimeError) {
-              return {
-                success: false,
-                error: err.message,
-              };
-            }
-            throw err;
-          }
-          if (!created.success) {
-            return created;
-          }
-
-          // Record file state for post-compaction attachment tracking
-          if (config.recordFileState) {
-            try {
-              const newStat = await config.runtime.stat(resolvedPath, abortSignal);
-              await config.recordFileState(resolvedPath, {
-                content: created.newContent,
-                timestamp: newStat.modifiedTime.getTime(),
-              });
-            } catch {
-              // File stat failed, skip recording
-            }
-          }
-
-          const diff = generateDiff(resolvedPath, "", created.newContent);
-          return {
-            success: true,
-            diff: FILE_EDIT_DIFF_OMITTED_MESSAGE,
-            ui_only: {
-              file_edit: {
-                diff,
-              },
-            },
-            ...(pathWarning && { warning: pathWarning }),
-          };
+          return await insertIntoMissingFile(
+            config,
+            { path, resolvedPath, pathWarning },
+            content,
+            { insert_before, insert_after },
+            abortSignal
+          );
         }
 
         return executeFileEditOperation({
@@ -148,6 +109,56 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
     },
   });
 };
+
+/** The tool's result for an insert into a missing file, the created file recorded. */
+async function insertIntoMissingFile(
+  config: ToolConfiguration,
+  file: { path: string; resolvedPath: string; pathWarning?: string },
+  content: string,
+  anchors: InsertContentOptions,
+  abortSignal?: AbortSignal
+): Promise<FileEditInsertToolResult> {
+  let created: InsertOperationSuccess | InsertOperationFailure;
+  try {
+    created = await createMissingFile(config.runtime, file, content, anchors, abortSignal);
+  } catch (err) {
+    if (err instanceof RuntimeError) {
+      return {
+        success: false,
+        error: err.message,
+      };
+    }
+    throw err;
+  }
+  if (!created.success) {
+    return created;
+  }
+
+  // Record file state for post-compaction attachment tracking
+  if (config.recordFileState) {
+    try {
+      const newStat = await config.runtime.stat(file.resolvedPath, abortSignal);
+      await config.recordFileState(file.resolvedPath, {
+        content: created.newContent,
+        timestamp: newStat.modifiedTime.getTime(),
+      });
+    } catch {
+      // File stat failed, skip recording
+    }
+  }
+
+  const diff = generateDiff(file.resolvedPath, "", created.newContent);
+  return {
+    success: true,
+    diff: FILE_EDIT_DIFF_OMITTED_MESSAGE,
+    ui_only: {
+      file_edit: {
+        diff,
+      },
+    },
+    ...(file.pathWarning && { warning: file.pathWarning }),
+  };
+}
 
 /**
  * An insert into a missing file, which reads as empty: without an anchor it creates the file
