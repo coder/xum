@@ -83,12 +83,31 @@ final class ActivityLineStore {
         instructions = ChatInstructions(json: v)
     }
 
-    /// Writes the edit; the reply is the settled value.
-    func saveInstructions(_ new: ChatInstructions) async throws {
-        guard new != instructions else { return }
-        let v = try await call("workspace/setAdditionalSystemContext", [
-            "workspaceId": .string(workspaceId), "content": .string(new.content), "enabled": .bool(new.enabled),
-        ])
-        instructions = ChatInstructions(json: v)
+    /// An edit not yet written, and whether a write is in flight (queueAdditionalSystemContextSave).
+    private(set) var pendingInstructions: ChatInstructions?
+    private(set) var savingInstructions = false
+    private(set) var instructionsSaveError: String?
+
+    /// Queues an edit as it is made, as the web editor does, so the next turn already sends it.
+    /// One write at a time; edits made meanwhile coalesce into the next, and each reply is the
+    /// settled value.
+    func queueInstructions(_ next: ChatInstructions) async {
+        pendingInstructions = next
+        guard !savingInstructions else { return }
+        savingInstructions = true
+        defer { savingInstructions = false }
+        while let next = pendingInstructions {
+            pendingInstructions = nil
+            guard next != instructions else { continue }
+            do {
+                let v = try await call("workspace/setAdditionalSystemContext", [
+                    "workspaceId": .string(workspaceId), "content": .string(next.content), "enabled": .bool(next.enabled),
+                ])
+                instructions = ChatInstructions(json: v)
+                instructionsSaveError = nil
+            } catch {
+                instructionsSaveError = "Not saved: \(error.localizedDescription)"
+            }
+        }
     }
 }

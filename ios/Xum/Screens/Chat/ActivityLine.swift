@@ -159,7 +159,9 @@ struct ActivityPanel: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                let chips = state.chips
+                // Chat Instructions stay editable from the menu while off or blank, when they have
+                // no chip (the web's Instructions tab).
+                let chips = state.chips + (open == .instructions && !state.chips.contains(.instructions) ? [.instructions] : [])
                 if chips.count > 1 {
                     Picker("Activity", selection: Binding(get: { open ?? chips[0] }, set: { open = $0 })) {
                         ForEach(chips) { Text(tabTitle($0, state: state)).tag($0) }
@@ -421,13 +423,11 @@ struct BashOutputView: View {
 }
 
 /// The Chat Instructions editor (the web's Instructions tab): appended to the system prompt on
-/// every turn of this chat. It saves when the panel closes or the switch flips.
+/// every turn of this chat. Every edit is queued for saving as it is made.
 private struct InstructionsEditor: View {
     let lineStore: ActivityLineStore
     @State private var draft = ChatInstructions(content: "", enabled: true)
     @State private var seeded = false
-    @State private var saving = false
-    @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -440,30 +440,31 @@ private struct InstructionsEditor: View {
                 .frame(minHeight: 120)
                 .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
             Toggle(draft.enabled ? "Enabled" : "Disabled", isOn: $draft.enabled)
-                .onChange(of: draft.enabled) { Task { await save() } }
+                .toggleStyle(.xumSwitch)
+            let error = lineStore.instructionsSaveError
+            let saving = lineStore.savingInstructions || lineStore.pendingInstructions != nil
             Text(error ?? (saving ? "Saving…" : draft.enabled ? "Saved · in effect every turn" : "Saved · not sent to the agent"))
                 .textStyle(.meta).foregroundStyle(error == nil ? XumColor.contentSecondary : XumColor.destructive)
             Spacer(minLength: 0)
         }
+        .disabled(!seeded)
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
-        .onAppear {
-            guard !seeded, let current = lineStore.instructions else { return }
-            seeded = true
-            draft = current
+        // Read again on open, so an edit made on another client is not typed over (editing is off
+        // while it loads, as on the web); a failed read falls back to the last one.
+        .task {
+            await lineStore.loadInstructions()
+            seed()
         }
-        .onDisappear { Task { await save() } }
+        .onChange(of: draft) {
+            guard seeded else { return }
+            Task { await lineStore.queueInstructions(draft) }
+        }
     }
 
-    private func save() async {
-        guard seeded else { return }
-        saving = true
-        defer { saving = false }
-        do {
-            try await lineStore.saveInstructions(draft)
-            error = nil
-        } catch {
-            self.error = "Not saved: \(error.localizedDescription)"
-        }
+    private func seed() {
+        guard !seeded, let current = lineStore.instructions else { return }
+        draft = current
+        seeded = true
     }
 }

@@ -209,10 +209,32 @@ struct ActivityLineStoreTests {
         let s = store(calls)
         await s.loadInstructions()
         #expect(s.instructions == ChatInstructions(content: "a", enabled: true))
-        try await s.saveInstructions(ChatInstructions(content: "b ", enabled: false))
+        await s.queueInstructions(ChatInstructions(content: "b ", enabled: false))
         #expect(s.instructions == ChatInstructions(content: "b", enabled: false))
-        try await s.saveInstructions(ChatInstructions(content: "b", enabled: false))
+        await s.queueInstructions(ChatInstructions(content: "b", enabled: false))
         #expect(calls.made.filter { $0.0 == "workspace/setAdditionalSystemContext" }.count == 1)
+    }
+
+    /// Typing while a write is in flight sends only the newest text next, never an older one after it.
+    @Test func editsMadeDuringAWriteCoalesceIntoTheNext() async {
+        var sent: [String] = []
+        var release: CheckedContinuation<Void, Never>?
+        let s = ActivityLineStore(workspaceId: "ws", call: { _, body in
+            let content = body?["content"]?.string ?? ""
+            sent.append(content)
+            if sent.count == 1 { await withCheckedContinuation { release = $0 } }
+            return ["content": .string(content), "enabled": true]
+        }, subscribe: { _, _ in AsyncThrowingStream { $0.finish() } })
+        let first = Task { await s.queueInstructions(ChatInstructions(content: "a", enabled: true)) }
+        while release == nil { await Task.yield() }
+        await s.queueInstructions(ChatInstructions(content: "ab", enabled: true))
+        await s.queueInstructions(ChatInstructions(content: "abc", enabled: true))
+        #expect(s.savingInstructions)
+        release?.resume()
+        await first.value
+        #expect(sent == ["a", "abc"])
+        #expect(s.instructions?.content == "abc")
+        #expect(!s.savingInstructions && s.pendingInstructions == nil)
     }
 
     @Test func outputReadsUnwrapTheResult() async throws {

@@ -822,6 +822,8 @@ struct ChatView: View {
             if kind != nil, sizeClass == .regular {
                 showInfo = false
                 selectedToolId = nil
+                // List, chat and panel do not fit side by side, as for the info and tool panels.
+                model.splitColumns = .detailOnly
             }
             withAnimation { openActivity = kind }
         })
@@ -1036,6 +1038,7 @@ struct ChatView: View {
                         WorkspaceActionItems(workspace: workspace, surface: .chat)
                         Divider()
                     }
+                    Button("Chat Instructions") { activityBinding.wrappedValue = .instructions }
                     Button("Refresh") {
                         store?.stop()
                         store?.start()
