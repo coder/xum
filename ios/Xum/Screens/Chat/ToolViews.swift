@@ -175,7 +175,7 @@ struct ToolGroupCard: View {
         VStack(spacing: 0) {
             Button {
                 layoutIntent?()
-                withAnimation(.easeOut(duration: 0.2)) { userExpanded = !expanded }
+                userExpanded = !expanded
             } label: { headerRow }
                 .buttonStyle(.plain)
                 .accessibilityLabel(headerAccessibility)
@@ -185,7 +185,7 @@ struct ToolGroupCard: View {
                     if hidden > 0 {
                         Button {
                             layoutIntent?()
-                            withAnimation(.easeOut(duration: 0.2)) { showAll = true }
+                            showAll = true
                         } label: {
                             Text(StepWindow.earlierLabel(hidden))
                                 .textStyle(.callout)
@@ -386,7 +386,7 @@ struct WorkBundleHeader: View {
     var body: some View {
         Button {
             layoutIntent?()
-            withAnimation(.easeOut(duration: 0.2)) { onToggle() }
+            onToggle()
         } label: {
             HStack(spacing: 8) {
                 if bundle.isActive, bundle.startedAt != nil {
@@ -431,7 +431,7 @@ struct TaskAwaitPollsRow: View {
     var body: some View {
         Button {
             layoutIntent?()
-            withAnimation(.easeOut(duration: 0.2)) { onToggle() }
+            onToggle()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "chevron.right")

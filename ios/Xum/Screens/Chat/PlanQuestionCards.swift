@@ -196,7 +196,7 @@ struct AnsweredQuestionsLine: View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 layoutIntent?()
-                withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))

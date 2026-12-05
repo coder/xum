@@ -124,6 +124,12 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var isAnimatingToEnd = false
     /// The status bar tap's scroll: rows measured on the way must not pull it back.
     private var isScrollingToTop = false
+    /// When an animated scroll that has not reported its end counts as over. UIKit drops
+    /// `scrollViewDidEndScrollingAnimation` when another offset change cuts the animation
+    /// short, and `scrollViewDidScrollToTop` when the view is already at the top; a flag left
+    /// set skipped every later correction, so the end stayed under the composer.
+    private var programmaticScrollDeadline: CFTimeInterval = 0
+    private static let programmaticScrollTimeout: CFTimeInterval = 1
     /// This drag already checked out the keyboard, so it ends editing at most once.
     private var dragDismissed = false
     /// From a snapshot apply until the next layout pass corrects the offset, frames already
@@ -168,6 +174,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             cell.contentConfiguration = UIHostingConfiguration {
                 // A reused cell must not carry another row's view state.
                 self.content(id).id(id)
+                    // A row whose content changed size draws in its old height for a frame
+                    // before the cell resizes; centered, it shifted by half the change.
+                    .frame(maxHeight: .infinity, alignment: .top)
                     .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
                         self?.userToggled(id, revealEnd: revealEnd)
                     })
@@ -272,8 +281,14 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             isRevealed = true
             scroller.settle()
             collectionView.alpha = 1
-        } else if isAnimatingToEnd || isScrollingToTop {
+        } else if isAnimatingToEnd || isScrollingToTop, CACurrentMediaTime() < programmaticScrollDeadline {
             return
+        } else if isAnimatingToEnd {
+            isAnimatingToEnd = false
+            scroller.settle()
+        } else if isScrollingToTop {
+            isScrollingToTop = false
+            scroller.holdPlace()
         } else if case .following = scroller.mode, collectionView.isTracking {
             return
         } else {
@@ -304,7 +319,10 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
 
     func setOffset(_ offset: CGFloat, animated: Bool) {
         let animates = animated && abs(offset - collectionView.contentOffset.y) > 0.5
-        if animates { isAnimatingToEnd = true }
+        if animates {
+            isAnimatingToEnd = true
+            programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
+        }
         collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: offset), animated: animates)
     }
 
@@ -395,6 +413,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         isAnimatingToEnd = false
         isScrollingToTop = true
+        programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
         return true
     }
 

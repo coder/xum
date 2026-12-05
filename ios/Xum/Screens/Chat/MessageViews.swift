@@ -161,7 +161,7 @@ struct ThinkingBlock: View {
     private var header: some View {
         Button {
             layoutIntent?()
-            withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+            expanded.toggle()
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "chevron.right")
@@ -306,7 +306,7 @@ struct CompactionCard: View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
                 layoutIntent?()
-                withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 13, weight: .semibold))
@@ -343,7 +343,7 @@ struct CompactionCard: View {
                 if !expanded, message.text.count > 240 || ChatFormat.lineCount(message.text) > 4 {
                     Button("Show summary") {
                         layoutIntent?()
-                        withAnimation(.easeOut(duration: 0.2)) { expanded = true }
+                        expanded = true
                     }
                         .textStyle(.callout)
                         .foregroundStyle(XumColor.contentLink)
