@@ -61,6 +61,9 @@ struct ChatView: View {
     @State private var startingHere = false
     /// The transcript's visible height and whether the keyboard is up (the one-dock rule).
     @State private var transcriptHeight: CGFloat = 1000
+    @State private var docksHeight: CGFloat = 0
+    /// The docks' height the last time none was folded.
+    @State private var expandedDocksHeight: CGFloat?
     @State private var keyboardUp = false
     /// The window's bottom inset without the keyboard: the home indicator's room.
     @State private var homeIndicatorInset: CGFloat = 0
@@ -497,7 +500,8 @@ struct ChatView: View {
             // server has caught up avoids watching the list jump to the bottom.
             // A reconnect keeps the last transcript on screen until the new replay swaps in.
             .opacity(store.hasLoaded || store.replayFailed ? 1 : 0)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: { transcriptHeight = $0 }
+            // The stack already sits inside the safe area: its proxy still reports the insets.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { transcriptHeight = $0 }
             if !store.hasLoaded, !store.replayFailed {
                 ProgressView().controlSize(.regular)
             }
@@ -741,16 +745,24 @@ struct ChatView: View {
     }
 
     @ViewBuilder private func bottomArea(_ store: ChatStore) -> some View {
-        let short = keyboardUp || transcriptHeight < ChatDock.shortTranscript
+        let short = keyboardUp || ChatDock.isShort(transcript: transcriptHeight, docks: docksHeight, expandedDocks: expandedDocksHeight)
         let docks = ChatDock.visible(presentDocks(store), short: short)
         VStack(spacing: 10) {
             // Shown with the transcript, not before: chips mounting after it would move it.
             if store.hasLoaded {
                 ObservationScope { ActivityLine(state: activityState(store), open: activityBinding) }
             }
-            ForEach(docks.shown, id: \.self) { dock in
-                dockView(dock, store: store, hidden: dock == docks.shown.last ? docks.hidden : 0)
-                    .transition(.opacity)
+            if !docks.shown.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(docks.shown, id: \.self) { dock in
+                        dockView(dock, store: store, hidden: dock == docks.shown.last ? docks.hidden : 0)
+                            .transition(.opacity)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    docksHeight = height
+                    if docks.hidden == 0 { expandedDocksHeight = height }
+                }
             }
             if let approval = store.openApproval {
                 SandboxApprovalCard(approval: approval, busy: store.answersInFlight.contains(approval.toolCallId)) { approved in

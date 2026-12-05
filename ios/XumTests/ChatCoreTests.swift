@@ -63,6 +63,25 @@ struct ChatActivityTests {
         #expect(ChatDock.visible([.queued], short: true) == ([.queued], 0))
     }
 
+    /// The layout loop: the decision folds or unfolds the docks, which hands their room to the
+    /// transcript or takes it back, and the next layout decides again.
+    private func settledShort(roomAboveComposer room: CGFloat, allDocks: CGFloat, oneDock: CGFloat) -> [Bool] {
+        var docks: CGFloat = 0, expanded: CGFloat?, decisions: [Bool] = []
+        for _ in 0..<6 {
+            let short = ChatDock.isShort(transcript: room - docks, docks: docks, expandedDocks: expanded)
+            decisions.append(short)
+            docks = short ? oneDock : allDocks
+            if !short { expanded = docks }
+        }
+        return decisions
+    }
+
+    @Test func foldingTheDocksDoesNotUnfoldThemAgain() {
+        // Every dock leaves the transcript 160 pt, one dock 250 pt: above the limit.
+        #expect(settledShort(roomAboveComposer: 330, allDocks: 170, oneDock: 80) == [false] + Array(repeating: true, count: 5))
+        #expect(settledShort(roomAboveComposer: 500, allDocks: 170, oneDock: 80) == Array(repeating: false, count: 6))
+    }
+
     @Test func reconnectBackoff() {
         #expect((1...6).map(ReconnectBackoff.delay(attempt:)) == [1, 2, 4, 8, 15, 15])
         #expect([64, 65, Int.max].map(ReconnectBackoff.delay(attempt:)) == [15, 15, 15])
