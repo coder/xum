@@ -68,43 +68,97 @@ struct WorkingSpinner: View {
     var size: CGFloat = XumMetrics.statusGlyph
 
     var body: some View {
-        if reduceMotion {
-            arc
-        } else {
-            arc.modifier(Spinning())
-        }
-    }
-
-    // Lucide draws Loader2 on a 24 pt grid: radius 9, stroke 2.
-    private var arc: some View {
-        Circle()
-            .trim(from: 0, to: 0.8)
-            .stroke(color, style: StrokeStyle(lineWidth: max(1.5, size * 2 / 24), lineCap: .round))
-            .padding(size * 3 / 24)
+        SpinnerArc(color: color, lineWidth: max(1.5, size * 2 / 24), inset: size * 3 / 24, spinning: !reduceMotion)
             .frame(width: size, height: size)
     }
 }
 
-/// One turn a second as a render-server animation, so a spinner costs no main-thread work per
-/// frame. The repeating animation is scoped to the rotation: as a `value:` animation it also took
-/// the row's own move or resize in the update that started it (a list row appearing mid-layout)
-/// and repeated that forever, so the glyph orbited around its place.
-private struct Spinning: ViewModifier {
-    @State private var isSpinning = false
+/// The arc as a layer turned by Core Animation. A SwiftUI repeating rotation was driven by view
+/// state, so every list reload that reused the row's cell (onDisappear/onAppear) restarted it,
+/// and the restarts stacked: the glyph sped up and slowed down within each turn. A layer
+/// animation is independent of SwiftUI's updates, and its phase comes from the media clock, so
+/// re-adding it (a new window, a return from the background) continues the same turn and every
+/// spinner on screen turns together.
+private struct SpinnerArc: UIViewRepresentable {
+    let color: Color
+    let lineWidth: CGFloat
+    let inset: CGFloat
+    let spinning: Bool
 
-    func body(content: Content) -> some View {
-        content
-            .animation(.linear(duration: 1).repeatForever(autoreverses: false)) {
-                $0.rotationEffect(.degrees(isSpinning ? 360 : 0))
-            }
-            .onAppear { isSpinning = true }
-            // Reset off screen so the next appearance starts a fresh animation: a reused list
-            // cell or a return from the background can drop the running one.
-            .onDisappear {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { isSpinning = false }
-            }
+    func makeUIView(context: Context) -> SpinnerArcView { SpinnerArcView() }
+
+    func updateUIView(_ view: SpinnerArcView, context: Context) {
+        view.configure(color: UIColor(color), lineWidth: lineWidth, inset: inset, spinning: spinning)
+    }
+}
+
+final class SpinnerArcView: UIView {
+    private let arc = CAShapeLayer()
+    private var color = UIColor.clear
+    private var inset: CGFloat = 0
+    private var spinning = false
+    private static let turnKey = "turn"
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        arc.fillColor = nil
+        arc.lineCap = .round
+        arc.strokeEnd = 0.8
+        layer.addSublayer(arc)
+        registerForTraitChanges(UITraitCollection.systemTraitsAffectingColorAppearance + [XumPaletteTrait.self]) { (view: SpinnerArcView, _: UITraitCollection) in
+            view.applyColor()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(resume), name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func configure(color: UIColor, lineWidth: CGFloat, inset: CGFloat, spinning: Bool) {
+        self.color = color
+        arc.lineWidth = lineWidth
+        if inset != self.inset { self.inset = inset; setNeedsLayout() }
+        applyColor()
+        if spinning != self.spinning { self.spinning = spinning; resume() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arc.frame = bounds
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        // Starts at 3 o'clock and runs clockwise, as SwiftUI's trimmed Circle.
+        arc.path = UIBezierPath(arcCenter: CGPoint(x: rect.midX, y: rect.midY), radius: max(0, rect.width / 2),
+                                startAngle: 0, endAngle: 2 * .pi, clockwise: true).cgPath
+        CATransaction.commit()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        resume()
+    }
+
+    private func applyColor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arc.strokeColor = color.resolvedColor(with: traitCollection).cgColor
+        CATransaction.commit()
+    }
+
+    @objc private func resume() {
+        arc.removeAnimation(forKey: Self.turnKey)
+        guard spinning, window != nil else { return }
+        let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+        turn.fromValue = 0
+        turn.toValue = 2 * Double.pi
+        turn.duration = 1
+        turn.repeatCount = .infinity
+        turn.isRemovedOnCompletion = false
+        // Whole seconds of the media clock start each turn, so a re-added animation is in phase.
+        let now = arc.convertTime(CACurrentMediaTime(), from: nil)
+        turn.beginTime = now - now.truncatingRemainder(dividingBy: 1)
+        arc.add(turn, forKey: Self.turnKey)
     }
 }
 
