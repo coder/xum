@@ -3074,6 +3074,31 @@ describe("HistoryService", () => {
   });
 
   describe("getHistoryBoundaryWindow", () => {
+    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: paging older rows uses the
+    // same row rule as every other read (trim(), then only a readable message).
+    it("pages the rows every other read takes when no boundary is older", async () => {
+      const workspaceId = "ws-boundary-window-rows";
+      await writeHistoryLines(config, workspaceId, [
+        "\ufeff" +
+          messageLine(workspaceId, createMuxMessage("bom", "user", "a", { historySequence: 0 })),
+        JSON.stringify({
+          id: "tool-role",
+          role: "tool",
+          parts: [],
+          metadata: { historySequence: 1 },
+        }),
+        messageLine(
+          workspaceId,
+          createMuxMessage("plain", "assistant", "b", { historySequence: 2 })
+        ),
+        messageLine(workspaceId, createMuxMessage("newest", "user", "c", { historySequence: 3 })),
+      ]);
+
+      const result = await service.getHistoryBoundaryWindow(workspaceId, 3);
+      assert(result.success);
+      expect(result.data.messages.map((message) => message.id)).toEqual(["bom", "plain"]);
+    });
+
     it("returns one older boundary window at a time and reports hasOlder", async () => {
       const workspaceId = "ws-boundary-window";
       const workspaceDir = path.join(config.sessionsDir, workspaceId);

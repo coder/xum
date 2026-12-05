@@ -129,6 +129,7 @@ import {
   isPositiveInteger,
   isSafeNonNegativeInteger,
 } from "@/common/utils/numbers";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   historyWriteLockPath,
   isWorkspaceRemovalTombstoned,
@@ -150,14 +151,13 @@ const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
  * (self-healing): allocation counts only safe sequences (isSafeNonNegativeInteger).
  */
 function parseHistorySequenceFloor(text: string): number {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    const next = isPlainObject(parsed) ? parsed.next : undefined;
+    return isSafeNonNegativeInteger(next) ? next : 0;
   } catch {
     return 0;
   }
-  const next = typeof parsed === "object" && parsed !== null && "next" in parsed && parsed.next;
-  return isSafeNonNegativeInteger(next) ? next : 0;
 }
 
 const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary";
@@ -659,37 +659,37 @@ interface HistoryFileLine {
  * The lines of the first `size` bytes of an open history file, newest first, in one batch per
  * chunk read (the file's first line comes last, alone). Lines split on raw 0x0A bytes, which never
  * occur inside a multi-byte UTF-8 sequence, so a chunk boundary that splits a character corrupts
- * neither a line nor its offset. Empty lines are yielded too; every reader skips them as no row.
+ * neither a line nor its offset. Empty lines and empty batches are yielded too; every reader skips
+ * them as no row.
  */
 async function* historyLinesBackward(
   handle: fs.FileHandle,
   size: number
 ): AsyncGenerator<HistoryFileLine[]> {
-  let readEnd = size;
   // The start of a line whose rest a later chunk held. It holds no newline.
   let carryover = Buffer.alloc(0);
-  while (readEnd > 0) {
-    const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-    const chunk = Buffer.alloc(readEnd - readStart);
+  // Chunk by index, not by a moving offset, so every chunk is read once and the loop always ends.
+  for (let index = Math.ceil(size / REVERSE_READ_CHUNK_SIZE) - 1; index >= 0; index--) {
+    const readStart = index * REVERSE_READ_CHUNK_SIZE;
+    const chunk = Buffer.alloc(Math.min(size, readStart + REVERSE_READ_CHUNK_SIZE) - readStart);
     await handle.read(chunk, 0, chunk.length, readStart);
     // Contiguous file bytes [readStart, readStart + buffer.length).
     const buffer = Buffer.concat([chunk, carryover]);
-    const newlines: number[] = [];
-    for (let at = buffer.indexOf(0x0a); at !== -1; at = buffer.indexOf(0x0a, at + 1)) {
-      newlines.push(at);
-    }
+    // latin1 decodes one character per byte, so each part's length is its byte length.
+    const parts = buffer.toString("latin1").split("\n");
     const lines: HistoryFileLine[] = [];
     let end = buffer.length;
-    for (const newline of newlines.reverse()) {
-      lines.push({ offset: readStart + newline + 1, bytes: buffer.subarray(newline + 1, end) });
-      end = newline;
+    for (let part = parts.length - 1; part > 0; part--) {
+      const start = end - parts[part].length;
+      lines.push({ offset: readStart + start, bytes: buffer.subarray(start, end) });
+      end = start - 1;
     }
     // A copy, so the carried bytes do not keep the whole chunk alive.
     carryover = Buffer.from(buffer.subarray(0, end));
-    readEnd = readStart;
-    if (lines.length > 0) yield lines;
+    yield lines;
   }
-  if (carryover.length > 0) yield [{ offset: 0, bytes: carryover }];
+  // The file's first line, which no chunk ended.
+  yield [{ offset: 0, bytes: carryover }];
 }
 
 /** String-search needles for context boundary lines. */
@@ -1453,7 +1453,8 @@ export class HistoryService {
     const messages: MuxMessage[] = [];
     for (let i = 0; i < lines.length; i++) {
       try {
-        const message = normalize(JSON.parse(lines[i]) as unknown);
+        // The row rule of parseHistoryRow: whitespace around a row follows trim().
+        const message = normalize(JSON.parse(lines[i].trim()) as unknown);
         if (message) messages.push(message);
       } catch (parseError) {
         log.warn(
@@ -2106,7 +2107,7 @@ export class HistoryService {
     return data === null
       ? []
       : this.parseMessages(data, logLabel, (value) =>
-          normalizePersistedMessage(value as MuxMessage)
+          isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null
         );
   }
 
@@ -2452,7 +2453,7 @@ export class HistoryService {
 
   /**
    * Newest sequence any row ever held: the persisted rows and the durable no-reuse floor.
-   * Allocation starts above it (getNextHistorySequence, refreshSequenceCounterUnderWriteLock).
+   * Allocation starts above it (refreshSequenceCounterUnderWriteLock).
    */
   private async getMaxHistorySequence(workspaceId: string): Promise<number> {
     const rowMax = await this.getMaxRowHistorySequence(workspaceId);
@@ -2523,7 +2524,7 @@ export class HistoryService {
   private async getMaxRowHistorySequence(workspaceId: string): Promise<number> {
     let maxSequence = -1;
 
-    // Full scan of the active file (cheap post-rotation; see getNextHistorySequence
+    // Full scan of the active file (cheap post-rotation; see refreshSequenceCounterUnderWriteLock
     // for why we don't trust the tail alone).
     await this.iterateForward(this.getChatHistoryPath(workspaceId), (messages) => {
       const newest = this.getNewestHistorySequence(messages);
@@ -3736,25 +3737,13 @@ export class HistoryService {
   }
 
   /**
-   * Get or initialize the next history sequence number for a workspace.
+   * The next free history sequence of a workspace. Every path that assigns sequences calls
+   * refreshSequenceCounterUnderWriteLock first, under the write lock, so the counter is set.
    */
-  private async getNextHistorySequence(workspaceId: string): Promise<number> {
-    // Check if we already have it in memory.
-    const cachedCounter = this.sequenceCounters.get(workspaceId);
-    if (cachedCounter !== undefined) {
-      return cachedCounter;
-    }
-
-    // User rationale: a stale partial or hand-edited chat.jsonl can leave an old
-    // historySequence at the tail. Initializing from the tail would make the next
-    // live message look like an edit/truncation to the renderer, so scan for max.
-    const nextSeqNum = (await this.getMaxHistorySequence(workspaceId)) + 1;
-    assert(
-      isSafeNonNegativeInteger(nextSeqNum),
-      "next history sequence counter must be a safe non-negative integer"
-    );
-    this.sequenceCounters.set(workspaceId, nextSeqNum);
-    return nextSeqNum;
+  private getNextHistorySequence(workspaceId: string): number {
+    const next = this.sequenceCounters.get(workspaceId);
+    assert(next !== undefined, "refresh the sequence counter before assigning a sequence");
+    return next;
   }
 
   /**
@@ -3768,76 +3757,33 @@ export class HistoryService {
       const workspaceDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(workspaceDir);
 
-      // DEBUG: Log message append with caller stack trace
-      const stack = new Error().stack?.split("\n").slice(2, 6).join("\n") ?? "no stack";
-      log.debug(
-        `[HISTORY APPEND] workspaceId=${workspaceId} role=${message.role} id=${message.id}`
-      );
-      log.debug(`[HISTORY APPEND] Call stack:\n${stack}`);
-
-      // Ensure message has a history sequence number
-      if (!message.metadata) {
-        // Create metadata with history sequence
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-        // Past Number.MAX_SAFE_INTEGER the sequences are exhausted: the append fails (Err).
-        assert(
-          isSafeNonNegativeInteger(nextSeqNum),
-          "getNextHistorySequence must return a safe non-negative integer"
+      // A message without a sequence takes the next one; one that brings its own keeps it.
+      const explicit = message.metadata?.historySequence;
+      // An unsafe sequence (2^53, 1e300) would leave the counter where n + 1 can equal n.
+      if (explicit !== undefined && !isSafeNonNegativeInteger(explicit)) {
+        return Err(
+          `Refusing to append historySequence ${String(explicit)}; it is not a safe non-negative integer`
         );
-        message.metadata = {
-          historySequence: nextSeqNum,
-        };
-        this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
-      } else {
-        // Message already has metadata, but may need historySequence assigned
-        const existingSeqNum = message.metadata.historySequence;
-        if (existingSeqNum !== undefined) {
-          // An unsafe sequence (2^53, 1e300) would leave the counter where n + 1 can equal n.
-          if (!isSafeNonNegativeInteger(existingSeqNum)) {
-            return Err(
-              `Refusing to append historySequence ${String(existingSeqNum)}; it is not a safe non-negative integer`
-            );
-          }
-
-          // Already has a history sequence. Initialize from persisted max first so a stale
-          // recovered row cannot regress the counter and make the next live append look like
-          // a user edit/truncation in the renderer.
-          const currentCounter = await this.getNextHistorySequence(workspaceId);
-          assert(
-            isNonNegativeInteger(currentCounter),
-            "history sequence counter must remain a non-negative integer"
-          );
-          if (existingSeqNum < currentCounter) {
-            return Err(
-              `Refusing to append stale historySequence ${existingSeqNum}; next sequence is ${currentCounter}`
-            );
-          }
-          this.sequenceCounters.set(workspaceId, existingSeqNum + 1);
-        } else {
-          // Has metadata but no historySequence, assign one
-          const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-          assert(
-            isSafeNonNegativeInteger(nextSeqNum),
-            "getNextHistorySequence must return a safe non-negative integer"
-          );
-          message.metadata = {
-            ...message.metadata,
-            historySequence: nextSeqNum,
-          };
-          this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
-        }
       }
+      // The next sequence comes from the persisted max, so a stale recovered row cannot regress
+      // the counter and make the next live append look like a user edit/truncation in the renderer.
+      const next = this.getNextHistorySequence(workspaceId);
+      if (explicit !== undefined && explicit < next) {
+        return Err(
+          `Refusing to append stale historySequence ${explicit}; next sequence is ${next}`
+        );
+      }
+      const sequence = explicit ?? next;
+      // Past Number.MAX_SAFE_INTEGER the sequences are exhausted: the append fails (Err).
+      assert(isSafeNonNegativeInteger(sequence), "the next history sequence must be safe");
+      message.metadata = { ...message.metadata, historySequence: sequence };
+      this.sequenceCounters.set(workspaceId, sequence + 1);
 
       // Store the message with workspace context
       const historyEntry = {
         ...message,
         workspaceId,
       };
-
-      // DEBUG: Log assigned sequence number
-      log.debug(
-        `[HISTORY APPEND] Assigned historySequence=${message.metadata.historySequence ?? "unknown"} role=${message.role}`
-      );
 
       await this.fenceContextResetUnderHistoryLock(workspaceId, [message]);
       await this.getAppendProvenance(workspaceId).appendChat(
@@ -4088,6 +4034,10 @@ export class HistoryService {
    * (reserveRemovedHistorySequencesUnderWriteLock). Same cost class as the
    * recovery scan that precedes every operation (active file is bounded by
    * rotation).
+   *
+   * User rationale: a stale partial or hand-edited chat.jsonl can leave an old
+   * historySequence at the tail. Initializing from the tail would make the next
+   * live message look like an edit/truncation to the renderer, so scan for max.
    */
   private async refreshSequenceCounterUnderWriteLock(workspaceId: string): Promise<void> {
     const persistedNext = (await this.getMaxHistorySequence(workspaceId)) + 1;
@@ -4886,7 +4836,7 @@ export class HistoryService {
           message.metadata?.historySequence === undefined,
           "appendManyToHistory messages must not carry pre-assigned historySequence values"
         );
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
+        const nextSeqNum = this.getNextHistorySequence(workspaceId);
         assert(
           isNonNegativeInteger(nextSeqNum),
           "getNextHistorySequence must return a non-negative integer"
@@ -5554,7 +5504,7 @@ export class HistoryService {
           summaryMessage.metadata?.historySequence === undefined,
           "persistBoundaryWithTailCopies append expects an unsequenced summary"
         );
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
+        const nextSeqNum = this.getNextHistorySequence(workspaceId);
         persistedSummary = {
           ...summaryMessage,
           metadata: { ...summaryMessage.metadata, historySequence: nextSeqNum },
@@ -5569,7 +5519,7 @@ export class HistoryService {
           copy.metadata?.historySequence === undefined,
           "persistBoundaryWithTailCopies expects unsequenced tail copies"
         );
-        const seq = await this.getNextHistorySequence(workspaceId);
+        const seq = this.getNextHistorySequence(workspaceId);
         const persistedCopy = { ...copy, metadata: { ...copy.metadata, historySequence: seq } };
         this.sequenceCounters.set(workspaceId, seq + 1);
         appended.set(copy, persistedCopy);

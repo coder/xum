@@ -51,21 +51,24 @@
  * as; the expected reads, windows and sequences follow from that list and the appends alone.
  * The histories are files of good rows, valid and malformed boundaries, torn, malformed, blank and
  * invalid UTF-8 lines, non-message JSON, rows wrapped in whitespace JSON accepts or only `trim()`
- * accepts, rows at the 1 MiB line limit, one byte over it and at 3 MiB, malformed and huge
- * sequences, a missing final newline, an optional archive that rotation left behind a boundary,
- * and a floor file; then appends (with and without an explicit sequence) and restarts. Constructed
- * histories put the rotated BOM boundary, sequences at 2^53 - 2, 2^53 and 1e300 in a row, the floor
- * file and the input, a torn tail with two appends, an oversized boundary, both reset floors, a
- * garbage-only file and a boundary with malformed parts into every campaign. The driver runs a
- * real HistoryService on a temporary root and records every read and every append's result.
+ * accepts, rows at the 1 MiB line limit, one byte over it and at 3 MiB, malformed, huge and
+ * out-of-order sequences, a missing final newline, an optional archive that rotation left behind
+ * a boundary (with or without chat.jsonl), and a floor file (or a directory, a link or an
+ * oversized file in its place); then appends (with and without an explicit sequence), appends on
+ * a second live backend over the same files, and restarts. Constructed histories put the rotated
+ * BOM boundary, every non-message JSON value, sequences at 2^53 - 2, 2^53 and 1e300 in a row, the
+ * floor file and the input, a torn tail with two appends, a second backend's append between two
+ * appends, an oversized boundary, both reset floors, a garbage-only file and a boundary with
+ * malformed parts into every campaign. The driver runs a real HistoryService on a temporary root
+ * and records every read and every append's result.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. No row repeats byte for byte across the archive and
- * chat.jsonl (rotation drops such a crash-replay copy). Safe sequences increase in file order,
- * archive first, as appends write them (the archive's newest sequence is read from its tail), and
- * a history never needs a sequence past Number.MAX_SAFE_INTEGER. The archive ends in a newline, as
- * rotation leaves it. No file is replaced while a read runs, no lock is contended and no file
- * system call fails.
+ * chat.jsonl (rotation drops such a crash-replay copy). Safe sequences in the archive increase in
+ * file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence
+ * is read from its tail), no writer removes rows without raising the floor, and a history never
+ * needs a sequence past Number.MAX_SAFE_INTEGER. The archive ends in a newline, as rotation leaves
+ * it. No file is replaced while a read runs, no lock is contended and no file system call fails.
  */
 
 import fc from "fast-check";
@@ -166,9 +169,15 @@ const NON_JSON_WRAPS = new Set([
   "FF after",
 ]);
 
-/** Written sequences. Only "in order" gives a safe sequence; the others count for nothing. */
+/**
+ * Written sequences. "in order" and "out of order" give a safe sequence; the others count for
+ * nothing. An "out of order" row in chat.jsonl holds a sequence above every later row's (a hand
+ * edit or a stale partial); in the archive it is in order (a limit: the archive's newest sequence
+ * is read from its tail, and rotation copies rows in order).
+ */
 const SEQUENCES = [
   "in order",
+  "out of order",
   "missing",
   "string",
   "negative",
@@ -178,7 +187,10 @@ const SEQUENCES = [
   "null",
 ] as const;
 type SequenceForm = (typeof SEQUENCES)[number];
-const SEQUENCE_VALUES: Record<Exclude<SequenceForm, "in order" | "missing">, unknown> = {
+const SEQUENCE_VALUES: Record<
+  Exclude<SequenceForm, "in order" | "out of order" | "missing">,
+  unknown
+> = {
   string: "7",
   negative: -1,
   fraction: 2.5,
@@ -339,6 +351,7 @@ const NON_MESSAGES = (id: string): string[] => [
   JSON.stringify({ id, role: "user", parts: [{ type: "text" }] }),
   JSON.stringify({ id, role: "tool", parts: [], metadata: { historySequence: 1e6 } }),
 ];
+const NON_MESSAGE_COUNT = NON_MESSAGES("x").length;
 
 const LINE_FORMS: readonly LineForm[] = [
   {
@@ -534,7 +547,7 @@ const LINE_FORMS: readonly LineForm[] = [
     kind: "no row",
     resetMarker: false,
     sized: false,
-    variants: NON_MESSAGES("x").length,
+    variants: NON_MESSAGE_COUNT,
     build: (c) => ({ raw: true, text: NON_MESSAGES(c.id)[c.variant] }),
   },
   {
@@ -590,6 +603,8 @@ interface FileHistory {
   chat: LineHistory[];
   /** chat.jsonl's last line has no newline. */
   tornEnd: boolean;
+  /** With an archive: chat.jsonl is gone (a hand edit; rotation always leaves the boundary). */
+  noChat: boolean;
   floor: number;
   /** Where the in-order sequences start: 0, 1000, or just below Number.MAX_SAFE_INTEGER. */
   base: number;
@@ -631,8 +646,15 @@ const FLOORS = [
   "fraction",
   "not JSON",
   "not an object",
+  // No floor file this build wrote: over 256 bytes, a directory, or a symbolic link to a floor
+  // (readHistorySequenceFloor opens with O_NOFOLLOW). Each holds a next above the rows.
+  "oversized",
+  "a directory",
+  "a symlink",
 ] as const;
 type FloorForm = (typeof FLOORS)[number];
+/** Floor forms that hold no floor whatever their text says. */
+const NO_FLOOR_FILE: ReadonlySet<FloorForm> = new Set(["oversized", "a directory", "a symlink"]);
 const floorNamed = (name: FloorForm): number => FLOORS.indexOf(name);
 
 const MAX_ARCHIVE = 3;
@@ -642,6 +664,7 @@ const fileFields = {
   seal: lineHistory,
   chat: fc.array(lineHistory, { maxLength: MAX_CHAT }),
   tornEnd: fc.boolean(),
+  noChat: fc.constantFrom(false, false, false, false, false, false, false, false, false, true),
   floor: fc.constantFrom(0, 0, 0, ...FLOORS.map((_, index) => index)),
   base: fc.constantFrom(0, 0, 1, 2),
   window: fc.integer({ min: 1, max: 4 }),
@@ -689,8 +712,9 @@ function newestRowSequence(lines: readonly PlanLine[]): number {
 }
 
 /** The floor file's `next`, when it is a safe non-negative integer (H-DQ3 B), else undefined. */
-function floorNext(floor: string | null): number | undefined {
-  if (floor === null) return undefined;
+function floorNext(plan: Pick<FilePlan, "floor" | "floorName">): number | undefined {
+  const floor = plan.floor;
+  if (floor === null || NO_FLOOR_FILE.has(plan.floorName)) return undefined;
   try {
     const parsed: unknown = JSON.parse(floor);
     const next =
@@ -704,7 +728,7 @@ function floorNext(floor: string | null): number | undefined {
 /** The newest sequence the files held: the rows' and the floor's `next - 1`. */
 function newestHeld(plan: FilePlan): number {
   const rows = newestRowSequence([...(plan.archive ?? []), ...(plan.chat ?? [])]);
-  const next = floorNext(plan.floor);
+  const next = floorNext(plan);
   return Math.max(rows, next === undefined ? -1 : next - 1);
 }
 
@@ -775,15 +799,29 @@ function resolveFile(history: FileHistory, room: number): FilePlan {
     })),
     ...history.chat.map((line, index) => ({ line, archive: false, id: `c${index}` })),
   ];
-  // Safe sequences increase in file order; near the maximum the last one leaves `room` above it.
-  const inOrder = lines.filter(({ line }) => SEQUENCES[line.sequence] === "in order").length;
-  let next = [0, 1000, MAX - room - inOrder + 1][history.base];
+  const formOf = (line: LineHistory, archive: boolean): SequenceForm => {
+    const form = SEQUENCES[line.sequence];
+    return form === "out of order" && archive ? "in order" : form;
+  };
+  // The safe sequences fill one range: in-order rows take it from the bottom up and out-of-order
+  // rows from the top down. Near the maximum the range's top leaves `room` above it.
+  const safe = lines.filter(({ line }) =>
+    ["in order", "out of order"].includes(SEQUENCES[line.sequence])
+  ).length;
+  let next = [0, 1000, MAX - room - safe + 1][history.base];
+  let top = next + safe - 1;
   // At most one big line per file keeps a history fast.
   let bigUsed = false;
   const planned = lines.map(({ line, archive, id }) => {
-    const form = SEQUENCES[line.sequence];
+    const form = formOf(line, archive);
     const sequence =
-      form === "in order" ? next++ : form === "missing" ? undefined : SEQUENCE_VALUES[form];
+      form === "in order"
+        ? next++
+        : form === "out of order"
+          ? top--
+          : form === "missing"
+            ? undefined
+            : SEQUENCE_VALUES[form];
     const big = !bigUsed && fitted(LINE_FORMS[line.form], line).size !== 0;
     if (big) bigUsed = true;
     return { archive, line: planLine(line, id, sequence, big) };
@@ -807,10 +845,16 @@ function resolveFile(history: FileHistory, room: number): FilePlan {
     fraction: JSON.stringify({ next: 2.5 }),
     "not JSON": "{",
     "not an object": "7",
+    oversized: JSON.stringify({ next: Math.min(rows + 6, ceiling), pad: "x".repeat(300) }),
+    "a directory": JSON.stringify({ next: Math.min(rows + 6, ceiling) }),
+    "a symlink": JSON.stringify({ next: Math.min(rows + 6, ceiling) }),
   };
   return {
     archive: archive.length > 0 ? archive : null,
-    chat: chat.length > 0 || history.tornEnd ? chat : null,
+    chat:
+      (archive.length > 0 && history.noChat) || (chat.length === 0 && !history.tornEnd)
+        ? null
+        : chat,
     tornEnd: history.tornEnd,
     floorName,
     floor: floorValue[floorName],
@@ -969,7 +1013,8 @@ async function attempt<T, R>(
 async function openRoot(plan: FilePlan): Promise<Root> {
   const created = await createTestHistoryService();
   const dir = path.join(created.config.sessionsDir, WS);
-  await fs.mkdir(dir, { recursive: true });
+  // A workspace with no history files has no session directory yet; the first append makes it.
+  if (plan.archive || plan.chat || plan.floor !== null) await fs.mkdir(dir, { recursive: true });
   const joined = (lines: readonly PlanLine[], newline: boolean) =>
     Buffer.concat(
       lines.flatMap((line, index) =>
@@ -980,8 +1025,12 @@ async function openRoot(plan: FilePlan): Promise<Root> {
     await fs.writeFile(path.join(dir, CHAT_ARCHIVE_FILE_NAME), joined(plan.archive, true));
   if (plan.chat)
     await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd));
-  if (plan.floor !== null)
-    await fs.writeFile(path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME), plan.floor);
+  const floorPath = path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+  if (plan.floorName === "a directory") await fs.mkdir(floorPath);
+  else if (plan.floorName === "a symlink" && plan.floor !== null) {
+    await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor);
+    await fs.symlink("floor-target.json", floorPath);
+  } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor);
   return {
     service: created.historyService,
     restart: () => historyServiceWithLocks(created.config, SessionLocksNode),
@@ -1168,6 +1217,7 @@ const fileReached = (plan: FilePlan): string[] => {
     )
       ? ["invalid UTF-8"]
       : []),
+    ...(plan.archive && !plan.chat ? ["archive without chat.jsonl"] : []),
   ];
 };
 
@@ -1207,6 +1257,7 @@ const FILE_MEASURED = [
   "garbage-only file",
   "boundary with malformed parts",
   "invalid UTF-8",
+  "archive without chat.jsonl",
 ] as const;
 
 const FILE_CONSTRUCTED = [
@@ -1231,19 +1282,21 @@ const FILE_CONSTRUCTED = [
         )
       ),
   },
-  {
-    // F2: valid JSON that is no message between rows.
-    name: "non-message JSON between rows",
+  // F2: valid JSON that is no message between rows, every value in three files of the grammar.
+  ...[0, 5, 10].map((first) => ({
+    name: `non-message JSON values ${first} to ${Math.min(first + 4, NON_MESSAGE_COUNT - 1)} between rows`,
     enters: ["non-message JSON"],
-    build: (generated: FileHistory): FileHistory =>
-      withChat(
-        generated,
+    build: (generated: FileHistory): FileHistory => ({
+      ...generated,
+      chat: [
         line(MESSAGE),
-        line(formNamed("non-message JSON"), { variant: 2 }),
-        line(formNamed("non-message JSON"), { variant: 8 }),
-        line(MESSAGE, { role: ASSISTANT })
-      ),
-  },
+        ...Array.from({ length: Math.min(5, NON_MESSAGE_COUNT - first) }, (_, offset) =>
+          line(formNamed("non-message JSON"), { variant: first + offset })
+        ),
+        line(MESSAGE, { role: ASSISTANT }),
+      ],
+    }),
+  })),
   {
     // F4: rotation sealed the archive behind a boundary whose parts are malformed.
     name: "an archive sealed behind a boundary with malformed parts",
@@ -1378,7 +1431,7 @@ oracleProperty({
     {
       name: "the full read keeps a non-message line",
       law: "rows",
-      history: { constructed: "non-message JSON between rows" },
+      history: { constructed: "non-message JSON values 0 to 4 between rows" },
       corrupt: (trace) =>
         trace.map((observation) =>
           observation.checkpoint === "load: full"
@@ -1540,7 +1593,10 @@ const consumes = (sequence: AppendSequence): boolean => !refused(sequence);
 const sequenceNamed = (name: AppendSequence): number => APPEND_SEQUENCES.indexOf(name);
 
 interface OpHistory {
-  /** 0 to 3: append; 4: restart (a new HistoryService on the same root). */
+  /**
+   * 0 to 3: append; 4: restart (a new HistoryService on the same root); 5: append on a second
+   * backend (another live HistoryService on the same root, which keeps its own counter).
+   */
   kind: number;
   form: number;
   sequence: number;
@@ -1550,7 +1606,7 @@ interface OpsHistory extends FileHistory {
 }
 const MAX_OPS = 3;
 const opHistory: fc.Arbitrary<OpHistory> = fc.record({
-  kind: fc.nat({ max: 4 }),
+  kind: fc.nat({ max: 5 }),
   form: fc.nat({ max: APPEND_FORMS.length - 1 }),
   sequence: fc.constantFrom(0, 0, 0, 1, 1, ...APPEND_SEQUENCES.map((_, index) => index)),
 });
@@ -1563,6 +1619,8 @@ type PlanOp =
   | { kind: "restart" }
   | {
       kind: "append";
+      /** The append runs on the second backend. */
+      second: boolean;
       form: string;
       boundary: boolean;
       sequence: AppendSequence;
@@ -1580,7 +1638,7 @@ interface OpsPlan extends FilePlan {
 }
 
 function resolveOps(history: OpsHistory): OpsPlan {
-  const appends = history.ops.filter((op) => op.kind < 4);
+  const appends = history.ops.filter((op) => op.kind !== 4);
   const room = appends.filter((op) => consumes(APPEND_SEQUENCES[op.sequence])).length;
   const file = resolveFile(history, room);
   const held = newestHeld(file);
@@ -1595,6 +1653,7 @@ function resolveOps(history: OpsHistory): OpsPlan {
     const built = form.build(`new${index}`);
     return {
       kind: "append",
+      second: op.kind === 5,
       form: form.name,
       boundary: form.boundary,
       sequence,
@@ -1672,6 +1731,7 @@ async function driveOps(
   const root = await openRoot(plan);
   try {
     let service = root.service;
+    let second: HistoryService | undefined;
     let held = plan.held;
     if (reads) await observeReads(root, service, "load", plan, observe);
     for (const [index, op] of plan.ops.entries()) {
@@ -1683,7 +1743,7 @@ async function driveOps(
         const outcome = await attempt(
           root.root,
           () =>
-            service.appendToHistory(
+            (op.second ? (second ??= root.restart()) : service).appendToHistory(
               WS,
               message as unknown as Parameters<HistoryService["appendToHistory"]>[1]
             ),
@@ -1734,11 +1794,41 @@ const appendedLine = (op: Extract<PlanOp, { kind: "append" }>, sequence: number)
 const recordAt = (observations: readonly Observation[], index: number): AppendRecord | undefined =>
   observed(observations, `op ${index}: append`) as AppendRecord | undefined;
 
+/** An append on one backend between two on the other, whose counter is then stale. */
+function staleCounter(plan: OpsPlan): boolean {
+  const consuming = plan.ops.flatMap((op, index) =>
+    op.kind === "append" && consumes(op.sequence) ? [{ second: op.second, index }] : []
+  );
+  return consuming.some((first, at) =>
+    consuming
+      .slice(at + 1)
+      .some(
+        (later, offset) =>
+          later.second === first.second &&
+          consuming
+            .slice(at + 1, at + 1 + offset)
+            .some((between) => between.second !== first.second) &&
+          (first.second ||
+            !plan.ops.slice(first.index, later.index).some((op) => op.kind === "restart"))
+      )
+  );
+}
+
+/** A safe sequence in chat.jsonl above a later row's. */
+const outOfOrder = (lines: readonly PlanLine[]): boolean => {
+  const safe = lines.flatMap((line) =>
+    isRow(line.kind) && Number.isSafeInteger(line.sequence) ? [line.sequence as number] : []
+  );
+  return safe.some((sequence, index) => safe.slice(index + 1).some((later) => later < sequence));
+};
+
 const opsReached = (plan: OpsPlan): string[] => {
   const appends = plan.ops.flatMap((op, index) => (op.kind === "append" ? [{ op, index }] : []));
   const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
   const restartIndex = plan.ops.findIndex((op) => op.kind === "restart");
   return [
+    ...(staleCounter(plan) ? ["a second backend appended between two appends"] : []),
+    ...(outOfOrder(plan.chat ?? []) ? ["out-of-order sequences in chat.jsonl"] : []),
     ...(appends.some(({ op }) => op.boundary && consumes(op.sequence))
       ? ["boundary appended"]
       : []),
@@ -1774,6 +1864,8 @@ const opsReached = (plan: OpsPlan): string[] => {
   ];
 };
 const OPS_MEASURED = [
+  "a second backend appended between two appends",
+  "out-of-order sequences in chat.jsonl",
   "boundary appended",
   "append after a restart",
   "torn tail then two appends",
@@ -1788,11 +1880,11 @@ const OPS_MEASURED = [
   "garbage-only file",
 ];
 const op = (
-  kind: "append" | "restart",
+  kind: "append" | "restart" | "second append",
   form = 0,
   sequence: AppendSequence = "no metadata"
 ): OpHistory => ({
-  kind: kind === "append" ? 0 : 4,
+  kind: { append: 0, restart: 4, "second append": 5 }[kind],
   form,
   sequence: sequenceNamed(sequence),
 });
@@ -1973,6 +2065,8 @@ oracleProperty({
 // ---------------------------------------------------------------------------------------------
 
 const FRESH_STATES = [
+  "a second backend appended between two appends",
+  "out-of-order sequences in chat.jsonl",
   "huge sequence in a row",
   "sequence just below the maximum",
   "huge floor",
@@ -2000,7 +2094,7 @@ oracleProperty({
       "For every file of the grammar and every sequence of appends and restarts, each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), or one that is no safe non-negative integer, is refused with chat.jsonl and the archive unchanged.",
     authority: `historyService.ts:2630 ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence); historyService.test.ts:251 (a stale sequence is refused after a restart) and :2723 (malformed persisted sequences are ignored). ${DECISION_SAFE}`,
     limits:
-      "Safe sequences increase in file order, archive first, as appends write them (the archive's newest sequence is read from its tail). A history never needs a sequence past Number.MAX_SAFE_INTEGER, so exhausting the safe range is not judged. No lock contention and no other backend.",
+      "Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence is read from its tail). A history never needs a sequence past Number.MAX_SAFE_INTEGER, so exhausting the safe range is not judged. No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc).",
   },
   histories: {
     arbitrary: opsHistory,
@@ -2071,6 +2165,28 @@ oracleProperty({
         enters: ["stale explicit sequence"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
+      },
+      {
+        // A foreign backend's append lands between two of this one's (the in-lock refresh).
+        name: "a second backend appends between two appends",
+        enters: ["a second backend appended between two appends"],
+        build: (generated: OpsHistory): OpsHistory =>
+          withOps(generated, op("append"), op("second append", 1), op("append")),
+      },
+      {
+        // A 1 MiB row between them puts the newer and the older sequence in different chunks.
+        name: "a newer sequence, a 1 MiB row and an older one, then an append",
+        enters: ["out-of-order sequences in chat.jsonl"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [],
+          chat: [
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            line(MESSAGE, { role: ASSISTANT, size: 1 }),
+            line(MESSAGE),
+          ],
+          floor: floorNamed("absent"),
+        }),
       },
     ],
   },

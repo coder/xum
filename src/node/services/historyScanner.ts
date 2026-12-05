@@ -42,20 +42,14 @@ import { projectStatusHistoryRow } from "./historyStatusProjection";
 const [resetKeyToken, resetValueToken] = SESSION_HISTORY_RESET_NEEDLE.split(":");
 const RESET_PROBE_TOKENS = [resetKeyToken, resetValueToken, ":"] as const;
 
+/** A message row: a string id, a role of user, assistant or system, plain metadata, valid parts. */
 export function isReadableHistoryMessage(value: unknown): value is MuxMessage {
   return (
-    !!value &&
-    typeof value === "object" &&
-    "id" in value &&
+    isPlainObject(value) &&
     typeof value.id === "string" &&
-    "role" in value &&
+    // String(): legacy rows may hold the role as a one-element array (["user"]).
     ["user", "assistant", "system"].includes(String(value.role)) &&
-    (!("metadata" in value) ||
-      value.metadata === undefined ||
-      (value.metadata !== null &&
-        typeof value.metadata === "object" &&
-        !Array.isArray(value.metadata))) &&
-    "parts" in value &&
+    (value.metadata === undefined || isPlainObject(value.metadata)) &&
     MuxMessageSchema.shape.parts.safeParse(value.parts).success
   );
 }
