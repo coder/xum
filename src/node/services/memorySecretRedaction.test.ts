@@ -1548,22 +1548,72 @@ describe("redactSecretLike", () => {
       expect(addsSecretLike("", text)).toBe(true);
     });
 
-    // The guards refuse a cookie header's marker whatever follows it, as main's do: the shell glues
-    // a word or a quoted segment behind its closing quote onto the header (`"Cookie: [redacted]",sid=`
-    // is one argument), and each rule that told such glue apart left a way through.
+    // The guards refuse a cookie header's marker whatever follows it, as main's do.
     it.each([
       ["a blank", 'curl -H "Cookie: [redacted]" https://example.com'],
       ["a comma and a blank", 'Send "Cookie: [redacted]", then rotate it.'],
       ["Markdown code", 'Run `curl -H "Cookie: [redacted]"` in CI.'],
-      ["a word behind a comma", 'curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com'],
-      ["a word in single quotes", "curl -H 'Cookie: [redacted]',sid=SEKRIT"],
-      ["a quoted segment", 'curl -H "Cookie: [redacted]","sid=SEKRIT" https://example.com'],
-      ["a word, escaped once", JSON.stringify('curl -H "Cookie: [redacted]",sid=SEKRIT')],
-    ])("refuses a cookie header's quoted marker that %s follows", (_label, text) => {
-      expect(redactSecretLike(text)).toBe(text);
+    ])(
+      "leaves a cookie header's quoted marker that %s follows, and the guards refuse it",
+      (_label, text) => {
+        expect(redactSecretLike(text)).toBe(text);
+        expect(containsSecretLike(text)).toBe(true);
+        expect(addsSecretLike("", text)).toBe(true);
+        expect(addsSecretLike(text, text)).toBe(false);
+      }
+    );
+
+    // A shell argument's value runs to the end of its shell word: the shell joins a word or a quoted
+    // segment glued behind the closing quote onto the header (`"Cookie: [redacted]",sid=` is one
+    // argument), so it goes too.
+    it.each([
+      [
+        "a word behind a comma",
+        'curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com',
+        'curl -H "Cookie: [redacted] https://example.com',
+      ],
+      [
+        "a word in single quotes",
+        "curl -H 'Cookie: [redacted]',sid=SEKRIT",
+        "curl -H 'Cookie: [redacted]",
+      ],
+      [
+        "a quoted segment",
+        'curl -H "Cookie: [redacted]","sid=SEKRIT" https://example.com',
+        'curl -H "Cookie: [redacted]" https://example.com',
+      ],
+      [
+        "a word, escaped once",
+        JSON.stringify('curl -H "Cookie: [redacted]",sid=SEKRIT'),
+        JSON.stringify('curl -H "Cookie: [redacted]'),
+      ],
+      [
+        "an unclosed quoted segment, to the end of its line",
+        'curl -H "Cookie: [redacted]","sid=SEKRIT\nNext line.',
+        'curl -H "Cookie: [redacted]\nNext line.',
+      ],
+      // A `'` in a JSON string is content, so it opens a segment and does not close the string.
+      [
+        "a single-quoted segment, escaped once",
+        JSON.stringify(`curl -H "Cookie: [redacted]",'x SEKRIT' https://example.com`),
+        JSON.stringify(`curl -H "Cookie: [redacted]' https://example.com`),
+      ],
+    ])("redacts %s glued behind a cookie header's closing quote", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
       expect(containsSecretLike(text)).toBe(true);
       expect(addsSecretLike("", text)).toBe(true);
-      expect(addsSecretLike(text, text)).toBe(false);
+    });
+
+    // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
+    it.each([
+      [
+        '{"headers": ["Cookie: sid=SEKRIT","Accept: */*"]}',
+        '{"headers": ["Cookie: [redacted]","Accept: */*"]}',
+      ],
+      ['{"h": "Cookie: sid=SEKRIT","n": 1}', '{"h": "Cookie: [redacted]","n": 1}'],
+      ['h = "Cookie: sid=SEKRIT",next', 'h = "Cookie: [redacted]",next'],
+    ])("keeps the item after a header string in %j", (text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
     });
 
     it("refuses a tail behind the marker of an auth scheme", () => {

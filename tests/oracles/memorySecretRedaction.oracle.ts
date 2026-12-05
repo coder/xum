@@ -24,8 +24,8 @@
  * Three parts make the behavior: the key pair (a secret name, a separator, and one word or one
  * quoted run after it), the standalone shapes (provider prefixes, PEM blocks, JWTs, `Bearer`,
  * signed-URL `sig=`, `user:pass@`, Slack webhooks), and the cookie header, whose value runs to the
- * end of its line. The guard compares the values the passes take out of the old and the new text
- * as multisets.
+ * end of its line, or in a shell argument to the end of its shell word. The guard compares the
+ * values the passes take out of the old and the new text as multisets.
  *
  * For every note of ordinary lines and documented credentials, each credential after a non-word
  * character with its value on its key's line (or first on the next line in raw text, or on an
@@ -135,6 +135,8 @@ const ORDINARY: readonly { text: string; tag: OrdinaryTag }[] = [
   { text: 'Run `say "hi"` first.', tag: "prose" },
   { text: "It's in the team vault, isn't it?", tag: "prose" },
   { text: "Use (parens), [brackets] and {braces}.", tag: "prose" },
+  // A header name with no `:` behind it is prose.
+  { text: "Clear the cookie jar before each run.", tag: "prose" },
   { text: "A literal \\n and \\t in text.", tag: "prose" },
   { text: 'Set "API_KEY=" before deploy.', tag: "quoted empty key" },
   { text: "Leave 'token:' empty for local runs.", tag: "quoted empty key" },
@@ -255,9 +257,88 @@ const SHAPES: readonly Shape[] = [
     kept: { before: '{"cookie": "', after: '", "host": "h"}' },
   },
   {
+    name: "json cookie key at the end of its line",
+    render: (s) => `"cookie": "sid=${s}"`,
+    kept: { before: '"cookie": "', after: '"' },
+  },
+  {
     name: "json set-cookie list",
     render: (s) => `{"set-cookie": ["sid=${s}", "theme=dark"]}`,
     kept: { before: '{"set-cookie": ', after: "}" },
+  },
+  // A header in a shell argument (its quote opens after a blank behind a word, `-H "..."`): what the
+  // shell joins onto it, a word or a quoted segment glued behind its closing quote, is more value,
+  // up to the end of the shell word.
+  {
+    name: "curl cookie with a word glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=prefix",${s} https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: " https://example.com" },
+  },
+  {
+    name: "curl cookie with a quoted segment glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=prefix","${s}" https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
+  },
+  {
+    name: "curl cookie in single quotes with a word glued behind its quote",
+    render: (s) => `curl -H 'Cookie: sid=prefix':${s} https://example.com`,
+    kept: { before: "curl -H 'Cookie: ", after: " https://example.com" },
+  },
+  // The shell word reads a quoted segment whole and goes on past it, takes `\'` as a literal quote,
+  // and ends at a blank or a tab, at the end of its line or at the close of a JSON string that holds
+  // the command.
+  {
+    name: "curl cookie with a quoted segment and a word glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=prefix","x"${s} https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: " https://example.com" },
+  },
+  {
+    name: "curl cookie with a single-quoted segment glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=prefix",'x ${s}' https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: "' https://example.com" },
+  },
+  {
+    name: "curl cookie with an escaped quote in the word glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=prefix",it\\'s${s} https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: " https://example.com" },
+  },
+  {
+    name: "curl cookie with a word glued behind its quote at the end of its line",
+    render: (s) => `curl -H "Cookie: sid=prefix",${s}`,
+    kept: { before: 'curl -H "Cookie: ', after: "" },
+  },
+  {
+    name: "curl cookie with a word glued behind its quote before a tab",
+    render: (s) => `curl -H "Cookie: sid=prefix",${s}\thttps://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: "\thttps://example.com" },
+  },
+  // An unclosed segment ends at the end of its line, as the header's value does.
+  {
+    name: "curl cookie with an unclosed quoted segment glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=prefix","${s}`,
+    kept: { before: 'curl -H "Cookie: ', after: "" },
+  },
+  {
+    name: "curl cookie in a JSON string with a word glued behind its quote",
+    render: (s) => `{"cmd": "curl -H \\"Cookie: sid=prefix\\",${s}", "ok": 1}`,
+    kept: { before: '{"cmd": "curl -H \\"Cookie: ', after: '", "ok": 1}' },
+  },
+  // Punctuation alone behind a shell argument's close holds no value: the close stays.
+  {
+    name: "prose cookie with a comma behind its quote",
+    render: (s) => `Send "Cookie: sid=${s}", then rotate it.`,
+    kept: { before: 'Send "Cookie: ', after: '", then rotate it.' },
+  },
+  // A header string in JSON, after `[`, `,` or `: `, ends at its quote: the next item stays.
+  {
+    name: "json header list",
+    render: (s) => `{"headers": ["Cookie: sid=${s}","Accept: */*"]}`,
+    kept: { before: '{"headers": ["Cookie: ', after: '","Accept: */*"]}' },
+  },
+  {
+    name: "json header value",
+    render: (s) => `{"h": "Cookie: sid=${s}","n": 1}`,
+    kept: { before: '{"h": "Cookie: ', after: '","n": 1}' },
   },
   // A quote that `;` follows is the value's own, so the value runs to the end of the line.
   {
@@ -604,6 +685,38 @@ const driveNote = (plan: NotePlan, observe: (checkpoint: string, value: unknown)
     attempt(() => redactSecretLike(plan.text))
   );
 };
+// The shell words glued behind a cookie header's close, a few to a note (MAX_LINES with the ordinary
+// line after each), raw and escaped once and twice: random notes reach each one only by chance.
+const SHELL_WORD_NOTES: readonly (readonly string[])[] = [
+  [
+    "curl cookie with an unclosed quoted segment glued behind its quote",
+    "curl cookie with a word glued behind its quote at the end of its line",
+    "curl cookie with a word glued behind its quote before a tab",
+    "curl cookie with an escaped quote in the word glued behind its quote",
+  ],
+  [
+    "curl cookie with an unclosed quoted segment glued behind its quote",
+    "curl cookie with a single-quoted segment glued behind its quote",
+    "curl cookie in a JSON string with a word glued behind its quote",
+    "curl cookie with a word glued behind its quote at the end of its line",
+  ],
+  [
+    "curl cookie with a quoted segment and a word glued behind its quote",
+    "curl cookie in single quotes with a word glued behind its quote",
+    "curl cookie with a quoted segment glued behind its quote",
+    "curl cookie with a word glued behind its quote",
+  ],
+];
+const SHELL_WORD_SHAPES: ReadonlySet<number> = new Set(
+  SHELL_WORD_NOTES.flat().map((name) => shapeNamed(name))
+);
+const SHELL_BODIES = [
+  "BCDFGHJKLMNPQRSTVWXYZ0123",
+  "bcdfghjklmnpqrstvwxyz012",
+  "QRSTVWXYZ0123BCDFGHJKLMNP",
+  "pqrstvwxyz012bcdfghjklmn",
+];
+
 /** Put `line` first, keeping the note within the grammar's bounds. */
 const withLine = (generated: NoteHistory, ...lines: NoteLine[]): NoteHistory => ({
   lines: [...lines, ...generated.lines].slice(0, MAX_LINES),
@@ -615,9 +728,9 @@ oracleProperty({
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
   law: {
     statement:
-      "For every note of ordinary lines and documented credentials (provider keys, Slack webhooks, user:pass@, Bearer, signed-URL sig=, JWTs, PEM blocks, name=value and name: value pairs, cookie headers), each after a non-word character with its value on its key's line (or, in raw text, as the first word of the next line), redactSecretLike leaves no six-character run of any secret. A note may also be JSON-escaped once or twice (JSON.stringify of it, as a quoted tool result reads). That holds on an indented line under a key that ends the line above too: a key pair there is that key's nested value (YAML `token:` over `  api_key: <value>`), not the value itself.",
+      'For every note of ordinary lines and documented credentials (provider keys, Slack webhooks, user:pass@, Bearer, signed-URL sig=, JWTs, PEM blocks, name=value and name: value pairs, cookie headers, and a cookie header in a shell argument with what the shell joins onto it: a word or a quoted segment glued behind its closing quote, `curl -H "Cookie: sid=x","<value>"`), each after a non-word character with its value on its key\'s line (or, in raw text, as the first word of the next line), redactSecretLike leaves no six-character run of any secret. A note may also be JSON-escaped once or twice (JSON.stringify of it, as a quoted tool result reads). That holds on an indented line under a key that ends the line above too: a key pair there is that key\'s nested value (YAML `token:` over `  api_key: <value>`), not the value itself.',
     authority:
-      'memorySecretRedaction.ts: redactSecretLike\'s JSDoc ("Replaces common credential shapes with `[redacted]`") and the shape comments on STANDALONE_SECRET_PATTERNS, SECRET_KEY_VALUE_PATTERN and the cookie header. The nested key: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.' +
+      "memorySecretRedaction.ts: redactSecretLike's JSDoc (\"Replaces common credential shapes with `[redacted]`\") and the shape comments on STANDALONE_SECRET_PATTERNS, SECRET_KEY_VALUE_PATTERN and the cookie header. The nested key: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word." +
       JSON_AUTHORITY,
     limits:
       'No word character, `_` or `-` right before a credential ("ordinary text stays" owns those that stay readable). No more than two JSON layers.',
@@ -634,8 +747,21 @@ oracleProperty({
       "nested key under a key",
       "value on the next line",
       "JSON-escaped note",
+      "shell word behind a cookie header",
     ],
     constructed: [
+      // Each shell word behind a cookie header's close, before an ordinary line it must not take.
+      ...SHELL_WORD_NOTES.map((names, layers) => ({
+        name: `shell words behind a cookie header in a note escaped ${layers} times`,
+        enters: ["shell word behind a cookie header", ...(layers > 0 ? ["JSON-escaped note"] : [])],
+        build: (): NoteHistory => ({
+          lines: names.flatMap((name, index): NoteLine[] => [
+            { kind: "credential", shape: shapeNamed(name), body: SHELL_BODIES[index], lead: 0 },
+            { kind: "ordinary", form: 0 },
+          ]),
+          layers,
+        }),
+      })),
       // The escape of the line break between them must not glue the second key to the first value.
       {
         name: "a password of symbols over a key pair in a note escaped once",
@@ -768,6 +894,9 @@ oracleProperty({
     ...(plan.lines.some((line) => line.kind === "credential" && line.lead !== "")
       ? ["credential after a lead"]
       : []),
+    ...(plan.lines.some((line) => line.kind === "credential" && SHELL_WORD_SHAPES.has(line.shape))
+      ? ["shell word behind a cookie header"]
+      : []),
   ],
   // The model: the secrets the note's credentials carry.
   model: (plan) => plan.lines.flatMap((line) => (line.kind === "credential" ? [line.secret] : [])),
@@ -800,8 +929,8 @@ oracleProperty({
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
   law: {
     statement:
-      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a raw note or of a JSON-escaped note's line other than the note's last, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value. Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
-    authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.${JSON_AUTHORITY}`,
+      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a raw note or of a JSON-escaped note's line other than the note's last, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value (for a header in a shell argument, after the shell word that the quote and what is glued behind it make, unless that glued text holds no letter or digit, and a quoted segment in it that does not close ends at its line's end; a header string in JSON or a list, whose quote opens after `[`, `{`, `,`, `:` or `=`, ends at its quote, so the next item stays). Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
+    authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word.${JSON_AUTHORITY}`,
     limits:
       "One word right after `name:` on its line is a value, so such a line is not ordinary, and so is the first word of the line under a key that ends its line in raw text: there the histories write such a key only as a note's last line. In a JSON-escaped note the quote that closes the note's string is read as a value's opening quote, so there such a key ends any line but the last, unless the note ends in a line break. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
   },
