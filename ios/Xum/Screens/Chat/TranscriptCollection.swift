@@ -52,6 +52,22 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     }
 }
 
+/// A row tells the transcript the reader is expanding or collapsing something in it, just
+/// before the change, so the row holds its place instead of following the end. `revealEnd`
+/// then scrolls the row's end into view if it grows past the composer; only a row that is the
+/// toggled card itself asks for it, since a message row's end lies past its other parts and
+/// revealing it moved the tapped header after all.
+struct TranscriptLayoutIntent {
+    let action: @MainActor (_ revealEnd: Bool) -> Void
+
+    @MainActor func callAsFunction(revealEnd: Bool = false) { action(revealEnd) }
+}
+
+extension EnvironmentValues {
+    /// Nil outside the transcript (a sheet showing the same view).
+    @Entry var transcriptLayoutIntent: TranscriptLayoutIntent?
+}
+
 /// Reports every layout pass, so size, bounds and inset changes are corrected before the frame
 /// renders.
 final class TranscriptCollectionView: UICollectionView {
@@ -116,6 +132,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var isApplying = false
     private var isScrolled = false
     private var endSlack: CGFloat = 0
+    private var slackRelease: DispatchWorkItem?
 
     private struct LayoutSignature: Equatable {
         var contentSize: CGSize
@@ -151,6 +168,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             cell.contentConfiguration = UIHostingConfiguration {
                 // A reused cell must not carry another row's view state.
                 self.content(id).id(id)
+                    .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
+                        self?.userToggled(id, revealEnd: revealEnd)
+                    })
             }
             .margins(.all, 0)
         }
@@ -222,6 +242,14 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func holdPlace() {
         isAnimatingToEnd = false
         scroller.holdPlace()
+    }
+
+    private func userToggled(_ id: String, revealEnd: Bool) {
+        if isAnimatingToEnd {
+            isAnimatingToEnd = false
+            collectionView.setContentOffset(collectionView.contentOffset, animated: false)
+        }
+        scroller.userToggled(id, revealEnd: revealEnd)
     }
 
     // MARK: Layout
@@ -304,6 +332,18 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func setEndSlack(_ slack: CGFloat) {
         endSlack = slack
         updateInsets()
+        if slack == 0 {
+            slackRelease?.cancel()
+            slackRelease = nil
+        } else if slackRelease == nil {
+            // Timed from when the slack opened: growth that keeps it open does not extend it.
+            let release = DispatchWorkItem { [weak self] in
+                self?.slackRelease = nil
+                self?.scroller.slackExpired()
+            }
+            slackRelease = release
+            DispatchQueue.main.asyncAfter(deadline: .now() + TranscriptScroller.slackLifetime, execute: release)
+        }
     }
 
     // MARK: UIScrollViewDelegate

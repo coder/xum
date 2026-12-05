@@ -157,6 +157,7 @@ struct ToolGroupCard: View {
     @State private var showAll = false
     /// The reader's toggles of folded task_await polls, by the segment id.
     @State private var pollsExpanded: [String: Bool] = [:]
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
     private var defaultExpanded: Bool { state == .running || isLatestTurn }
@@ -173,6 +174,7 @@ struct ToolGroupCard: View {
         let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll)
         VStack(spacing: 0) {
             Button {
+                layoutIntent?()
                 withAnimation(.easeOut(duration: 0.2)) { userExpanded = !expanded }
             } label: { headerRow }
                 .buttonStyle(.plain)
@@ -182,6 +184,7 @@ struct ToolGroupCard: View {
                 VStack(spacing: 0) {
                     if hidden > 0 {
                         Button {
+                            layoutIntent?()
                             withAnimation(.easeOut(duration: 0.2)) { showAll = true }
                         } label: {
                             Text(StepWindow.earlierLabel(hidden))
@@ -378,9 +381,11 @@ struct WorkBundleHeader: View {
     let bundle: WorkBundle
     let expanded: Bool
     var onToggle: () -> Void
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         Button {
+            layoutIntent?()
             withAnimation(.easeOut(duration: 0.2)) { onToggle() }
         } label: {
             HStack(spacing: 8) {
@@ -413,6 +418,7 @@ struct TaskAwaitPollsRow: View {
     let polls: TaskAwaitPolls
     let expanded: Bool
     var onToggle: () -> Void
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var titleColor: Color {
         switch polls.tone {
@@ -424,6 +430,7 @@ struct TaskAwaitPollsRow: View {
 
     var body: some View {
         Button {
+            layoutIntent?()
             withAnimation(.easeOut(duration: 0.2)) { onToggle() }
         } label: {
             HStack(spacing: 10) {

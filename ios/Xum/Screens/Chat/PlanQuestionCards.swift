@@ -190,10 +190,12 @@ struct CardChipStyle: ButtonStyle {
 struct AnsweredQuestionsLine: View {
     let answered: AnsweredQuestions
     @State private var expanded = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
+                layoutIntent?()
                 withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
