@@ -1,0 +1,719 @@
+{
+  "fixtureNow": 1796468400000,
+  "version": {
+    "git_commit": "0000000",
+    "git_describe": "v0.32.6-demo",
+    "buildTime": "2026-11-05T11:00:00.000Z",
+    "mode": "server"
+  },
+  "projects": [
+    [
+      "/home/demo/src/harbor-api",
+      {
+        "workspaces": [
+          {
+            "path": "/home/demo/src/harbor-api",
+            "id": "4b1e9a70c2",
+            "name": "rate-limit",
+            "title": "Add rate limiting to the public API",
+            "createdAt": "2026-12-03T11:00:00.000Z",
+            "aiSettingsByAgent": {
+              "exec": {
+                "model": "anthropic:claude-sonnet-5-5",
+                "thinkingLevel": "medium"
+              }
+            },
+            "runtimeConfig": {
+              "type": "local"
+            },
+            "agentId": "exec"
+          },
+          {
+            "path": "/home/demo/src/harbor-api",
+            "id": "9d03f6a1be",
+            "name": "flaky-checkout-test",
+            "title": "Fix the flaky checkout test",
+            "createdAt": "2026-12-04T11:00:00.000Z",
+            "aiSettingsByAgent": {
+              "exec": {
+                "model": "anthropic:claude-sonnet-5-5",
+                "thinkingLevel": "medium"
+              }
+            },
+            "runtimeConfig": {
+              "type": "local"
+            },
+            "agentId": "exec"
+          }
+        ],
+        "trusted": true
+      }
+    ],
+    [
+      "/home/demo/src/tidepool-web",
+      {
+        "workspaces": [
+          {
+            "path": "/home/demo/src/tidepool-web",
+            "id": "c7a2185e0f",
+            "name": "settings-dark-mode",
+            "title": "Dark mode for the settings page",
+            "createdAt": "2026-12-05T06:00:00.000Z",
+            "aiSettingsByAgent": {
+              "exec": {
+                "model": "anthropic:claude-sonnet-5-5",
+                "thinkingLevel": "medium"
+              }
+            },
+            "runtimeConfig": {
+              "type": "local"
+            },
+            "agentId": "exec"
+          },
+          {
+            "path": "/home/demo/src/tidepool-web",
+            "id": "2e6fb04d93",
+            "name": "build-upgrade",
+            "title": "Upgrade the build tooling",
+            "createdAt": "2026-12-02T11:00:00.000Z",
+            "aiSettingsByAgent": {
+              "exec": {
+                "model": "anthropic:claude-sonnet-5-5",
+                "thinkingLevel": "medium"
+              }
+            },
+            "runtimeConfig": {
+              "type": "local"
+            },
+            "agentId": "exec"
+          }
+        ],
+        "trusted": true
+      }
+    ],
+    [
+      "/home/demo/src/lighthouse-docs",
+      {
+        "workspaces": [
+          {
+            "path": "/home/demo/src/lighthouse-docs",
+            "id": "f08c3d7a51",
+            "name": "quickstart-rewrite",
+            "title": "Rewrite the quickstart guide",
+            "createdAt": "2026-11-29T11:00:00.000Z",
+            "aiSettingsByAgent": {
+              "exec": {
+                "model": "anthropic:claude-sonnet-5-5",
+                "thinkingLevel": "medium"
+              }
+            },
+            "runtimeConfig": {
+              "type": "local"
+            },
+            "agentId": "exec"
+          }
+        ],
+        "trusted": true
+      }
+    ]
+  ],
+  "workspaces": [
+    {
+      "id": "4b1e9a70c2",
+      "name": "rate-limit",
+      "title": "Add rate limiting to the public API",
+      "projectName": "harbor-api",
+      "projectPath": "/home/demo/src/harbor-api",
+      "createdAt": "2026-12-03T11:00:00.000Z",
+      "aiSettingsByAgent": {
+        "exec": {
+          "model": "anthropic:claude-sonnet-5-5",
+          "thinkingLevel": "medium"
+        }
+      },
+      "runtimeConfig": {
+        "type": "local"
+      },
+      "agentId": "exec",
+      "pinnedAt": "2026-12-03T12:00:00.000Z",
+      "namedWorkspacePath": "/home/demo/src/harbor-api"
+    },
+    {
+      "id": "9d03f6a1be",
+      "name": "flaky-checkout-test",
+      "title": "Fix the flaky checkout test",
+      "projectName": "harbor-api",
+      "projectPath": "/home/demo/src/harbor-api",
+      "createdAt": "2026-12-04T11:00:00.000Z",
+      "aiSettingsByAgent": {
+        "exec": {
+          "model": "anthropic:claude-sonnet-5-5",
+          "thinkingLevel": "medium"
+        }
+      },
+      "runtimeConfig": {
+        "type": "local"
+      },
+      "agentId": "exec",
+      "namedWorkspacePath": "/home/demo/src/harbor-api"
+    },
+    {
+      "id": "c7a2185e0f",
+      "name": "settings-dark-mode",
+      "title": "Dark mode for the settings page",
+      "projectName": "tidepool-web",
+      "projectPath": "/home/demo/src/tidepool-web",
+      "createdAt": "2026-12-05T06:00:00.000Z",
+      "aiSettingsByAgent": {
+        "exec": {
+          "model": "anthropic:claude-sonnet-5-5",
+          "thinkingLevel": "medium"
+        }
+      },
+      "runtimeConfig": {
+        "type": "local"
+      },
+      "agentId": "exec",
+      "namedWorkspacePath": "/home/demo/src/tidepool-web"
+    },
+    {
+      "id": "2e6fb04d93",
+      "name": "build-upgrade",
+      "title": "Upgrade the build tooling",
+      "projectName": "tidepool-web",
+      "projectPath": "/home/demo/src/tidepool-web",
+      "createdAt": "2026-12-02T11:00:00.000Z",
+      "aiSettingsByAgent": {
+        "exec": {
+          "model": "anthropic:claude-sonnet-5-5",
+          "thinkingLevel": "medium"
+        }
+      },
+      "runtimeConfig": {
+        "type": "local"
+      },
+      "agentId": "exec",
+      "namedWorkspacePath": "/home/demo/src/tidepool-web"
+    },
+    {
+      "id": "f08c3d7a51",
+      "name": "quickstart-rewrite",
+      "title": "Rewrite the quickstart guide",
+      "projectName": "lighthouse-docs",
+      "projectPath": "/home/demo/src/lighthouse-docs",
+      "createdAt": "2026-11-29T11:00:00.000Z",
+      "aiSettingsByAgent": {
+        "exec": {
+          "model": "anthropic:claude-sonnet-5-5",
+          "thinkingLevel": "medium"
+        }
+      },
+      "runtimeConfig": {
+        "type": "local"
+      },
+      "agentId": "exec",
+      "namedWorkspacePath": "/home/demo/src/lighthouse-docs"
+    }
+  ],
+  "activity": {
+    "4b1e9a70c2": {
+      "recency": 1796466900000,
+      "streaming": false,
+      "streamingGeneration": 1,
+      "lastModel": "anthropic:claude-sonnet-5-5",
+      "lastThinkingLevel": "medium",
+      "hasTodos": false,
+      "goal": null
+    },
+    "9d03f6a1be": {
+      "recency": 1796457600000,
+      "streaming": false,
+      "streamingGeneration": 1,
+      "lastModel": "anthropic:claude-sonnet-5-5",
+      "lastThinkingLevel": "medium",
+      "hasTodos": false,
+      "goal": null
+    },
+    "c7a2185e0f": {
+      "recency": 1796465400000,
+      "streaming": false,
+      "streamingGeneration": 1,
+      "lastModel": "anthropic:claude-sonnet-5-5",
+      "lastThinkingLevel": "medium",
+      "hasTodos": false,
+      "goal": null
+    },
+    "2e6fb04d93": {
+      "recency": 1796382000000,
+      "streaming": false,
+      "streamingGeneration": 1,
+      "lastModel": "anthropic:claude-sonnet-5-5",
+      "lastThinkingLevel": "medium",
+      "hasTodos": false,
+      "goal": null
+    },
+    "f08c3d7a51": {
+      "recency": 1796122800000,
+      "streaming": false,
+      "streamingGeneration": 1,
+      "lastModel": "anthropic:claude-sonnet-5-5",
+      "lastThinkingLevel": "medium",
+      "hasTodos": false,
+      "goal": null
+    }
+  },
+  "config": {
+    "taskSettings": {
+      "maxParallelAgentTasks": 32,
+      "maxTaskNestingDepth": 5,
+      "proposePlanImplementReplacesChatHistory": false,
+      "preserveSubagentsUntilArchive": true
+    },
+    "autoModelRouting": {
+      "tiers": [
+        {
+          "id": "easy",
+          "label": "Easy",
+          "description": "Trivial edits, renames, one-line fixes, lookups, or questions answerable from context"
+        },
+        {
+          "id": "medium",
+          "label": "Medium",
+          "description": "Small features or bug fixes touching a few files with a clear approach"
+        },
+        {
+          "id": "hard",
+          "label": "Hard",
+          "description": "Multi-file features, refactors, or debugging where the cause is unclear"
+        },
+        {
+          "id": "extreme",
+          "label": "Extreme",
+          "description": "Architecture or design work, ambiguous requirements, or large cross-cutting changes"
+        }
+      ],
+      "evaluationModel": "typesafe:jev-latest"
+    },
+    "defaultModel": "anthropic:claude-sonnet-5-5",
+    "hiddenModelsInitialized": false,
+    "coderWorkspaceArchiveBehavior": "stop",
+    "worktreeArchiveBehavior": "keep",
+    "runtimeEnablement": {
+      "local": true,
+      "worktree": true,
+      "ssh": true,
+      "coder": true,
+      "docker": true,
+      "devcontainer": true
+    },
+    "defaultIsolation": null,
+    "agentAiDefaults": {},
+    "chatTranscriptFullWidth": false,
+    "llmDebugLogs": false,
+    "keepScreenAwake": false,
+    "toolSearchEnabled": true,
+    "bashAiProxyEnabled": false,
+    "agentHeartbeatsEnabled": false,
+    "goalDefaults": {
+      "defaultBudgetCents": 200,
+      "defaultTurnCap": null,
+      "alwaysRequireExplicitBudget": true
+    },
+    "experiments": {
+      "programmatic-tool-calling": false,
+      "rlm-mode": false,
+      "configurable-bind-url": false,
+      "multi-project-workspaces": false,
+      "agent-browser": false,
+      "portable-desktop": false,
+      "memory": false,
+      "memory-consolidation": false,
+      "claude-skills-compat": false,
+      "skill-dynamic-context": false,
+      "artifacts": false,
+      "artifacts-agent-interface": false,
+      "artifacts-status-page-agent": false,
+      "mcp-apps": false,
+      "continuous-compaction": false,
+      "tokenBudget": false,
+      "auto-model-routing": false,
+      "sessionTapes": false,
+      "perfFlightRecorder": false
+    }
+  },
+  "providers": {
+    "anthropic": {
+      "apiKeySet": true,
+      "isEnabled": true,
+      "isConfigured": true,
+      "apiKeySource": "config"
+    },
+    "openai": {
+      "apiKeySet": true,
+      "isEnabled": true,
+      "isConfigured": true,
+      "apiKeySource": "config",
+      "codexOauthSet": false
+    },
+    "google": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "google-vertex": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false,
+      "googleVertex": {
+        "keyFilenameSet": false,
+        "envKeyFilenameSet": false
+      }
+    },
+    "xai": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "meta": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "deepseek": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "moonshotai": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "zai": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "openrouter": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "github-copilot": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
+    "coder": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false,
+      "coderOauthSet": false,
+      "coderOauthCredentialStored": false
+    },
+    "bedrock": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false,
+      "aws": {
+        "bearerTokenSet": false,
+        "accessKeyIdSet": false,
+        "secretAccessKeySet": false
+      }
+    },
+    "ollama": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    }
+  },
+  "agents": [
+    {
+      "id": "compact",
+      "scope": "built-in",
+      "name": "Compact",
+      "description": "History compaction (internal)",
+      "uiSelectable": false,
+      "subagentRunnable": false,
+      "aiDefaults": {
+        "cacheTtl": "5m"
+      },
+      "aiLayers": {
+        "targetDefinitionAiDefaults": {
+          "cacheTtl": "5m"
+        },
+        "ancestors": []
+      }
+    },
+    {
+      "id": "desktop",
+      "scope": "built-in",
+      "name": "Desktop",
+      "description": "Visual desktop automation agent for GUI-heavy, screenshot-intensive workflows",
+      "uiSelectable": false,
+      "uiColor": "var(--color-exec-mode)",
+      "subagentRunnable": true,
+      "base": "exec",
+      "aiDefaults": {
+        "thinkingLevel": "medium"
+      },
+      "aiLayers": {
+        "targetDefinitionAiDefaults": {
+          "thinkingLevel": "medium"
+        },
+        "ancestors": [
+          {
+            "agentId": "exec"
+          }
+        ]
+      },
+      "tools": {
+        "add": [
+          ".*",
+          "desktop_screenshot",
+          "desktop_move_mouse",
+          "desktop_click",
+          "desktop_double_click",
+          "desktop_drag",
+          "desktop_scroll",
+          "desktop_type",
+          "desktop_key_press"
+        ],
+        "remove": [
+          "propose_plan",
+          "mux_agents_.*",
+          "agent_skill_write",
+          "agent_skill_delete",
+          "mux_config_read",
+          "mux_config_write",
+          "skills_catalog_.*",
+          "analytics_query",
+          "task",
+          "task_await",
+          "task_list",
+          "task_send_message",
+          "task_retitle",
+          "task_stop",
+          "task_apply_git_patch",
+          "task_workspace_lifecycle",
+          "propose_plan",
+          "ask_user_question",
+          "mux_agents_.*",
+          "agent_skill_write"
+        ]
+      }
+    },
+    {
+      "id": "dream",
+      "scope": "built-in",
+      "name": "Dream",
+      "description": "Background memory consolidation (internal)",
+      "uiSelectable": false,
+      "subagentRunnable": false,
+      "aiLayers": {
+        "ancestors": []
+      },
+      "tools": {
+        "require": [
+          "memory"
+        ]
+      }
+    },
+    {
+      "id": "exec",
+      "scope": "built-in",
+      "name": "Exec",
+      "description": "Implement changes in the repository",
+      "uiSelectable": true,
+      "uiColor": "var(--color-exec-mode)",
+      "subagentRunnable": true,
+      "aiLayers": {
+        "ancestors": []
+      },
+      "tools": {
+        "add": [
+          ".*"
+        ],
+        "remove": [
+          "propose_plan",
+          "mux_agents_.*",
+          "agent_skill_write",
+          "agent_skill_delete",
+          "mux_config_read",
+          "mux_config_write",
+          "skills_catalog_.*",
+          "analytics_query"
+        ]
+      }
+    },
+    {
+      "id": "explore",
+      "scope": "built-in",
+      "name": "Explore",
+      "description": "Read-only exploration of repository, environment, web, etc. Useful for investigation before making changes.",
+      "uiSelectable": false,
+      "uiColor": "var(--color-exec-mode)",
+      "subagentRunnable": true,
+      "base": "exec",
+      "aiDefaults": {
+        "cacheTtl": "5m"
+      },
+      "aiLayers": {
+        "targetDefinitionAiDefaults": {
+          "cacheTtl": "5m"
+        },
+        "ancestors": [
+          {
+            "agentId": "exec"
+          }
+        ]
+      },
+      "tools": {
+        "add": [
+          ".*"
+        ],
+        "remove": [
+          "propose_plan",
+          "mux_agents_.*",
+          "agent_skill_write",
+          "agent_skill_delete",
+          "mux_config_read",
+          "mux_config_write",
+          "skills_catalog_.*",
+          "analytics_query",
+          "image_.*",
+          "file_edit_.*",
+          "task",
+          "task_apply_git_patch",
+          "task_list",
+          "task_send_message",
+          "task_retitle",
+          "task_stop",
+          "task_remove",
+          "task_workspace_lifecycle"
+        ]
+      }
+    },
+    {
+      "id": "name_workspace",
+      "scope": "built-in",
+      "name": "Name Workspace",
+      "description": "Generate workspace name and title from user message",
+      "uiSelectable": false,
+      "subagentRunnable": false,
+      "aiLayers": {
+        "ancestors": []
+      },
+      "tools": {
+        "require": [
+          "propose_name"
+        ]
+      }
+    },
+    {
+      "id": "plan",
+      "scope": "built-in",
+      "name": "Plan",
+      "description": "Create a plan before coding",
+      "uiSelectable": true,
+      "uiColor": "var(--color-plan-mode)",
+      "subagentRunnable": false,
+      "aiLayers": {
+        "ancestors": []
+      },
+      "tools": {
+        "add": [
+          ".*"
+        ],
+        "remove": [
+          "image_.*",
+          "task_apply_git_patch",
+          "task_remove",
+          "task_workspace_lifecycle",
+          "mux_agents_.*",
+          "agent_skill_write",
+          "agent_skill_delete",
+          "mux_config_read",
+          "mux_config_write",
+          "skills_catalog_.*",
+          "analytics_query"
+        ],
+        "require": [
+          "propose_plan"
+        ]
+      }
+    },
+    {
+      "id": "status_page",
+      "scope": "built-in",
+      "name": "Status Page",
+      "description": "Keeps the Agent interface status page current from the main agent's updates (internal)",
+      "uiSelectable": false,
+      "subagentRunnable": false,
+      "aiLayers": {
+        "ancestors": []
+      },
+      "tools": {
+        "add": [
+          "edit_page",
+          "write_page"
+        ]
+      }
+    }
+  ],
+  "skills": {
+    "skills": [
+      {
+        "name": "background-monitors",
+        "description": "Run bounded background monitors that wake the agent only when a condition changes or the monitor finishes. Use before you write any watcher, poll loop or background wait for CI, PR checks, Codex or review verdicts, the merge queue, deployments or logs.",
+        "scope": "built-in"
+      },
+      {
+        "name": "deep-research",
+        "description": "[Workflow] Run a multi-source, adversarially verified research workflow.",
+        "scope": "built-in"
+      },
+      {
+        "name": "init",
+        "description": "Bootstrap an AGENTS.md file in a new or existing project",
+        "scope": "built-in"
+      },
+      {
+        "name": "loop",
+        "description": "Route agent/control-loop requests (polling, reconciliation, retry-until-done, continuous work, repeated workspace creation) to the lightest safe mechanism before acting",
+        "scope": "built-in"
+      },
+      {
+        "name": "orchestrate",
+        "description": "Coordinate sub-agent implementation and apply patches (delegate-first orchestration playbook)",
+        "scope": "built-in",
+        "advertise": false
+      },
+      {
+        "name": "spawn",
+        "description": "Delegate the whole task to a single sub-agent to preserve the parent's context window",
+        "scope": "built-in",
+        "advertise": false
+      },
+      {
+        "name": "workflow-authoring",
+        "description": "Author durable JavaScript workflows for repeatable multi-agent orchestration",
+        "scope": "built-in"
+      },
+      {
+        "name": "xum-diagram",
+        "description": "Mermaid diagram best practices and text-based chart alternatives",
+        "scope": "built-in"
+      },
+      {
+        "name": "xum-docs",
+        "description": "Index + offline snapshot of xum documentation (progressive disclosure).",
+        "scope": "built-in",
+        "whenToUse": "When the user asks how xum works (workspaces, runtimes, agents, models, hooks, keybinds, etc.)."
+      }
+    ],
+    "invalidSkills": [],
+    "unavailableSources": []
+  },
+  "pluginSlashCommands": []
+}

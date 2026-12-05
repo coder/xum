@@ -1,0 +1,146 @@
+{
+  "scripts": [
+    {
+      "id": "tests",
+      "keywords": [],
+      "steps": [
+        {
+          "type": "reasoning",
+          "text": "The quickest way to answer this is to look at the project as it is now: run the tests, then read what they say."
+        },
+        {
+          "type": "tool",
+          "toolName": "bash",
+          "args": {
+            "script": "npm test --silent",
+            "timeout_secs": 120,
+            "run_in_background": false,
+            "display_name": "Unit tests"
+          },
+          "liveOutput": "PASS  test/bookings.test.ts\nPASS  test/ports.test.ts\nPASS  test/rate-limit.test.ts\n",
+          "result": {
+            "success": true,
+            "output": "PASS  test/bookings.test.ts\nPASS  test/ports.test.ts\nPASS  test/rate-limit.test.ts\n\nTest Suites: 3 passed, 3 total\nTests:       27 passed, 27 total\nTime:        3.21 s",
+            "exitCode": 0,
+            "wall_duration_ms": 3410
+          }
+        },
+        {
+          "type": "text",
+          "text": "This is the demo, so I am a scripted agent and nothing ran on a real machine. On your own server this turn would look the same:\n\n- **Reasoning** shows how the agent approached the request.\n- **Tool calls** show each command or file it touched. Tap one to see its input and output.\n- **The answer** is Markdown, so it can hold lists, tables and code:\n\n```sh\nnpm test --silent\n```\n\n| Suite | Tests | Result |\n| --- | --- | --- |\n| bookings | 12 | Passed |\n| ports | 9 | Passed |\n| rate-limit | 6 | Passed |\n\nSend another message to see a different turn, or try a message with the word *question* or *sandbox*."
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "keywords": [],
+      "steps": [
+        {
+          "type": "reasoning",
+          "text": "Reading the entry point first shows how the pieces fit before anything changes."
+        },
+        {
+          "type": "tool",
+          "toolName": "file_read",
+          "args": {
+            "path": "src/server/index.ts"
+          },
+          "result": {
+            "success": true,
+            "file_size": 214,
+            "modifiedTime": "2026-11-26T11:00:00.000Z",
+            "lines_read": 8,
+            "content": "1\timport { createServer } from \"./server\";\n2\timport { registerPublicRoutes } from \"./routes\";\n3\t\n4\tconst server = createServer();\n5\tregisterPublicRoutes(server.router);\n6\tserver.listen(8080, () => {\n7\t  console.log(\"listening on 8080\");\n8\t});"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Here is how the service starts:\n\n1. `createServer()` builds the HTTP server and its router.\n2. `registerPublicRoutes` adds the `/v1` endpoints.\n3. The server listens on port **8080**.\n\nIn the demo every reply is scripted. With your own server the agent reads and changes your real project."
+        }
+      ]
+    },
+    {
+      "id": "question",
+      "keywords": [
+        "question",
+        "ask me",
+        "choose"
+      ],
+      "steps": [
+        {
+          "type": "reasoning",
+          "text": "There are two reasonable ways to do this and the choice is the user's, so asking is better than guessing."
+        },
+        {
+          "type": "question",
+          "args": {
+            "questions": [
+              {
+                "question": "Where should the rate limit counters live?",
+                "header": "Storage",
+                "options": [
+                  {
+                    "label": "In memory",
+                    "description": "Simple and fast. Each server instance counts on its own."
+                  },
+                  {
+                    "label": "Shared cache",
+                    "description": "One count for all instances. Needs the cache to be reachable."
+                  }
+                ],
+                "multiSelect": false
+              }
+            ]
+          }
+        },
+        {
+          "type": "text",
+          "text": "Thanks. I will go with that choice.\n\nThis card is how an agent asks before it decides for you. On a real server the turn waits for your answer, on this device or any other."
+        }
+      ]
+    },
+    {
+      "id": "sandbox",
+      "keywords": [
+        "sandbox",
+        "approval",
+        "approve"
+      ],
+      "steps": [
+        {
+          "type": "reasoning",
+          "text": "Installing a dependency needs the network, which the sandbox blocks. The command has to be approved first."
+        },
+        {
+          "type": "tool",
+          "toolName": "bash",
+          "args": {
+            "script": "npm install --save-dev vitest",
+            "timeout_secs": 120,
+            "run_in_background": false,
+            "display_name": "Install vitest"
+          },
+          "approval": {
+            "reason": "The sandbox blocked network access to the package registry."
+          },
+          "result": {
+            "success": true,
+            "output": "added 41 packages in 2s",
+            "exitCode": 0,
+            "wall_duration_ms": 2380
+          },
+          "deniedResult": {
+            "success": false,
+            "error": "The command was not approved to run outside the sandbox.",
+            "exitCode": 1,
+            "wall_duration_ms": 0
+          }
+        },
+        {
+          "type": "text",
+          "text": "That is the sandbox approval flow: a command the sandbox blocked runs only after you allow that one call."
+        }
+      ]
+    }
+  ]
+}
