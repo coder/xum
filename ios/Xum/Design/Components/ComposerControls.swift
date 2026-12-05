@@ -48,6 +48,9 @@ struct ComposerRoundModifier: ViewModifier {
 struct ComposerChipModifier: ViewModifier {
     var isOn: Bool
     var isPresented: Bool
+    /// Off the composer's glass, over the transcript: the chip brings its own glass, or the
+    /// text scrolling behind its faint fill shows through its label.
+    var floating: Bool
     @ScaledMetric(relativeTo: .subheadline) private var height = ComposerMetrics.chipHeight
     @ScaledMetric(relativeTo: .subheadline) private var padding = ComposerMetrics.chipPadding
     @Environment(\.composerChipsTight) private var tight
@@ -60,6 +63,7 @@ struct ComposerChipModifier: ViewModifier {
             .padding(.horizontal, tight ? padding - 2 : padding)
             .frame(height: height)
             .background(background, in: RoundedRectangle(cornerRadius: height / 2))
+            .glassEffect(floating ? .regular : .identity, in: RoundedRectangle(cornerRadius: height / 2))
             .contentShape(ComposerHitShape(outset: 0))
     }
 
@@ -74,8 +78,8 @@ extension View {
         modifier(ComposerRoundModifier(isProminent: prominent))
     }
 
-    func composerChip(isOn: Bool = false, isPresented: Bool = false) -> some View {
-        modifier(ComposerChipModifier(isOn: isOn, isPresented: isPresented))
+    func composerChip(isOn: Bool = false, isPresented: Bool = false, floating: Bool = false) -> some View {
+        modifier(ComposerChipModifier(isOn: isOn, isPresented: isPresented, floating: floating))
     }
 }
 

@@ -116,6 +116,7 @@ struct ThinkingBlock: View {
     let isStreaming: Bool
 
     @State private var expanded = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -137,6 +138,7 @@ struct ThinkingBlock: View {
                     Text(text)
                         .textStyle(.callout)
                         .foregroundStyle(XumColor.contentSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .padding(.leading, 12)
                         .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
@@ -147,9 +149,19 @@ struct ThinkingBlock: View {
 
     private static let liveHeight: CGFloat = 132
 
+    /// One reasoning part as plain text: trimmed, with runs of blank lines kept to one. Models pad
+    /// their reasoning (GLM opens and closes it with newlines and sends a lone newline after each
+    /// tool call); the web renders it as Markdown, which drops that, but `Text` showed it as
+    /// blank space above and below the thoughts.
+    static func tidy(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacing(/\n(?:[ \t]*\n){2,}/, with: "\n\n")
+    }
+
     private var header: some View {
         Button {
-            withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+            layoutIntent?()
+            expanded.toggle()
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "chevron.right")
@@ -278,6 +290,7 @@ struct CompactionCard: View {
     let source: String
 
     @State private var expanded = false
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var title: String {
         if message.isStreaming { return "Compacting conversation" }
@@ -292,7 +305,8 @@ struct CompactionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
-                withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+                layoutIntent?()
+                expanded.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 13, weight: .semibold))
@@ -327,7 +341,10 @@ struct CompactionCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous))
                 if !expanded, message.text.count > 240 || ChatFormat.lineCount(message.text) > 4 {
-                    Button("Show summary") { withAnimation(.easeOut(duration: 0.2)) { expanded = true } }
+                    Button("Show summary") {
+                        layoutIntent?()
+                        expanded = true
+                    }
                         .textStyle(.callout)
                         .foregroundStyle(XumColor.contentLink)
                 }

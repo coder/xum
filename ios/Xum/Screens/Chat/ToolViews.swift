@@ -157,6 +157,7 @@ struct ToolGroupCard: View {
     @State private var showAll = false
     /// The reader's toggles of folded task_await polls, by the segment id.
     @State private var pollsExpanded: [String: Bool] = [:]
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
     private var defaultExpanded: Bool { state == .running || isLatestTurn }
@@ -173,7 +174,8 @@ struct ToolGroupCard: View {
         let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll)
         VStack(spacing: 0) {
             Button {
-                withAnimation(.easeOut(duration: 0.2)) { userExpanded = !expanded }
+                layoutIntent?()
+                userExpanded = !expanded
             } label: { headerRow }
                 .buttonStyle(.plain)
                 .accessibilityLabel(headerAccessibility)
@@ -182,7 +184,8 @@ struct ToolGroupCard: View {
                 VStack(spacing: 0) {
                     if hidden > 0 {
                         Button {
-                            withAnimation(.easeOut(duration: 0.2)) { showAll = true }
+                            layoutIntent?()
+                            showAll = true
                         } label: {
                             Text(StepWindow.earlierLabel(hidden))
                                 .textStyle(.callout)
@@ -378,10 +381,12 @@ struct WorkBundleHeader: View {
     let bundle: WorkBundle
     let expanded: Bool
     var onToggle: () -> Void
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         Button {
-            withAnimation(.easeOut(duration: 0.2)) { onToggle() }
+            layoutIntent?()
+            onToggle()
         } label: {
             HStack(spacing: 8) {
                 if bundle.isActive, bundle.startedAt != nil {
@@ -413,6 +418,7 @@ struct TaskAwaitPollsRow: View {
     let polls: TaskAwaitPolls
     let expanded: Bool
     var onToggle: () -> Void
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var titleColor: Color {
         switch polls.tone {
@@ -424,7 +430,8 @@ struct TaskAwaitPollsRow: View {
 
     var body: some View {
         Button {
-            withAnimation(.easeOut(duration: 0.2)) { onToggle() }
+            layoutIntent?()
+            onToggle()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "chevron.right")
