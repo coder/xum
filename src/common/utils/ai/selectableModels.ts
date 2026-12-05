@@ -109,13 +109,14 @@ export function isAuthoritativeProviderModelAccessible(
   }
 
   const provider = modelString.slice(0, colonIndex);
-  const providerModelId = modelString.slice(colonIndex + 1);
+  const config = providersConfig?.[provider];
   return isProviderModelAccessibleFromAuthoritativeCatalog(
     provider,
-    providerModelId,
-    providersConfig?.[provider]?.models,
-    providersConfig?.[provider]?.discoveredModels,
-    providersConfig?.[provider]?.removedModels
+    modelString.slice(colonIndex + 1),
+    config?.models,
+    config?.discoveredModels,
+    config?.removedModels,
+    config?.catalogPartial
   );
 }
 

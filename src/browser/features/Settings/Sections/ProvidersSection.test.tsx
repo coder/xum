@@ -930,6 +930,36 @@ describe("ProvidersSection", () => {
     expect(providersRefreshMock).toHaveBeenCalledTimes(1);
   });
 
+  test("a catalog load that some providers failed shows which ones", async () => {
+    const providersConfig = createProvidersConfig();
+    providersConfig.coder = {
+      apiKeySet: false,
+      isEnabled: true,
+      isConfigured: true,
+      deploymentUrl: "https://coder.example.com",
+      coderOauthSet: true,
+    };
+    providersConfigMock = providersConfig;
+    const client = setupSettingsStory({ providersConfig: {} });
+    patchProviderMethods(client, providersConfig);
+    // #5659: the load succeeds when only some providers fail.
+    const warning = "Model discovery failed for AI Gateway providers: openai (HTTP 502).";
+    (client as unknown as Record<string, unknown>).coderOauth = {
+      refreshModels: () => Promise.resolve({ success: true as const, data: { warning } }),
+    };
+    const view = render(
+      <SettingsSectionStory setup={() => client}>
+        <ProvidersSection />
+      </SettingsSectionStory>
+    );
+
+    fireEvent.click(await view.findByRole("button", { name: /^Coder/ }));
+    fireEvent.click(await view.findByRole("button", { name: "Load model catalog" }));
+
+    expect(await view.findByText(warning)).toBeTruthy();
+    expect(view.queryByText(/Model catalog refresh failed/)).toBeNull();
+  });
+
   test("startCoderLogin hint launches the Coder OAuth flow against the configured deployment", async () => {
     // Regression: the "Settings: Login with Coder" palette command passes a
     // one-shot startCoderLogin hint through SettingsContext; ProvidersSection
