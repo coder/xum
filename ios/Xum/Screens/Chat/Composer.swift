@@ -118,6 +118,7 @@ struct Composer: View {
             .padding(.horizontal, 2)
             .focused($focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
+            .modifier(PasteImages(enabled: onPick != nil, attach: attach))
     }
 
     private static func load(_ items: [PhotosPickerItem]) async -> [PickedFile] {
@@ -136,6 +137,12 @@ struct Composer: View {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else { return nil }
         return PickedFile(data: data, filename: url.lastPathComponent, mediaType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType)
+    }
+
+    private func attach(_ images: [PastedImage]) {
+        guard !images.isEmpty else { return }
+        let files = PastedImage.files(images)
+        onPick?(files.count) { files }
     }
 
     private func pasteImage() {
@@ -256,6 +263,22 @@ struct Composer: View {
                 }
             }
             .accessibilityLabel("Send")
+        }
+    }
+}
+
+/// The field takes pasted images (Mike), on iOS 27, the first release with a paste destination
+/// on iPhone; before it the paperclip's Paste Image stays the way in.
+private struct PasteImages: ViewModifier {
+    /// Fixed for a composer: the new chat's composer has no attachments.
+    var enabled: Bool
+    var attach: ([PastedImage]) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.0, *), enabled {
+            content.pasteDestination(for: PastedImage.self, action: attach)
+        } else {
+            content
         }
     }
 }
