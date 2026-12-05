@@ -49,11 +49,13 @@
  * driver writes the bytes to a temp file, parses the arguments with the tool's own input schema
  * (the way a model's call arrives), runs execute on a local runtime, and observes the schema's
  * answer, the result and the file read back from disk. Needles are slices of the file's LF text
- * in every break spelling, slices of its stored text (`\r` included, as file_read shows it) or
- * vocabulary, with their whitespace reshaped for the hint. Constructed histories reach the edges:
- * the line-delete idiom, a line copied with its `\r`, an anchor once in each spelling of a mixed
- * file, `aa` in `aaa`, a BOM, a Latin-1 byte on another line, counts 0 and -2, an empty old_string
- * over an emoji, files of 1 MiB and 1 MiB + 1, a new_string holding old_string (#3763), and `$&`.
+ * in every break spelling, slices of its stored text (`\r` included, as file_read shows it),
+ * vocabulary, or a flood of 200 000 line breaks (a call's size is the model's), with their
+ * whitespace reshaped for the hint. Constructed histories reach the edges: the line-delete idiom,
+ * a line copied with its `\r`, an anchor once in each spelling of a mixed file, `aa` in `aaa`, a
+ * BOM, a Latin-1 byte on another line, counts 0 and -2, an empty old_string over an emoji, a near
+ * match that starts with an emoji, files of 1 MiB and 1 MiB + 1, a new_string holding old_string
+ * (#3763), and `$&`.
  *
  * Limits. A mixed file's new text takes CRLF, and no rule says which style each region should
  * keep, so such files are judged only by the acceptance laws; lone-CR files are not generated.
@@ -128,6 +130,9 @@ const named = (table: readonly string[], text: string): number => {
 };
 
 const MAX_LINES = 8;
+// A needle of this many line breaks: a pattern with a group per break would take hundreds of
+// megabytes to build.
+const FLOOD = "\n".repeat(200_000);
 // fileCommon.ts MAX_FILE_SIZE: the size a file may have and still be edited.
 const MAX_FILE_BYTES = 1024 * 1024;
 // file_edit_replace_shared.ts: a needle of more tokens than this gets the generic note.
@@ -161,8 +166,11 @@ interface FileHistory {
 }
 /** Where an edit's needle (old_string or an anchor) comes from. */
 interface NeedleHistory {
-  /** A slice of the file's LF text (spelled per `spelling`), of its stored text, or a TEXTS entry. */
-  source: "lf" | "file" | "text";
+  /**
+   * A slice of the file's LF text (spelled per `spelling`), of its stored text, a TEXTS entry, or
+   * a flood of line breaks: a model's call can be as long as it likes.
+   */
+  source: "lf" | "file" | "text" | "flood";
   at: number;
   length: number;
   /** The slice runs to the end of the file instead of `length` characters. */
@@ -210,7 +218,13 @@ const whitespaceArb = (changed: number) =>
   );
 const needleArb = (changed: number): fc.Arbitrary<NeedleHistory> =>
   fc.record({
-    source: fc.constantFrom<NeedleHistory["source"]>("lf", "lf", "file", "text"),
+    source: fc.oneof(
+      {
+        weight: 49,
+        arbitrary: fc.constantFrom<NeedleHistory["source"]>("lf", "lf", "file", "text"),
+      },
+      { weight: 1, arbitrary: fc.constant<NeedleHistory["source"]>("flood") }
+    ),
     at: fc.nat({ max: 600 }),
     length: fc.nat({ max: 16 }),
     whole: fc.oneof(
@@ -382,8 +396,10 @@ function planFile(history: History, segments: Segment[]): PlanFile {
  * kind): what a model that read those lines would write.
  */
 function needleOf(needle: NeedleHistory, segments: readonly Segment[]): string {
-  if (needle.source === "text")
-    return RESHAPED[needle.whitespace](spelled(TEXTS[needle.text], needle.spelling));
+  if (needle.source === "text" || needle.source === "flood")
+    return RESHAPED[needle.whitespace](
+      spelled(needle.source === "text" ? TEXTS[needle.text] : FLOOD, needle.spelling)
+    );
   // Code points, so a slice never cuts an astral character in two.
   const base = Array.from(needle.source === "lf" ? lfTextOf(segments) : storedText(segments));
   const at = base.length === 0 ? 0 : needle.at % base.length;
@@ -742,6 +758,7 @@ const TAGS = [
   "needle at the token cap",
   "needle over the token cap",
   "needle of whitespace only",
+  "a flood of line breaks",
 ] as const;
 type Tag = (typeof TAGS)[number];
 
@@ -784,6 +801,7 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
   tag("not UTF-8", file.kind === "invalid");
   tag("random bytes", file.kind === "random");
   tag("needle of whitespace only", needle !== "" && needle.trim() === "");
+  tag("a flood of line breaks", needle.length >= FLOOD.length);
   tag("edit text with CRLF", (editText + needle).includes("\r\n"));
   tag("edit text with a lone CR", /\r(?!\n)/.test(editText + needle));
   if (edit.tool === "file_edit_replace_string") {
@@ -899,6 +917,7 @@ const vocab = (
   text: named(TEXTS, text),
   ...options,
 });
+const flood = (): NeedleHistory => ({ ...NEEDLE_DEFAULTS, source: "flood" });
 const editText = (text: string, spelling: Spelling = "lf"): EditText => ({
   text: named(TEXTS, text),
   spelling,
@@ -1836,6 +1855,17 @@ oracleProperty({
         ),
       },
       {
+        // The second near match is searched for one character on: an emoji is two UTF-16
+        // units, and the search must not find the first match again from inside it.
+        name: "a near match that starts with an emoji",
+        enters: ["one near match"],
+        build: built(
+          "text",
+          fileOf("lf", ["😀 ok"], { finalBreak: false }),
+          insertOf("after", lfSlice(0, 3, { whitespace: "tabs" }), editText("X"))
+        ),
+      },
+      {
         name: "a needle nowhere in the file",
         enters: ["no near match"],
         build: built(
@@ -1944,6 +1974,7 @@ oracleProperty({
       "replace_count above the copies",
       "anchor on a missing or empty file",
       "no anchor",
+      "a flood of line breaks",
     ]),
     constructed: [
       {
@@ -2025,6 +2056,20 @@ oracleProperty({
           "text",
           fileOf("lf", ["alpha"]),
           insertOf("none", lfSlice(0, 0), editText("X"))
+        ),
+      },
+      {
+        name: "old_string a flood of line breaks",
+        enters: ["a flood of line breaks"],
+        build: built("text", fileOf("lf", ["alpha", "beta"]), replaceOf(flood(), editText("X"))),
+      },
+      {
+        name: "an anchor a flood of line breaks",
+        enters: ["a flood of line breaks"],
+        build: built(
+          "text",
+          fileOf("crlf", ["alpha", "beta"]),
+          insertOf("after", flood(), editText("X"))
         ),
       },
       {

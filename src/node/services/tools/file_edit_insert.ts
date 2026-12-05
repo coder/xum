@@ -10,8 +10,8 @@ import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools"
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { generateDiff, resolvePathWithinCwd, validatePlanModeAccess } from "./fileCommon";
 import { executeFileEditOperation } from "./file_edit_operation";
-import { anyBreakPattern, whitespaceMismatchHint } from "./file_edit_replace_shared";
-import { convertNewlines, detectFileEol } from "./eol";
+import { lineBreakView, whitespaceMismatchHint } from "./file_edit_replace_shared";
+import { convertNewlines, detectFileEol, normalizeNewlinesToLF } from "./eol";
 import { fileExists } from "@/node/utils/runtime/fileExists";
 import { writeFileString } from "@/node/utils/runtime/helpers";
 import { RuntimeError } from "@/node/runtime/Runtime";
@@ -214,22 +214,22 @@ function insertContent(
   }
   const label = after ? "insert_after" : "insert_before";
 
-  const pattern = anyBreakPattern(anchor);
-  const first = pattern.exec(originalContent);
-  if (first === null) {
+  const file = lineBreakView(originalContent);
+  const needle = normalizeNewlinesToLF(anchor);
+  const first = file.text.indexOf(needle);
+  if (first === -1) {
     return guardFailure(
       `Guard mismatch: unable to find ${label} substring in the current file.`,
       whitespaceMismatchHint(originalContent, anchor)
     );
   }
-  pattern.lastIndex = first.index + 1;
-  if (pattern.exec(originalContent) !== null) {
+  if (file.text.includes(needle, first + 1)) {
     return guardFailure(
       `Guard mismatch: ${label} substring matched multiple times. Include more surrounding context (e.g., full signature, adjacent lines) to make it unique.`
     );
   }
 
-  const at = after ? first.index + first[0].length : first.index;
+  const at = file.at(after ? first + needle.length : first);
   const insertion = convertNewlines(contentToInsert, detectFileEol(originalContent));
   return {
     success: true,

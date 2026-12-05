@@ -167,3 +167,24 @@ test("file_edit_replace_string names no line when two near matches overlap", () 
   expect(result.success).toBe(false);
   if (!result.success) expect(result.note).not.toMatch(/line \d+/u);
 });
+
+test("file_edit_replace_string names the line of a near match that starts with an emoji", () => {
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: "😀\tok", new_string: "x" },
+    "a\n😀 ok\n"
+  );
+
+  expect(result.success).toBe(false);
+  if (!result.success) expect(result.note).toMatch(/line 2\b/u);
+});
+
+// The model picks old_string's size, so matching must not build anything in proportion to it: a
+// pattern with one group per line break took hundreds of megabytes at 200 000 breaks.
+test("file_edit_replace_string refuses an old_string of 200 000 line breaks", () => {
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: "\n".repeat(200_000), new_string: "x" },
+    "a\nb\n"
+  );
+
+  expect(result.success).toBe(false);
+});
