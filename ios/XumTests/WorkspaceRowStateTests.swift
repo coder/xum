@@ -55,6 +55,6 @@ struct WorkspaceRowStateTests {
         #expect(!written.fired)
         s.upsert(try #require(Workspace(json: workspaceJSON("a", title: "New"))))
         #expect(written.fired)
-        #expect(s.listSections.flatMap(\.items).first { $0.id == "a" }?.displayName == "New")
+        #expect(s.listSections.flatMap(\.allItems).first { $0.id == "a" }?.displayName == "New")
     }
 }
