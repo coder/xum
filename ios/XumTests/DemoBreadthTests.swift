@@ -141,6 +141,11 @@ struct DemoBreadthTests {
             return nil
         }
         #expect(try await background.value?["processes"]?.array?.isEmpty == true)
+        // Start Here on the last reply adds a boundary row and keeps what came before.
+        try await chat.startHere(from: try #require(chat.messages.last))
+        await demoWait { chat.messages.count == 5 }
+        #expect(chat.messages.count == 5 && chat.messages.last?.role == .assistant && chat.lastError == nil)
+        #expect(chat.messages.last?.text == chat.messages[3].text)
         #expect(try await client.call("workspace/truncateHistory", ["workspaceId": .string(workspaceId), "percentage": 1])["success"]?.bool == true)
         await demoWait { chat.messages.isEmpty }
         #expect(chat.messages.isEmpty)

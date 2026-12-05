@@ -134,6 +134,7 @@ extension DemoServer {
         case "workspace/setQueuedMessageDispatchMode": return exists ? .success(false) : Self.workspaceNotFound
         case "workspace/resetContext": return exists ? .success("noop") : Self.workspaceNotFound
         case "workspace/truncateHistory": return truncateHistory(id)
+        case "workspace/replaceChatHistory": return appendBoundary(id, body)
         case "workspace/getPlanContent": return planContent(id)
         case "workspace/executeBash": return executeBash(id, body)
         case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
@@ -277,6 +278,23 @@ extension DemoServer {
         state.histories[id] = []
         publish(.chat(id), ["type": "delete", "historySequences": .array(sequences)])
         publish(.stats(id), state.stats(id))
+        return .success()
+    }
+
+    /// "Start Here": the summary the app wrote becomes the chat's next row, marked as the
+    /// boundary later requests start from. The history before it stays.
+    private func appendBoundary(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        guard body?["mode"]?.string == "append-compaction-boundary", let summary = body?["summaryMessage"], summary.object != nil else { return .unavailable }
+        guard state.turns[id] == nil else { return .failure("Cannot replace history while a stream is active") }
+        let rows = state.histories[id] ?? []
+        let sequence = (rows.compactMap { $0["metadata"]?["historySequence"]?.int }.max() ?? -1) + 1
+        let epoch = (rows.compactMap { $0["metadata"]?["compactionEpoch"]?.int }.max() ?? 0) + 1
+        let metadata = (summary["metadata"] ?? [:]).setting("compacted", summary["metadata"]?["compacted"] ?? "user")
+            .setting("compactionBoundary", true).setting("compactionEpoch", .number(Double(epoch))).setting("historySequence", .number(Double(sequence)))
+        let row = summary.setting("metadata", metadata)
+        state.histories[id, default: []].append(row)
+        publish(.chat(id), row.setting("type", "message"))
         return .success()
     }
 

@@ -21,7 +21,7 @@ struct DemoChromeTests {
         for line in [app.statusLine(for: id), app.menuLine(for: id)] {
             #expect(!line.contains("Connected") && !line.contains(" ms"))
         }
-        #expect(app.statusLine(for: id).hasPrefix("Demo"))
+        #expect(app.countsLine(for: id).map { [app.statusLine(for: id), app.menuLine(for: id)] == [$0, $0] } == true)
         app.exitDemo()
         #expect(!app.inDemo)
     }

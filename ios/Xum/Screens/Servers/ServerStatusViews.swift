@@ -19,8 +19,9 @@ extension AppModel {
     func statusLine(for id: String) -> String {
         let status = servers.shownStatus(id)
         guard case .connected(let ms, _, _) = status else { return status.label }
-        let lead = servers.server(id)?.isDemo == true ? [DemoServer.name] : [status.label, "\(ms) ms"]
-        return (lead + [countsLine(for: id)].compactMap { $0 }).joined(separator: " · ")
+        // The demo has no connection to time: its line is what runs, beside its name.
+        if servers.server(id)?.isDemo == true { return countsLine(for: id) ?? DemoServer.summary }
+        return ([status.label, "\(ms) ms"] + [countsLine(for: id)].compactMap { $0 }).joined(separator: " · ")
     }
 
     /// Server menu subtitle: the counts for the current server, else the status label.
@@ -28,7 +29,7 @@ extension AppModel {
         let status = servers.shownStatus(id)
         if status.isConnected, let counts = countsLine(for: id), counts != "nothing running" { return counts }
         if status.isConnected, let counts = countsLine(for: id) {
-            return "\(servers.server(id)?.isDemo == true ? DemoServer.name : status.label) · \(counts)"
+            return servers.server(id)?.isDemo == true ? counts : "\(status.label) · \(counts)"
         }
         return status.label
     }

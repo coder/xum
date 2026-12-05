@@ -91,6 +91,7 @@ struct ServersList: View {
                             .lineLimit(1).truncationMode(.middle)
                         HStack(spacing: 6) {
                             StatusMark(status: status, size: 7)
+                            if server.isDemo { DemoChip() }
                             Text(model.statusLine(for: server.id))
                         }
                         .textStyle(.caption)
