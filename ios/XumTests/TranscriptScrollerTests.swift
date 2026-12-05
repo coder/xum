@@ -12,6 +12,7 @@ private final class FakeViewport: TranscriptViewport {
     var insetTop: CGFloat = 100
     var insetBottom: CGFloat = 120
     var live: Set<String> = []
+    private(set) var endSlack: CGFloat = 0
     private(set) var animatedTo: CGFloat?
     static let spacing: CGFloat = 14
 
@@ -30,7 +31,7 @@ private final class FakeViewport: TranscriptViewport {
     var geometry: TranscriptScrollGeometry {
         let content = frames.last.map { $0.frame.maxY } ?? 0
         return TranscriptScrollGeometry(offset: offset, contentHeight: content, viewportHeight: viewportHeight,
-                                        insetTop: insetTop, insetBottom: insetBottom)
+                                        insetTop: insetTop, insetBottom: insetBottom + endSlack)
     }
 
     func setOffset(_ offset: CGFloat, animated: Bool) {
@@ -47,6 +48,14 @@ private final class FakeViewport: TranscriptViewport {
     }
 
     func isLiveItem(_ id: String) -> Bool { live.contains(id) }
+    func setEndSlack(_ slack: CGFloat) { endSlack = slack }
+
+    func resize(_ id: String, to height: CGFloat) {
+        rows = rows.map { $0.id == id ? (id, height) : $0 }
+    }
+
+    /// Where a row sits on screen.
+    func screenY(_ id: String) -> CGFloat { frame(ofItem: id)!.minY - offset }
 
     /// Where a row's top sits below the top of the visible area.
     func distanceFromTop(_ id: String) -> CGFloat { frame(ofItem: id)!.minY - geometry.visibleTop }
@@ -203,6 +212,93 @@ struct TranscriptScrollerTests {
         scroller.scrollToEnd(animated: true)
         #expect(scroller.mode == .following)
         #expect(viewport.animatedTo == viewport.geometry.maxOffset)
+    }
+
+    /// A row is measured from its second pin on, so it streams for two passes first.
+    private func stream(_ id: String, _ scroller: TranscriptScroller, _ viewport: FakeViewport) {
+        viewport.live = [id]
+        scroller.liveRows = [id]
+        scroller.layoutDidChange()
+        scroller.layoutDidChange()
+    }
+
+    /// The tool-call flash: a finished command's output closes and the next one's opens a frame
+    /// later. The rows above stay where they are through both.
+    @Test func aStreamingRowThatShrinksAndGrowsBackLeavesTheRowsAboveInPlace() {
+        let (scroller, viewport) = make([200, 900, 300])
+        stream("r2", scroller, viewport)
+        let above = viewport.screenY("r1")
+
+        viewport.resize("r2", to: 250)
+        scroller.layoutDidChange()
+        #expect(viewport.screenY("r1") == above)
+        #expect(viewport.geometry.distanceToEnd == 0)
+
+        viewport.resize("r2", to: 320)
+        scroller.layoutDidChange()
+        #expect(viewport.screenY("r1") == above - 20)
+        #expect(scroller.endSlack == 0)
+        #expect(viewport.offset == viewport.geometry.maxOffset)
+    }
+
+    @Test func aShrinkOutsideTheStreamingRowKeepsTheLastRowAtTheEnd() {
+        let (scroller, viewport) = make([200, 900, 300, 40])
+        stream("r2", scroller, viewport)
+        let above = viewport.screenY("r1")
+        // The status line under the answer goes away while it still streams.
+        viewport.rows.removeLast()
+        scroller.layoutDidChange()
+        #expect(scroller.endSlack == 0)
+        #expect(viewport.screenY("r1") == above + 54)
+    }
+
+    @Test func theTurnEndingPinsTheLastRow() {
+        let (scroller, viewport) = make([200, 900, 300])
+        stream("r2", scroller, viewport)
+        viewport.resize("r2", to: 250)
+        scroller.layoutDidChange()
+        #expect(scroller.endSlack == 50)
+
+        scroller.liveRows = []
+        scroller.layoutDidChange()
+        #expect(viewport.endSlack == 0)
+        #expect(viewport.offset == viewport.geometry.maxOffset)
+    }
+
+    @Test func aShrinkTallerThanHalfTheScreenMovesTheEndTheRestOfTheWay() {
+        let (scroller, viewport) = make([200, 900, 700])
+        stream("r2", scroller, viewport)
+        viewport.resize("r2", to: 50)
+        scroller.layoutDidChange()
+        let visible = viewport.viewportHeight - viewport.insetTop - viewport.insetBottom
+        #expect(scroller.endSlack == visible / 2)
+        #expect(viewport.offset == viewport.geometry.maxOffset)
+    }
+
+    @Test func theKeyboardOpeningShrinksTheSpaceSoTheLastRowStaysOnScreen() {
+        let (scroller, viewport) = make([200, 900, 700])
+        stream("r2", scroller, viewport)
+        viewport.resize("r2", to: 50)
+        scroller.layoutDidChange()
+        viewport.insetBottom = 450
+        scroller.layoutDidChange()
+        let g = viewport.geometry
+        #expect(scroller.endSlack == (g.visibleHeight + scroller.endSlack) / 2)
+        #expect(viewport.frame(ofItem: "r2")!.maxY > g.visibleTop)
+        #expect(viewport.offset == g.maxOffset)
+    }
+
+    /// A new streaming row's first frame can be the estimate; correcting it is no shrink.
+    @Test func aNewStreamingRowsFirstHeightIsNotMeasured() {
+        let (scroller, viewport) = make([200, 900])
+        viewport.rows.append((id: "reply", height: 120))
+        viewport.live = ["reply"]
+        scroller.liveRows = ["reply"]
+        scroller.layoutDidChange()
+        viewport.resize("reply", to: 30)
+        scroller.layoutDidChange()
+        #expect(scroller.endSlack == 0)
+        #expect(viewport.offset == viewport.geometry.maxOffset)
     }
 }
 

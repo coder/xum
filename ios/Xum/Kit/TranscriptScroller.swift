@@ -37,6 +37,8 @@ protocol TranscriptViewport: AnyObject {
     func laidOutItems() -> [(id: String, frame: CGRect)]
     /// The streaming answer's row, which grows only at its end.
     func isLiveItem(_ id: String) -> Bool
+    /// Extra space under the last row, part of `geometry.insetBottom`.
+    func setEndSlack(_ slack: CGFloat)
 }
 
 /// The transcript's scroll state. A SwiftUI lazy stack estimates the rows it has not laid out,
@@ -52,6 +54,23 @@ final class TranscriptScroller {
     /// The anchor row's height when last seen, so a change in it can be told apart from a
     /// change elsewhere.
     private var anchorHeight: (id: String, height: CGFloat)?
+    /// While a turn runs, its streaming row shrinks and grows back within a few frames: a
+    /// finished command's live output closes, then the next command's opens. Pinning the end
+    /// through that moved everything above down and back up, so the chat flashed on every
+    /// tool call. A streaming row's shrink while following leaves this much space under the
+    /// last row instead, and growth uses it up before anything moves.
+    private(set) var endSlack: CGFloat = 0
+    /// The content height the end was last pinned at, so a change can be measured.
+    private var pinnedHeight: CGFloat?
+    /// Streaming rows' heights at the last pin. A row is measured from its second pin on: its
+    /// first frame may still be the estimate, and correcting that is no shrink.
+    private var pinnedLiveHeights: [String: CGFloat] = [:]
+    private var pinnedLiveRows: Set<String> = []
+    /// The rows streaming now. One that stops (the turn ended) gives the space back; the inset
+    /// change lays out again, and that pass pins the real end.
+    var liveRows: Set<String> = [] {
+        didSet { if !oldValue.isSubset(of: liveRows) { dropSlack() } }
+    }
 
     /// The end within this distance counts as reaching it.
     static let endTolerance: CGFloat = 2
@@ -90,6 +109,8 @@ final class TranscriptScroller {
         guard let viewport else { return }
         for _ in 0..<8 {
             let before = viewport.geometry
+            // Rows measuring themselves for the first time are not a shrink to absorb.
+            forgetPin()
             layoutDidChange()
             viewport.layoutNow()
             let after = viewport.geometry
@@ -100,6 +121,7 @@ final class TranscriptScroller {
     func scrollToEnd(animated: Bool) {
         mode = .following
         guard let viewport else { return }
+        dropSlack()
         guard animated else {
             settle()
             return
@@ -127,14 +149,56 @@ final class TranscriptScroller {
             ?? items.first(where: { $0.frame.maxY > top }) else { return }
         mode = .reading(anchorID: item.id, distanceFromTop: item.frame.minY - top)
         anchorHeight = (item.id, item.frame.height)
+        forgetPin()
     }
 
     private func pin() {
         guard let viewport else { return }
+        absorbHeightChange()
         let geometry = viewport.geometry
         if abs(geometry.offset - geometry.maxOffset) > 0.25 {
             viewport.setOffset(geometry.maxOffset, animated: false)
         }
+    }
+
+    private func absorbHeightChange() {
+        guard let viewport else { return }
+        let geometry = viewport.geometry
+        let height = geometry.contentHeight
+        let liveFrames = liveRows.compactMap { id in viewport.frame(ofItem: id).map { (id, $0.height) } }
+        defer {
+            pinnedHeight = height
+            pinnedLiveHeights = Dictionary(uniqueKeysWithValues: liveFrames.filter { pinnedLiveRows.contains($0.0) })
+            pinnedLiveRows = Set(liveFrames.map(\.0))
+        }
+        var slack = endSlack
+        if let pinned = pinnedHeight {
+            let liveShrink = liveFrames.reduce(CGFloat(0)) { sum, row in
+                sum + max(0, (pinnedLiveHeights[row.0] ?? row.1) - row.1)
+            }
+            slack = max(0, slack - max(0, height - pinned)) + min(max(0, pinned - height), liveShrink)
+        }
+        // At most half the visible area, also after the keyboard shrinks it: a gap that size
+        // reads as the chat having ended, and a larger one could push the last row off screen.
+        slack = max(0, min(slack, (geometry.visibleHeight + endSlack) / 2))
+        setSlack(slack)
+    }
+
+    private func dropSlack() {
+        setSlack(0)
+        forgetPin()
+    }
+
+    private func forgetPin() {
+        pinnedHeight = nil
+        pinnedLiveHeights = [:]
+        pinnedLiveRows = []
+    }
+
+    private func setSlack(_ slack: CGFloat) {
+        guard slack != endSlack else { return }
+        endSlack = slack
+        viewport?.setEndSlack(slack)
     }
 
     private func restore(anchorID: String, distance: CGFloat) {
