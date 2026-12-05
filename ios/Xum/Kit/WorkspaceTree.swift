@@ -386,3 +386,124 @@ struct WorkflowRetention: Equatable, Sendable {
         activity[g.parentId]?.activeWorkflowRunIds.contains(g.groupId) == true
     }
 }
+
+/// The census of a row's hidden descendants when sub-agent rows are hidden
+/// (workspaceFiltering.ts WorkspaceSubAgentsSummary).
+struct SubAgentsSummary: Hashable, Sendable {
+    var runningSubAgentCount = 0
+    var queuedSubAgentCount = 0
+    var runningWorkflowRunCount = 0
+    var queuedWorkflowRunCount = 0
+    var runningWorkflowAgentCount = 0
+    var queuedWorkflowAgentCount = 0
+    var workflowRunIds: Set<String> = []
+    var workflowName: String?
+    var runningWorkflowStepTitle: String?
+
+    /// AgentListItem.tsx formatHiddenSubAgentsPresentation: the row's line while its sub-agents
+    /// are hidden. `ownRunIds` are the row's own active workflow runs, which may have no worker.
+    func text(ownRunIds: [String]) -> String? {
+        let gap = ownRunIds.filter { !workflowRunIds.contains($0) }
+        let runningRuns = runningWorkflowRunCount + gap.count
+        func agents(_ n: Int, _ label: String) -> String { "\(n) sub-agent\(n == 1 ? "" : "s") \(label)" }
+        var workflowText: String?
+        if runningRuns > 0 || queuedWorkflowRunCount > 0 {
+            let running = runningRuns > 0
+            let verb = running ? "running" : "queued"
+            let runCount = running ? runningRuns : queuedWorkflowRunCount
+            // Gap runs have no worker to name them; iOS keeps no run names past their workers.
+            let name = running && runningWorkflowRunCount == 0 ? nil : workflowName
+            if running, runCount == 1, runningWorkflowAgentCount == 1, let step = runningWorkflowStepTitle {
+                let queued = queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
+                workflowText = "\(name ?? "Workflow") · \(step)\(queued)"
+            } else {
+                let base = runCount == 1 ? "\(name ?? "Workflow") \(verb)" : "\(runCount) workflows \(verb)"
+                let n = running ? runningWorkflowAgentCount : queuedWorkflowAgentCount
+                let agentSuffix = n > 0 ? " (\(n) agent\(n == 1 ? "" : "s"))" : ""
+                let queued = running && queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
+                workflowText = base + agentSuffix + queued
+            }
+        }
+        var subText: String?
+        if runningSubAgentCount > 0 {
+            subText = agents(runningSubAgentCount, "active") + (queuedSubAgentCount > 0 ? " · \(queuedSubAgentCount) queued" : "")
+        } else if queuedSubAgentCount > 0 {
+            subText = agents(queuedSubAgentCount, "queued")
+        }
+        switch (workflowText, subText) {
+        case let (w?, s?): return runningSubAgentCount > 0 && runningRuns == 0 ? "\(s) · \(w)" : "\(w) · \(s)"
+        case let (w, s): return w ?? s
+        }
+    }
+}
+
+extension WorkspaceTree {
+    /// computeSubAgentsSummaryByWorkspaceId: every row with descendants or workflow runs below it.
+    static func subAgentsSummary(_ all: [Workspace], activity: [String: WorkspaceActivity]) -> [String: SubAgentsSummary] {
+        let rows = all.filter { !$0.isSideChat }
+        let ids = Set(rows.map(\.id))
+        var kids: [String: [Workspace]] = [:]
+        for w in rows { if let p = w.parentWorkspaceId, ids.contains(p) { kids[p, default: []].append(w) } }
+        struct Run { var running = false; var name: String?; var step: String? }
+        struct Census { var subAgents = 0, running = 0, queued = 0, wfRunning = 0, wfQueued = 0; var runs: [String: Run] = [:] }
+        var out: [String: SubAgentsSummary] = [:]
+
+        func runId(_ w: Workspace) -> String? { w.raw["workflowTask"]?["runId"]?.string }
+        func merge(_ c: inout Census, _ id: String, _ r: Run) {
+            var run = c.runs[id] ?? Run()
+            run.running = run.running || r.running
+            run.name = run.name ?? r.name
+            run.step = run.step ?? r.step
+            c.runs[id] = run
+        }
+        func traverse(_ w: Workspace, _ ancestorRun: String?, _ path: Set<String>) -> Census {
+            var c = Census()
+            guard !path.contains(w.id) else { return c }
+            for child in kids[w.id] ?? [] {
+                let childRun = runId(child) ?? ancestorRun
+                let running = isActive(child, activity[child.id])
+                let queued = !running && (executionStatus(child) == "queued" || (!hasCompletedReport(child) && taskStatus(child) == "queued"))
+                if childRun == nil {
+                    c.subAgents += 1
+                    if running { c.running += 1 } else if queued { c.queued += 1 }
+                } else if let childRun, running || queued {
+                    if running { c.wfRunning += 1 } else { c.wfQueued += 1 }
+                    merge(&c, childRun, Run(running: running, name: child.raw["workflowTask"]?["workflowName"]?.string,
+                                            step: running ? child.displayName : nil))
+                }
+                let sub = traverse(child, childRun, path.union([w.id]))
+                c.subAgents += sub.subAgents
+                c.running += sub.running
+                c.queued += sub.queued
+                c.wfRunning += sub.wfRunning
+                c.wfQueued += sub.wfQueued
+                for (id, r) in sub.runs { merge(&c, id, r) }
+                // A run the child owns with no worker (between steps) is still in progress.
+                for id in activity[child.id]?.activeWorkflowRunIds ?? [] where c.runs[id] == nil { c.runs[id] = Run(running: true) }
+            }
+            if c.subAgents > 0 || !c.runs.isEmpty {
+                var s = SubAgentsSummary(runningSubAgentCount: c.running, queuedSubAgentCount: c.queued,
+                                         runningWorkflowAgentCount: c.wfRunning, queuedWorkflowAgentCount: c.wfQueued,
+                                         workflowRunIds: Set(c.runs.keys))
+                var runningName: String?, queuedName: String?
+                for (_, r) in c.runs.sorted(by: { $0.key < $1.key }) {
+                    if r.running {
+                        s.runningWorkflowRunCount += 1
+                        runningName = runningName ?? r.name
+                        s.runningWorkflowStepTitle = s.runningWorkflowStepTitle ?? r.step
+                    } else {
+                        s.queuedWorkflowRunCount += 1
+                        queuedName = queuedName ?? r.name
+                    }
+                }
+                s.workflowName = s.runningWorkflowRunCount > 0 ? runningName : queuedName
+                out[w.id] = s
+            }
+            return c
+        }
+        for w in rows where w.parentWorkspaceId.map({ !ids.contains($0) }) ?? true {
+            _ = traverse(w, runId(w), [])
+        }
+        return out
+    }
+}

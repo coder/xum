@@ -1,13 +1,6 @@
 import Foundation
 import Observation
 
-struct WorkspaceSection: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let projectPath: String?
-    let items: [Workspace]
-}
-
 /// Workspaces, projects and live activity for the current server.
 @Observable
 final class WorkspaceListStore {
@@ -170,23 +163,11 @@ final class WorkspaceListStore {
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
 
-    /// The flat web sidebar's order: "Pinned" first, then project sections in server order and
-    /// scratch chats last (src/browser/utils/ui/workspaceFiltering.ts sortWorkspaceRows).
-    var sections: [WorkspaceSection] { Self.makeSections(projects: projects, workspaces: workspaces, activity: activity) }
+    /// The chat list preferences of this server (`ListPreferences`), set by the app from its config.
+    var preferences = ListPreferences() { didSet { if preferences != oldValue { syncRows() } } }
 
-    static func makeSections(projects: [Project], workspaces: [Workspace], activity: [String: WorkspaceActivity]) -> [WorkspaceSection] {
-        var out: [WorkspaceSection] = []
-        let pinned = workspaces.filter(\.isPinned).sorted(by: pinnedOrder)
-        if !pinned.isEmpty { out.append(WorkspaceSection(id: "pinned", title: "Pinned", projectPath: nil, items: pinned)) }
-        let unpinned = workspaces.filter { !$0.isPinned }
-        for p in projects {
-            let ws = unpinned.filter { $0.projectPath == p.path && !$0.isScratch && $0.parentWorkspaceId == nil }
-            if ws.isEmpty { continue }
-            out.append(WorkspaceSection(id: "project:" + p.path, title: p.name, projectPath: p.path, items: sortByRecency(ws, activity)))
-        }
-        let scratch = unpinned.filter { $0.isScratch && $0.parentWorkspaceId == nil }
-        if !scratch.isEmpty { out.append(WorkspaceSection(id: "scratch", title: "Chats", projectPath: nil, items: sortByRecency(scratch, activity))) }
-        return out
+    var sections: [WorkspaceSection] {
+        WorkspaceListLayout.sections(projects: projects, workspaces: workspaces, activity: activity, preferences: preferences)
     }
 
     /// src/common/utils/pin.ts comparePinnedOrder: pinnedAt ascending (new pins append), then id.
@@ -198,17 +179,19 @@ final class WorkspaceListStore {
     /// Recency descending, then createdAt descending, name and id (the web's tie-breakers).
     /// Without activity the web's recency is the creation or unarchive time.
     static func sortByRecency(_ ws: [Workspace], _ activity: [String: WorkspaceActivity]) -> [Workspace] {
-        func recency(_ w: Workspace) -> Double {
-            activity[w.id]?.recency.map { $0.timeIntervalSince1970 * 1000 }
-                ?? max((w.createdAt?.timeIntervalSince1970 ?? 0) * 1000, Workspace.ms(w.unarchivedAt))
-        }
-        return ws.sorted { a, b in
-            let (ra, rb) = (recency(a), recency(b))
+        ws.sorted { a, b in
+            let (ra, rb) = (recencyMs(a, activity), recencyMs(b, activity))
             if ra != rb { return ra > rb }
             let (ca, cb) = (a.createdAt ?? .distantPast, b.createdAt ?? .distantPast)
             if ca != cb { return ca > cb }
             return a.name != b.name ? a.name < b.name : a.id < b.id
         }
+    }
+
+    /// The web's `workspaceRecency` (epoch ms).
+    static func recencyMs(_ w: Workspace, _ activity: [String: WorkspaceActivity]) -> Double {
+        activity[w.id]?.recency.map { $0.timeIntervalSince1970 * 1000 }
+            ?? max((w.createdAt?.timeIntervalSince1970 ?? 0) * 1000, Workspace.ms(w.unarchivedAt))
     }
 
     func start() {
