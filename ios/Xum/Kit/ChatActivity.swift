@@ -114,6 +114,14 @@ enum ChatDock: Int, CaseIterable, Hashable, Sendable {
     /// The transcript height under which only one dock shows (docs/04 §2).
     static let shortTranscript: CGFloat = 240
 
+    /// Whether only one dock shows, from the transcript's height and the docks' height now and
+    /// with every dock shown. Folding the docks gives their room to the transcript, so a rule on
+    /// the transcript's height alone could fold them, grow the transcript past the limit, unfold
+    /// them and repeat in one layout pass forever: the app froze opening such a chat.
+    static func isShort(transcript: CGFloat, docks: CGFloat, expandedDocks: CGFloat?) -> Bool {
+        transcript + docks - (expandedDocks ?? docks) < shortTranscript
+    }
+
     /// Every present dock in order, or when the window is short the most important one and how
     /// many others it stands for.
     static func visible(_ present: Set<ChatDock>, short: Bool) -> (shown: [ChatDock], hidden: Int) {
