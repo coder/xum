@@ -107,15 +107,14 @@ struct WorkspacesView: View {
             }
             ForEach(sections) { section in
                 Section {
-                    ForEach(section.items) { w in
-                        let expanded = list.isExpanded(w.id)
-                        WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
-                                         disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) })
-                        if expanded == true {
-                            let rows = list.treeRows(w.id)
-                            ForEach(rows) { row in
-                                treeRow(row, list: list, endsTree: row.id == rows.last?.id)
-                            }
+                    ForEach(section.items) { w in rootRow(w, list: list) }
+                    ForEach(list.tierHeaders(section)) { header in
+                        AgeTierRow(header: header, sidebar: sidebar) {
+                            list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
+                        }
+                        .opacity(offline == nil ? 1 : 0.5)
+                        if header.open {
+                            ForEach(header.tier.items) { w in rootRow(w, list: list) }
                         }
                     }
                 } header: {
@@ -159,9 +158,22 @@ struct WorkspacesView: View {
         .refreshable { await list.refresh() }
     }
 
+    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore) -> some View {
+        let expanded = list.isExpanded(w.id)
+        WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
+                         disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) },
+                         badge: list.badge(w))
+        if expanded == true {
+            let rows = list.treeRows(w.id)
+            ForEach(rows) { row in
+                treeRow(row, list: list, endsTree: row.id == rows.last?.id)
+            }
+        }
+    }
+
     /// The first header ends "As of <relative>" while offline: the rows are what the server last sent.
     @ViewBuilder private func sectionHeader(_ section: WorkspaceSection, first: Bool) -> some View {
-        let base = "\(section.title) · \(section.items.count)"
+        let base = "\(section.title) · \(section.allItems.count)"
         if first, let offline {
             // Ticks with the Offline card's "Last answered" line so the two never disagree.
             TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -214,7 +226,8 @@ struct WorkspacesView: View {
     private func filteredSections(_ list: WorkspaceListStore) -> [WorkspaceSection] {
         guard filter != .all else { return list.listSections }
         return list.listSections.compactMap { section in
-            let items = section.items.filter { filter.matches($0, isActive: list.isActive, attention: list.attention) }
+            // A filtered list is short: it shows every match, older ones included, without tiers.
+            let items = section.allItems.filter { filter.matches($0, isActive: list.isActive, attention: list.attention) }
             guard !items.isEmpty else { return nil }
             return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }
@@ -234,6 +247,8 @@ private struct WorkspaceListRow: View {
     var tree: WorkspaceTreeRow?
     /// The last row under its root draws the separator under the tree.
     var endsTree = false
+    /// The flat list's project avatar.
+    var badge: ProjectBadge?
 
     var body: some View {
         let w = workspace
@@ -249,7 +264,9 @@ private struct WorkspaceListRow: View {
             sidebar: sidebar,
             unread: unread,
             disclosure: disclosure,
-            compact: tree != nil
+            compact: tree != nil,
+            badge: badge,
+            hiddenSubAgents: state.hiddenSubAgents
         )
         Button { model.open(w.id) } label: {
             HStack(spacing: 2) {
@@ -309,6 +326,10 @@ struct WorkspaceRow: View {
     var disclosure: (expanded: Bool, toggle: () -> Void)?
     /// A row under a root: a smaller mark, no time or runtime prefix.
     var compact = false
+    /// The flat list's project avatar, which takes the mark's place and wears it in its corner.
+    var badge: ProjectBadge?
+    /// What the row's hidden sub-agents do (`ui.sidebarHideSubAgents`).
+    var hiddenSubAgents: String?
 
     private var mark: StatusAppearance {
         StatusAppearance.listMark(
@@ -323,14 +344,18 @@ struct WorkspaceRow: View {
 
     /// "<title>, <status>, <project>, <time>" (docs/03 §1).
     var accessibilityText: String {
-        var parts = [workspace.displayName, mark.label, workspace.isScratch ? "Chats" : workspace.projectName, time]
+        var parts = [workspace.displayName, mark.label, badge?.name ?? (workspace.isScratch ? "Chats" : workspace.projectName), time]
         if unread { parts.append("Unread") }
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     var body: some View {
         HStack(spacing: compact ? XumMetrics.space8 : XumMetrics.space12) {
-            StatusGlyph(appearance: mark, size: compact ? 16 : XumMetrics.statusGlyph)
+            if let badge {
+                ProjectAvatar(badge: badge, mark: mark, pinned: workspace.isPinned)
+            } else {
+                StatusGlyph(appearance: mark, size: compact ? 16 : XumMetrics.statusGlyph)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(workspace.displayName)
                     .textStyle(.rowTitle)
@@ -391,7 +416,10 @@ struct WorkspaceRow: View {
         case .error(let m)?: parts.append(Text("Stopped: \(m)").foregroundStyle(XumColor.destructive))
         case let a?: parts.append(Text(a.line).foregroundStyle(XumColor.warning))
         case nil:
-            if let m = activity?.statusLine?.message, !m.isEmpty {
+            // AgentListItem: the hidden sub-agents' summary outranks the row's own status.
+            if let hiddenSubAgents {
+                parts.append(Text(hiddenSubAgents).foregroundStyle(XumColor.contentSecondary))
+            } else if let m = activity?.statusLine?.message, !m.isEmpty {
                 parts.append(Text(m).foregroundStyle(XumColor.contentSecondary))
             } else if let m = activityText {
                 parts.append(Text(m).foregroundStyle(XumColor.contentSecondary))
