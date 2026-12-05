@@ -60,6 +60,23 @@ export function isReadableHistoryMessage(value: unknown): value is MuxMessage {
   );
 }
 
+/**
+ * One chat.jsonl line as every history read takes it: the message it holds, normalized, or null
+ * when the line is no row. Whitespace around a row follows JavaScript's trim(), which also strips
+ * a BOM, NBSP, U+2028 or U+3000 that JSON.parse refuses, and a line is a row only when it parses
+ * as a readable message; any other JSON value ({}, [1], null) is no row. Decision by Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-05: every read applies the same whitespace rule, and
+ * the full and tail reads return only real messages, with the provider read's filter.
+ */
+export function parseHistoryRow(line: string): MuxMessage | null {
+  try {
+    const value: unknown = JSON.parse(line.trim());
+    return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null;
+  } catch {
+    return null;
+  }
+}
+
 // Corrupted JSON can contain JS hex escapes; raw and incremental probes must
 // recognize the same reset tokens without making the row provider-readable.
 function decodeResetEscapes(text: string): string {
@@ -499,7 +516,8 @@ export function classifyHistoryScanRow(text: string, probe: HistoryResetProbe): 
   let rowReset = hasRawResetMarker(text);
   probe.possibleReset ||= rowReset;
   try {
-    const raw: unknown = JSON.parse(text);
+    // The row rule of parseHistoryRow: whitespace around a row follows trim().
+    const raw: unknown = JSON.parse(text.trim());
     try {
       rowReset ||= JSON.stringify(raw).includes(SESSION_HISTORY_RESET_NEEDLE);
       probe.possibleReset ||= rowReset;
@@ -614,7 +632,7 @@ export function readPlainHistoryRow(
   if (!plainRowFastPathEnabled || RESET_OR_BOUNDARY_CANDIDATE.test(text)) return null;
   if (exceedsPlainRowBrackets(segments, size)) return null;
   try {
-    const raw: unknown = JSON.parse(text);
+    const raw: unknown = JSON.parse(text.trim());
     if (!isReadableHistoryMessage(raw)) return null;
     return normalizePersistedMessage(raw);
   } catch {
@@ -981,9 +999,9 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
         if (yielder.isDue()) await yielder.yield();
         const newline = buffer.indexOf(10, pos);
         const end = newline === -1 ? buffer.length : newline;
-        const line = buffer.toString("utf8", pos, end);
+        const line = buffer.toString("utf8", pos, end).trim();
         pos = end + 1;
-        if (!line.trim()) continue;
+        if (!line) continue;
         try {
           const row = project(JSON.parse(line) as unknown);
           if (row !== null) messages.push(row);
@@ -1184,7 +1202,7 @@ async function projectScannedRow(
     // Status only: cut the payloads it never reads before decoding (#4790).
     const text =
       (projectOversized ? projectStatusHistoryRow(buffer) : null) ?? buffer.toString("utf8");
-    const value: unknown = JSON.parse(text);
+    const value: unknown = JSON.parse(text.trim());
     return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null;
   } catch {
     // Same as the full read: unusable rows are not projected.

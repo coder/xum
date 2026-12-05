@@ -33,6 +33,7 @@ import {
   readHistoryControlEvidenceFromLatestBoundary,
   type HistoryControlRow,
   type BoundedHistoryScanOptions,
+  parseHistoryRow,
 } from "./historyScanner";
 import {
   scanHistoryReplacementRows,
@@ -123,7 +124,11 @@ import {
 } from "@/node/services/subagentTranscriptArtifacts";
 import { isRefusalFinishReason } from "@/common/utils/messages/refusalFinishReason";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isNonNegativeInteger, isPositiveInteger } from "@/common/utils/numbers";
+import {
+  isNonNegativeInteger,
+  isPositiveInteger,
+  isSafeNonNegativeInteger,
+} from "@/common/utils/numbers";
 import {
   historyWriteLockPath,
   isWorkspaceRemovalTombstoned,
@@ -140,7 +145,10 @@ const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
 
-/** The floor file's `next`; malformed, negative or fractional values read as 0 (self-healing). */
+/**
+ * The floor file's `next`; malformed, negative, fractional and unsafe values read as 0
+ * (self-healing): allocation counts only safe sequences (isSafeNonNegativeInteger).
+ */
 function parseHistorySequenceFloor(text: string): number {
   let parsed: unknown;
   try {
@@ -149,7 +157,7 @@ function parseHistorySequenceFloor(text: string): number {
     return 0;
   }
   const next = typeof parsed === "object" && parsed !== null && "next" in parsed && parsed.next;
-  return isNonNegativeInteger(next) ? next : 0;
+  return isSafeNonNegativeInteger(next) ? next : 0;
 }
 
 const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary";
@@ -2020,17 +2028,14 @@ export class HistoryService {
 
           const line = buffer.subarray(lineStart, lineEnd).toString("utf-8");
           if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-            try {
-              const msg = JSON.parse(line) as MuxMessage;
-              if (isDurableContextBoundaryMarker(msg)) {
-                if (skipped < skip) {
-                  skipped++;
-                } else {
-                  return readStart + lineStart;
-                }
+            // The provider read's row rule: rotation seals only behind a boundary it can see.
+            const msg = parseHistoryRow(line);
+            if (msg && isDurableContextBoundaryMarker(msg)) {
+              if (skipped < skip) {
+                skipped++;
+              } else {
+                return readStart + lineStart;
               }
-            } catch {
-              // Malformed line — not a real boundary, skip
             }
           }
         }
@@ -2042,17 +2047,10 @@ export class HistoryService {
       if (carryoverBytes.length > 0) {
         const line = carryoverBytes.toString("utf-8");
         if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-          try {
-            const msg = JSON.parse(line) as MuxMessage;
-            if (isDurableContextBoundaryMarker(msg)) {
-              if (skipped < skip) {
-                // Not enough boundaries in the file to satisfy skip
-                return null;
-              }
-              return 0;
-            }
-          } catch {
-            // skip
+          const msg = parseHistoryRow(line);
+          if (msg && isDurableContextBoundaryMarker(msg)) {
+            // Not enough boundaries in the file to satisfy skip
+            return skipped < skip ? null : 0;
           }
         }
       }
@@ -2076,19 +2074,12 @@ export class HistoryService {
     try {
       const buffer = Buffer.alloc(tailSize);
       await fh.read(buffer, 0, tailSize, byteOffset);
-      const lines = buffer
+      // Lines that are no row are skipped (self-healing), as every history read does.
+      return buffer
         .toString("utf-8")
         .split("\n")
-        .filter((l) => l.trim());
-      const messages: MuxMessage[] = [];
-      for (const line of lines) {
-        try {
-          messages.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-        } catch {
-          // Skip malformed lines — same self-healing behavior as readChatHistory
-        }
-      }
-      return messages;
+        .map(parseHistoryRow)
+        .filter((message): message is MuxMessage => message !== null);
     } finally {
       await fh.close();
     }
@@ -2146,30 +2137,17 @@ export class HistoryService {
           const lineStart = newlinePositions[nl] + 1;
           const lineEnd =
             nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue;
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8").trim();
-          if (line.length === 0) continue;
-          try {
-            collected.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // Skip malformed lines
-          }
+          const message = parseHistoryRow(buffer.subarray(lineStart, lineEnd).toString("utf-8"));
+          if (message) collected.push(message);
         }
 
         readEnd = readStart;
       }
 
       // Check the very first line if we still need more
-      if (collected.length < n && carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          try {
-            collected.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // skip
-          }
-        }
+      if (collected.length < n) {
+        const message = parseHistoryRow(carryoverBytes.toString("utf-8"));
+        if (message) collected.push(message);
       }
 
       // Reverse to restore chronological order
@@ -2287,18 +2265,14 @@ export class HistoryService {
         const completeText = buffer.subarray(0, lastNewline).toString("utf-8");
         carryoverBytes = Buffer.from(buffer.subarray(lastNewline + 1));
 
-        const messages: MuxMessage[] = [];
         const rawLines = completeText
           .split("\n")
           .map((line) => line.trim())
           .filter(Boolean);
-        for (const trimmed of rawLines) {
-          try {
-            messages.push(normalizePersistedMessage(JSON.parse(trimmed) as MuxMessage));
-          } catch {
-            // Skip malformed lines — same self-healing behavior as readChatHistory
-          }
-        }
+        // Lines that are no row are skipped (self-healing).
+        const messages = rawLines
+          .map(parseHistoryRow)
+          .filter((message): message is MuxMessage => message !== null);
 
         if (messages.length > 0) {
           const shouldContinue = await visitor(
@@ -2310,19 +2284,13 @@ export class HistoryService {
         }
       }
 
-      // Handle remaining carryover (last line without trailing newline)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          let msg: MuxMessage;
-          try {
-            msg = normalizePersistedMessage(JSON.parse(line) as MuxMessage);
-          } catch {
-            return true; // Skip malformed JSON, but never swallow a visitor's I/O failure.
-          }
-          const shouldContinue = await visitor([msg], [line], carryoverBytes);
-          if (shouldContinue === false) return false;
-        }
+      // Handle remaining carryover (last line without trailing newline). A line that is no row
+      // is skipped, but a visitor's I/O failure is never swallowed.
+      const line = carryoverBytes.toString("utf-8").trim();
+      const msg = parseHistoryRow(line);
+      if (msg) {
+        const shouldContinue = await visitor([msg], [line], carryoverBytes);
+        if (shouldContinue === false) return false;
       }
       return true;
     } finally {
@@ -2388,15 +2356,8 @@ export class HistoryService {
           const lineStart = newlinePositions[nl] + 1;
           const lineEnd =
             nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue;
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8").trim();
-          if (line.length === 0) continue;
-          try {
-            messages.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // Skip malformed lines
-          }
+          const message = parseHistoryRow(buffer.subarray(lineStart, lineEnd).toString("utf-8"));
+          if (message) messages.push(message);
         }
 
         if (messages.length > 0) {
@@ -2407,18 +2368,12 @@ export class HistoryService {
         readEnd = readStart;
       }
 
-      // Check the very first line (accumulated in carryover)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          try {
-            const msg = normalizePersistedMessage(JSON.parse(line) as MuxMessage);
-            const shouldContinue = await visitor([msg]);
-            if (shouldContinue === false) return false;
-          } catch {
-            // Skip malformed line
-          }
-        }
+      // Check the very first line (accumulated in carryover). As in iterateForward, a line that
+      // is no row is skipped and a visitor's failure is not swallowed.
+      const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
+      if (msg) {
+        const shouldContinue = await visitor([msg]);
+        if (shouldContinue === false) return false;
       }
       return true;
     } finally {
@@ -2600,12 +2555,16 @@ export class HistoryService {
     return oldest;
   }
 
+  /**
+   * Newest sequence allocation counts. An unsafe one (2^53, 1e300) counts for nothing, as a
+   * fraction does: above Number.MAX_SAFE_INTEGER, n + 1 can equal n and repeat a sequence.
+   */
   private getNewestHistorySequence(messages: readonly MuxMessage[]): number | undefined {
     let newest: number | undefined;
 
     for (const message of messages) {
       const sequence = message.metadata?.historySequence;
-      if (!isNonNegativeInteger(sequence)) {
+      if (!isSafeNonNegativeInteger(sequence)) {
         continue;
       }
 
@@ -3917,8 +3876,8 @@ export class HistoryService {
     // live message look like an edit/truncation to the renderer, so scan for max.
     const nextSeqNum = (await this.getMaxHistorySequence(workspaceId)) + 1;
     assert(
-      isNonNegativeInteger(nextSeqNum),
-      "next history sequence counter must be a non-negative integer"
+      isSafeNonNegativeInteger(nextSeqNum),
+      "next history sequence counter must be a safe non-negative integer"
     );
     this.sequenceCounters.set(workspaceId, nextSeqNum);
     return nextSeqNum;
@@ -3946,9 +3905,10 @@ export class HistoryService {
       if (!message.metadata) {
         // Create metadata with history sequence
         const nextSeqNum = await this.getNextHistorySequence(workspaceId);
+        // Past Number.MAX_SAFE_INTEGER the sequences are exhausted: the append fails (Err).
         assert(
-          isNonNegativeInteger(nextSeqNum),
-          "getNextHistorySequence must return a non-negative integer"
+          isSafeNonNegativeInteger(nextSeqNum),
+          "getNextHistorySequence must return a safe non-negative integer"
         );
         message.metadata = {
           historySequence: nextSeqNum,
@@ -3958,10 +3918,12 @@ export class HistoryService {
         // Message already has metadata, but may need historySequence assigned
         const existingSeqNum = message.metadata.historySequence;
         if (existingSeqNum !== undefined) {
-          assert(
-            isNonNegativeInteger(existingSeqNum),
-            "appendToHistory requires historySequence to be a non-negative integer when provided"
-          );
+          // An unsafe sequence (2^53, 1e300) would leave the counter where n + 1 can equal n.
+          if (!isSafeNonNegativeInteger(existingSeqNum)) {
+            return Err(
+              `Refusing to append historySequence ${String(existingSeqNum)}; it is not a safe non-negative integer`
+            );
+          }
 
           // Already has a history sequence. Initialize from persisted max first so a stale
           // recovered row cannot regress the counter and make the next live append look like
@@ -3981,8 +3943,8 @@ export class HistoryService {
           // Has metadata but no historySequence, assign one
           const nextSeqNum = await this.getNextHistorySequence(workspaceId);
           assert(
-            isNonNegativeInteger(nextSeqNum),
-            "getNextHistorySequence must return a non-negative integer"
+            isSafeNonNegativeInteger(nextSeqNum),
+            "getNextHistorySequence must return a safe non-negative integer"
           );
           message.metadata = {
             ...message.metadata,
@@ -4245,9 +4207,9 @@ export class HistoryService {
    * the lock lands — a foreign backend may have appended rows with higher
    * sequences, or removed rows and raised the no-reuse floor, since this
    * process last looked — and a stale assignment would duplicate a foreign
-   * row's sequence (updateHistory() replaces the first row matching a
-   * sequence, so a duplicate lets a later stream finalization overwrite an
-   * unrelated foreign row). Advance-only: delete/truncate flows reserve their
+   * row's sequence (citations name a row by its sequence, see
+   * reserveRemovedHistorySequencesUnderWriteLock, and updateHistory() finds a
+   * row by its message id and checks that sequence). Advance-only: delete/truncate flows reserve their
    * removed sequences in the floor file instead
    * (reserveRemovedHistorySequencesUnderWriteLock). Same cost class as the
    * recovery scan that precedes every operation (active file is bounded by

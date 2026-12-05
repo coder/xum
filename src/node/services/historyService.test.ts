@@ -2878,6 +2878,55 @@ describe("HistoryService", () => {
       }
     });
 
+    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: whitespace around a row
+    // follows trim() for every read, so rotation and the provider read find the same boundary.
+    describe("a boundary line that only some readers could parse", () => {
+      const workspaceId = "ws-odd-boundary";
+      const archivePath = () => path.join(config.sessionsDir, workspaceId, "chat-archive.jsonl");
+      const boundary = (parts: unknown) =>
+        JSON.stringify({
+          ...createMuxMessage("boundary", "assistant", "summary", {
+            historySequence: 1,
+            compactionBoundary: true,
+            compacted: "user",
+            compactionEpoch: 1,
+          }),
+          parts,
+          workspaceId,
+        });
+      const write = (boundaryLine: string) =>
+        writeHistoryLines(config, workspaceId, [
+          messageLine(workspaceId, createMuxMessage("u0", "user", "old", { historySequence: 0 })),
+          boundaryLine,
+          messageLine(
+            workspaceId,
+            createMuxMessage("a2", "assistant", "new", { historySequence: 2 })
+          ),
+        ]);
+      const providerIds = async (reader: HistoryService) => {
+        const result = await reader.getHistoryFromLatestBoundary(workspaceId);
+        assert(result.success);
+        return result.data.map((message) => message.id);
+      };
+
+      it("starts at a boundary that a byte order mark precedes, and rotation seals behind it", async () => {
+        await write("\ufeff" + boundary([{ type: "text", text: "summary" }]));
+
+        expect(await providerIds(service)).toEqual(["boundary", "a2"]);
+        // The read rotated the sealed epoch out; a new service reads the same rows.
+        expect(await fs.readFile(archivePath(), "utf8")).toContain('"id":"u0"');
+        expect(await providerIds(new HistoryService(config))).toEqual(["boundary", "a2"]);
+      });
+
+      it("never seals history behind a boundary whose parts are malformed", async () => {
+        await write(boundary("oops"));
+
+        expect(await providerIds(service)).toEqual(["u0", "a2"]);
+        // No read takes the line for a boundary, so rotation leaves chat.jsonl whole.
+        expect(await fs.stat(archivePath()).catch(() => null)).toBeNull();
+      });
+    });
+
     it("should find the latest boundary with multiple compaction epochs", async () => {
       const workspaceId = "ws-multi-epoch";
       const workspaceDir = path.join(config.sessionsDir, workspaceId);
@@ -3833,6 +3882,37 @@ describe("HistoryService", () => {
       expect(result.success).toBe(true);
       expect(collected.length).toBe(1);
       expect(collected[0].id).toBe("valid-1");
+    });
+
+    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: every read applies trim()
+    // before JSON.parse, and the full and tail reads keep only real messages, as the provider
+    // read does.
+    it("reads the same rows as the provider read: real messages, whatever whitespace wraps them", async () => {
+      await writeHistoryLines(config, wsId, [
+        "{}",
+        "\ufeff" + messageLine(wsId, createMuxMessage("bom", "user", "a", { historySequence: 0 })),
+        "null",
+        "[1]",
+        JSON.stringify({ id: "bad-parts", role: "user", parts: "oops" }),
+        JSON.stringify({ id: "tool-role", role: "tool", parts: [] }),
+        messageLine(wsId, createMuxMessage("nbsp", "assistant", "b", { historySequence: 1 })) +
+          "\u00a0",
+      ]);
+
+      const ids = (messages: readonly MuxMessage[]) => messages.map((message) => message.id);
+      expect(ids(await collectFullHistory(service, wsId))).toEqual(["bom", "nbsp"]);
+      const backward: MuxMessage[] = [];
+      const result = await service.iterateFullHistory(wsId, "backward", (chunk) => {
+        backward.push(...chunk);
+      });
+      expect(result.success).toBe(true);
+      expect(ids(backward)).toEqual(["nbsp", "bom"]);
+      const last = await service.getLastMessages(wsId, 5);
+      assert(last.success);
+      expect(ids(last.data)).toEqual(["bom", "nbsp"]);
+      const provider = await service.getHistoryFromLatestBoundary(wsId);
+      assert(provider.success);
+      expect(ids(provider.data)).toEqual(["bom", "nbsp"]);
     });
   });
 
