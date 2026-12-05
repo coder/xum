@@ -1,5 +1,5 @@
-import Synchronization
 import SwiftUI
+import UIKit
 
 /// The server's `appearance.theme` (src/common/types/userPreferences.ts), the web's five themes.
 enum ServerTheme: String, CaseIterable, Hashable {
@@ -62,13 +62,39 @@ enum Appearance: String, CaseIterable, Hashable {
 /// The color family the tokens in `XumColor` resolve to.
 nonisolated enum XumPalette: Hashable, Sendable {
     case coder, flexoki
+}
 
-    private static let current = Mutex(XumPalette.coder)
+/// The palette as a trait, so the dynamic colors read it from the trait collection they resolve
+/// against and UIKit re-resolves them when it changes, as it does for light and dark, without
+/// rebuilding the views (and the state) that use them.
+nonisolated struct XumPaletteTrait: UITraitDefinition {
+    static let defaultValue = XumPalette.coder
+    static let affectsColorAppearance = true
+    static let identifier = "com.coder.xum.palette"
+}
 
-    /// Read by the dynamic color providers, which run on SwiftUI's render thread.
-    static var active: XumPalette {
-        get { current.withLock { $0 } }
-        set { current.withLock { $0 = newValue } }
+nonisolated extension UITraitCollection {
+    var xumPalette: XumPalette { self[XumPaletteTrait.self] }
+}
+
+nonisolated extension UIMutableTraits {
+    var xumPalette: XumPalette {
+        get { self[XumPaletteTrait.self] }
+        set { self[XumPaletteTrait.self] = newValue }
+    }
+}
+
+/// Bridges the SwiftUI environment value to the trait, in every hosting controller (sheets too).
+nonisolated struct XumPaletteKey: EnvironmentKey, UITraitBridgedEnvironmentKey {
+    static let defaultValue = XumPalette.coder
+    static func read(from traitCollection: UITraitCollection) -> XumPalette { traitCollection.xumPalette }
+    static func write(to mutableTraits: inout UIMutableTraits, value: XumPalette) { mutableTraits.xumPalette = value }
+}
+
+extension EnvironmentValues {
+    var xumPalette: XumPalette {
+        get { self[XumPaletteKey.self] }
+        set { self[XumPaletteKey.self] = newValue }
     }
 }
 
@@ -95,14 +121,18 @@ private struct ThemeModifier: ViewModifier {
     let theme: ResolvedTheme
 
     func body(content: Content) -> some View {
-        // The palette is read when a dynamic color resolves, so set it before this body's
-        // children render; a new identity re-resolves every color (SwiftUI only redraws a view
-        // whose inputs changed). Navigation state lives in AppModel, so the rebuild keeps it.
-        XumPalette.active = theme.palette
-        return content
-            .id(theme.palette)
+        content
             .preferredColorScheme(theme.colorScheme)
+            .environment(\.xumPalette, theme.palette)
             .environment(\.xumTheme, theme)
+            // The environment reaches only this hosting controller's traits: an open sheet (its
+            // own controller) kept the old palette. The scene's traits reach every window and
+            // presentation, and the bridge reads them back into each one's environment.
+            .onChange(of: theme.palette, initial: true) { _, palette in
+                for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+                    scene.traitOverrides.xumPalette = palette
+                }
+            }
     }
 }
 

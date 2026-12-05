@@ -56,16 +56,16 @@ nonisolated enum XumColor {
     static func overlay(_ opacity: Double) -> Color {
         Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
             ? UIColor.white.withAlphaComponent(opacity)
-            : UIColor(hex: XumPalette.active == .flexoki ? 0x100F0F : 0x09090B).withAlphaComponent(opacity * 0.6)
+            : UIColor(hex: $0.xumPalette == .flexoki ? 0x100F0F : 0x09090B).withAlphaComponent(opacity * 0.6)
         })
     }
 
     /// `flexoki` holds the web's flexoki-dark and flexoki-light values (src/browser/styles/globals.css),
-    /// mapped onto these Coder token names; `XumPalette.active` picks the family when the color resolves.
+    /// mapped onto these Coder token names; the `XumPaletteTrait` picks the family when the color resolves.
     private static func dyn(_ dark: Int, light: Int, flexoki: (dark: Int, light: Int)) -> Color {
         Color(uiColor: UIColor {
             let isDark = $0.userInterfaceStyle == .dark
-            return XumPalette.active == .flexoki
+            return $0.xumPalette == .flexoki
                 ? UIColor(hex: isDark ? flexoki.dark : flexoki.light)
                 : UIColor(hex: isDark ? dark : light)
         })

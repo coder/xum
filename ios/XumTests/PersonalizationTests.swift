@@ -84,3 +84,54 @@ struct LaunchTargetTests {
         #expect(LaunchTarget.recentProjectPath(projects: [], workspaces: [], activity: [:]) == nil)
     }
 }
+
+/// Server a lists projects /a and /b with workspaces "saved" (in /a) and "top" (in /b), and asks
+/// for the last workspace on launch.
+private nonisolated final class LaunchBackend: Sendable {
+    func answer(_ req: URLRequest) -> (Int, String) {
+        switch req.url?.absoluteString ?? "" {
+        case "http://a.test/api/projects/list":
+            return (200, #"[["/a",{}],["/b",{}]]"#)
+        case "http://a.test/api/workspace/list":
+            return (200, #"[{"id":"top","name":"top","projectPath":"/b","projectName":"b","createdAt":"2026-02-01T00:00:00.000Z"},{"id":"saved","name":"saved","projectPath":"/a","projectName":"a","createdAt":"2026-01-01T00:00:00.000Z"}]"#)
+        case "http://a.test/api/workspace/activity/list":
+            return (200, "{}")
+        case "http://a.test/api/providers/getConfig":
+            return (200, "{}")
+        case "http://a.test/api/config/getConfig":
+            return (200, #"{"userPreferences":{"navigation":{"launchBehavior":"last-workspace"}}}"#)
+        default:
+            return (404, "{}")
+        }
+    }
+}
+
+@MainActor
+struct LaunchBehaviorModelTests {
+    private static let one = #"[{"id":"a","name":"A","baseURL":"http://a.test/","tokenLast4":"oken","addedAt":786000000}]"#
+
+    @Test func aFallbackChatShownBeforeTheConfigLoadsDoesNotReplaceTheSavedWorkspace() async {
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        try? Data(Self.one.utf8).write(to: file)
+        let secrets = MemorySecrets()
+        secrets.items["a"] = "token"
+        let backend = LaunchBackend()
+        let net = HTTPTransport { req in
+            let (code, body) = backend.answer(req)
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
+        defaults.set("a", forKey: "xum.currentServer")
+        defaults.set("saved", forKey: "xum.lastWorkspace.a")
+        let store = ServerStore(fileURL: file, secrets: secrets, defaults: defaults, transport: net, routeClients: true)
+        let model = AppModel(servers: store)
+        // The regular layout's detail column shows the top row until something is selected.
+        model.visibleChatId = "top"
+        let end = Date().addingTimeInterval(5)
+        while !model.launchReady, Date() < end { try? await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(model.launchReady)
+        model.applyLaunchBehavior()
+        #expect(model.selectedWorkspaceId == "saved")
+        #expect(model.path == ["saved"])
+    }
+}

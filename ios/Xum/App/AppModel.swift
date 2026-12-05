@@ -96,7 +96,7 @@ final class AppModel {
     var visibleChatId: String? {
         didSet {
             if let id = visibleChatId, id != oldValue, let serverID = servers.currentID {
-                UserDefaults.standard.set(id, forKey: Self.lastWorkspaceKey(serverID))
+                servers.defaults.set(id, forKey: Self.lastWorkspaceKey(serverID))
             }
         }
     }
@@ -211,13 +211,13 @@ final class AppModel {
     /// seen for this server, so a cold launch does not flash the default theme first.
     var serverTheme: String? {
         guard let id = servers.currentID else { return nil }
-        guard let config = serverConfig else { return UserDefaults.standard.string(forKey: Self.serverThemeKey(id)) }
+        guard let config = serverConfig else { return servers.defaults.string(forKey: Self.serverThemeKey(id)) }
         return config["userPreferences"]?["appearance"]?["theme"]?.string
     }
 
     func rememberServerTheme() {
         guard let id = servers.currentID, serverConfig != nil else { return }
-        UserDefaults.standard.set(serverTheme, forKey: Self.serverThemeKey(id))
+        servers.defaults.set(serverTheme, forKey: Self.serverThemeKey(id))
     }
 
     private static func serverThemeKey(_ serverID: String) -> String { "xum.serverTheme.\(serverID)" }
@@ -226,17 +226,20 @@ final class AppModel {
     /// Launch behavior applies once, on a cold launch with a server saved. A notification, a
     /// deep link, a server switch or the user's own navigation before it is ready wins.
     private var launchPending = false
+    /// The last workspace as this launch found it: a regular-width layout shows a fallback chat
+    /// before the config loads, and that chat replaces the saved one.
+    private var launchLastWorkspaceId: String?
 
     /// The list and the config (which holds the preference) have both loaded.
     var launchReady: Bool { list?.loaded == true && modelsLoaded }
 
     func applyLaunchBehavior() {
-        guard launchPending, launchReady, let list, let serverID = servers.currentID else { return }
+        guard launchPending, launchReady, let list else { return }
         launchPending = false
         guard tab == .workspaces, path.isEmpty, selectedWorkspaceId == nil, sheet == nil else { return }
         let target = LaunchTarget.choose(
             behavior: serverConfig?["userPreferences"]?["navigation"]?["launchBehavior"]?.string,
-            lastWorkspaceId: UserDefaults.standard.string(forKey: Self.lastWorkspaceKey(serverID)),
+            lastWorkspaceId: launchLastWorkspaceId,
             workspaceExists: { list.workspace($0) != nil },
             recentProjectPath: LaunchTarget.recentProjectPath(projects: list.projects, workspaces: list.visibleWorkspaces, activity: list.activity))
         switch target {
@@ -410,6 +413,7 @@ final class AppModel {
         UATLaunch.apply(to: servers)
         #endif
         launchPending = servers.currentID != nil
+        launchLastWorkspaceId = servers.currentID.flatMap { servers.defaults.string(forKey: Self.lastWorkspaceKey($0)) }
         connectCurrent()
         servers.providerOptions = { [weak self] id in
             guard let self, id == servers.currentID, let prefs = serverConfig?["userPreferences"] else { return nil }
