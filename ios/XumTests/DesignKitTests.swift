@@ -53,4 +53,39 @@ struct DesignKitTests {
         #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: true) == .chat)
         #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: false) == .idle)
     }
+
+    /// The spinner turns once a second at a constant speed however often its row leaves and
+    /// rejoins the window: each return replaces the turn with one in phase with the clock instead
+    /// of stacking or restarting it, which made the glyph speed up and slow down.
+    @Test func spinnerKeepsOneSteadyTurnAcrossWindows() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        let view = SpinnerArcView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        view.configure(color: .red, lineWidth: 2, inset: 2, spinning: true)
+        let arc = try #require(view.layer.sublayers?.first)
+        #expect(arc.animationKeys() == nil)
+
+        func expectOneSteadyTurn() throws {
+            let keys = try #require(arc.animationKeys())
+            #expect(keys.count == 1)
+            let turn = try #require(arc.animation(forKey: keys[0]) as? CABasicAnimation)
+            #expect(turn.keyPath == "transform.rotation.z")
+            // No timing function is linear pacing.
+            #expect(turn.timingFunction == nil)
+            #expect(turn.duration == 1)
+            #expect(turn.repeatCount == .infinity)
+            #expect(turn.beginTime.truncatingRemainder(dividingBy: 1) == 0)
+        }
+
+        for _ in 0..<3 {
+            window.addSubview(view)
+            try expectOneSteadyTurn()
+            view.removeFromSuperview()
+            #expect(arc.animationKeys() == nil)
+        }
+
+        window.addSubview(view)
+        view.configure(color: .red, lineWidth: 2, inset: 2, spinning: false)
+        #expect(arc.animationKeys() == nil)
+    }
 }
