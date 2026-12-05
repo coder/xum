@@ -304,6 +304,19 @@ describe("renderToolValue", () => {
       ).toBe(JSON.stringify({ out: nested('{"password":[redacted],"user":"alice"}') }));
     });
   });
+
+  // A command line in a tool's output: the shell joins a segment glued behind the cookie header's
+  // closing quote onto the header, so its value must not reach the harvest at any depth.
+  it.each([
+    ["a word", 'curl -H "Cookie: sid=a1",tok=GLUEDVALUE9 https://example.com'],
+    ["a quoted segment", 'curl -H "Cookie: sid=a1","tok=GLUEDVALUE9" https://example.com'],
+  ])("redacts %s glued behind a cookie header in a command's output", (_label, command) => {
+    for (const stdout of [command, JSON.stringify({ command })]) {
+      const rendered = renderToolValue({ stdout }, 2_000);
+      expect(rendered).not.toContain("GLUEDVALUE9");
+      expect(rendered).toContain("example.com");
+    }
+  });
 });
 
 /** An array of `length` items that exist only when read, so a walk's reads are countable. */

@@ -327,6 +327,8 @@ const COOKIE_HEADER_PATTERN = new RegExp(
 interface QuotedFrame {
   quote: string;
   run: number;
+  /** The quote opened a shell argument (`-H "..."`), so the shell word may go on past its close. */
+  shell?: boolean;
 }
 
 /** Where a header value must end at the latest. `null` is a raw frame: a raw line or the text. */
@@ -388,6 +390,15 @@ const ESCAPE_AFTER_CLOSE = /[nrt]/;
 const LIST_ITEM_START = /[\s,[]/;
 // After a quoted key's quoted or list value, these end it: JSON, JS and Python always look so.
 const KEY_VALUE_END = /[,}\])]/;
+// A shell argument's value runs to the end of its shell word: the shell joins what is glued behind
+// a closing quote onto it (`-H "Cookie: sid=x","<value>"` is one argument). Decision by Thomas
+// Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228. A quote opens a shell argument
+// when blanks behind a word come before it (`-H "`, `echo '`); behind `[`, `{`, `,`, `:` or `=` it
+// opens a JSON or list item, whose close ends the value, so `["Cookie: a","Accept: */*"]` keeps
+// its next item. Glued behind a close are these: a close that a blank or `)` follows ends the word.
+const GLUED_AFTER_CLOSE = /[,\]}:]/;
+// What ends a shell word outside quotes: a blank, a line break, an operator, or a backtick.
+const SHELL_WORD_END = /[\s;&|<>()`]/;
 
 function runLength(text: string, at: number): number {
   let end = at;
@@ -559,6 +570,87 @@ function keyValueEnds(text: string, at: number, frame: Frame): boolean {
 }
 
 /**
+ * True when the run at `pos` and the character behind it end the line a shell word sits on: the
+ * text's end, a line break (escaped at the frame's depth or a shallower one), or the close of a JSON
+ * string around the frame, which holds an escaped command (a `'` is content there).
+ */
+function endsLine(text: string, pos: number, run: number, frame: QuotedFrame): boolean {
+  const char = text.charAt(pos + run);
+  if (char === "" || LINE_BREAK.test(char)) return true;
+  if (char === '"') return run < frame.run;
+  return ESCAPED_BREAK.test(char) && escapedBreakEnd(pos, run, frame.run) !== -1;
+}
+
+/** True when the shell word inside `frame` ends at `pos`, at the character behind its run. */
+function endsShellWord(text: string, pos: number, frame: QuotedFrame): boolean {
+  const run = runLength(text, pos);
+  if (endsLine(text, pos, run, frame)) return true;
+  // A blank, an operator or a backtick, or an escaped tab.
+  const char = text.charAt(pos + run);
+  return run === 0 ? SHELL_WORD_END.test(char) : char === "t";
+}
+
+/** True when `char` behind a run of `run` backslashes opens a quoted segment of the shell word. */
+function opensSegment(char: string, run: number, frame: QuotedFrame): boolean {
+  return QUOTE.test(char) && (run === frame.run || (char === "'" && run === 0));
+}
+
+/**
+ * Where the shell word that goes on at `at`, behind a shell argument's close, ends. A quoted segment
+ * in it is read whole; when the word ends right after one, its closing quote stays.
+ */
+function readShellWord(text: string, at: number, frame: QuotedFrame): number {
+  let pos = at;
+  while (!endsShellWord(text, pos, frame)) {
+    const run = runLength(text, pos);
+    const char = text.charAt(pos + run);
+    if (!opensSegment(char, run, frame)) {
+      pos += run + 1;
+      continue;
+    }
+    const close = readSegment(text, pos + run + 1, char, run, frame);
+    // An unclosed segment ends the word where its line ends.
+    if (endsLine(text, close, runLength(text, close), frame)) return close;
+    pos = close + run + 1;
+    if (endsShellWord(text, pos, frame)) return close;
+  }
+  return pos;
+}
+
+/**
+ * Where the quoted segment that starts at `at` closes (its run's start), or, as the cookie header's
+ * value does, where its line ends before that: an unclosed quote does not take the lines after it.
+ * The segment's close is no line end: it opened at the frame's run, or as a `'`.
+ */
+function readSegment(
+  text: string,
+  at: number,
+  quote: string,
+  quoteRun: number,
+  frame: QuotedFrame
+): number {
+  for (let pos = at; ; ) {
+    const run = runLength(text, pos);
+    const closes = run === quoteRun && text.charAt(pos + run) === quote;
+    if (closes || endsLine(text, pos, run, frame)) return pos;
+    pos += run + 1;
+  }
+}
+
+/**
+ * The end of a value read to `end`, its frame's close: a shell argument goes on through its word
+ * when the glued text holds a letter or a digit. Punctuation alone (`"Cookie: sid=x", then ...` in
+ * prose) holds no value, and taking it would leave the quote open, so a second pass would read on.
+ */
+function shellValueEnd(text: string, end: number, frame: Frame): number {
+  if (frame?.shell !== true || !closesFrame(text, end, frame.run, frame)) return end;
+  const after = end + frame.run + 1;
+  if (!GLUED_AFTER_CLOSE.test(text.charAt(after))) return end;
+  const wordEnd = readShellWord(text, after, frame);
+  return LETTER_OR_DIGIT.test(text.slice(after, wordEnd)) ? wordEnd : end;
+}
+
+/**
  * A quoted or list unit decides only where the frame's end tests begin, so its `"` or `]` is not
  * taken for the frame's. Behind a quoted key, syntax after the unit ends the value; anything else
  * (`"cookie": "a"; sid=S`) is more value.
@@ -575,7 +667,10 @@ function settleValue(
   if (header.keyForm && keyValueEnds(text, unit.next, header.frame)) {
     return { start, end: unit.end };
   }
-  return { start, end: readToFrameEnd(text, unit.next, header.frame) };
+  return {
+    start,
+    end: shellValueEnd(text, readToFrameEnd(text, unit.next, header.frame), header.frame),
+  };
 }
 
 function readQuotedValue(
@@ -615,7 +710,7 @@ function readValue(text: string, header: CookieHeader): { start: number; end: nu
   if (run === 0 && opener === "[") {
     return settleValue(text, header, start, readList(text, start + 1, frame));
   }
-  return { start, end: readToFrameEnd(text, start, frame) };
+  return { start, end: shellValueEnd(text, readToFrameEnd(text, start, frame), frame) };
 }
 
 /**
@@ -675,7 +770,18 @@ function noteQuote(text: string, runStart: number, quote: string, run: number, s
   // JSON string writes it (`"\"Cookie: ...`).
   const opensInside = QUOTE.test(before) && state.frame !== null && run > state.frame.run;
   const opens = runStart === 0 || QUOTE_OPENS_AFTER.test(before) || opensInside;
-  setHint(state, opens ? { quote, run } : null);
+  setHint(state, opens ? { quote, run, shell: opensShellArgument(text, runStart) } : null);
+}
+
+/**
+ * True when blanks behind a word stand right before `at`: a quote there opens a shell argument. The
+ * caller's quote opens a string, so no word character stands right before it. Each blank is read
+ * for the one quote after it, so the scan stays linear without a bound.
+ */
+function opensShellArgument(text: string, at: number): boolean {
+  let pos = at - 1;
+  while (BLANK.test(text.charAt(pos))) pos--;
+  return WORD_CHAR.test(text.charAt(pos));
 }
 
 /**
