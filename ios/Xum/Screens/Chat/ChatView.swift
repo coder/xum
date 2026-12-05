@@ -815,6 +815,9 @@ struct ChatView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: docks.shown)
+        // A measurement of other docks says nothing about these: decide on the current height
+        // until they show unfolded once.
+        .onChange(of: presentDocks(store)) { expandedDocksHeight = nil }
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, composerBottomPadding)
