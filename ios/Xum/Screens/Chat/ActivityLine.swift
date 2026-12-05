@@ -71,7 +71,7 @@ struct ActivityLine: View {
                     // whatever the line leaves (PLAIN_CHIP_RESERVE_PX).
                     .frame(minWidth: 40, idealWidth: 104, maxWidth: .infinity, alignment: .leading)
             }
-            .composerChip(isPresented: open == kind)
+            .composerChip(isPresented: open == kind, floating: true)
         case .subAgents:
             HStack(spacing: 5) {
                 Image(systemName: state.tray.namesWorkflows ? "point.3.connected.trianglepath.dotted" : "person.2")
@@ -79,18 +79,18 @@ struct ActivityLine: View {
                 Text("\(state.tray.count)").monospacedDigit()
                 if state.tray.isLive { LiveDot() }
             }
-            .composerChip(isPresented: open == kind)
+            .composerChip(isPresented: open == kind, floating: true)
         case .bashes:
             HStack(spacing: 5) {
                 Image(systemName: "terminal").font(.system(size: 12, weight: .semibold))
                 Text("\(state.bashes.count)").monospacedDigit()
                 if state.bashes.contains(where: \.isRunning) { LiveDot() }
             }
-            .composerChip(isPresented: open == kind)
+            .composerChip(isPresented: open == kind, floating: true)
         case .instructions:
             Image(systemName: "book")
                 .font(.system(size: 12, weight: .semibold))
-                .composerChip(isPresented: open == kind)
+                .composerChip(isPresented: open == kind, floating: true)
         }
     }
 
@@ -101,7 +101,7 @@ struct ActivityLine: View {
             }
         } label: {
             Text("+\(hidden.count)").monospacedDigit()
-                .composerChip(isPresented: open.map { hidden.contains($0) } ?? false)
+                .composerChip(isPresented: open.map { hidden.contains($0) } ?? false, floating: true)
         }
         .accessibilityLabel("\(hidden.count) more")
     }
