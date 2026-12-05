@@ -54,6 +54,54 @@ struct DesignKitTests {
         #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: false) == .idle)
     }
 
+    /// The row mark follows the web's precedence: real work, then what needs you, then an armed
+    /// watcher, then a heartbeat, and only then the quiet states.
+    @Test func rowMarkPrecedence() {
+        func row(streaming: Bool = false, monitors: Int = 0, heartbeat: Bool = false, attention: Attention? = nil) -> String {
+            guard case .object(var o) = workspaceJSON("w") else { fatalError() }
+            o["heartbeat"] = ["enabled": .bool(heartbeat)]
+            let activity = WorkspaceActivity(json: ["streaming": .bool(streaming), "activeBashMonitorCount": .number(Double(monitors))])
+            let text = WorkspaceRow(workspace: Workspace(json: .object(o))!, activity: activity, attention: attention, selected: false).accessibilityText
+            return text.components(separatedBy: ", ")[1]
+        }
+        #expect(row(streaming: true, monitors: 1, heartbeat: true) == "Running")
+        #expect(row(monitors: 1, heartbeat: true, attention: .question("q")) == "Waiting on you")
+        #expect(row(monitors: 2, heartbeat: true) == "Watching")
+        #expect(row(heartbeat: true) == "Heartbeat on")
+        #expect(row() == "Idle")
+    }
+
+    /// The live dot pulses on the web's 1.8 s cycle in phase with the clock however often its row
+    /// rejoins the window, glows only when asked, and holds still with Reduce Motion.
+    @Test func pulseDotKeepsOneSteadyPulseAcrossWindows() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        let view = PulseDotView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        view.configure(color: .blue, glow: false, pulsing: true)
+        #expect(view.dot.shadowOpacity == 0)
+        #expect(view.dot.animationKeys() == nil)
+
+        for _ in 0..<3 {
+            window.addSubview(view)
+            let keys = try #require(view.dot.animationKeys())
+            #expect(keys.count == 1)
+            let pulse = try #require(view.dot.animation(forKey: keys[0]) as? CAKeyframeAnimation)
+            #expect(pulse.keyPath == "opacity")
+            #expect(pulse.values as? [Double] == [1, 0.35, 1])
+            #expect(pulse.duration == 1.8)
+            #expect(pulse.repeatCount == .infinity)
+            let phase = pulse.beginTime.truncatingRemainder(dividingBy: 1.8)
+            #expect(min(phase, 1.8 - phase) < 1e-6)
+            view.removeFromSuperview()
+            #expect(view.dot.animationKeys() == nil)
+        }
+
+        window.addSubview(view)
+        view.configure(color: .green, glow: true, pulsing: false)
+        #expect(view.dot.shadowOpacity > 0)
+        #expect(view.dot.animationKeys() == nil)
+    }
+
     /// The spinner turns once a second at a constant speed however often its row leaves and
     /// rejoins the window: each return replaces the turn with one in phase with the clock instead
     /// of stacking or restarting it, which made the glyph speed up and slow down.
