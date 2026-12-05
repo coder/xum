@@ -89,8 +89,14 @@ enum ToolMeta {
     }
 
     /// VoiceOver reads a row as "<tool>, <target>, <state>".
-    static func accessibilityLabel(_ t: ToolCall) -> String {
-        "\(t.name), \(summary(t)), \(t.state.label)"
+    static func accessibilityLabel(_ t: ToolCall, bashSummaryMode: BashSummaryMode = .command) -> String {
+        guard t.name == "bash" else { return "\(t.name), \(summary(t)), \(t.state.label)" }
+        let shown = switch BashCollapsedSummary.of(t, mode: bashSummaryMode) {
+        case .intentCommand(let intent, let command): [intent, ChatFormat.firstLine(command)]
+        case .intent(let intent): [intent]
+        case .command: [summary(t)]
+        }
+        return ([t.name] + shown + [t.state.label]).joined(separator: ", ")
     }
 
     /// The visible steps of the card that holds `toolId`: the same runs ChatView groups (text
@@ -143,6 +149,7 @@ struct ToolGroupCard: View {
     var inspectedId: String?
     /// Older turns start collapsed; the latest turn and a running group start expanded.
     var isLatestTurn = true
+    var bashSummaryMode: BashSummaryMode = .intentCommand
     var onTap: (ToolCall) -> Void = { _ in }
 
     /// The user's own toggle; until then the card follows `defaultExpanded`.
@@ -183,7 +190,7 @@ struct ToolGroupCard: View {
                         .buttonStyle(.plain)
                     }
                     ForEach(tools.suffix(tools.count - hidden)) { tool in
-                        ToolRow(tool: tool) { onTap(tool) }
+                        ToolRow(tool: tool, bashSummaryMode: bashSummaryMode) { onTap(tool) }
                             .background(
                                 tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
                                 in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
@@ -235,6 +242,7 @@ struct ToolGroupCard: View {
 /// One row of a steps card, plus the live output block of a running bash call.
 struct ToolRow: View {
     let tool: ToolCall
+    var bashSummaryMode: BashSummaryMode = .intentCommand
     var onTap: () -> Void = {}
 
     var body: some View {
@@ -242,7 +250,7 @@ struct ToolRow: View {
             Button(action: onTap) { row }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(ToolMeta.accessibilityLabel(tool))
+                .accessibilityLabel(ToolMeta.accessibilityLabel(tool, bashSummaryMode: bashSummaryMode))
                 .accessibilityHint("Opens the step")
             if tool.name == "bash", tool.state == .running, !tool.liveOutput.isEmpty {
                 LiveOutput(text: tool.liveOutput).padding(.bottom, 6)
@@ -256,16 +264,37 @@ struct ToolRow: View {
                 .font(.system(size: 13))
                 .foregroundStyle(XumColor.contentSecondary)
                 .frame(width: 18)
-            Text(ToolMeta.summary(tool))
-                .textStyle(.code, size: 14)
-                .foregroundStyle(XumColor.contentPrimary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            summary
             Spacer(minLength: 8)
             trailing
         }
         .frame(minHeight: 44)
         .contentShape(Rectangle())
+    }
+
+    /// BashToolCall.tsx's collapsed header: the intent over the command in small mono, the
+    /// intent alone, or the command alone.
+    @ViewBuilder private var summary: some View {
+        switch tool.name == "bash" ? BashCollapsedSummary.of(tool, mode: bashSummaryMode) : nil {
+        case .intentCommand(let intent, let command)?:
+            VStack(alignment: .leading, spacing: 1) {
+                summaryLine(Text(intent).textStyle(.rowTitle, size: 14))
+                Text(ChatFormat.firstLine(command))
+                    .textStyle(.code, size: 11)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.vertical, 4)
+        case .intent(let intent)?:
+            summaryLine(Text(intent).textStyle(.rowTitle, size: 14))
+        case .command, nil:
+            summaryLine(Text(ToolMeta.summary(tool)).textStyle(.code, size: 14))
+        }
+    }
+
+    private func summaryLine(_ text: some View) -> some View {
+        text.foregroundStyle(XumColor.contentPrimary).lineLimit(1).truncationMode(.tail)
     }
 
     @ViewBuilder private var trailing: some View {

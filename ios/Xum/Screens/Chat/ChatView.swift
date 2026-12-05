@@ -417,6 +417,7 @@ struct ChatView: View {
         /// The newest user row: steps cards of older turns start collapsed.
         var latestUserId: String?
         var turnActive: Bool
+        var bashSummaryMode: BashSummaryMode
     }
 
     /// The transcript follows the end while the reader is there (a streamed reply stays in
@@ -430,7 +431,8 @@ struct ChatView: View {
             planFileContent: planFile?.content,
             implementing: store.latestPlanToolId.map(store.implementingPlanIds.contains) ?? false,
             latestUserId: messages.last(where: { $0.role == .user })?.id,
-            turnActive: store.isStreaming || !store.caughtUp
+            turnActive: store.isStreaming || !store.caughtUp,
+            bashSummaryMode: model.bashSummaryMode
         )
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
@@ -594,7 +596,7 @@ struct ChatView: View {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(bodyElements(m)) { element in
-                    elementView(element, message: m, showSource: value.showSource, store: store)
+                    elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode, store: store)
                 }
                 if value.footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
@@ -676,7 +678,8 @@ struct ChatView: View {
         return out
     }
 
-    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, store: ChatStore) -> some View {
+    @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, bashSummaryMode: BashSummaryMode,
+                                         store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
             if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
@@ -684,7 +687,7 @@ struct ChatView: View {
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
-                          isLatestTurn: isLatestTurn(m, in: store.messages)) { tool in
+                          isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
