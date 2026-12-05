@@ -425,7 +425,7 @@ final class ComposerDraft {
 
     /// composerDraftText.ts removeSentText: the sent text out of `current`, only at its end or
     /// start on a whitespace boundary.
-    static func removeSentText(_ current: String, _ sent: String) -> String {
+    nonisolated static func removeSentText(_ current: String, _ sent: String) -> String {
         if current == sent { return "" }
         if sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return current }
         if current.hasSuffix(sent) {

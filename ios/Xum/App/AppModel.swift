@@ -560,6 +560,18 @@ final class AppModel {
         }
     }
 
+    /// Opens the built-in demo: the whole app against `DemoServer`, with no network and no sign-in.
+    func enterDemo() {
+        finishAdd(address: .demo, name: DemoServer.name, version: nil, credential: nil)
+    }
+
+    /// Leaves the demo: its record is forgotten and what the session changed is dropped.
+    func exitDemo() {
+        for id in servers.servers.filter(\.isDemo).map(\.id) { removeServer(id) }
+        let demo = servers.demo
+        Task { await demo.reset() }
+    }
+
     /// Closes the add and sign-in flows once a server is ready.
     func closeServerFlows() {
         switch sheet {

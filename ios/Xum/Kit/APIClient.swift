@@ -22,7 +22,17 @@ enum APIError: Error, LocalizedError, Equatable {
 
 /// Sends one request. Tests pass a stub; the app uses its URLSessions.
 struct HTTPTransport: Sendable {
+    typealias Stream = @Sendable (URLRequest) async throws -> (AsyncThrowingStream<Data, Error>, URLResponse)
+
     let send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    /// Opens an event stream and yields its body as it arrives. `nil`: the stream URLSession,
+    /// which is what every real server gets.
+    let stream: Stream?
+
+    nonisolated init(stream: Stream? = nil, send: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)) {
+        self.send = send
+        self.stream = stream
+    }
 
     static func session(_ s: URLSession) -> HTTPTransport { HTTPTransport { try await s.data(for: $0) } }
 }
@@ -231,6 +241,7 @@ struct APIClient: Sendable {
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
+        let open = transport?.stream
         let onUnauthorized = onUnauthorized
         let onTransportFailure = onTransportFailure
         return AsyncThrowingStream { continuation in
@@ -238,15 +249,24 @@ struct APIClient: Sendable {
             // line there competed with rendering.
             let task = Task.detached {
                 do {
-                    let (bytes, response) = try await session.bytes(for: req)
-                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    if code == 401 {
-                        await onUnauthorized?()
-                        throw APIError.unauthorized
+                    let accept: (URLResponse) async throws -> Void = { response in
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        if code == 401 {
+                            await onUnauthorized?()
+                            throw APIError.unauthorized
+                        }
+                        guard (200..<300).contains(code) else { throw APIError.http(code, "") }
+                        await opened?()
                     }
-                    guard (200..<300).contains(code) else { throw APIError.http(code, "") }
-                    await opened?()
-                    try await Self.readEvents(bytes) { continuation.yield($0) }
+                    if let open {
+                        let (chunks, response) = try await open(req)
+                        try await accept(response)
+                        try await Self.readEvents(chunks: chunks) { continuation.yield($0) }
+                    } else {
+                        let (bytes, response) = try await session.bytes(for: req)
+                        try await accept(response)
+                        try await Self.readEvents(bytes) { continuation.yield($0) }
+                    }
                     // A stream the server closed can mean it went away.
                     if !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
@@ -264,6 +284,14 @@ struct APIClient: Sendable {
         var decoder = SSEDecoder()
         for try await byte in bytes {
             if let v = decoder.feed(byte) { yield(v) }
+        }
+    }
+
+    /// The same for a body that arrives in chunks.
+    nonisolated static func readEvents<Chunks: AsyncSequence>(chunks: Chunks, _ yield: (JSONValue) -> Void) async throws where Chunks.Element == Data {
+        var decoder = SSEDecoder()
+        for try await chunk in chunks {
+            for byte in chunk { if let v = decoder.feed(byte) { yield(v) } }
         }
     }
 

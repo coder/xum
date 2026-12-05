@@ -165,6 +165,8 @@ final class ServerStore {
     let transport: HTTPTransport
     /// Tests route the store's API clients through `transport` too.
     private let clientTransport: HTTPTransport?
+    /// Answers every request for the demo record in process; no other server reaches it.
+    let demo: DemoServer
     private let now: () -> Date
 
     enum SaveError: Error, Equatable, LocalizedError {
@@ -173,7 +175,8 @@ final class ServerStore {
     }
 
     init(fileURL: URL? = nil, secrets: SecretStore = KeychainSecretStore(), defaults: UserDefaults = .standard,
-         transport: HTTPTransport = APIClient.liveTransport, routeClients: Bool = false, now: @escaping () -> Date = Date.init) {
+         transport: HTTPTransport = APIClient.liveTransport, routeClients: Bool = false, demo: DemoServer = DemoServer(),
+         now: @escaping () -> Date = Date.init) {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = fileURL ?? dir.appending(path: "servers.json")
@@ -181,6 +184,7 @@ final class ServerStore {
         self.defaults = defaults
         self.transport = transport
         clientTransport = routeClients ? transport : nil
+        self.demo = demo
         self.now = now
         if let d = try? Data(contentsOf: self.fileURL), let s = try? JSONDecoder().decode([ServerRecord].self, from: d) {
             servers = s
@@ -198,7 +202,7 @@ final class ServerStore {
     /// `nil` for a server without auth, and when the Keychain item is gone: a restored backup or a
     /// new device does not carry this-device-only items.
     func credential(for id: String) -> ServerCredential? {
-        guard let rec = server(id), let secret = secrets.secret(for: id) else { return nil }
+        guard let rec = server(id), !rec.isDemo, let secret = secrets.secret(for: id) else { return nil }
         return ServerCredential(kind: rec.credentialKind, secret: secret)
     }
 
@@ -216,7 +220,7 @@ final class ServerStore {
         // No address may carry it: call without it, which a server with auth answers with 401.
         let credential = server.address(url)?.mayCarryCredentials == true ? credential(for: server.id) : nil
         let id = server.id
-        var c = APIClient(baseURL: url, credential: credential, transport: clientTransport) { [weak self] in
+        var c = APIClient(baseURL: url, credential: credential, transport: server.isDemo ? demo.transport : clientTransport) { [weak self] in
             self?.markUnauthorized(id, credential: credential)
         }
         c.onTransportFailure = { [weak self] in self?.lostConnection(id) }
@@ -384,7 +388,7 @@ final class ServerStore {
     }
 
     func forget(_ id: String) {
-        secrets.delete(id)
+        if server(id)?.isDemo != true { secrets.delete(id) }
         servers.removeAll { $0.id == id }
         status[id] = nil
         activeURL[id] = nil
@@ -445,7 +449,7 @@ final class ServerStore {
         let credential = credential(for: id)
         let addresses = activeFirst(rec)
         let outcome = await ServerProbe.run(addresses: addresses, credential: credential, sessionCreatedAt: rec.sessionCreatedAt,
-                                            now: now(), transport: transport)
+                                            now: now(), transport: rec.isDemo ? demo.transport : transport)
         // Cancelling fails the requests in flight, which reads as no answer: not a sign of Offline.
         if Task.isCancelled {
             if firstCheck, status[id] == .checking { status[id] = nil }

@@ -1,0 +1,193 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// Request URLs a fake network saw.
+nonisolated final class SeenRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [String] = []
+    func add(_ url: String) { lock.withLock { urls.append(url) } }
+    var all: [String] { lock.withLock { urls } }
+}
+
+/// The real network, for demo tests: any request or stream that reaches it fails the test.
+nonisolated func noNetwork(_ seen: SeenRequests = SeenRequests()) -> HTTPTransport {
+    HTTPTransport(stream: { req in
+        seen.add(req.url?.absoluteString ?? "")
+        Issue.record("the demo opened a real stream: \(req.url?.absoluteString ?? "")")
+        throw URLError(.notConnectedToInternet)
+    }) { req in
+        seen.add(req.url?.absoluteString ?? "")
+        Issue.record("the demo sent a real request: \(req.url?.absoluteString ?? "")")
+        throw URLError(.notConnectedToInternet)
+    }
+}
+
+@MainActor
+func demoStore(live: HTTPTransport, demo: DemoServer = DemoServer(pace: .instant), secrets: MemorySecrets = MemorySecrets()) -> ServerStore {
+    let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+    let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
+    return ServerStore(fileURL: file, secrets: secrets, defaults: defaults, transport: live, routeClients: true, demo: demo)
+}
+
+@MainActor
+func demoWait(_ until: () -> Bool) async {
+    let end = Date().addingTimeInterval(10)
+    while !until(), Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
+}
+
+@MainActor
+struct DemoServerTests {
+    private let workspaceId = "4b1e9a70c2"
+
+    private func demoClient(_ demo: DemoServer = DemoServer(pace: .instant)) -> APIClient {
+        APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: demo.transport)
+    }
+
+    @Test func theDemoRecordProbesConnectedWithoutTheNetworkOrKeychain() async throws {
+        let secrets = MemorySecrets()
+        secrets.items["unrelated"] = "kept"
+        let servers = demoStore(live: noNetwork(), secrets: secrets)
+        let rec = try servers.save(address: .demo, name: DemoServer.name, version: nil, credential: nil)
+        #expect(rec.isDemo)
+        #expect(rec.credentialKind == .none)
+        await servers.refresh(rec.id)
+        #expect(servers.status[rec.id]?.isConnected == true)
+        #expect(servers.server(rec.id)?.lastVersion == "v0.32.6")
+        #expect(servers.credential(for: rec.id) == nil)
+        servers.forget(rec.id)
+        #expect(secrets.items == ["unrelated": "kept"])
+    }
+
+    @Test func aRealHostStillGoesToTheLiveTransport() async throws {
+        let base = "https://real.example.com/"
+        let seen = SeenRequests()
+        let answer = xumServer(base, token: nil)
+        let demo = DemoServer(pace: .instant)
+        let servers = demoStore(live: fakeNet { req in
+            seen.add(req.url?.absoluteString ?? "")
+            return answer(req)
+        }, demo: demo)
+        let rec = try servers.save(address: ServerAddress(url: URL(string: base)!), name: "real", version: nil, credential: nil)
+        #expect(!rec.isDemo)
+        await servers.refresh(rec.id)
+        #expect(servers.status[rec.id]?.isConnected == true)
+        try await servers.client(for: rec).call("projects/list")
+        #expect(seen.all == [base + "version", base + "api/projects/list", base + "api/projects/list"])
+        #expect(await demo.requests == 0)
+    }
+
+    @Test func everyListAndSettingsProcedureAnswersInItsWireShape() async throws {
+        let client = demoClient()
+        #expect(try await client.call("projects/list").array?.count == 3)
+        let listed = try await client.call("workspace/list", [:]).array ?? []
+        #expect(listed.compactMap(Workspace.init(json:)).map(\.id).contains(workspaceId))
+        #expect(listed.count == 5)
+        #expect(try await client.call("workspace/list", ["archived": true]).array?.isEmpty == true)
+        let activity = try await client.call("workspace/activity/list").object ?? [:]
+        #expect(Set(activity.keys) == Set(listed.compactMap { $0["id"]?.string }))
+        let config = try await client.call("config/getConfig")
+        let providers = try await client.call("providers/getConfig")
+        #expect(config["defaultModel"]?.string.map(ModelName.catalog(providers: providers).contains) == true)
+        let scope: JSONValue = ["workspaceId": .string(workspaceId)]
+        #expect(try await client.call("agents/list", scope).array?.compactMap(AgentDescriptor.init(json:)).contains { $0.id == "exec" } == true)
+        #expect(!InvocableSkill.list(try await client.call("agentSkills/list", scope)).isEmpty)
+        #expect(try await client.call("workspace/plugins/slashCommands/list", scope).array?.isEmpty == true)
+    }
+
+    @Test func sendStatusNamesTheReceiverAndRefusesAnUnknownWorkspace() async throws {
+        let client = demoClient()
+        let status = try await client.call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": []])
+        let receiver = try #require(status["data"]?["receiverId"]?.string)
+        #expect(!receiver.isEmpty)
+        let unknown = try await client.call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": ["never-sent"]])
+        #expect(unknown["data"]?["statuses"]?[0]?["status"]?.string == "not-accepted")
+        let elsewhere = try await client.call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": ["other"], "receiverId": "another-process"])
+        #expect(elsewhere["data"]?["statuses"]?[0]?["status"]?.string == "unknown")
+        await #expect(throws: APIError.rejected("Workspace missing not found")) {
+            try await client.call("workspace/getSendStatus", ["workspaceId": "missing", "sendIds": []])
+        }
+    }
+
+    @Test func aProcedureTheDemoDoesNotServeFailsLikeAServerError() async throws {
+        let client = demoClient()
+        do {
+            try await client.call("workspace/remove", ["workspaceId": .string(workspaceId)])
+            Issue.record("workspace/remove answered")
+        } catch let error as APIError {
+            guard case .http(501, let body) = error else { Issue.record("\(error)"); return }
+            #expect(JSONValue.parse(Data(body.utf8))?["code"]?.string == "NOT_IMPLEMENTED")
+        }
+        await #expect(throws: APIError.http(501, "")) {
+            for try await _ in client.subscribe("workspace/stats/subscribe", ["workspaceId": .string(workspaceId)]) {}
+        }
+        await #expect(throws: APIError.http(501, "")) {
+            for try await _ in client.subscribe("workspace/onChat", ["workspaceId": "missing"]) {}
+        }
+    }
+
+    private func replay(_ client: APIClient) async throws -> [JSONValue] {
+        var events: [JSONValue] = []
+        for try await event in client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]]) {
+            events.append(event)
+            if event["type"]?.string == "caught-up" { break }
+        }
+        return events
+    }
+
+    @Test func everySubscriptionCanBeOpenedAgainAndStartsTheSame() async throws {
+        let client = demoClient()
+        for _ in 0..<2 {
+            for try await event in client.subscribe("workspace/onMetadata", [:]) {
+                #expect(event["type"]?.string == "snapshot")
+                #expect(event["workspaces"]?.array?.count == 5)
+                break
+            }
+            for try await event in client.subscribe("drafts/subscribe") {
+                #expect(event["type"]?.string == "snapshot")
+                #expect(event["drafts"]?.array?.isEmpty == true)
+                break
+            }
+        }
+        let first = try await replay(client)
+        #expect(try await replay(client) == first)
+        #expect(first.first?["type"]?.string == "stream-lifecycle")
+        #expect(first.first?["phase"]?.string == "idle")
+        #expect(first.filter { $0["type"]?.string == "message" }.count == 4)
+        #expect(first.dropLast().last?["type"]?.string == "queued-message-changed")
+        #expect(first.last?["historyReplayStatus"]?.string == "complete")
+    }
+
+    @Test func theVoidConfigStreamOpensAndStaysQuiet() async throws {
+        let client = demoClient()
+        var opened = false
+        let task = Task {
+            for try await _ in client.subscribe("config/onConfigChanged", nil, opened: { opened = true }) {
+                Issue.record("the demo's config did not change")
+            }
+        }
+        await demoWait { opened }
+        #expect(opened)
+        task.cancel()
+    }
+
+    @Test func aDraftIsSharedAndPushedLikeTheServers() async throws {
+        let client = demoClient()
+        let phone = ComposerDraft(workspaceId: workspaceId, client: client)
+        await phone.load()
+        #expect(phone.loaded && phone.text.isEmpty)
+        phone.setText("half typed")
+        await phone.flush()
+
+        let desktop = ComposerDraft(workspaceId: workspaceId, client: client)
+        desktop.start()
+        await desktop.load()
+        #expect(desktop.text == "half typed")
+
+        phone.setText("")
+        await phone.flush()
+        await demoWait { desktop.text.isEmpty }
+        #expect(desktop.text.isEmpty)
+        desktop.stop()
+    }
+}
