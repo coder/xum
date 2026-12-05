@@ -47,6 +47,15 @@ struct WorkspaceSection: Identifiable, Equatable {
     var allItems: [Workspace] { items + tiers.flatMap(\.items) }
 }
 
+/// One "Older than" header the list draws, with whether its rows show.
+struct AgeTierHeader: Identifiable, Equatable {
+    let tier: AgeTier
+    let open: Bool
+    /// The tier's own rows when open; this and every older tier's while closed.
+    let count: Int
+    var id: Int { tier.index }
+}
+
 /// The web sidebar's list structure (ProjectSidebar.tsx, workspaceFiltering.ts) over the root rows.
 enum WorkspaceListLayout {
     /// AGE_THRESHOLDS_DAYS.
@@ -77,6 +86,17 @@ enum WorkspaceListLayout {
             out.append(section("project:" + p.path, p.name, p.path, roots.filter { $0.projectPath == p.path && !$0.isScratch }))
         }
         return out.compactMap { $0 }
+    }
+
+    /// ProjectSidebar renderTier: the first tier's header, and each next one only under an open tier.
+    static func tierHeaders(_ tiers: [AgeTier], isOpen: (AgeTier) -> Bool) -> [AgeTierHeader] {
+        var out: [AgeTierHeader] = []
+        for (i, tier) in tiers.enumerated() {
+            let open = isOpen(tier)
+            out.append(AgeTierHeader(tier: tier, open: open, count: open ? tier.items.count : tiers[i...].reduce(0) { $0 + $1.items.count }))
+            if !open { break }
+        }
+        return out
     }
 
     /// sortProjectsByOrder over normalizeOrder: projects missing from the order come first by

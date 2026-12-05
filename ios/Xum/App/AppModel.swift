@@ -108,7 +108,7 @@ final class AppModel {
     /// also when the selected workspace is gone (archived or removed elsewhere).
     var shownWorkspaceId: String? {
         if let id = selectedWorkspaceId, list?.loaded != true || list?.workspace(id) != nil { return id }
-        return list?.sections.first?.items.first?.id
+        return list?.sections.first?.allItems.first?.id
     }
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
