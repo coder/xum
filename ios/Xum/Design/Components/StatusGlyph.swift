@@ -86,14 +86,17 @@ struct WorkingSpinner: View {
 }
 
 /// One turn a second as a render-server animation, so a spinner costs no main-thread work per
-/// frame.
+/// frame. The repeating animation is scoped to the rotation: as a `value:` animation it also took
+/// the row's own move or resize in the update that started it (a list row appearing mid-layout)
+/// and repeated that forever, so the glyph orbited around its place.
 private struct Spinning: ViewModifier {
     @State private var isSpinning = false
 
     func body(content: Content) -> some View {
         content
-            .rotationEffect(.degrees(isSpinning ? 360 : 0))
-            .animation(.linear(duration: 1).repeatForever(autoreverses: false), value: isSpinning)
+            .animation(.linear(duration: 1).repeatForever(autoreverses: false)) {
+                $0.rotationEffect(.degrees(isSpinning ? 360 : 0))
+            }
             .onAppear { isSpinning = true }
             // Reset off screen so the next appearance starts a fresh animation: a reused list
             // cell or a return from the background can drop the running one.
