@@ -199,3 +199,13 @@ test("file_edit_replace_string names the line of a near match that holds a 50 00
   expect(result.success).toBe(false);
   if (!result.success) expect(result.note).toMatch(/line 2\b/u);
 });
+
+test("file_edit_replace_string names no line for a word of old_string that the file splits", () => {
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: "$1$$", new_string: "z" },
+    "group $1 $$\n"
+  );
+
+  expect(result.success).toBe(false);
+  if (!result.success) expect(result.note).not.toMatch(/\bline \d/u);
+});

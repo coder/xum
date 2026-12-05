@@ -55,8 +55,8 @@
  * the edges: the line-delete idiom, a line copied with its `\r`, an anchor once in each spelling
  * of a mixed file, `aa` in `aaa`, a BOM, a Latin-1 byte on another line, counts 0 and -2, an empty
  * old_string over an emoji, a near match that starts with an emoji or whose first word also
- * starts an earlier line, files of 1 MiB and 1 MiB + 1, a new_string holding old_string (#3763),
- * and `$&`.
+ * starts an earlier line, a needle word that the file splits with a space, files of 1 MiB and
+ * 1 MiB + 1, a new_string holding old_string (#3763), and `$&`.
  *
  * Limits. A mixed file's new text takes CRLF, and no rule says which style each region should
  * keep, so such files are judged only by the acceptance laws; lone-CR files are not generated.
@@ -1893,6 +1893,17 @@ oracleProperty({
           "text",
           fileOf("lf", ["alpha", "beta"]),
           replaceOf(vocab("not in any file"), editText("X"))
+        ),
+      },
+      {
+        // `$1$$` is in the file's text with its whitespace taken out, but the file splits it
+        // with a space, and a whitespace run of the needle is the only place that may differ.
+        name: "a word of the needle that the file splits with a space",
+        enters: ["no near match"],
+        build: built(
+          "text",
+          fileOf("lf", ["group $1 $$"]),
+          replaceOf(vocab("$1$$"), editText("X"))
         ),
       },
       {

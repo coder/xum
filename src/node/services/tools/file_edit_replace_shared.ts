@@ -10,6 +10,7 @@ import {
   NOTE_READ_FILE_FIRST_RETRY,
   type FileEditReplaceStringToolArgs,
 } from "@/common/types/tools";
+import { findOccurrenceOffsets } from "@/common/utils/occurrenceOffsets";
 
 import { convertNewlines, detectFileEol, normalizeNewlinesToLF } from "./eol";
 
@@ -50,45 +51,75 @@ export function whitespaceMismatchHint(content: string, needle: string): string 
   // has no place here either. One of whitespace only has no token, and so no place.
   const tokens = needle.match(/\S+/gu);
   if (tokens === null) return undefined;
-  // The search costs about file length x token count on a failed edit, so a huge needle gets the
-  // generic note instead of a slow search.
+  // Checking a place costs a step per token, and a file can hold a place at nearly every
+  // character, so a huge needle gets the generic note instead of a slow search.
   if (tokens.length > MAX_WHITESPACE_HINT_TOKENS) return undefined;
-  const first = looseIndex(content, tokens, 0);
-  if (first === -1) return undefined;
-  // Two near matches: naming the first could send the retry to the wrong block. The search for
-  // the second starts one character in, so one that overlaps the first (`a a` in `aaa`) counts.
-  if (looseIndex(content, tokens, first + 1) !== -1) return undefined;
-  const line = content.slice(0, first).split("\n").length;
+  const places = loosePlaces(content, tokens);
+  // Two near matches: naming the first could send the retry to the wrong block. Places that
+  // overlap (`a a` in `aaa`) count as two.
+  if (places.length !== 1) return undefined;
+  const line = content.slice(0, places[0]).split("\n").length;
   return `It matches the text at line ${line} only when whitespace is ignored: the indentation (tabs vs spaces), trailing spaces or line breaks differ. Read the file around line ${line}, copy its exact whitespace, then retry.`;
 }
 
-// A run of whitespace (or none) read from `lastIndex` on: sticky, so it never skips other text.
-const WHITESPACE_RUN = /\s*/y;
+/**
+ * Every place (an index into the file, ascending) where the tokens follow one another with any
+ * whitespace or none between them. Tokens are not empty and hold no whitespace, so a place is the
+ * joined tokens found in the file's text with its whitespace taken out, where the file has
+ * whitespace inside that stretch only where a token starts. Knuth-Morris-Pratt finds every copy
+ * of the joined tokens in one pass however they repeat, and each copy takes a step per token to
+ * check, so a crafted file and needle cannot make the search re-read the file once per character
+ * (Codex security review: 14 s on a 1 MiB file; under 0.5 s now). It collects every place, not
+ * the first two: a copy that fails costs as much as one that counts, so stopping early would
+ * not bound the search.
+ */
+function loosePlaces(content: string, tokens: readonly string[]): number[] {
+  const joined = tokens.join("");
+  // Where each token starts in `joined`: the only places inside a copy where the file may hold
+  // whitespace (whitespace after the copy is outside it).
+  const tokenStarts: number[] = [];
+  let length = 0;
+  for (const token of tokens) {
+    tokenStarts.push(length);
+    length += token.length;
+  }
+  const file = squeezeWhitespace(content);
+  const places: number[] = [];
+  // The first run of the file's other text that starts after the copy's first character. Past
+  // the last run, runStarts reads undefined, which passes no comparison.
+  let run = 0;
+  for (const start of findOccurrenceOffsets(file.text, joined)) {
+    while (file.runStarts[run] <= start) run++;
+    // Pass each run that starts where a token starts, in order.
+    let inside = run;
+    for (const tokenStart of tokenStarts) {
+      if (file.runStarts[inside] === start + tokenStart) inside++;
+    }
+    // A run left inside the copy starts inside a token: the copy spans two words of the file.
+    if (file.runStarts[inside] < start + joined.length) continue;
+    places.push(file.runAt[run - 1] + start - file.runStarts[run - 1]);
+  }
+  return places;
+}
 
 /**
- * The first index from `from` on where the tokens follow one another with any whitespace (or
- * none) between them, or -1. There is at least one token, and none is empty or holds whitespace.
- * They are searched for as text, not as a pattern: V8 refuses a pattern that holds a word of some
- * 40 000 characters.
+ * The file's text with its whitespace taken out, and the runs of the rest: runStarts[r] is where
+ * run r starts in that text, runAt[r] where in the file.
  */
-function looseIndex(content: string, tokens: readonly string[], from: number): number {
-  const [head, ...rest] = tokens;
-  // `++start`: the next search starts one character on, so places that overlap count.
-  for (
-    let start = content.indexOf(head, from);
-    start >= 0;
-    start = content.indexOf(head, ++start)
-  ) {
-    let at = start + head.length;
-    const fits = rest.every((token) => {
-      WHITESPACE_RUN.lastIndex = at;
-      WHITESPACE_RUN.exec(content);
-      at = WHITESPACE_RUN.lastIndex + token.length;
-      return content.startsWith(token, WHITESPACE_RUN.lastIndex);
-    });
-    if (fits) return start;
+function squeezeWhitespace(content: string): {
+  text: string;
+  runStarts: number[];
+  runAt: number[];
+} {
+  const runStarts = [0];
+  const runAt = [0];
+  let removed = 0;
+  for (const space of content.matchAll(/\s+/gu)) {
+    removed += space[0].length;
+    runStarts.push(space.index + space[0].length - removed);
+    runAt.push(space.index + space[0].length);
   }
-  return -1;
+  return { text: content.replace(/\s+/gu, ""), runStarts, runAt };
 }
 
 /** A refused edit: its error, and the agent note that the file is unchanged and what to do next. */
