@@ -171,17 +171,16 @@ final class TranscriptScroller {
             pinnedLiveHeights = Dictionary(uniqueKeysWithValues: liveFrames.filter { pinnedLiveRows.contains($0.0) })
             pinnedLiveRows = Set(liveFrames.map(\.0))
         }
-        guard let pinned = pinnedHeight, abs(height - pinned) > 0.25 else { return }
-        var slack = max(0, endSlack - max(0, height - pinned))
-        let liveShrink = liveFrames.reduce(CGFloat(0)) { sum, row in
-            sum + max(0, (pinnedLiveHeights[row.0] ?? row.1) - row.1)
+        var slack = endSlack
+        if let pinned = pinnedHeight {
+            let liveShrink = liveFrames.reduce(CGFloat(0)) { sum, row in
+                sum + max(0, (pinnedLiveHeights[row.0] ?? row.1) - row.1)
+            }
+            slack = max(0, slack - max(0, height - pinned)) + min(max(0, pinned - height), liveShrink)
         }
-        let shrink = min(max(0, pinned - height), liveShrink)
-        if shrink > 0 {
-            // A collapse taller than half the screen moves the end: a gap that size reads as
-            // the chat having ended.
-            slack = min(endSlack + shrink, (geometry.visibleHeight + endSlack) / 2)
-        }
+        // At most half the visible area, also after the keyboard shrinks it: a gap that size
+        // reads as the chat having ended, and a larger one could push the last row off screen.
+        slack = max(0, min(slack, (geometry.visibleHeight + endSlack) / 2))
         setSlack(slack)
     }
 

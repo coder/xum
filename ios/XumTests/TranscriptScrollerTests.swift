@@ -275,6 +275,19 @@ struct TranscriptScrollerTests {
         #expect(viewport.offset == viewport.geometry.maxOffset)
     }
 
+    @Test func theKeyboardOpeningShrinksTheSpaceSoTheLastRowStaysOnScreen() {
+        let (scroller, viewport) = make([200, 900, 700])
+        stream("r2", scroller, viewport)
+        viewport.resize("r2", to: 50)
+        scroller.layoutDidChange()
+        viewport.insetBottom = 450
+        scroller.layoutDidChange()
+        let g = viewport.geometry
+        #expect(scroller.endSlack == (g.visibleHeight + scroller.endSlack) / 2)
+        #expect(viewport.frame(ofItem: "r2")!.maxY > g.visibleTop)
+        #expect(viewport.offset == g.maxOffset)
+    }
+
     /// A new streaming row's first frame can be the estimate; correcting it is no shrink.
     @Test func aNewStreamingRowsFirstHeightIsNotMeasured() {
         let (scroller, viewport) = make([200, 900])
