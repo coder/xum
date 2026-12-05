@@ -147,8 +147,8 @@ export interface AnthropicThinkingStripPlan {
  * The receipt's strip for one request (see markAnthropicThinkingStrip). Plan it after
  * attachReasoningReplayMetadata and before step-start insertion, while part indices still
  * match the persisted step boundaries. "all" uses the one-request repair's strip
- * (stripReasoningReplay), which also covers adaptive thinking, where transformModelMessages
- * ignores anthropicStripReasoning.
+ * (stripReasoningReplay), which also covers thinking on, where transformModelMessages keeps
+ * replayable blocks ("strip" is its thinking-off mode).
  */
 export function planAnthropicThinkingStrip(
   provider: string,

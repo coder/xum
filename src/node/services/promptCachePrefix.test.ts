@@ -198,8 +198,8 @@ describe("comparePromptCachePrefix", () => {
   });
 
   test("unsigned reasoning the SDK drops is not a block; signed thinking is", () => {
-    // The rebuild puts an unsigned "..." reasoning part before tool calls
-    // (ensureAnthropicThinkingBeforeToolCalls); the AI SDK drops it before the wire.
+    // Reasoning persisted without a signature (an interrupted stream's) never reaches
+    // the wire: the AI SDK drops it.
     const promptWith = (reasoning: object[]) => ({
       tools: TOOLS,
       prompt: [

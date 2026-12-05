@@ -83,6 +83,76 @@ describe("sanitizeAssistantModelMessages", () => {
   });
 });
 
+describe("sanitizeAssistantModelMessages reasoning blocks", () => {
+  const signed = (text: string, signature: string) => ({
+    type: "reasoning" as const,
+    text,
+    providerOptions: { anthropic: { signature } },
+  });
+
+  it("joins a block's streamed deltas, closed by the signed one", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "pl" },
+          signed("an", "sig-1"),
+          signed("next", "sig-2"),
+        ],
+      },
+    ];
+    expect(sanitizeAssistantModelMessages(messages)).toEqual([
+      { role: "assistant", content: [signed("plan", "sig-1"), signed("next", "sig-2")] },
+    ]);
+  });
+
+  // A dropped whitespace-only text must not join an unsigned run to the signed block after it:
+  // the fused block would carry text its signature never covered.
+  it("keeps an unsigned run apart from a signed block a dropped text separated", () => {
+    const unsigned = { type: "reasoning" as const, text: "cut off" };
+    const messages: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [unsigned, { type: "text", text: "\n\n" }, signed("check", "sig-1")],
+      },
+    ];
+    expect(sanitizeAssistantModelMessages(messages)).toEqual([
+      { role: "assistant", content: [unsigned, signed("check", "sig-1")] },
+    ]);
+  });
+});
+
+describe("sanitizeAssistantModelMessages before the assistant text merge", () => {
+  // r46: a signed-reasoning row can carry an empty or whitespace-only text part (an interrupted
+  // stream persists the delta), and a synthetic summary merges into it. Anthropic rejects such
+  // text blocks; sanitize drops them before the merge, from both rows and from string content.
+  it("merges a summary into a reasoning row without its empty or whitespace text", () => {
+    const reasoning = {
+      type: "reasoning" as const,
+      text: "thinking...",
+      providerOptions: { anthropic: { signature: "sig" } },
+    };
+    const summary = "Summary of the abandoned branch: explored a race.";
+    const messages: ModelMessage[] = [
+      { role: "user", content: [{ type: "text", text: "question" }] },
+      {
+        role: "assistant",
+        content: [reasoning, { type: "text", text: "" }, { type: "text", text: "  \n" }],
+      },
+      { role: "assistant", content: summary },
+      { role: "assistant", content: " \t" },
+    ];
+    // Thinking on keeps the signed block (thinking off drops the reasoning-only row).
+    const result = transformModelMessages(sanitizeAssistantModelMessages(messages), "anthropic", {
+      anthropicThinking: "adaptive",
+    });
+    expect(result).toEqual([
+      messages[0],
+      { role: "assistant", content: [reasoning, { type: "text", text: summary }] },
+    ]);
+  });
+});
+
 describe("prepareMessagesForProvider log purity", () => {
   const baseOptions = {
     effectiveAgentId: "exec",
@@ -1118,14 +1188,19 @@ describe("step boundaries in built provider requests", () => {
   });
 
   it("skips step indices outside the row's parts and keeps the valid ones", async () => {
-    expect(shape(await build(history(twoSequentialCalls, [0, 99])))).toEqual(folded);
+    // [0] alone: one step, sent as one message.
+    expect(shape(await build(history(twoSequentialCalls, [0, 99])))).toEqual([
+      'user("go")',
+      'assistant("First.",call-1,call-2,"Done.")',
+      "tool(call-1,call-2)",
+      'user("continue")',
+    ]);
     expect(shape(await build(history(twoSequentialCalls, [0, 2, 99])))).toEqual([
       'user("go")',
       'assistant("First.",call-1)',
       "tool(call-1)",
-      "assistant(call-2)",
+      'assistant(call-2,"Done.")',
       "tool(call-2)",
-      'assistant("Done.")',
       'user("continue")',
     ]);
   });
@@ -1146,6 +1221,62 @@ describe("step boundaries in built provider requests", () => {
   it("keeps parallel tool calls of one step in one assistant message", async () => {
     const parallel = await build(history(twoSequentialCalls, [0, 3]));
     expect(shape(parallel)).toEqual(folded);
+  });
+
+  // One response goes back as one assistant message, as the in-turn request sent it.
+  it("keeps a step's text and thinking after a tool call in the step's message", async () => {
+    const signed = (text: string): MuxMessage["parts"][number] => ({
+      type: "reasoning",
+      text,
+      providerOptions: { anthropic: { signature: `sig-${text}` } },
+    });
+    const parts: MuxMessage["parts"] = [
+      signed("first"),
+      bashPart("call-1"),
+      signed("second"),
+      bashPart("call-2"),
+      { type: "text", text: "Both started." },
+    ];
+    const result = await prepareMessagesForProvider({
+      messagesWithSentinel: history(parts, [0]),
+      effectiveAgentId: "exec",
+      toolNamesForSentinel: [],
+      providerForMessages: "anthropic",
+      effectiveThinkingLevel: "medium",
+      modelString: "anthropic:claude-opus-5-5",
+      workspaceId: "test-ws",
+    });
+    expect(shape(result)).toEqual([
+      'user("go")',
+      'assistant(reasoning,call-1,reasoning,call-2,"Both started.")',
+      "tool(call-1,call-2)",
+      'user("continue")',
+    ]);
+  });
+
+  it("splits a row without step indices where a part follows an answered call", async () => {
+    const parts: MuxMessage["parts"] = [
+      { type: "text", text: "Looking." },
+      bashPart("call-1"),
+      { type: "reasoning", text: "next" },
+      { type: "text", text: "Again." },
+      // An unanswered call never reaches the request, so the text after it stays.
+      {
+        type: "dynamic-tool",
+        toolCallId: "call-2",
+        toolName: "bash",
+        state: "input-available",
+        input: { script: "call-2" },
+      },
+      { type: "text", text: " Done." },
+    ];
+    expect(shape(await build(history(parts), "openai"))).toEqual([
+      'user("go")',
+      'assistant("Looking.",call-1)',
+      "tool(call-1)",
+      'assistant(reasoning,"Again. Done.")',
+      'user("continue")',
+    ]);
   });
 
   // Live 400s (F31): the rebuild appended a tool's image after the whole assistant row, while

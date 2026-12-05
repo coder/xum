@@ -8,7 +8,7 @@
  * All contextual data is passed via the options object.
  */
 
-import { convertToModelMessages, type AssistantModelMessage, type ModelMessage } from "ai";
+import { convertToModelMessages, type ModelMessage } from "ai";
 import { applyToolOutputRedaction } from "@/browser/utils/messages/applyToolOutputRedaction";
 import { sanitizeToolInputs } from "@/browser/utils/messages/sanitizeToolInput";
 import { inlineSvgAsTextForProvider } from "@/node/utils/messages/inlineSvgAsTextForProvider";
@@ -31,11 +31,14 @@ import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { anthropicBindsThinkingToPrefix, type ThinkingLevel } from "@/common/types/thinking";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import {
+  coalesceAssistantParts,
   transformModelMessages,
   validateAnthropicCompliance,
   injectAgentTransition,
   injectPostCompactionAttachments,
+  type AnthropicThinkingReplay,
 } from "@/browser/utils/messages/modelMessageTransform";
+import { anthropicModelUsesAdaptiveThinking } from "@/common/utils/ai/providerOptions";
 import {
   applyNativeToolSearchReplay,
   dedupeNativeToolReferences,
@@ -263,7 +266,7 @@ export async function prepareMessagesForProvider(
 
   const modelMessages = applyNativeToolSearchReplay(
     normalizeLegacyToolSearchMessages(
-      sanitizeAssistantModelMessages(messagesWithToolMediaExtracted, workspaceId)
+      sanitizeAssistantModelMessages(messagesWithToolMediaExtracted)
     ),
     deferLoadingToolNames ?? new Set()
   );
@@ -272,18 +275,10 @@ export async function prepareMessagesForProvider(
 
   // Apply ModelMessage transforms based on provider requirements
   const transformedMessages = transformModelMessages(modelMessages, providerForMessages, {
-    anthropicThinkingEnabled:
-      providerForMessages === "anthropic" && effectiveThinkingLevel !== "off",
-    // At "off", neither `between_tools` (Sonnet 5.5) nor `disabled` (Haiku 5.5) carries
-    // blockBinding, and this replay is not append-only (see buildProviderOptions), so a
-    // history block with a changed prefix would 400 on enforced accounts. Strip
-    // history-side blocks: #5086's "strip from the edited turn onward", applied to every
-    // turn, since a system prompt or tools change edits every block's prefix. Blocks the
-    // current turn produces between steps still replay.
-    anthropicStripReasoning:
-      providerForMessages === "anthropic" &&
-      effectiveThinkingLevel === "off" &&
-      anthropicBindsThinkingToPrefix(resolveModelForMetadata(modelString, providersConfig ?? null)),
+    anthropicThinking: anthropicThinkingReplay(
+      effectiveThinkingLevel,
+      resolveModelForMetadata(modelString, providersConfig ?? null)
+    ),
   });
 
   // The receipt's strip, planned above (an old receipt strips the whole segment).
@@ -317,41 +312,30 @@ export async function prepareMessagesForProvider(
   return finalMessages;
 }
 
-type AssistantContentArray = Exclude<AssistantModelMessage["content"], string>;
-type AssistantContentPart = AssistantContentArray[number];
-
-function isTextPart(
-  part: AssistantContentPart
-): part is Extract<AssistantContentPart, { type: "text" }> {
-  return part.type === "text";
-}
-
-function normalizeAssistantContent(content: AssistantContentArray): AssistantContentArray {
-  let changed = false;
-  const coalesced: AssistantContentArray = [];
-
-  for (const part of content) {
-    const lastPart = coalesced.at(-1);
-    if (isTextPart(part) && lastPart && isTextPart(lastPart)) {
-      // Preserve provider-emitted whitespace separators before filtering whitespace-only
-      // blocks; dropping a standalone "\n\n" delta can corrupt headings in future prompts.
-      lastPart.text += part.text;
-      changed = true;
-      continue;
-    }
-
-    coalesced.push(isTextPart(part) ? { ...part } : part);
+/**
+ * How the request replays Anthropic thinking, from the level and the Claude capability model.
+ * Thinking on: a budget model gets the manual rules (the open turn starts with thinking), an
+ * adaptive one keeps every block where the model put it. Thinking off on a model that binds
+ * thinking to its prefix strips history-side blocks: neither `between_tools` (Sonnet 5.5) nor
+ * `disabled` (Haiku 5.5) carries blockBinding, and this replay is not append-only (see
+ * buildProviderOptions), so a block with a changed prefix would 400 on enforced accounts. That
+ * is #5086's "strip from the edited turn onward" applied to every turn, since a system prompt or
+ * tools change edits every block's prefix. Blocks the current turn produces between steps still
+ * replay.
+ */
+function anthropicThinkingReplay(
+  level: ThinkingLevel,
+  capabilityModel: string
+): AnthropicThinkingReplay {
+  if (level !== "off") {
+    return anthropicModelUsesAdaptiveThinking(capabilityModel) ? "adaptive" : "manual";
   }
-
-  const filtered = coalesced.filter(
-    (part): part is AssistantContentPart => !isTextPart(part) || part.text.trim().length > 0
-  );
-
-  return changed || filtered.length !== content.length ? filtered : content;
+  return anthropicBindsThinkingToPrefix(capabilityModel) ? "strip" : "off";
 }
 
 /**
- * Self-healing: filter empty or whitespace-only assistant model messages.
+ * Self-healing: coalesce each assistant message's streamed parts per block, drop empty and
+ * whitespace-only text, and drop assistant messages left empty.
  *
  * The SDK's `ignoreIncompleteToolCalls` can drop all parts from a message,
  * leaving an assistant with an empty content array. The API rejects these with
@@ -361,45 +345,23 @@ function normalizeAssistantContent(content: AssistantContentArray): AssistantCon
  * Anthropic also rejects text content blocks that contain only whitespace
  * (e.g. "\n\n"). This can happen after an interrupted stream where we
  * persisted a whitespace-only text delta (often the first text after thinking).
+ * Deltas coalesce first, so a whitespace delta between two text deltas stays part
+ * of its block (dropping a standalone "\n\n" delta would corrupt headings), and a
+ * dropped text never joins the reasoning runs on either side of it.
  *
- * Kept provider-agnostic and request-only (does not mutate persisted history).
+ * Kept provider-agnostic and request-only (returns new messages, never edits its input).
  */
-export function sanitizeAssistantModelMessages(
-  messages: ModelMessage[],
-  workspaceId?: string
-): ModelMessage[] {
-  const result = messages.flatMap<ModelMessage>((msg): ModelMessage[] => {
+export function sanitizeAssistantModelMessages(messages: ModelMessage[]): ModelMessage[] {
+  return messages.flatMap((msg): ModelMessage[] => {
     if (msg.role !== "assistant") {
       return [msg];
     }
-
     if (typeof msg.content === "string") {
       return msg.content.trim().length > 0 ? [msg] : [];
     }
-
-    if (!Array.isArray(msg.content)) {
-      return [];
-    }
-
-    const normalizedContent = normalizeAssistantContent(msg.content);
-
-    if (normalizedContent.length === 0) {
-      return [];
-    }
-
-    // Avoid mutating the original message (which can be reused in debug logging).
-    if (normalizedContent === msg.content) {
-      return [msg];
-    }
-
-    return [{ ...msg, content: normalizedContent }];
-  });
-
-  if (result.length < messages.length) {
-    log.debug(
-      `Self-healing: Filtered ${messages.length - result.length} empty ModelMessage(s)${workspaceId ? ` [${workspaceId}]` : ""}`
+    const content = coalesceAssistantParts(msg.content).filter(
+      (part) => part.type !== "text" || part.text.trim().length > 0
     );
-  }
-
-  return result;
+    return content.length > 0 ? [{ ...msg, content }] : [];
+  });
 }
