@@ -17,17 +17,21 @@ struct RootView: View {
             }
         }
         .sheet(item: sheetBinding) { sheet in
-            switch sheet {
-            case .servers: ServersSheet()
-            case .newChat(let path): NewChatView(projectPath: path)
-            case .signIn(let id): SignInSheet(serverID: id)
-            case .archived: ArchivedWorkspacesView()
-            case .scanner: EmptyView()
+            Group {
+                switch sheet {
+                case .servers: ServersSheet()
+                case .newChat(let path): NewChatView(projectPath: path)
+                case .signIn(let id): SignInSheet(serverID: id)
+                case .archived: ArchivedWorkspacesView()
+                case .scanner: EmptyView()
+                }
             }
+            .xumPresentationTheme()
         }
         .modifier(WorkspaceDialogs())
         .fullScreenCover(isPresented: scannerBinding) {
             ScannerView { model.openAddServer(prefill: $0) }
+                .xumPresentationTheme()
         }
         // Launch and every return to the foreground probe all servers (docs/01 §5).
         .onChange(of: scenePhase, initial: true) { _, phase in

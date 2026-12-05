@@ -28,15 +28,17 @@ struct AppWindow: View {
 }
 
 private struct AppWindowContent: View {
-    @AppStorage("xum.appearance") private var appearance = Appearance.system.rawValue
+    @AppStorage(Appearance.storageKey) private var appearance = Appearance.server.rawValue
     private var model: AppModel { AppModel.shared }
 
     var body: some View {
         RootView()
             .environment(model)
             .tint(XumColor.contentPrimary)
-            .xumAppearance(Appearance(rawValue: appearance) ?? .system)
+            .xumTheme(ResolvedTheme.resolve(serverTheme: model.serverTheme, override: appearance))
             .onOpenURL { model.handle(url: $0) }
+            .onChange(of: model.serverTheme) { model.rememberServerTheme() }
+            .onChange(of: model.launchReady, initial: true) { model.applyLaunchBehavior() }
             .horizontalStatusBar()
     }
 }

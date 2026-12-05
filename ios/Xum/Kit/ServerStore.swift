@@ -160,7 +160,8 @@ final class ServerStore {
 
     private let fileURL: URL
     private let secrets: SecretStore
-    private let defaults: UserDefaults
+    /// Shared with AppModel, so its per-server device state uses the same (test) suite.
+    let defaults: UserDefaults
     let transport: HTTPTransport
     /// Tests route the store's API clients through `transport` too.
     private let clientTransport: HTTPTransport?
