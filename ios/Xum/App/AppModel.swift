@@ -93,7 +93,13 @@ final class AppModel {
     }
     var tab: AppTab = .workspaces
     /// The chat on screen (set by ChatView): its alerts are not posted and its turns count as read.
-    var visibleChatId: String?
+    var visibleChatId: String? {
+        didSet {
+            if let id = visibleChatId, id != oldValue, let serverID = servers.currentID {
+                UserDefaults.standard.set(id, forKey: Self.lastWorkspaceKey(serverID))
+            }
+        }
+    }
     var workspaceDialog: WorkspaceDialog?
     /// Compact layout: the Workspaces tab's navigation path (workspace IDs).
     var path: [String] = []
@@ -198,6 +204,47 @@ final class AppModel {
         AgentChoices.resolveDefaultAgent(serverConfig?["userPreferences"]?["ai"]?["globalDefaults"]?["agentId"]?.string)
     }
     var defaultThinking: ThinkingLevel = .medium
+
+    // MARK: Personalization
+
+    /// The server's `appearance.theme`. Until this launch has read the config, the value last
+    /// seen for this server, so a cold launch does not flash the default theme first.
+    var serverTheme: String? {
+        guard let id = servers.currentID else { return nil }
+        guard let config = serverConfig else { return UserDefaults.standard.string(forKey: Self.serverThemeKey(id)) }
+        return config["userPreferences"]?["appearance"]?["theme"]?.string
+    }
+
+    func rememberServerTheme() {
+        guard let id = servers.currentID, serverConfig != nil else { return }
+        UserDefaults.standard.set(serverTheme, forKey: Self.serverThemeKey(id))
+    }
+
+    private static func serverThemeKey(_ serverID: String) -> String { "xum.serverTheme.\(serverID)" }
+    private static func lastWorkspaceKey(_ serverID: String) -> String { "xum.lastWorkspace.\(serverID)" }
+
+    /// Launch behavior applies once, on a cold launch with a server saved. A notification, a
+    /// deep link, a server switch or the user's own navigation before it is ready wins.
+    private var launchPending = false
+
+    /// The list and the config (which holds the preference) have both loaded.
+    var launchReady: Bool { list?.loaded == true && modelsLoaded }
+
+    func applyLaunchBehavior() {
+        guard launchPending, launchReady, let list, let serverID = servers.currentID else { return }
+        launchPending = false
+        guard tab == .workspaces, path.isEmpty, selectedWorkspaceId == nil, sheet == nil else { return }
+        let target = LaunchTarget.choose(
+            behavior: serverConfig?["userPreferences"]?["navigation"]?["launchBehavior"]?.string,
+            lastWorkspaceId: UserDefaults.standard.string(forKey: Self.lastWorkspaceKey(serverID)),
+            workspaceExists: { list.workspace($0) != nil },
+            recentProjectPath: LaunchTarget.recentProjectPath(projects: list.projects, workspaces: list.visibleWorkspaces, activity: list.activity))
+        switch target {
+        case .list: break
+        case .newChat(let projectPath): sheet = .newChat(projectPath: projectPath)
+        case .workspace(let id): open(id)
+        }
+    }
 
     // MARK: Servers
 
@@ -362,6 +409,7 @@ final class AppModel {
         #if DEBUG
         UATLaunch.apply(to: servers)
         #endif
+        launchPending = servers.currentID != nil
         connectCurrent()
         servers.providerOptions = { [weak self] id in
             guard let self, id == servers.currentID, let prefs = serverConfig?["userPreferences"] else { return nil }
@@ -430,6 +478,7 @@ final class AppModel {
 
     func switchServer(_ id: String) {
         guard id != servers.currentID, let target = servers.server(id) else { return }
+        launchPending = false
         servers.currentID = id
         signInPath = []
         connectCurrent()
@@ -593,6 +642,7 @@ final class AppModel {
     }
 
     func open(_ workspaceId: String) {
+        launchPending = false
         tab = .workspaces
         selectedWorkspaceId = workspaceId
         path = [workspaceId]
@@ -616,6 +666,7 @@ final class AppModel {
 
     /// `http(s)://host/?token=…` opens the link sheet prefilled; a `xum://` link never carries a token.
     func handle(url: URL) {
+        launchPending = false
         let raw = url.absoluteString
         if url.scheme == "xum", url.host() == "open", let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "workspace" })?.value {
             open(id)

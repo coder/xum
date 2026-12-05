@@ -4,7 +4,7 @@ import SwiftUI
 /// settings, fetched live). Detail rows push pages with loading, empty and error states.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage("xum.appearance") private var appearance = Appearance.system.rawValue
+    @AppStorage(Appearance.storageKey) private var appearance = Appearance.server.rawValue
     @Environment(\.inSidebar) private var sidebar
     @State private var stats = ServerStats()
     @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
@@ -119,13 +119,14 @@ struct SettingsView: View {
                     } label: {
                         if a.rawValue == appearance { Label(a.label, systemImage: "checkmark") } else { Text(a.label) }
                     }
+                    if a == .server { Divider() }
                 }
             } label: {
                 HStack {
                     Self.rowLabel(
                         icon: "circle.lefthalf.filled",
                         title: "Appearance",
-                        value: Appearance(rawValue: appearance)?.label ?? Appearance.system.label
+                        value: Appearance(rawValue: appearance)?.label ?? Appearance.server.label
                     )
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.footnote.weight(.semibold))
