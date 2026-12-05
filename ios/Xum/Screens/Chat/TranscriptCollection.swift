@@ -174,6 +174,10 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             cell.contentConfiguration = UIHostingConfiguration {
                 // A reused cell must not carry another row's view state.
                 self.content(id).id(id)
+                    // The cell is sized to the row's ideal height, but offered that height the
+                    // same row could lay out shorter (markdown lists with long inline code), and
+                    // the difference showed as a blank band under the last row.
+                    .fixedSize(horizontal: false, vertical: true)
                     // A row whose content changed size draws in its old height for a frame
                     // before the cell resizes; centered, it shifted by half the change.
                     .frame(maxHeight: .infinity, alignment: .top)
