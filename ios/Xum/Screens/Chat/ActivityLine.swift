@@ -401,7 +401,8 @@ struct BashOutputView: View {
     private var statusLine: String {
         var parts = ["status: \(buffer.status)"]
         if let m = process.monitor {
-            parts.append("watching /\(m.filter)/")
+            // BackgroundBashOutputDialog names an exclusion; the row's detail does not.
+            parts.append("watching \(m.exclude ? "not " : "")/\(m.filter)/")
             parts.append("\(m.totalMatches) match\(m.totalMatches == 1 ? "" : "es")")
             if m.stopped { parts.append("stopped") }
         }

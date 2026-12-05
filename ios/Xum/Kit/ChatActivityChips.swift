@@ -217,6 +217,8 @@ enum SubAgentStatus: Equatable {
 struct BackgroundProcess: Hashable, Identifiable, Sendable {
     struct Monitor: Hashable, Sendable {
         var filter: String
+        /// The monitor wakes on lines that do not match `filter`.
+        var exclude = false
         var totalMatches: Int
         var stopped: Bool
         /// "match", "monitor-lost" or "settled": the agent is about to be woken.
@@ -245,7 +247,8 @@ struct BackgroundProcess: Hashable, Identifiable, Sendable {
         startTime = json["startTime"]?.double ?? 0
         status = json["status"]?.string ?? "running"
         monitor = json["monitor"].flatMap { m in
-            m.object == nil ? nil : Monitor(filter: m["filter"]?.string ?? "", totalMatches: Int(m["totalMatches"]?.double ?? 0),
+            m.object == nil ? nil : Monitor(filter: m["filter"]?.string ?? "", exclude: m["filter_exclude"]?.bool ?? false,
+                                           totalMatches: Int(m["totalMatches"]?.double ?? 0),
                                            stopped: m["stopped"]?.bool ?? false, pendingWakeKind: m["pendingWakeKind"]?.string)
         }
     }

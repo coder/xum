@@ -237,6 +237,13 @@ struct ActivityLineStoreTests {
         #expect(!s.savingInstructions && s.pendingInstructions == nil)
     }
 
+    @Test func anExclusionMonitorKeepsItsMode() throws {
+        let p = try #require(BackgroundProcess(json: ["id": "p1", "status": "running",
+                                                      "monitor": ["filter": "OK", "filter_exclude": true, "totalMatches": 0, "stopped": false]]))
+        #expect(p.monitor?.exclude == true)
+        #expect(BackgroundProcess(json: ["id": "p2", "monitor": ["filter": "OK", "totalMatches": 0]])?.monitor?.exclude == false)
+    }
+
     @Test func outputReadsUnwrapTheResult() async throws {
         let calls = Calls()
         calls.replies["workspace/backgroundBashes/getOutput"] = ["success": true, "data": ["output": "hi", "nextOffset": 2, "status": "running", "truncatedStart": false]]
