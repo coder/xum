@@ -797,7 +797,7 @@ struct ChatView: View {
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
                     focusRequest: composerFocus,
-                    covered: sizeClass != .regular && (showInfo || selectedTool != nil),
+                    covered: sizeClass != .regular && (showInfo || selectedTool != nil || openActivity != nil),
                     onContext: { openInfo() }
                 )
             }

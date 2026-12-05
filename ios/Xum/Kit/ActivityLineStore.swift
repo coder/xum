@@ -87,15 +87,25 @@ final class ActivityLineStore {
     private(set) var pendingInstructions: ChatInstructions?
     private(set) var savingInstructions = false
     private(set) var instructionsSaveError: String?
+    /// The newest edit until the server settled it: a read that answers meanwhile holds the text
+    /// from before it. Kept after a failed write, so a reopened editor still shows the edit.
+    private var unsettledEdit: ChatInstructions?
+
+    /// What a newly opened editor shows: the user's unsettled edit over the server's text.
+    var editorInstructions: ChatInstructions? { unsettledEdit ?? instructions }
 
     /// Queues an edit as it is made, as the web editor does, so the next turn already sends it.
     /// One write at a time; edits made meanwhile coalesce into the next, and each reply is the
     /// settled value.
     func queueInstructions(_ next: ChatInstructions) async {
         pendingInstructions = next
+        unsettledEdit = next
         guard !savingInstructions else { return }
         savingInstructions = true
-        defer { savingInstructions = false }
+        defer {
+            savingInstructions = false
+            if instructionsSaveError == nil { unsettledEdit = nil }
+        }
         while let next = pendingInstructions {
             pendingInstructions = nil
             guard next != instructions else { continue }

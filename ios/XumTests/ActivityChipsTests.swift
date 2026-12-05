@@ -237,6 +237,29 @@ struct ActivityLineStoreTests {
         #expect(!s.savingInstructions && s.pendingInstructions == nil)
     }
 
+    /// An editor reopened while a write is in flight shows that edit, not the older text a read
+    /// returns meanwhile, so it never writes the old text back after it.
+    @Test func aReadDuringAWriteDoesNotUndoTheEdit() async {
+        var sent: [String] = []
+        var release: CheckedContinuation<Void, Never>?
+        let s = ActivityLineStore(workspaceId: "ws", call: { proc, body in
+            if proc == "workspace/getAdditionalSystemContext" { return ["content": "old", "enabled": true] }
+            let content = body?["content"]?.string ?? ""
+            sent.append(content)
+            if sent.count == 1 { await withCheckedContinuation { release = $0 } }
+            return ["content": .string(content), "enabled": true]
+        }, subscribe: { _, _ in AsyncThrowingStream { $0.finish() } })
+        await s.loadInstructions()
+        let write = Task { await s.queueInstructions(ChatInstructions(content: "new", enabled: true)) }
+        while release == nil { await Task.yield() }
+        await s.loadInstructions()
+        #expect(s.editorInstructions?.content == "new")
+        release?.resume()
+        await write.value
+        #expect(sent == ["new"])
+        #expect(s.editorInstructions?.content == "new")
+    }
+
     @Test func anExclusionMonitorKeepsItsMode() throws {
         let p = try #require(BackgroundProcess(json: ["id": "p1", "status": "running",
                                                       "monitor": ["filter": "OK", "filter_exclude": true, "totalMatches": 0, "stopped": false]]))

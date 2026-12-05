@@ -400,7 +400,8 @@ struct BashOutputView: View {
 
     private var statusLine: String {
         var parts = ["status: \(buffer.status)"]
-        if let m = process.monitor {
+        // The live row, so matches and a stop show while the viewer is open.
+        if let m = (lineStore.processes.first { $0.id == process.id } ?? process).monitor {
             // BackgroundBashOutputDialog names an exclusion; the row's detail does not.
             parts.append("watching \(m.exclude ? "not " : "")/\(m.filter)/")
             parts.append("\(m.totalMatches) match\(m.totalMatches == 1 ? "" : "es")")
@@ -458,13 +459,14 @@ private struct InstructionsEditor: View {
             seed()
         }
         .onChange(of: draft) {
-            guard seeded else { return }
+            // Seeding sets the draft to the editor's value, which needs no write.
+            guard seeded, draft != lineStore.editorInstructions else { return }
             Task { await lineStore.queueInstructions(draft) }
         }
     }
 
     private func seed() {
-        guard !seeded, let current = lineStore.instructions else { return }
+        guard !seeded, let current = lineStore.editorInstructions else { return }
         draft = current
         seeded = true
     }
