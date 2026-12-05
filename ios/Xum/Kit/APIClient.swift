@@ -306,6 +306,13 @@ struct APIClient: Sendable {
 
     static let liveTransport = HTTPTransport.session(session)
 
+    /// For requests made outside a saved server's client (address and sign-in checks): the live
+    /// transport, except that the demo's reserved host is refused here and never looked up.
+    static let probeTransport = HTTPTransport { request in
+        guard request.url?.host() != DemoServer.host else { throw URLError(.unsupportedURL) }
+        return try await liveTransport.send(request)
+    }
+
     nonisolated static func isCancellation(_ error: Error) -> Bool {
         error is CancellationError || (error as? URLError)?.code == .cancelled
     }

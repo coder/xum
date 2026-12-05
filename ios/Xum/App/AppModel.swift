@@ -330,7 +330,7 @@ final class AppModel {
     /// The GitHub flow for this server, reused when the code screen is rebuilt.
     func gitHubFlow(for target: SignInTarget) -> GitHubSignIn? {
         // The reply carries the new session: the same plain-HTTP consent as sending a token.
-        guard target.address.mayCarryCredentials else { return nil }
+        guard target.address.mayCarryCredentials, target.url.host() != DemoServer.host else { return nil }
         let url = target.url
         if let flow = gitHubSignIn, flow.serverURL == url { return flow }
         gitHubSignIn?.cancel()
@@ -340,7 +340,8 @@ final class AppModel {
     }
 
     func signInTarget(_ id: String) -> SignInTarget? {
-        guard let s = servers.server(id) else { return nil }
+        // The demo has no sign-in: no screen can be built for one.
+        guard let s = servers.server(id), !s.isDemo else { return nil }
         let inUse = s.address(servers.url(for: s)) ?? s.addresses[0]
         // A sign-in sends or receives a credential: prefer an address that may carry it.
         let address = inUse.mayCarryCredentials ? inUse : s.addresses.first(where: \.mayCarryCredentials) ?? inUse
@@ -362,6 +363,8 @@ final class AppModel {
         return error?.localizedDescription
     }
     let nearby = NearbyServers()
+    /// Posts a workspace's alert as a local notification.
+    var postAlert: (LocalAlert, _ serverId: String?) -> Void = { LocalNotifications.shared.post($0, serverId: $1) }
     /// The GitHub sign-in in progress. Held here, not in a screen, so folding the Duo (which
     /// rebuilds the root) keeps the waiting request and its in-app browser (docs/04 §4).
     var gitHubSignIn: GitHubSignIn?
@@ -506,10 +509,12 @@ final class AppModel {
         selectedWorkspaceId = nil
         // A dialog's actions go to the current list, which is about to be another one.
         workspaceDialog = nil
+        nearby.suspended = inDemo
         guard let c = servers.currentClient else { list = nil; return }
         let serverId = servers.currentID
         let l = WorkspaceListStore(client: c, serverID: serverId)
-        l.onAlert = { LocalNotifications.shared.post($0, serverId: serverId) }
+        // The demo's scripted turns never notify.
+        if !inDemo { l.onAlert = { [weak self] in self?.postAlert($0, serverId) } }
         l.isOnScreen = { [weak self] id in UIApplication.shared.applicationState == .active && self?.visibleChatId == id }
         // An open chat whose workspace is gone would keep offering sends the server refuses.
         l.onRemoved = { [weak self] id in
@@ -728,6 +733,8 @@ final class AppModel {
 
     /// `http(s)://host/?token=…` opens the link sheet prefilled; a `xum://` link never carries a token.
     func handle(url: URL) {
+        // A link never acts on the demo's data or screens.
+        if url.scheme == "xum", inDemo { return }
         launchPending = false
         let raw = url.absoluteString
         if url.scheme == "xum", url.host() == "open", let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "workspace" })?.value {
@@ -738,7 +745,7 @@ final class AppModel {
             // Names are not unique: the id first, then a unique name, else the list.
             let key = url.lastPathComponent
             let named = servers.servers.filter { $0.name == key }
-            if let s = servers.server(key) ?? (named.count == 1 ? named[0] : nil) {
+            if let s = servers.server(key) ?? (named.count == 1 ? named[0] : nil), !s.isDemo {
                 switchServer(s.id)
             } else {
                 openServers()

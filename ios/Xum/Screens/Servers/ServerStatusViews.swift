@@ -145,7 +145,7 @@ struct FoundNearbySection: View {
             guard let url = s.url else { return false }
             return model.servers.servers.match(url: url, bonjourName: s.name) == nil
         }
-        if !model.nearby.denied {
+        if !model.nearby.denied, !model.nearby.suspended {
             Section {
                 ForEach(shown) { service in
                     HStack(spacing: 12) {

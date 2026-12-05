@@ -229,7 +229,7 @@ struct ServerDetailView: View {
             model.servers.addReported(reported, to: serverID)
         }
         if server.credentialKind == .token {
-            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: APIClient.liveTransport) == true
+            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: APIClient.probeTransport) == true
         }
         // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
         if server.credentialKind == .githubSession, let sessions = try? await client.call("serverAuth/listSessions").array {
