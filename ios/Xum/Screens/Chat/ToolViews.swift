@@ -155,6 +155,8 @@ struct ToolGroupCard: View {
     /// The user's own toggle; until then the card follows `defaultExpanded`.
     @State private var userExpanded: Bool?
     @State private var showAll = false
+    /// The reader's toggles of folded task_await polls, by the segment id.
+    @State private var pollsExpanded: [String: Bool] = [:]
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
     private var defaultExpanded: Bool { state == .running || isLatestTurn }
@@ -167,7 +169,8 @@ struct ToolGroupCard: View {
     }
 
     var body: some View {
-        let hidden = StepWindow.hiddenCount(tools.count, showAll: showAll)
+        let segments = StepSegment.of(tools)
+        let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll)
         VStack(spacing: 0) {
             Button {
                 withAnimation(.easeOut(duration: 0.2)) { userExpanded = !expanded }
@@ -189,12 +192,17 @@ struct ToolGroupCard: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    ForEach(tools.suffix(tools.count - hidden)) { tool in
-                        ToolRow(tool: tool, bashSummaryMode: bashSummaryMode) { onTap(tool) }
-                            .background(
-                                tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
-                                in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
-                            )
+                    ForEach(segments.suffix(segments.count - hidden)) { segment in
+                        switch segment {
+                        case .tool(let tool):
+                            toolRow(tool)
+                        case .polls(let polls):
+                            let open = polls.alwaysExpanded || (pollsExpanded[segment.id] ?? false)
+                            TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
+                            if open {
+                                ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
+                            }
+                        }
                     }
                 }
                 .padding(.bottom, 4)
@@ -202,6 +210,14 @@ struct ToolGroupCard: View {
         }
         .padding(.horizontal, 14)
         .card(radius: 18)
+    }
+
+    private func toolRow(_ tool: ToolCall) -> some View {
+        ToolRow(tool: tool, bashSummaryMode: bashSummaryMode) { onTap(tool) }
+            .background(
+                tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
+                in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
+            )
     }
 
     private var countText: String { tools.count == 1 ? "1 step" : "\(tools.count) steps" }
@@ -353,5 +369,81 @@ struct LiveOutput: View {
         if line.contains("RUNS") { return XumColor.warning }
         if line.contains("PASS") { return XumColor.success }
         return XumColor.contentSecondary
+    }
+}
+
+/// Hyper density's work bundle row (WorkBundleMessage.tsx): "Worked for 1m 12s", or a live
+/// "Working for 12s..." while the message streams.
+struct WorkBundleHeader: View {
+    let bundle: WorkBundle
+    let expanded: Bool
+    var onToggle: () -> Void
+
+    var body: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.2)) { onToggle() }
+        } label: {
+            HStack(spacing: 8) {
+                if bundle.isActive, bundle.startedAt != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in label(ctx.date) }
+                } else {
+                    label(.now)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(XumColor.contentSecondary)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) { Rectangle().fill(XumColor.border).frame(height: 1) }
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+    }
+
+    private func label(_ now: Date) -> some View {
+        Text(bundle.label(now: now)).textStyle(.body).monospacedDigit().lineLimit(1)
+    }
+}
+
+/// Two or more task_await polls in a row, folded into one line (OperationalBundleMessage.tsx).
+struct TaskAwaitPollsRow: View {
+    let polls: TaskAwaitPolls
+    let expanded: Bool
+    var onToggle: () -> Void
+
+    private var titleColor: Color {
+        switch polls.tone {
+        case .danger: XumColor.destructive
+        case .interrupted: XumColor.warning
+        case nil: XumColor.contentSecondary
+        }
+    }
+
+    var body: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.2)) { onToggle() }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .frame(width: 18)
+                Text(polls.title).textStyle(.callout).foregroundStyle(titleColor).lineLimit(1)
+                if let details = polls.details {
+                    Text("· " + details).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if polls.isActive { WorkingSpinner(size: 14) }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(polls.alwaysExpanded)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
     }
 }

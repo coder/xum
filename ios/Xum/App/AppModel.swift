@@ -131,6 +131,7 @@ final class AppModel {
     private var hiddenModels: [String] { serverConfig.map(ModelSettings.hiddenModels) ?? [] }
     private var appearancePreferences: JSONValue? { serverConfig?["userPreferences"]?["appearance"] }
     var bashSummaryMode: BashSummaryMode { BashSummaryMode(preference: appearancePreferences?["bashCollapsedSummaryMode"]?.string) }
+    var transcriptDensity: TranscriptDensity { TranscriptDensity(preference: appearancePreferences?["transcriptDensity"]?.string) }
     /// The composer's picker, as the web's: hidden models only behind "Show all models".
     var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
     var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }

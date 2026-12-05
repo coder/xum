@@ -55,6 +55,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var isStreaming = false
     var reasoningStartedAt: Date?
     var reasoningEndedAt: Date?
+    /// When each text part began (its first delta), by part id.
+    var textStartedAt: [String: Date] = [:]
     var compaction: CompactionKind?
     /// `file` parts (attachments, review images): shown by name, their data is not loaded.
     var files: [AttachedFile] = []
@@ -667,7 +669,9 @@ final class ChatStore {
                 if case .text(let pid, let t)? = m.parts.last {
                     m.parts[m.parts.count - 1] = .text(id: pid, t + delta)
                 } else {
-                    m.parts.append(.text(id: "\(m.id)-t\(m.parts.count)", delta))
+                    let id = "\(m.id)-t\(m.parts.count)"
+                    m.parts.append(.text(id: id, delta))
+                    m.textStartedAt[id] = date(ev["timestamp"]) ?? Date()
                 }
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
@@ -726,7 +730,9 @@ final class ChatStore {
                     // Keep the end times measured live; the persisted parts have none.
                     var live: [String: ToolCall] = [:]
                     for case .tool(let t) in m.parts { live[t.id] = t }
-                    m.parts = Self.parseParts(parts, messageId: m.id).map { p in
+                    let parsed = Self.parseTimedParts(parts, messageId: m.id)
+                    m.textStartedAt = parsed.textStartedAt
+                    m.parts = parsed.parts.map { p in
                         guard case .tool(var t) = p, let l = live[t.id], l.endedAt != nil else { return p }
                         t.startedAt = l.startedAt ?? t.startedAt
                         t.endedAt = l.endedAt
@@ -862,9 +868,11 @@ final class ChatStore {
         sentAnswers.subtract(answered)
         let role = ChatRole(rawValue: roleS) ?? .system
         guard role != .system else { return nil }
-        var m = ChatMessage(id: id, role: role, parts: Self.parseParts(ev["parts"]?.array ?? [], messageId: id),
+        let parsed = Self.parseTimedParts(ev["parts"]?.array ?? [], messageId: id)
+        var m = ChatMessage(id: id, role: role, parts: parsed.parts,
                             model: meta?["model"]?.string, agentId: meta?["agentId"]?.string,
                             timestamp: date(meta?["timestamp"]), historySequence: meta?["historySequence"]?.int)
+        m.textStartedAt = parsed.textStartedAt
         m.files = (ev["parts"]?.array ?? []).compactMap(AttachedFile.init(part:))
         if role == .assistant {
             m.isPartial = meta?["partial"]?.bool == true
@@ -940,13 +948,21 @@ final class ChatStore {
     }
 
     static func parseParts(_ parts: [JSONValue], messageId: String) -> [ChatPart] {
+        parseTimedParts(parts, messageId: messageId).parts
+    }
+
+    static func parseTimedParts(_ parts: [JSONValue], messageId: String) -> (parts: [ChatPart], textStartedAt: [String: Date]) {
         var out: [ChatPart] = []
+        var textStartedAt: [String: Date] = [:]
         for (i, p) in parts.enumerated() {
             switch p["type"]?.string {
             case "text":
                 let t = p["text"]?.string ?? ""
                 if case .text(let pid, let prev)? = out.last { out[out.count - 1] = .text(id: pid, prev + t) }
-                else { out.append(.text(id: "\(messageId)-t\(i)", t)) }
+                else {
+                    out.append(.text(id: "\(messageId)-t\(i)", t))
+                    textStartedAt["\(messageId)-t\(i)"] = date(p["timestamp"])
+                }
             case "reasoning":
                 // History stores one reasoning part per streamed delta; adjacent ones are one block,
                 // joined with no separator (web: mergeAdjacentParts in displayedMessageBuilder.ts).
@@ -974,7 +990,7 @@ final class ChatStore {
                 break
             }
         }
-        return out
+        return (out, textStartedAt)
     }
 
     // MARK: - Actions
