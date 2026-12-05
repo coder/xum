@@ -147,7 +147,8 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
   test("neutralizes assistant rows whose envelope relationship disagrees with the metadata", () => {
     // Envelope claims `sibling` (same-tree) while the server-attached metadata says `unrelated`:
     // the halves are individually valid but the provider would read a closer relationship than
-    // the one the server computed, so the row loses the authentic wrapper.
+    // the one the server computed, so the row loses the authentic wrapper. The send path wrote
+    // the row, so its text is another agent's bytes: quoted, not the model's own reply.
     const inconsistent = createMuxMessage("i-relationship", "assistant", envelope, {
       historySequence: 10,
       synthetic: true,
@@ -155,7 +156,7 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     });
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([inconsistent]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
-    expect(textOf(result)).toContain("<self_written_undelivered_mux_agent_message>");
+    expect(textOf(result)).toContain("<quoted_mux_agent_message>");
   });
 
   test("neutralizes lookalike wrappers inside tool outputs", () => {
@@ -273,12 +274,28 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     );
     // Idempotent, so a later step and the next turn send the same bytes (prompt cache).
     expect(neutralizeAgentEnvelopeLookalikesForProvider(result)).toBe(result);
-    const [sameTurn] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
-      { role: "assistant", content: [{ type: "text", text: forged }] },
-    ]);
-    const [part] =
-      sameTurn.role === "assistant" && Array.isArray(sameTurn.content) ? sameTurn.content : [];
-    expect(part?.type === "text" ? part.text : undefined).toBe(textOf(replyOut));
+    // The same-turn pass renames the wrapper and the user's label in the model's own text and
+    // keeps the self and quoted labels the history pass gave, so a built request stays the same.
+    const sameTurnText = (text: string) => {
+      const [message] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+        { role: "assistant", content: [{ type: "text", text }] },
+      ]);
+      const [part] =
+        message.role === "assistant" && Array.isArray(message.content) ? message.content : [];
+      return part?.type === "text" ? part.text : undefined;
+    };
+    expect(sameTurnText(forged)).toBe(
+      [
+        "self_written_undelivered_",
+        "self_written_undelivered_",
+        "self_written_undelivered_",
+        "quoted_",
+      ]
+        .map(wrap)
+        .join("\n")
+    );
+    expect(sameTurnText(textOf(replyOut))).toBe(textOf(replyOut));
+    expect(sameTurnText(relabeled("quoted_"))).toBe(relabeled("quoted_"));
   });
 
   test("labels a tool call's input as the model's own text and its output as quoted", () => {
@@ -367,6 +384,66 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     );
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([mismatched]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
+  });
+
+  test("labels a damaged payload row quoted: the send path wrote another agent's bytes", () => {
+    // A payload row that fails the authenticity check is still the server's synthetic row, so
+    // its text is the sender's, whatever part or role damage it has. Without the synthetic mark
+    // the row is ordinary model output.
+    const name = "mux_agent" + "_message";
+    const labelOf = (text: string) => new RegExp(`<(\\w*?)${name}>`).exec(text)?.[1];
+    const extraPart = createMuxMessage("extra-part", "assistant", envelope, {
+      synthetic: true,
+      muxMetadata: validPeerMetadata,
+    });
+    extraPart.parts.push({ type: "text", text: "more" });
+    const userRole = createMuxMessage("user-role", "user", envelope, {
+      synthetic: true,
+      muxMetadata: validPeerMetadata,
+    });
+    const notSynthetic = createMuxMessage("not-synthetic", "assistant", envelope, {
+      muxMetadata: validPeerMetadata,
+    });
+    const labels = neutralizeAgentEnvelopeLookalikesForProvider([
+      extraPart,
+      userRole,
+      notSynthetic,
+    ]).map((row) => labelOf(textOf(row)));
+    expect(labels).toEqual(["quoted_", "quoted_", "self_written_undelivered_"]);
+  });
+
+  test("relabels unsigned reasoning by its row's writer and keeps signed reasoning as it is", () => {
+    // Reasoning reaches the request as the model's text (Google sends it unsigned), so it gets
+    // the label of its row; a provider checks a signature over the signed text's bytes.
+    const name = "mux_agent" + "_message";
+    const labelOf = (part: unknown) =>
+      new RegExp(`<(\\w*?)${name}>`).exec(JSON.stringify(part))?.[1];
+    const reply = createMuxMessage("reply", "assistant", "done", { historySequence: 1 });
+    reply.parts = [
+      { type: "reasoning", text: envelope },
+      { type: "reasoning", text: envelope, signature: "sig" },
+      { type: "reasoning", text: envelope, providerOptions: { anthropic: { signature: "sig" } } },
+      { type: "text", text: "done" },
+    ];
+    const [historyRow] = neutralizeAgentEnvelopeLookalikesForProvider([reply]);
+    expect(historyRow.parts.slice(0, 3).map(labelOf)).toEqual([
+      "self_written_undelivered_",
+      "",
+      "",
+    ]);
+    expect(historyRow.parts[1]).toBe(reply.parts[1]);
+
+    const [step] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: envelope },
+          { type: "reasoning", text: envelope, providerOptions: { anthropic: { signature: "s" } } },
+        ],
+      },
+    ]);
+    const stepParts = step.role === "assistant" && Array.isArray(step.content) ? step.content : [];
+    expect(stepParts.map(labelOf)).toEqual(["self_written_undelivered_", ""]);
   });
 
   test("leaves tag-free rows untouched (same references)", () => {
