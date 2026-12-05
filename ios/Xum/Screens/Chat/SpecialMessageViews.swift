@@ -200,16 +200,29 @@ struct SubagentReportCard: View {
         var parts = [report.agentType]
         if let model = report.model { parts.append(ModelName.display(model)) }
         if let level = report.thinkingLevel { parts.append("thinking: \(level)") }
-        return HStack(spacing: 6) {
-            Text(parts.joined(separator: " · ")).lineLimit(1).truncationMode(.tail)
-            Text("·")
-            Label(report.statusLabel, systemImage: inProgress ? "dot.radiowaves.left.and.right" : "checkmark.circle")
-                .labelStyle(TightLabel())
-                .foregroundStyle(inProgress ? XumColor.highlightSky : XumColor.success)
-                .fixedSize()
+        // The web's meta row wraps (flex-wrap): the status moves under a long model name.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                Text(parts.joined(separator: " · ")).lineLimit(1)
+                Text("·")
+                status(inProgress)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(parts.joined(separator: " · ")).lineLimit(2)
+                status(inProgress)
+            }
         }
         .textStyle(.caption)
         .foregroundStyle(XumColor.contentSecondary)
+    }
+}
+
+private extension SubagentReportCard {
+    func status(_ inProgress: Bool) -> some View {
+        Label(report.statusLabel, systemImage: inProgress ? "dot.radiowaves.left.and.right" : "checkmark.circle")
+            .labelStyle(TightLabel())
+            .foregroundStyle(inProgress ? XumColor.highlightSky : XumColor.success)
+            .fixedSize()
     }
 }
 
