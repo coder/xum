@@ -334,8 +334,9 @@ function anthropicThinkingReplay(
 }
 
 /**
- * Self-healing: coalesce each assistant message's streamed parts per block, drop empty and
- * whitespace-only text, and drop assistant messages left empty.
+ * Self-healing: coalesce each assistant message's streamed parts per block, and drop empty and
+ * whitespace-only text. An assistant message left with no part leaves the request in
+ * transformModelMessages, which drops every empty message (keepSendableParts).
  *
  * The SDK's `ignoreIncompleteToolCalls` can drop all parts from a message,
  * leaving an assistant with an empty content array. The API rejects these with
@@ -352,16 +353,16 @@ function anthropicThinkingReplay(
  * Kept provider-agnostic and request-only (returns new messages, never edits its input).
  */
 export function sanitizeAssistantModelMessages(messages: ModelMessage[]): ModelMessage[] {
-  return messages.flatMap((msg): ModelMessage[] => {
+  return messages.map((msg): ModelMessage => {
     if (msg.role !== "assistant") {
-      return [msg];
+      return msg;
     }
     if (typeof msg.content === "string") {
-      return msg.content.trim().length > 0 ? [msg] : [];
+      return msg.content.trim().length > 0 ? msg : { ...msg, content: [] };
     }
     const content = coalesceAssistantParts(msg.content).filter(
       (part) => part.type !== "text" || part.text.trim().length > 0
     );
-    return content.length > 0 ? [{ ...msg, content }] : [];
+    return { ...msg, content };
   });
 }

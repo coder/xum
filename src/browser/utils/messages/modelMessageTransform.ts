@@ -264,19 +264,17 @@ export function injectPostCompactionAttachments(
 }
 
 /**
- * Filter out assistant messages that only contain reasoning parts (no text or tool parts).
- * Anthropic API rejects messages that have reasoning but no actual content.
- * This happens when a message is interrupted during thinking before producing any text.
+ * Filter out messages that hold only reasoning parts (no text or tool parts): an interrupted
+ * stream persists one when it stops during thinking, and the request promises none for OpenAI
+ * and for Anthropic with thinking off (decision P-DQ4 A). Only an assistant message holds
+ * reasoning, so every other message stays: none is empty here (keepSendableParts dropped them),
+ * and string content is text.
  */
 function filterReasoningOnlyMessages(messages: ModelMessage[]): ModelMessage[] {
-  return messages.filter((msg) => {
-    if (msg.role !== "assistant") {
-      return true;
-    }
-
-    // String content is text (sanitizeAssistantModelMessages dropped whitespace-only text).
-    return typeof msg.content === "string" || msg.content.some((part) => part.type !== "reasoning");
-  });
+  return messages.filter(
+    (msg) =>
+      typeof msg.content === "string" || msg.content.some((part) => part.type !== "reasoning")
+  );
 }
 
 /**
@@ -306,7 +304,7 @@ function toolPartIds(
 }
 
 /** `message` with only the parts `keep` accepts, or undefined when none is left. */
-function keepParts<T extends AssistantModelMessage | ToolModelMessage>(
+function keepParts<T extends AssistantModelMessage | ToolModelMessage | UserModelMessage>(
   message: T,
   content: Exclude<T["content"], string>,
   keep: (part: Exclude<T["content"], string>[number]) => boolean
@@ -316,44 +314,79 @@ function keepParts<T extends AssistantModelMessage | ToolModelMessage>(
   return kept.length === content.length ? message : { ...message, content: kept };
 }
 
+/** Which reasoning parts a request replays. */
+type KeepReasoning = (part: ReasoningModelPart) => boolean;
+
 /**
- * Keep only the tool calls answered in place, and the results that answer them.
+ * Keep the parts a request can carry, and drop every message left with none (the API rejects
+ * an empty message).
  *
- * A call is answered by a result in its own message (a provider-executed tool) or in the tool
- * message right after it, and a result counts only there: every provider pairs them by position
- * ("Tool result blocks must immediately follow their corresponding tool use blocks", Anthropic
- * handle-tool-calls), and the AI SDK throws on a call whose result comes later. Interrupted or
- * corrupted history can hold a call without its result, a result without its call, or a result
- * after a later message; drop them (both halves of a misplaced pair) to keep the request valid
- * and self-healing.
+ * Tool calls answered in place, and the results that answer them: a call is answered by a
+ * result in its own message (a provider-executed tool) or in the tool message right after it,
+ * and a result counts only there. Every provider pairs them by position ("Tool result blocks
+ * must immediately follow their corresponding tool use blocks", Anthropic handle-tool-calls),
+ * and the AI SDK throws on a call whose result comes later. Interrupted or corrupted history can
+ * hold a call without its result, a result without its call, or a result after a later message;
+ * drop them (both halves of a misplaced pair) to keep the request valid and self-healing.
+ *
+ * Reasoning: the parts `keepReasoning` accepts. A user message keeps every part; one with none
+ * comes from a row with no text or file part (convertToModelMessages keeps only those).
  */
-export function stripOrphanedToolCalls(messages: ModelMessage[]): ModelMessage[] {
+export function keepSendableParts(
+  messages: ModelMessage[],
+  keepReasoning: KeepReasoning
+): ModelMessage[] {
   return messages.flatMap((msg, index): ModelMessage[] => {
-    let kept: ModelMessage | undefined = msg;
-    if (msg.role === "assistant" && typeof msg.content !== "string") {
+    const kept = sendablePartsOf(msg, messages[index - 1], messages[index + 1], keepReasoning);
+    return kept === undefined ? [] : [kept];
+  });
+}
+
+/** `msg` as keepSendableParts sends it, between the messages around it; undefined when empty. */
+function sendablePartsOf(
+  msg: ModelMessage,
+  previous: ModelMessage | undefined,
+  next: ModelMessage | undefined,
+  keepReasoning: KeepReasoning
+): ModelMessage | undefined {
+  switch (msg.role) {
+    case "assistant": {
+      if (typeof msg.content === "string") return msg;
       const ownCalls = toolPartIds(msg, "tool-call");
       const ownResults = toolPartIds(msg, "tool-result");
-      const next = messages[index + 1];
       // Only a tool message answers; an assistant message's results answer its own calls.
-      const nextResults = next?.role === "tool" ? toolPartIds(next, "tool-result") : new Set();
-      kept = keepParts(msg, msg.content, (part) => {
-        if (part.type === "tool-call") {
-          return ownResults.has(part.toolCallId) || nextResults.has(part.toolCallId);
+      const nextResults = next?.role === "tool" ? toolPartIds(next, "tool-result") : NO_IDS;
+      return keepParts(msg, msg.content, (part) => {
+        switch (part.type) {
+          case "tool-call":
+            return ownResults.has(part.toolCallId) || nextResults.has(part.toolCallId);
+          case "tool-result":
+            return ownCalls.has(part.toolCallId);
+          case "reasoning":
+            return keepReasoning(part);
+          default:
+            return true;
         }
-        return part.type !== "tool-result" || ownCalls.has(part.toolCallId);
       });
-    } else if (msg.role === "tool") {
+    }
+    case "tool": {
       // Only an assistant message calls tools, so the calls of any other message are none.
-      const calls = toolPartIds(messages[index - 1], "tool-call");
-      kept = keepParts(
+      const calls = toolPartIds(previous, "tool-call");
+      return keepParts(
         msg,
         msg.content,
         (part) => part.type !== "tool-result" || calls.has(part.toolCallId)
       );
     }
-    return kept === undefined ? [] : [kept];
-  });
+    default:
+      // A user message keeps every part. (System rows join the request after this stage.)
+      return msg.role === "user" && typeof msg.content !== "string"
+        ? keepParts(msg, msg.content, () => true)
+        : msg;
+  }
 }
+
+const NO_IDS: ReadonlySet<string> = new Set();
 
 /** The task statuses of a task that has not reported yet. */
 const WAITING_TASK_STATUSES: ReadonlySet<unknown> = new Set([
@@ -426,52 +459,15 @@ function coalesceConsecutiveNoProgressTaskAwaitPairs(messages: ModelMessage[]): 
 }
 
 /**
- * Strip Anthropic reasoning parts that lack a valid signature.
- *
- * Anthropic's Extended Thinking API requires thinking blocks to include a signature
- * for replay. The Vercel AI SDK's Anthropic provider only sends reasoning parts to
- * the API if they have providerOptions.anthropic.signature. Reasoning parts we create
- * (placeholders) or from history (where we didn't capture the signature) will be
- * silently dropped by the SDK.
- *
- * If all parts of an assistant message are unsigned reasoning, the SDK drops them all,
- * leaving an empty message that Anthropic rejects with:
- * "all messages must have non-empty content except for the optional final assistant message"
- *
- * This function removes unsigned reasoning upfront and filters resulting empty messages.
- *
- * NOTE: This is Anthropic-specific. Other providers (e.g., OpenAI) handle reasoning
- * differently and don't require signatures.
+ * Reasoning the Anthropic SDK can replay: a signed `thinking` block or a `redacted_thinking`
+ * block (redactedData, no signature). The SDK drops any other reasoning part, which could leave
+ * an empty message ("all messages must have non-empty content except for the optional final
+ * assistant message"), so the request drops it first. Dropping a replayable block instead would
+ * move every later block off the prefix it was signed against.
  */
-function stripUnsignedAnthropicReasoning(messages: ModelMessage[]): ModelMessage[] {
-  const stripped = messages.map((msg) => {
-    if (msg.role !== "assistant") {
-      return msg;
-    }
-
-    const assistantMsg = msg;
-    if (typeof assistantMsg.content === "string") {
-      return msg;
-    }
-
-    // Keep reasoning the SDK can replay: signed `thinking` blocks and
-    // `redacted_thinking` blocks (redactedData, no signature). Dropping a replayable
-    // block would move every later block off the prefix it was signed against.
-    const content = assistantMsg.content.filter((part) => {
-      if (part.type !== "reasoning") {
-        return true;
-      }
-      const anthropicMeta = anthropicReasoningMeta(part);
-      return anthropicMeta?.signature != null || anthropicMeta?.redactedData != null;
-    });
-
-    const result: typeof assistantMsg = { ...assistantMsg, content };
-    return result;
-  });
-
-  // Filter out messages that became empty after stripping reasoning (whitespace-only text
-  // is already gone: sanitizeAssistantModelMessages drops it).
-  return stripped.filter((msg) => msg.role !== "assistant" || msg.content.length > 0);
+function isReplayableAnthropicReasoning(part: ReasoningModelPart): boolean {
+  const anthropicMeta = anthropicReasoningMeta(part);
+  return anthropicMeta?.signature != null || anthropicMeta?.redactedData != null;
 }
 
 type AnthropicReasoningMeta = NonNullable<MuxReasoningPart["providerOptions"]>["anthropic"];
@@ -600,9 +596,10 @@ function mergeConsecutiveUserMessages(messages: ModelMessage[]): ModelMessage[] 
     }
     const parts = [...userPartsOf(prevMsg.content)];
     const next = userPartsOf(msg.content);
-    const last = parts.at(-1);
-    const first = next.at(0);
-    if (last?.type === "text" && first?.type === "text") {
+    // Neither is empty: an empty user message left the request (keepSendableParts).
+    const last = parts[parts.length - 1];
+    const first = next[0];
+    if (last.type === "text" && first.type === "text") {
       parts[parts.length - 1] = { ...last, text: `${last.text}\n${first.text}` };
       parts.push(...next.slice(1));
     } else {
@@ -667,22 +664,21 @@ function assistantPartsOf(content: AssistantModelMessage["content"]): AssistantC
 
 /**
  * The index of the open turn's first message: the turn a request continues. It starts after the
- * last run of non-assistant messages that holds no tool message, since a tool result continues
- * its turn ("A tool-use loop is one assistant turn") and a new user message starts the next one.
- * The messages' length when the request ends with such a run.
+ * last user message that no tool result joins to its turn: a tool result continues its turn ("A
+ * tool-use loop is one assistant turn"), and so do the user messages right after one (extracted
+ * media), while any other user message starts the next turn. The messages' length when the
+ * request ends with such a user message. A tool message here always follows the assistant
+ * message whose calls it answers (keepSendableParts dropped every other result).
  */
 function openTurnStart(messages: readonly ModelMessage[]): number {
   let start = 0;
-  let runHoldsTool = false;
-  for (const [index, message] of messages.entries()) {
-    if (message.role !== "assistant") {
-      runHoldsTool ||= message.role === "tool";
-      continue;
-    }
-    if (index > 0 && messages[index - 1].role !== "assistant" && !runHoldsTool) start = index;
-    runHoldsTool = false;
-  }
-  return messages.at(-1)?.role === "assistant" || runHoldsTool ? start : messages.length;
+  let afterToolResult = false;
+  messages.forEach((message, index) => {
+    if (message.role === "tool") afterToolResult = true;
+    else if (message.role === "assistant") afterToolResult = false;
+    else if (!afterToolResult) start = index + 1;
+  });
+  return start;
 }
 
 /**
@@ -719,30 +715,47 @@ export type AnthropicThinkingReplay =
   /** Adaptive thinking: replayable blocks stay where the model put them. */
   | "adaptive";
 
-const ANTHROPIC_REASONING_PASS: Record<
-  AnthropicThinkingReplay,
-  (messages: ModelMessage[]) => ModelMessage[]
-> = {
-  off: filterReasoningOnlyMessages,
+/** How a request replays reasoning: the parts it keeps, then a pass over the kept messages. */
+interface ReasoningReplay {
+  keep: KeepReasoning;
+  then: (messages: ModelMessage[]) => ModelMessage[];
+}
+
+const everyReasoning: KeepReasoning = () => true;
+const unchanged = (messages: ModelMessage[]): ModelMessage[] => messages;
+
+const ANTHROPIC_REASONING_REPLAY: Record<AnthropicThinkingReplay, ReasoningReplay> = {
+  // The SDK sends signed and redacted blocks and drops the rest.
+  off: { keep: everyReasoning, then: filterReasoningOnlyMessages },
   // #5086: at "off", neither `between_tools` (Sonnet 5.5) nor `disabled` (Haiku 5.5) carries
   // blockBinding, so a history block whose prefix changed would 400.
-  strip: stripAnthropicReasoning,
-  // Strip reasoning the SDK cannot replay first: it drops reasoning without a signature, which
-  // would leave an empty message. Reasoning-only messages with signed blocks stay.
-  manual: (messages) => startOpenTurnWithThinking(stripUnsignedAnthropicReasoning(messages)),
-  adaptive: stripUnsignedAnthropicReasoning,
+  strip: { keep: () => false, then: unchanged },
+  // Reasoning-only messages with replayable blocks stay.
+  manual: { keep: isReplayableAnthropicReasoning, then: startOpenTurnWithThinking },
+  adaptive: { keep: isReplayableAnthropicReasoning, then: unchanged },
 };
+
+// OpenAI keeps reasoning in explicit history, so later turns preserve reasoning context
+// without chaining previous_response_id; reasoning-only messages leave.
+const OPENAI_REASONING_REPLAY: ReasoningReplay = {
+  keep: everyReasoning,
+  then: filterReasoningOnlyMessages,
+};
+
+// Other providers: no reasoning handling (decision P-DQ4: a stated limit).
+const OTHER_REASONING_REPLAY: ReasoningReplay = { keep: everyReasoning, then: unchanged };
 
 /**
  * Transform messages to ensure provider API compliance. Every response (step) arrives as one
  * assistant message followed by its tool message, and stays that way: the in-turn request
  * repeated it so, and the next turn must repeat the same bytes (prompt cache, preserved thinking).
  * Expects assistant parts coalesced per block (sanitizeAssistantModelMessages). Passes, in order:
- * 1. Drop tool calls and results not answered in place (self-healing)
+ * 1. Keep the parts the request can carry, and drop the messages left empty (keepSendableParts):
+ *    tool calls and results answered in place (self-healing), and the reasoning the provider
+ *    replays (OpenAI: all of it; Anthropic: per AnthropicThinkingReplay)
  * 2. Coalesce consecutive no-progress `task_await` polls - all providers
- * 3. Provider-specific reasoning handling:
- *    - OpenAI: Keep reasoning parts in explicit history, filter reasoning-only messages
- *    - Anthropic: per AnthropicThinkingReplay
+ * 3. Reasoning-only messages leave (OpenAI, Anthropic at "off"); manual thinking starts the open
+ *    turn with thinking
  * 4. Merge consecutive user messages - all providers
  * 5. Merge text-only assistant rows into the assistant message before them - Anthropic
  *
@@ -760,23 +773,14 @@ export function transformModelMessages(
     anthropicThinking?: AnthropicThinkingReplay;
   }
 ): ModelMessage[] {
-  const toolPaired = stripOrphanedToolCalls(messages);
-  const taskAwaitCoalesced = coalesceConsecutiveNoProgressTaskAwaitPairs(toolPaired);
-
-  let reasoningHandled: ModelMessage[];
-  if (provider === "openai") {
-    // OpenAI: Keep reasoning parts in explicit history so later turns can
-    // preserve reasoning context without chaining previous_response_id.
-    // Only filter out reasoning-only messages (messages with no text/tool-call content)
-    reasoningHandled = filterReasoningOnlyMessages(taskAwaitCoalesced);
-  } else if (provider === "anthropic") {
-    reasoningHandled =
-      ANTHROPIC_REASONING_PASS[options?.anthropicThinking ?? "off"](taskAwaitCoalesced);
-  } else {
-    // Unknown provider: no reasoning handling
-    reasoningHandled = taskAwaitCoalesced;
-  }
-
+  const replay =
+    provider === "openai"
+      ? OPENAI_REASONING_REPLAY
+      : provider === "anthropic"
+        ? ANTHROPIC_REASONING_REPLAY[options?.anthropicThinking ?? "off"]
+        : OTHER_REASONING_REPLAY;
+  const sendable = keepSendableParts(messages, replay.keep);
+  const reasoningHandled = replay.then(coalesceConsecutiveNoProgressTaskAwaitPairs(sendable));
   const merged = mergeConsecutiveUserMessages(reasoningHandled);
 
   // Anthropic-only: other providers accept adjacent assistant rows, and an unconditional merge

@@ -68,7 +68,7 @@ describe("sanitizeAssistantModelMessages", () => {
     }
   });
 
-  it("still filters assistant messages that contain only whitespace text", () => {
+  it("keeps assistant messages of only whitespace text out of the request", () => {
     const messages: ModelMessage[] = [
       {
         role: "assistant",
@@ -77,9 +77,16 @@ describe("sanitizeAssistantModelMessages", () => {
           { type: "text", text: "\t " },
         ],
       },
+      { role: "assistant", content: " \n" },
     ];
 
-    expect(sanitizeAssistantModelMessages(messages)).toEqual([]);
+    // Sanitize leaves them with no part; the transform drops every empty message.
+    const sanitized = sanitizeAssistantModelMessages(messages);
+    expect(sanitized).toEqual([
+      { role: "assistant", content: [] },
+      { role: "assistant", content: [] },
+    ]);
+    expect(transformModelMessages(sanitized, "anthropic")).toEqual([]);
   });
 });
 

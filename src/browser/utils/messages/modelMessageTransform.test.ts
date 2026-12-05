@@ -7,7 +7,7 @@ import {
   injectAgentTransition,
   filterEmptyAssistantMessages,
   injectPostCompactionAttachments,
-  stripOrphanedToolCalls,
+  keepSendableParts,
   coalesceAssistantParts,
 } from "./modelMessageTransform";
 import { MAX_POST_COMPACTION_INJECTION_CHARS } from "@/common/constants/attachments";
@@ -1178,7 +1178,7 @@ describe("modelMessageTransform", () => {
   });
 });
 
-describe("stripOrphanedToolCalls", () => {
+describe("keepSendableParts", () => {
   const call = (id: string): ModelMessage => ({
     role: "assistant",
     content: [{ type: "tool-call", toolCallId: id, toolName: "bash", input: {} }],
@@ -1197,7 +1197,7 @@ describe("stripOrphanedToolCalls", () => {
   // a call whose result comes later: a misplaced pair leaves whole (P-DQ3 A, by position).
   it("drops a call whose result sits in a later tool message, and that result", () => {
     const user: ModelMessage = { role: "user", content: [{ type: "text", text: "next" }] };
-    expect(stripOrphanedToolCalls([call("a"), user, call("b"), results("b", "a")])).toEqual([
+    expect(keepSendableParts([call("a"), user, call("b"), results("b", "a")], () => true)).toEqual([
       user,
       call("b"),
       results("b"),
@@ -1224,7 +1224,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toHaveLength(1);
     expect(result[0].role).toBe("user");
@@ -1246,7 +1246,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual(messages);
   });
@@ -1267,7 +1267,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual([
       {
@@ -1296,7 +1296,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual(messages);
   });

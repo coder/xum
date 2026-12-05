@@ -102,8 +102,17 @@ const CONFIGS = [
   "anthropic manual",
   "anthropic adaptive",
   "openai",
+  "openai zdr",
 ] as const;
 type Config = (typeof CONFIGS)[number];
+
+/**
+ * OpenAI with server-side storage (the SDK's default `store`) sends each reasoning item as an
+ * `item_reference` by its ID; with `store: false` (ZDR) it sends the item itself, its encrypted
+ * content and its summary text.
+ */
+const isOpenAI = (config: Config): config is "openai" | "openai zdr" =>
+  config === "openai" || config === "openai zdr";
 
 /** Anthropic thinking on: replayable blocks stay, and reasoning-only messages stay with them. */
 const THINKING_ON: ReadonlySet<Config> = new Set(["anthropic manual", "anthropic adaptive"]);
@@ -115,6 +124,7 @@ const STAGE_THINKING = {
   "anthropic manual": "manual",
   "anthropic adaptive": "adaptive",
   openai: undefined,
+  "openai zdr": undefined,
 } as const satisfies Record<Config, string | undefined>;
 
 /** The stage under test: what messagePipeline.ts runs between conversion and cache control. */
@@ -122,7 +132,7 @@ function stage(messages: ModelMessage[], config: Config): ModelMessage[] {
   const anthropicThinking = STAGE_THINKING[config];
   return transformModelMessages(
     sanitizeAssistantModelMessages(messages),
-    config === "openai" ? "openai" : "anthropic",
+    isOpenAI(config) ? "openai" : "anthropic",
     anthropicThinking === undefined ? undefined : { anthropicThinking }
   );
 }
@@ -180,7 +190,7 @@ function thrown(error: unknown): { threw: string } {
  */
 async function wireOf(messages: ModelMessage[], config: Config): Promise<Outcome<unknown>> {
   let body: { messages?: unknown; input?: unknown } = {};
-  const reply = config === "openai" ? OPENAI_REPLY : ANTHROPIC_REPLY;
+  const reply = isOpenAI(config) ? OPENAI_REPLY : ANTHROPIC_REPLY;
   const fetch = ((_url: unknown, init?: { body?: unknown }) => {
     body = JSON.parse(String(init?.body)) as typeof body;
     return Promise.resolve(
@@ -191,9 +201,14 @@ async function wireOf(messages: ModelMessage[], config: Config): Promise<Outcome
     );
   }) as unknown as typeof globalThis.fetch;
   try {
-    if (config === "openai") {
+    if (isOpenAI(config)) {
       const model = createOpenAI({ apiKey: "oracle", fetch }).responses("gpt-5");
-      await generateText({ model, messages, maxRetries: 0 });
+      await generateText({
+        model,
+        messages,
+        maxRetries: 0,
+        ...(config === "openai zdr" && { providerOptions: { openai: { store: false } } }),
+      });
       return { returned: body.input };
     }
     const thinking = SDK_THINKING[config];
@@ -221,7 +236,8 @@ async function wireOf(messages: ModelMessage[], config: Config): Promise<Outcome
 /**
  * How a thinking block was persisted: signed (the signature on its last streamed part), redacted
  * (one opaque part), unsigned (the stream stopped before the signature), or, for OpenAI, an item
- * (always replayable), its item ID on every part or on its first part only.
+ * (always replayable), its item ID on every part or on its first part only (its encrypted
+ * content, for ZDR, on its first part).
  */
 type ThinkingKind = "signed" | "redacted" | "unsigned" | "item" | "first-part item";
 type ToolName = "bash" | "task_await";
@@ -268,14 +284,22 @@ const STEP_TEXTS: readonly (readonly string[])[] = [
 const USER_TEXTS = ["hello", "second line\nthird", "  spaced  ", "ünïcode ✓", "   ", "Run it."];
 // Synthetic assistant rows (a sub-agent report, a branch summary) are text only.
 const SYNTHETIC_TEXTS = ["Report: all tests pass.", "Summary of the branch.\n"];
-// Corrupt assistant rows: no parts, an empty text, whitespace only, and the same as string content.
-const EMPTY_ROWS: readonly { deltas: readonly string[]; asString: boolean }[] = [
-  { deltas: [], asString: false },
-  { deltas: [""], asString: false },
-  { deltas: ["\n\n"], asString: false },
-  { deltas: [""], asString: true },
-  { deltas: [" \n"], asString: true },
+// Corrupt rows: assistant rows of no parts, an empty text, whitespace only, and the same as string
+// content; and a user row with no part, which a persisted user row with no text or file part
+// converts to (ai convert-to-model-messages.ts keeps only those).
+const EMPTY_ROWS: readonly {
+  role: "assistant" | "user";
+  deltas: readonly string[];
+  asString: boolean;
+}[] = [
+  { role: "assistant", deltas: [], asString: false },
+  { role: "assistant", deltas: [""], asString: false },
+  { role: "assistant", deltas: ["\n\n"], asString: false },
+  { role: "assistant", deltas: [""], asString: true },
+  { role: "assistant", deltas: [" \n"], asString: true },
+  { role: "user", deltas: [], asString: false },
 ];
+const EMPTY_USER_ROW = EMPTY_ROWS.findIndex((form) => form.role === "user");
 const MEDIA_TEXT = "[1 image from the tool result]";
 const CONTINUE_TEXT = "[CONTINUE]";
 // The text a model may write before a poll's call (so that message is not a lone poll).
@@ -369,11 +393,15 @@ interface TurnGen {
   prompt: PromptGen;
   rows: RowGen[];
 }
-/** `ending`: a new prompt (the next turn's request) or none (the request continues the turn). */
+/**
+ * `ending`: a new prompt (the next turn's request) or none (the request continues the turn).
+ * `opening`: what comes before the first prompt, a corrupt tool message or nothing.
+ */
 interface History {
   config: Config;
   turns: TurnGen[];
   ending: "new prompt" | "in turn";
+  opening: "nothing" | "an orphan tool message";
 }
 
 const thinkingArb: fc.Arbitrary<ThinkingGen> = fc.record({
@@ -442,6 +470,10 @@ const historyArb: fc.Arbitrary<History> = fc.record({
     maxLength: 3,
   }),
   ending: fc.constantFrom("new prompt" as const, "in turn" as const),
+  opening: fc.oneof(
+    { arbitrary: fc.constant("nothing" as const), weight: 12 },
+    { arbitrary: fc.constant("an orphan tool message" as const), weight: 1 }
+  ),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -492,7 +524,7 @@ interface Carried {
 }
 
 function resolve(history: History): Plan {
-  const openai = history.config === "openai";
+  const openai = isOpenAI(history.config);
   const rows: Row[] = [];
   const marks = new Set<Mark>();
   let next = 0;
@@ -615,11 +647,15 @@ function resolve(history: History): Plan {
       case "empty row": {
         marks.add("an empty row");
         const form = EMPTY_ROWS[gen.form];
-        rows.push({
-          role: "assistant",
-          blocks: form.deltas.length === 0 ? [] : [{ type: "text", deltas: form.deltas }],
-          asString: form.asString,
-        });
+        rows.push(
+          form.role === "user"
+            ? user([])
+            : {
+                role: "assistant",
+                blocks: form.deltas.length === 0 ? [] : [{ type: "text", deltas: form.deltas }],
+                asString: form.asString,
+              }
+        );
         return;
       }
       case "interrupted":
@@ -637,6 +673,14 @@ function resolve(history: History): Plan {
     }
   };
 
+  if (history.opening === "an orphan tool message") {
+    // A tool message with no step before it: its result answers no call.
+    marks.add("an orphan result");
+    rows.push({
+      role: "tool",
+      results: [{ id: `ghost${next++}`, tool: "bash", task: 0, progress: false, form: 0 }],
+    });
+  }
   for (const turn of history.turns) {
     turn.prompt.texts.forEach((index, position) => {
       const first = position === 0;
@@ -684,10 +728,17 @@ function reasoningParts(block: ThinkingBlock): AssistantPart[] {
       case "unsigned":
         return { type: "reasoning", text };
       case "item":
-      case "first-part item":
-        return block.kind === "item" || index === 0
-          ? { type: "reasoning", text, providerOptions: { openai: { itemId: `rs_${block.n}` } } }
+      case "first-part item": {
+        // The item ID and (with ZDR) the encrypted content arrive on the first part.
+        const itemId = `rs_${block.n}`;
+        if (index === 0) {
+          const openai = { itemId, reasoningEncryptedContent: `enc-${block.n}` };
+          return { type: "reasoning", text, providerOptions: { openai } };
+        }
+        return block.kind === "item"
+          ? { type: "reasoning", text, providerOptions: { openai: { itemId } } }
           : { type: "reasoning", text };
+      }
     }
   });
 }
@@ -800,7 +851,7 @@ function answeredInPlace(rows: readonly Row[]): ReadonlySet<string> {
 
 /** Whether the stage keeps a thinking block: every OpenAI item; signed and redacted Anthropic blocks unless stripping. */
 function replayable(block: ThinkingBlock, config: Config): boolean {
-  if (config === "openai") return true;
+  if (isOpenAI(config)) return true;
   if (config === "anthropic strip") return false;
   return block.kind === "signed" || block.kind === "redacted";
 }
@@ -814,7 +865,8 @@ function keptRow(
 ): KeptRow | undefined {
   switch (row.role) {
     case "user":
-      return { role: "user", parts: row.parts };
+      // An empty message leaves: the API rejects one.
+      return row.parts.length === 0 ? undefined : { role: "user", parts: row.parts };
     case "tool": {
       const calls = callIdsOf(plan.rows[index - 1]);
       const results = row.results.flatMap((result) =>
@@ -1000,7 +1052,7 @@ interface WireMessage {
 type WireItem =
   | { type: "user"; content: readonly WireBlock[] }
   | { type: "assistant"; text: string }
-  | { type: "reasoning"; id: string }
+  | { type: "reasoning"; id: string; encrypted?: string; summary?: readonly string[] }
   | { type: "call"; id: string }
   | { type: "output"; id: string }
   | { type: "other"; kind: string };
@@ -1074,8 +1126,16 @@ function openaiItems(wire: unknown): WireItem[] {
               : (Array.isArray(content) ? content : []).map(text).join(""),
         };
       case "item_reference":
-      case "reasoning":
         return { type: "reasoning", id: id(item, "id") };
+      case "reasoning": {
+        const summary = field(item, "summary");
+        return {
+          type: "reasoning",
+          id: id(item, "id"),
+          encrypted: String(field(item, "encrypted_content")),
+          summary: (Array.isArray(summary) ? summary : []).map(text),
+        };
+      }
       case "function_call":
         return { type: "call", id: id(item, "call_id") };
       case "function_call_output":
@@ -1124,8 +1184,12 @@ function anthropicWireOf(rows: readonly KeptRow[]): WireMessage[] {
   return messages;
 }
 
-/** The model's rows as the OpenAI Responses SDK sends them: one item per block, result and user message. */
-function openaiWireOf(rows: readonly KeptRow[]): WireItem[] {
+/**
+ * The model's rows as the OpenAI Responses SDK sends them: one item per block, result and user
+ * message. A reasoning block is a reference to its stored item, or with ZDR the item itself: its
+ * encrypted content and its text as one summary (convert-to-openai-responses-input.ts, observed).
+ */
+function openaiWireOf(rows: readonly KeptRow[], config: Config): WireItem[] {
   return rows.flatMap((row): WireItem[] => {
     switch (row.role) {
       case "user":
@@ -1138,7 +1202,14 @@ function openaiWireOf(rows: readonly KeptRow[]): WireItem[] {
             ? { type: "assistant", text: block.text }
             : block.type === "call"
               ? { type: "call", id: block.id }
-              : { type: "reasoning", id: `rs_${block.block.n}` }
+              : {
+                  type: "reasoning",
+                  id: `rs_${block.block.n}`,
+                  ...(config === "openai zdr" && {
+                    encrypted: `enc-${block.block.n}`,
+                    summary: [block.block.deltas.join("")],
+                  }),
+                }
         );
     }
   });
@@ -1201,7 +1272,7 @@ function wireOrThrew(
 
 /** The wire's calls, in order: tool_use blocks (Anthropic) or function_call items (OpenAI). */
 function wireCalls(plan: Plan, wire: unknown): string[] {
-  return plan.config === "openai"
+  return isOpenAI(plan.config)
     ? openaiItems(wire).flatMap((item) => (item.type === "call" ? [item.id] : []))
     : anthropicMessages(wire).flatMap((message) =>
         message.content.flatMap((block) => (block.type === "tool_use" ? [block.id] : []))
@@ -1246,8 +1317,7 @@ function checkToolCalls(
   const result = wireOrThrew(observations);
   if ("verdict" in result) return result.verdict;
   const law = "tool calls answered in place";
-  const broken =
-    plan.config === "openai" ? openaiPairing(result.wire) : anthropicPairing(result.wire);
+  const broken = isOpenAI(plan.config) ? openaiPairing(result.wire) : anthropicPairing(result.wire);
   if (broken !== undefined) return violation(WIRE, broken, law);
   const owed = rowsFor(plan, expected, result.wire).flatMap((row) =>
     row.role === "assistant"
@@ -1320,7 +1390,7 @@ function checkNoEmptyBlock(plan: Plan, observations: readonly Observation[]): Ve
   const result = wireOrThrew(observations);
   if ("verdict" in result) return result.verdict;
   const law = "no empty block";
-  if (plan.config === "openai") {
+  if (isOpenAI(plan.config)) {
     const items = openaiItems(result.wire);
     for (const [index, item] of items.entries()) {
       if (item.type === "user" && item.content.length === 0)
@@ -1361,7 +1431,7 @@ function checkNoEmptyBlock(plan: Plan, observations: readonly Observation[]): Ve
 /** The user texts and files the wire carries, in order. */
 function wireUserContent(plan: Plan, wire: unknown): WireBlock[] {
   const keep = (block: WireBlock) => block.type === "text" || block.type === "image";
-  return plan.config === "openai"
+  return isOpenAI(plan.config)
     ? openaiItems(wire).flatMap((item) => (item.type === "user" ? item.content.filter(keep) : []))
     : anthropicMessages(wire).flatMap((message) =>
         message.role === "user" ? message.content.filter(keep) : []
@@ -1442,14 +1512,14 @@ function checkOneMessage(
   if ("verdict" in result) return result.verdict;
   const law = "one response, one message";
   const rows = rowsFor(plan, expected, result.wire);
-  if (plan.config === "openai") {
+  if (isOpenAI(plan.config)) {
     const steps = (items: readonly WireItem[]) => items.filter((item) => item.type !== "user");
     return (
       differs(
         WIRE,
         law,
         steps(openaiItems(result.wire)),
-        steps(openaiWireOf(rows)),
+        steps(openaiWireOf(rows, plan.config)),
         "the responses on the wire differ"
       ) ?? pass
     );
@@ -1563,6 +1633,7 @@ const oneTurn = (generated: History, rows: RowGen[], history: Partial<History> =
   config: generated.config,
   turns: [{ prompt: generated.turns[0].prompt, rows }],
   ending: "new prompt",
+  opening: "nothing",
   ...history,
 });
 
@@ -1594,6 +1665,40 @@ const CONSTRUCTED: readonly Construction[] = [
         ),
     })
   ),
+  {
+    // The media row after the tool result continues the turn.
+    name: "a text-first tool step with media, then another step, in the open turn (anthropic manual)",
+    enters: [
+      "a step with calls",
+      "text before a step's thinking",
+      "an open turn that starts with text",
+    ],
+    build: (generated) =>
+      oneTurn(generated, [step({ text: 0, calls: [SIGNED], media: true }), step({ text: 1 })], {
+        config: "anthropic manual",
+        ending: "in turn",
+      }),
+  },
+  {
+    name: "a text-first tool step that opens the second turn (anthropic manual)",
+    enters: [
+      "a step with calls",
+      "text before a step's thinking",
+      "an open turn that starts with text",
+    ],
+    build: (generated) => ({
+      config: "anthropic manual",
+      turns: [
+        { prompt: generated.turns[0].prompt, rows: [step({ text: 1 })] },
+        {
+          prompt: { texts: [5], file: false, asString: false },
+          rows: [step({ text: 0, calls: [SIGNED] })],
+        },
+      ],
+      ending: "in turn",
+      opening: "nothing",
+    }),
+  },
   {
     name: "a text-first tool step in a finished turn (anthropic manual)",
     enters: ["a step with calls", "text before a step's thinking"],
@@ -1654,6 +1759,7 @@ const CONSTRUCTED: readonly Construction[] = [
       config: "anthropic off",
       turns: [{ prompt: { texts: [0, 1, 2], file: true, asString: false }, rows: [] }],
       ending: "new prompt",
+      opening: "nothing",
     }),
   },
   {
@@ -1669,6 +1775,7 @@ const CONSTRUCTED: readonly Construction[] = [
         { prompt: { texts: [5], file: false, asString: false }, rows: [step({ calls: [null] })] },
       ],
       ending: "new prompt",
+      opening: "nothing",
     }),
   },
   {
@@ -1732,6 +1839,27 @@ const CONSTRUCTED: readonly Construction[] = [
     build: (generated) => oneTurn(generated, [{ kind: "empty row", form: 1 }]),
   },
   {
+    name: "an empty user row between two prompts",
+    enters: ["an empty row"],
+    build: (generated) => oneTurn(generated, [{ kind: "empty row", form: EMPTY_USER_ROW }]),
+  },
+  {
+    name: "an empty user row between two steps",
+    enters: ["an empty row"],
+    build: (generated) =>
+      oneTurn(generated, [
+        step({ text: 0 }),
+        { kind: "empty row", form: EMPTY_USER_ROW },
+        step({ text: 1 }),
+      ]),
+  },
+  {
+    name: "a tool message before the first prompt",
+    enters: ["a step with calls", "an orphan result"],
+    build: (generated) =>
+      oneTurn(generated, [step({ calls: [null] })], { opening: "an orphan tool message" }),
+  },
+  {
     name: "string content in a prompt and a synthetic row",
     enters: ["string content"],
     build: (generated) => ({
@@ -1743,6 +1871,7 @@ const CONSTRUCTED: readonly Construction[] = [
         },
       ],
       ending: "new prompt",
+      opening: "nothing",
     }),
   },
 ];
@@ -1900,7 +2029,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every history of model messages, well-formed or corrupt (a lost tool message, a lost, orphan, misplaced or repeated result, an empty row), and every config (Anthropic with thinking off, off with every reasoning part stripped, manual and adaptive thinking; OpenAI), the stage returns, and the AI SDK builds the request from its output without throwing.",
+      "For every history of model messages, well-formed or corrupt (a lost tool message, a lost, orphan, misplaced or repeated result, an empty row), and every config (Anthropic with thinking off, off with every reasoning part stripped, manual and adaptive thinking; OpenAI, with server-side storage or without it (ZDR)), the stage returns, and the AI SDK builds the request from its output without throwing.",
     authority:
       'AGENTS.md: invalid persisted state is sanitized at request time and never reaches a provider request. modelMessageTransform.ts, stripOrphanedToolCalls: orphaned parts are dropped "to keep the request valid and self-healing". The AI SDK refuses a call without its result before sending (ai convert-to-language-model-prompt.ts, MissingToolResultsError; observed).',
     limits:
