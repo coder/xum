@@ -23,15 +23,19 @@ struct ProjectAvatar: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if showsMark {
-                    StatusGlyph(appearance: mark, size: 12)
-                        .padding(1.5)
-                        .background(Circle().fill(XumColor.surfaceSecondary))
-                        .offset(x: 5, y: 5)
-                }
+                if showsMark { corner.background(Circle().fill(XumColor.surfaceSecondary)).offset(x: 5, y: 5) }
             }
             .padding(.trailing, 2)
             .accessibilityHidden(true)
+    }
+
+    /// AvatarStatusDot: a running chat wears the web's glowing green pulse instead of the spinner.
+    @ViewBuilder private var corner: some View {
+        switch mark.glyph {
+        case .spinner: PulseDot(color: XumColor.success, size: 10, glow: true).padding(2)
+        case .pulse: PulseDot(color: mark.color, size: 10).padding(2)
+        case .symbol: StatusGlyph(appearance: mark, size: 12).padding(1.5)
+        }
     }
 
     /// An idle or chat mark would sit on every row and say nothing.
