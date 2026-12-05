@@ -1233,9 +1233,10 @@ const line = (form: number, overrides: Partial<LineHistory> = {}): LineHistory =
 });
 const USER = 0;
 const ASSISTANT = 1;
-/** Put `lines` first in chat.jsonl, keeping the file within the grammar's bounds. */
+/** Put `lines` first in chat.jsonl (which exists), keeping the file within the grammar's bounds. */
 const withChat = (generated: FileHistory, ...lines: LineHistory[]): FileHistory => ({
   ...generated,
+  noChat: false,
   chat: [...lines, ...generated.chat].slice(0, MAX_CHAT),
 });
 
@@ -1269,6 +1270,7 @@ const FILE_CONSTRUCTED = [
       ...generated,
       archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
       seal: line(0, { wrap: BOM_WRAP }),
+      noChat: false,
     }),
   },
   {
@@ -1288,6 +1290,7 @@ const FILE_CONSTRUCTED = [
     enters: ["non-message JSON"],
     build: (generated: FileHistory): FileHistory => ({
       ...generated,
+      noChat: false,
       chat: [
         line(MESSAGE),
         ...Array.from({ length: Math.min(5, NON_MESSAGE_COUNT - first) }, (_, offset) =>
@@ -1305,6 +1308,7 @@ const FILE_CONSTRUCTED = [
       ...generated,
       archive: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
       seal: line(2),
+      noChat: false,
       chat: generated.chat.filter(
         (entry) =>
           ![
@@ -1357,6 +1361,7 @@ const FILE_CONSTRUCTED = [
     build: (generated: FileHistory): FileHistory => ({
       ...generated,
       archive: [],
+      noChat: false,
       chat: [
         line(MESSAGE, { role: USER }),
         line(MESSAGE, { role: ASSISTANT }),
@@ -1372,6 +1377,7 @@ const FILE_CONSTRUCTED = [
     enters: ["torn tail"],
     build: (generated: FileHistory): FileHistory => ({
       ...generated,
+      noChat: false,
       chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(formNamed("torn row"), { variant: 1 })],
       tornEnd: true,
     }),
@@ -1398,7 +1404,7 @@ oracleProperty({
   law: {
     statement:
       "For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the rows from the latest durable boundary on (or past the latest reset floor), archive first, in file order; getHistoryWindowFromLatestBoundary the newest of them (the whole epoch when its lines fit maxRows, else the kept newest lines trimmed to the first user row after an assistant row, or not-windowable); iterateFullHistory (forward and backward) every row and getLastMessages(n) the last n. A row is a line that, after trim(), parses as a message (string id, role user, assistant or system, metadata absent or a plain object, parts passing the parts schema), read back with the documented normalizations; the same holds on a new service over the same files.",
-    authority: `${AGENTS} historyService.ts:2963-2966 (getHistoryFromLatestBoundary: "Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), :2994-2997 and the readProviderHistoryWindow contract in historyScanner.ts, :2430-2431 (iterateFullHistory: "Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts:28-29 ("malformed persisted boundary metadata should be ignored"); historyService.test.ts:106 and :3487; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound). ${DECISION_TRIM} ${DECISION_FILTER}`,
+    authority: `${AGENTS} historyService.ts, the docs of getHistoryFromLatestBoundary ("Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), getHistoryWindowFromLatestBoundary (with the readProviderHistoryWindow contract in historyScanner.ts) and iterateFullHistory ("Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts:28-29 ("malformed persisted boundary metadata should be ignored"); historyService.test.ts "should skip malformed JSON lines" and "does not treat malformed compactionBoundary rows as structural boundaries"; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound). ${DECISION_TRIM} ${DECISION_FILTER}`,
     limits:
       "Reset floors come only from a user row of reset kind or an unreadable line holding the reset marker, and none is over the line limit. No row repeats byte for byte across the archive and chat.jsonl. The archive ends in a newline. No file is replaced during a read (providerPrivacy:385 expects an error there). maxBytes never binds the window.",
   },
@@ -1953,6 +1959,7 @@ oracleProperty({
             op("append", appendNamed("user text")),
             op("append", appendNamed("assistant text"))
           ),
+          noChat: false,
           chat: [
             ...generated.chat.slice(0, MAX_CHAT - 1),
             line(formNamed("torn row"), { variant: 2 }),
@@ -2092,7 +2099,7 @@ oracleProperty({
   law: {
     statement:
       "For every file of the grammar and every sequence of appends and restarts, each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), or one that is no safe non-negative integer, is refused with chat.jsonl and the archive unchanged.",
-    authority: `historyService.ts:2630 ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence); historyService.test.ts:251 (a stale sequence is refused after a restart) and :2723 (malformed persisted sequences are ignored). ${DECISION_SAFE}`,
+    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE}`,
     limits:
       "Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence is read from its tail). A history never needs a sequence past Number.MAX_SAFE_INTEGER, so exhausting the safe range is not judged. No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc).",
   },
@@ -2111,6 +2118,7 @@ oracleProperty({
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("append"), op("append")),
           archive: [],
+          noChat: false,
           chat: [
             line(MESSAGE),
             line(MESSAGE, { role: ASSISTANT, sequence: SEQUENCES.indexOf("1e300") }),
@@ -2125,6 +2133,7 @@ oracleProperty({
         enters: ["sequence just below the maximum"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
+          noChat: false,
           chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(MESSAGE)],
           base: 2,
         }),
@@ -2156,6 +2165,7 @@ oracleProperty({
             op("append", 1, "near the maximum"),
             op("append", 0, "1e300")
           ),
+          noChat: false,
           chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(MESSAGE)],
           base: 2,
         }),
@@ -2180,6 +2190,7 @@ oracleProperty({
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
           archive: [],
+          noChat: false,
           chat: [
             line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
             line(MESSAGE, { role: ASSISTANT, size: 1 }),
@@ -2304,6 +2315,7 @@ oracleProperty({
             op("append", appendNamed("compaction boundary"))
           ),
           archive: [],
+          noChat: false,
           chat: [
             line(formNamed("malformed JSON")),
             line(formNamed("non-message JSON"), { variant: 2 }),
