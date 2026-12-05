@@ -16,6 +16,15 @@ nonisolated struct DemoFixtures: Sendable {
     /// History rows by workspace id.
     var chats: [String: [JSONValue]] = [:]
     var scripts: [DemoScript] = []
+    /// What `git` would report per workspace: the diff base and each changed file with its diff.
+    var changes: [String: JSONValue] = [:]
+    /// The models `providers.searchModelCatalog` searches.
+    var catalog: [JSONValue] = []
+    var mcp: [String: JSONValue] = [:]
+    var sandbox: JSONValue = .null
+    var limits: JSONValue = .null
+    /// Answers no demo write changes the shape of, by procedure.
+    var reads: [String: JSONValue] = [:]
 
     static func load(now: Date = Date(), bundle: Bundle = .main) -> DemoFixtures {
         var f = DemoFixtures()
@@ -31,6 +40,12 @@ nonisolated struct DemoFixtures: Sendable {
         f.agents = server?["agents"] ?? []
         f.skills = server?["skills"] ?? .null
         f.pluginSlashCommands = server?["pluginSlashCommands"] ?? []
+        f.changes = server?["changes"]?.object ?? [:]
+        f.catalog = server?["catalog"]?.array ?? []
+        f.mcp = server?["mcp"]?.object ?? [:]
+        f.sandbox = server?["sandbox"] ?? .null
+        f.limits = server?["limits"] ?? .null
+        f.reads = server?["reads"]?.object ?? [:]
         f.chats = (moved(json("demo-chats", bundle))?.object ?? [:]).mapValues { $0.array ?? [] }
         f.scripts = (json("demo-turns", bundle)?["scripts"]?.array ?? []).compactMap(DemoScript.init(json:))
         return f
@@ -42,7 +57,7 @@ nonisolated struct DemoFixtures: Sendable {
     }
 
     private static let msKeys: Set<String> = ["timestamp", "recency"]
-    private static let isoKeys: Set<String> = ["createdAt", "pinnedAt"]
+    private static let isoKeys: Set<String> = ["createdAt", "pinnedAt", "archivedAt", "unarchivedAt"]
 
     /// Moves every time field by `ms`, whatever its depth.
     static func shifted(_ v: JSONValue, by ms: Double) -> JSONValue {
@@ -76,7 +91,7 @@ nonisolated struct DemoScript: Sendable {
     }
 
     var id: String
-    /// A message holding one of these gets this script; scripts without any take turns.
+    /// A message holding one of these gets this script; any other message takes the next one.
     var keywords: [String]
     var steps: [Step]
 
@@ -99,12 +114,13 @@ nonisolated struct DemoScript: Sendable {
         }
     }
 
-    /// The script for a message: the first whose keyword it holds, else the `turn`th of the rest.
-    static func pick(_ scripts: [DemoScript], message: String, turn: Int) -> DemoScript? {
+    /// The script for a message: the first whose keyword it holds, else the one after the chat's
+    /// `last`, so its sends walk through every kind of turn.
+    static func pick(_ scripts: [DemoScript], message: String, after last: String?) -> DemoScript? {
         let text = message.lowercased()
         if let hit = scripts.first(where: { s in s.keywords.contains { text.contains($0) } }) { return hit }
-        let plain = scripts.filter(\.keywords.isEmpty)
-        return plain.isEmpty ? scripts.first : plain[turn % plain.count]
+        let next = scripts.firstIndex { $0.id == last }.map { $0 + 1 } ?? 0
+        return scripts.isEmpty ? nil : scripts[next % scripts.count]
     }
 }
 
@@ -113,6 +129,13 @@ nonisolated extension JSONValue {
     func setting(_ key: String, _ value: JSONValue) -> JSONValue {
         guard case .object(var o) = self else { return self }
         o[key] = value
+        return .object(o)
+    }
+
+    /// The object without `key`, or with it when `value` is not null.
+    func setting(_ key: String, orRemoving value: JSONValue?) -> JSONValue {
+        guard case .object(var o) = self else { return self }
+        o[key] = value.flatMap { $0.isNull ? nil : $0 }
         return .object(o)
     }
 }

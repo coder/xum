@@ -86,7 +86,8 @@ struct DemoServerTests {
         let listed = try await client.call("workspace/list", [:]).array ?? []
         #expect(listed.compactMap(Workspace.init(json:)).map(\.id).contains(workspaceId))
         #expect(listed.count == 5)
-        #expect(try await client.call("workspace/list", ["archived": true]).array?.isEmpty == true)
+        let archived = try await client.call("workspace/list", ["archived": true]).array?.compactMap(Workspace.init(json:)) ?? []
+        #expect(archived.map(\.id) == ["a91c0e55d7"] && archived.allSatisfy(\.isArchived))
         let activity = try await client.call("workspace/activity/list").object ?? [:]
         #expect(Set(activity.keys) == Set(listed.compactMap { $0["id"]?.string }))
         let config = try await client.call("config/getConfig")
@@ -115,14 +116,15 @@ struct DemoServerTests {
     @Test func aProcedureTheDemoDoesNotServeFailsLikeAServerError() async throws {
         let client = demoClient()
         do {
-            try await client.call("workspace/remove", ["workspaceId": .string(workspaceId)])
-            Issue.record("workspace/remove answered")
+            try await client.call("general/restartApp")
+            Issue.record("general/restartApp answered")
         } catch let error as APIError {
             guard case .http(501, let body) = error else { Issue.record("\(error)"); return }
             #expect(JSONValue.parse(Data(body.utf8))?["code"]?.string == "NOT_IMPLEMENTED")
+            #expect(error.localizedDescription == "Not available in the demo.")
         }
         await #expect(throws: APIError.http(501, "")) {
-            for try await _ in client.subscribe("workspace/stats/subscribe", ["workspaceId": .string(workspaceId)]) {}
+            for try await _ in client.subscribe("workspace/noSuchStream", ["workspaceId": .string(workspaceId)]) {}
         }
         await #expect(throws: APIError.http(501, "")) {
             for try await _ in client.subscribe("workspace/onChat", ["workspaceId": "missing"]) {}

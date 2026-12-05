@@ -213,6 +213,26 @@
       },
       "agentId": "exec",
       "namedWorkspacePath": "/home/demo/src/lighthouse-docs"
+    },
+    {
+      "id": "a91c0e55d7",
+      "name": "api-reference",
+      "title": "Regenerate the API reference",
+      "projectName": "lighthouse-docs",
+      "projectPath": "/home/demo/src/lighthouse-docs",
+      "createdAt": "2026-11-23T11:00:00.000Z",
+      "aiSettingsByAgent": {
+        "exec": {
+          "model": "anthropic:claude-sonnet-5-5",
+          "thinkingLevel": "medium"
+        }
+      },
+      "runtimeConfig": {
+        "type": "local"
+      },
+      "agentId": "exec",
+      "namedWorkspacePath": "/home/demo/src/lighthouse-docs",
+      "archivedAt": "2026-11-27T11:00:00.000Z"
     }
   ],
   "activity": {
@@ -715,5 +735,1886 @@
     "invalidSkills": [],
     "unavailableSources": []
   },
-  "pluginSlashCommands": []
+  "pluginSlashCommands": [],
+  "changes": {
+    "4b1e9a70c2": {
+      "base": "3f9c2a71d0b4e58c6a17f2d94b0e3c5a7d861f20",
+      "files": [
+        {
+          "path": "src/server/routes.ts",
+          "added": 4,
+          "removed": 0,
+          "untracked": false,
+          "diff": "diff --git a/src/server/routes.ts b/src/server/routes.ts\n--- a/src/server/routes.ts\n+++ b/src/server/routes.ts\n@@ -1,9 +1,11 @@\n import { Router } from \"./router\";\n import { requireApiKey } from \"./auth\";\n+import { rateLimit } from \"./rateLimit\";\n \n+const LIMITS = { free: 60, pro: 600 } as const;\n+\n export function registerPublicRoutes(router: Router) {\n   router.use(requireApiKey);\n+  router.use(rateLimit({ perMinute: (req) => LIMITS[req.apiKey.plan] ?? LIMITS.free }));\n   router.get(\"/v1/ports\", listPorts);\n   router.get(\"/v1/ports/:id\", getPort);\n   router.post(\"/v1/bookings\", createBooking);\n"
+        },
+        {
+          "path": "src/server/rateLimit.ts",
+          "added": 19,
+          "removed": 0,
+          "untracked": false,
+          "diff": "diff --git a/src/server/rateLimit.ts b/src/server/rateLimit.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/server/rateLimit.ts\n@@ -0,0 +1,18 @@\n+import type { Handler, Request } from \"./router\";\n+\n+type Options = { perMinute: (req: Request) => number };\n+\n+const buckets = new Map<string, { tokens: number; at: number }>();\n+\n+export function rateLimit({ perMinute }: Options): Handler {\n+  return (req, res, next) => {\n+    const limit = perMinute(req);\n+    const now = Date.now();\n+    const bucket = buckets.get(req.apiKey.id) ?? { tokens: limit, at: now };\n+    bucket.tokens = Math.min(limit, bucket.tokens + ((now - bucket.at) / 60_000) * limit);\n+    bucket.at = now;\n+    buckets.set(req.apiKey.id, bucket);\n+    if (bucket.tokens < 1) return res.status(429).header(\"Retry-After\", \"1\").end();\n+    bucket.tokens -= 1;\n+    next();\n+  };\n+}\n"
+        },
+        {
+          "path": "test/rate-limit.test.ts",
+          "added": 9,
+          "removed": 0,
+          "untracked": true,
+          "diff": "diff --git a/test/rate-limit.test.ts b/test/rate-limit.test.ts\nnew file mode 100644\n--- /dev/null\n+++ b/test/rate-limit.test.ts\n@@ -0,0 +1,9 @@\n+import { expect, test } from \"vitest\";\n+import { request } from \"./helpers\";\n+\n+test(\"answers 429 on the first request over the plan's limit\", async () => {\n+  for (let i = 0; i < 60; i++) await request(\"/v1/ports\", { plan: \"free\" });\n+  const res = await request(\"/v1/ports\", { plan: \"free\" });\n+  expect(res.status).toBe(429);\n+  expect(res.headers.get(\"Retry-After\")).toBe(\"1\");\n+});\n"
+        }
+      ]
+    },
+    "c7a2185e0f": {
+      "base": "8a41d6e0c93b7f25d1a0e64c2b9f73508de1c4a6",
+      "files": [
+        {
+          "path": "src/styles/tokens.css",
+          "added": 10,
+          "removed": 0,
+          "untracked": false,
+          "diff": "diff --git a/src/styles/tokens.css b/src/styles/tokens.css\n--- a/src/styles/tokens.css\n+++ b/src/styles/tokens.css\n@@ -5,3 +5,13 @@\n   --text-muted: #5b616e;\n   --accent: #2f6fed;\n }\n+\n+@media (prefers-color-scheme: dark) {\n+  :root {\n+    --surface: #14161a;\n+    --surface-raised: #1d2026;\n+    --text: #f2f3f5;\n+    --text-muted: #9aa1ad;\n+    --accent: #7aa7ff;\n+  }\n+}\n"
+        }
+      ]
+    }
+  },
+  "catalog": [
+    {
+      "id": "anthropic:claude-sonnet-5-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-sonnet-5-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "anthropic:claude-opus-5-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-5-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "anthropic:claude-mythos-5-2",
+      "provider": "anthropic",
+      "providerModelId": "claude-mythos-5-2",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "anthropic:claude-haiku-5-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-haiku-5-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "anthropic:claude-fable-5-2",
+      "provider": "anthropic",
+      "providerModelId": "claude-fable-5-2",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "deepseek:deepseek-v4-pro",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-v4-pro",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "deepseek:deepseek-v4-flash",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-v4-flash",
+      "contextWindowTokens": 1000000,
+      "builtIn": true
+    },
+    {
+      "id": "google:gemini-4-neon",
+      "provider": "google",
+      "providerModelId": "gemini-4-neon",
+      "contextWindowTokens": 1048576,
+      "builtIn": true
+    },
+    {
+      "id": "google:gemini-4-hydrogen",
+      "provider": "google",
+      "providerModelId": "gemini-4-hydrogen",
+      "contextWindowTokens": 1048576,
+      "builtIn": true
+    },
+    {
+      "id": "google:gemini-4-carbon",
+      "provider": "google",
+      "providerModelId": "gemini-4-carbon",
+      "contextWindowTokens": 1048576,
+      "builtIn": true
+    },
+    {
+      "id": "google:gemini-4-argon",
+      "provider": "google",
+      "providerModelId": "gemini-4-argon",
+      "contextWindowTokens": 1048576,
+      "builtIn": true
+    },
+    {
+      "id": "google:gemini-3.8-flash",
+      "provider": "google",
+      "providerModelId": "gemini-3.8-flash",
+      "contextWindowTokens": 1048576,
+      "builtIn": true
+    },
+    {
+      "id": "google:gemini-3.1-pro-preview",
+      "provider": "google",
+      "providerModelId": "gemini-3.1-pro-preview",
+      "contextWindowTokens": 1048576,
+      "builtIn": true
+    },
+    {
+      "id": "openai:gpt-6.2-sol",
+      "provider": "openai",
+      "providerModelId": "gpt-6.2-sol",
+      "contextWindowTokens": 922000,
+      "builtIn": true
+    },
+    {
+      "id": "openai:gpt-6.2-astra",
+      "provider": "openai",
+      "providerModelId": "gpt-6.2-astra",
+      "contextWindowTokens": 922000,
+      "builtIn": true
+    },
+    {
+      "id": "openai:gpt-6-luna",
+      "provider": "openai",
+      "providerModelId": "gpt-6-luna",
+      "contextWindowTokens": 922000,
+      "builtIn": true
+    },
+    {
+      "id": "xai:grok-4.7",
+      "provider": "xai",
+      "providerModelId": "grok-4.7",
+      "contextWindowTokens": 500000,
+      "builtIn": true
+    },
+    {
+      "id": "anthropic:claude-sonnet-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-sonnet-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-sonnet-4-20250514",
+      "provider": "anthropic",
+      "providerModelId": "claude-sonnet-4-20250514",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-sonnet-4-6",
+      "provider": "anthropic",
+      "providerModelId": "claude-sonnet-4-6",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-sonnet-4-5-20250929",
+      "provider": "anthropic",
+      "providerModelId": "claude-sonnet-4-5-20250929",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-sonnet-4-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-sonnet-4-5",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-20250514",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-20250514",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-8",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-8",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-7",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-7",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-6",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-6",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-5",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-1-20250805",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-1-20250805",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-opus-4-1",
+      "provider": "anthropic",
+      "providerModelId": "claude-opus-4-1",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-mythos-preview",
+      "provider": "anthropic",
+      "providerModelId": "claude-mythos-preview",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-mythos-5-1",
+      "provider": "anthropic",
+      "providerModelId": "claude-mythos-5-1",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-mythos-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-mythos-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-haiku-4-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-haiku-4-5",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-fable-5-1",
+      "provider": "anthropic",
+      "providerModelId": "claude-fable-5-1",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-fable-5",
+      "provider": "anthropic",
+      "providerModelId": "claude-fable-5",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-4-sonnet-20250514",
+      "provider": "anthropic",
+      "providerModelId": "claude-4-sonnet-20250514",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-4-opus-20250514",
+      "provider": "anthropic",
+      "providerModelId": "claude-4-opus-20250514",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-3-opus-20240229",
+      "provider": "anthropic",
+      "providerModelId": "claude-3-opus-20240229",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-3-haiku-20240307",
+      "provider": "anthropic",
+      "providerModelId": "claude-3-haiku-20240307",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "anthropic:claude-3-7-sonnet-20250219",
+      "provider": "anthropic",
+      "providerModelId": "claude-3-7-sonnet-20250219",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "deepseek:deepseek-v3.2",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-v3.2",
+      "contextWindowTokens": 163840,
+      "builtIn": false
+    },
+    {
+      "id": "deepseek:deepseek-v3",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-v3",
+      "contextWindowTokens": 65536,
+      "builtIn": false
+    },
+    {
+      "id": "deepseek:deepseek-reasoner",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-reasoner",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "deepseek:deepseek-r1",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-r1",
+      "contextWindowTokens": 65536,
+      "builtIn": false
+    },
+    {
+      "id": "deepseek:deepseek-coder",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-coder",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "deepseek:deepseek-chat",
+      "provider": "deepseek",
+      "providerModelId": "deepseek-chat",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "google:lyria-3-pro-preview",
+      "provider": "google",
+      "providerModelId": "lyria-3-pro-preview",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:lyria-3-clip-preview",
+      "provider": "google",
+      "providerModelId": "lyria-3-clip-preview",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:learnlm-1.5-pro-experimental",
+      "provider": "google",
+      "providerModelId": "learnlm-1.5-pro-experimental",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemma-3-27b-it",
+      "provider": "google",
+      "providerModelId": "gemma-3-27b-it",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-robotics-er-2-preview",
+      "provider": "google",
+      "providerModelId": "gemini-robotics-er-2-preview",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-robotics-er-1.6-preview",
+      "provider": "google",
+      "providerModelId": "gemini-robotics-er-1.6-preview",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-robotics-er-1.5-preview",
+      "provider": "google",
+      "providerModelId": "gemini-robotics-er-1.5-preview",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-pro-latest",
+      "provider": "google",
+      "providerModelId": "gemini-pro-latest",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-omni-flash-preview",
+      "provider": "google",
+      "providerModelId": "gemini-omni-flash-preview",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-flash-lite-latest",
+      "provider": "google",
+      "providerModelId": "gemini-flash-lite-latest",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-flash-latest",
+      "provider": "google",
+      "providerModelId": "gemini-flash-latest",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-exp-1206",
+      "provider": "google",
+      "providerModelId": "gemini-exp-1206",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-exp-1114",
+      "provider": "google",
+      "providerModelId": "gemini-exp-1114",
+      "contextWindowTokens": null,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.7-flash",
+      "provider": "google",
+      "providerModelId": "gemini-3.7-flash",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.6-flash",
+      "provider": "google",
+      "providerModelId": "gemini-3.6-flash",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.5-flash-lite",
+      "provider": "google",
+      "providerModelId": "gemini-3.5-flash-lite",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.5-flash",
+      "provider": "google",
+      "providerModelId": "gemini-3.5-flash",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.1-pro-preview-customtools",
+      "provider": "google",
+      "providerModelId": "gemini-3.1-pro-preview-customtools",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.1-flash-live-preview",
+      "provider": "google",
+      "providerModelId": "gemini-3.1-flash-live-preview",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.1-flash-lite-preview",
+      "provider": "google",
+      "providerModelId": "gemini-3.1-flash-lite-preview",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3.1-flash-lite",
+      "provider": "google",
+      "providerModelId": "gemini-3.1-flash-lite",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3-pro-preview",
+      "provider": "google",
+      "providerModelId": "gemini-3-pro-preview",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-3-flash-preview",
+      "provider": "google",
+      "providerModelId": "gemini-3-flash-preview",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-pro-preview-tts",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-pro-preview-tts",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-pro",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-pro",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-preview-09-2025",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-preview-09-2025",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-native-audio-preview-12-2025",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-native-audio-preview-12-2025",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-native-audio-preview-09-2025",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-native-audio-preview-09-2025",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-native-audio-latest",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-native-audio-latest",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-lite-preview-09-2025",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-lite-preview-09-2025",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-lite-preview-06-17",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-lite-preview-06-17",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash-lite",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash-lite",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-flash",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-flash",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.5-computer-use-preview-10-2025",
+      "provider": "google",
+      "providerModelId": "gemini-2.5-computer-use-preview-10-2025",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.0-flash-lite-001",
+      "provider": "google",
+      "providerModelId": "gemini-2.0-flash-lite-001",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.0-flash-lite",
+      "provider": "google",
+      "providerModelId": "gemini-2.0-flash-lite",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.0-flash-001",
+      "provider": "google",
+      "providerModelId": "gemini-2.0-flash-001",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "google:gemini-2.0-flash",
+      "provider": "google",
+      "providerModelId": "gemini-2.0-flash",
+      "contextWindowTokens": 1048576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o4-mini-deep-research-2025-06-26",
+      "provider": "openai",
+      "providerModelId": "o4-mini-deep-research-2025-06-26",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o4-mini-deep-research",
+      "provider": "openai",
+      "providerModelId": "o4-mini-deep-research",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o4-mini-2025-04-16",
+      "provider": "openai",
+      "providerModelId": "o4-mini-2025-04-16",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o4-mini",
+      "provider": "openai",
+      "providerModelId": "o4-mini",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-pro-2025-06-10",
+      "provider": "openai",
+      "providerModelId": "o3-pro-2025-06-10",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-pro",
+      "provider": "openai",
+      "providerModelId": "o3-pro",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-mini-2025-01-31",
+      "provider": "openai",
+      "providerModelId": "o3-mini-2025-01-31",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-mini",
+      "provider": "openai",
+      "providerModelId": "o3-mini",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-deep-research-2025-06-26",
+      "provider": "openai",
+      "providerModelId": "o3-deep-research-2025-06-26",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-deep-research",
+      "provider": "openai",
+      "providerModelId": "o3-deep-research",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3-2025-04-16",
+      "provider": "openai",
+      "providerModelId": "o3-2025-04-16",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o3",
+      "provider": "openai",
+      "providerModelId": "o3",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o1-pro-2025-03-19",
+      "provider": "openai",
+      "providerModelId": "o1-pro-2025-03-19",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o1-pro",
+      "provider": "openai",
+      "providerModelId": "o1-pro",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o1-2024-12-17",
+      "provider": "openai",
+      "providerModelId": "o1-2024-12-17",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:o1",
+      "provider": "openai",
+      "providerModelId": "o1",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-audio-mini-2025-12-15",
+      "provider": "openai",
+      "providerModelId": "gpt-audio-mini-2025-12-15",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-audio-mini-2025-10-06",
+      "provider": "openai",
+      "providerModelId": "gpt-audio-mini-2025-10-06",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-audio-mini",
+      "provider": "openai",
+      "providerModelId": "gpt-audio-mini",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-audio-2025-08-28",
+      "provider": "openai",
+      "providerModelId": "gpt-audio-2025-08-28",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-audio-1.5",
+      "provider": "openai",
+      "providerModelId": "gpt-audio-1.5",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-audio",
+      "provider": "openai",
+      "providerModelId": "gpt-audio",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-6.1-sol",
+      "provider": "openai",
+      "providerModelId": "gpt-6.1-sol",
+      "contextWindowTokens": 922000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-6-astra",
+      "provider": "openai",
+      "providerModelId": "gpt-6-astra",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.6-terra",
+      "provider": "openai",
+      "providerModelId": "gpt-5.6-terra",
+      "contextWindowTokens": 922000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.6-sol",
+      "provider": "openai",
+      "providerModelId": "gpt-5.6-sol",
+      "contextWindowTokens": 922000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.6-luna",
+      "provider": "openai",
+      "providerModelId": "gpt-5.6-luna",
+      "contextWindowTokens": 922000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.6-cyber",
+      "provider": "openai",
+      "providerModelId": "gpt-5.6-cyber",
+      "contextWindowTokens": 400000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.6",
+      "provider": "openai",
+      "providerModelId": "gpt-5.6",
+      "contextWindowTokens": 922000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.5-pro-2026-04-23",
+      "provider": "openai",
+      "providerModelId": "gpt-5.5-pro-2026-04-23",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.5-pro",
+      "provider": "openai",
+      "providerModelId": "gpt-5.5-pro",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.5-2026-04-23",
+      "provider": "openai",
+      "providerModelId": "gpt-5.5-2026-04-23",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.5",
+      "provider": "openai",
+      "providerModelId": "gpt-5.5",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-pro-2026-03-05",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-pro-2026-03-05",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-pro",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-pro",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-nano-2026-03-17",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-nano-2026-03-17",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-nano",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-nano",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-mini-2026-03-17",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-mini-2026-03-17",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-mini",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-mini",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4-2026-03-05",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4-2026-03-05",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.4",
+      "provider": "openai",
+      "providerModelId": "gpt-5.4",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.3-codex",
+      "provider": "openai",
+      "providerModelId": "gpt-5.3-codex",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.3-chat-latest",
+      "provider": "openai",
+      "providerModelId": "gpt-5.3-chat-latest",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.2-pro-2025-12-11",
+      "provider": "openai",
+      "providerModelId": "gpt-5.2-pro-2025-12-11",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.2-pro",
+      "provider": "openai",
+      "providerModelId": "gpt-5.2-pro",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.2-codex",
+      "provider": "openai",
+      "providerModelId": "gpt-5.2-codex",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.2-chat-latest",
+      "provider": "openai",
+      "providerModelId": "gpt-5.2-chat-latest",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.2-2025-12-11",
+      "provider": "openai",
+      "providerModelId": "gpt-5.2-2025-12-11",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.2",
+      "provider": "openai",
+      "providerModelId": "gpt-5.2",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.1-codex-mini",
+      "provider": "openai",
+      "providerModelId": "gpt-5.1-codex-mini",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.1-codex-max",
+      "provider": "openai",
+      "providerModelId": "gpt-5.1-codex-max",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.1-codex",
+      "provider": "openai",
+      "providerModelId": "gpt-5.1-codex",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.1-chat-latest",
+      "provider": "openai",
+      "providerModelId": "gpt-5.1-chat-latest",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.1-2025-11-13",
+      "provider": "openai",
+      "providerModelId": "gpt-5.1-2025-11-13",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5.1",
+      "provider": "openai",
+      "providerModelId": "gpt-5.1",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-search-api-2025-10-14",
+      "provider": "openai",
+      "providerModelId": "gpt-5-search-api-2025-10-14",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-search-api",
+      "provider": "openai",
+      "providerModelId": "gpt-5-search-api",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-pro-2025-10-06",
+      "provider": "openai",
+      "providerModelId": "gpt-5-pro-2025-10-06",
+      "contextWindowTokens": 400000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-pro",
+      "provider": "openai",
+      "providerModelId": "gpt-5-pro",
+      "contextWindowTokens": 400000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-nano-2025-08-07",
+      "provider": "openai",
+      "providerModelId": "gpt-5-nano-2025-08-07",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-nano",
+      "provider": "openai",
+      "providerModelId": "gpt-5-nano",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-mini-2025-08-07",
+      "provider": "openai",
+      "providerModelId": "gpt-5-mini-2025-08-07",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-mini",
+      "provider": "openai",
+      "providerModelId": "gpt-5-mini",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-codex",
+      "provider": "openai",
+      "providerModelId": "gpt-5-codex",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-chat-latest",
+      "provider": "openai",
+      "providerModelId": "gpt-5-chat-latest",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-chat",
+      "provider": "openai",
+      "providerModelId": "gpt-5-chat",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5-2025-08-07",
+      "provider": "openai",
+      "providerModelId": "gpt-5-2025-08-07",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-5",
+      "provider": "openai",
+      "providerModelId": "gpt-5",
+      "contextWindowTokens": 272000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-search-preview-2025-03-11",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-search-preview-2025-03-11",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-search-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-search-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-mini-search-preview-2025-03-11",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-mini-search-preview-2025-03-11",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-mini-search-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-mini-search-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-mini-audio-preview-2024-12-17",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-mini-audio-preview-2024-12-17",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-mini-audio-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-mini-audio-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-mini-2024-07-18",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-mini-2024-07-18",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-mini",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-mini",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-audio-preview-2025-06-03",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-audio-preview-2025-06-03",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-audio-preview-2024-12-17",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-audio-preview-2024-12-17",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-audio-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-audio-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-2024-11-20",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-2024-11-20",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-2024-08-06",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-2024-08-06",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o-2024-05-13",
+      "provider": "openai",
+      "providerModelId": "gpt-4o-2024-05-13",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4o",
+      "provider": "openai",
+      "providerModelId": "gpt-4o",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4.1-nano-2025-04-14",
+      "provider": "openai",
+      "providerModelId": "gpt-4.1-nano-2025-04-14",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4.1-nano",
+      "provider": "openai",
+      "providerModelId": "gpt-4.1-nano",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4.1-mini-2025-04-14",
+      "provider": "openai",
+      "providerModelId": "gpt-4.1-mini-2025-04-14",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4.1-mini",
+      "provider": "openai",
+      "providerModelId": "gpt-4.1-mini",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4.1-2025-04-14",
+      "provider": "openai",
+      "providerModelId": "gpt-4.1-2025-04-14",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4.1",
+      "provider": "openai",
+      "providerModelId": "gpt-4.1",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-turbo-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4-turbo-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-turbo-2024-04-09",
+      "provider": "openai",
+      "providerModelId": "gpt-4-turbo-2024-04-09",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-turbo",
+      "provider": "openai",
+      "providerModelId": "gpt-4-turbo",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-1106-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4-1106-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-0613",
+      "provider": "openai",
+      "providerModelId": "gpt-4-0613",
+      "contextWindowTokens": 8192,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-0314",
+      "provider": "openai",
+      "providerModelId": "gpt-4-0314",
+      "contextWindowTokens": 8192,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4-0125-preview",
+      "provider": "openai",
+      "providerModelId": "gpt-4-0125-preview",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-4",
+      "provider": "openai",
+      "providerModelId": "gpt-4",
+      "contextWindowTokens": 8192,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-3.5-turbo-1106",
+      "provider": "openai",
+      "providerModelId": "gpt-3.5-turbo-1106",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-3.5-turbo-0125",
+      "provider": "openai",
+      "providerModelId": "gpt-3.5-turbo-0125",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-3.5-turbo-16k",
+      "provider": "openai",
+      "providerModelId": "gpt-3.5-turbo-16k",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-3.5-turbo",
+      "provider": "openai",
+      "providerModelId": "gpt-3.5-turbo",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:o4-mini-2025-04-16",
+      "provider": "openai",
+      "providerModelId": "ft:o4-mini-2025-04-16",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4o-mini-2024-07-18",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4o-mini-2024-07-18",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4o-2024-11-20",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4o-2024-11-20",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4o-2024-08-06",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4o-2024-08-06",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4.1-nano-2025-04-14",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4.1-nano-2025-04-14",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4.1-mini-2025-04-14",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4.1-mini-2025-04-14",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4.1-2025-04-14",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4.1-2025-04-14",
+      "contextWindowTokens": 1047576,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-4-0613",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-4-0613",
+      "contextWindowTokens": 8192,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-3.5-turbo-1106",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-3.5-turbo-1106",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-3.5-turbo-0613",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-3.5-turbo-0613",
+      "contextWindowTokens": 4096,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-3.5-turbo-0125",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-3.5-turbo-0125",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:ft:gpt-3.5-turbo",
+      "provider": "openai",
+      "providerModelId": "ft:gpt-3.5-turbo",
+      "contextWindowTokens": 16385,
+      "builtIn": false
+    },
+    {
+      "id": "openai:daybreak-red-latest",
+      "provider": "openai",
+      "providerModelId": "daybreak-red-latest",
+      "contextWindowTokens": 400000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:daybreak-blue-latest",
+      "provider": "openai",
+      "providerModelId": "daybreak-blue-latest",
+      "contextWindowTokens": 1050000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:codex-mini-latest",
+      "provider": "openai",
+      "providerModelId": "codex-mini-latest",
+      "contextWindowTokens": 200000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:chatgpt-4o-latest",
+      "provider": "openai",
+      "providerModelId": "chatgpt-4o-latest",
+      "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:chat-latest",
+      "provider": "openai",
+      "providerModelId": "chat-latest",
+      "contextWindowTokens": 400000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-vision-beta",
+      "provider": "xai",
+      "providerModelId": "grok-vision-beta",
+      "contextWindowTokens": 8192,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-code-fast-1-0825",
+      "provider": "xai",
+      "providerModelId": "grok-code-fast-1-0825",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-code-fast-1",
+      "provider": "xai",
+      "providerModelId": "grok-code-fast-1",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-code-fast",
+      "provider": "xai",
+      "providerModelId": "grok-code-fast",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-build-0.1",
+      "provider": "xai",
+      "providerModelId": "grok-build-0.1",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-beta",
+      "provider": "xai",
+      "providerModelId": "grok-beta",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.20-multi-agent-beta-0309",
+      "provider": "xai",
+      "providerModelId": "grok-4.20-multi-agent-beta-0309",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.20-multi-agent-0309",
+      "provider": "xai",
+      "providerModelId": "grok-4.20-multi-agent-0309",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.20-beta-0309-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4.20-beta-0309-reasoning",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.20-beta-0309-non-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4.20-beta-0309-non-reasoning",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.20-0309-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4.20-0309-reasoning",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.20-0309-non-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4.20-0309-non-reasoning",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.6",
+      "provider": "xai",
+      "providerModelId": "grok-4.6",
+      "contextWindowTokens": 500000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.5",
+      "provider": "xai",
+      "providerModelId": "grok-4.5",
+      "contextWindowTokens": 500000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.3-latest",
+      "provider": "xai",
+      "providerModelId": "grok-4.3-latest",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4.3",
+      "provider": "xai",
+      "providerModelId": "grok-4.3",
+      "contextWindowTokens": 1000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-latest",
+      "provider": "xai",
+      "providerModelId": "grok-4-latest",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-fast-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4-fast-reasoning",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-fast-non-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4-fast-non-reasoning",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-0709",
+      "provider": "xai",
+      "providerModelId": "grok-4-0709",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-1-fast-reasoning-latest",
+      "provider": "xai",
+      "providerModelId": "grok-4-1-fast-reasoning-latest",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-1-fast-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4-1-fast-reasoning",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-1-fast-non-reasoning-latest",
+      "provider": "xai",
+      "providerModelId": "grok-4-1-fast-non-reasoning-latest",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-1-fast-non-reasoning",
+      "provider": "xai",
+      "providerModelId": "grok-4-1-fast-non-reasoning",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4-1-fast",
+      "provider": "xai",
+      "providerModelId": "grok-4-1-fast",
+      "contextWindowTokens": 2000000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-4",
+      "provider": "xai",
+      "providerModelId": "grok-4",
+      "contextWindowTokens": 256000,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-mini-latest",
+      "provider": "xai",
+      "providerModelId": "grok-3-mini-latest",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-mini-fast-latest",
+      "provider": "xai",
+      "providerModelId": "grok-3-mini-fast-latest",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-mini-fast-beta",
+      "provider": "xai",
+      "providerModelId": "grok-3-mini-fast-beta",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-mini-fast",
+      "provider": "xai",
+      "providerModelId": "grok-3-mini-fast",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-mini-beta",
+      "provider": "xai",
+      "providerModelId": "grok-3-mini-beta",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-mini",
+      "provider": "xai",
+      "providerModelId": "grok-3-mini",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-latest",
+      "provider": "xai",
+      "providerModelId": "grok-3-latest",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-fast-latest",
+      "provider": "xai",
+      "providerModelId": "grok-3-fast-latest",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-fast-beta",
+      "provider": "xai",
+      "providerModelId": "grok-3-fast-beta",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3-beta",
+      "provider": "xai",
+      "providerModelId": "grok-3-beta",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-3",
+      "provider": "xai",
+      "providerModelId": "grok-3",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-2-vision-latest",
+      "provider": "xai",
+      "providerModelId": "grok-2-vision-latest",
+      "contextWindowTokens": 32768,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-2-vision-1212",
+      "provider": "xai",
+      "providerModelId": "grok-2-vision-1212",
+      "contextWindowTokens": 32768,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-2-vision",
+      "provider": "xai",
+      "providerModelId": "grok-2-vision",
+      "contextWindowTokens": 32768,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-2-latest",
+      "provider": "xai",
+      "providerModelId": "grok-2-latest",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-2-1212",
+      "provider": "xai",
+      "providerModelId": "grok-2-1212",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    },
+    {
+      "id": "xai:grok-2",
+      "provider": "xai",
+      "providerModelId": "grok-2",
+      "contextWindowTokens": 131072,
+      "builtIn": false
+    }
+  ],
+  "mcp": {
+    "docs": {
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "disabled": false,
+      "configLayer": "global"
+    }
+  },
+  "sandbox": {
+    "global": {},
+    "projects": {},
+    "support": {
+      "state": "supported"
+    }
+  },
+  "limits": {
+    "enabled": false,
+    "limits": {},
+    "projects": {},
+    "status": {
+      "state": "off"
+    },
+    "support": {
+      "state": "unsupported",
+      "reason": "Agent resource limits need Linux with cgroup v2."
+    }
+  },
+  "reads": {
+    "backup/getSettings": null,
+    "mcpApps/listViewDomains": [],
+    "coder/getInfo": {
+      "state": "unavailable",
+      "reason": "missing"
+    },
+    "coder/listTemplates": {
+      "ok": false,
+      "error": "The Coder CLI is not installed on this server."
+    },
+    "coder/listWorkspaces": {
+      "ok": false,
+      "error": "The Coder CLI is not installed on this server."
+    },
+    "agentPlugins/listForSettings": {
+      "list": {
+        "success": true,
+        "data": []
+      },
+      "pendingSignOuts": {
+        "kind": "none"
+      }
+    },
+    "agentPlugins/containerLocation": "/home/demo/.xum/plugins",
+    "agentPlugins/checkUpdates": {
+      "success": true,
+      "data": []
+    },
+    "desktop/getPrereqStatus": {
+      "available": false,
+      "reason": "binary_not_found"
+    },
+    "secrets/getInjectedGlobals": [],
+    "server/getApiServerStatus": {
+      "running": true,
+      "baseUrl": "https://demo.xum.invalid",
+      "bindHost": "127.0.0.1",
+      "port": 443,
+      "networkBaseUrls": [],
+      "tailscaleBindHosts": [],
+      "configuredBindHost": null,
+      "configuredPort": null,
+      "configuredServeWebUi": false
+    },
+    "server/getSshHost": null,
+    "serverAuth/listSessions": [],
+    "projects/listBranches": {
+      "branches": [
+        "main",
+        "release"
+      ],
+      "recommendedTrunk": "main",
+      "defaultBranch": "main",
+      "recentBranches": [
+        "main"
+      ]
+    },
+    "projects/runtimeAvailability": {
+      "local": {
+        "available": true
+      },
+      "worktree": {
+        "available": true
+      },
+      "ssh": {
+        "available": true
+      },
+      "docker": {
+        "available": false,
+        "reason": "Docker (or Podman) is not running or not installed"
+      },
+      "devcontainer": {
+        "available": false,
+        "reason": "Dev Container CLI not installed. Run: npm install -g @devcontainers/cli"
+      }
+    },
+    "projects/getDefaultProjectDir": "/home/demo/src",
+    "workspace/getSubagentUsage": {
+      "children": {}
+    },
+    "workspace/history/loadMore": {
+      "messages": [],
+      "nextCursor": null,
+      "hasOlder": false
+    },
+    "providers/discoverModels": {
+      "status": "not-configured"
+    }
+  }
 }

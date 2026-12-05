@@ -13,8 +13,9 @@ struct DemoFixtureTests {
 
     @Test func everyWorkspaceDecodesWithItsProjectAndActivity() {
         let workspaces = fixtures.workspaces.compactMap(Workspace.init(json:))
-        #expect(workspaces.count == 5)
+        #expect(workspaces.count == 6)
         #expect(workspaces.count == fixtures.workspaces.count)
+        #expect(workspaces.filter(\.isArchived).map(\.id) == ["a91c0e55d7"])
         let projectPaths = (fixtures.projects.array ?? []).compactMap { $0[0]?.string }
         #expect(projectPaths.count == 3)
         for w in workspaces {
@@ -22,7 +23,8 @@ struct DemoFixtureTests {
             #expect(projectPaths.contains(w.projectPath))
             #expect(!w.projectName.isEmpty)
             #expect(w.createdAt != nil)
-            #expect(!w.isArchived && !w.isScratch && !w.isSideChat)
+            #expect(!w.isScratch && !w.isSideChat)
+            if w.isArchived { continue }
             let activity = fixtures.activity[w.id].map(WorkspaceActivity.init(json:))
             #expect(activity?.streaming == false)
             #expect(activity?.lastModel == fixtures.config["defaultModel"]?.string)
@@ -85,16 +87,17 @@ struct DemoFixtureTests {
         let newest = moved.activity.values.compactMap { WorkspaceActivity(json: $0).recency }.max()
         #expect(newest.map { later.timeIntervalSince($0) < 3600 } == true)
         let created = moved.workspaces.compactMap { Workspace(json: $0)?.createdAt }
-        #expect(created.count == 5 && created.allSatisfy { $0 > Date() })
+        #expect(created.count == 6 && created.allSatisfy { $0 > Date() })
     }
 
     @Test func everyScriptHasStepsAndKeywordsPickTheirScript() {
         #expect(fixtures.scripts.count == 4)
         #expect(fixtures.scripts.allSatisfy { !$0.steps.isEmpty })
-        #expect(DemoScript.pick(fixtures.scripts, message: "Ask me a QUESTION first", turn: 0)?.id == "question")
-        #expect(DemoScript.pick(fixtures.scripts, message: "needs sandbox approval", turn: 0)?.id == "sandbox")
-        #expect(DemoScript.pick(fixtures.scripts, message: "hello", turn: 0)?.id == "tests")
-        #expect(DemoScript.pick(fixtures.scripts, message: "hello", turn: 1)?.id == "read")
-        #expect(DemoScript.pick(fixtures.scripts, message: "hello", turn: 2)?.id == "tests")
+        #expect(DemoScript.pick(fixtures.scripts, message: "Ask me a QUESTION first", after: nil)?.id == "question")
+        #expect(DemoScript.pick(fixtures.scripts, message: "needs sandbox approval", after: "tests")?.id == "sandbox")
+        // Any other message takes the next script, so four sends show every kind of turn.
+        var played: [String] = []
+        for _ in 0..<5 { played.append(DemoScript.pick(fixtures.scripts, message: "hello", after: played.last)?.id ?? "") }
+        #expect(played == ["tests", "question", "read", "sandbox", "tests"])
     }
 }

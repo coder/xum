@@ -27,35 +27,7 @@
         },
         {
           "type": "text",
-          "text": "This is the demo, so I am a scripted agent and nothing ran on a real machine. On your own server this turn would look the same:\n\n- **Reasoning** shows how the agent approached the request.\n- **Tool calls** show each command or file it touched. Tap one to see its input and output.\n- **The answer** is Markdown, so it can hold lists, tables and code:\n\n```sh\nnpm test --silent\n```\n\n| Suite | Tests | Result |\n| --- | --- | --- |\n| bookings | 12 | Passed |\n| ports | 9 | Passed |\n| rate-limit | 6 | Passed |\n\nSend another message to see a different turn, or try a message with the word *question* or *sandbox*."
-        }
-      ]
-    },
-    {
-      "id": "read",
-      "keywords": [],
-      "steps": [
-        {
-          "type": "reasoning",
-          "text": "Reading the entry point first shows how the pieces fit before anything changes."
-        },
-        {
-          "type": "tool",
-          "toolName": "file_read",
-          "args": {
-            "path": "src/server/index.ts"
-          },
-          "result": {
-            "success": true,
-            "file_size": 214,
-            "modifiedTime": "2026-11-26T11:00:00.000Z",
-            "lines_read": 8,
-            "content": "1\timport { createServer } from \"./server\";\n2\timport { registerPublicRoutes } from \"./routes\";\n3\t\n4\tconst server = createServer();\n5\tregisterPublicRoutes(server.router);\n6\tserver.listen(8080, () => {\n7\t  console.log(\"listening on 8080\");\n8\t});"
-          }
-        },
-        {
-          "type": "text",
-          "text": "Here is how the service starts:\n\n1. `createServer()` builds the HTTP server and its router.\n2. `registerPublicRoutes` adds the `/v1` endpoints.\n3. The server listens on port **8080**.\n\nIn the demo every reply is scripted. With your own server the agent reads and changes your real project."
+          "text": "This is the demo, so I am a scripted agent and nothing ran on a real machine. On your own server this turn would look the same:\n\n- **Reasoning** shows how the agent approached the request.\n- **Tool calls** show each command or file it touched. Tap one to see its input and output.\n- **The answer** is Markdown, so it can hold lists, tables and code:\n\n```sh\nnpm test --silent\n```\n\n| Suite | Tests | Result |\n| --- | --- | --- |\n| bookings | 12 | Passed |\n| ports | 9 | Passed |\n| rate-limit | 6 | Passed |\n\nEach message gets a different turn: the next one asks you a question, and a later one asks you to approve a command. A message with the word *question* or *sandbox* goes straight to those."
         }
       ]
     },
@@ -96,6 +68,34 @@
         {
           "type": "text",
           "text": "Thanks. I will go with that choice.\n\nThis card is how an agent asks before it decides for you. On a real server the turn waits for your answer, on this device or any other."
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "keywords": [],
+      "steps": [
+        {
+          "type": "reasoning",
+          "text": "Reading the entry point first shows how the pieces fit before anything changes."
+        },
+        {
+          "type": "tool",
+          "toolName": "file_read",
+          "args": {
+            "path": "src/server/index.ts"
+          },
+          "result": {
+            "success": true,
+            "file_size": 214,
+            "modifiedTime": "2026-11-26T11:00:00.000Z",
+            "lines_read": 8,
+            "content": "1\timport { createServer } from \"./server\";\n2\timport { registerPublicRoutes } from \"./routes\";\n3\t\n4\tconst server = createServer();\n5\tregisterPublicRoutes(server.router);\n6\tserver.listen(8080, () => {\n7\t  console.log(\"listening on 8080\");\n8\t});"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Here is how the service starts:\n\n1. `createServer()` builds the HTTP server and its router.\n2. `registerPublicRoutes` adds the `/v1` endpoints.\n3. The server listens on port **8080**.\n\nIn the demo every reply is scripted. With your own server the agent reads and changes your real project."
         }
       ]
     },

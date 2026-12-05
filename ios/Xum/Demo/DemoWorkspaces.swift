@@ -1,0 +1,318 @@
+import Foundation
+
+/// A project as `projects.list` names it; its workspaces follow `DemoState.workspaces`.
+nonisolated struct DemoProject: Sendable {
+    var path: String
+    var config: JSONValue
+}
+
+nonisolated extension DemoState {
+    /// `projects.list`: `[path, config]` pairs, each with its workspaces as the config file lists them.
+    func projectList() -> JSONValue {
+        func entries(_ belongs: (JSONValue) -> Bool) -> JSONValue { .array(workspaces.filter(belongs).map(Self.projectEntry)) }
+        func isScratch(_ w: JSONValue) -> Bool { w["kind"]?.string == "scratch" }
+        var list: [JSONValue] = projects.map { project in
+            [.string(project.path), project.config.setting("workspaces", entries { !isScratch($0) && $0["projectPath"]?.string == project.path })]
+        }
+        if workspaces.contains(where: isScratch) {
+            list.append(["_scratch", ["workspaces": entries(isScratch), "projectKind": "system", "trusted": true]])
+        }
+        return .array(list)
+    }
+
+    private static func projectEntry(_ workspace: JSONValue) -> JSONValue {
+        var entry = workspace.object ?? [:]
+        entry["path"] = entry["namedWorkspacePath"] ?? entry["projectPath"]
+        for key in ["projectName", "projectPath", "namedWorkspacePath"] { entry[key] = nil }
+        return .object(entry)
+    }
+
+    private func replies(_ id: String) -> [JSONValue] {
+        (histories[id] ?? []).filter { $0["role"]?.string == "assistant" }
+    }
+
+    /// `workspace.getSessionUsage`: the tokens of the chat's replies, priced at a made-up rate.
+    func usage(_ id: String) -> JSONValue {
+        func component(_ tokens: Double, perMillion: Double) -> JSONValue {
+            ["tokens": .number(tokens), "cost_usd": .number(tokens * perMillion / 1_000_000)]
+        }
+        func display(_ model: String, input: Double, output: Double) -> JSONValue {
+            ["input": component(input, perMillion: 3), "cached": component(0, perMillion: 0), "cacheCreate": component(0, perMillion: 0),
+             "output": component(output, perMillion: 15), "reasoning": component(0, perMillion: 0), "model": .string(model)]
+        }
+        var totals: [String: (input: Double, output: Double)] = [:]
+        var last: JSONValue?
+        for reply in replies(id) {
+            guard let model = reply["metadata"]?["model"]?.string else { continue }
+            let input = reply["metadata"]?["usage"]?["inputTokens"]?.double ?? 0
+            let output = reply["metadata"]?["usage"]?["outputTokens"]?.double ?? 0
+            totals[model, default: (0, 0)].input += input
+            totals[model, default: (0, 0)].output += output
+            last = ["model": .string(model), "usage": display(model, input: input, output: output), "timestamp": reply["metadata"]?["timestamp"] ?? 0]
+        }
+        let byModel = totals.reduce(into: [String: JSONValue]()) { $0[$1.key] = display($1.key, input: $1.value.input, output: $1.value.output) }
+        return JSONValue.object(["byModel": .object(byModel), "version": 1]).setting("lastRequest", orRemoving: last)
+    }
+
+    /// One `workspace.stats.subscribe` snapshot: how long the chat's replies took.
+    func stats(_ id: String) -> JSONValue {
+        struct Timing { var total = 0.0, tool = 0.0, streaming = 0.0, ttft = 0.0, output = 0.0 }
+        func timing(_ reply: JSONValue) -> Timing {
+            let total = reply["metadata"]?["duration"]?.double ?? 0
+            let tools = (reply["parts"]?.array ?? []).reduce(0.0) { $0 + ($1["output"]?["wall_duration_ms"]?.double ?? 0) }
+            let tool = min(tools, total)
+            let ttft = min(600, total - tool)
+            return Timing(total: total, tool: tool, streaming: total - tool - ttft, ttft: ttft, output: reply["metadata"]?["usage"]?["outputTokens"]?.double ?? 0)
+        }
+        let all = replies(id).map(timing)
+        func sum(_ value: (Timing) -> Double) -> JSONValue { .number(all.reduce(0) { $0 + value($1) }) }
+        let session: JSONValue = ["totalDurationMs": sum(\.total), "totalToolExecutionMs": sum(\.tool), "totalStreamingMs": sum(\.streaming),
+                                  "totalTtftMs": sum(\.ttft), "ttftCount": .number(Double(all.count)), "responseCount": .number(Double(all.count)),
+                                  "totalOutputTokens": sum(\.output), "totalReasoningTokens": 0, "byModel": [:]]
+        var lastRequest: JSONValue?
+        if let reply = replies(id).last, let t = all.last {
+            lastRequest = ["messageId": reply["id"] ?? "", "model": reply["metadata"]?["model"] ?? "", "mode": "exec",
+                           "agentId": reply["metadata"]?["agentId"] ?? "exec", "totalDurationMs": .number(t.total), "ttftMs": .number(t.ttft),
+                           "toolExecutionMs": .number(t.tool), "modelTimeMs": .number(t.total - t.tool), "streamingMs": .number(t.streaming),
+                           "outputTokens": .number(t.output), "reasoningTokens": 0, "invalid": false, "anomalies": []]
+        }
+        return JSONValue.object(["workspaceId": .string(id), "generatedAt": .number((Date().timeIntervalSince1970 * 1000).rounded()), "session": session])
+            .setting("lastRequest", orRemoving: lastRequest)
+    }
+}
+
+/// Workspace actions: each changes the session's state and tells the open streams, as the
+/// server does.
+extension DemoServer {
+    nonisolated static let home = "/home/demo"
+    nonisolated private static let workspaceNotFound = Reply.failure("Workspace not found")
+
+    nonisolated private static func nowISO() -> String { ISO8601DateFormatter.xum.string(from: Date()) }
+
+    nonisolated private static func workspaceId() -> String {
+        String((0..<10).map { _ in "0123456789abcdef".randomElement() ?? "0" })
+    }
+
+    /// A branch name as the server makes one up when the request gives none.
+    nonisolated private static func workspaceName() -> String {
+        let words = [["quiet", "amber", "brisk", "calm", "bright", "mellow"], ["harbor", "tide", "lantern", "anchor", "gull", "reef"],
+                     ["drifts", "turns", "glows", "holds", "sings", "rests"]]
+        return words.map { $0.randomElement() ?? "" }.joined(separator: "-")
+    }
+
+    /// The title the server's naming model would give a chat that starts with `message`.
+    nonisolated static func title(from message: String) -> String {
+        // The first sentence, cut at a word once it runs long.
+        let sentence = message.split(whereSeparator: { ".?!\n".contains($0) }).first.map(String.init) ?? ""
+        var title = ""
+        for word in sentence.split(whereSeparator: \.isWhitespace) where title.count + word.count < 48 {
+            title += title.isEmpty ? String(word) : " \(word)"
+        }
+        title = title.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        return title.isEmpty ? "New chat" : title.prefix(1).uppercased() + title.dropFirst()
+    }
+
+    func workspaceReply(_ procedure: String, _ body: JSONValue?) -> Reply? {
+        let id = body?["workspaceId"]?.string
+        let exists = id.flatMap(state.workspace) != nil
+        switch procedure {
+        case "workspace/create": return create(body)
+        case "workspace/createScratch": return createScratch(body)
+        case "workspace/fork": return fork(body)
+        case "workspace/updateTitle":
+            guard let title = body?["title"]?.string, !title.isEmpty else { return .badRequest }
+            return edit(id) { $0.setting("title", .string(title)).setting("pendingAutoTitle", orRemoving: nil) }
+        case "workspace/setPinned":
+            guard let pinned = body?["pinned"]?.bool else { return .badRequest }
+            return edit(id) { $0.setting("pinnedAt", orRemoving: pinned ? .string(Self.nowISO()) : nil) }
+        case "workspace/regenerateTitle": return regenerateTitle(id)
+        case "workspace/preflightArchive": return exists ? .success(["kind": "ready"]) : Self.workspaceNotFound
+        case "workspace/archive": return edit(id, reply: .success(["kind": "archived"])) { $0.setting("archivedAt", .string(Self.nowISO())) }
+        case "workspace/unarchive": return edit(id) { $0.setting("unarchivedAt", .string(Self.nowISO())) }
+        case "workspace/remove": return remove(id)
+        case "workspace/clearQueue": return clearQueue(id)
+        case "workspace/setQueuedMessageDispatchMode": return exists ? .success(false) : Self.workspaceNotFound
+        case "workspace/resetContext": return exists ? .success("noop") : Self.workspaceNotFound
+        case "workspace/truncateHistory": return truncateHistory(id)
+        case "workspace/getPlanContent": return planContent(id)
+        case "workspace/executeBash": return executeBash(id, body)
+        case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
+        case "workspace/getAdditionalSystemContext": return id.map { .ok(state.systemContext[$0] ?? ["content": "", "enabled": true]) } ?? .badRequest
+        case "workspace/setAdditionalSystemContext":
+            guard let id, let content = body?["content"]?.string, let enabled = body?["enabled"]?.bool else { return .badRequest }
+            let saved: JSONValue = ["content": .string(content), "enabled": .bool(enabled)]
+            state.systemContext[id] = saved
+            return .ok(saved)
+        default: return nil
+        }
+    }
+
+    /// Changes one workspace's metadata and tells the list.
+    private func edit(_ id: String?, reply: Reply = .success(), _ change: (JSONValue) -> JSONValue) -> Reply {
+        guard let id, let i = state.workspaces.firstIndex(where: { $0["id"]?.string == id }) else { return Self.workspaceNotFound }
+        state.workspaces[i] = change(state.workspaces[i])
+        publish(.metadata, ["workspaceId": .string(id), "metadata": state.workspaces[i]])
+        return reply
+    }
+
+    /// A chat's first message names it, as the server's naming model does.
+    func autoTitle(_ id: String, _ message: String) {
+        guard let workspace = state.workspace(id), workspace["title"]?.string == nil else { return }
+        _ = edit(id) { $0.setting("title", .string(Self.title(from: message))).setting("pendingAutoTitle", orRemoving: nil) }
+    }
+
+    private func add(_ metadata: [String: JSONValue], history: [JSONValue] = [], reply: [String: JSONValue] = [:]) -> Reply {
+        guard let id = metadata["id"]?.string else { return .badRequest }
+        state.workspaces.append(.object(metadata))
+        state.histories[id] = history
+        publish(.metadata, ["workspaceId": .string(id), "metadata": .object(metadata)])
+        return .ok(.object(["success": true, "metadata": .object(metadata)].merging(reply) { a, _ in a }))
+    }
+
+    private func create(_ body: JSONValue?) -> Reply {
+        guard let path = body?["projectPath"]?.string else { return .badRequest }
+        guard state.projects.first(where: { $0.path == path })?.config["trusted"]?.bool == true else {
+            return .failure("This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page.")
+        }
+        let name = body?["branchName"]?.string ?? Self.workspaceName()
+        let project = path.split(separator: "/").last.map(String.init) ?? path
+        var metadata: [String: JSONValue] = ["id": .string(Self.workspaceId()), "name": .string(name), "projectName": .string(project),
+                                             "projectPath": .string(path), "createdAt": .string(Self.nowISO()),
+                                             "unrelatedWorkspaceConsent": .string(UUID().uuidString.lowercased())]
+        if let title = body?["title"]?.string { metadata["title"] = .string(title) }
+        if body?["nameGeneration"] != nil { metadata["pendingAutoTitle"] = true }
+        // No runtime in the request is the project's default, a worktree under the server's source directory.
+        if let runtime = body?["runtimeConfig"], runtime["type"]?.string != "worktree" {
+            metadata["runtimeConfig"] = runtime
+            metadata["namedWorkspacePath"] = .string(path)
+        } else {
+            let source = "\(Self.home)/.xum/src"
+            metadata["runtimeConfig"] = ["type": "worktree", "srcBaseDir": .string(source)]
+            metadata["namedWorkspacePath"] = .string("\(source)/\(project)/\(name)")
+        }
+        return add(metadata)
+    }
+
+    private func createScratch(_ body: JSONValue?) -> Reply {
+        let id = Self.workspaceId()
+        let path = "\(Self.home)/.xum/scratch/\(id)"
+        var metadata: [String: JSONValue] = ["kind": "scratch", "id": .string(id), "name": .string("scratch-\(id)"), "projectName": "Scratch",
+                                             "projectPath": .string(path), "createdAt": .string(Self.nowISO()), "runtimeConfig": ["type": "local"],
+                                             "unrelatedWorkspaceConsent": .string(UUID().uuidString.lowercased()), "namedWorkspacePath": .string(path)]
+        if let title = body?["title"]?.string, !title.isEmpty { metadata["title"] = .string(title) }
+        return add(metadata)
+    }
+
+    /// `workspace.fork`: a copy of the chat up to `sourceMessageId`, named after its source.
+    private func fork(_ body: JSONValue?) -> Reply {
+        guard let sourceId = body?["sourceWorkspaceId"]?.string else { return .badRequest }
+        guard var metadata = state.workspace(sourceId)?.object, let sourceName = metadata["name"]?.string else { return Self.workspaceNotFound }
+        let family = metadata["forkFamilyBaseName"]?.string ?? sourceName
+        let number = state.workspaces.filter { $0["forkFamilyBaseName"]?.string == family }.count + 1
+        let id = Self.workspaceId()
+        metadata["id"] = .string(id)
+        metadata["name"] = .string(body?["newName"]?.string ?? "\(family)-\(number)")
+        metadata["title"] = .string("\(metadata["title"]?.string ?? sourceName) (\(number))")
+        metadata["forkFamilyBaseName"] = .string(family)
+        metadata["createdAt"] = .string(Self.nowISO())
+        metadata["unrelatedWorkspaceConsent"] = .string(UUID().uuidString.lowercased())
+        metadata["pendingAutoTitle"] = body?["pendingAutoTitle"]?.bool == true ? true : nil
+        for key in ["pinnedAt", "archivedAt", "unarchivedAt"] { metadata[key] = nil }
+        var history = state.histories[sourceId] ?? []
+        if let cut = body?["sourceMessageId"]?.string, let i = history.firstIndex(where: { $0["id"]?.string == cut }) {
+            history = Array(history[...i])
+        }
+        if var draft = state.drafts[sourceId] {
+            draft.pendingSends = []
+            if !draft.isEmpty { _ = state.store(id, draft) }
+        }
+        if let activity = state.activity[sourceId] { state.activity[id] = activity.setting("streaming", false) }
+        return add(metadata, history: history, reply: ["projectPath": metadata["projectPath"] ?? .null])
+    }
+
+    private func regenerateTitle(_ id: String?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        let first = (state.histories[id] ?? []).first { $0["role"]?.string == "user" }
+        guard let text = first?["parts"]?.array?.compactMap({ $0["text"]?.string }).first else {
+            return .failure("No user messages in workspace history")
+        }
+        let title = Self.title(from: text)
+        return edit(id, reply: .success(["title": .string(title)])) { $0.setting("title", .string(title)) }
+    }
+
+    /// `workspace.remove` answers success for a workspace that is already gone.
+    private func remove(_ id: String?) -> Reply {
+        guard let id else { return .badRequest }
+        if let turn = state.turns.removeValue(forKey: id) {
+            turn.task?.cancel()
+            turn.waiting.values.forEach { $0.finish() }
+        }
+        state.workspaces.removeAll { $0["id"]?.string == id }
+        state.histories[id] = nil
+        state.queued[id] = nil
+        state.activity[id] = nil
+        state.pendingSendIds[id] = nil
+        state.lifecycles[id] = nil
+        state.lastScripts[id] = nil
+        state.systemContext[id] = nil
+        if state.drafts[id] != nil { _ = state.store(id, DemoDraft()) }
+        publish(.metadata, ["workspaceId": .string(id), "metadata": .null])
+        return .success()
+    }
+
+    private func clearQueue(_ id: String?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        if state.queued.removeValue(forKey: id) != nil {
+            state.pendingSendIds[id] = nil
+            publish(.chat(id), state.queuedMessageChanged(id))
+        }
+        return .success()
+    }
+
+    /// The app only clears the whole chat (`percentage: 1`).
+    private func truncateHistory(_ id: String?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        guard state.turns[id] == nil else { return .failure("Cannot truncate history while a stream is active") }
+        let sequences = (state.histories[id] ?? []).compactMap { $0["metadata"]?["historySequence"] }
+        state.histories[id] = []
+        publish(.chat(id), ["type": "delete", "historySequences": .array(sequences)])
+        publish(.stats(id), state.stats(id))
+        return .success()
+    }
+
+    private func planContent(_ id: String?) -> Reply {
+        guard let id, let workspace = state.workspace(id) else { return Self.workspaceNotFound }
+        let project = workspace["projectName"]?.string ?? ""
+        return .failure(.string("Plan file not found at \(Self.home)/.xum/plans/\(project)/\(workspace["name"]?.string ?? id).md"))
+    }
+
+    /// The three `git` scripts the app runs (the list's diff badge, the Changes list, one file's
+    /// diff), answered from the fixtures. Nothing is executed, and any other script is refused.
+    private func executeBash(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        let script = body?["script"]?.string ?? ""
+        let changes = state.fixtures.changes[id]
+        let files = changes?["files"]?.array ?? []
+        func ran(_ output: String) -> Reply {
+            .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
+        }
+        func count(_ file: JSONValue, _ key: String) -> Int { file[key]?.int ?? 0 }
+        let tracked = files.filter { $0["untracked"]?.bool != true }
+        let untracked = files.filter { $0["untracked"]?.bool == true }
+        if script.contains("printf 'BASE %s") {
+            let records = ["BASE \(changes?["base"]?.string ?? "")"]
+                + tracked.map { "\(count($0, "added"))\t\(count($0, "removed"))\t\($0["path"]?.string ?? "")" }
+                + ["UNTRACKED"]
+                + untracked.flatMap { ["\(count($0, "added"))", $0["path"]?.string ?? ""] }
+            return ran(records.map { $0 + "\0" }.joined())
+        }
+        if script.contains("git diff --no-index") || script.contains(#"git diff "$b" -- "#) {
+            let file = files.first { script.hasSuffix("'\($0["path"]?.string ?? "")'") || script.contains("'\($0["path"]?.string ?? "")';") }
+            return ran(file?["diff"]?.string ?? "")
+        }
+        if script.contains("git diff --numstat") {
+            return ran("\(files.reduce(0) { $0 + count($1, "added") }) \(tracked.reduce(0) { $0 + count($1, "removed") })")
+        }
+        return .success(["success": false, "error": .string(Self.unavailableMessage), "exitCode": 1, "wall_duration_ms": 0])
+    }
+}

@@ -16,6 +16,8 @@ extension ServerRecord {
 actor DemoServer {
     nonisolated static let host = "demo.xum.invalid"
     nonisolated static let name = "Demo"
+    /// What a request the demo does not serve fails with.
+    nonisolated static let unavailableMessage = "Not available in the demo."
 
     /// The waits between a scripted turn's frames.
     nonisolated struct Pace: Sendable {
@@ -28,7 +30,7 @@ actor DemoServer {
         /// An oRPC error: the status and the body the server's handlers answer with.
         case error(status: Int, code: String, message: String)
 
-        static let unavailable = Reply.error(status: 501, code: "NOT_IMPLEMENTED", message: "Not available in the demo")
+        static let unavailable = Reply.error(status: 501, code: "NOT_IMPLEMENTED", message: DemoServer.unavailableMessage)
         static let badRequest = Reply.error(status: 400, code: "BAD_REQUEST", message: "Input validation failed")
         static func success(_ data: JSONValue? = nil) -> Reply { .ok(data.map { ["success": true, "data": $0] } ?? ["success": true]) }
         static func failure(_ error: JSONValue) -> Reply { .ok(["success": false, "error": error]) }
@@ -37,6 +39,8 @@ actor DemoServer {
     nonisolated enum Channel: Hashable, Sendable {
         case metadata, activity, drafts, config
         case chat(String)
+        case stats(String)
+        case backgroundBashes(String)
     }
 
     /// One open event stream.
@@ -81,6 +85,8 @@ actor DemoServer {
         load()
         let path = request.url?.path() ?? ""
         if request.httpMethod != "POST" {
+            // "Login with Coder" starts with a GET that answers a URL to open: refused here.
+            if path.hasSuffix("/auth/coder/start") { return Self.json(["error": .string(Self.unavailableMessage)], request, status: 501) }
             guard path.hasSuffix("/version") else { return Self.notFound(request) }
             return Self.json(state.fixtures.version, request)
         }
@@ -123,28 +129,36 @@ actor DemoServer {
         case "workspace/activity/subscribe": .activity
         case "drafts/subscribe": .drafts
         case "config/onConfigChanged": .config
-        case "workspace/onChat": body?["workspaceId"]?.string.flatMap { state.workspace($0) == nil ? nil : .chat($0) }
+        case "workspace/onChat": known(body).map(Channel.chat)
+        case "workspace/stats/subscribe": known(body).map(Channel.stats)
+        case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
         default: nil
         }
+    }
+
+    private func known(_ body: JSONValue?) -> String? {
+        body?["workspaceId"]?.string.flatMap { state.workspace($0) == nil ? nil : $0 }
     }
 
     /// What a new subscription starts with, as the server's handlers send it.
     private func opening(_ channel: Channel) -> [JSONValue?] {
         switch channel {
-        case .metadata: [["type": "snapshot", "workspaces": .array(state.workspaces)]]
+        case .metadata: [["type": "snapshot", "workspaces": .array(state.activeWorkspaces)]]
         case .drafts: [["type": "snapshot", "drafts": .array(state.drafts.keys.sorted().map { state.draftSummary($0) })]]
         case .activity, .config: []
         case .chat(let id): chatReplay(id)
+        case .stats(let id): [state.stats(id)]
+        case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
         }
     }
 
     private func reply(_ procedure: String, _ body: JSONValue?) async -> Reply {
         switch procedure {
-        case "projects/list": return .ok(state.fixtures.projects)
-        case "workspace/list": return .ok(.array(body?["archived"]?.bool == true ? [] : state.workspaces))
+        case "projects/list": return .ok(state.projectList())
+        case "workspace/list": return .ok(.array(body?["archived"]?.bool == true ? state.archivedWorkspaces : state.activeWorkspaces))
         case "workspace/activity/list": return .ok(.object(state.activity))
-        case "config/getConfig": return .ok(state.fixtures.config)
-        case "providers/getConfig": return .ok(state.fixtures.providers)
+        case "config/getConfig": return .ok(state.config)
+        case "providers/getConfig": return .ok(state.providers)
         case "agents/list": return .ok(state.fixtures.agents)
         case "agentSkills/list": return .ok(state.fixtures.skills)
         case "workspace/plugins/slashCommands/list": return .ok(state.fixtures.pluginSlashCommands)
@@ -164,7 +178,7 @@ actor DemoServer {
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
-        default: return .unavailable
+        default: return workspaceReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
 
@@ -363,19 +377,53 @@ nonisolated struct DemoState: Sendable {
     var turns: [String: DemoTurn] = [:]
     /// Sends that arrived while a turn ran; they start the next one.
     var queued: [String: [DemoSend]] = [:]
-    /// Turns started per workspace, which picks the next script.
-    var turnCounts: [String: Int] = [:]
+    /// The script each workspace's last turn played, which picks the next one.
+    var lastScripts: [String: String] = [:]
     /// The last `stream-lifecycle` of each workspace, which a replay starts with.
     var lifecycles: [String: JSONValue] = [:]
+    // What the settings pages read and write.
+    var config: JSONValue
+    var providers: JSONValue
+    var projects: [DemoProject]
+    var mcp: [String: JSONValue]
+    /// By project path; "" holds the global ones.
+    var secrets: [String: [JSONValue]] = [:]
+    var sandbox: JSONValue
+    var limits: JSONValue
+    var memory: [String: DemoMemoryFile] = [:]
+    var reads: [String: JSONValue]
+    /// `workspace.getAdditionalSystemContext`, by workspace.
+    var systemContext: [String: JSONValue] = [:]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures
         workspaces = fixtures.workspaces
         activity = fixtures.activity
         histories = fixtures.chats
+        config = fixtures.config
+        providers = fixtures.providers
+        projects = (fixtures.projects.array ?? []).compactMap { pair in
+            pair[0]?.string.map { DemoProject(path: $0, config: (pair[1] ?? [:]).setting("workspaces", orRemoving: nil)) }
+        }
+        mcp = fixtures.mcp
+        sandbox = fixtures.sandbox
+        limits = fixtures.limits
+        reads = fixtures.reads
     }
 
     func workspace(_ id: String) -> JSONValue? { workspaces.first { $0["id"]?.string == id } }
+
+    /// Archived unless unarchived later (src/common/utils/archive.ts).
+    static func isArchived(_ workspace: JSONValue) -> Bool {
+        func ms(_ key: String) -> Double? {
+            workspace[key]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }?.timeIntervalSince1970
+        }
+        guard let archived = ms("archivedAt") else { return false }
+        return ms("unarchivedAt").map { archived > $0 } ?? true
+    }
+
+    var activeWorkspaces: [JSONValue] { workspaces.filter { !Self.isArchived($0) } }
+    var archivedWorkspaces: [JSONValue] { workspaces.filter(Self.isArchived) }
 
     static func scope(_ id: String) -> JSONValue { ["kind": "workspace", "workspaceId": .string(id)] }
 

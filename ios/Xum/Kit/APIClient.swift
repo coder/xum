@@ -12,7 +12,9 @@ enum APIError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unauthorized: "Sign-in required"
-        case .http(let code, let body): "Server error \(code): \(body.prefix(120))"
+        // An oRPC error says what went wrong in `message`; any other body is shown as it came.
+        case .http(let code, let body):
+            JSONValue.parse(Data(body.utf8))?["message"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Server error \(code): \(body.prefix(120))"
         case .transport(let m): m
         case .decoding: "Unexpected response"
         case .rejected(let m): m

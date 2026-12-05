@@ -116,7 +116,7 @@ extension DemoServer {
     private func startTurn(_ id: String, _ sends: [DemoSend]) -> Task<Void, Never> {
         let now = Self.now()
         let options = sends.last?.options ?? [:]
-        let model = options["model"]?.string ?? state.fixtures.config["defaultModel"]?.string ?? ""
+        let model = options["model"]?.string ?? state.config["defaultModel"]?.string ?? ""
         let agentId = options["agentId"]?.string ?? "exec"
         let thinking = options["thinkingLevel"]?.string
         let text = sends.map(\.message).joined(separator: "\n")
@@ -134,6 +134,7 @@ extension DemoServer {
         state.histories[id, default: []].append(row)
         for sendId in sendIds { state.pendingSendIds[id]?.remove(sendId) }
         publish(.chat(id), row.setting("type", "message"))
+        autoTitle(id, text)
 
         let messageId = "assistant-\(Int(now))-\(Self.tag())"
         state.turns[id] = DemoTurn(messageId: messageId, model: model, agentId: agentId, thinkingLevel: thinking,
@@ -141,8 +142,8 @@ extension DemoServer {
         setActivity(id, streaming: true)
         saveSettings(id)
         lifecycle(id, "preparing")
-        let script = DemoScript.pick(state.fixtures.scripts, message: text, turn: state.turnCounts[id, default: 0])
-        state.turnCounts[id, default: 0] += 1
+        let script = DemoScript.pick(state.fixtures.scripts, message: text, after: state.lastScripts[id])
+        state.lastScripts[id] = script?.id
         let task = Task { await run(id, messageId, script) }
         state.turns[id]?.task = task
         return task
@@ -264,6 +265,7 @@ extension DemoServer {
         state.turns[id] = nil
         lifecycle(id, "idle")
         setActivity(id, streaming: false)
+        publish(.stats(id), state.stats(id))
         guard let queued = state.queued.removeValue(forKey: id), !queued.isEmpty else { return }
         publish(.chat(id), state.queuedMessageChanged(id))
         _ = startTurn(id, queued)
