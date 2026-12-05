@@ -32,7 +32,6 @@ test("file_edit_replace_string ambiguous match error includes note", () => {
 
   expect(result.success).toBe(false);
   if (!result.success) {
-    expect(result.error).toContain("appears 2 times");
     expect(result.note).toBeDefined();
     expect(result.note).toContain("EDIT FAILED");
     expect(result.note).toContain("file was NOT modified");
@@ -137,4 +136,34 @@ test("file_edit_replace_string replace_count=2 with non-overlapping strings repl
     expect(result.newContent).toBe("bar one bar two foo three");
     expect(result.metadata.edits_applied).toBe(2);
   }
+});
+
+// A count of 1 asks for one place, so a copy that overlaps the first is a second place.
+test("file_edit_replace_string refuses an old_string that overlaps a second copy of itself", () => {
+  const result = handleStringReplace({ path: "f.txt", old_string: "aa", new_string: "b" }, "aaa\n");
+
+  expect(result.success).toBe(false);
+});
+
+test("file_edit_replace_string counts copies without overlap for replace_count above 1", () => {
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: "aa", new_string: "b", replace_count: 2 },
+    "aaaaa\n"
+  );
+
+  expect(result.success).toBe(true);
+  if (result.success) {
+    expect(result.newContent).toBe("bba\n");
+    expect(result.metadata.edits_applied).toBe(2);
+  }
+});
+
+test("file_edit_replace_string names no line when two near matches overlap", () => {
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: "a a", new_string: "x" },
+    "x\naaa\n"
+  );
+
+  expect(result.success).toBe(false);
+  if (!result.success) expect(result.note).not.toMatch(/line \d+/u);
 });

@@ -10,11 +10,12 @@ import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools"
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { generateDiff, resolvePathWithinCwd, validatePlanModeAccess } from "./fileCommon";
 import { executeFileEditOperation } from "./file_edit_operation";
-import { whitespaceMismatchHint } from "./file_edit_replace_shared";
+import { anyBreakPattern, whitespaceMismatchHint } from "./file_edit_replace_shared";
 import { convertNewlines, detectFileEol } from "./eol";
 import { fileExists } from "@/node/utils/runtime/fileExists";
 import { writeFileString } from "@/node/utils/runtime/helpers";
 import { RuntimeError } from "@/node/runtime/Runtime";
+import type { Runtime } from "@/node/runtime/Runtime";
 import { getErrorMessage } from "@/common/utils/errors";
 
 const READ_AND_RETRY_NOTE = `${EDIT_FAILED_NOTE_PREFIX} ${NOTE_READ_FILE_RETRY}`;
@@ -32,11 +33,6 @@ interface InsertOperationFailure {
 }
 
 type InsertContentOptions = Pick<FileEditInsertToolArgs, "insert_before" | "insert_after">;
-
-interface GuardResolutionSuccess {
-  success: true;
-  index: number;
-}
 
 function guardFailure(error: string, hint?: string): InsertOperationFailure {
   return {
@@ -77,8 +73,15 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
         const exists = await fileExists(config.runtime, resolvedPath, abortSignal);
 
         if (!exists) {
+          let created: InsertOperationSuccess | InsertOperationFailure;
           try {
-            await writeFileString(config.runtime, resolvedPath, content, abortSignal);
+            created = await createMissingFile(
+              config.runtime,
+              { path, resolvedPath },
+              content,
+              { insert_before, insert_after },
+              abortSignal
+            );
           } catch (err) {
             if (err instanceof RuntimeError) {
               return {
@@ -88,13 +91,16 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
             }
             throw err;
           }
+          if (!created.success) {
+            return created;
+          }
 
           // Record file state for post-compaction attachment tracking
           if (config.recordFileState) {
             try {
               const newStat = await config.runtime.stat(resolvedPath, abortSignal);
               await config.recordFileState(resolvedPath, {
-                content,
+                content: created.newContent,
                 timestamp: newStat.modifiedTime.getTime(),
               });
             } catch {
@@ -102,7 +108,7 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
             }
           }
 
-          const diff = generateDiff(resolvedPath, "", content);
+          const diff = generateDiff(resolvedPath, "", created.newContent);
           return {
             success: true,
             diff: FILE_EDIT_DIFF_OMITTED_MESSAGE,
@@ -143,140 +149,74 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
   });
 };
 
+/**
+ * An insert into a missing file, which reads as empty: without an anchor it creates the file
+ * holding exactly the content, and an anchor finds nothing, so the insert is refused and the
+ * path stays missing instead of being created as if the anchor were not there.
+ */
+async function createMissingFile(
+  runtime: Runtime,
+  file: { path: string; resolvedPath: string },
+  content: string,
+  anchors: InsertContentOptions,
+  abortSignal?: AbortSignal
+): Promise<InsertOperationSuccess | InsertOperationFailure> {
+  const created = insertContent("", content, anchors);
+  if (!created.success) {
+    return {
+      success: false,
+      error: `File not found: ${file.path}. An anchor needs an existing file; omit insert_before and insert_after to create it with the content.`,
+    };
+  }
+  await writeFileString(runtime, file.resolvedPath, created.newContent, abortSignal);
+  return created;
+}
+
+/**
+ * The file with `contentToInsert` right before or after the one place its anchor is. Like
+ * old_string, the anchor's line breaks match any break of the file (#1580), and a copy that
+ * overlaps the first (`aa` twice in `aaa`) is a second place, so the anchor is not unique.
+ */
 function insertContent(
   originalContent: string,
   contentToInsert: string,
-  options: InsertContentOptions
+  { insert_before, insert_after }: InsertContentOptions
 ): InsertOperationSuccess | InsertOperationFailure {
-  const { insert_before, insert_after } = options;
-
-  if (insert_before != null && insert_after != null) {
-    return guardFailure("Provide only one of insert_before or insert_after (not both).");
-  }
-
-  if (insert_before == null && insert_after == null) {
-    // Empty existing files have no anchors to match against, so allow guardless
-    // inserts that simply populate the file (mirrors the create-on-missing path).
+  // The schema refuses both anchors at once, so at most one is set.
+  const after = insert_after != null;
+  const anchor = after ? insert_after : insert_before;
+  if (anchor == null) {
+    // Empty files have no anchors to match against, so a guardless insert fills them (as it
+    // creates a missing file).
     if (originalContent.length === 0) {
-      return {
-        success: true,
-        newContent: contentToInsert,
-        metadata: {},
-      };
+      return { success: true, newContent: contentToInsert, metadata: {} };
     }
     return guardFailure(
       "Provide either insert_before or insert_after guard when editing existing files."
     );
   }
+  const label = after ? "insert_after" : "insert_before";
 
-  const fileEol = detectFileEol(originalContent);
-  const normalizedContentToInsert = convertNewlines(contentToInsert, fileEol);
-
-  return insertWithGuards(originalContent, normalizedContentToInsert, {
-    insert_before,
-    insert_after,
-  });
-}
-
-function insertWithGuards(
-  originalContent: string,
-  contentToInsert: string,
-  anchors: InsertContentOptions
-): InsertOperationSuccess | InsertOperationFailure {
-  const anchorResult = resolveGuardAnchor(originalContent, anchors);
-  if (!anchorResult.success) {
-    return anchorResult;
-  }
-
-  const newContent =
-    originalContent.slice(0, anchorResult.index) +
-    contentToInsert +
-    originalContent.slice(anchorResult.index);
-
-  return {
-    success: true,
-    newContent,
-    metadata: {},
-  };
-}
-
-function findUniqueSubstringIndex(
-  haystack: string,
-  needle: string,
-  label: "insert_before" | "insert_after"
-): GuardResolutionSuccess | InsertOperationFailure {
-  const firstIndex = haystack.indexOf(needle);
-  if (firstIndex === -1) {
+  const pattern = anyBreakPattern(anchor);
+  const first = pattern.exec(originalContent);
+  if (first === null) {
     return guardFailure(
       `Guard mismatch: unable to find ${label} substring in the current file.`,
-      whitespaceMismatchHint(haystack, needle)
+      whitespaceMismatchHint(originalContent, anchor)
     );
   }
-
-  const secondIndex = haystack.indexOf(needle, firstIndex + needle.length);
-  if (secondIndex !== -1) {
+  pattern.lastIndex = first.index + 1;
+  if (pattern.exec(originalContent) !== null) {
     return guardFailure(
       `Guard mismatch: ${label} substring matched multiple times. Include more surrounding context (e.g., full signature, adjacent lines) to make it unique.`
     );
   }
 
-  return { success: true, index: firstIndex };
-}
-
-function resolveGuardAnchor(
-  originalContent: string,
-  { insert_before, insert_after }: InsertContentOptions
-): GuardResolutionSuccess | InsertOperationFailure {
-  const fileEol = detectFileEol(originalContent);
-
-  // insert_after: content goes after this anchor, so insertion point is at end of anchor
-  if (insert_after != null) {
-    const exactResult = findUniqueSubstringIndex(originalContent, insert_after, "insert_after");
-    if (exactResult.success) {
-      return { success: true, index: exactResult.index + insert_after.length };
-    }
-
-    const normalized = convertNewlines(insert_after, fileEol);
-    if (normalized !== insert_after) {
-      const normalizedResult = findUniqueSubstringIndex(
-        originalContent,
-        normalized,
-        "insert_after"
-      );
-      if (!normalizedResult.success) {
-        return normalizedResult;
-      }
-      return {
-        success: true,
-        index: normalizedResult.index + normalized.length,
-      };
-    }
-
-    return exactResult;
-  }
-
-  // insert_before: content goes before this anchor, so insertion point is at start of anchor
-  if (insert_before != null) {
-    const exactResult = findUniqueSubstringIndex(originalContent, insert_before, "insert_before");
-    if (exactResult.success) {
-      return { success: true, index: exactResult.index };
-    }
-
-    const normalized = convertNewlines(insert_before, fileEol);
-    if (normalized !== insert_before) {
-      const normalizedResult = findUniqueSubstringIndex(
-        originalContent,
-        normalized,
-        "insert_before"
-      );
-      if (!normalizedResult.success) {
-        return normalizedResult;
-      }
-      return { success: true, index: normalizedResult.index };
-    }
-
-    return exactResult;
-  }
-
-  return guardFailure("Unable to determine insertion point from guards.");
+  const at = after ? first.index + first[0].length : first.index;
+  const insertion = convertNewlines(contentToInsert, detectFileEol(originalContent));
+  return {
+    success: true,
+    newContent: originalContent.slice(0, at) + insertion + originalContent.slice(at),
+    metadata: {},
+  };
 }

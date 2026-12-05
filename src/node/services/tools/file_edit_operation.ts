@@ -13,9 +13,10 @@ import {
 import { fileToolSandboxContext } from "@/node/services/agentSandbox/fileToolSandbox";
 import { RuntimeError } from "@/node/runtime/Runtime";
 import type { Runtime } from "@/node/runtime/Runtime";
-import { readFileString, writeFileString } from "@/node/utils/runtime/helpers";
+import { readFileBytes, writeFileString } from "@/node/utils/runtime/helpers";
 import { getErrorMessage } from "@/common/utils/errors";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { decodeEditableText } from "./editableText";
 
 type FileEditOperationResult<TMetadata> =
   | {
@@ -181,10 +182,12 @@ export async function executeFileEditOperation<TMetadata>({
         };
       }
 
-      // Read file content using runtime helper
-      let originalContent: string;
+      // Read the bytes and decode them here, not in a lenient reader: the edit writes back
+      // every byte it read, so only text that decodes exactly may be edited (every runtime's
+      // readFile streams the stored bytes, so SSH and Docker files decode the same way).
+      let bytes: Uint8Array;
       try {
-        originalContent = await readFileString(config.runtime, resolvedPath, abortSignal);
+        bytes = await readFileBytes(config.runtime, resolvedPath, abortSignal);
       } catch (err) {
         if (err instanceof RuntimeError) {
           return {
@@ -194,6 +197,11 @@ export async function executeFileEditOperation<TMetadata>({
         }
         throw err;
       }
+      const decoded = decodeEditableText(bytes);
+      if (!decoded.success) {
+        return { success: false, error: decoded.error };
+      }
+      const originalContent = decoded.text;
 
       const operationResult = await operation(originalContent);
       if (!operationResult.success) {
