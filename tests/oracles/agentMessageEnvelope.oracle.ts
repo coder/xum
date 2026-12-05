@@ -2919,7 +2919,7 @@ oracleProperty({
     if (
       !text.startsWith(`${OPEN}\n`) ||
       !text.endsWith(`\n${CLOSE}`) ||
-      text.indexOf(CLOSE) !== text.length - CLOSE.length
+      text.slice(0, -CLOSE.length).includes(CLOSE)
     ) {
       return violation(
         "format",
