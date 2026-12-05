@@ -129,6 +129,9 @@ final class AppModel {
         return loadedConfig
     }
     private var hiddenModels: [String] { serverConfig.map(ModelSettings.hiddenModels) ?? [] }
+    private var appearancePreferences: JSONValue? { serverConfig?["userPreferences"]?["appearance"] }
+    var bashSummaryMode: BashSummaryMode { BashSummaryMode(preference: appearancePreferences?["bashCollapsedSummaryMode"]?.string) }
+    var transcriptDensity: TranscriptDensity { TranscriptDensity(preference: appearancePreferences?["transcriptDensity"]?.string) }
     /// The web sidebar's list preferences from the current server's config.
     var listPreferences: ListPreferences { ListPreferences(config: serverConfig) }
 
