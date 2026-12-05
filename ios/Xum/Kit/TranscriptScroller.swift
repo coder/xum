@@ -54,18 +54,22 @@ final class TranscriptScroller {
     /// The anchor row's height when last seen, so a change in it can be told apart from a
     /// change elsewhere.
     private var anchorHeight: (id: String, height: CGFloat)?
-    /// While a turn runs, rows near the end shrink and grow back within a few frames: a
+    /// While a turn runs, its streaming row shrinks and grows back within a few frames: a
     /// finished command's live output closes, then the next command's opens. Pinning the end
     /// through that moved everything above down and back up, so the chat flashed on every
-    /// tool call. A shrink while following leaves this much space under the last row instead,
-    /// and growth uses it up before anything moves.
+    /// tool call. A streaming row's shrink while following leaves this much space under the
+    /// last row instead, and growth uses it up before anything moves.
     private(set) var endSlack: CGFloat = 0
     /// The content height the end was last pinned at, so a change can be measured.
     private var pinnedHeight: CGFloat?
-    /// Set while a row streams. Clearing it gives the space back; the inset change lays out
-    /// again, and that pass pins the real end.
-    var holdsEnd = false {
-        didSet { if !holdsEnd, oldValue { dropSlack() } }
+    /// Streaming rows' heights at the last pin. A row is measured from its second pin on: its
+    /// first frame may still be the estimate, and correcting that is no shrink.
+    private var pinnedLiveHeights: [String: CGFloat] = [:]
+    private var pinnedLiveRows: Set<String> = []
+    /// The rows streaming now. One that stops (the turn ended) gives the space back; the inset
+    /// change lays out again, and that pass pins the real end.
+    var liveRows: Set<String> = [] {
+        didSet { if !oldValue.isSubset(of: liveRows) { dropSlack() } }
     }
 
     /// The end within this distance counts as reaching it.
@@ -106,7 +110,7 @@ final class TranscriptScroller {
         for _ in 0..<8 {
             let before = viewport.geometry
             // Rows measuring themselves for the first time are not a shrink to absorb.
-            pinnedHeight = nil
+            forgetPin()
             layoutDidChange()
             viewport.layoutNow()
             let after = viewport.geometry
@@ -145,7 +149,7 @@ final class TranscriptScroller {
             ?? items.first(where: { $0.frame.maxY > top }) else { return }
         mode = .reading(anchorID: item.id, distanceFromTop: item.frame.minY - top)
         anchorHeight = (item.id, item.frame.height)
-        pinnedHeight = nil
+        forgetPin()
     }
 
     private func pin() {
@@ -161,27 +165,35 @@ final class TranscriptScroller {
         guard let viewport else { return }
         let geometry = viewport.geometry
         let height = geometry.contentHeight
-        defer { pinnedHeight = height }
+        let liveFrames = liveRows.compactMap { id in viewport.frame(ofItem: id).map { (id, $0.height) } }
+        defer {
+            pinnedHeight = height
+            pinnedLiveHeights = Dictionary(uniqueKeysWithValues: liveFrames.filter { pinnedLiveRows.contains($0.0) })
+            pinnedLiveRows = Set(liveFrames.map(\.0))
+        }
         guard let pinned = pinnedHeight, abs(height - pinned) > 0.25 else { return }
         var slack = max(0, endSlack - max(0, height - pinned))
-        if holdsEnd, height < pinned {
+        let liveShrink = liveFrames.reduce(CGFloat(0)) { sum, row in
+            sum + max(0, (pinnedLiveHeights[row.0] ?? row.1) - row.1)
+        }
+        let shrink = min(max(0, pinned - height), liveShrink)
+        if shrink > 0 {
             // A collapse taller than half the screen moves the end: a gap that size reads as
             // the chat having ended.
-            let limit = (geometry.visibleHeight + endSlack) / 2
-            slack = min(endSlack + pinned - height, limit)
+            slack = min(endSlack + shrink, (geometry.visibleHeight + endSlack) / 2)
         }
         setSlack(slack)
     }
 
-    /// Rows were added or removed. A new row's estimated height is corrected over the next
-    /// layout passes, so neither can be told from a shrink: the end goes back to the last row.
-    func rowsDidChange() {
-        dropSlack()
-    }
-
     private func dropSlack() {
         setSlack(0)
+        forgetPin()
+    }
+
+    private func forgetPin() {
         pinnedHeight = nil
+        pinnedLiveHeights = [:]
+        pinnedLiveRows = []
     }
 
     private func setSlack(_ slack: CGFloat) {

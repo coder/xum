@@ -197,9 +197,8 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
         rows = byID
-        scroller.holdsEnd = newRows.contains(where: \.isLive)
+        scroller.liveRows = Set(byID.values.filter(\.isLive).map(\.id))
         guard ids != itemIDs || !changed.isEmpty else { return }
-        if ids != itemIDs { scroller.rowsDidChange() }
         var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
         snapshot.appendSections([0])
         snapshot.appendItems(ids)
