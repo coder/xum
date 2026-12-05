@@ -392,7 +392,6 @@ describe("redactSecretLike", () => {
     it.each([
       ["a marker after a key", "password=[redacted]"],
       ["a marker after a key, escaped once", JSON.stringify("API_KEY: [redacted]")],
-      ["a cookie header's marker", "Cookie: [redacted]"],
     ])("accepts %s, which holds no value", (_label, text) => {
       expect(containsSecretLike(text)).toBe(false);
       expect(addsSecretLike("", text)).toBe(false);
@@ -1237,8 +1236,9 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(expected)).toBe(expected);
     });
 
-    // What this rule writes, read back (the model's own notes quote what it read), stays as it is,
-    // and both guards accept it: the marker that the regex pass reads and puts back is no credential.
+    // What this rule writes, read back (the model's own notes quote what it read), stays as it is.
+    // The guards refuse a note that adds it, as main's do: the regex pass reads the marker as the
+    // header's value, and every rule that let it through left a way to glue a value onto it.
     it.each([
       ["a header", "Cookie: [redacted]\nHost: example.com"],
       ["a quoted value", '{"cookie": "[redacted]", "a": 1}'],
@@ -1248,10 +1248,10 @@ describe("redactSecretLike", () => {
       // At the end of the text or a line, a quoted key's marker value ends where it closes.
       ["a quoted key's value at the end of the text", '"cookie": "[redacted]"'],
       ["a quoted key's value at the end of a line", '"cookie": "[redacted]"\nHost: h'],
-    ])("leaves %s that is already redacted as it is", (_label, text) => {
+    ])("leaves %s that is already redacted as it is, and the guards refuse it", (_label, text) => {
       expect(redactSecretLike(text)).toBe(text);
-      expect(containsSecretLike(text)).toBe(false);
-      expect(addsSecretLike("", text)).toBe(false);
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
       expect(addsSecretLike(text, text)).toBe(false);
     });
 
@@ -1548,33 +1548,22 @@ describe("redactSecretLike", () => {
       expect(addsSecretLike("", text)).toBe(true);
     });
 
-    // The shell glues a word behind a quote onto the header: `"Cookie: [redacted]",sid=SEKRIT` is
-    // one argument, though the cookie reader ends the header's value at a quote that `,` follows.
-    it.each([
-      ["behind a comma", 'curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com'],
-      ["in single quotes", "curl -H 'Cookie: [redacted]',sid=SEKRIT"],
-      ["behind a bracket", 'curl -H "Set-Cookie: [redacted]"]SEKRIT'],
-      [
-        "escaped once",
-        JSON.stringify('curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com'),
-      ],
-    ])(
-      "refuses a word glued %s to the quote that closes a cookie header's marker",
-      (_label, text) => {
-        expect(containsSecretLike(text)).toBe(true);
-        expect(addsSecretLike("", text)).toBe(true);
-        expect(addsSecretLike(text, text)).toBe(false);
-      }
-    );
-
+    // The guards refuse a cookie header's marker whatever follows it, as main's do: the shell glues
+    // a word or a quoted segment behind its closing quote onto the header (`"Cookie: [redacted]",sid=`
+    // is one argument), and each rule that told such glue apart left a way through.
     it.each([
       ["a blank", 'curl -H "Cookie: [redacted]" https://example.com'],
       ["a comma and a blank", 'Send "Cookie: [redacted]", then rotate it.'],
       ["Markdown code", 'Run `curl -H "Cookie: [redacted]"` in CI.'],
-      ["a JSON list of headers", '["Cookie: [redacted]","Accept: */*"]'],
-    ])("accepts a cookie header's quoted marker that %s follows", (_label, text) => {
-      expect(containsSecretLike(text)).toBe(false);
-      expect(addsSecretLike("", text)).toBe(false);
+      ["a word behind a comma", 'curl -H "Cookie: [redacted]",sid=SEKRIT https://example.com'],
+      ["a word in single quotes", "curl -H 'Cookie: [redacted]',sid=SEKRIT"],
+      ["a quoted segment", 'curl -H "Cookie: [redacted]","sid=SEKRIT" https://example.com'],
+      ["a word, escaped once", JSON.stringify('curl -H "Cookie: [redacted]",sid=SEKRIT')],
+    ])("refuses a cookie header's quoted marker that %s follows", (_label, text) => {
+      expect(redactSecretLike(text)).toBe(text);
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+      expect(addsSecretLike(text, text)).toBe(false);
     });
 
     it("refuses a tail behind the marker of an auth scheme", () => {
@@ -2483,11 +2472,11 @@ describe("containsSecretLike", () => {
   });
 
   // The passes still write `[redacted]]` after the head of a marker, and only the output drops that
-  // `]`, so the verdict is main's. A marker that the cookie rule puts back stays unflagged.
-  it("flags a marker that the signed-URL pattern reads", () => {
+  // `]`, so the verdict is main's. So is a marker that the cookie rule reads and puts back.
+  it("flags a marker that the signed-URL or the cookie pattern reads", () => {
     expect(containsSecretLike("?sig=[redacted]")).toBe(true);
     expect(containsSecretLike("?sig=[redacted]]")).toBe(true);
-    expect(containsSecretLike("Cookie: [redacted]")).toBe(false);
+    expect(containsSecretLike("Cookie: [redacted]")).toBe(true);
   });
 });
 
@@ -2496,16 +2485,15 @@ describe("addsSecretLike", () => {
 
   // The guard refuses at least what main's refuses: the regex passes report each value they take out
   // as main's do, and a value the cookie reader takes out of the previous text excuses none of
-  // theirs. Expected values are main's, except where the reader adds a refusal, and where a cookie's
-  // value is the marker: the guards accept a note that quotes it.
+  // theirs. Expected values are main's, except where the reader adds a refusal.
   it.each([
     ["", "Cookie:", true],
     ["", "cookie:", true],
     ["'`", "cookie:", true],
     ["", "Cookie: \nnext", true],
-    ["", "Cookie: [redacted]", false],
+    ["", "Cookie: [redacted]", true],
     ["notes\n", '{"cookie": ""}', true],
-    ["Cookie: a\n", "Cookie: [redacted]\n", false],
+    ["Cookie: a\n", "Cookie: [redacted]\n", true],
     ["Cookie:\n", "Cookie:", false],
     ["Cookie: [redacted]\n", "Cookie: [redacted]", false],
     ['{"cookie": "[redacted]"}', '{"cookie": "[redacted]"}', false],

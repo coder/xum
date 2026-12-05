@@ -885,8 +885,7 @@ export function redactSecretLike(text: string): string {
 // could make a text that main redacts stably unstable, and the readers' text is as main writes it.
 //
 // A tail starts at a marker (in any case) right after a value start of the key pattern or of the
-// signed-URL pattern (the same bounded prefix, read by the same patterns without the marker), or
-// right after the quote that closes a cookie header's marker (COOKIE_TAIL_START). It goes
+// signed-URL pattern (the same bounded prefix, read by the same patterns without the marker). It goes
 // on through more markers, and through a `]` when no end of a value follows it, and stops at the
 // first character that ends the value, or at the end of the text. It counts only when a letter or a
 // digit of any script (`\p{L}`, `\p{N}`) stands outside its markers: what a note that quotes a
@@ -898,20 +897,9 @@ const MARKER_ANYWHERE = /\[redacted\]/i;
 const MARKER_AT = /\[redacted\]/iy;
 const KEY_TAIL_START = new RegExp(`(?:${KEY_VALUE_PREFIX})(?:${AUTH_SCHEME})?\\[redacted\\]`, "gi");
 const SIGNED_URL_TAIL_START = new RegExp(`${SIGNED_URL_VALUE_START}\\[redacted\\]`, "gi");
-// A cookie header's marker that a quote closes: the shell glues a word behind the quote onto the
-// header (`curl -H "Cookie: [redacted]",sid=<value>` is one argument). The cookie reader ends the
-// header's value at a quote that `,`, `:`, `]` or `}` follows (a JSON list or object of headers),
-// so what goes on behind the quote is a tail, and it ends where a shell word does: at a blank, a
-// quote, a backslash (an escape in JSON text), a shell operator, or a backtick (closing Markdown
-// code, `` `curl -H "Cookie: [redacted]"` ``).
-const COOKIE_TAIL_START = new RegExp(
-  String.raw`(?:(?<![\w-])|(?<=\\[nr]))(?:Set-)?Cookie[ \t]{0,${GAP_MAX}}:[ \t]{0,${GAP_MAX}}\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["']`,
-  "gi"
-);
 const TAIL_STARTS: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [KEY_TAIL_START, new RegExp(`[${UNQUOTED_VALUE_END}]`)],
   [SIGNED_URL_TAIL_START, new RegExp(`[${SIGNED_URL_VALUE_END}]`)],
-  [COOKIE_TAIL_START, /[\s"'\\;&|<>()`]/],
 ];
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
@@ -992,12 +980,12 @@ function holdsNewTail(held: string[], now: string[]): boolean {
   return false;
 }
 
-// The cookie regex reads the marker of `Cookie: [redacted]` as its value, takes it out and writes it
-// back. That takes out no credential, so the guard counts none, as `containsSecretLike` does. The
-// signed-URL pattern's `[redacted` still counts, as on main: a copy of a redacted signed URL is
-// refused, which guards what its pattern leaves readable behind `&`, `;` and escapes.
-const MARKER_VALUE = /^\[redacted\]$/i;
-const isMarkerValue = (removed: string): boolean => MARKER_VALUE.test(removed);
+// A marker that a pattern reads as a value counts, as on main: the cookie pattern takes the marker
+// of `Cookie: [redacted]` out and writes it back, and the signed-URL pattern reads `[redacted` of
+// `?sig=[redacted]`. So a note that adds a cookie header's marker, or a copy of a redacted signed
+// URL, is refused. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04, Option A on PR
+// 8228: each rule that accepted a cookie header's marker left a way to glue a value onto it (a word
+// or a second quoted segment behind its closing quote, which the shell joins onto the header).
 
 /**
  * True when `updated` holds a credential shape `previous` did not: the values redaction takes out
@@ -1018,7 +1006,6 @@ export function addsSecretLike(previous: string, updated: string): boolean {
   const previousPasses = runRedactionPasses(
     previous,
     (removed, source) => {
-      if (isMarkerValue(removed)) return;
       // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
       held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
     },
@@ -1028,7 +1015,6 @@ export function addsSecretLike(previous: string, updated: string): boolean {
   const updatedPasses = runRedactionPasses(
     updated,
     (removed, source) => {
-      if (isMarkerValue(removed)) return;
       // mutation-equivalent: a count of 0 and a missing one both read as 0
       const left = held[source].get(removed) ?? 0;
       if (left === 0) added = true;
@@ -1091,19 +1077,20 @@ function prefixWithinCap(text: string, cap: number, whole: string): string {
 }
 
 /**
- * True when `text` holds a credential shape: redacting it would change it, main's key or `Bearer`
- * read takes a value out of it (see `MAIN_READS`), or its output holds a tail behind a marker (see
- * `markerTails`).
+ * True when `text` holds a credential shape: the passes or main's key or `Bearer` read take a value
+ * out of it (see `MAIN_READS`; a marker that a pattern reads as a value counts, as in
+ * `addsSecretLike`), or its output holds a tail behind a marker (see `markerTails`).
  */
 export function containsSecretLike(text: string): boolean {
-  let mainReads = false;
-  const { text: passed } = runRedactionPasses(
+  let removes = false;
+  runRedactionPasses(
     text,
-    (_removed, source) => {
-      mainReads ||= source === "main";
+    () => {
+      removes = true;
     },
     true
   );
-  // A text that the passes leave as it is has no added `]` to take out, so it is its own output.
-  return mainReads || passed !== text || markerTails(text).length > 0;
+  // Every change the passes make takes a value out, so a text they take nothing out of comes back
+  // as it is, with no added `]`: it is its own output.
+  return removes || markerTails(text).length > 0;
 }

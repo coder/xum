@@ -43,11 +43,11 @@
  * the file did or the first such line, and false when neither file holds such a line and no
  * credential is more often ("guards agree"), so a file stays editable where an edit adds none: a
  * pair whose key is renamed and whose value stays as written is the same credential. A
- * note that quotes the marker where a value stood (`password=[redacted]`, `Cookie: [redacted]`)
+ * note that quotes the marker where a value stood (`password=[redacted]`, `API_KEY: [redacted]`)
  * comes back as it is and holds no credential (a quoted marker or `Bearer [redacted]` after a key
- * comes back too, and the guards refuse it as main's do), while a tail behind a marker
- * (`password=[redacted]SEKRIT`, `"Cookie: [redacted]",sid=SEKRIT`) is one ("a quoted marker is
- * no credential"). These four hold for
+ * and a cookie header's marker come back too, and the guards refuse them as main's do), while a
+ * tail behind a marker (`password=[redacted]SEKRIT`) is one ("a quoted marker is no
+ * credential"). These four hold for
  * notes JSON-escaped once or twice too. For every text and cap, `redactWithinCap` returns a prefix
  * of `redactSecretLike(text)`, all of it when the text fits, at least what the text and its first
  * cap characters redact alike, never a character that only the text past the cap holds, and never
@@ -1419,9 +1419,12 @@ const MARKED: readonly {
   quoted: boolean;
   tail: boolean;
   // Main's guard refuses the line, so the guards do (MAIN_GUARD_DECISION), and redaction still
-  // returns it as it is: a signed URL's marker, and a marker that main's key or Bearer read takes
-  // as a value (a quoted marker after a key, `Bearer [redacted]` after a key).
+  // returns it as it is: a signed URL's marker, and a marker that main's key or Bearer read takes as
+  // a value (a quoted marker after a key, `Bearer [redacted]` after a key).
   refused?: true;
+  // A cookie header's marker, which the cookie pattern takes out as the header's value and writes
+  // back: the guards count it as main's do, as one copy of the marker, the same in every header.
+  cookie?: true;
   symbolTail?: true;
 }[] = [
   { render: (a) => `password=${REDACTED_MARK}${a}`, punctuation: true, quoted: true, tail: true },
@@ -1446,18 +1449,26 @@ const MARKED: readonly {
     tail: true,
     refused: true,
   },
-  { render: (a) => `Cookie: ${REDACTED_MARK}${a}`, punctuation: false, quoted: true, tail: true },
+  {
+    render: (a) => `Cookie: ${REDACTED_MARK}${a}`,
+    punctuation: false,
+    quoted: true,
+    tail: true,
+    cookie: true,
+  },
   {
     render: (a) => `Set-Cookie: ${REDACTED_MARK}${a}`,
     punctuation: false,
     quoted: true,
     tail: true,
+    cookie: true,
   },
   {
     render: (a) => `curl -H "Cookie: ${REDACTED_MARK}${a}" https://example.com`,
     punctuation: false,
     quoted: true,
     tail: true,
+    cookie: true,
   },
   {
     render: (a) => `credential: "${REDACTED_MARK}"${a}`,
@@ -1481,22 +1492,13 @@ const MARKED: readonly {
     punctuation: true,
     quoted: true,
     tail: false,
+    cookie: true,
   },
   {
     render: (a) => `postgres://${REDACTED_MARK}@db.internal/app${a}`,
     punctuation: true,
     quoted: true,
     tail: false,
-  },
-  // A word glued to the quote that closes a cookie header's marker goes on the header's value, as
-  // the shell joins it (`"Cookie: [redacted]",sid=hunter2` is one argument). Behind a `,` the
-  // frame has closed (a JSON list of headers); other glue (`"[redacted]".x`) the reader already
-  // reads as more value, to the end of the line.
-  {
-    render: (a) => `curl -H "Cookie: ${REDACTED_MARK}",${a} https://example.com`,
-    punctuation: false,
-    quoted: true,
-    tail: true,
   },
 ];
 // Punctuation behind a marker, which a note that quotes it may write; `]` too (`[redacted]]`).
@@ -1518,14 +1520,14 @@ const EDGE_CHARS = ["0", "9", "a", "z", "A", "Z", "\u00e9", "\u0663", "\u79d8"];
 const TAILED = MARKED.flatMap((form, index) => (form.tail ? [index] : []));
 const QUOTED = MARKED.flatMap((form, index) => (form.quoted ? [index] : []));
 // The quoted markers that both guards accept.
-const ACCEPTED = QUOTED.filter((form) => MARKED[form].refused !== true);
+// The forms both guards accept: neither main refuses them nor are they a cookie header's marker.
+const isAccepted = (form: number): boolean =>
+  MARKED[form].refused !== true && MARKED[form].cookie !== true;
+const ACCEPTED = QUOTED.filter(isAccepted);
 const SIGNED_URL_MARKER = MARKED.findIndex((form) => form.render("").includes("&sig="));
 const SYMBOL_TAILED = MARKED.findIndex((form) => form.symbolTail === true);
-const COOKIE_MARKER = MARKED.findIndex((form) => form.render("").startsWith("Cookie:"));
-const GLUED_COOKIE_MARKER = MARKED.findIndex((form) =>
-  form.render("").includes(`Cookie: ${REDACTED_MARK}",`)
-);
-const ACCEPTED_TAILED = TAILED.filter((form) => MARKED[form].refused !== true);
+const COOKIE_FORMS = MARKED.flatMap((form, index) => (form.cookie === true ? [index] : []));
+const ACCEPTED_TAILED = TAILED.filter(isAccepted);
 const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
   { weight: 1, arbitrary: ordinaryLine },
   {
@@ -1553,19 +1555,26 @@ const markerLine: fc.Arbitrary<MarkerLine> = fc.oneof(
 interface MarkerPlanLine {
   text: string;
   tail: string | null;
-  // An ordinary line that main's guard refuses (MAIN_REFUSES).
+  // An ordinary line that main's guard refuses (MAIN_REFUSES), or a form's line that it refuses.
   refused: boolean;
+  // A cookie header that starts with the marker, alone or before a tail: it holds one copy of it.
+  cookieMarker: boolean;
 }
 
 function planMarkerLine(line: MarkerLine, index: number): MarkerPlanLine {
   if (line.kind === "ordinary") {
     const { text, tag } = ORDINARY[line.form];
-    return { text, tail: null, refused: MAIN_REFUSES.has(tag) };
+    return { text, tail: null, refused: MAIN_REFUSES.has(tag), cookieMarker: false };
   }
   const form = MARKED[line.form];
   if (line.kind === "marked") {
     const after = form.punctuation ? MARKER_PUNCTUATION[line.punctuation] : "";
-    return { text: form.render(after), tail: null, refused: form.refused === true };
+    return {
+      text: form.render(after),
+      tail: null,
+      refused: form.refused === true,
+      cookieMarker: form.cookie === true,
+    };
   }
   // The index's tag makes each tail its own, as secretFor does for a secret. A tail of symbols
   // starts right at the closing quote.
@@ -1576,7 +1585,12 @@ function planMarkerLine(line: MarkerLine, index: number): MarkerPlanLine {
         ? TAIL_LEADS[line.lead] + EDGE_CHARS[line.edge]
         : TAIL_LEADS[line.lead] + line.body + secretFor(0, "", index);
   // A signed URL's tail holds its marker too, which the guards count.
-  return { text: form.render(tail), tail, refused: form.refused === true };
+  return {
+    text: form.render(tail),
+    tail,
+    refused: form.refused === true,
+    cookieMarker: form.cookie === true,
+  };
 }
 
 type MarkerOp = { op: "keep"; at: number } | { op: "add"; line: MarkerLine };
@@ -1629,7 +1643,7 @@ function resolveMarkers(history: MarkerHistory): MarkerPlan {
     keysWhereTheyStay(
       lines,
       history.layers,
-      (line) => ({ ...line, text: ORDINARY[0].text, refused: false }),
+      (line) => ({ ...line, text: ORDINARY[0].text, refused: false, cookieMarker: false }),
       true
     );
   const [before, after] = [fit(previous), fit(updated)];
@@ -1641,6 +1655,9 @@ function resolveMarkers(history: MarkerHistory): MarkerPlan {
     updatedText: file(after),
   };
 }
+
+const cookieMarkers = (lines: readonly MarkerPlanLine[]): number =>
+  lines.filter((line) => line.cookieMarker).length;
 
 function tailCounts(lines: readonly MarkerPlanLine[]): Map<string, number> {
   const counts = new Map<string, number>();
@@ -1658,8 +1675,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every note of ordinary lines and lines that quote the marker where a credential\'s value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `"password": "[redacted]"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a line that main\'s guard refuses, which the guards refuse as main\'s do: a signed URL\'s marker, a quoted marker after a key (`credential: "[redacted]"`, `"password": "[redacted]"`), `Bearer [redacted]` after a key, or an ordinary line of MAIN_REFUSES (see guards agree). A tail (a letter or a digit between a key\'s, a signed URL\'s or a cookie header\'s marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker\'s closing quote, any text glued to it but sentence punctuation: `"[redacted]"@%^+`; behind the quote that closes a cookie header\'s marker, a word the shell glues to it: `"Cookie: [redacted]",sid=SEKRIT`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.',
-    authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker, \`Cookie: [redacted]\` included; narrowed the same day (Option B, second round on PR 8228) to the markers that main's key and Bearer reads leave alone.${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
+      'For every note of ordinary lines and lines that quote the marker where a credential\'s value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `"password": "[redacted]"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a line that main\'s guard refuses, which the guards refuse as main\'s do: a signed URL\'s marker, a quoted marker after a key (`credential: "[redacted]"`, `"password": "[redacted]"`), `Bearer [redacted]` after a key, or an ordinary line of MAIN_REFUSES (see guards agree). A cookie header\'s marker (`Cookie: [redacted]`, `{"cookie": "[redacted]"}`), alone or with a tail behind it, is one copy of the marker, the same in every header, as main\'s guard counts it: containsSecretLike is true for a note that holds one, and addsSecretLike is true when updated holds more of them than previous. A tail (a letter or a digit between a key\'s, a signed URL\'s or a cookie header\'s marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker\'s closing quote, any text glued to it but sentence punctuation: `"[redacted]"@%^+`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.',
+    authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker; narrowed the same day on PR 8228 to the markers that main's key and Bearer reads leave alone (Option B, second round), and to markers outside a cookie header, whose marker the guards refuse as main's do (Option A, third round).${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
     limits:
       "No claim on what redactSecretLike writes for a tail (the text as main writes it, #8143). A signed URL's marker alone (`?sig=[redacted]`) is refused as on main: the signed-URL pattern's read of the marker counts, which refuses a copy whose signature goes on past what the pattern reads (`&#43;`, `\\/`, `;`), and the guard refuses at least what main's regex passes refuse. A tail behind a URL's userinfo marker or a bare `Bearer [redacted]` is not read. No edit inside a line.",
   },
@@ -1675,6 +1692,7 @@ oracleProperty({
       "tail added",
       "tail copied",
       "tails kept",
+      "cookie markers counted",
       "escaped markers",
     ],
     constructed: [
@@ -1783,27 +1801,6 @@ oracleProperty({
         }),
       },
       {
-        name: "a tail glued behind a cookie header's closing quote copied",
-        enters: ["tail copied"],
-        build: (generated: MarkerHistory): MarkerHistory => ({
-          previous: [
-            {
-              kind: "tail",
-              form: GLUED_COOKIE_MARKER,
-              lead: 0,
-              body: "SKRT",
-              style: "letters",
-              edge: 0,
-            },
-          ],
-          edit: [
-            { op: "keep", at: 0 },
-            { op: "keep", at: 0 },
-          ],
-          layers: generated.layers,
-        }),
-      },
-      {
         name: "a tail after a Bearer marker added, then copied",
         enters: ["tail added", "tail copied"],
         build: (generated: MarkerHistory): MarkerHistory => ({
@@ -1844,7 +1841,7 @@ oracleProperty({
             style: "edge",
             edge: 0,
           });
-          const [key, cookie] = [edgeOf(0), edgeOf(COOKIE_MARKER)];
+          const [key, otherKey] = [edgeOf(0), edgeOf(1)];
           const previous: MarkerLine[] = [
             ...ACCEPTED_TAILED.map(
               (form): MarkerLine => ({
@@ -1858,8 +1855,8 @@ oracleProperty({
             ),
             key,
             key,
-            cookie,
-            cookie,
+            otherKey,
+            otherKey,
           ];
           return {
             previous,
@@ -1868,6 +1865,67 @@ oracleProperty({
           };
         },
       },
+      // Every cookie header's marker, moved with another header's in place of one: the count stays,
+      // so the edit adds none; then the same with one more copy, which adds one.
+      ...[false, true].map((copied) => ({
+        name: copied ? "a cookie header's marker copied" : "cookie headers' markers moved",
+        enters: ["cookie markers counted"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const previous: MarkerLine[] = COOKIE_FORMS.map((form) => ({
+            kind: "marked",
+            form,
+            punctuation: 1,
+          }));
+          const moved: MarkerOp[] = previous.map((_, at) => ({
+            op: "keep",
+            at: (at + 1) % previous.length,
+          }));
+          return {
+            previous,
+            edit: copied ? [...moved, { op: "keep", at: 0 }] : moved,
+            layers: generated.layers,
+          };
+        },
+      })),
+      // Every cookie header's marker, then copies of one header's in their place: the count stays,
+      // so the edit adds none, whichever header the copies are of.
+      ...COOKIE_FORMS.map((form) => ({
+        name: `copies of one cookie header's marker in place of the others: ${form}`,
+        enters: ["cookie markers counted"],
+        build: (generated: MarkerHistory): MarkerHistory => ({
+          previous: COOKIE_FORMS.map((other) => ({
+            kind: "marked" as const,
+            form: other,
+            punctuation: 0,
+          })),
+          edit: COOKIE_FORMS.map(() => ({
+            op: "add" as const,
+            line: { kind: "marked" as const, form, punctuation: 0 },
+          })),
+          layers: generated.layers,
+        }),
+      })),
+      // A cookie header's tail swapped for another behind the same header: the markers stay, and
+      // the new tail is a new value.
+      ...COOKIE_FORMS.filter((form) => MARKED[form].tail).map((form) => ({
+        name: `a cookie header's tail swapped: ${form}`,
+        enters: ["tail added", "cookie markers counted"],
+        build: (generated: MarkerHistory): MarkerHistory => {
+          const tail = (body: string): MarkerLine => ({
+            kind: "tail",
+            form,
+            lead: 0,
+            body,
+            style: "letters",
+            edge: 0,
+          });
+          return {
+            previous: [tail("BCDF")],
+            edit: [{ op: "add", line: tail("GHJK") }],
+            layers: generated.layers,
+          };
+        },
+      })),
       {
         name: "quoted markers in a note escaped twice",
         enters: ["escaped markers"],
@@ -1900,6 +1958,8 @@ oracleProperty({
     if (after.size > 0 && [...after].every(([tail, count]) => count <= (before.get(tail) ?? 0)))
       states.push("tails kept");
     if (plan.layers > 0 && before.size === 0) states.push("escaped markers");
+    if (cookieMarkers(plan.previous) > 0 && cookieMarkers(plan.updated) > 0)
+      states.push("cookie markers counted");
     return states;
   },
   // The model: the previous note when it holds no tail (it must come back as it is), and the
@@ -1909,11 +1969,17 @@ oracleProperty({
     const after = tailCounts(plan.updated);
     const refused = (lines: readonly MarkerPlanLine[]) => lines.some((line) => line.refused);
     const [previousRefused, updatedRefused] = [refused(plan.previous), refused(plan.updated)];
-    const added = [...after].some(([tail, count]) => count > (before.get(tail) ?? 0));
+    const [previousCookies, updatedCookies] = [
+      cookieMarkers(plan.previous),
+      cookieMarkers(plan.updated),
+    ];
+    const added =
+      [...after].some(([tail, count]) => count > (before.get(tail) ?? 0)) ||
+      updatedCookies > previousCookies;
     return {
       unchanged: before.size === 0 ? plan.previousText : null,
-      previousHolds: before.size > 0 || previousRefused,
-      updatedHolds: after.size > 0 || updatedRefused,
+      previousHolds: before.size > 0 || previousRefused || previousCookies > 0,
+      updatedHolds: after.size > 0 || updatedRefused || updatedCookies > 0,
       adds: addsOwed(added, previousRefused, updatedRefused),
     };
   },
@@ -1971,6 +2037,17 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "containsSecretLike(previous)"
             ? { ...observation, value: { returned: true } }
+            : observation
+        ),
+    },
+    {
+      name: "a copied cookie header's marker is let through",
+      law: "a quoted marker is no credential",
+      history: { constructed: "a cookie header's marker copied" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike"
+            ? { ...observation, value: { returned: false } }
             : observation
         ),
     },
