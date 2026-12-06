@@ -298,16 +298,16 @@ const DOCUMENTED_ERROR_TYPE_STATUS: Readonly<Record<string, number>> = {
 /**
  * A mid-stream error event as a provider failure, classified by its type and status before its
  * words (Decision by Thomas Kosiewski, 2026-12-06): a rate_limit_error whose message counts
- * "input tokens per minute" is a rate limit, not a full context window. Null when the event has
- * neither, so only its message can tell.
+ * "input tokens per minute" is a rate limit, not a full context window. Undefined when the event
+ * has neither, so only its message can tell.
  */
-function streamEventFailure(error: StreamProviderError): ProviderFailure | null {
+function streamEventFailure(error: StreamProviderError): ProviderFailure | undefined {
   const type = wrappedAnthropicErrorType(error) ?? error.type;
   const statusCode =
     type !== undefined && Object.hasOwn(DOCUMENTED_ERROR_TYPE_STATUS, type)
       ? DOCUMENTED_ERROR_TYPE_STATUS[type]
       : error.statusCode;
-  if (statusCode === undefined) return null;
+  if (statusCode === undefined) return undefined;
   return { statusCode, message: error.message, data: { error: { type, code: error.code } } };
 }
 
@@ -435,10 +435,10 @@ export interface FailureRetryClass {
 
 /**
  * The retry class of a failure that carries a documented signal: an HTTP error response, a stream
- * error event with a type or a status, or either after the AI SDK's own retries. Null for every
- * other failure, which only its words can classify (categorizeError).
+ * error event with a type or a status, or either after the AI SDK's own retries. Undefined for
+ * every other failure, which only its words can classify (categorizeError).
  */
-export function classifyDocumentedFailure(error: unknown): FailureRetryClass | null {
+export function classifyDocumentedFailure(error: unknown): FailureRetryClass | undefined {
   if (RetryError.isInstance(error)) {
     // The SDK retried a retryable status and gave up. A generic rejection says that it did
     // (retry_failed); any other class, a never-retried one above all, stays as it is.
@@ -449,8 +449,8 @@ export function classifyDocumentedFailure(error: unknown): FailureRetryClass | n
     ? error
     : StreamProviderError.isInstance(error)
       ? streamEventFailure(error)
-      : null;
-  if (failure == null) return null;
+      : undefined;
+  if (failure === undefined) return undefined;
   const errorType = categorizeProviderFailure(failure);
   // The AI SDK honors Retry-After only for its own short in-request retries; once they are
   // exhausted, Xum's auto-retry must not come back sooner than the provider asked.
