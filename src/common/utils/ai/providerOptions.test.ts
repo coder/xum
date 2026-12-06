@@ -2080,9 +2080,7 @@ describe("buildProviderOptions - OpenAI", () => {
       expect(result).toEqual({
         openrouter: {
           reasoning: {
-            enabled: true,
             effort: "medium",
-            exclude: false,
           },
         },
       });
@@ -3657,7 +3655,7 @@ describe("buildProviderOptions - DeepSeek", () => {
 
 describe("buildProviderOptions - OpenRouter", () => {
   test("sends the explicit max effort for OpenRouter-routed Kimi K3", () => {
-    // `enabled: true` alone falls back to OpenRouter's default (medium) effort,
+    // Without an effort OpenRouter falls back to its default (medium) effort,
     // which K3 does not support, so the effort must be sent explicitly.
     const result = buildProviderOptions(
       "moonshotai:kimi-k3",
@@ -3673,9 +3671,7 @@ describe("buildProviderOptions - OpenRouter", () => {
     expect(result).toEqual({
       openrouter: {
         reasoning: {
-          enabled: true,
           effort: "max",
-          exclude: false,
         },
       },
     });
@@ -3685,9 +3681,7 @@ describe("buildProviderOptions - OpenRouter", () => {
     expect(buildProviderOptions("openrouter:z-ai/glm-4.6", "medium")).toEqual({
       openrouter: {
         reasoning: {
-          enabled: true,
           effort: "medium",
-          exclude: false,
         },
       },
     });
@@ -3802,7 +3796,7 @@ describe("buildProviderOptions - OpenRouter", () => {
           "openrouter"
         )
       ).toEqual({
-        openrouter: { reasoning: { enabled: true, effort: level, exclude: false } },
+        openrouter: { reasoning: { effort: level } },
       });
     }
   });
@@ -3822,7 +3816,7 @@ describe("buildProviderOptions - OpenRouter", () => {
       );
 
     expect(openRouterOptions("anthropic:claude-haiku-5-5", "low")).toEqual({
-      openrouter: { reasoning: { enabled: true, effort: "low", exclude: false } },
+      openrouter: { reasoning: { effort: "low" } },
     });
   });
 });

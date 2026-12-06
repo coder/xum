@@ -227,7 +227,6 @@ interface OpenRouterReasoningOptions {
   service_tier?: OpenAIResponsesProviderOptions["serviceTier"];
   reasoning?: {
     enabled?: boolean;
-    exclude?: boolean;
     effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
   };
 }
@@ -880,21 +879,19 @@ function openaiReasoningOptions(
 
 /**
  * OpenRouter's unified `reasoning` field for one level, or undefined to omit it.
- * @see https://openrouter.ai/docs/use-cases/reasoning-tokens
+ * The effort alone is enough: OpenRouter infers `enabled` from it, and returns the
+ * reasoning tokens (which the UI shows) unless `exclude` asks it not to.
+ * @see https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
  */
 function openRouterReasoning(
   capabilityModel: string,
   thinking: ThinkingLevel
 ): OpenRouterReasoningOptions["reasoning"] {
   // Kimi K3 always reasons and supports only the max reasoning effort. Send it
-  // explicitly: `enabled: true` alone falls back to OpenRouter's default (medium)
-  // effort, which the model does not support.
+  // explicitly: without an effort OpenRouter falls back to its default (medium),
+  // which the model does not support.
   const effort = isKimiK3Model(capabilityModel) ? "max" : OPENROUTER_REASONING_EFFORT[thinking];
-  if (effort) {
-    // Don't exclude reasoning content - we want to display it in the UI
-    return { enabled: true, effort, exclude: false };
-  }
-  return openRouterOffReasoning(capabilityModel);
+  return effort ? { effort } : openRouterOffReasoning(capabilityModel);
 }
 
 /**
