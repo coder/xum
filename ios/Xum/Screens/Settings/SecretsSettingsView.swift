@@ -80,7 +80,7 @@ struct SecretsSettingsView: View {
                     .disabled(!dirty || saving || loading)
                     Spacer()
                     Button(saving ? "Saving..." : "Save") { Task { await save() } }
-                        .buttonStyle(.borderedProminent)
+                        .primaryActionStyle(controlSize: .regular)
                         .disabled(!dirty || saving || loading)
                 }
                 .buttonStyle(.bordered)
