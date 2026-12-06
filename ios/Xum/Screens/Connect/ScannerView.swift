@@ -33,7 +33,7 @@ final class ConnectScanModel {
         name = input.suggestedName
         error = nil
         Task {
-            let check = await ServerProbe.inspect(input, allowPlainHTTP: false, transport: APIClient.liveTransport)
+            let check = await ServerProbe.inspect(input, allowPlainHTTP: false, transport: APIClient.probeTransport)
             guard scanned?.raw == raw else { return }
             switch check {
             case .found: scanned?.check = check
