@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 /// on regular width.
 struct Composer: View {
     @Binding var text: String
+    /// The caret, for the inline `$skill` menu.
+    var selection: Binding<TextSelection?>?
     @Binding var agent: String
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
@@ -111,7 +113,7 @@ struct Composer: View {
     }
 
     private var field: some View {
-        TextField(placeholder, text: $text, axis: .vertical)
+        textField
             .textStyle(.body)
             .foregroundStyle(XumColor.contentPrimary)
             .lineLimit(1...max(1, maxLines))
@@ -119,6 +121,14 @@ struct Composer: View {
             .focused($focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
             .modifier(PasteImages(enabled: onPick != nil, attach: attach))
+    }
+
+    @ViewBuilder private var textField: some View {
+        if let selection {
+            TextField(placeholder, text: $text, selection: selection, axis: .vertical)
+        } else {
+            TextField(placeholder, text: $text, axis: .vertical)
+        }
     }
 
     private static func load(_ items: [PhotosPickerItem]) async -> [PickedFile] {
