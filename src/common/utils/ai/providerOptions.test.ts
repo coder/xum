@@ -451,6 +451,31 @@ describe("buildProviderOptions - Anthropic", () => {
       }
     });
 
+    test("sends the same off for a Bedrock id as for the plain id of one model", () => {
+      // A bedrock-typed Coder instance lists Bedrock's own ids. Xum once read
+      // `claude-sonnet-5-5-v1:0` as another model and built `disabled`, which the Anthropic
+      // SDK rewrote to between_tools on a route that does not take it.
+      const config = coderInstance("bedrock", "bedrock");
+      for (const model of ["claude-sonnet-5-5", "claude-opus-5-5"]) {
+        const plain = optionsFor(`coder:bedrock/${model}`, "off", config, "coder");
+        for (const bedrockId of [`anthropic.${model}-v1:0`, `us.anthropic.${model}-v1`]) {
+          expect({
+            bedrockId,
+            options: optionsFor(`coder:bedrock/${bedrockId}`, "off", config, "coder"),
+          }).toEqual({ bedrockId, options: plain });
+        }
+      }
+      // Sonnet 5.5 off on this route runs as low adaptive; Opus 5.5 off omits `thinking`.
+      expect(optionsFor("coder:bedrock/claude-sonnet-5-5", "off", config, "coder")).toEqual(
+        optionsFor("coder:bedrock/claude-sonnet-5-5", "low", config, "coder")
+      );
+      expect(
+        anthropicProviderOptions(
+          optionsFor("coder:bedrock/claude-opus-5-5", "off", config, "coder")
+        ).thinking
+      ).toBeUndefined();
+    });
+
     test("pins the effort for headless callers that pass the history", () => {
       const earlierHigh = [
         createMuxMessage("u", "user", "question"),

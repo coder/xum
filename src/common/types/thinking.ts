@@ -480,6 +480,15 @@ export function isKimiK3Model(modelString: string): boolean {
 }
 
 /**
+ * The end of an exact Claude model id: an optional snapshot date, then an optional Bedrock
+ * version (`anthropic.claude-sonnet-5-5-v1:0`), and nothing more, so one model resolves the
+ * same way in every id form while `claude-sonnet-5-5-foo` stays a different model.
+ */
+const CLAUDE_ID_END = String.raw`(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?:-v\d+(?::\d+)?)?(?![\w-])`;
+const OPUS_OR_SONNET_5_5 = new RegExp(`claude-(?:opus|sonnet)-5-5${CLAUDE_ID_END}`);
+const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
+
+/**
  * Whether the given Anthropic model rejects `thinking: { type: "disabled" }`.
  *
  * Mythos-class models (Fable/Mythos) cannot turn thinking off: the API errors with
@@ -503,10 +512,7 @@ export function isKimiK3Model(modelString: string): boolean {
  */
 export function anthropicRejectsDisabledThinking(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return (
-    /claude-(?:fable|mythos)-/.test(withoutPrefix) ||
-    /claude-(?:opus|sonnet)-5-5(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(withoutPrefix)
-  );
+  return /claude-(?:fable|mythos)-/.test(withoutPrefix) || OPUS_OR_SONNET_5_5.test(withoutPrefix);
 }
 
 /**
@@ -533,8 +539,7 @@ export function anthropicThinksUnlessDisabled(modelString: string): boolean {
  * https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5#turn-off-up-front-thinking
  */
 export function anthropicSupportsBetweenToolsThinking(modelString: string): boolean {
-  const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return /claude-sonnet-5-5(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(withoutPrefix);
+  return SONNET_5_5.test(stripModelProviderPrefixes(modelString));
 }
 
 /**
