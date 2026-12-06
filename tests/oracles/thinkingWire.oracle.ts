@@ -45,15 +45,18 @@
  * `includeThoughts` on Gemini, `display: "summarized"` on Claude 5 and later, `reasoning.summary`
  * on Responses, never OpenRouter's `exclude` ("thinking is shown"). Where a docs row names the
  * default a model's effort or Gemini level runs at, a listed level other than off and that
- * default sets the field, so it does not run at the default ("the level is sent"). Building and
- * sending at any level, listed or not, never throws, and the same inputs give the same thinking
- * fields ("no throw, same request").
+ * default sets the field, so it does not run at the default ("the level is sent"). Every request
+ * sends `between_tools` only where the route takes it, the Claude API through the built-in
+ * provider or an anthropic-typed Coder instance, whatever form the model id takes ("between_tools
+ * by route"). Building and sending at any level, listed or not, never throws, and the same inputs
+ * give the same thinking fields ("no throw, same request").
  *
  * The model is that docs table and a route table, both in `thinkingWireModel.ts`, written from the
  * providers' pages with no Xum code. The histories are every place a user sends from: each route,
  * each model id (known, retired, named by a thinking rule, or a snapshot form of one) and each raw
- * string a user picks there (Google's `models/<id>` form too), after each kind of earlier turn
- * the request depends on. The universe is small enough to enumerate, so no law samples it.
+ * string a user picks there (Google's `models/<id>` form and Bedrock ids on Coder too), after
+ * each kind of earlier turn the request depends on. The universe is small enough to enumerate,
+ * so no law samples it.
  * Mapped histories put a custom name on the built-in provider, Chat Completions, a Coder instance
  * and a custom provider. The driver sends every level through the factory and
  * `buildProviderOptions` into the real SDK against a fake fetch, once per process, and records
@@ -953,6 +956,111 @@ oracleProperty({
           if (observation.checkpoint !== "send high" || !("settings" in sent)) return observation;
           const { output_config: _effort, ...settings } = sent.settings;
           return { ...observation, value: { ...sent, settings } };
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// between_tools by route
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Whether the plan's route takes `between_tools`: it reaches the Claude API verbatim, through
+ * the built-in Anthropic provider or a Coder instance typed anthropic. Every other route fails
+ * closed (anthropicBetweenToolsRouteAvailable's contract).
+ */
+const takesBetweenTools = (plan: WirePlan): boolean =>
+  plan.route.upstream(plan.cell.id, plan.cell.raw) === "anthropic";
+
+const BETWEEN_TOOLS_STATES: StateTable = {
+  "Sonnet 5.5 where between_tools goes": (plan) =>
+    familyOf(plan.cell.id) === "claude-sonnet-5-5" && takesBetweenTools(plan),
+  "Sonnet 5.5 by a Bedrock id on Coder": is(
+    "coder",
+    "coder:prod-bedrock/anthropic.claude-sonnet-5-5-v1:0"
+  ),
+  "Sonnet 5.5 on Bedrock Converse": (plan) =>
+    plan.route.name.startsWith("bedrock") && familyOf(plan.cell.id) === "claude-sonnet-5-5",
+};
+
+oracleProperty({
+  id: "thinking-wire-between-tools-route",
+  owns: [
+    "src/common/utils/ai/providerOptions.ts#geminiThinkingConfig",
+    "src/common/utils/ai/providerOptions.ts#resolveAnthropicThinkingShape",
+    "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
+    "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
+    "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
+    "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
+    "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
+    "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
+    "src/common/utils/ai/providerOptions.ts#anthropicBetweenToolsRouteAvailable",
+    "src/common/utils/ai/providerOptions.ts#openaiReasoningOptions",
+    "src/common/utils/ai/providerOptions.ts#openRouterReasoning",
+    "src/common/utils/ai/providerOptions.ts#xaiReasoningEffort",
+    "src/common/utils/ai/providerOptions.ts#copilotReasoningEffort",
+    "src/common/types/thinking.ts#getAnthropicEffort",
+    "src/common/types/thinking.ts#getOpenAIReasoningEffort",
+    "src/common/types/thinking.ts#ANTHROPIC_THINKING_BUDGETS",
+    "src/common/types/thinking.ts#GEMINI_THINKING_BUDGETS",
+    "src/common/types/thinking.ts#GEMINI_THINKING_LEVELS",
+    "src/common/types/thinking.ts#OPENROUTER_REASONING_EFFORT",
+    "src/common/types/thinking.ts#OPENAI_REASONING_EFFORT",
+    "src/common/utils/thinking/policy.ts#resolveBetweenToolsThinkingLevel",
+  ],
+  law: {
+    statement:
+      'For every request, `thinking: {type: "between_tools"}` is sent only where anthropicBetweenToolsRouteAvailable says the route takes it: the Claude API through the built-in Anthropic provider or a Coder instance typed anthropic.',
+    authority: `providerOptions.ts anthropicBetweenToolsRouteAvailable: between_tools "must reach the API verbatim", which the direct anthropic route and an anthropic-typed Coder instance do; "Everything else fails closed". ${LEAD}: PL-4 adopted; the same model resolves the same way whatever its id form.`,
+    limits:
+      "Whether Bedrock itself accepts `between_tools` is not confirmed by a live call: the law binds Xum to its own route table, not to Bedrock. Mapped names are judged by mapped names.",
+  },
+  histories: {
+    enumerated: WIRE_HISTORIES,
+    states: Object.keys(BETWEEN_TOOLS_STATES),
+  },
+  label: labelWire,
+  resolve: resolveWire,
+  reached: reachedIn(BETWEEN_TOOLS_STATES),
+  model: takesBetweenTools,
+  driver: driveWire,
+  check: (_plan, observations, takes) => {
+    const read = requestsOf(observations, LEVELS);
+    if ("verdict" in read) return read.verdict;
+    if (takes) return pass;
+    const sent = read.requests.find(
+      (request) => viewOf(wireOf(request.url), request.settings).thinking?.type === "between_tools"
+    );
+    return sent === undefined
+      ? pass
+      : violation(
+          `send ${sent.level}`,
+          `"${sent.level}" sends between_tools on a route that does not take it`,
+          "between_tools by route"
+        );
+  },
+  calibrations: [
+    {
+      name: "between_tools behind a Bedrock-typed Coder instance",
+      law: "between_tools by route",
+      history: { enumerated: at("coder", "coder:prod-bedrock/anthropic.claude-sonnet-5-5-v1:0") },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const sent = observation.value as Sent;
+          return observation.checkpoint === "send off" && "settings" in sent
+            ? {
+                ...observation,
+                value: {
+                  ...sent,
+                  settings: { ...sent.settings, thinking: { type: "between_tools" } },
+                },
+              }
+            : observation;
         }),
     },
   ],

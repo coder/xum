@@ -323,7 +323,12 @@ export const ROUTES: readonly Route[] = [
       const model = bareOf(id);
       switch (providerOf(id)) {
         case "anthropic":
-          return [`coder:prod-anthropic/${model}`, `coder:prod-bedrock/${model}`];
+          // A Bedrock-typed instance also lists Bedrock's own ids.
+          return [
+            `coder:prod-anthropic/${model}`,
+            `coder:prod-bedrock/${model}`,
+            `coder:prod-bedrock/anthropic.${model}-v1:0`,
+          ];
         case "openai":
           return [`coder:prod-openai/${model}`, `coder:prod-compat/${model}`];
         case "google":
