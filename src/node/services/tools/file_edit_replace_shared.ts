@@ -142,21 +142,29 @@ export interface LineBreakView {
   at: (index: number) => number;
 }
 
+// Where `lineBreakView` puts the pair after the last one: beyond any string's length, and a small
+// integer, which keeps `at` on integer arithmetic (Infinity made it about twice as slow).
+const NO_MORE_PAIRS = 1_073_741_823;
+
 export function lineBreakView(content: string): LineBreakView {
-  // Neither the text nor the walk keeps anything per pair, and no regex replaces a million of
-  // them (Codex security review: an array of every `\r\n` and two replaces took 43 MiB on a
-  // 1 MiB file of CRLF).
-  let read = 0;
-  let reached = 0;
+  // Neither the text nor `at` keeps anything per pair, and no regex replaces a million of them
+  // (Codex security review: an array of every `\r\n` and two replaces took 43 MiB on a 1 MiB
+  // file of CRLF). `at` reads the pairs one at a time from a global regex's `lastIndex`, so a
+  // file without one costs a single native scan.
+  const pairs = /\r\n/g;
+  // Past the last pair the regex would start over, so it is never tested again.
+  const nextPairEnd = () => (pairs.test(content) ? pairs.lastIndex : NO_MORE_PAIRS);
+  let passed = 0;
+  let pairEnd = nextPairEnd();
   return {
     text: content.split("\r\n").join("\n").split("\r").join("\n"),
     at: (index) => {
-      // A `\r\n` is one character of `text` and two of the file.
-      while (read < index) {
-        reached += content.startsWith("\r\n", reached) ? 2 : 1;
-        read++;
+      // A pair is two characters of the file and one of `text`, `passed` characters to the left.
+      while (pairEnd - 2 - passed < index) {
+        passed++;
+        pairEnd = nextPairEnd();
       }
-      return reached;
+      return index + passed;
     },
   };
 }
@@ -199,22 +207,26 @@ export function handleStringReplace(
     );
   }
 
-  // The file's own text up to each replaced copy, then the replacement as a literal; the copies
-  // are found in the original text, so none is found inside a replacement that holds old_string.
-  const replaced = parts.slice(0, replaceCount === -1 ? copies : replaceCount);
-  let newContent = "";
+  // Each part before a replaced copy becomes the file's own text it covers, the rest of the file
+  // follows the last one, and one join puts the replacement between them, as main's split and
+  // join does (Codex security review: a `+=` per copy took 98 MiB on a megabyte of copies). The
+  // copies are found in the original text, so none is found inside a replacement that holds
+  // old_string.
+  const replaced = replaceCount === -1 ? copies : replaceCount;
   let at = 0;
-  for (const part of replaced) {
-    newContent += originalContent.slice(file.at(at), file.at(at + part.length)) + replacement;
-    at += part.length + needle.length;
+  for (let k = 0; k < replaced; k++) {
+    const length = parts[k].length;
+    parts[k] = originalContent.slice(file.at(at), file.at(at + length));
+    at += length + needle.length;
   }
-  newContent += originalContent.slice(file.at(at));
+  parts[replaced] = originalContent.slice(file.at(at));
+  parts.length = replaced + 1;
 
   return {
     success: true,
-    newContent,
+    newContent: parts.join(replacement),
     metadata: {
-      edits_applied: replaced.length,
+      edits_applied: replaced,
     },
   };
 }
