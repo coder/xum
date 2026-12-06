@@ -1420,10 +1420,16 @@ oracleProperty({
         trace.map((observation) => {
           if (observation.checkpoint !== "turn 0 request 1") return observation;
           const request = structuredClone(observation.value as RequestObservation);
-          const thinking = recordsOf(request.body.messages)
-            .flatMap((message) => recordsOf(message.content))
-            .find((block) => block.type === "thinking");
-          if (thinking) thinking.cache_control = { type: "ephemeral" };
+          // The newest block's marker moves onto the thinking block, so the count stays at 4.
+          const blocks = recordsOf(request.body.messages).flatMap((message) =>
+            recordsOf(message.content)
+          );
+          const thinking = blocks.find((block) => block.type === "thinking");
+          const newest = blocks.at(-1);
+          if (thinking && newest) {
+            thinking.cache_control = newest.cache_control ?? { type: "ephemeral" };
+            delete newest.cache_control;
+          }
           return { ...observation, value: request };
         }),
     },
@@ -1459,7 +1465,7 @@ oracleProperty({
       "swap",
       "turn after a tool turn",
     ],
-    measured: ["side request", "thinking"],
+    measured: ["side request", "thinking", "cacheControl extra", "swap after a tail row"],
     constructed: [
       {
         name: "a user row at the lookback edge",
@@ -1589,7 +1595,7 @@ oracleProperty({
       "side request",
       "volatile tail",
     ],
-    measured: ["tool step", "swap"],
+    measured: ["tool step", "swap", "cacheControl extra", "thinking"],
     constructed: [
       {
         name: "only deferred tools",
@@ -1713,7 +1719,7 @@ oracleProperty({
     arbitrary: chatArb,
     ...CHAT_RUNS,
     states: ["agent TTL", "global TTL", "extra TTL", "swap", "side request"],
-    measured: ["tool step", "cacheControl extra"],
+    measured: ["tool step", "cacheControl extra", "swap after a tail row", "thinking"],
     constructed: [
       {
         name: "the agent's 5m over a global and an extra 1h",
@@ -2153,9 +2159,9 @@ oracleProperty({
         trace.map((observation) => {
           if (observation.checkpoint !== "request") return observation;
           const request = structuredClone(observation.value as OffRouteObservation);
-          const block = isJsonRecord(request.body)
-            ? recordsOf(recordsOf(request.body.input)[1]?.content)[0]
-            : undefined;
+          // The volatile row's string content takes the breakpoint on the row itself.
+          const row = isJsonRecord(request.body) ? recordsOf(request.body.input)[1] : undefined;
+          const block = recordsOf(row?.content)[0] ?? row;
           if (block) block.prompt_cache_breakpoint = { mode: "explicit" };
           return { ...observation, value: request };
         }),
