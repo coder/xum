@@ -50,6 +50,7 @@ const STREAM_ERROR_TITLES: Record<StreamErrorType, string | null> = {
   rate_limit: "Rate limited",
   server_error: "Server error",
   api: "API error",
+  request_rejected: "Request rejected",
   retry_failed: "Retries exhausted",
   aborted: null,
   network: "Network error",
