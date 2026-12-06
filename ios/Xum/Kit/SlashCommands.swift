@@ -20,21 +20,25 @@ nonisolated struct InvocableSkill: Equatable, Sendable {
     var displayName: String?
     var argumentHint: String?
     var userInvocable: Bool?
+    /// The Agent Plugin that provides it.
+    var pluginName: String?
 
-    init(name: String, description: String, scope: String, displayName: String? = nil, argumentHint: String? = nil, userInvocable: Bool? = nil) {
+    init(name: String, description: String, scope: String, displayName: String? = nil, argumentHint: String? = nil, userInvocable: Bool? = nil,
+         pluginName: String? = nil) {
         self.name = name
         self.description = description
         self.scope = scope
         self.displayName = displayName
         self.argumentHint = argumentHint
         self.userInvocable = userInvocable
+        self.pluginName = pluginName
     }
 
     init?(json v: JSONValue, name override: String? = nil) {
         guard let name = v["name"]?.string, let scope = v["scope"]?.string else { return nil }
         self.init(name: override ?? name, description: v["description"]?.string ?? "", scope: scope,
                   displayName: v["displayName"]?.string, argumentHint: v["argumentHint"]?.string,
-                  userInvocable: v["userInvocable"]?.bool)
+                  userInvocable: v["userInvocable"]?.bool, pluginName: v["pluginName"]?.string)
     }
 
     /// `agentSkills.list`: the winning skills, then each shadowed plugin skill as `<plugin>:<name>`.
@@ -344,7 +348,8 @@ nonisolated enum SlashCommands {
     /// applyCompactionOverrides). `base` is the composer's send options; `compactDefaults` is the
     /// app config's `agentAiDefaults.compact`.
     static func compactionRequest(workspaceId: String, maxOutputTokens: Int?, model: String?, continueMessage: String?,
-                                  attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?) -> JSONValue {
+                                  attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?,
+                                  skillRefs: [InlineSkills.Ref] = []) -> JSONValue {
         let staged = attachments.filter { if case .staged = $0.kind { true } else { false } }
         let parts = attachments.compactMap(\.filePart)
         let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty
@@ -355,6 +360,9 @@ nonisolated enum SlashCommands {
             f["model"] = base["model"]
             f["agentId"] = base["agentId"] ?? "exec"
             if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
+            // The refs ride the follow-up, not the compaction request: snapshots the /compact turn
+            // persisted would land before the boundary and be summarized away.
+            if let m = InlineSkills.metadata(nil, adding: skillRefs) { f["muxMetadata"] = m }
             followUp = f
         }
         let followText = followUp?["text"]?.string ?? ""
