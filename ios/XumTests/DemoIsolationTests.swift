@@ -20,6 +20,30 @@ struct DemoIsolationTests {
         #expect(await ServerProbe.offersGitHub(at: ServerAddress.demo.url, transport: APIClient.probeTransport) == nil)
     }
 
+    /// A real server cannot pass for the demo by reporting or advertising its reserved host, and
+    /// the demo cannot pick up a real address: either would change which transport a record uses
+    /// while its open chats kept the old client.
+    @Test func noServerBecomesTheDemoAndTheDemoTakesNoRealAddress() throws {
+        let store = demoStore(live: noNetwork())
+        let real = try store.save(address: ServerAddress(url: URL(string: "https://devbox.example.net/")!), name: "Devbox",
+                                  version: nil, credential: .token("secret-token"), bonjourName: "Devbox")
+        store.addReported([ServerAddress.demo.url], to: real.id)
+        #expect(store.noteNearby(name: "Devbox", url: ServerAddress.demo.url) == nil)
+        #expect(!store.addAddress(.demo, to: real.id, first: true))
+        let after = try #require(store.server(real.id))
+        #expect(!after.isDemo && after.addresses.map(\.url.host) == ["devbox.example.net"])
+        #expect(store.credential(for: real.id) != nil)
+
+        let demo = try store.save(address: .demo, name: DemoServer.name, version: nil, credential: nil)
+        store.addReported([URL(string: "https://devbox2.example.net/")!], to: demo.id)
+        #expect(!store.addAddress(ServerAddress(url: URL(string: "https://devbox3.example.net/")!), to: demo.id))
+        #expect(store.server(demo.id)?.isDemo == true && store.server(demo.id)?.addresses.count == 1)
+        // A record that mixes the host with a real address (no build writes one) is a real server.
+        var mixed = after
+        mixed.addresses.append(.demo)
+        #expect(!mixed.isDemo)
+    }
+
     @Test func noSignInCanBeBuiltForTheDemo() async throws {
         let seen = SeenRequests()
         let app = AppModel(servers: demoStore(live: noNetwork(seen)))

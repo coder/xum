@@ -359,7 +359,9 @@ final class ServerStore {
     /// Adds an address unless the server has it; another saved server's address is refused.
     @discardableResult
     func addAddress(_ address: ServerAddress, to id: String, first: Bool = false) -> Bool {
-        guard let i = servers.firstIndex(where: { $0.id == id }),
+        // The demo's reserved host joins no record, and the demo record takes no other address:
+        // either would let a server's reported addresses change which transport a record uses.
+        guard address.url.host() != DemoServer.host, let i = servers.firstIndex(where: { $0.id == id }), !servers[i].isDemo,
               servers.match(url: address.url) == nil || servers[i].address(address.url) != nil else { return false }
         if let j = servers[i].addresses.firstIndex(where: { $0.url == address.url }) {
             if first { servers[i].addresses.insert(servers[i].addresses.remove(at: j), at: 0) }
@@ -434,7 +436,7 @@ final class ServerStore {
         let old = rec.addresses.first { $0.url.host() == url.host() }?.url ?? rec.baseURL
         // Plain-HTTP consent is for one exact URL: any device on the LAN can advertise this name,
         // so the new port carries no credential until the user allows it (PlainHTTPOnlyRow).
-        addAddress(ServerAddress(url: url, source: .bonjour), to: rec.id, first: true)
+        guard addAddress(ServerAddress(url: url, source: .bonjour), to: rec.id, first: true) else { return nil }
         movedNearby[rec.id] = MovedAddress(oldPort: old.port, newPort: url.port)
         activeURL[rec.id] = nil
         return rec.id

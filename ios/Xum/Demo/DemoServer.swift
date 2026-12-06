@@ -7,7 +7,10 @@ extension ServerAddress {
 }
 
 extension ServerRecord {
-    var isDemo: Bool { addresses.contains { $0.url.host() == DemoServer.host } }
+    /// Only the record `AppModel.enterDemo` saves: the demo address and nothing else. A server
+    /// cannot become the demo by reporting the reserved host, because `ServerStore.addAddress`
+    /// refuses it, and a record mixing it with a real address is never the demo.
+    var isDemo: Bool { !addresses.isEmpty && addresses.allSatisfy { $0.url.host() == DemoServer.host } }
 }
 
 /// The server behind the demo: answers the app's REST and SSE requests in process, from
