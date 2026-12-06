@@ -12,16 +12,20 @@ export function findOccurrenceOffsets(content: string, needle: string): number[]
 
 /**
  * The same offsets, found as they are read: a caller that stops early skips the rest of the
- * search and never holds one offset per copy (a 1 MiB run of "a" holds a million).
+ * search and never holds one offset per copy (a 1 MiB run of "a" holds a million). The content
+ * can also be UTF-16 units in an array, which a caller can build without one string per piece.
  */
-export function* occurrenceOffsets(content: string, needle: string): Generator<number, void> {
+export function* occurrenceOffsets(
+  content: string | Uint16Array,
+  needle: string
+): Generator<number, void> {
   // No occurrence fits, and the border table below would be as large as the needle.
   if (needle.length > content.length) return;
   const borders = borderTable(needle);
   let matched = 0;
-  // mutation-equivalent: i === content.length reads NaN, which matches no needle unit
+  // mutation-equivalent: i === content.length reads NaN or undefined, which matches no needle unit
   for (let i = 0; i < content.length; i++) {
-    const unit = content.charCodeAt(i);
+    const unit = typeof content === "string" ? content.charCodeAt(i) : content[i];
     while (matched > 0 && unit !== needle.charCodeAt(matched)) matched = borders[matched - 1];
     if (unit === needle.charCodeAt(matched)) matched += 1;
     if (matched === needle.length) {

@@ -75,57 +75,54 @@ export function whitespaceMismatchHint(content: string, needle: string): string 
  */
 function nearMatchPlace(content: string, tokens: readonly string[]): number | undefined {
   const joined = tokens.join("");
-  // Where each token starts in `joined`: the only places inside a copy where the file may hold
-  // whitespace (whitespace after the copy is outside it).
+  // Where each token after the first starts in `joined`: the only places inside a copy where the
+  // file may hold whitespace (whitespace before or after the copy is outside it).
   const tokenStarts: number[] = [];
-  let length = 0;
-  for (const token of tokens) {
+  let length = tokens[0].length;
+  for (const token of tokens.slice(1)) {
     tokenStarts.push(length);
     length += token.length;
   }
   const file = squeezeWhitespace(content);
   let place: number | undefined;
   let steps = 0;
-  // The first run of the file's other text that starts after the copy's first character. Past
-  // the last run, runStarts reads undefined, which passes no comparison.
-  let run = 0;
-  for (const start of occurrenceOffsets(file.text, joined)) {
+  for (const start of occurrenceOffsets(file.units, joined)) {
     if (steps + tokens.length > WHITESPACE_HINT_STEP_BUDGET) return undefined;
     steps += tokens.length;
-    while (file.runStarts[run] <= start) run++;
-    // Pass each run that starts where a token starts, in order.
-    let inside = run;
+    // The whitespace inside the copy, less the whitespace where its tokens start: what is left
+    // lies inside a token, so the copy spans two words of the file.
+    let misplaced = file.removed[start + joined.length - 1] - file.removed[start];
     for (const tokenStart of tokenStarts) {
-      if (file.runStarts[inside] === start + tokenStart) inside++;
+      misplaced -= file.removed[start + tokenStart] - file.removed[start + tokenStart - 1];
     }
-    // A run left inside the copy starts inside a token: the copy spans two words of the file.
-    if (file.runStarts[inside] < start + joined.length) continue;
+    if (misplaced !== 0) continue;
     // Two near matches: naming the first could send the retry to the wrong block. Places that
     // overlap (`a a` in `aaa`) count as two.
     if (place !== undefined) return undefined;
-    place = file.runAt[run - 1] + start - file.runStarts[run - 1];
+    place = start + file.removed[start];
   }
   return place;
 }
 
 /**
- * The file's text with its whitespace taken out, and the runs of the rest: runStarts[r] is where
- * run r starts in that text, runAt[r] where in the file.
+ * The file's UTF-16 units with its whitespace taken out, and for each how many whitespace units
+ * the file holds before it: two typed arrays the size of the file, and no object per whitespace
+ * run (Codex security review: a number pair and a match per run took 67 MB on 1 MiB of `a `).
  */
-function squeezeWhitespace(content: string): {
-  text: string;
-  runStarts: number[];
-  runAt: number[];
-} {
-  const runStarts = [0];
-  const runAt = [0];
-  let removed = 0;
-  for (const space of content.matchAll(/\s+/gu)) {
-    removed += space[0].length;
-    runStarts.push(space.index + space[0].length - removed);
-    runAt.push(space.index + space[0].length);
+function squeezeWhitespace(content: string): { units: Uint16Array; removed: Int32Array } {
+  const units = new Uint16Array(content.length);
+  const removed = new Int32Array(content.length);
+  // A sticky test reads one unit and builds nothing; every whitespace character is one unit.
+  const whitespace = /\s/y;
+  let kept = 0;
+  for (let at = 0; at !== content.length; at++) {
+    whitespace.lastIndex = at;
+    if (whitespace.test(content)) continue;
+    units[kept] = content.charCodeAt(at);
+    removed[kept] = at - kept;
+    kept++;
   }
-  return { text: content.replace(/\s+/gu, ""), runStarts, runAt };
+  return { units: units.subarray(0, kept), removed };
 }
 
 /** A refused edit: its error, and the agent note that the file is unchanged and what to do next. */

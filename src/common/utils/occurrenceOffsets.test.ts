@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { findOccurrenceOffsets } from "./occurrenceOffsets";
+import { findOccurrenceOffsets, occurrenceOffsets } from "./occurrenceOffsets";
 
 describe("findOccurrenceOffsets", () => {
   it.each([
@@ -23,5 +23,17 @@ describe("findOccurrenceOffsets", () => {
   it("refuses an empty needle", () => {
     expect(() => findOccurrenceOffsets("abc", "")).toThrow("needle must not be empty");
     expect(() => findOccurrenceOffsets("", "")).toThrow("needle must not be empty");
+  });
+});
+
+describe("occurrenceOffsets", () => {
+  it("finds the same offsets in UTF-16 units as in the string they spell", () => {
+    const content = "abababab\u{1F642}ab";
+    const units = Uint16Array.from({ length: content.length }, (_, index) =>
+      content.charCodeAt(index)
+    );
+
+    expect([...occurrenceOffsets(units, "abab")]).toEqual(findOccurrenceOffsets(content, "abab"));
+    expect([...occurrenceOffsets(units, "\uDE42a")]).toEqual([9]);
   });
 });
