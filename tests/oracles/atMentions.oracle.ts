@@ -1891,11 +1891,15 @@ function lineAt(content: string, offset: number): number {
 }
 const contentOf = (spec: FileSpec): string => fileContent(spec);
 
+// Constructed histories stay inside the arbitrary's domain, so their failures can shrink: at most
+// six files and 14 mentions, 0 to 8 or 380 to 650 lines a file, a unit repeated 0 to 12 or 900 to
+// 5,000 times a line (at least 20 in a big file), a start of at most 700.
+
 /** Ranges at the edges of a file over 1 MB: lines past the chunks read first, a range running
- * past the end, the last line, and a start past the end. Its lines alternate short and long
- * (over 4,096 bytes), so the kept part of a streamed line meets the cut. */
+ * past the end, the last line, and a start past the end. Its lines alternate 200 and 9,000
+ * bytes, so the kept part of a streamed line meets the cut. */
 function deepRanges(generated: WorkspaceHistory, runtime: WorkspaceHistory["runtime"]) {
-  const file = fileNamed("notes.txt", [unit("0123456789", 20), unit("0123456789", 500)], 0, {
+  const file = fileNamed("notes.txt", [unit("0123456789", 12), unit("0123456789", 900)], 0, {
     size: "over 1 MB",
   });
   const content = contentOf(file);
@@ -1915,28 +1919,27 @@ function deepRanges(generated: WorkspaceHistory, runtime: WorkspaceHistory["runt
 }
 
 /** Ranges over the chunk edges of a file of euro signs (a chunk edge splits one, inside the
- * first megabyte, at its end and past it), and a range of 700 short lines deep in a big file. */
+ * first megabyte, at its end and past it), and a range of 700 short lines in a big file. */
 function chunkEdges(generated: WorkspaceHistory): WorkspaceHistory {
-  const euros = fileNamed("docs/c.md", [unit("\u20AC", 101)], 0, { size: "over 1 MB" });
-  const short = fileNamed("lib/e.rs", [unit("a", 20)], 0, { size: "over 1 MB" });
+  const euros = fileNamed("docs/c.md", [unit("\u20AC", 900)], 0, { size: "over 1 MB" });
+  const short = fileNamed("lib/e.rs", [unit("a", 12)], 0, { size: "over 1 MB" });
   const content = contentOf(euros);
-  const count = fileLines(contentOf(short)).length;
   return workspace(generated, {
     files: [euros, short],
     mentions: [
       ...[1, HEAD_CHUNKS, HEAD_CHUNKS + 1].map((chunks) =>
         mentionOf("file", 0, { fragment: 1, start: lineAt(content, chunks * CHUNK) - 2, span: 4 })
       ),
-      mentionOf("file", 1, { fragment: 1, start: count - 1000, span: 700 }),
+      mentionOf("file", 1, { fragment: 1, start: 100, span: 700 }),
     ],
   });
 }
 
-/** A block of exactly 32 KB of content, then one of `lines` lines of 100 bytes, then `rest`:
- * with about 320 such lines, the first two leave a few hundred bytes. */
-const roomFiles = (lines: number, rest: FileSpec[]): FileSpec[] => [
-  fileNamed("x.YAML", [unit("0123456789", 33)], 99),
-  fileNamed("data.json", [unit("0123456789", 10)], lines),
+/** A block of exactly 32 KB of content (eight lines of about 4 KB), then eight lines of which two
+ * hold `last` bytes, then `rest`: with `last` near 3,800 the first two leave a few hundred bytes. */
+const roomFiles = (last: number, rest: FileSpec[]): FileSpec[] => [
+  fileNamed("x.YAML", [unit("a", 4096), unit("a", 4095), unit("a", 4094)], 8),
+  fileNamed("data.json", [unit("a", 4096), unit("a", 4096), unit("a", last)], 8),
   ...rest,
 ];
 const emptyLines = (count: number): FileSpec => fileNamed("a.ts", [unit("a", 0)], count);
@@ -2160,18 +2163,9 @@ const WORKSPACE_CONSTRUCTED = {
         }),
     },
     ...[
-      [
-        "src/b.tsx",
-        "l.yml",
-        "x.YAML",
-        "\u00E9/\u00FC.py",
-        "s.css",
-        "i.html",
-        "j.js",
-        "k.jsx",
-        "m.go",
-      ],
-      ["a.ts", "data.json", "docs/c.md", "run.sh", "lib/e.rs", "Makefile", ".env", "notes.txt"],
+      ["src/b.tsx", "l.yml", "x.YAML", "\u00E9/\u00FC.py", "s.css", "i.html"],
+      ["j.js", "k.jsx", "m.go", "a.ts", "data.json", "docs/c.md"],
+      ["run.sh", "lib/e.rs", "Makefile", ".env", "notes.txt"],
     ].map((names, index) => ({
       name: `files of every fence language, part ${index + 1}`,
       enters: [],
@@ -2322,12 +2316,12 @@ const WORKSPACE_CONSTRUCTED = {
     {
       name: "a block of exactly 32 KB, then one that fills the space left to the byte",
       enters: ["a block cut to fit the space left"],
-      // The count of 100-byte lines is searched so the block of empty lines after them, cut by
+      // The second file's line length is searched so the block of empty lines after it, cut by
       // the space left, fills it to the byte; then a big file's note finds no room.
       build: (generated: WorkspaceHistory): WorkspaceHistory => {
-        for (let lines = 300; lines <= 330; lines++) {
+        for (let last = 3700; last <= 4092; last++) {
           const history = workspace(generated, {
-            files: roomFiles(lines, [emptyLines(600)]),
+            files: roomFiles(last, [emptyLines(600)]),
             mentions: mentionsOfFiles(3),
           });
           const expected = modelWorkspace(resolveWorkspace(history));
@@ -2344,19 +2338,18 @@ const WORKSPACE_CONSTRUCTED = {
     {
       name: "a note that fills the space left to the byte",
       enters: ["a file over 1 MB"],
-      // The counts of 100-byte lines and of empty lines are searched so the blocks leave exactly
-      // the bytes of the big file's note.
+      // The second file's line length and the count of empty lines are searched so the blocks
+      // leave exactly the bytes of the big file's note.
       build: (generated: WorkspaceHistory): WorkspaceHistory => {
         const note = utf8Bytes(bigFileNote("notes.txt"));
-        for (let lines = 300; lines <= 330; lines++) {
+        for (let last = 3600; last <= 4092; last++) {
           const history = workspace(generated, {
-            files: roomFiles(lines, []),
+            files: roomFiles(last, []),
             mentions: mentionsOfFiles(2),
           });
           const left =
             MAX_TOTAL_BYTES - blockBytes(modelWorkspace(resolveWorkspace(history))) - note;
-          // Two lines at least: a file of one empty line is empty.
-          for (let empty = 2; empty < MAX_BLOCK_LINES; empty++) {
+          for (let empty = 380; empty < MAX_BLOCK_LINES; empty++) {
             const block = fitBlock(
               "a.ts",
               Array.from({ length: empty }, () => ""),
