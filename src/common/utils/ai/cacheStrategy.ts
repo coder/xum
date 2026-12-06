@@ -129,19 +129,20 @@ export function resolveTurnAnthropicCacheTtl(input: {
   );
 }
 
-/** Build cache control providerOptions for Anthropic with optional TTL. */
-function anthropicCacheControl(cacheTtl?: AnthropicCacheTtl | null) {
-  return {
-    anthropic: {
-      cacheControl: cacheTtl
-        ? { type: "ephemeral" as const, ttl: cacheTtl }
-        : { type: "ephemeral" as const },
-    },
-  };
-}
+type ProviderOptions = NonNullable<ModelMessage["providerOptions"]>;
 
-/** Default cache control (no explicit TTL — Anthropic defaults to 5m). */
-const ANTHROPIC_CACHE_CONTROL = anthropicCacheControl();
+/**
+ * `providerOptions` with Anthropic's cache marker (no TTL takes Anthropic's 5m default). Merge,
+ * never replace: every other key survives, Anthropic's own included (a signed reasoning part
+ * keeps its signature, or its thinking block leaves the wire).
+ */
+function withAnthropicCacheControl(
+  providerOptions: ProviderOptions | undefined,
+  cacheTtl?: AnthropicCacheTtl | null
+): ProviderOptions {
+  const cacheControl = cacheTtl ? { type: "ephemeral", ttl: cacheTtl } : { type: "ephemeral" };
+  return { ...providerOptions, anthropic: { ...providerOptions?.anthropic, cacheControl } };
+}
 
 /**
  * Add providerOptions to the last content part of a message.
@@ -155,29 +156,25 @@ function addCacheControlToLastContentPart(
   msg: ModelMessage,
   cacheTtl?: AnthropicCacheTtl | null
 ): ModelMessage {
-  const cacheOpts = cacheTtl ? anthropicCacheControl(cacheTtl) : ANTHROPIC_CACHE_CONTROL;
   const content = msg.content;
 
   // String content (typically system messages): use message-level providerOptions
   // The SDK correctly translates this for system messages
   if (typeof content === "string") {
-    return {
-      ...msg,
-      providerOptions: { ...msg.providerOptions, ...cacheOpts },
-    };
+    return { ...msg, providerOptions: withAnthropicCacheControl(msg.providerOptions, cacheTtl) };
   }
 
   // Array content: add providerOptions to the last part
   // Use type assertion since we're adding providerOptions which is valid but not in base types
   if (Array.isArray(content) && content.length > 0) {
     const lastIndex = content.length - 1;
-    // Merge, never replace: the part can already carry providerOptions (for
-    // example the tool-search dedupe projection's restoration stash). Approval
-    // parts have no providerOptions field, hence the `in` narrowing.
+    // The part can already carry providerOptions (for example the tool-search dedupe
+    // projection's restoration stash). Approval parts have no providerOptions field, hence
+    // the `in` narrowing.
     const newContent = content.map((part, i) => {
       if (i !== lastIndex) return part;
       const existing = "providerOptions" in part ? part.providerOptions : undefined;
-      return { ...part, providerOptions: { ...existing, ...cacheOpts } };
+      return { ...part, providerOptions: withAnthropicCacheControl(existing, cacheTtl) };
     });
     // Type assertion needed: ModelMessage types are strict unions but providerOptions
     // on content parts is valid per SDK docs
@@ -240,7 +237,7 @@ export function createCachedSystemMessage(
   return {
     role: "system" as const,
     content: systemContent,
-    providerOptions: cacheTtl ? anthropicCacheControl(cacheTtl) : ANTHROPIC_CACHE_CONTROL,
+    providerOptions: withAnthropicCacheControl(undefined, cacheTtl),
   };
 }
 
@@ -384,11 +381,12 @@ export function createOpenAICachedSystemMessage(
  * Apply cache control to tool definitions for Anthropic models.
  * Tools are static per model and should always be cached.
  *
- * IMPORTANT: Anthropic has a 4 cache breakpoint limit. We use:
- * 1. System message (1 breakpoint)
- * 2. Conversation history (1 breakpoint)
- * 3. Last non-deferred tool only (1 breakpoint) - caches all tools up to and including this one
- * = 3 total, leaving 1 for future use
+ * IMPORTANT: Anthropic has a 4 cache breakpoint limit, and a request can use all 4:
+ * 1. Last non-deferred tool only - caches all tools up to and including this one
+ * 2. The stable system block
+ * 3. The conversation's last message, which stays marked in every step of the turn
+ * 4. The newest block of each later step, which the Anthropic fetch wrapper adds
+ * So no other marker source may add one (a top-level cache_control counts too).
  */
 export function applyCacheControlToTools<T extends Record<string, Tool>>(
   tools: T,
@@ -412,8 +410,6 @@ export function applyCacheControlToTools<T extends Record<string, Tool>>(
     return tools;
   }
 
-  const cacheOpts = cacheTtl ? anthropicCacheControl(cacheTtl) : ANTHROPIC_CACHE_CONTROL;
-
   // Clone tools and add cache control ONLY to that tool
   // Anthropic caches everything up to the cache breakpoint, so marking
   // only the last tool will cache all tools
@@ -425,11 +421,10 @@ export function applyCacheControlToTools<T extends Record<string, Tool>>(
       // toModelOutput and own symbol markers (e.g. the built-in task-tool parallelism marker).
       // Merge so the tool's other provider options survive.
       const cachedTool = cloneToolPreservingDescriptors(existingTool);
-      const existingOptions = existingTool.providerOptions ?? {};
-      cachedTool.providerOptions = {
-        ...existingOptions,
-        anthropic: { ...existingOptions.anthropic, ...cacheOpts.anthropic },
-      };
+      cachedTool.providerOptions = withAnthropicCacheControl(
+        existingTool.providerOptions,
+        cacheTtl
+      );
       // eslint-disable-next-line local/no-chained-type-assertions -- grandfathered when the rule was introduced; fix the underlying type instead of copying this pattern
       cachedTools[key as keyof T] = cachedTool as unknown as T[keyof T];
     } else {

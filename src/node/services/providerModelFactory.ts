@@ -1043,7 +1043,6 @@ function setAnthropicCacheMarkerTtl(json: Record<string, unknown>, cacheTtl: Ant
   const retag = (holder: Record<string, unknown>, key: string) => {
     if (isRecord(holder[key])) holder[key] = mergeAnthropicCacheControl(holder[key], cacheTtl);
   };
-  retag(json, "cache_control");
   forEachAnthropicCacheMarkerHolder(json, (record, anthropicOptions) => {
     retag(record, "cache_control");
     if (anthropicOptions) retag(anthropicOptions, "cacheControl");
@@ -1056,17 +1055,29 @@ type AnthropicCacheTtlSource =
   | undefined
   | (() => AnthropicCacheTtl | null | undefined);
 
-/** The last wire-shaping step: strip every marker (ZDR), or put the TTL on every marker. */
+/**
+ * The last wire-shaping step: strip every marker (ZDR), or put the TTL on every marker.
+ *
+ * The body never keeps a top-level cache_control. The SDK sends a providerOptions extra's
+ * `cacheControl` (providers.jsonc modelParameters) there, Anthropic counts it as one of the 4
+ * breakpoints, and from a turn's second step on the explicit markers use all 4 (#3112: "A
+ * maximum of 4 blocks with cache_control may be provided. Found 5."). Its TTL stays the
+ * request's when no other is set, as getAnthropicCacheTtl reads it for the helpers' markers.
+ */
 function finalizeAnthropicCacheMarkers(
   json: Record<string, unknown>,
   injectCacheControl: boolean,
   cacheTtlSource: AnthropicCacheTtlSource
 ): void {
+  const extra: unknown = json.cache_control;
+  delete json.cache_control;
   if (!injectCacheControl) {
     stripAnthropicCacheControlMarkers(json);
     return;
   }
-  const cacheTtl = typeof cacheTtlSource === "function" ? cacheTtlSource() : cacheTtlSource;
+  const cacheTtl =
+    (typeof cacheTtlSource === "function" ? cacheTtlSource() : cacheTtlSource) ??
+    parseAnthropicCacheTtl(isRecord(extra) ? extra.ttl : undefined);
   if (cacheTtl) setAnthropicCacheMarkerTtl(json, cacheTtl);
 }
 

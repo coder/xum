@@ -61,9 +61,21 @@ export function stripMessageCacheControl(messages: ModelMessage[]): ModelMessage
   })) as ModelMessage[];
 }
 
-/** The request's system rows: a swapped prefix keeps them in front of its conversation prefix. */
+/**
+ * The request's system rows: a swapped prefix keeps them in front of its conversation prefix.
+ * Only the leading system section keeps its markers. A later system row (a volatile-tail change
+ * placed after the user row) carries the conversation's marker while it is the last message;
+ * in the prefix that marker would be a fifth breakpoint beside the tools, the stable block, the
+ * prefix end and the newest block.
+ */
 export function requestSystemPrefix(messages: ModelMessage[]): ModelMessage[] {
-  return messages.filter((message) => message.role === "system");
+  const conversationStart = messages.findIndex((message) => message.role !== "system");
+  const leading = conversationStart < 0 ? messages : messages.slice(0, conversationStart);
+  const later = conversationStart < 0 ? [] : messages.slice(conversationStart);
+  return [
+    ...leading,
+    ...stripMessageCacheControl(later.filter((message) => message.role === "system")),
+  ];
 }
 
 export async function rebuildContinuousPrefix(
