@@ -2982,7 +2982,9 @@ export class HistoryService {
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
     const prefixRows = splitHistoryLines(sealedPrefix).map((line) => {
       try {
-        const message = JSON.parse(line.toString("utf8")) as MuxMessage;
+        // Trimmed as the row rule trims (parseHistoryRow), so a copy wrapped in a BOM or NBSP is
+        // a candidate too.
+        const message = JSON.parse(line.toString("utf8").trim()) as MuxMessage;
         const sequence = message.metadata?.historySequence;
         if (isNonNegativeInteger(sequence) && sequence <= archivedMaxSequence) {
           const key = fingerprint(line);

@@ -4254,6 +4254,28 @@ describe("HistoryService", () => {
       expect(full.map((m) => m.id)).toEqual(["msg-0", "msg-1", "msg-2", "boundary-1", "post-0"]);
     });
 
+    it("deduplicates a crash-replayed row wrapped in a byte order mark", async () => {
+      await appendNumberedMessages(service, wsId, 3); // seq 0..2 → archived after boundary
+      await service.appendToHistory(wsId, boundaryMessage("boundary-1", 1)); // seq 3
+      await service.appendToHistory(wsId, createMuxMessage("post-0", "user", "after")); // seq 4
+
+      // A BOM before an archived row (trim() strips it, so every read keeps the row), then a
+      // crash that replays the sealed prefix, that row included, at the head of chat.jsonl.
+      const archived = (await fs.readFile(archivePath(wsId), "utf-8")).replace(
+        '{"id":"msg-2"',
+        '\uFEFF{"id":"msg-2"'
+      );
+      expect(archived).toContain('\uFEFF{"id":"msg-2"');
+      await fs.writeFile(archivePath(wsId), archived);
+      const active = await fs.readFile(chatPath(wsId), "utf-8");
+      await fs.writeFile(chatPath(wsId), archived + active);
+
+      const restarted = new HistoryService(config);
+      expect((await restarted.getHistoryFromLatestBoundary(wsId)).success).toBe(true);
+      const full = await collectFullHistory(restarted, wsId);
+      expect(full.map((m) => m.id)).toEqual(["msg-0", "msg-1", "msg-2", "boundary-1", "post-0"]);
+    });
+
     it("pages older epochs once when a crash replayed the sealed prefix (#5300)", async () => {
       await appendNumberedMessages(service, wsId, 3); // seq 0..2 → archived after boundary
       await service.appendToHistory(wsId, boundaryMessage("boundary-1", 1)); // seq 3
