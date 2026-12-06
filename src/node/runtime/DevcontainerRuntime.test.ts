@@ -119,6 +119,36 @@ describe("DevcontainerRuntime.resolvePath", () => {
   });
 });
 
+describe("DevcontainerRuntime.normalizePath", () => {
+  // File tools resolve with normalizePath; the plan file lives in the container (planStorage.ts).
+  it("expands ~ with the container user's home", () => {
+    const runtime = createRuntime({
+      remoteHomeDir: "/home/vscode",
+      remoteWorkspaceFolder: "/workspaces/ws",
+      currentWorkspacePath: "/host/ws",
+    });
+    expect(runtime.normalizePath("~/.xum/plans/p/w.md", "/host/ws")).toBe(
+      "/home/vscode/.xum/plans/p/w.md"
+    );
+    expect(runtime.normalizePath(" ~ ", "/host/ws")).toBe("/home/vscode");
+  });
+
+  it("derives the container home from the container user", () => {
+    const runtime = createRuntime({ remoteUser: "node", currentWorkspacePath: "/host/ws" });
+    expect(runtime.normalizePath("~/notes/../x.md", "/host/ws")).toBe("/home/node/x.md");
+  });
+
+  it("resolves other paths against the workspace", () => {
+    const runtime = createRuntime({
+      remoteHomeDir: "/home/vscode",
+      currentWorkspacePath: "/host/ws",
+    });
+    expect(runtime.normalizePath("src/a.ts", "/host/ws")).toBe(
+      path.resolve("/host/ws", "src/a.ts")
+    );
+  });
+});
+
 describe("DevcontainerRuntime.resolveContainerCwd", () => {
   // Access the private method for testing
   function resolveContainerCwd(

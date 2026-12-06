@@ -344,8 +344,11 @@ export class DockerRuntime extends RemoteRuntime {
   private readonly config: DockerRuntimeConfig;
   /** Container name - set during construction (for existing) or createWorkspace (for new) */
   private containerName?: string;
-  /** Container home - detected after container creation/start */
-  private containerHome?: string;
+  /**
+   * Container home - detected after container creation/start. Protected so a test double whose
+   * shell is not a container can say whose home `~` is.
+   */
+  protected containerHome?: string;
 
   constructor(config: DockerRuntimeConfig) {
     super();
@@ -431,15 +434,11 @@ export class DockerRuntime extends RemoteRuntime {
   }
 
   /**
-   * Override buildWriteCommand to preserve symlinks and file permissions.
-   *
-   * This matches SSHRuntime behavior: write through the symlink to the final target,
-   * while keeping the symlink itself intact.
+   * New files are world-readable, particularly important for plan files in /var/mux which need
+   * to be readable by VS Code Dev Containers.
    */
-  protected buildWriteCommand(quotedPath: string, quotedTempPath: string): string {
-    // Default to 644 (world-readable) for new files, particularly important for
-    // plan files in /var/mux which need to be readable by VS Code Dev Containers
-    return `RESOLVED=$(readlink -f ${quotedPath} 2>/dev/null || echo ${quotedPath}) && PERMS=$(stat -c '%a' "$RESOLVED" 2>/dev/null || echo 644) && mkdir -p $(dirname "$RESOLVED") && cat > ${quotedTempPath} && chmod "$PERMS" ${quotedTempPath} && mv ${quotedTempPath} "$RESOLVED"`;
+  protected override newFileMode(): string {
+    return "644";
   }
   // ===== Runtime interface implementations =====
 

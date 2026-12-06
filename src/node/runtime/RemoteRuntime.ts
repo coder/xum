@@ -435,7 +435,10 @@ export abstract class RemoteRuntime implements Runtime {
 
   private async resolveFilePath(filePath: string, abortSignal?: AbortSignal): Promise<string> {
     if (filePath === "~" || filePath.startsWith("~/")) {
-      return this.resolveWithAbort(this.resolvePathOnce(filePath), abortSignal);
+      // `..` is text on every runtime, so `~/link/..` is the home, not the link target's parent.
+      return path.posix.normalize(
+        await this.resolveWithAbort(this.resolvePathOnce(filePath), abortSignal)
+      );
     }
     if (path.posix.isAbsolute(filePath)) {
       return path.posix.normalize(filePath);
@@ -534,11 +537,29 @@ export abstract class RemoteRuntime implements Runtime {
   }
 
   /**
-   * Build the write command for atomic file writes.
-   * Can be overridden by subclasses for special handling (e.g., SSH symlink preservation).
+   * The atomic write command. It writes through a symlink to its target and keeps the link, keeps
+   * an existing file's mode (a new file gets newFileMode()), creates the missing parent folders,
+   * and renames the temp file into place. The folder is quoted, so a blank in a name does not
+   * split it into other folders. A write that fails leaves no folder of its own: it removes its
+   * temp file, then with rmdir (never a recursive rm, so a folder a concurrent writer filled stays)
+   * each folder below KEEP, the deepest one that existed before, and keeps the failure's status.
    */
   protected buildWriteCommand(quotedPath: string, quotedTempPath: string): string {
-    return `mkdir -p $(dirname ${quotedPath}) && cat > ${quotedTempPath} && mv ${quotedTempPath} ${quotedPath}`;
+    const write = `mkdir -p "$DIR" && cat > ${quotedTempPath} && chmod "$PERMS" ${quotedTempPath} && mv ${quotedTempPath} "$RESOLVED"`;
+    const undo = `STATUS=$?; rm -f ${quotedTempPath} 2>/dev/null; P=$DIR; while [ "$P" != "$KEEP" ]; do rmdir "$P" 2>/dev/null; P=$(dirname "$P"); done; (exit $STATUS)`;
+    return [
+      `RESOLVED=$(readlink -f ${quotedPath} 2>/dev/null || echo ${quotedPath})`,
+      `PERMS=$(stat -c '%a' "$RESOLVED" 2>/dev/null || echo ${this.newFileMode()})`,
+      `DIR=$(dirname "$RESOLVED")`,
+      `KEEP=$DIR`,
+      `while [ ! -e "$KEEP" ] && [ ! -L "$KEEP" ]; do KEEP=$(dirname "$KEEP"); done`,
+      `{ { ${write}; } || { ${undo}; }; }`,
+    ].join(" && ");
+  }
+
+  /** The mode of a file the write command creates. */
+  protected newFileMode(): string {
+    return "600";
   }
 
   /**

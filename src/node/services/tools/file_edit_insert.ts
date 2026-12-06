@@ -56,9 +56,9 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
     ): Promise<FileEditInsertToolResult> => {
       try {
         const {
-          correctedPath,
           warning: pathWarning,
           resolvedPath,
+          reportedPath,
         } = await resolvePathWithinCwd(
           path,
           config.cwd,
@@ -66,9 +66,8 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
           "write",
           fileToolSandboxContext(config)
         );
-        path = correctedPath;
 
-        // Validate plan mode access restrictions
+        // Validate plan mode access restrictions: the plan lock compares the path as asked.
         const planModeError = await validatePlanModeAccess(path, config);
         if (planModeError) {
           return planModeError;
@@ -102,7 +101,7 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
             }
           }
 
-          const diff = generateDiff(resolvedPath, "", content);
+          const diff = generateDiff(reportedPath, "", content);
           return {
             success: true,
             diff: FILE_EDIT_DIFF_OMITTED_MESSAGE,
@@ -115,6 +114,7 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
           };
         }
 
+        // The path as asked, so the edit resolves it again and keeps its warning.
         return executeFileEditOperation({
           config,
           filePath: path,

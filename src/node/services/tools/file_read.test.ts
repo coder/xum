@@ -323,7 +323,7 @@ describe("file_read tool", () => {
     }
   });
 
-  it("should auto-correct absolute paths containing the workspace directory", async () => {
+  it("should read an absolute path inside the workspace and offer a relative spelling", async () => {
     // Setup
     const content = "test content";
     await fs.writeFile(testFilePath, content);
@@ -337,10 +337,9 @@ describe("file_read tool", () => {
     // Execute
     const result = (await tool.execute!(args, mockToolCallOptions)) as FileReadToolResult;
 
-    // Assert - Should succeed with auto-correction warning
+    // Assert - Should succeed, with a warning offering a spelling relative to the workspace
     expect(result.success).toBe(true);
     if (result.success) {
-      expect(result.warning).toContain("auto-corrected");
       expect(result.warning).toContain("test.txt"); // Should mention the relative path
       expect(result.content).toContain("test content");
     }

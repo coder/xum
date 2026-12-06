@@ -32,14 +32,12 @@ import { PlatformPaths } from "@/node/utils/paths.main";
 export function expandTilde(filePath: string): string {
   // Canonical and legacy local homes expand through getXumHome so XUM_ROOT/MUX_ROOT
   // and development suffixes preserve test/sandbox isolation.
-  const productHomeSuffix = getLocalProductHomeTildeSuffix(filePath);
+  const productHomeSuffix = getLocalProductHomeTildeSuffix(filePath, path.sep === "\\");
   if (productHomeSuffix !== undefined) {
-    const xumHome = getXumHome();
-    const normalizedSuffix = productHomeSuffix.replace(/[/\\]+/g, path.sep);
-    return normalizedSuffix ? path.join(xumHome, normalizedSuffix) : xumHome;
+    return path.join(getXumHome(), productHomeSuffix);
   }
 
-  return PlatformPaths.expandHome(filePath);
+  return PlatformPaths.expandUserHome(filePath);
 }
 
 /**

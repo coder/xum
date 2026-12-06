@@ -212,35 +212,38 @@ export class PlatformPaths {
     // ~/.mux / ~/.cmux paths resolve through the same boundary so older configs remain portable.
     const xumRoot = resolveXumEnvironmentValue("ROOT", env);
     if (xumRoot) {
-      const productHomeSuffix = getLocalProductHomeTildeSuffix(filePath);
+      const productHomeSuffix = getLocalProductHomeTildeSuffix(filePath, isWindowsPlatform());
       if (productHomeSuffix !== undefined) {
         const normalizedXumRoot = xumRoot.replace(/[\\/]+$/g, "");
         const sep = getSeparator();
-        const normalizedRest = productHomeSuffix.replace(/[\\/]+/g, sep);
-        return normalizedXumRoot + (normalizedRest ? sep + normalizedRest : "");
+        return (
+          normalizedXumRoot +
+          (productHomeSuffix ? sep + productHomeSuffix.replaceAll("/", sep) : "")
+        );
       }
     }
 
-    if (filePath === "~") {
-      return getHomeDir() || filePath;
-    }
+    return PlatformPaths.expandUserHome(filePath);
+  }
 
-    // Handle Unix-style ~/path
-    if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
-      const home = getHomeDir();
-      if (!home) return filePath;
-      const sep = getSeparator();
-      const rest = filePath.slice(2);
-      return home + (rest ? sep + rest.replace(/[\\/]+/g, sep) : "");
+  /**
+   * Expand `~` to the user's home: `~` and `~/path`, plus `~\path` on Windows only, where `\`
+   * separates names (elsewhere a backslash belongs to a name, so `~\x` is a relative name).
+   * Handles %USERPROFILE% on Windows. Without a home the path stays as it is.
+   */
+  static expandUserHome(filePath: string): string {
+    const home = getHomeDir();
+    if (!home) {
+      return filePath;
     }
-
-    // Handle Windows %USERPROFILE% environment variable
-    if (isWindowsPlatform() && filePath.includes("%USERPROFILE%")) {
-      const home = getHomeDir();
-      if (!home) return filePath;
+    const windows = isWindowsPlatform();
+    if (filePath === "~" || filePath.startsWith("~/") || (windows && filePath.startsWith("~\\"))) {
+      const rest = filePath.slice(1);
+      return home + (windows ? rest.replace(/[\\/]+/g, "\\") : rest);
+    }
+    if (windows) {
       return filePath.replace(/%USERPROFILE%/g, home);
     }
-
     return filePath;
   }
 

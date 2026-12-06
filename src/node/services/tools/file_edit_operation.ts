@@ -116,9 +116,9 @@ export async function executeFileEditOperation<TMetadata>({
 > {
   try {
     const {
-      correctedPath: validatedPath,
       warning: pathWarning,
       resolvedPath,
+      reportedPath,
     } = await resolvePathWithinCwd(
       filePath,
       config.cwd,
@@ -126,9 +126,8 @@ export async function executeFileEditOperation<TMetadata>({
       "write",
       fileToolSandboxContext(config)
     );
-    filePath = validatedPath;
 
-    // Validate plan mode access restrictions
+    // Validate plan mode access restrictions: the plan lock compares the path as asked.
     const planModeError = await validatePlanModeAccess(filePath, config);
     if (planModeError) {
       return planModeError;
@@ -169,7 +168,7 @@ export async function executeFileEditOperation<TMetadata>({
       if (fileStat.isDirectory) {
         return {
           success: false,
-          error: `Path is a directory, not a file: ${resolvedPath}`,
+          error: `Path is a directory, not a file: ${reportedPath}`,
         };
       }
 
@@ -241,7 +240,7 @@ export async function executeFileEditOperation<TMetadata>({
         }
       }
 
-      const diff = generateDiff(resolvedPath, originalContent, operationResult.newContent);
+      const diff = generateDiff(reportedPath, originalContent, operationResult.newContent);
 
       return {
         success: true,
@@ -256,7 +255,8 @@ export async function executeFileEditOperation<TMetadata>({
       };
     });
 
-    return waitForFileEditOrAbort(lockedEditPromise, abortSignal, () => !writeStarted);
+    // Awaited here, so the catch below turns a rejection of the locked edit into a result.
+    return await waitForFileEditOrAbort(lockedEditPromise, abortSignal, () => !writeStarted);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error) {
       const nodeError = error as { code?: string };

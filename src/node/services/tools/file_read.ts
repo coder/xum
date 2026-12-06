@@ -24,12 +24,12 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
     ): Promise<FileReadToolResult> => {
       // Note: abortSignal available but not used - file reads are fast and complete quickly
 
-      let filePath = path;
+      const filePath = path;
       try {
         const {
-          correctedPath: validatedPath,
           warning: pathWarning,
           resolvedPath,
+          reportedPath,
         } = await resolvePathWithinCwd(
           filePath,
           config.cwd,
@@ -37,7 +37,6 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
           "read",
           fileToolSandboxContext(config)
         );
-        filePath = validatedPath;
 
         // Check if file exists using runtime
         let fileStat;
@@ -56,7 +55,7 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
         if (fileStat.isDirectory) {
           return {
             success: false,
-            error: `Path is a directory, not a file: ${resolvedPath}`,
+            error: `Path is a directory, not a file: ${reportedPath}`,
           };
         }
 

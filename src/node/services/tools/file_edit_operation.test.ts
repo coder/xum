@@ -73,6 +73,32 @@ describe("executeFileEditOperation", () => {
       expect(normalizeCallForFilePath.basePath).toBe(testCwd);
     }
   });
+
+  test("returns an error result when the locked edit rejects with a non-runtime error", async () => {
+    // A spawn that throws (Node refuses some command strings) rejects the locked edit with a
+    // TypeError, which is no RuntimeError; the pipeline must still answer with a result.
+    const mockRuntime = {
+      stat: jest.fn<() => Promise<never>>().mockRejectedValue(new TypeError("spawn refused")),
+      normalizePath: jest.fn<(targetPath: string, basePath: string) => string>(
+        (targetPath: string, basePath: string) =>
+          targetPath === "." ? basePath : `${basePath}/${targetPath}`
+      ),
+    } as unknown as Runtime;
+
+    const result = await executeFileEditOperation({
+      config: {
+        sessionLocks: nodeSessionLocks,
+        cwd: "/remote/workspace/dir",
+        runtime: mockRuntime,
+        runtimeTempDir: "/tmp",
+        ...getTestDeps(),
+      },
+      filePath: "file.txt",
+      operation: () => ({ success: true, newContent: "", metadata: {} }),
+    });
+
+    expect(result.success).toBe(false);
+  });
 });
 
 describe("executeFileEditOperation outside-cwd access", () => {

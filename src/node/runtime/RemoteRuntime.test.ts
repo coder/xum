@@ -8,7 +8,7 @@ import { PassThrough, Writable } from "node:stream";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import type { ExecOptions, ExecStream } from "./Runtime";
 import type { SpawnResult } from "./RemoteRuntime";
-import { execBuffered } from "@/node/utils/runtime/helpers";
+import { execBuffered, writeFileString } from "@/node/utils/runtime/helpers";
 import {
   MISSING_CWD_COMMANDS,
   MULTI_LINE_COMMAND_CASES,
@@ -453,4 +453,49 @@ describe("RemoteRuntime.exec multi-line commands", () => {
       });
     });
   }
+});
+
+/** A ShellRemoteRuntime whose file commands run in `root`, a folder on this host. */
+class RootShellRemoteRuntime extends ShellRemoteRuntime {
+  constructor(private readonly root: string) {
+    super(root);
+  }
+
+  protected override getBasePath(): string {
+    return this.root;
+  }
+}
+
+describe("RemoteRuntime.writeFile when the write fails", () => {
+  // Longer than a name may be (255 bytes on Linux).
+  const tooLong = "n".repeat(300);
+
+  it.skipIf(noShellTransport)(
+    "leaves no folder it created and keeps the folders that existed",
+    async () => {
+      const root = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), "remote-write-fail-"))
+      );
+      try {
+        await fs.mkdir(path.join(root, "kept"));
+        const runtime = new RootShellRemoteRuntime(root);
+        // The first fails in mkdir -p, the second when it writes its temp file.
+        for (const target of [
+          path.join(root, "kept", "a", tooLong, "file.txt"),
+          path.join(root, "kept", "a", "b", tooLong),
+        ]) {
+          const failed = await writeFileString(runtime, target, "x").then(
+            () => false,
+            () => true
+          );
+          expect({ failed, left: await fs.readdir(path.join(root, "kept")) }).toEqual({
+            failed: true,
+            left: [],
+          });
+        }
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }
+  );
 });

@@ -282,6 +282,38 @@ function killInitHook(proc: ChildProcess): void {
   }
 }
 
+/**
+ * The folders a write must create to hold a file in `folder`, deepest first: `folder` and each
+ * missing folder above it, up to the first entry that exists.
+ */
+async function foldersToCreate(folder: string): Promise<string[]> {
+  const missing: string[] = [];
+  // The file system's root always exists, so the walk ends.
+  for (let current = folder; !(await entryExists(current)); current = path.dirname(current)) {
+    missing.push(current);
+  }
+  return missing;
+}
+
+/** Whether anything (a file, a folder, a link) is at `entry`. */
+function entryExists(entry: string): Promise<boolean> {
+  return fsPromises.lstat(entry).then(
+    () => true,
+    () => false
+  );
+}
+
+/**
+ * Removes the folders a failed write created (foldersToCreate's list, deepest first). Each goes
+ * with rmdir, never a recursive rm, so a folder that a concurrent writer filled stays, and so do
+ * the folders above it; a folder the write never reached is skipped.
+ */
+async function removeCreatedFolders(created: readonly string[]): Promise<void> {
+  for (const folder of created) {
+    await fsPromises.rmdir(folder).catch(() => undefined);
+  }
+}
+
 // The PATH of Xum's own commands outside the agent sandbox: macOS System Integrity Protection
 // keeps these folders read-only, also for extraWritePaths. /usr/local/bin is not one of them
 // (Homebrew on Intel owns it).
@@ -650,6 +682,14 @@ export abstract class LocalBaseRuntime implements Runtime {
     let writer: WritableStreamDefaultWriter<Uint8Array>;
     let resolvedPath: string;
     let originalMode: number | undefined;
+    // A write that fails leaves no folder of its own: its temp file goes, then the folders it
+    // created (the file-tool path oracle's failed-write law).
+    let createdFolders: string[] = [];
+    const failWrite = async (error: unknown): Promise<never> => {
+      await fsPromises.unlink(tempPath).catch(() => undefined);
+      await removeCreatedFolders(createdFolders);
+      throw error;
+    };
 
     return new WritableStream<Uint8Array>({
       async start() {
@@ -666,7 +706,13 @@ export abstract class LocalBaseRuntime implements Runtime {
 
         // Create parent directories if they don't exist
         const parentDir = path.dirname(resolvedPath);
-        await fsPromises.mkdir(parentDir, { recursive: true });
+        createdFolders = await foldersToCreate(parentDir);
+        try {
+          await fsPromises.mkdir(parentDir, { recursive: true });
+        } catch (error) {
+          await removeCreatedFolders(createdFolders);
+          throw error;
+        }
 
         // Use a unique temp path so parallel writers never race on the same
         // intermediate file before the final atomic rename.
@@ -676,11 +722,11 @@ export abstract class LocalBaseRuntime implements Runtime {
         writer = webStream.getWriter();
       },
       async write(chunk: Uint8Array) {
-        await writer.write(chunk);
+        await writer.write(chunk).catch(failWrite);
       },
       async close() {
         // Close the writer and rename to final location
-        await writer.close();
+        await writer.close().catch(failWrite);
         try {
           // If we have original permissions, apply them to temp file before rename
           if (originalMode !== undefined) {
@@ -688,10 +734,12 @@ export abstract class LocalBaseRuntime implements Runtime {
           }
           await fsPromises.rename(tempPath, resolvedPath);
         } catch (err) {
-          throw new RuntimeErrorClass(
-            `Failed to write file ${filePath}: ${getErrorMessage(err)}`,
-            "file_io",
-            err
+          await failWrite(
+            new RuntimeErrorClass(
+              `Failed to write file ${filePath}: ${getErrorMessage(err)}`,
+              "file_io",
+              err
+            )
           );
         }
       },
@@ -703,6 +751,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         } catch {
           // Ignore errors cleaning up temp file
         }
+        await removeCreatedFolders(createdFolders);
         throw new RuntimeErrorClass(
           `Failed to write file ${filePath}: ${String(reason)}`,
           "file_io"
@@ -755,14 +804,9 @@ export abstract class LocalBaseRuntime implements Runtime {
   }
 
   normalizePath(targetPath: string, basePath: string): string {
-    // For local runtime, use Node.js path resolution
-    // Handle special case: current directory
-    const target = targetPath.trim();
-    if (target === ".") {
-      return path.resolve(basePath);
-    }
+    // For local runtime, use Node.js path resolution (`.` resolves to basePath itself).
     // Expand tildes before resolving (~ is not expanded by path.resolve)
-    const expanded = expandTilde(target);
+    const expanded = expandTilde(targetPath.trim());
     return path.resolve(basePath, expanded);
   }
 
