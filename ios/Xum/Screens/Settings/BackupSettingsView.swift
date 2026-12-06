@@ -131,7 +131,7 @@ struct BackupSettingsView: View {
         Section {
             HStack {
                 Button(action == .save ? "Saving..." : "Save settings") { Task { await save() } }
-                    .buttonStyle(.borderedProminent)
+                    .primaryActionStyle(controlSize: .regular)
                     .disabled(busy || !dirty)
                     .keyboardShortcut("s", modifiers: [.control, .option])
                 Spacer()

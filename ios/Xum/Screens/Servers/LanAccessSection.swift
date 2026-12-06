@@ -46,7 +46,7 @@ struct LanAccessSection: View {
                     .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 Spacer()
                 Button("Refresh") { Task { await load() } }.buttonStyle(.bordered).disabled(loading || saving)
-                Button(saving ? "Applying..." : "Apply") { Task { await apply() } }.buttonStyle(.borderedProminent).disabled(loading || saving)
+                Button(saving ? "Applying..." : "Apply") { Task { await apply() } }.primaryActionStyle(controlSize: .regular).disabled(loading || saving)
             }
             if let error { Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive) }
         } header: { SettingsHeader("LAN / VPN access") } footer: {
