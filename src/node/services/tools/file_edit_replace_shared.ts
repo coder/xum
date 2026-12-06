@@ -10,7 +10,7 @@ import {
   NOTE_READ_FILE_FIRST_RETRY,
   type FileEditReplaceStringToolArgs,
 } from "@/common/types/tools";
-import { findOccurrenceOffsets } from "@/common/utils/occurrenceOffsets";
+import { occurrenceOffsets } from "@/common/utils/occurrenceOffsets";
 
 import { convertNewlines, detectFileEol, normalizeNewlinesToLF } from "./eol";
 
@@ -39,6 +39,10 @@ export type OperationOutcome = OperationResult | OperationError;
 export type StringReplaceArgs = FileEditReplaceStringToolArgs;
 
 const MAX_WHITESPACE_HINT_TOKENS = 200;
+// A step is one token of one copy checked. Past the budget the note is the generic one; within
+// it the slowest 1 MiB file found takes about 0.1 s on Node 24. Decision by Thomas Kosiewski
+// (GitHub ThomasK33), 2026-12-06.
+const WHITESPACE_HINT_STEP_BUDGET = 4_000_000;
 
 /**
  * The agent-note hint for a search string that is missing from the file only because its
@@ -51,29 +55,25 @@ export function whitespaceMismatchHint(content: string, needle: string): string 
   // has no place here either. One of whitespace only has no token, and so no place.
   const tokens = needle.match(/\S+/gu);
   if (tokens === null) return undefined;
-  // Checking a place costs a step per token, and a file can hold a place at nearly every
-  // character, so a huge needle gets the generic note instead of a slow search.
+  // Checking a place costs a step per token, so a huge needle gets the generic note.
   if (tokens.length > MAX_WHITESPACE_HINT_TOKENS) return undefined;
-  const places = loosePlaces(content, tokens);
-  // Two near matches: naming the first could send the retry to the wrong block. Places that
-  // overlap (`a a` in `aaa`) count as two.
-  if (places.length !== 1) return undefined;
-  const line = content.slice(0, places[0]).split("\n").length;
+  const place = nearMatchPlace(content, tokens);
+  if (place === undefined) return undefined;
+  const line = content.slice(0, place).split("\n").length;
   return `It matches the text at line ${line} only when whitespace is ignored: the indentation (tabs vs spaces), trailing spaces or line breaks differ. Read the file around line ${line}, copy its exact whitespace, then retry.`;
 }
 
 /**
- * Every place (an index into the file, ascending) where the tokens follow one another with any
- * whitespace or none between them. Tokens are not empty and hold no whitespace, so a place is the
- * joined tokens found in the file's text with its whitespace taken out, where the file has
- * whitespace inside that stretch only where a token starts. Knuth-Morris-Pratt finds every copy
- * of the joined tokens in one pass however they repeat, and each copy takes a step per token to
- * check, so a crafted file and needle cannot make the search re-read the file once per character
- * (Codex security review: 14 s on a 1 MiB file; under 0.5 s now). It collects every place, not
- * the first two: a copy that fails costs as much as one that counts, so stopping early would
- * not bound the search.
+ * The one place (an index into the file) where the tokens follow one another with any whitespace
+ * or none between them; undefined for no place, for two, and for a search past its step budget.
+ * Tokens are not empty and hold no whitespace, so a place is a copy of the joined tokens in the
+ * file's text with its whitespace taken out, where the file has whitespace inside that copy only
+ * where a token starts. Knuth-Morris-Pratt finds the copies in one pass however they repeat, and
+ * checking a copy takes a step per token. A crafted file holds a copy at nearly every character,
+ * each failing or each a place (Codex security review: 14 s, then 0.9 s and 62 MiB, on 1 MiB), so
+ * the search stops at the second place, and at the step budget before it.
  */
-function loosePlaces(content: string, tokens: readonly string[]): number[] {
+function nearMatchPlace(content: string, tokens: readonly string[]): number | undefined {
   const joined = tokens.join("");
   // Where each token starts in `joined`: the only places inside a copy where the file may hold
   // whitespace (whitespace after the copy is outside it).
@@ -84,11 +84,14 @@ function loosePlaces(content: string, tokens: readonly string[]): number[] {
     length += token.length;
   }
   const file = squeezeWhitespace(content);
-  const places: number[] = [];
+  let place: number | undefined;
+  let steps = 0;
   // The first run of the file's other text that starts after the copy's first character. Past
   // the last run, runStarts reads undefined, which passes no comparison.
   let run = 0;
-  for (const start of findOccurrenceOffsets(file.text, joined)) {
+  for (const start of occurrenceOffsets(file.text, joined)) {
+    if (steps + tokens.length > WHITESPACE_HINT_STEP_BUDGET) return undefined;
+    steps += tokens.length;
     while (file.runStarts[run] <= start) run++;
     // Pass each run that starts where a token starts, in order.
     let inside = run;
@@ -97,9 +100,12 @@ function loosePlaces(content: string, tokens: readonly string[]): number[] {
     }
     // A run left inside the copy starts inside a token: the copy spans two words of the file.
     if (file.runStarts[inside] < start + joined.length) continue;
-    places.push(file.runAt[run - 1] + start - file.runStarts[run - 1]);
+    // Two near matches: naming the first could send the retry to the wrong block. Places that
+    // overlap (`a a` in `aaa`) count as two.
+    if (place !== undefined) return undefined;
+    place = file.runAt[run - 1] + start - file.runStarts[run - 1];
   }
-  return places;
+  return place;
 }
 
 /**

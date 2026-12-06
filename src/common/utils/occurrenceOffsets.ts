@@ -7,9 +7,16 @@
  * 50 KiB run of "a" searched in a 100 KiB file cost about 1.7 s per pass.
  */
 export function findOccurrenceOffsets(content: string, needle: string): number[] {
-  const offsets: number[] = [];
+  return [...occurrenceOffsets(content, needle)];
+}
+
+/**
+ * The same offsets, found as they are read: a caller that stops early skips the rest of the
+ * search and never holds one offset per copy (a 1 MiB run of "a" holds a million).
+ */
+export function* occurrenceOffsets(content: string, needle: string): Generator<number, void> {
   // No occurrence fits, and the border table below would be as large as the needle.
-  if (needle.length > content.length) return offsets;
+  if (needle.length > content.length) return;
   const borders = borderTable(needle);
   let matched = 0;
   // mutation-equivalent: i === content.length reads NaN, which matches no needle unit
@@ -18,12 +25,11 @@ export function findOccurrenceOffsets(content: string, needle: string): number[]
     while (matched > 0 && unit !== needle.charCodeAt(matched)) matched = borders[matched - 1];
     if (unit === needle.charCodeAt(matched)) matched += 1;
     if (matched === needle.length) {
-      offsets.push(i - needle.length + 1);
+      yield i - needle.length + 1;
       // Fall back to the longest border: the next occurrence can start inside this one.
       matched = borders[matched - 1];
     }
   }
-  return offsets;
 }
 
 /** borders[i] is the length of the longest proper prefix of needle[0..i] that is also its suffix. */

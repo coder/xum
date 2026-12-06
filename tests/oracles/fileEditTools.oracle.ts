@@ -42,27 +42,34 @@
  * ending style survives: no bare CR, no bare LF (PR #1580). For every accepted edit a leading BOM
  * stays, and every file that is not valid UTF-8 is refused untouched, its refusal advising bash
  * (the same Decision). For every needle missing only for its whitespace, the hint names the 1-based
- * start line of its one near match, and no line for zero or two (#2732). For every argument object
- * the schema accepts and every path state, execute returns a result its result schema accepts.
+ * start line of its one near match, and no line for zero or two (#2732). Decision by Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-06: for every needle of more than 200 tokens the note names
+ * no line; for every refused edit the hint's search ends within its budget of 4 000 000 steps or
+ * gives the generic note, a step being one token of one copy of the needle's tokens, joined, in
+ * the file's text without its whitespace, read left to right up to the second near match; and for
+ * every argument object the schema refuses, an issue names the field and the rule it broke. For
+ * every argument object the schema accepts and every path state, execute returns a result its
+ * result schema accepts.
  *
  * The model reads the history's lines, break style, BOM flag and edit text, never production. The
  * driver writes the bytes to a temp file, parses the arguments with the tool's own input schema
  * (the way a model's call arrives), runs execute on a local runtime, and observes the schema's
- * answer, the result and the file read back from disk. Needles are slices of the file's LF text
- * in every break spelling, slices of its stored text (`\r` included, as file_read shows it),
- * vocabulary, or a huge needle (a call's size is the model's: 200 000 line breaks, or a
+ * answer and issues, the result and the file read back from disk. Needles are slices of the
+ * file's LF text in every break spelling, slices of its stored text (`\r` included, as file_read
+ * shows it), vocabulary, or a huge needle (a call's size is the model's: 200 000 line breaks, or a
  * 50 000-character word), with their whitespace reshaped for the hint. Constructed histories reach
  * the edges: the line-delete idiom, a line copied with its `\r`, an anchor once in each spelling
  * of a mixed file, `aa` in `aaa`, a BOM, a Latin-1 byte on another line, counts 0 and -2, an empty
  * old_string over an emoji, a near match that starts with an emoji or whose first word also
  * starts an earlier line, a needle word that the file splits with a space, files of 1 MiB and
- * 1 MiB + 1, a new_string holding old_string (#3763), and `$&`.
+ * 1 MiB + 1, a file of one-letter words whose one near match the search reaches at its last step,
+ * one copy past it, or a megabyte past it, a new_string holding old_string (#3763), and `$&`.
  *
  * Limits. A mixed file's new text takes CRLF, and no rule says which style each region should
  * keep, so such files are judged only by the acceptance laws; lone-CR files are not generated.
  * Only the local runtime is driven: SSH and Docker stream the same stored bytes into the same
- * decode. A needle of more than 200 tokens gets the generic note. Error and advice text, and
- * UTF-16 files, are not judged.
+ * decode. The search's time is not measured: its budget shows in the note. Error and advice text,
+ * except the rule and field a schema issue names, and UTF-16 files, are not judged.
  */
 
 import * as fs from "node:fs/promises";
@@ -78,14 +85,24 @@ import { createFileEditInsertTool } from "@/node/services/tools/file_edit_insert
 import { createFileEditReplaceStringTool } from "@/node/services/tools/file_edit_replace_string";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
+const HINT_DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 
 // ---------------------------------------------------------------------------------------------
 // Vocabulary. Files are lines from LINES; edit text (new_string, content, and needles that are
 // not copied from the file) comes from TEXTS, written with `\n` and spelled per history.
 // ---------------------------------------------------------------------------------------------
 
+// file_edit_replace_shared.ts: a needle of more tokens than this gets the generic note.
+const MAX_HINT_TOKENS = 200;
+// file_edit_replace_shared.ts: the steps the hint's search may take, one per token of each copy it
+// checks (HINT_DECISION).
+const HINT_STEP_BUDGET = 4_000_000;
 // A line of 100 whitespace-separated tokens: two of them make a needle at the hint's token cap.
 const LONG_LINE = Array.from({ length: 100 }, (_, index) => `w${index}`).join(" ");
+// The token cap's worth of one-letter words, the first of two letters. After a line of n
+// single-letter words its letters, joined, occur n + 1 times, and only the last copy is a near
+// match (the others read `aa` across two words), so the search checks a copy per word first.
+const LETTERS_LINE = `aa${" a".repeat(MAX_HINT_TOKENS - 1)}`;
 const LINES: readonly string[] = [
   "alpha",
   "beta",
@@ -105,6 +122,7 @@ const LINES: readonly string[] = [
   "group $1 $$",
   "aaa",
   LONG_LINE,
+  LETTERS_LINE,
 ];
 const TEXTS: readonly string[] = [
   "X",
@@ -138,8 +156,10 @@ const FLOODS: readonly string[] = ["\n".repeat(200_000), `${"x".repeat(50_000)} 
 const FLOOD_LENGTH = 50_000;
 // fileCommon.ts MAX_FILE_SIZE: the size a file may have and still be edited.
 const MAX_FILE_BYTES = 1024 * 1024;
-// file_edit_replace_shared.ts: a needle of more tokens than this gets the generic note.
-const MAX_HINT_TOKENS = 200;
+// Single-letter words before LETTERS_LINE: as many as put its place at the step budget's last
+// step, and the most that keep the file, LETTERS_LINE and its LF within the size limit.
+const WORDS_AT_THE_BUDGET = HINT_STEP_BUDGET / MAX_HINT_TOKENS - 1;
+const WORDS_TO_THE_LIMIT = Math.floor((MAX_FILE_BYTES - LETTERS_LINE.length - 1) / 2);
 const BOM = "\xEF\xBB\xBF";
 // Byte runs that are not UTF-8: a Latin-1 é, a lone continuation byte, an encoded surrogate
 // (CESU-8), an overlong `/`, a truncated four-byte sequence and a byte UTF-8 never uses.
@@ -157,7 +177,16 @@ type Spelling = "lf" | "crlf" | "cr" | "mix";
 type Whitespace = "kept" | "tabs" | "spaces" | "joined" | "trailing";
 type Count = "absent" | null | number;
 type AnchorKind = "after" | "before" | "none" | "both";
-type FileKind = "text" | "empty" | "missing" | "directory" | "invalid" | "random" | "fit" | "over";
+type FileKind =
+  | "text"
+  | "empty"
+  | "missing"
+  | "directory"
+  | "invalid"
+  | "random"
+  | "fit"
+  | "over"
+  | "words";
 
 interface FileHistory {
   lines: number[];
@@ -207,6 +236,8 @@ interface History {
   /** For an invalid file: the line whose start gets which INVALID run. */
   invalid: { line: number; bytes: number };
   random: number[];
+  /** For a words file: how many single-letter words its first line holds. */
+  words: number;
   edit: ReplaceHistory | InsertHistory;
 }
 
@@ -282,6 +313,11 @@ const historyArb = (
       bytes: fc.nat({ max: INVALID.length - 1 }),
     }),
     random: fc.array(fc.nat({ max: 255 }), { maxLength: 40 }),
+    // Around the step budget, and now and then a megabyte of words.
+    words: fc.oneof(
+      { weight: 19, arbitrary: fc.nat({ max: 2 * WORDS_AT_THE_BUDGET }) },
+      { weight: 1, arbitrary: fc.constant(WORDS_TO_THE_LIMIT) }
+    ),
     edit,
   });
 
@@ -350,6 +386,14 @@ const storedText = (segments: readonly Segment[]): string =>
 const lfTextOf = (segments: readonly Segment[]): string =>
   segments.map((segment) => segment.text + (segment.brk === "" ? "" : "\n")).join("");
 
+/** A first line of `count` single-letter words. */
+function worded(segments: Segment[], style: Style, count: number): Segment[] {
+  return [
+    { text: Array(count).fill("a").join(" "), brk: style === "crlf" ? "\r\n" : "\n" },
+    ...segments,
+  ];
+}
+
 /** A first line of `x` that brings the file to exactly `size` bytes. */
 function filled(segments: Segment[], bom: boolean, style: Style, size: number): Segment[] {
   const brk = style === "crlf" ? "\r\n" : "\n";
@@ -378,6 +422,8 @@ function planFile(history: History, segments: Segment[]): PlanFile {
       return textFile(filled(segments, bom, history.file.style, MAX_FILE_BYTES), bom);
     case "over":
       return textFile(filled(segments, bom, history.file.style, MAX_FILE_BYTES + 1), bom);
+    case "words":
+      return textFile(worded(segments, history.file.style, history.words), bom);
     case "random":
       return { kind: "random", bytes: String.fromCharCode(...history.random) };
     case "invalid": {
@@ -459,13 +505,27 @@ function resolve(history: History): Plan {
 type Refusal = "schema" | "file" | "not found" | "not unique" | "count" | "no anchor";
 type Expected =
   | { verdict: "accepted"; bytes: string; editsApplied: number | null }
-  | { verdict: "refused"; refusal: Refusal; near: NearMatch | null }
+  | { verdict: "refused"; refusal: Refusal; near: NearMatch | null; rules: SchemaRule[] }
   | { verdict: "unknown" };
-/** For a needle that does not occur: its tokens, its near matches, and the one's line. */
+/** For a needle that does not occur: its tokens and what the hint's search finds. */
 interface NearMatch {
   tokens: number;
+  /** Near matches found, two at most: the search stops at the second. */
   places: number;
+  /** The one near match's line, when the search found one and ran to the end. */
   line: number | null;
+  /** The steps the search took. */
+  steps: number;
+  /** The search reached its step budget before it could tell one near match from two. */
+  gaveUp: boolean;
+}
+/**
+ * A rule of the input schema that the arguments break: an issue must name one of `fields` in its
+ * path, and its message must match every pattern of `terms` (sources of RegExps).
+ */
+interface SchemaRule {
+  fields: string[];
+  terms: string[];
 }
 
 const lfOf = (text: string): string => text.replace(/\r\n|\r|\n/g, "\n");
@@ -497,49 +557,93 @@ function storedIndex(segments: readonly Segment[], lfIndex: number): number {
   return stored;
 }
 
+/** Whether the tokens follow one another from `start` with any whitespace or none between them. */
+function fitsAt(text: string, start: number, tokens: readonly string[]): boolean {
+  let at = start;
+  return tokens.every((token, index) => {
+    if (index > 0) while (at < text.length && /\s/.test(text[at])) at++;
+    at += token.length;
+    return text.startsWith(token, at - token.length);
+  });
+}
+
 /**
- * Where the needle matches with each of its whitespace runs read as any whitespace or none:
- * every start, overlapping ones too. A needle of whitespace only has no token to match.
+ * Where the needle matches with each of its whitespace runs read as any whitespace or none,
+ * overlapping places too, up to the second. Every such place is a copy of the needle's tokens,
+ * joined, in the text with its whitespace taken out, so the search reads those copies left to
+ * right, and checking one costs a step per token; a copy past HINT_STEP_BUDGET steps ends it
+ * (HINT_DECISION). A needle of whitespace only has no token to match, and one over the token cap
+ * is not searched.
  */
 function nearMatch(text: string, needle: string): NearMatch {
   const tokens = needle.split(/\s+/).filter((token) => token !== "");
+  const near: NearMatch = { tokens: tokens.length, places: 0, line: null, steps: 0, gaveUp: false };
+  if (tokens.length === 0 || tokens.length > MAX_HINT_TOKENS) return near;
+  const squeezed = text.replace(/\s/g, "");
+  // Where in the text each character of the squeezed text sits.
+  const kept: number[] = [];
+  for (let at = 0; at < text.length; at++) if (!/\s/.test(text[at])) kept.push(at);
+  const joined = tokens.join("");
   const starts: number[] = [];
-  if (tokens.length > 0)
-    for (const start of placesOf(text, tokens[0])) {
-      let at = start + tokens[0].length;
-      const fits = tokens.slice(1).every((token) => {
-        while (at < text.length && /\s/.test(text[at])) at++;
-        at += token.length;
-        return text.startsWith(token, at - token.length);
-      });
-      if (fits) starts.push(start);
+  for (
+    let copy = squeezed.indexOf(joined);
+    copy !== -1 && starts.length < 2;
+    copy = squeezed.indexOf(joined, copy + 1)
+  ) {
+    if (near.steps + tokens.length > HINT_STEP_BUDGET) {
+      near.gaveUp = true;
+      break;
     }
-  return {
-    tokens: tokens.length,
-    places: starts.length,
-    line: starts.length === 1 ? text.slice(0, starts[0]).split("\n").length : null,
-  };
+    near.steps += tokens.length;
+    if (fitsAt(text, kept[copy], tokens)) starts.push(kept[copy]);
+  }
+  near.places = starts.length;
+  if (!near.gaveUp && starts.length === 1) near.line = text.slice(0, starts[0]).split("\n").length;
+  return near;
 }
 
-const refused = (refusal: Refusal, near: NearMatch | null = null): Expected => ({
-  verdict: "refused",
-  refusal,
-  near,
-});
+const refused = (
+  refusal: Refusal,
+  near: NearMatch | null = null,
+  rules: SchemaRule[] = []
+): Expected => ({ verdict: "refused", refusal, near, rules });
 
-/** The schema's refusals: an empty old_string or anchor (F-DQ2 A), replace_count 0 or below -1 (F-DQ1 A), two anchors. */
-function schemaRefuses(edit: PlanEdit): boolean {
-  if (edit.tool === "file_edit_replace_string")
-    return (
-      edit.oldString === "" ||
-      (typeof edit.count === "number" && edit.count !== -1 && edit.count < 1)
-    );
-  return edit.anchor === "both" || (edit.anchor !== "none" && edit.at === "");
+/**
+ * The schema's refusals, each with the field and the rule an issue names: an empty old_string or
+ * anchor (F-DQ2 A), replace_count 0 or below -1 (F-DQ1 A), and two anchors.
+ */
+function schemaRules(edit: PlanEdit): SchemaRule[] {
+  // An empty string breaks a minimum length of 1: the issue says 1 or empty.
+  const nonEmpty = (field: string): SchemaRule => ({
+    fields: [field],
+    terms: ["(?<![\\w-])1(?!\\w)|\\bempty\\b"],
+  });
+  const rules: SchemaRule[] = [];
+  if (edit.tool === "file_edit_replace_string") {
+    if (edit.oldString === "") rules.push(nonEmpty("old_string"));
+    if (typeof edit.count === "number" && edit.count !== -1 && edit.count < 1)
+      rules.push({
+        fields: ["replace_count"],
+        terms: ["(?<!\\w)-1(?!\\w)", "(?<![\\w-])1(?!\\w)"],
+      });
+    return rules;
+  }
+  const anchors = {
+    after: ["insert_after"],
+    before: ["insert_before"],
+    none: [],
+    both: ["insert_before", "insert_after"],
+  }[edit.anchor];
+  if (edit.at === "") rules.push(...anchors.map(nonEmpty));
+  if (edit.anchor === "both")
+    rules.push({ fields: anchors, terms: anchors.map((field) => `\\b${field}\\b`) });
+  return rules;
 }
 
 function predict(plan: Plan): Expected {
   const edit = plan.edit;
-  if (schemaRefuses(edit)) return refused("schema");
+  const rules = schemaRules(edit);
+  if (rules.length > 0) return refused("schema", null, rules);
   const file = plan.file;
   if (file.kind === "random") return { verdict: "unknown" };
   // A missing file reads as an empty one for an insert: content alone creates it.
@@ -647,6 +751,14 @@ async function drive(plan: Plan, observe: (checkpoint: string, value: unknown) =
     try {
       parsed = definition.schema.safeParse({ path: FILE_NAME, ...plan.args });
       observe("schema", parsed.success);
+      if (!parsed.success)
+        observe(
+          "issues",
+          parsed.error.issues.map((issue) => ({
+            path: issue.path.map(String),
+            message: issue.message,
+          }))
+        );
     } catch (error) {
       observe("schema", { threw: described(error) });
     }
@@ -684,10 +796,16 @@ async function drive(plan: Plan, observe: (checkpoint: string, value: unknown) =
 // The check's reading of a trace.
 // ---------------------------------------------------------------------------------------------
 
+interface Issue {
+  path: string[];
+  message: string;
+}
 interface Trace {
   /** Whether the input schema accepted the arguments; a schema that threw accepted nothing. */
   schema: boolean;
   schemaThrew: string | undefined;
+  /** The issues of a refusal, none when the schema accepted or threw. */
+  issues: Issue[];
   outcome: Outcome | undefined;
   file: DiskState;
 }
@@ -698,6 +816,7 @@ function traceOf(observations: readonly { checkpoint: string; value: unknown }[]
   return {
     schema: schema === true,
     schemaThrew: typeof schema === "object" ? (schema as { threw: string }).threw : undefined,
+    issues: (value("issues") as Issue[] | undefined) ?? [],
     outcome: value("result") as Outcome | undefined,
     file: value("file") as DiskState,
   };
@@ -743,6 +862,7 @@ const TAGS = [
   "needle in both spellings",
   "old_string across a line break",
   "overlapping copies",
+  "replace_count 1",
   "replace_count above 1",
   "replace_count -1",
   "replace_count above the copies",
@@ -765,6 +885,9 @@ const TAGS = [
   "needle over the token cap",
   "needle of whitespace only",
   "a huge needle",
+  "empty anchor",
+  "near match at the step budget",
+  "search past the step budget",
 ] as const;
 type Tag = (typeof TAGS)[number];
 
@@ -813,6 +936,7 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
   if (edit.tool === "file_edit_replace_string") {
     const count = edit.count;
     tag("empty old_string", edit.oldString === "");
+    tag("replace_count 1", count === 1);
     tag("replace_count above 1", typeof count === "number" && count > 1);
     tag("replace_count -1", count === -1);
     tag("replace_count 0 or below -1", typeof count === "number" && count !== -1 && count < 1);
@@ -839,6 +963,7 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
     tag("insert_before", edit.anchor === "before");
     tag("no anchor", edit.anchor === "none");
     tag("two anchors", edit.anchor === "both");
+    tag("empty anchor", edit.anchor !== "none" && edit.at === "");
     tag(
       "anchor on a missing or empty file",
       (edit.anchor === "after" || edit.anchor === "before") &&
@@ -858,11 +983,13 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
     tag("not unique", expected.refusal === "not unique");
     const near = expected.near;
     if (near !== null) {
-      tag("one near match", near.places === 1);
+      tag("one near match", !near.gaveUp && near.places === 1);
       tag("near matches in two places", near.places > 1);
-      tag("no near match", near.places === 0);
+      tag("no near match", !near.gaveUp && near.places === 0);
       tag("needle at the token cap", near.tokens === MAX_HINT_TOKENS);
       tag("needle over the token cap", near.tokens > MAX_HINT_TOKENS);
+      tag("near match at the step budget", near.line !== null && near.steps === HINT_STEP_BUDGET);
+      tag("search past the step budget", near.gaveUp);
     }
   }
   return tags;
@@ -959,6 +1086,12 @@ const built =
     edit,
     invalid: invalid ?? generated.invalid,
   });
+/** A words history: `words` single-letter words on a first line, then the file's lines. */
+const builtWords =
+  (words: number, file: FileHistory, edit: ReplaceHistory | InsertHistory) =>
+  (generated: History): History => ({ ...built("words", file, edit)(generated), words });
+/** The whole of LETTERS_LINE with its spaces read as tabs, as old_string. */
+const lettersReplace = replaceOf(lfSlice(0, 0, { whole: true, whitespace: "tabs" }), editText("X"));
 
 // ---------------------------------------------------------------------------------------------
 // The laws. All share the plan, the model and the driver; each has its own histories.
@@ -972,6 +1105,9 @@ const MISSING_OR_EMPTY = "missing or empty file";
 const STYLE_SURVIVES = "line-ending style survives";
 const BYTES_STAY = "bytes outside the edit stay";
 const HINT_LINE = "hint names the right line";
+const LONG_NEEDLE = "a needle over the token cap names no line";
+const STEP_BUDGET = "the hint's search keeps its step budget";
+const SCHEMA_NAMES = "a schema issue names its field and rule";
 const NO_THROW = "no throw";
 
 const COMMON = { resolve, model: predict, driver: drive, reached } as const;
@@ -983,6 +1119,11 @@ const withFile = (trace: readonly { checkpoint: string; value: unknown }[], byte
     observation.checkpoint === "file"
       ? { ...observation, value: { kind: "file", bytes } }
       : observation
+  );
+/** The trace with the schema's issues replaced. */
+const withIssues = (trace: readonly { checkpoint: string; value: unknown }[], issues: Issue[]) =>
+  trace.map((observation) =>
+    observation.checkpoint === "issues" ? { ...observation, value: issues } : observation
   );
 /** The trace with the tool's result replaced. */
 const withResult = (trace: readonly { checkpoint: string; value: unknown }[], outcome: Outcome) =>
@@ -1261,6 +1402,7 @@ oracleProperty({
       "empty old_string",
       "replace_count above the copies",
       "needle in both spellings",
+      "replace_count 1",
       "replace_count above 1",
       "replace_count -1",
     ]),
@@ -1302,6 +1444,12 @@ oracleProperty({
           fileOf("mixed", ["k", "v", "k", "v"], { crlfAt: [false, false, true, true] }),
           replaceOf(lfSlice(0, 3), editText("X"))
         ),
+      },
+      {
+        // 1 is the smallest count the schema takes besides -1.
+        name: "replace_count 1 on its one copy",
+        enters: ["replace_count 1"],
+        build: built("text", fileOf("lf", ["k", "v"]), replaceOf(lfSlice(0, 1), editText("X"), 1)),
       },
       {
         name: "two of three copies",
@@ -1793,6 +1941,36 @@ function namedLines(note: string | undefined): number[] {
     ...new Set([...(note ?? "").matchAll(/\bline (\d+)\b/g)].map((match) => Number(match[1]))),
   ];
 }
+/** The trace with a refusal whose note names `line`. */
+const withNamedLine = (trace: readonly { checkpoint: string; value: unknown }[], line: number) =>
+  withResult(trace, {
+    returned: {
+      success: false,
+      error: "old_string not found",
+      note: `It matches the text at line ${line} only when whitespace is ignored.`,
+    },
+    valid: true,
+  });
+/** The refusal's result, and its near match, when the needle does not occur. */
+function nearRefusal(
+  observations: readonly { checkpoint: string; value: unknown }[],
+  expected: Expected
+): { note: string | undefined; near: NearMatch } | undefined {
+  const result = returned(traceOf(observations));
+  if (expected.verdict !== "refused" || expected.near === null || result?.success !== false)
+    return undefined;
+  return { note: result.note, near: expected.near };
+}
+
+// Text files, and now and then one whose first line holds single-letter words.
+const hintHistories = historyArb(
+  fc.oneof(
+    { weight: 19, arbitrary: textKind },
+    { weight: 1, arbitrary: fc.constant<FileKind>("words") }
+  ),
+  ANY_STYLE,
+  anyEdit(6)
+);
 
 oracleProperty({
   id: "file-edit-hint-names-the-right-line",
@@ -1807,19 +1985,19 @@ oracleProperty({
     authority:
       'file_edit_replace_shared.ts whitespaceMismatchHint (#2732): "It names the 1-based line where the whitespace-insensitive match starts", "Two near matches: naming the first could send the retry to the wrong block"; file_edit_replace_shared.test.ts "names the line of a whitespace-only mismatch" and "names no line when nothing matches even ignoring whitespace"; file_edit_insert.test.ts "names the line of a guard that differs only in whitespace".',
     limits:
-      "A needle of more than 200 tokens gets the generic note, which this law does not judge. A needle of whitespace only has no place. Lines are counted by LF, as no generated file holds a lone CR.",
+      "A needle of more than 200 tokens, and a search that needs a step past its budget, get the generic note, which their own laws judge. A needle of whitespace only has no place. Lines are counted by LF, as no generated file holds a lone CR.",
   },
   histories: {
-    arbitrary: historyArb(textKind, ANY_STYLE, anyEdit(6)),
+    arbitrary: hintHistories,
     ...RUNS,
     ...reach([
       "one near match",
       "near matches in two places",
       "no near match",
       "needle at the token cap",
-      "needle over the token cap",
       "needle of whitespace only",
       "CRLF file",
+      "near match at the step budget",
     ]),
     constructed: [
       {
@@ -1923,34 +2101,27 @@ oracleProperty({
         ),
       },
       {
-        name: "a needle over the token cap",
-        enters: ["needle over the token cap"],
-        build: built(
-          "text",
-          fileOf("lf", ["alpha", LONG_LINE, LONG_LINE]),
-          replaceOf(lfSlice(0, 0, { whole: true, whitespace: "tabs" }), editText("X"))
-        ),
+        // The search checks a copy per word of line 1, each MAX_HINT_TOKENS steps, and finds
+        // its place on line 2 at the budget's last step.
+        name: "a near match at the step budget's last step",
+        enters: ["near match at the step budget", "one near match"],
+        build: builtWords(WORDS_AT_THE_BUDGET, fileOf("lf", [LETTERS_LINE]), lettersReplace),
       },
     ],
   },
   ...COMMON,
   check: (_plan, observations, expected) => {
-    const trace = traceOf(observations);
-    const result = returned(trace);
-    if (
-      expected.verdict !== "refused" ||
-      expected.near === null ||
-      expected.near.tokens > MAX_HINT_TOKENS ||
-      result?.success !== false
-    )
+    const refusal = nearRefusal(observations, expected);
+    if (refusal === undefined || refusal.near.tokens > MAX_HINT_TOKENS || refusal.near.gaveUp)
       return pass;
+    const line = refusal.near.line;
     return (
       differs(
         "result",
         HINT_LINE,
-        namedLines(result.note),
-        expected.near.line === null ? [] : [expected.near.line],
-        expected.near.line === null
+        namedLines(refusal.note),
+        line === null ? [] : [line],
+        line === null
           ? "the note names a line though no one place matches"
           : "the note does not name the one near match's line"
       ) ?? pass
@@ -1961,15 +2132,233 @@ oracleProperty({
       name: "the first of two near matches named",
       law: HINT_LINE,
       history: { constructed: "the same near match on two lines" },
+      corrupt: (trace) => withNamedLine(trace, 1),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "file-edit-long-needle-names-no-line",
+  owns: [
+    "src/node/services/tools/file_edit_replace_shared.ts#handleStringReplace",
+    "src/node/services/tools/file_edit_replace_shared.ts#whitespaceMismatchHint",
+    "src/node/services/tools/file_edit_insert.ts#insertContent",
+  ],
+  law: {
+    statement:
+      "For every edit refused because old_string or the anchor does not occur, whose needle holds more than 200 tokens (runs of characters that are not whitespace), the note names no line, however its near matches fall.",
+    authority: `${HINT_DECISION}: FE-P1, "for every needle of more than 200 tokens, the note names no line" (file_edit_replace_shared.ts MAX_WHITESPACE_HINT_TOKENS).`,
+    limits: "Which generic note the refusal gives is not judged.",
+  },
+  histories: {
+    arbitrary: hintHistories,
+    ...RUNS,
+    ...reach(["needle over the token cap"]),
+    constructed: [
+      {
+        // One near match, which a needle of 200 tokens would name.
+        name: "a needle over the token cap",
+        enters: ["needle over the token cap"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha", LONG_LINE, LONG_LINE]),
+          replaceOf(lfSlice(0, 0, { whole: true, whitespace: "tabs" }), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor over the token cap",
+        enters: ["needle over the token cap"],
+        build: built(
+          "text",
+          fileOf("crlf", [LETTERS_LINE, "beta"]),
+          insertOf("after", lfSlice(0, 0, { whole: true, whitespace: "tabs" }), editText("X"))
+        ),
+      },
+    ],
+  },
+  ...COMMON,
+  check: (_plan, observations, expected) => {
+    const refusal = nearRefusal(observations, expected);
+    if (refusal === undefined || refusal.near.tokens <= MAX_HINT_TOKENS) return pass;
+    return (
+      differs(
+        "result",
+        LONG_NEEDLE,
+        namedLines(refusal.note),
+        [],
+        "the note names a line for a needle over the token cap"
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "the one near match of a needle over the cap named",
+      law: LONG_NEEDLE,
+      history: { constructed: "a needle over the token cap" },
+      corrupt: (trace) => withNamedLine(trace, 2),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "file-edit-hint-search-keeps-its-step-budget",
+  owns: [
+    "src/node/services/tools/file_edit_replace_shared.ts#handleStringReplace",
+    "src/node/services/tools/file_edit_replace_shared.ts#whitespaceMismatchHint",
+    "src/node/services/tools/file_edit_insert.ts#insertContent",
+  ],
+  law: {
+    statement:
+      "For every edit refused because old_string or the anchor does not occur, the hint's search ends within its budget of 4 000 000 steps or gives the generic note: it reads the copies of the needle's tokens, joined, in the file's text with its whitespace taken out, left to right up to the second near match, a step is one token of one copy checked, and a search that needs a step past the budget names no line.",
+    authority: `${HINT_DECISION}: FE-H Option A, the hint stops after two places and has a total step budget of a few million steps, past which it gives the generic note; FE-P3, "for every refused edit, the hint search ends within the step budget or gives the generic note". Codex security review of PR #8255: the search took 0.9 s and 62 MiB on a 1 MiB file.`,
+    limits:
+      "The search's time and memory are not measured: the budget shows in the note. A search that ends within the budget is judged by the hint-names-the-right-line law.",
+  },
+  histories: {
+    arbitrary: hintHistories,
+    ...RUNS,
+    ...reach(["search past the step budget"]),
+    constructed: [
+      {
+        // The search would check half a million copies, each MAX_HINT_TOKENS steps, before the
+        // one near match on line 2.
+        name: "a megabyte of single-letter words before the near match",
+        enters: ["search past the step budget"],
+        build: builtWords(WORDS_TO_THE_LIMIT, fileOf("lf", [LETTERS_LINE]), lettersReplace),
+      },
+      {
+        name: "an anchor's near match one copy past the step budget",
+        enters: ["search past the step budget"],
+        build: builtWords(
+          WORDS_AT_THE_BUDGET + 1,
+          fileOf("lf", [LETTERS_LINE]),
+          insertOf("after", lfSlice(0, 0, { whole: true, whitespace: "tabs" }), editText("X"))
+        ),
+      },
+    ],
+  },
+  ...COMMON,
+  check: (_plan, observations, expected) => {
+    const refusal = nearRefusal(observations, expected);
+    if (!refusal?.near.gaveUp) return pass;
+    return (
+      differs(
+        "result",
+        STEP_BUDGET,
+        namedLines(refusal.note),
+        [],
+        "the note names a line though the search needed a step past its budget"
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "the near match past the budget named",
+      law: STEP_BUDGET,
+      history: { constructed: "a megabyte of single-letter words before the near match" },
+      corrupt: (trace) => withNamedLine(trace, 2),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "file-edit-schema-issue-names-its-field-and-rule",
+  owns: [
+    "src/common/utils/tools/toolDefinitions.ts#FileEditReplaceStringArgsObjectSchema",
+    "src/common/utils/tools/toolDefinitions.ts#FileEditInsertArgsObjectSchema",
+  ],
+  law: {
+    statement:
+      "For every argument object the input schema refuses for one of these tools' rules (an empty old_string or anchor, replace_count 0 or below -1, both anchors), an issue names the field in its path and the rule it broke in its message: the minimum length 1, the counts -1 and 1, or both anchors.",
+    authority: `${HINT_DECISION}: FE-P2, "for every argument object the schema refuses, the issue names the rule it broke and the field"; toolDefinitions.ts FileEditReplaceStringArgsObjectSchema and FileEditInsertArgsObjectSchema.`,
+    limits:
+      "The rest of an issue's wording is not judged, nor arguments of the wrong type, which no history makes.",
+  },
+  histories: {
+    arbitrary: historyArb(textKind, SINGLE, anyEdit(1)),
+    ...RUNS,
+    ...reach(["empty old_string", "replace_count 0 or below -1", "two anchors", "empty anchor"]),
+    constructed: [
+      {
+        name: "an empty old_string",
+        enters: ["empty old_string"],
+        build: built("text", fileOf("lf", ["alpha"]), replaceOf(vocab(""), editText("X"))),
+      },
+      {
+        name: "replace_count 0",
+        enters: ["replace_count 0 or below -1"],
+        build: built("text", fileOf("lf", ["alpha"]), replaceOf(lfSlice(0, 5), editText("X"), 0)),
+      },
+      {
+        name: "an empty old_string with replace_count -2",
+        enters: ["empty old_string", "replace_count 0 or below -1"],
+        build: built("text", fileOf("lf", ["alpha"]), replaceOf(vocab(""), editText("X"), -2)),
+      },
+      {
+        name: "both anchors",
+        enters: ["two anchors"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"]),
+          insertOf("both", lfSlice(0, 5), editText("X"))
+        ),
+      },
+      {
+        name: "an empty insert_before",
+        enters: ["empty anchor"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"]),
+          insertOf("before", lfSlice(0, 0), editText("X"))
+        ),
+      },
+      {
+        name: "both anchors empty",
+        enters: ["two anchors", "empty anchor"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"]),
+          insertOf("both", lfSlice(0, 0), editText("X"))
+        ),
+      },
+    ],
+  },
+  ...COMMON,
+  check: (_plan, observations, expected) => {
+    if (expected.verdict !== "refused") return pass;
+    const issues = traceOf(observations).issues;
+    for (const rule of expected.rules) {
+      const named = issues.some(
+        (issue) =>
+          rule.fields.includes(issue.path[0]) &&
+          rule.terms.every((term) => new RegExp(term, "u").test(issue.message))
+      );
+      if (!named)
+        return violation(
+          "issues",
+          `no issue names ${rule.fields.join(" or ")} with ${rule.terms.join(" and ")}`,
+          SCHEMA_NAMES,
+          { actual: issues, expected: rule }
+        );
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the count's issue without its rule",
+      law: SCHEMA_NAMES,
+      history: { constructed: "replace_count 0" },
       corrupt: (trace) =>
-        withResult(trace, {
-          returned: {
-            success: false,
-            error: "old_string not found",
-            note: "It matches the text at line 1 only when whitespace is ignored.",
-          },
-          valid: true,
-        }),
+        withIssues(trace, [{ path: ["replace_count"], message: "Invalid input" }]),
+    },
+    {
+      name: "the anchors' issue without its field",
+      law: SCHEMA_NAMES,
+      history: { constructed: "both anchors" },
+      corrupt: (trace) =>
+        withIssues(trace, [
+          { path: [], message: "Provide only one of insert_before or insert_after (not both)." },
+        ]),
     },
   ],
 });

@@ -209,3 +209,29 @@ test("file_edit_replace_string names no line for a word of old_string that the f
   expect(result.success).toBe(false);
   if (!result.success) expect(result.note).not.toMatch(/\bline \d/u);
 });
+
+// Codex security review: a crafted file can hold a copy of the needle's letters at nearly every
+// character. Before the step budget, this file cost 0.3 s and named the line.
+test("file_edit_replace_string names no line when the near match lies past the hint's step budget", () => {
+  const letters = `aa${" a".repeat(199)}`;
+  const words = Array<string>(500_000).fill("a").join(" ");
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: letters.replaceAll(" ", "\t"), new_string: "z" },
+    `${words}\n${letters}\n`
+  );
+
+  expect(result.success).toBe(false);
+  if (!result.success) expect(result.note).not.toMatch(/\bline \d/u);
+});
+
+// The search stops at the second near match: before, it held an offset for each of a million
+// copies (62 MiB).
+test("file_edit_replace_string names no line for a needle with two near matches in a megabyte of one letter", () => {
+  const result = handleStringReplace(
+    { path: "f.txt", old_string: Array<string>(200).fill("a").join("\t"), new_string: "z" },
+    "a".repeat(1024 * 1024)
+  );
+
+  expect(result.success).toBe(false);
+  if (!result.success) expect(result.note).not.toMatch(/\bline \d/u);
+});
