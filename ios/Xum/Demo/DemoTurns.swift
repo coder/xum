@@ -112,7 +112,14 @@ extension DemoServer {
 
     func answer(_ kind: String, _ body: JSONValue?, missing: (String) -> String) -> Reply {
         guard let id = body?["workspaceId"]?.string, let toolCallId = body?["toolCallId"]?.string, let body else { return .badRequest }
-        guard let waiting = state.turns[id]?.waiting.removeValue(forKey: "\(kind):\(toolCallId)") else { return .failure(.string(missing(id))) }
+        guard let waiting = state.turns[id]?.waiting.removeValue(forKey: "\(kind):\(toolCallId)") else {
+            // workspaceService.answerAskUserQuestion's fallback: a question its stopped turn left
+            // in history is finalized there. A running turn's questions all have a live waiter.
+            if kind == "question", state.turns[id] == nil, finishSavedQuestion(id, toolCallId, answers: body["answers"] ?? [:]) {
+                return .success()
+            }
+            return .failure(.string(missing(id)))
+        }
         waiting.yield(body)
         waiting.finish()
         return .success()
@@ -214,12 +221,36 @@ extension DemoServer {
         case .question(let args):
             let call = callStart(id, "ask_user_question", args)
             let answers = try await wait(id, messageId, "question", call)["answers"] ?? [:]
-            let pairs = (answers.object ?? [:]).sorted { $0.key < $1.key }.map { "\"\($0.key)\"=\"\($0.value.string ?? "")\"" }.joined(separator: ", ")
-            let summary = pairs.isEmpty ? "User has answered your questions. You can now continue with the user's answers in mind."
-                : "User has answered your questions: \(pairs). You can now continue with the user's answers in mind."
-            callEnd(id, call, "ask_user_question", ["summary": .string(summary),
-                                                    "ui_only": ["ask_user_question": ["questions": args["questions"] ?? [], "answers": answers]]])
+            callEnd(id, call, "ask_user_question", Self.questionResult(args, answers: answers))
         }
+    }
+
+    /// The ask_user_question tool's result for these answers.
+    nonisolated private static func questionResult(_ args: JSONValue, answers: JSONValue) -> JSONValue {
+        let pairs = (answers.object ?? [:]).sorted { $0.key < $1.key }.map { "\"\($0.key)\"=\"\($0.value.string ?? "")\"" }.joined(separator: ", ")
+        let summary = pairs.isEmpty ? "User has answered your questions. You can now continue with the user's answers in mind."
+            : "User has answered your questions: \(pairs). You can now continue with the user's answers in mind."
+        return ["summary": .string(summary), "ui_only": ["ask_user_question": ["questions": args["questions"] ?? [], "answers": answers]]]
+    }
+
+    /// Answers an unanswered question saved in history and tells subscribers, as the server's
+    /// synthetic `tool-call-end` does. False when no such question is saved.
+    private func finishSavedQuestion(_ id: String, _ toolCallId: String, answers: JSONValue) -> Bool {
+        guard let rows = state.histories[id] else { return false }
+        for (r, row) in rows.enumerated().reversed() {
+            guard let parts = row["parts"]?.array,
+                  let i = parts.firstIndex(where: { $0["toolCallId"]?.string == toolCallId && $0["toolName"]?.string == "ask_user_question" }) else { continue }
+            guard parts[i]["state"]?.string != "output-available", let messageId = row["id"]?.string else { return false }
+            let result = Self.questionResult(parts[i]["input"] ?? [:], answers: answers)
+            var updated = parts
+            updated[i] = parts[i].setting("state", "output-available").setting("output", result)
+            state.histories[id]?[r] = row.setting("parts", .array(updated))
+            publish(.chat(id), event(id, "tool-call-end", ["messageId": .string(messageId), "toolCallId": .string(toolCallId),
+                                                          "toolName": "ask_user_question", "result": result, "timestamp": .number(Self.now())],
+                                     message: false))
+            return true
+        }
+        return false
     }
 
     private func deltas(_ id: String, _ messageId: String, _ type: String, part: String, _ text: String) async throws {

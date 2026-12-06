@@ -137,6 +137,30 @@ struct DemoModeTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// A question left open by Stop can still be answered: the saved call is finished in history,
+    /// so the card goes now and stays gone once the chat is opened again.
+    @Test func aQuestionLeftByStopCanStillBeAnswered() async throws {
+        let (app, seen, _) = try await enter()
+        let chat = try await open(app, "9d03f6a1be")
+        try await chat.send("One question, then stop", model: model, agentId: "exec", thinking: .medium)
+        await demoWait { chat.pendingQuestion != nil }
+        try await chat.interrupt()
+        await demoWait { !chat.isStreaming && chat.lifecyclePhase == "interrupted" }
+        let question = try #require(chat.pendingQuestion)
+        try await chat.answer(toolCallId: question.toolCallId, answers: [question.questions[0].question: "Shared cache"], options: [:])
+        #expect(chat.lastError == nil)
+        await demoWait { chat.pendingQuestion == nil }
+        #expect(chat.pendingQuestion == nil)
+
+        chat.stop()
+        chat.start()
+        await demoWait { chat.caughtUp }
+        #expect(chat.pendingQuestion == nil)
+        #expect(chat.messages.last?.tools.first { $0.id == question.toolCallId }?.state == .done)
+        app.exitDemo()
+        #expect(seen.all.isEmpty)
+    }
+
     /// The queue's Send now stops the turn and runs the queued message next, as a real server
     /// does; a plain Stop would hand it back to the draft instead.
     @Test func sendNowRunsTheQueuedMessageAsTheNextTurn() async throws {
