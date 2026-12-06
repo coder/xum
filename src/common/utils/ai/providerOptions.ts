@@ -21,7 +21,7 @@ import type {
 import type { ProviderName } from "@/common/constants/providers";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
-import assert from "@/common/utils/assert";
+import { assertNever } from "@/common/utils/assertNever";
 import type {
   AnthropicEffortLevel,
   OpenAIReasoningMode,
@@ -214,9 +214,8 @@ function geminiThinkingConfig(
         : GEMINI_THINKING_LEVELS[effectiveThinking];
     return { includeThoughts: true, thinkingLevel };
   }
-  // Gemini 2.5 uses thinkingBudget
-  const budget = GEMINI_THINKING_BUDGETS[effectiveThinking];
-  return { includeThoughts: true, ...(budget > 0 && { thinkingBudget: budget }) };
+  // Gemini 2.5 uses thinkingBudget; "off" returned above, so every budget here is positive.
+  return { includeThoughts: true, thinkingBudget: GEMINI_THINKING_BUDGETS[effectiveThinking] };
 }
 
 /**
@@ -339,15 +338,23 @@ interface BedrockProviderOptions {
  * wire (direct Anthropic or Bedrock). `effort` is set only for models with the
  * effort parameter; `thinking` is undefined when the request omits it.
  */
-interface AnthropicThinkingShape {
-  usesAdaptiveThinking: boolean;
-  effort?: AnthropicEffortLevel;
-  thinking?:
-    | { type: "adaptive"; summarized: boolean }
-    | { type: "enabled"; budgetTokens: number }
-    | { type: "disabled" }
-    | { type: "between_tools" };
-}
+type AnthropicThinkingShape =
+  | {
+      /** Adaptive thinking: the effort always goes out; `thinking` is omitted for the default. */
+      kind: "adaptive";
+      effort: AnthropicEffortLevel;
+      thinking?:
+        | { type: "adaptive"; summarized: boolean }
+        | { type: "disabled" }
+        | { type: "between_tools" };
+    }
+  | {
+      /** Manual budget thinking (Claude 4.5 and older); only Opus 4.5 also takes an effort. */
+      kind: "budget";
+      effort?: AnthropicEffortLevel;
+      thinking?: { type: "enabled"; budgetTokens: number };
+    };
+type AdaptiveThinkingShape = Extract<AnthropicThinkingShape, { kind: "adaptive" }>;
 
 /**
  * Per-model Anthropic thinking rules, shared by the direct and Bedrock routes so
@@ -387,7 +394,7 @@ function resolveAnthropicThinkingShape(
           summarized: anthropicAdaptiveGeneration(capabilityModel),
         } as const);
   return {
-    usesAdaptiveThinking: true,
+    kind: "adaptive",
     effort: getAnthropicEffort(level, capabilityModel),
     ...(thinking && { thinking }),
   };
@@ -427,7 +434,7 @@ function budgetThinkingShape(
 ): AnthropicThinkingShape {
   const budgetTokens = ANTHROPIC_THINKING_BUDGETS[level];
   return {
-    usesAdaptiveThinking: false,
+    kind: "budget",
     ...(capModelName.includes("opus-4-5") && {
       effort: getAnthropicEffort(level, capabilityModel),
     }),
@@ -436,7 +443,7 @@ function budgetThinkingShape(
 }
 
 /** The "off" thinking field of an adaptive model; undefined omits `thinking`. */
-function adaptiveModelOffThinking(capabilityModel: string): AnthropicThinkingShape["thinking"] {
+function adaptiveModelOffThinking(capabilityModel: string): AdaptiveThinkingShape["thinking"] {
   if (anthropicSupportsBetweenToolsThinking(capabilityModel)) {
     return { type: "between_tools" };
   }
@@ -470,12 +477,18 @@ function bedrockClaudeCapabilityModel(
  * overshoots, and Bedrock reasoning signatures are not yet kept for replay.
  */
 function buildBedrockClaudeOptions(shape: AnthropicThinkingShape): ProviderOptions {
-  return shape.usesAdaptiveThinking ? bedrockAdaptiveClaudeOptions(shape) : {};
+  switch (shape.kind) {
+    case "adaptive":
+      return bedrockAdaptiveClaudeOptions(shape);
+    case "budget":
+      return {};
+    default:
+      return assertNever(shape);
+  }
 }
 
-function bedrockAdaptiveClaudeOptions(shape: AnthropicThinkingShape): ProviderOptions {
+function bedrockAdaptiveClaudeOptions(shape: AdaptiveThinkingShape): ProviderOptions {
   const effort = shape.effort;
-  assert(effort != null, "adaptive Claude thinking always carries an effort");
   if (shape.thinking?.type === "disabled") {
     return {
       bedrock: {
