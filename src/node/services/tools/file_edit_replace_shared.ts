@@ -10,8 +10,9 @@ import {
   NOTE_READ_FILE_FIRST_RETRY,
   type FileEditReplaceStringToolArgs,
 } from "@/common/types/tools";
+import { occurrenceOffsets } from "@/common/utils/occurrenceOffsets";
 
-import { convertNewlines, detectFileEol } from "./eol";
+import { convertNewlines, detectFileEol, normalizeNewlinesToLF } from "./eol";
 
 interface OperationMetadata {
   edits_applied: number;
@@ -38,6 +39,10 @@ export type OperationOutcome = OperationResult | OperationError;
 export type StringReplaceArgs = FileEditReplaceStringToolArgs;
 
 const MAX_WHITESPACE_HINT_TOKENS = 200;
+// A step is one token of one copy checked. Past the budget the note is the generic one; within
+// it the slowest 1 MiB file found takes about 0.1 s on Node 24. Decision by Thomas Kosiewski
+// (GitHub ThomasK33), 2026-12-06.
+const WHITESPACE_HINT_STEP_BUDGET = 4_000_000;
 
 /**
  * The agent-note hint for a search string that is missing from the file only because its
@@ -46,29 +51,109 @@ const MAX_WHITESPACE_HINT_TOKENS = 200;
  * text. The edit itself stays exact: the hint never applies the near match.
  */
 export function whitespaceMismatchHint(content: string, needle: string): string | undefined {
-  // Without whitespace the needle is a literal that the exact search already missed.
-  if (!/\s/u.test(needle) || needle.trim() === "") return undefined;
-  const tokens = needle.trim().split(/\s+/u);
-  // The search costs about file length x token count on a failed edit, so a huge needle gets the
-  // generic note instead of a slow (or stack-overflowing) regex.
+  // A needle without whitespace is one token, a literal the exact search already missed, so it
+  // has no place here either. One of whitespace only has no token, and so no place.
+  const tokens = needle.match(/\S+/gu);
+  if (tokens === null) return undefined;
+  // Checking a place costs a step per token, so a huge needle gets the generic note.
   if (tokens.length > MAX_WHITESPACE_HINT_TOKENS) return undefined;
-  // Each whitespace run in the needle may be any whitespace (or none) in the file. Tokens hold
-  // no whitespace, so no two `\s*` are adjacent.
-  const pattern = new RegExp(tokens.map(escapeRegExp).join("\\s*"), "gu");
-  const match = pattern.exec(content);
-  // Two near matches: naming the first could send the retry to the wrong block.
-  if (match === null || pattern.exec(content) !== null) return undefined;
-  const line = content.slice(0, match.index).split("\n").length;
+  const place = nearMatchPlace(content, tokens);
+  if (place === undefined) return undefined;
+  const line = content.slice(0, place).split("\n").length;
   return `It matches the text at line ${line} only when whitespace is ignored: the indentation (tabs vs spaces), trailing spaces or line breaks differ. Read the file around line ${line}, copy its exact whitespace, then retry.`;
 }
 
-function oldStringNotFoundNote(content: string, oldString: string): string {
-  const next = whitespaceMismatchHint(content, oldString) ?? NOTE_READ_FILE_FIRST_RETRY;
-  return `${EDIT_FAILED_NOTE_PREFIX} The old_string does not exist in the file. ${next}`;
+/**
+ * The one place (an index into the file) where the tokens follow one another with any whitespace
+ * or none between them; undefined for no place, for two, and for a search past its step budget.
+ * Tokens are not empty and hold no whitespace, so a place is a copy of the joined tokens in the
+ * file's text with its whitespace taken out, where the file has whitespace inside that copy only
+ * where a token starts. Knuth-Morris-Pratt finds the copies in one pass however they repeat, and
+ * checking a copy takes a step per token. A crafted file holds a copy at nearly every character,
+ * each failing or each a place (Codex security review: 14 s, then 0.9 s and 62 MiB, on 1 MiB), so
+ * the search stops at the second place, and at the step budget before it.
+ */
+function nearMatchPlace(content: string, tokens: readonly string[]): number | undefined {
+  const joined = tokens.join("");
+  // Where each token after the first starts in `joined`: the only places inside a copy where the
+  // file may hold whitespace (whitespace before or after the copy is outside it).
+  const tokenStarts: number[] = [];
+  let length = tokens[0].length;
+  for (const token of tokens.slice(1)) {
+    tokenStarts.push(length);
+    length += token.length;
+  }
+  const file = squeezeWhitespace(content);
+  let place: number | undefined;
+  let steps = 0;
+  for (const start of occurrenceOffsets(file.units, joined)) {
+    if (steps + tokens.length > WHITESPACE_HINT_STEP_BUDGET) return undefined;
+    steps += tokens.length;
+    // The whitespace inside the copy, less the whitespace where its tokens start: what is left
+    // lies inside a token, so the copy spans two words of the file.
+    let misplaced = file.removed[start + joined.length - 1] - file.removed[start];
+    for (const tokenStart of tokenStarts) {
+      misplaced -= file.removed[start + tokenStart] - file.removed[start + tokenStart - 1];
+    }
+    if (misplaced !== 0) continue;
+    // Two near matches: naming the first could send the retry to the wrong block. Places that
+    // overlap (`a a` in `aaa`) count as two.
+    if (place !== undefined) return undefined;
+    place = start + file.removed[start];
+  }
+  return place;
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+/**
+ * The file's UTF-16 units with its whitespace taken out, and for each how many whitespace units
+ * the file holds before it: two typed arrays the size of the file, and no object per whitespace
+ * run (Codex security review: a number pair and a match per run took 67 MB on 1 MiB of `a `).
+ */
+function squeezeWhitespace(content: string): { units: Uint16Array; removed: Int32Array } {
+  const units = new Uint16Array(content.length);
+  const removed = new Int32Array(content.length);
+  // A sticky test reads one unit and builds nothing; every whitespace character is one unit.
+  const whitespace = /\s/y;
+  let kept = 0;
+  for (let at = 0; at !== content.length; at++) {
+    whitespace.lastIndex = at;
+    if (whitespace.test(content)) continue;
+    units[kept] = content.charCodeAt(at);
+    removed[kept] = at - kept;
+    kept++;
+  }
+  return { units: units.subarray(0, kept), removed };
+}
+
+/** A refused edit: its error, and the agent note that the file is unchanged and what to do next. */
+function editFailed(error: string, next: string): OperationError {
+  return { success: false, error, note: `${EDIT_FAILED_NOTE_PREFIX} ${next}` };
+}
+
+/**
+ * A file's text with each line break (`\r\n`, or a `\r` or `\n` alone) read as one `\n` (#1580),
+ * so a needle's LF text found in it matches any break of the file and never starts or ends
+ * inside a `\r\n`. A needle is searched for as text, never compiled into a pattern: its size is
+ * the model's to choose.
+ */
+export interface LineBreakView {
+  text: string;
+  /** The file's index for an index of `text`; ask in increasing order, it walks the file once. */
+  at: (index: number) => number;
+}
+
+export function lineBreakView(content: string): LineBreakView {
+  // Where each `\r\n` sits in `text`: the k-th one is k characters left of its place in the file.
+  const pairs = Array.from(content.matchAll(/\r\n/g), (pair, k) => pair.index - k);
+  let passed = 0;
+  return {
+    text: normalizeNewlinesToLF(content),
+    at: (index) => {
+      // Past the last pair, `pairs[passed]` is undefined and the comparison false.
+      while (pairs[passed] < index) passed++;
+      return index + passed;
+    },
+  };
 }
 
 /**
@@ -79,72 +164,52 @@ export function handleStringReplace(
   originalContent: string
 ): OperationOutcome {
   const replaceCount = args.replace_count ?? 1;
+  const file = lineBreakView(originalContent);
+  const needle = normalizeNewlinesToLF(args.old_string);
+  const replacement = convertNewlines(args.new_string, detectFileEol(originalContent));
 
-  const fileEol = detectFileEol(originalContent);
-  const oldStringExact = args.old_string;
-  const oldStringCoerced = convertNewlines(args.old_string, fileEol);
-  const newStringCoerced = convertNewlines(args.new_string, fileEol);
-
-  // Prefer an exact match, but retry with normalized newline styles so Windows
-  // CRLF files can be edited using model-generated LF strings.
-  let oldStringToMatch = oldStringExact;
-  if (
-    !originalContent.includes(oldStringToMatch) &&
-    oldStringCoerced !== oldStringExact &&
-    originalContent.includes(oldStringCoerced)
-  ) {
-    oldStringToMatch = oldStringCoerced;
+  // The text around the copies replace_count counts, left to right without overlap.
+  const parts = file.text.split(needle);
+  const copies = parts.length - 1;
+  if (copies === 0) {
+    return editFailed(
+      "old_string not found in file. The text to replace must exist in the file.",
+      `The old_string does not exist in the file. ${whitespaceMismatchHint(originalContent, args.old_string) ?? NOTE_READ_FILE_FIRST_RETRY}`
+    );
   }
 
-  if (!originalContent.includes(oldStringToMatch)) {
-    return {
-      success: false,
-      error: "old_string not found in file. The text to replace must exist in the file.",
-      note: oldStringNotFoundNote(originalContent, args.old_string),
-    };
+  // A count of 1 asks for the one place old_string is: a copy that overlaps it (`aa` twice in
+  // `aaa`) is a second place too, so the search for one starts a character after the first.
+  if (replaceCount === 1 && file.text.includes(needle, parts[0].length + 1)) {
+    return editFailed(
+      `old_string matches more than one place in the file (${copies} without counting overlaps). Either expand the context to make it unique or set replace_count to -1 to replace every copy.`,
+      "The old_string matched more than one location. Add more surrounding context to make it unique, or set replace_count=-1 to replace all occurrences."
+    );
   }
 
-  const parts = originalContent.split(oldStringToMatch);
-  const occurrences = parts.length - 1;
-
-  if (replaceCount === 1 && occurrences > 1) {
-    return {
-      success: false,
-      error: `old_string appears ${occurrences} times in the file. Either expand the context to make it unique or set replace_count to ${occurrences} or -1.`,
-      note: `${EDIT_FAILED_NOTE_PREFIX} The old_string matched ${occurrences} locations. Add more surrounding context to make it unique, or set replace_count=${occurrences} to replace all occurrences.`,
-    };
+  if (replaceCount > copies) {
+    return editFailed(
+      `replace_count is ${replaceCount} but old_string only appears ${copies} time(s) in the file.`,
+      `The replace_count=${replaceCount} is too high. Retry with replace_count=${copies} or -1.`
+    );
   }
 
-  if (replaceCount > occurrences && replaceCount !== -1) {
-    return {
-      success: false,
-      error: `replace_count is ${replaceCount} but old_string only appears ${occurrences} time(s) in the file.`,
-      note: `${EDIT_FAILED_NOTE_PREFIX} The replace_count=${replaceCount} is too high. Retry with replace_count=${occurrences} or -1.`,
-    };
+  // The file's own text up to each replaced copy, then the replacement as a literal; the copies
+  // are found in the original text, so none is found inside a replacement that holds old_string.
+  const replaced = parts.slice(0, replaceCount === -1 ? copies : replaceCount);
+  let newContent = "";
+  let at = 0;
+  for (const part of replaced) {
+    newContent += originalContent.slice(file.at(at), file.at(at + part.length)) + replacement;
+    at += part.length + needle.length;
   }
-
-  let newContent: string;
-  let editsApplied: number;
-
-  if (replaceCount === -1) {
-    newContent = parts.join(newStringCoerced);
-    editsApplied = occurrences;
-  } else {
-    // Rebuild from the pre-split parts so matching cannot resume inside
-    // just-inserted text when new_string contains old_string.
-    const countToReplace = Math.max(replaceCount, 0);
-    const tail = parts.slice(countToReplace + 1);
-    newContent =
-      parts.slice(0, countToReplace + 1).join(newStringCoerced) +
-      (tail.length > 0 ? oldStringToMatch + tail.join(oldStringToMatch) : "");
-    editsApplied = countToReplace;
-  }
+  newContent += originalContent.slice(file.at(at));
 
   return {
     success: true,
     newContent,
     metadata: {
-      edits_applied: editsApplied,
+      edits_applied: replaced.length,
     },
   };
 }

@@ -13,15 +13,17 @@ import {
 import { fileToolSandboxContext } from "@/node/services/agentSandbox/fileToolSandbox";
 import { RuntimeError } from "@/node/runtime/Runtime";
 import type { Runtime } from "@/node/runtime/Runtime";
-import { readFileString, writeFileString } from "@/node/utils/runtime/helpers";
+import { readFileBytes, writeFileString } from "@/node/utils/runtime/helpers";
 import { getErrorMessage } from "@/common/utils/errors";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { decodeEditableText, type EditableText } from "./editableText";
 
 type FileEditOperationResult<TMetadata> =
   | {
       success: true;
       newContent: string;
-      metadata: TMetadata;
+      /** What the tool's result adds; an operation without any omits it. */
+      metadata?: TMetadata;
     }
   | {
       success: false;
@@ -103,6 +105,29 @@ async function waitForFileEditOrAbort<TMetadata>(
 }
 
 /**
+ * The file's text for an edit, or why it cannot be edited. The bytes are decoded here, not by a
+ * lenient reader: the edit writes back every byte it read, so only text that decodes exactly may
+ * be edited (every runtime's readFile streams the stored bytes, so SSH and Docker files decode
+ * the same way).
+ */
+async function readEditableFile(
+  runtime: Runtime,
+  path: string,
+  abortSignal?: AbortSignal
+): Promise<EditableText> {
+  let bytes: Uint8Array;
+  try {
+    bytes = await readFileBytes(runtime, path, abortSignal);
+  } catch (err) {
+    if (err instanceof RuntimeError) {
+      return { success: false, error: err.message };
+    }
+    throw err;
+  }
+  return decodeEditableText(bytes);
+}
+
+/**
  * Shared execution pipeline for file edit tools.
  * Handles validation, file IO, diff generation, and common error handling.
  */
@@ -181,27 +206,16 @@ export async function executeFileEditOperation<TMetadata>({
         };
       }
 
-      // Read file content using runtime helper
-      let originalContent: string;
-      try {
-        originalContent = await readFileString(config.runtime, resolvedPath, abortSignal);
-      } catch (err) {
-        if (err instanceof RuntimeError) {
-          return {
-            success: false,
-            error: err.message,
-          };
-        }
-        throw err;
+      const read = await readEditableFile(config.runtime, resolvedPath, abortSignal);
+      if (!read.success) {
+        return read;
       }
+      const originalContent = read.text;
 
       const operationResult = await operation(originalContent);
+      // The refusal as the operation built it, agent-only note included.
       if (!operationResult.success) {
-        return {
-          success: false,
-          error: operationResult.error,
-          note: operationResult.note, // Pass through agent-only message
-        };
+        return operationResult;
       }
 
       const abortedBeforeWrite = getAbortedFileEditResult(abortSignal);
