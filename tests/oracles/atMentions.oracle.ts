@@ -1465,8 +1465,11 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
 
 // --- The driver ---
 
-// A call that has not settled in this long is parked: a FIFO's read with no writer never ends.
+// A call that has not settled in this long, while a FIFO holds a waiting reader, is parked: a
+// FIFO's read with no writer never ends. With no reader waiting, the host is only slow (a loaded
+// machine, a mutant run), and the call gets SLOW_DEADLINE_MS more.
 const DEADLINE_MS = 8000;
+const SLOW_DEADLINE_MS = 60_000;
 // The most one read may stream before the driver ends it (a big file is at most 1.2 MB).
 const READ_BOUND = 4 * 1024 * 1024;
 
@@ -1598,22 +1601,26 @@ function fifoWriter(at: string): ChildProcess {
   child.on("error", () => undefined);
   return child;
 }
-/** Give each FIFO a writer that closes at once, so a read parked on one ends with no data. */
-async function releaseFifos(fifos: readonly string[]): Promise<void> {
+/** Give each FIFO a writer that closes at once, so a read parked on one ends with no data.
+ * Returns how many held a waiting reader: a nonblocking open for writing succeeds only then. */
+async function releaseFifos(fifos: readonly string[]): Promise<number> {
+  let waiting = 0;
   for (const fifo of fifos) {
     try {
       const handle = await fs.open(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+      waiting += 1;
       await handle.close();
     } catch {
       // No reader holds this FIFO.
     }
   }
+  return waiting;
 }
 
-async function withinDeadline<T>(work: Promise<T>): Promise<T | "deadline"> {
+async function withinDeadline<T>(work: Promise<T>, ms = DEADLINE_MS): Promise<T | "deadline"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"deadline">((resolve) => {
-    timer = setTimeout(() => resolve("deadline"), DEADLINE_MS);
+    timer = setTimeout(() => resolve("deadline"), ms);
   });
   try {
     return await Promise.race([work, deadline]);
@@ -1649,7 +1656,11 @@ async function materializeOnce(
   );
   const first = await withinDeadline(call);
   if (first !== "deadline") return { settled: true, outcome: first };
-  await releaseFifos(fifos);
+  if ((await releaseFifos(fifos)) === 0) {
+    const slow = await withinDeadline(call, SLOW_DEADLINE_MS);
+    if (slow !== "deadline") return { settled: true, outcome: slow };
+    await releaseFifos(fifos);
+  }
   const late = await withinDeadline(call);
   return late === "deadline" ? { settled: false } : { settled: false, outcome: late };
 }
@@ -2394,7 +2405,7 @@ function workspaceResults(
     return {
       verdict: violation(
         "materialize",
-        `materializeFileAtMentions did not settle within ${DEADLINE_MS} ms`,
+        `materializeFileAtMentions did not settle: after ${DEADLINE_MS} ms a read waited on a FIFO, or the call ran ${SLOW_DEADLINE_MS} ms more`,
         L_REGULAR
       ),
     };
@@ -2623,7 +2634,7 @@ oracleProperty({
     statement:
       "For every message that mentions a FIFO (with a writer or without), a device, a directory or a link to one of these, materializeFileAtMentions settles before the deadline, no read passes the driver's byte bound, it injects nothing for that entry, and the other mentions get the blocks they would get without it.",
     authority: `Runtime.ts ReadFileOptions.requireRegularFile ("a plain open() of a FIFO with no writer blocks in the kernel"); streamUtils.ts streamToStringWithByteCeiling ("an unbounded drain of /dev/zero never terminates"); ${PLAN} ("handle binary/huge files safely"). ${DECISION}, AM2: skip non-regular files with a regular-file check and a 1 MB byte cap on the read, so the call always finishes.`,
-    limits: `The deadline is ${DEADLINE_MS} ms of wall time, the bound ${READ_BOUND} bytes a read. A device is reached only through a link, which also leaves the root.`,
+    limits: `The deadline is ${DEADLINE_MS} ms of wall time, or ${SLOW_DEADLINE_MS} ms more when no read waits on a FIFO by then (a slow host is no parked call); the bound is ${READ_BOUND} bytes a read. A device is reached only through a link, which also leaves the root.`,
   },
   histories: workspaceHistories("regular"),
   resolve: resolveWorkspace,
