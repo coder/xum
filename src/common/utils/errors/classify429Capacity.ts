@@ -19,15 +19,12 @@ const BILLING_429_MARKERS = [
   "usage_limit_exceeded",
 ] as const;
 
-function stringifyData(data: unknown): string {
-  if (data == null) {
-    return "";
-  }
-
+/** The data as JSON, or nothing when there is none (JSON.stringify(undefined)) or it cannot be. */
+function stringifyData(data: unknown): string | undefined {
   try {
     return JSON.stringify(data);
   } catch {
-    return "";
+    return undefined;
   }
 }
 
@@ -40,7 +37,8 @@ export function classify429Capacity(input: {
   data?: unknown;
   responseBody?: string | null;
 }): Capacity429Kind {
-  const corpus = [input.message ?? "", input.responseBody ?? "", stringifyData(input.data)]
+  // join() reads a missing part (null or undefined) as empty.
+  const corpus = [input.message, input.responseBody, stringifyData(input.data)]
     .join("\n")
     .toLowerCase();
 
