@@ -273,6 +273,35 @@ struct DemoTurnTests {
         }
     }
 
+    /// A one-shot override (`skipAiSettingsPersistence`) runs its turn without replacing the chat's
+    /// saved model and thinking level; a normal send saves them.
+    @Test func aOneShotSendLeavesTheSavedSettingsAlone() async throws {
+        let demo = DemoServer()
+        let client = APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: demo.transport)
+        func saved() async throws -> JSONValue? {
+            try await client.call("workspace/list").array?.first { $0["id"]?.string == workspaceId }?["aiSettingsByAgent"]?["exec"]
+        }
+        // Each turn is checked once it runs, then stopped: the scripts rotate, and one waits for an answer.
+        func run(_ model: String, _ thinking: String, oneShot: Bool) async throws {
+            var options: [String: JSONValue] = ["model": .string(model), "agentId": "exec", "thinkingLevel": .string(thinking)]
+            if oneShot { options["skipAiSettingsPersistence"] = true }
+            let turn = Task { try? await client.call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": "Run the tests", "options": .object(options)]) }
+            for _ in 0..<500 {
+                if try await client.call("workspace/activity/list")[workspaceId]?["streaming"]?.bool == true { break }
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            try await client.call("workspace/interruptStream", ["workspaceId": .string(workspaceId)])
+            #expect(await turn.value?["success"]?.bool == true)
+        }
+        try await run("anthropic:claude-sonnet-5-5", "medium", oneShot: false)
+        let before = try await saved()
+        #expect(before?["model"]?.string == "anthropic:claude-sonnet-5-5")
+        try await run("openai:gpt-6", "high", oneShot: true)
+        #expect(try await saved() == before)
+        try await run("openai:gpt-6", "high", oneShot: false)
+        #expect(try await saved()?["model"]?.string == "openai:gpt-6")
+    }
+
     /// Stop partway through the answer keeps the text already shown in the saved partial row, so
     /// a chat opened again does not lose it.
     @Test func stopMidAnswerKeepsTheShownText() async throws {

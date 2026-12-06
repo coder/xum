@@ -154,7 +154,8 @@ extension DemoServer {
         state.turns[id] = DemoTurn(messageId: messageId, model: model, agentId: agentId, thinkingLevel: thinking,
                                    historySequence: sequence + 1, startTime: now)
         setActivity(id, streaming: true)
-        saveSettings(id)
+        // maybePersistAISettingsFromOptions: a one-shot override leaves the saved defaults alone.
+        if options["skipAiSettingsPersistence"]?.bool != true { saveSettings(id) }
         lifecycle(id, "preparing")
         let script = DemoScript.pick(state.fixtures.scripts, message: text, after: state.lastScripts[id])
         state.lastScripts[id] = script?.id
