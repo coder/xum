@@ -36,7 +36,12 @@
  * injects nothing and the call always finishes ("regular files only, and every call finishes").
  * Each block shows the file's own lines with a truthful label and note ("the block tells the
  * truth"), within the budgets and caps above, cut to fit rather than dropped ("budgets and caps").
- * Nothing throws, and the same input gives the same answer ("no throw, same answer twice").
+ * Nothing throws, and the same input gives the same answer ("no throw, same answer twice"). A
+ * file that holds NUL injects nothing ("binary files inject nothing"). A block from a file read
+ * whole hands the file-change tracker that read's content and modification time ("the recorded
+ * state is the read's"). Every read has ended, failed or been cancelled when the call settles
+ * ("every read is closed"), and on the host-local runtime no command runs ("host-local expansion
+ * runs no command").
  *
  * Two grammars feed the laws. Message histories are lists of parts (a mention with a left and a
  * right context, joined mentions, prose, emails, code spans, fences, URLs, a bare `@`), and the
@@ -45,18 +50,21 @@
  * directories, links in and out of the root, to `/dev/zero` and dangling) and a local or SSH
  * runtime. The model resolves every path through its own tree, never through `fs.realpath`, and
  * predicts each block byte for byte. The driver builds the tree in a temp folder, records every
- * path production stats or reads, bounds each read at 4 MB, and gives each call a deadline:
- * a FIFO with no writer would park its read forever, and nothing else can see that.
+ * path production stats or reads and where each read stands when the call settles, bounds each
+ * read at 4 MB, counts the commands production runs through the runtime's exec (on the local
+ * runtime a stand-in that starts no process), and gives each call a deadline: a FIFO with no
+ * writer would park its read forever, and nothing else can see that.
  *
  * Limits: a mention's path holds no whitespace and no `#`, and a path ending in a stripped
  * character, a `'s` or a `:10` suffix keeps it. A bare `@` gives the composer an empty query,
- * which no law judges. A file that holds NUL or invalid UTF-8 is not generated. A link points to a
+ * which no law judges. A file that holds invalid UTF-8 is not generated. A link points to a
  * root entry, outside or nowhere, never to another link, and `outside/back` links back to the
  * root. The SSH runtime is a stand-in with SSHRuntime's prototype that runs its commands with
  * `sh` on this host, under remote paths the host cannot resolve.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import * as fs from "node:fs/promises";
@@ -83,6 +91,10 @@ import {
 
 const PLAN = 'The feature plan of commit b9635075d ("Syntax + semantics (spec)")';
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const DELEGATED_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+// The expansion this oracle's PR rewrote: fileAtMentions.ts at commit 88996b40d.
+const BASE = "fileAtMentions.ts at 88996b40d (the expansion before this rewrite)";
 
 // The budgets the laws state (fileAtMentions.ts MAX_MENTION_FILES, MAX_TOTAL_BYTES,
 // MAX_BYTES_PER_FILE, MAX_LINES_PER_FILE, MAX_LINE_BYTES; fileCommon.ts MAX_FILE_SIZE).
@@ -132,6 +144,8 @@ function returnedOrThrew<T>(
 }
 
 const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+// A file's content as its digest, so a trace holds no copy of a 1 MB file.
+const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 // ---------------------------------------------------------------------------------------------
 // Message grammar: "typed mentions are found" and "the composer agrees with the backend"
@@ -832,13 +846,19 @@ const UNITS = [
   "x\ty",
   "<b>&",
   "0123456789",
+  "\u0000",
 ];
+// The last unit, NUL, makes a binary file: a line of it is drawn rarely.
+const NUL_UNIT = UNITS.length - 1;
 interface LineSpec {
   unit: number;
   count: number;
 }
 const lineSpec: fc.Arbitrary<LineSpec> = fc.record({
-  unit: fc.nat({ max: UNITS.length - 1 }),
+  unit: fc.oneof(
+    { weight: 40, arbitrary: fc.nat({ max: NUL_UNIT - 1 }) },
+    { weight: 1, arbitrary: fc.constant(NUL_UNIT) }
+  ),
   count: fc.oneof(
     { weight: 8, arbitrary: fc.nat({ max: 12 }) },
     { weight: 1, arbitrary: fc.integer({ min: 900, max: 5000 }) }
@@ -1022,7 +1042,11 @@ const workspaceHistory: fc.Arbitrary<WorkspaceHistory> = fc.record({
 
 // --- The plan: the tree, written out, and the message ---
 
-type TreeNode = { kind: "text"; content: string } | { kind: "fifo"; writer: boolean };
+// A text file's modification time is its own, set by the driver, so a state recorded for one
+// file cannot pass for another's.
+type TreeNode =
+  | { kind: "text"; content: string; mtimeMs: number }
+  | { kind: "fifo"; writer: boolean };
 type LinkTarget =
   | { kind: "file"; name: string; absolute: boolean }
   | { kind: "dir"; name: string; absolute: boolean }
@@ -1090,7 +1114,7 @@ function resolveWorkspace(history: WorkspaceHistory): WorkspacePlan {
     if (files.some((file) => file.name === name)) continue;
     const node: TreeNode =
       spec.kind === "text"
-        ? { kind: "text", content: fileContent(spec) }
+        ? { kind: "text", content: fileContent(spec), mtimeMs: Date.UTC(2020, 0, 1 + files.length) }
         : { kind: "fifo", writer: spec.kind === "fifo with a writer" };
     files.push({ name, node });
   }
@@ -1309,15 +1333,25 @@ type Fate =
   | "missing"
   | "not regular"
   | "past the end"
+  | "binary"
   | "no room"
   | "note"
   | "block";
-interface ModelResult {
+/** What a result hands AgentSession, which records the file's state for later change notices
+ * from the result's resolvedPath, content and modifiedTimeMs. The path is relative to the root,
+ * the content is its digest, and a field left unset is null. */
+interface FileStateFields {
+  resolvedPath: string;
+  content: string | null;
+  modifiedTimeMs: number | null;
+}
+interface ModelResult extends FileStateFields {
   token: string;
   block: string;
   /** The lines a content block shows, or null for a note. */
   shown: number | null;
 }
+const NO_STATE = { content: null, modifiedTimeMs: null };
 interface WorkspaceExpected {
   fates: Fate[];
   results: ModelResult[];
@@ -1378,6 +1412,9 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
     if (/(^|[\\/])\.\.[\\/]ws[\\/]/.test(mention.path))
       met.add("a path that leaves and re-enters the root");
     if (plan.runtime === "ssh" && mention.path.includes("\\")) met.add("a backslash path on SSH");
+    // The root itself is no path under it, so only a path under it has its links followed.
+    if (plan.runtime === "local" && location !== "root")
+      met.add("a local mention checked once links are followed");
     const real =
       location === "root" ? ({ kind: "dir" } as const) : resolveReal(plan, location.inside);
     if (real.kind !== "file" || real.node.kind !== "text") {
@@ -1392,15 +1429,20 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
             ? "a FIFO with a writer"
             : "a FIFO without a writer"
         );
+      if (location !== "root" && (real.kind === "dir" || real.kind === "file"))
+        met.add("a read that fails");
       continue;
     }
     const content = real.node.content;
+    const resolvedPath = typeof location === "string" ? "" : location.inside.join("/");
     const big = utf8Bytes(content) > MAX_WHOLE_FILE_BYTES;
     if (big && lines === "none") {
       met.add("a file over 1 MB");
+      met.add("a read stopped at 1 MB");
+      if (content.includes("\u0000")) met.add("a file over 1 MB that holds NUL, with no range");
       const note = bigFileNote(mention.path);
       if (utf8Bytes(note) <= MAX_TOTAL_BYTES - used) {
-        add({ token: mention.token, block: note, shown: null });
+        add({ token: mention.token, block: note, shown: null, resolvedPath, ...NO_STATE });
         fates.push("note");
       } else fates.push("no room");
       continue;
@@ -1414,6 +1456,19 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
       continue;
     }
     const requested = all.slice(start - 1, Math.min(end, all.length));
+    if (big && Math.min(end, start + MAX_BLOCK_LINES) < all.length)
+      met.add("a read stopped at a range's end");
+    // A NUL byte marks a binary file: one read whole holds it anywhere, and a range in a file
+    // over 1 MB holds it in the lines read for it, the 500 shown and the one after them.
+    const scanned = big ? requested.slice(0, MAX_BLOCK_LINES + 1) : [content];
+    if (scanned.some((text) => text.includes("\u0000"))) {
+      fates.push("binary");
+      met.add("a file that holds NUL");
+      if (big) met.add("a range of a file over 1 MB that holds NUL");
+      else if (!requested.some((line) => line.includes("\u0000")))
+        met.add("a NUL outside the lines a mention names");
+      continue;
+    }
     if (requested.length > MAX_BLOCK_LINES) met.add("more than 500 lines");
     if (
       requested.some((line) => utf8Bytes(cutLine(line)) < Math.min(MAX_LINE_BYTES, utf8Bytes(line)))
@@ -1434,13 +1489,28 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
       met.add("a path attribute that needs escaping");
     if (typeof location !== "string" && location.inside.some((segment) => segment.startsWith("..")))
       met.add("a name that starts with ..");
-    add({ token: mention.token, block: fitted.block, shown: fitted.shown });
+    // A file read whole hands over its content and modification time; a range read from a file
+    // over 1 MB, which holds only some of its lines, hands over neither.
+    if (big) met.add("a range of a file over 1 MB, which records no state");
+    else {
+      met.add(lines === "none" ? "a whole file's block" : "a range of a file read whole");
+      if (plan.links.some((link) => link.name === resolvedPath.split("/")[0]))
+        met.add("a file's block through a link");
+    }
+    add({
+      token: mention.token,
+      block: fitted.block,
+      shown: fitted.shown,
+      resolvedPath,
+      ...(big ? NO_STATE : { content: digest(content), modifiedTimeMs: real.node.mtimeMs }),
+    });
     fates.push("block");
   }
   if (pastCap > 0) {
     met.add("more than ten mentions");
     const note = capNote(pastCap);
-    if (utf8Bytes(note) <= MAX_TOTAL_BYTES - used) add({ token: "", block: note, shown: null });
+    if (utf8Bytes(note) <= MAX_TOTAL_BYTES - used)
+      add({ token: "", block: note, shown: null, resolvedPath: "", ...NO_STATE });
   }
   const extracted = plan.mentions.map((mention) => ({
     token: mention.token,
@@ -1478,38 +1548,84 @@ interface ResultRecord {
   block: string;
   /** Relative to the root; kept as returned when it is no string. */
   resolvedPath: unknown;
+  /** The content's digest, null when unset, or the value as returned when it is no string. */
+  content: unknown;
+  /** As returned, or null when unset. */
+  modifiedTimeMs: unknown;
 }
 interface CallRecord {
   settled: boolean;
   outcome?: Outcome<ResultRecord[]>;
 }
 
-/** A stream that ends with an error once it has passed READ_BOUND bytes. */
+/** Where a read stands: still open, ended by its source, failed, cancelled by its reader, or
+ * cut by the driver at READ_BOUND. */
+type ReadState = "open" | "ended" | "failed" | "cancelled" | "cut";
+interface ReadRecord {
+  target: string;
+  state: ReadState;
+}
+/** What the driver records of the calls on one tree. */
+interface IoLog {
+  /** Every path production stats or reads. */
+  io: string[];
+  /** Every read production opens, and where it stands. */
+  reads: ReadRecord[];
+  /** How many commands production runs through the runtime's exec. */
+  spawned: number;
+}
+
+/** A stream over `inner` that records in `read` how it ends, and ends with an error once it has
+ * passed READ_BOUND bytes. */
 function boundedStream(
   inner: ReadableStream<Uint8Array>,
-  onOver: () => void
+  read: ReadRecord
 ): ReadableStream<Uint8Array> {
   const reader = inner.getReader();
   let bytes = 0;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      const { done, value } = await reader.read();
-      if (done) {
+      let next: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        next = await reader.read();
+      } catch (error) {
+        read.state = "failed";
+        controller.error(error);
+        return;
+      }
+      if (next.done) {
+        read.state = "ended";
         controller.close();
         return;
       }
-      bytes += value.byteLength;
+      bytes += next.value.byteLength;
       if (bytes > READ_BOUND) {
-        onOver();
+        read.state = "cut";
         await reader.cancel();
         controller.error(new Error("the read passed the driver's bound"));
         return;
       }
-      controller.enqueue(value);
+      controller.enqueue(next.value);
     },
-    cancel: (reason) => reader.cancel(reason),
+    cancel: (reason) => {
+      read.state = "cancelled";
+      return reader.cancel(reason);
+    },
   });
 }
+
+const closedStream = (): ReadableStream<Uint8Array> =>
+  new ReadableStream({ start: (controller) => controller.close() });
+/** The local runtime's exec: it starts no process and fails at once, so a command production
+ * runs shows in the count, not in the time a login shell takes to start. */
+const refusedExec = (): Promise<ExecStream> =>
+  Promise.resolve({
+    stdout: closedStream(),
+    stderr: closedStream(),
+    stdin: new WritableStream<Uint8Array>(),
+    exitCode: Promise.resolve(127),
+    duration: Promise.resolve(0),
+  });
 
 /** The stand-in's exec: `sh -c` on this host. LocalRuntime's exec sets up a login-like shell,
  * which costs a second a probe on a loaded host; the probe needs none of it. */
@@ -1530,12 +1646,12 @@ function hostExec(command: string, options: { cwd?: string }): Promise<ExecStrea
 }
 
 /** The runtime the call gets: the local runtime, or a stand-in with SSHRuntime's prototype that
- * runs its commands on this host. Each records the paths production stats and reads. */
+ * runs its commands on this host. Each records in `log` the paths production stats and reads,
+ * how each read ends, and the commands it runs. */
 function recordingRuntime(
   kind: WorkspacePlan["runtime"],
   local: Runtime,
-  io: string[],
-  overBound: string[],
+  log: IoLog,
   /** The remote's view of the temp folder: its paths name nothing on this host. */
   remote: { base: string; hostBase: string }
 ): Runtime {
@@ -1547,14 +1663,14 @@ function recordingRuntime(
       ? remote.hostBase + target.slice(remote.base.length)
       : target;
   Object.assign(runtime, {
-    ...(kind === "ssh"
-      ? {
-          exec: (command: string, options: { cwd?: string }) =>
-            hostExec(command.replaceAll(remote.base, remote.hostBase), options),
-        }
-      : {}),
+    exec: (command: string, options: { cwd?: string }) => {
+      log.spawned += 1;
+      return kind === "ssh"
+        ? hostExec(command.replaceAll(remote.base, remote.hostBase), options)
+        : refusedExec();
+    },
     stat: (target: string, signal?: AbortSignal) => {
-      io.push(target);
+      log.io.push(target);
       return local.stat(onHost(target), signal);
     },
     readFile: (
@@ -1562,10 +1678,10 @@ function recordingRuntime(
       signal?: AbortSignal,
       options?: Parameters<Runtime["readFile"]>[2]
     ) => {
-      io.push(target);
-      return boundedStream(local.readFile(onHost(target), signal, options), () =>
-        overBound.push(target)
-      );
+      log.io.push(target);
+      const read: ReadRecord = { target, state: "open" };
+      log.reads.push(read);
+      return boundedStream(local.readFile(onHost(target), signal, options), read);
     },
   });
   return runtime;
@@ -1647,6 +1763,11 @@ async function materializeOnce(
               typeof result.resolvedPath === "string"
                 ? relative(result.resolvedPath)
                 : result.resolvedPath,
+            content:
+              typeof result.content === "string"
+                ? digest(result.content)
+                : (result.content ?? null),
+            modifiedTimeMs: result.modifiedTimeMs ?? null,
           }))
         : (results as ResultRecord[]),
     }),
@@ -1687,8 +1808,10 @@ async function driveWorkspaceCalls(
     const fifos: string[] = [];
     for (const file of plan.files) {
       const at = path.join(root, file.name);
-      if (file.node.kind === "text") await fs.writeFile(at, file.node.content);
-      else {
+      if (file.node.kind === "text") {
+        await fs.writeFile(at, file.node.content);
+        await fs.utimes(at, file.node.mtimeMs / 1000, file.node.mtimeMs / 1000);
+      } else {
         await mkfifo(at);
         fifos.push(at);
         if (file.node.writer) writers.push(fifoWriter(at));
@@ -1696,8 +1819,7 @@ async function driveWorkspaceCalls(
     }
     for (const link of plan.links)
       await fs.symlink(linkText(link.target, root, outside), path.join(root, link.name));
-    const io: string[] = [];
-    const overBound: string[] = [];
+    const log: IoLog = { io: [], reads: [], spawned: 0 };
     const local = createRuntime({ type: "local" }, { projectPath: root });
     // The SSH stand-in names the tree by remote paths, which the host cannot resolve, so only
     // the runtime's own calls reach it.
@@ -1706,18 +1828,29 @@ async function driveWorkspaceCalls(
       hostBase: base,
     };
     const workspaceRoot = plan.runtime === "ssh" ? path.posix.join(remote.base, "ws") : root;
-    const runtime = recordingRuntime(plan.runtime, local, io, overBound, remote);
+    const runtime = recordingRuntime(plan.runtime, local, log, remote);
     const first = await materializeOnce(plan, runtime, workspaceRoot, fifos);
     observe("materialize", first);
+    // Where each read stood, and how many commands ran, when the first call settled.
+    observe(
+      "reads",
+      log.reads.map((read) => ({
+        target: path.relative(workspaceRoot, read.target),
+        state: read.state,
+      }))
+    );
+    observe("spawned", log.spawned);
     if (twice && first.settled)
       observe("again", await materializeOnce(plan, runtime, workspaceRoot, fifos));
     observe(
       "io",
-      io.map((target) => path.relative(workspaceRoot, target))
+      log.io.map((target) => path.relative(workspaceRoot, target))
     );
     observe(
       "over bound",
-      overBound.map((target) => path.relative(workspaceRoot, target))
+      log.reads
+        .filter((read) => read.state === "cut")
+        .map((read) => path.relative(workspaceRoot, read.target))
     );
   } finally {
     for (const writer of writers) writer.kill("SIGKILL");
@@ -1740,6 +1873,10 @@ const L_REGULAR = "regular files only, and every call finishes";
 const L_TRUTH = "the block tells the truth";
 const L_BUDGETS = "budgets and caps";
 const L_NO_THROW = "no throw, same answer twice";
+const L_BINARY = "binary files inject nothing";
+const L_STATE = "the recorded state is the read's";
+const L_CLOSED = "every read is closed";
+const L_NO_COMMAND = "host-local expansion runs no command";
 
 const WORKSPACE_STATES = {
   ranges: ["a bad range", "a huge line number"],
@@ -1772,6 +1909,20 @@ const WORKSPACE_STATES = {
     "a mention left out for space",
     "more than 500 lines",
   ],
+  binary: [
+    "a file that holds NUL",
+    "a NUL outside the lines a mention names",
+    "a range of a file over 1 MB that holds NUL",
+    "a file over 1 MB that holds NUL, with no range",
+  ],
+  fileState: [
+    "a whole file's block",
+    "a range of a file read whole",
+    "a file's block through a link",
+    "a range of a file over 1 MB, which records no state",
+  ],
+  closed: ["a read stopped at 1 MB", "a read stopped at a range's end", "a read that fails"],
+  local: ["a local mention checked once links are followed"],
 };
 const ALL_WORKSPACE_STATES = Object.values(WORKSPACE_STATES).flat();
 const measuredBesides = (own: readonly string[]) =>
@@ -1959,6 +2110,20 @@ const mentionsOfFiles = (count: number): WorkspaceMentionSpec[] =>
 const blockBytes = (expected: WorkspaceExpected): number =>
   expected.results.reduce((sum, result) => sum + utf8Bytes(result.block), 0);
 const NOTE_FILE = fileNamed("notes.txt", SMALL, 0, { size: "over 1 MB" });
+// Lines that alternate a's and NULs, so a range can leave the NULs out.
+const BINARY = [unit("a", 3), unit("\u0000", 2)];
+/** A whole file, a range of a small file and a file through a link, each with its own mtime. */
+const fileStates = (generated: WorkspaceHistory, runtime: WorkspaceHistory["runtime"]) =>
+  workspace(generated, {
+    runtime,
+    files: [fileNamed("a.ts", SMALL, 3), fileNamed("docs/c.md", SMALL, 5)],
+    links: [linkTo("link1.md", "file", 1)],
+    mentions: [
+      mentionOf("file", 0),
+      mentionOf("file", 1, { fragment: 1, start: 2, span: 1 }),
+      mentionOf("link", 0),
+    ],
+  });
 
 const WORKSPACE_CONSTRUCTED = {
   ranges: [
@@ -2379,6 +2544,143 @@ const WORKSPACE_CONSTRUCTED = {
       },
     },
   ],
+  binary: [
+    {
+      name: "a binary file between two text files",
+      enters: ["a file that holds NUL"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [
+            fileNamed("a.ts", SMALL, 3),
+            fileNamed("docs/c.md", BINARY, 2),
+            fileNamed("lib/e.rs", SMALL, 3),
+          ],
+          mentions: mentionsOfFiles(3),
+        }),
+    },
+    {
+      name: "ranges that leave out a small file's NUL",
+      enters: ["a file that holds NUL", "a NUL outside the lines a mention names"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [fileNamed("docs/c.md", BINARY, 4), fileNamed("a.ts", SMALL, 3)],
+          mentions: [
+            mentionOf("file", 0, { fragment: 1, start: 1, span: 0 }),
+            mentionOf("file", 0, { fragment: 2, start: 3 }),
+            mentionOf("file", 1),
+          ],
+        }),
+    },
+    {
+      name: "ranges and no range in a file over 1 MB of a and NUL lines",
+      enters: [
+        "a file that holds NUL",
+        "a range of a file over 1 MB that holds NUL",
+        "a file over 1 MB that holds NUL, with no range",
+      ],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [fileNamed("notes.txt", BINARY, 0, { size: "over 1 MB" })],
+          mentions: [
+            mentionOf("file", 0, { fragment: 1, start: 1, span: 0 }),
+            mentionOf("file", 0, { fragment: 2, start: 2 }),
+            mentionOf("file", 0, { fragment: 1, start: 3, span: 3 }),
+            mentionOf("file", 0),
+          ],
+        }),
+    },
+  ],
+  fileState: [
+    {
+      name: "file states from whole files, a range and a link",
+      enters: [
+        "a whole file's block",
+        "a range of a file read whole",
+        "a file's block through a link",
+      ],
+      build: (generated: WorkspaceHistory): WorkspaceHistory => fileStates(generated, "local"),
+    },
+    {
+      name: "file states over SSH",
+      enters: [
+        "a whole file's block",
+        "a range of a file read whole",
+        "a file's block through a link",
+      ],
+      build: (generated: WorkspaceHistory): WorkspaceHistory => fileStates(generated, "ssh"),
+    },
+    {
+      name: "file states from a file over 1 MB and one of exactly 1 MB",
+      enters: ["a range of a file over 1 MB, which records no state", "a whole file's block"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [NOTE_FILE, fileNamed("x.YAML", SMALL, 0, { size: "exactly 1 MB" })],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("file", 0, { fragment: 1, start: 2, span: 1 }),
+            mentionOf("file", 1),
+          ],
+        }),
+    },
+  ],
+  closed: [
+    {
+      name: "reads that stop at 1 MB and at a range's end",
+      enters: ["a read stopped at 1 MB", "a read stopped at a range's end"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [
+            NOTE_FILE,
+            fileNamed("x.YAML", SMALL, 0, { size: "exactly 1 MB" }),
+            fileNamed("a.ts", SMALL, 3),
+          ],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("file", 0, { fragment: 1, start: 2, span: 1 }),
+            mentionOf("file", 1),
+            mentionOf("file", 2),
+          ],
+        }),
+    },
+    {
+      name: "reads that fail: FIFOs, a directory and a link to one",
+      enters: ["a read that fails"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [
+            fileNamed("a.ts", SMALL, 3),
+            fileNamed("src/b.tsx", SMALL, 1, { kind: "fifo with a writer" }),
+            fileNamed("notes.txt", SMALL, 1, { kind: "fifo" }),
+          ],
+          links: [linkTo("linkdir", "dir")],
+          mentions: [
+            mentionOf("file", 1),
+            mentionOf("file", 2),
+            mentionOf("dir", 0),
+            mentionOf("link", 0),
+            mentionOf("file", 0),
+          ],
+        }),
+    },
+  ],
+  local: [
+    {
+      name: "files and links on the local runtime",
+      enters: ["a local mention checked once links are followed"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          runtime: "local",
+          files: [fileNamed("a.ts", SMALL, 3), fileNamed("docs/c.md", SMALL, 2)],
+          links: [linkTo("link1.md", "file", 1), linkTo("linkdir", "outside dir")],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("link", 0),
+            mentionOf("link", 1, { child: 1 }),
+            fixedPath("missing.ts"),
+          ],
+        }),
+    },
+  ],
 };
 
 const workspaceHistories = (own: keyof typeof WORKSPACE_STATES) => ({
@@ -2706,7 +3008,7 @@ oracleProperty({
       'For every mention that injects a file block, the block is <mux-file path="<the mention\'s path, with & < > " escaped>" range="L<s>-L<e>"[ truncated="true"]>, a fence of backticks longer than every backtick run in the lines it may show (at least three) followed by the language the extension table names, the file\'s lines s to e (split on \\n, a trailing \\r dropped), each one whole or, when over 4,096 bytes, its longest prefix of whole characters within 4,096 bytes, the fence again, and </mux-file>, joined by \\n. s is the requested start, or 1; range="empty" when no lines are shown; truncated="true" appears exactly when the lines shown are not all of s to min(end, line count) in full.',
     authority: `${PLAN} ("inclusive lines 1..30", the truncated="true" example, the \`\`\`ts fence for src/foo.ts); fileAtMentions.ts MAX_LINE_BYTES and takeLinesWithinByteLimit ("rather than producing a partial multi-byte string"); fileAtMentions.test.ts. ${DECISION}, AM4: line cuts on whole characters. AM8: a fence longer than any backtick run in the file, and an escaped path attribute. AM10: the extension table (ts, tsx, js, jsx, json, md, yml and yaml as yaml, sh, py, go, rs, css, html; any other extension, none).`,
     limits:
-      'A file holds valid UTF-8 and no NUL. Which mentions inject a block, and how many lines it shows, is "budgets and caps"; this law judges the text of each block that both production and the model show.',
+      'A file holds valid UTF-8; one that holds NUL injects no block ("binary files inject nothing"). Which mentions inject a block, and how many lines it shows, is "budgets and caps"; this law judges the text of each block that both production and the model show.',
   },
   histories: workspaceHistories("truth"),
   resolve: resolveWorkspace,
@@ -2837,6 +3139,231 @@ oracleProperty({
             },
           };
         }),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "at-mentions-binary-files",
+  owns: ["src/node/services/fileAtMentions.ts#materializeFileAtMentions"],
+  law: {
+    statement: `For every mention of a regular file that holds a NUL byte (anywhere in it when the file is at most 1 MB; for a range in a file over 1 MB, in the range's lines, of which the first ${MAX_BLOCK_LINES + 1} are read), materializeFileAtMentions returns nothing for it: no block and no note, so the mention stays plain text in the message. It still counts as one of the ${MAX_MENTIONS} mentions read, and every other mention gets what it would get if this one named a missing file. A mention without a range of a file over 1 MB gets the size note, NUL or not.`,
+    authority: `${PLAN} ("Read file (utf-8); detect binary (NUL bytes) and skip"); ${BASE}, whose \`content.includes("\\u0000")\` skips the mention as it skips an unreadable one. ${DELEGATED_DECISION}: a file that holds NUL is not inlined as text, and what it yields instead is what the code yields today.`,
+    limits: `The plan's "clear note" for a binary file is not owed: the expansion before this rewrite skipped it silently, and so does this one. A NUL past the first ${MAX_BLOCK_LINES + 1} lines of a range in a file over 1 MB goes unseen; a generated file repeats a body of at most four lines, so no history puts one only there.`,
+  },
+  histories: workspaceHistories("binary"),
+  resolve: resolveWorkspace,
+  reached: workspaceReach,
+  model: modelWorkspace,
+  driver: driveWorkspace,
+  check: (plan, observations, expected) => {
+    const results = workspaceResults(observations);
+    if ("verdict" in results) return results.verdict;
+    if (!expected.fates.includes("binary")) return pass;
+    return (
+      noBlockFor(
+        results.value,
+        tokensWith(expected, plan, ["binary"]),
+        L_BINARY,
+        "its file holds NUL"
+      ) ??
+      differs(
+        "materialize",
+        L_BINARY,
+        results.value.map((result) => result.token),
+        expected.results.map((result) => result.token),
+        "a mention beside a binary file lost or gained its block"
+      ) ??
+      pass
+    );
+  },
+  calibrations: [
+    {
+      name: "a binary file's lines are injected",
+      law: L_BINARY,
+      history: { constructed: "a binary file between two text files" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "materialize") return observation;
+          const call = observation.value as {
+            settled: true;
+            outcome: { returned: ResultRecord[] };
+          };
+          const [first, ...rest] = call.outcome.returned;
+          const fake: ResultRecord = {
+            token: plan.mentions[1].token,
+            block:
+              '<mux-file path="docs/c.md" range="L1-L2">\n```md\naaa\n\u0000\u0000\n```\n</mux-file>',
+            resolvedPath: plan.mentions[1].path,
+            content: null,
+            modifiedTimeMs: null,
+          };
+          return {
+            ...observation,
+            value: { settled: true, outcome: { returned: [first, fake, ...rest] } },
+          };
+        }),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "at-mentions-recorded-file-state",
+  owns: ["src/node/services/fileAtMentions.ts#materializeFileAtMentions"],
+  law: {
+    statement:
+      "For every result materializeFileAtMentions returns, the file state it hands AgentSession for later change notices is its own read's: a block from a file read whole (at most 1 MB, with a range or without) carries as resolvedPath the path the mention spells, resolved against the root (a link's own path, not its target's), with that file's whole content and its modification time in ms; a block of a range in a file over 1 MB, which reads only some of its lines, and a note carry neither content nor a modification time.",
+    authority: `${BASE}: MaterializedFileMention's resolvedPath, content and modifiedTimeMs ("for recordFileState") and its JSDoc ("File changes are detected via recordFileState and surfaced as <system-file-update> notices"); agentSession.ts materializeFileAtMentionsSnapshot, which records { content, timestamp: modifiedTimeMs } at resolvedPath when both are set. ${DELEGATED_DECISION}: the state recorded for a mention is the content and modification time its expansion read, not values from an earlier or later read.`,
+    limits:
+      "The tree does not change while a call runs, so the law cannot tell a stat taken before the read from one taken after it: it judges that the state is this file's content, read whole, with this file's time. Content is compared by its SHA-256 digest. Which results there are, and whether each is a block or a note, is \"budgets and caps\".",
+  },
+  histories: workspaceHistories("fileState"),
+  resolve: resolveWorkspace,
+  reached: workspaceReach,
+  model: modelWorkspace,
+  driver: driveWorkspace,
+  check: (_plan, observations, expected) => {
+    const results = workspaceResults(observations);
+    if ("verdict" in results) return results.verdict;
+    for (const result of results.value) {
+      const owed = expected.results.find((each) => each.token === result.token);
+      if (owed === undefined || isNote(result.block) !== (owed.shown === null)) continue;
+      const verdict = differs(
+        "materialize",
+        L_STATE,
+        {
+          resolvedPath: result.resolvedPath,
+          content: result.content,
+          modifiedTimeMs: result.modifiedTimeMs,
+        },
+        {
+          resolvedPath: owed.resolvedPath,
+          content: owed.content,
+          modifiedTimeMs: owed.modifiedTimeMs,
+        },
+        `the file state for @${result.token} is not the one its read gave`
+      );
+      if (verdict) return verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the recorded time is a second after the file's",
+      law: L_STATE,
+      history: { constructed: "file states from whole files, a range and a link" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "materialize") return observation;
+          const call = observation.value as {
+            settled: true;
+            outcome: { returned: ResultRecord[] };
+          };
+          return {
+            ...observation,
+            value: {
+              settled: true,
+              outcome: {
+                returned: call.outcome.returned.map((result) => ({
+                  ...result,
+                  modifiedTimeMs:
+                    typeof result.modifiedTimeMs === "number"
+                      ? result.modifiedTimeMs + 1000
+                      : result.modifiedTimeMs,
+                })),
+              },
+            },
+          };
+        }),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "at-mentions-reads-closed",
+  owns: ["src/node/services/fileAtMentions.ts#materializeFileAtMentions"],
+  law: {
+    statement:
+      "For every message and tree, every read materializeFileAtMentions opens through the runtime's readFile has, by the time the call settles, ended at the file's end, failed, or been cancelled: a read that stops early, at the 1 MB cap or at the end of a range's lines, cancels its stream.",
+    authority: `streamUtils.ts streamToStringWithByteCeiling ("Cancel the reader to stop the underlying source", "closes file handles / infinite device streams"). ${DELEGATED_DECISION}: a read that stops early (at a cap or on an error) cancels or closes its stream, checked by counting the reads left open, not by timing.`,
+    limits:
+      "A read is judged at the stream the runtime's readFile returns; what the runtime does on cancel (closing its file handle) is the runtime's. A call that does not settle is \"regular files only, and every call finishes\".",
+  },
+  histories: workspaceHistories("closed"),
+  resolve: resolveWorkspace,
+  reached: workspaceReach,
+  model: modelWorkspace,
+  driver: driveWorkspace,
+  check: (_plan, observations) => {
+    const results = workspaceResults(observations);
+    if ("verdict" in results) return results.verdict;
+    const reads = (observed(observations, "reads") as ReadRecord[] | undefined) ?? [];
+    const open = reads.find((read) => read.state === "open");
+    return open
+      ? violation(
+          "reads",
+          `the read of ${open.target} was still open when the call settled`,
+          L_CLOSED,
+          { actual: reads, expected: "every read ended, failed or cancelled" }
+        )
+      : pass;
+  },
+  calibrations: [
+    {
+      name: "a read stopped at 1 MB is left open",
+      law: L_CLOSED,
+      history: { constructed: "reads that stop at 1 MB and at a range's end" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "reads"
+            ? {
+                ...observation,
+                value: (observation.value as ReadRecord[]).map((read, index) =>
+                  index === 0 ? { ...read, state: "open" } : read
+                ),
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "at-mentions-local-runs-no-command",
+  owns: ["src/node/services/fileAtMentions.ts#materializeFileAtMentions"],
+  law: {
+    statement:
+      "For every message and tree on the host-local runtime, materializeFileAtMentions runs no command through the runtime's exec: it follows links, stats and reads with the host's own file calls.",
+    authority: `${DELEGATED_DECISION}: the host-local expansion spawns no process. Its reasons: ${BASE} used only stat and readFile and never spawned one, and a spawn would add a login-shell launch to every send.`,
+    limits:
+      "Remote and SSH runtimes are outside this law. It counts the commands run through the exec of the runtime production is given, not processes that Node or the runtime start on their own.",
+  },
+  histories: workspaceHistories("local"),
+  resolve: resolveWorkspace,
+  reached: workspaceReach,
+  model: modelWorkspace,
+  driver: driveWorkspace,
+  check: (plan, observations) => {
+    if (plan.runtime !== "local") return pass;
+    const spawned = observed(observations, "spawned");
+    return spawned === 0
+      ? pass
+      : violation(
+          "spawned",
+          `production ran ${String(spawned)} commands through the local runtime's exec`,
+          L_NO_COMMAND,
+          { actual: spawned, expected: 0 }
+        );
+  },
+  calibrations: [
+    {
+      name: "a command runs on the local runtime",
+      law: L_NO_COMMAND,
+      history: { constructed: "files and links on the local runtime" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "spawned" ? { ...observation, value: 1 } : observation
+        ),
     },
   ],
 });
