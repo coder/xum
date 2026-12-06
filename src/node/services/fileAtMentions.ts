@@ -8,6 +8,7 @@ import {
 } from "@/common/utils/atMentions";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { SSHRuntime } from "@/node/runtime/SSHRuntime";
+import { escapeXmlAttribute } from "@/node/services/artifactInteractions";
 import { MAX_FILE_SIZE } from "@/node/services/tools/fileCommon";
 import { inspectContainmentOnRuntime } from "@/node/services/tools/runtimeSkillPathUtils";
 
@@ -76,14 +77,6 @@ async function isInsideWorkspaceOnceLinksAreFollowed(
   return real.startsWith(root + path.sep);
 }
 
-function escapeAttribute(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
 /** The longest prefix of whole characters within MAX_LINE_BYTES, so no cut adds U+FFFD. */
 function truncateLine(line: string): string {
   return line.slice(0, LINE_ENCODER.encodeInto(line, LINE_BUFFER).read);
@@ -99,7 +92,7 @@ function renderMuxFileBlock(options: {
   const lang = FENCE_LANGUAGES[path.extname(options.filePath).toLowerCase()] ?? "";
   const truncatedAttr = options.truncated ? ' truncated="true"' : "";
   return (
-    `<mux-file path="${escapeAttribute(options.filePath)}" range="${options.rangeLabel}"${truncatedAttr}>\n` +
+    `<mux-file path="${escapeXmlAttribute(options.filePath)}" range="${options.rangeLabel}"${truncatedAttr}>\n` +
     `${options.fence}${lang}\n` +
     `${options.lines.join("\n")}\n` +
     `${options.fence}\n` +
@@ -355,7 +348,7 @@ export async function materializeFileAtMentions(
       push({
         token: mention.token,
         resolvedPath: target.resolved,
-        block: `<mux-file path="${escapeAttribute(mention.path)}" omitted="larger than 1 MB; mention a line range" />`,
+        block: `<mux-file path="${escapeXmlAttribute(mention.path)}" omitted="larger than 1 MB; mention a line range" />`,
       });
       continue;
     }
