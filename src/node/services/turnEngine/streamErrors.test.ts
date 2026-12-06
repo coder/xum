@@ -62,6 +62,19 @@ describe("categorizeError", () => {
       }),
       "request_too_large",
     ],
+    // OpenAI Responses' `error` event is typed `error` too, but the SDK gave it a status: a body
+    // its message quotes is not a proxy's wrapper.
+    [
+      "an OpenAI error event that quotes an overload body keeps its own class",
+      new StreamProviderError({
+        message: 'You exceeded your current quota {"error":{"type":"overloaded_error"}}',
+        type: "error",
+        code: "insufficient_quota",
+        statusCode: 429,
+        data: { type: "error", code: "insufficient_quota" },
+      }),
+      "quota",
+    ],
     // A stream event's type stands for its documented status, before its words.
     [
       "a rate_limit_error event that counts tokens is a rate limit",

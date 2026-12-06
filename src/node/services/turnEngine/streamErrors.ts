@@ -604,10 +604,11 @@ function hasErrorType(data: unknown): data is { error: { code?: string; type?: s
  * in front of Anthropic can wrap the provider's error event in a generic one (`type: "error"`),
  * as in `unknown stream error: received error while streaming: {"type":"error","error":{...}}`.
  * Only that wrapper counts: a typed error (an invalid_request_error) can echo request text,
- * such as a tool description, that holds an overload body.
+ * such as a tool description, that holds an overload body. So can an OpenAI Responses `error`
+ * event, whose type is `error` too, but the SDK reads a status off its code; the wrapper has none.
  */
 function wrappedAnthropicErrorType(error: StreamProviderError): string | undefined {
-  if (error.type !== "error") return undefined;
+  if (error.type !== "error" || error.statusCode !== undefined) return undefined;
   const message = error.message;
   const start = message.indexOf("{");
   if (start < 0) return undefined;
