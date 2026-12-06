@@ -16,12 +16,14 @@
  * applyCacheControl(messages, "anthropic:claude-opus-5-5", "1h") // → only the last part's marker changes
  * ```
  *
- * Why does a documented `providers.jsonc` key break every tool turn? `modelParameters["*"]
- * .cacheControl` reaches the body as a top-level `cache_control`, and Anthropic counts it: "the
- * automatic cache breakpoint uses one of the 4 available breakpoint slots". From the second step
- * on, the body already carries four markers: the last tool, the stable system block, the first
- * user row, and the newest block. The fifth is a 400 ("A maximum of 4 blocks with cache_control
- * may be provided. Found 5.", #3112).
+ * Why does a supported `providers.jsonc` extra break every tool turn? (`modelParameters` passes
+ * any unrecognized key through as a provider option, and `getAnthropicCacheTtl` reads this one's
+ * TTL.) `modelParameters["*"].cacheControl` reaches the body as a top-level `cache_control`, and
+ * Anthropic counts it: "the automatic cache breakpoint uses one of the 4 available breakpoint
+ * slots". From the second step on, the body already carries four markers: the last tool, the
+ * stable system block, the first user row, and the newest block. The fifth is a 400 ("A maximum
+ * of 4 blocks with cache_control may be provided. Found 5.", the error #3112 fixed for
+ * `anthropic.cacheTtl`).
  *
  * Three parts decide where markers land. The helpers mark the request before the SDK sees it:
  * the stable system row, the last non-deferred tool, and the last message. The wrapper works on

@@ -227,6 +227,9 @@ export function createCachedSystemMessage(
   };
 }
 
+/** The paths an official endpoint's base URL may have: the root or the API version. */
+const OFFICIAL_BASE_URL_PATHS: ReadonlySet<string> = new Set(["/", "/v1", "/v1/"]);
+
 /**
  * Whether a configured base URL is a provider's canonical official endpoint
  * (https://<hostname>, root or /v1 path, default port, no credentials/query/hash).
@@ -243,7 +246,7 @@ export function isOfficialProviderBaseUrl(baseUrl: string, hostname: string): bo
     url.password === "" &&
     url.search === "" &&
     url.hash === "" &&
-    (url.pathname === "/" || url.pathname === "/v1" || url.pathname === "/v1/")
+    OFFICIAL_BASE_URL_PATHS.has(url.pathname)
   );
 }
 
