@@ -117,7 +117,7 @@ struct DemoModeTests {
         try await chat.send("One question, then stop", model: model, agentId: "exec", thinking: .medium)
         await demoWait { chat.pendingQuestion != nil }
         try await chat.interrupt()
-        await demoWait { !chat.isStreaming }
+        await demoWait { !chat.isStreaming && chat.lifecyclePhase == "interrupted" }
         #expect(!chat.isStreaming && !chat.interrupting)
         #expect(chat.lifecyclePhase == "interrupted" && chat.lastAbortReason == "user")
         #expect(chat.messages.count == 4)

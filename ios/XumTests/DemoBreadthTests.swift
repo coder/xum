@@ -162,7 +162,7 @@ struct DemoBreadthTests {
         defer { follow.cancel() }
         await demoWait { following }
         func config() async throws -> JSONValue { try await client.call("config/getConfig") }
-        func perform(_ call: SettingsCall) async throws -> JSONValue { try await client.call(call.procedure, call.body) }
+        @discardableResult func perform(_ call: SettingsCall) async throws -> JSONValue { try await client.call(call.procedure, call.body) }
 
         try await perform(SettingsCalls.preference(["appearance", "theme"], "dark"))
         try await perform(SettingsCalls.toggle(.keepScreenAwake, true))
