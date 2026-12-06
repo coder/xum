@@ -7,7 +7,7 @@
  * ```ts
  * downloadableArtifact(buildArtifactReadResult(path, bytes, mtime, maxBytes))
  *   // → the read, when bytes fit the cap and the kind is an image or a PDF
- *   // → the read, when bytes fit the cap and are valid UTF-8 text without NUL, U+FFFD and a BOM included
+ *   // → the read, when bytes fit the cap and are valid UTF-8 text without NUL, U+FFFD included
  *   // → null, when the text is not valid UTF-8, holds NUL, or the file passed the cap
  * await artifactToBlob(offered).arrayBuffer() // → bytes, exactly
  * artifactToBlob(offered).type // → "text/plain;charset=utf-8" for every text kind
@@ -42,14 +42,17 @@
  * "faithful files are offered", and a table of paths with each one's kind and download type. The
  * histories build a file from pieces (text of any code point, a literal U+FFFD, a BOM, NUL, each
  * ill-formed sequence the table rejects, and raw bytes) under every kind and kind override, with
- * a cap above, at or below the file's size. The driver hands `toArtifactReadOutcome` what the
- * reader returns: the bytes of a file that fits the cap, `too_large` for one the reader's stat saw
- * past it, and for one that grew while read the maxBytes + 1 bytes that `buildArtifactReadResult`
- * takes as its overflow probe. It sends the outcome through JSON and `ArtifactReadOutcomeSchema`
- * as the read route does, and records whether `downloadableArtifact` offers the read, the bytes
- * of the Blob that `artifactToBlob` makes, and its type. The type is read without awaiting the
- * bytes, so the work bound judges `artifactToBlob` there: a test that awaits a Blob's bytes is not
- * judged for work.
+ * a cap above, at or below the file's size. Constructed histories put into every campaign an HTML
+ * page whose bundled entity decoder holds U+FFFD, a leading BOM, CRLF and a decomposed é (which
+ * a string transform would change), each ill-formed sequence, NUL text, image and PDF bytes, an
+ * empty file, and files at, over and grown past the cap. The driver hands `toArtifactReadOutcome`
+ * what the reader returns: the bytes of a file that fits the cap, `too_large` for one the
+ * reader's stat saw past it, and for one that grew while read the maxBytes + 1 bytes that
+ * `buildArtifactReadResult` takes as its overflow probe. It sends the outcome through JSON and
+ * `ArtifactReadOutcomeSchema` as the read route does, and records whether `downloadableArtifact`
+ * offers the read, the bytes of the Blob that `artifactToBlob` makes, and its type. The type is
+ * read without awaiting the bytes, so the work bound judges `artifactToBlob` there: a test that
+ * awaits a Blob's bytes is not judged for work.
  *
  * Limits: text whose bytes are not valid UTF-8 is not downloadable, because its bytes never reach
  * the browser. The driver stops at the Blob, since the anchor click that saves it is the
@@ -77,7 +80,7 @@ import { toArtifactReadOutcome } from "@/node/services/artifactStore";
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 // The panel's rule for lossy text, in artifactDownload.ts downloadableArtifact.
 const EXACT_BYTES_RULE =
-  'artifactDownload.ts downloadableArtifact: "Downloading would re-encode that string and save different bytes than the file on disk, so such files are not downloadable here".';
+  'artifactDownload.ts downloadableArtifact: "downloading would re-encode that string and save different bytes than the file on disk, so such files are not downloadable here".';
 
 // ---------------------------------------------------------------------------------------------
 // Files: a path, the kind it reads as, and the type its download owes.
@@ -85,9 +88,9 @@ const EXACT_BYTES_RULE =
 
 interface ArtifactFile {
   path: string;
-  /** The `artifact` tool's kind override (ArtifactReadOptions.kind), or null for the extension's. */
+  /** The `artifact` tool's kind override (ArtifactReadOptions.kind), else null. */
   override: ArtifactKind | null;
-  /** The override, else the extension's kind (artifactKind.ts: "derived from the file extension only"). */
+  /** The override, else the kind artifactKind.ts has "derived from the file extension only". */
   kind: ArtifactKind;
   /** The Blob type a download owes ("download type"). */
   type: string;
@@ -336,6 +339,8 @@ function resolveRead(history: ReadHistory): ReadPlan {
 const READ_STATES = [
   "valid UTF-8 text holding U+FFFD",
   "valid UTF-8 text with a leading BOM",
+  "valid UTF-8 text with CRLF line endings",
+  "valid UTF-8 text not in NFC",
   "text with a lone continuation byte",
   "text with an overlong encoding",
   "text with an encoded surrogate",
@@ -382,6 +387,9 @@ function readReached(plan: ReadPlan): ReadState[] {
     if (holds(plan.bytes, [0xef, 0xbf, 0xbd])) states.push("valid UTF-8 text holding U+FFFD");
     if (startsWith(plan.bytes, [0xef, 0xbb, 0xbf]))
       states.push("valid UTF-8 text with a leading BOM");
+    if (holds(plan.bytes, [0x0d, 0x0a])) states.push("valid UTF-8 text with CRLF line endings");
+    const decoded = new TextDecoder().decode(Uint8Array.from(plan.bytes));
+    if (decoded.normalize("NFC") !== decoded) states.push("valid UTF-8 text not in NFC");
   } else {
     for (const fault of faults) states.push(FAULT_STATES[fault]);
   }
@@ -446,6 +454,18 @@ const CONSTRUCTED: readonly {
     build: (base) => ({
       file: pick(TEXT_FILES, base),
       pieces: [piece("BOM"), piece("text", { text: "id,name\n" })],
+      capSlack: underCap(base),
+      grew: base.grew,
+    }),
+  },
+  {
+    // Text a string transform would change: CRLF and LF line endings (a Blob's `endings:
+    // "native"`), and an é written as e and U+0301 (String#normalize).
+    name: "text a string transform would change",
+    enters: ["valid UTF-8 text with CRLF line endings", "valid UTF-8 text not in NFC"],
+    build: (base) => ({
+      file: pick(TEXT_FILES, base),
+      pieces: [piece("text", { text: "id,name\r\n" }), piece("text", { text: "1,cafe\u0301\n" })],
       capSlack: underCap(base),
       grew: base.grew,
     }),

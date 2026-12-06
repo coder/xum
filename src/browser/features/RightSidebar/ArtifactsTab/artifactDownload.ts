@@ -12,14 +12,15 @@ function mimeTypeFor(result: OkReadResult): string {
   return "text/plain;charset=utf-8";
 }
 
-/** The read the panel may offer for download, or null when saving it would not give the file. */
+/**
+ * The read the panel may offer for download, or null when saving it would not give the file.
+ * Text whose bytes were not valid UTF-8 (e.g. Windows-1252 files) arrives with U+FFFD in their
+ * place: downloading would re-encode that string and save different bytes than the file on disk,
+ * so such files are not downloadable here (the original stays in the artifacts folder). A valid
+ * file can hold U+FFFD itself, so only the backend's `lossless` tells the two apart.
+ */
 export function downloadableArtifact(result: ArtifactReadResult): OkReadResult | null {
-  if (result.status !== "ok") return null;
-  // Text arrives decoded as UTF-8 with U+FFFD for invalid bytes (e.g. Windows-1252 files).
-  // Downloading would re-encode that string and save different bytes than the file on disk,
-  // so such files are not downloadable here; the original stays in the artifacts folder.
-  const lossyText = result.encoding === "utf8" && result.content.includes("\uFFFD");
-  return lossyText ? null : result;
+  return result.status === "ok" && result.lossless ? result : null;
 }
 
 /** Blob of the artifact's bytes from an already completed read (no extra backend route). */
