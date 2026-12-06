@@ -20,7 +20,8 @@ import {
   getAuthenticAgentPeerPayload,
   getValidAgentPeerMessageMeta,
   getValidAgentPeerTriggerMeta,
-  isFamilyMessagePayloadRow,
+  containsAgentMessageTag,
+  isAgentMessageSendRow,
   type AgentPeerMessageMeta,
 } from "@/common/utils/agentMessageEnvelope";
 import { GOAL_BUDGET_LIMIT_KIND, GOAL_CONTINUATION_KIND } from "@/constants/goals";
@@ -545,13 +546,22 @@ function appendAssistantTextRow(
     // Backend-attached metadata (never model-authored text) gates the peer-message card, so a
     // model-emitted lookalike envelope still renders as an ordinary assistant message.
     agentPeerMessage: getValidAgentPeerMessage(message),
-    ...familyMessageDisplayFields(message),
+    ...undeliveredEnvelopeFields(message, part.text),
   });
 }
 
-/** Marks a family-message payload row, which shows another agent's text in an assistant row. */
-function familyMessageDisplayFields(message: MuxMessage): { isFamilyMessagePayload?: true } {
-  return isFamilyMessagePayloadRow(message) ? { isFamilyMessagePayload: true } : {};
+/**
+ * Flags text that holds an agent-message tag (open or close) in a row no send wrote: the agent
+ * wrote it, so it reads like a delivery it never was. A send row's text is another agent's bytes
+ * however damaged the row is now, so it is never flagged.
+ */
+function undeliveredEnvelopeFields(
+  message: MuxMessage,
+  text: string
+): { isUndeliveredEnvelope?: true } {
+  return !isAgentMessageSendRow(message) && containsAgentMessageTag(text)
+    ? { isUndeliveredEnvelope: true }
+    : {};
 }
 
 function getToolDisplayStatus(part: DynamicToolPart, isPartial: boolean): ToolDisplayStatus {

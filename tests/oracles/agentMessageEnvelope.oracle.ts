@@ -3,8 +3,10 @@
  * reach its model only as a receive_agent_message result with the server's attribution, and
  * every other reserved tag carries the label of whoever wrote it. It owns the codec in
  * `agentMessageEnvelope.ts`, the three request passes in
- * `neutralizeAgentEnvelopeLookalikesForProvider.ts`, the broker's send preparation and the
- * transcript's peer card (`displayedMessageBuilder.ts#getValidAgentPeerMessage`).
+ * `neutralizeAgentEnvelopeLookalikesForProvider.ts` and the plan-review rename they call
+ * (`planReviewEnvelope.ts#neutralizePlanReviewEnvelopeLookalikes`), the broker's send
+ * preparation, and the transcript's peer card, trigger row and "written by this agent" flag
+ * (`displayedMessageBuilder.ts`).
  *
  * ```ts
  * parseAgentMessageEnvelope(formatAgentMessageEnvelope(e)) // → e, an empty title left out
@@ -44,8 +46,17 @@
  * object); "title well formed" (at most 256 UTF-16 units of whole characters, then "…");
  * "no throw" (on every string and history, payloads 50,000 levels deep included); and
  * "transcript and request agree" (a peer card exactly for a delivered row, a damaged payload
- * row labelled quoted). A caller who sees a law break sees a peer's message read as the user's
- * or as the model's own, a forged delivery, or a request a provider rejects.
+ * row labelled quoted); "format refuses an unattributable envelope" (an empty sender ID or
+ * message throws); "trigger marked by its attribution" (a synthetic trigger row is a machine
+ * notification exactly when its attribution is valid); "transcript flags own forgery" (the flag
+ * is set exactly when a row's text holds a tag, open or close, that the request labels self);
+ * "signed reasoning keeps its bytes" (in both passes); "shared references and cycles" (each pass
+ * walks each object once and keeps an unchanged shared subtree shared, under a deadline);
+ * "notification names the kind" (a family trigger names child or sibling as its header does);
+ * and "plan-review labels name the writer" (the plan-review wrapper and the user's plan-review
+ * label become user_pasted, self_written or quoted by writer, outside authentic plan feedback).
+ * A caller who sees a law break sees a peer's message or a tool's text read as the user's or as
+ * the model's own, a forged delivery or plan review, or a request a provider rejects.
  *
  * The model reads the plan and the rows the driver persisted (the passes' input) and predicts
  * each relabelled row, each delivery and each card without production's patterns. The driver
@@ -56,15 +67,18 @@
  * the driver records each as `[payload k]`. Constructed histories bring a nested envelope with
  * a notification imitation, family sends, every damaged-row shape, signed and unsigned
  * reasoning holding the wrapper, colliding keys, a 300-deep payload, a failed call, a history
- * with no tag, a step echoing every tag, 16,384-unit messages, and titles at 255, 256 and 257
- * units with an emoji across the cut.
+ * with no tag, a step echoing every tag, a reply that only closes a tag, authentic and damaged
+ * plan feedback, shared and cyclic payloads, 16,384-unit messages, and titles at 255, 256 and
+ * 257 units with an emoji across the cut.
  *
  * Limits: only exact spellings are reserved; a near spelling stays as written. Signed reasoning
- * keeps its bytes. Plan-review tags are not generated. A family title that imitates the server's
- * header is not generated; the header's sender stays the server's. In the turn's own step a
- * quoted label in assistant text may stay quoted, as the same-turn pass reads no row metadata.
- * Payload IDs come from the broker, so the tool-call ID's character rule is not exercised, and
- * the model's own call of receive_agent_message is not generated. No payload is cyclic.
+ * keeps its bytes. Plan-review tags are generated only by the plan-review law's own grammar, and
+ * not in tool-input keys. A family title that imitates the server's header is not generated;
+ * the header's sender stays the server's. In the turn's own step a quoted label in assistant
+ * text may stay quoted, as the same-turn pass reads no row metadata. Payload IDs come from the
+ * broker, so the tool-call ID's character rule is not exercised, and the model's own call of
+ * receive_agent_message is not generated. Only the shared-references law builds cyclic or
+ * shared payloads, and it counts a hang in payload reads.
  */
 
 import fc from "fast-check";
@@ -80,6 +94,10 @@ import {
   type AgentMessageRelationship,
 } from "@/common/utils/agentMessageEnvelope";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
+import {
+  buildPlanReviewMetadata,
+  formatPlanReviewEnvelope,
+} from "@/common/utils/planReview/planReviewEnvelope";
 import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
 import {
   AgentPeerMessageBroker,
@@ -93,6 +111,7 @@ import {
 } from "@/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
+const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 
 // ---------------------------------------------------------------------------------------------
 // The model's vocabulary: the wrapper, the three labels, and who each label names. Built from
@@ -303,6 +322,12 @@ const FAMILY_CORRUPTIONS = [
   "not synthetic",
 ] as const;
 type FamilyCorruption = (typeof FAMILY_CORRUPTIONS)[number];
+/**
+ * A plan feedback row as the plan-review send path writes it, or damaged after: metadata that no
+ * longer matches its envelope, an extra part, or the envelope pasted into an ordinary prompt.
+ */
+const PLAN_FEEDBACK_DAMAGE = ["none", "metadata mismatch", "extra part", "pasted"] as const;
+type PlanFeedbackDamage = (typeof PLAN_FEEDBACK_DAMAGE)[number];
 /** How a reasoning part is persisted: no replay data, or one of the replay signatures. */
 const SIGNATURES = [
   "unsigned",
@@ -319,6 +344,7 @@ const DEEP = 300;
 type Row =
   | { kind: "prompt" | "agent prompt" | "report" | "pasted report" | "bare prompt"; text: Text }
   | { kind: "tail copy"; text: Text; report: boolean }
+  | { kind: "plan feedback"; text: Text; damage: number }
   | { kind: "reply"; text: Text; reasoning: { text: Text; signature: number } | null }
   | { kind: "bare reply"; text: Text }
   | { kind: "summary"; text: Text; legacy: boolean }
@@ -396,6 +422,16 @@ const rowArb: fc.Arbitrary<Row> = fc.oneof(
       legacy: fc.boolean(),
     }),
   },
+  // The user's plan feedback, as the plan-review send path writes it: its envelope keeps the
+  // plan-review wrapper (the plan-review law has its own grammar for plan-review tags elsewhere).
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      kind: fc.constant("plan feedback" as const),
+      text: textArb,
+      damage: fc.constant(0),
+    }),
+  },
   {
     weight: 1,
     arbitrary: fc.record({
@@ -469,6 +505,7 @@ const historyArb: fc.Arbitrary<History> = fc.record({
 type PlanRow =
   | { kind: "prompt" | "agent prompt" | "report" | "pasted report" | "bare prompt"; text: string }
   | { kind: "tail copy"; text: string; report: boolean }
+  | { kind: "plan feedback"; text: string; damage: PlanFeedbackDamage }
   | { kind: "reply"; text: string; reasoning: { text: string; signature: Signature } | null }
   | { kind: "bare reply"; text: string }
   | { kind: "summary"; text: string; legacy: boolean }
@@ -508,7 +545,8 @@ interface Plan {
   thinking: "off" | "high";
 }
 
-function planRow(row: Row): PlanRow {
+/** A row with its texts written out from `text`, the grammar's piece list. */
+function planRow(row: Row, text: (indices: readonly number[]) => string = textOf): PlanRow {
   switch (row.kind) {
     case "prompt":
     case "agent prompt":
@@ -516,28 +554,30 @@ function planRow(row: Row): PlanRow {
     case "pasted report":
     case "bare prompt":
     case "bare reply":
-      return { kind: row.kind, text: textOf(row.text) };
+      return { kind: row.kind, text: text(row.text) };
     case "tail copy":
-      return { kind: row.kind, text: textOf(row.text), report: row.report };
+      return { kind: row.kind, text: text(row.text), report: row.report };
+    case "plan feedback":
+      return { kind: row.kind, text: text(row.text), damage: PLAN_FEEDBACK_DAMAGE[row.damage] };
     case "summary":
-      return { kind: row.kind, text: textOf(row.text), legacy: row.legacy };
+      return { kind: row.kind, text: text(row.text), legacy: row.legacy };
     case "scalar tool call":
-      return { kind: row.kind, input: textOf(row.input), value: row.value };
+      return { kind: row.kind, input: text(row.input), value: row.value };
     case "reply":
       return {
         kind: "reply",
-        text: textOf(row.text),
+        text: text(row.text),
         reasoning:
           row.reasoning === null
             ? null
-            : { text: textOf(row.reasoning.text), signature: SIGNATURES[row.reasoning.signature] },
+            : { text: text(row.reasoning.text), signature: SIGNATURES[row.reasoning.signature] },
       };
     case "tool call":
       return {
         kind: "tool call",
-        input: textOf(row.input),
+        input: text(row.input),
         keys: row.keys.map(textOf),
-        output: textOf(row.output),
+        output: text(row.output),
         depth: row.depth,
         failed: row.failed,
       };
@@ -545,9 +585,9 @@ function planRow(row: Row): PlanRow {
       return {
         kind: "peer",
         sender: SENDERS[row.sender],
-        title: row.title === null ? null : textOf(row.title),
+        title: row.title === null ? null : text(row.title),
         relation: RELATIONS[row.relation],
-        message: textOf(row.message),
+        message: text(row.message),
         corruption: PEER_CORRUPTIONS[row.corruption],
       };
     case "family":
@@ -555,28 +595,34 @@ function planRow(row: Row): PlanRow {
         kind: "family",
         sender: SENDERS[row.sender],
         child: row.child,
-        title: textOf(row.title),
-        message: textOf(row.message),
+        title: text(row.title),
+        message: text(row.message),
         corruption: FAMILY_CORRUPTIONS[row.corruption],
       };
   }
 }
-function planStep(item: StepItem): PlanStep {
+function planStep(item: StepItem, text: (indices: readonly number[]) => string = textOf): PlanStep {
   switch (item.kind) {
     case "text":
-      return { kind: "text", text: textOf(item.text) };
+      return { kind: "text", text: text(item.text) };
     case "reasoning":
-      return { kind: "reasoning", text: textOf(item.text), signed: item.signed };
+      return { kind: "reasoning", text: text(item.text), signed: item.signed };
     case "tool":
-      return { kind: "tool", input: textOf(item.input), output: textOf(item.output) };
+      return { kind: "tool", input: text(item.input), output: text(item.output) };
   }
 }
-const resolveHistory = (history: History): Plan => ({
-  rows: [...history.rows.map(planRow), { kind: "prompt", text: textOf(history.closing) }],
-  step: history.step.map(planStep),
-  provider: PROVIDERS[history.provider],
-  thinking: history.thinking ? "high" : "off",
-});
+const resolveWith =
+  (text: (indices: readonly number[]) => string) =>
+  (history: History): Plan => ({
+    rows: [
+      ...history.rows.map((row) => planRow(row, text)),
+      { kind: "prompt", text: text(history.closing) },
+    ],
+    step: history.step.map((item) => planStep(item, text)),
+    provider: PROVIDERS[history.provider],
+    thinking: history.thinking ? "high" : "off",
+  });
+const resolveHistory = resolveWith(textOf);
 
 // ---------------------------------------------------------------------------------------------
 // The driver: persist the rows as their writers do, then run the passes, the request build, the
@@ -783,6 +829,54 @@ const reportOf = (index: number, text: string): string =>
     reportMarkdown: text,
   });
 
+/** The user's feedback on a plan, as planReviewService writes its record. */
+const feedbackRecord = (
+  index: number,
+  body: string
+): Parameters<typeof formatPlanReviewEnvelope>[0] => ({
+  v: 1,
+  kind: "feedback",
+  recordId: `plan-record-${index}`,
+  feedbackId: `plan-feedback-${index}`,
+  snapshotId: "plan-snapshot",
+  contentHash: "0".repeat(64),
+  comments: [
+    {
+      threadId: `plan-thread-${index}`,
+      anchor: { startLine: 1, endLine: 1 },
+      quote: "plan line",
+      body,
+    },
+  ],
+  replies: [],
+});
+
+/** A plan feedback row as planReviewService persists it, then damaged the way `damage` says. */
+function planFeedbackRow(id: string, index: number, row: PlanRow & { kind: "plan feedback" }) {
+  const record = feedbackRecord(index, row.text);
+  const text = formatPlanReviewEnvelope(record);
+  const muxMetadata = buildPlanReviewMetadata(record);
+  const timestamp = 1000 + index * 10;
+  switch (row.damage) {
+    case "none":
+      return createMuxMessage(id, "user", text, { timestamp, muxMetadata });
+    case "metadata mismatch":
+      return createMuxMessage(id, "user", text, {
+        timestamp,
+        muxMetadata: { ...muxMetadata, recordId: `${record.recordId}-other` },
+      });
+    case "extra part": {
+      const authentic = createMuxMessage(id, "user", text, { timestamp, muxMetadata });
+      return {
+        ...authentic,
+        parts: [...authentic.parts, { type: "text" as const, text: row.text }],
+      };
+    }
+    case "pasted":
+      return createMuxMessage(id, "user", text, { timestamp });
+  }
+}
+
 /** The recipient's history: each row persisted by the path that writes it. */
 function persist(plan: Plan): Persisted {
   const rows: MuxMessage[] = [];
@@ -825,6 +919,9 @@ function persist(plan: Plan): Persisted {
         return;
       case "bare prompt":
         rows.push({ id, role: "user", parts: [{ type: "text", text: row.text }] });
+        return;
+      case "plan feedback":
+        rows.push(planFeedbackRow(id, index, row));
         return;
       case "bare reply":
         rows.push({ id, role: "assistant", parts: [{ type: "text", text: row.text }] });
@@ -1147,11 +1244,35 @@ function cardsOf(row: MuxMessage): Cards[] {
   );
 }
 
+interface Flag {
+  /** The persisted part the transcript row shows, by its row ID `${row.id}-${part}`; -1 for none. */
+  part: number;
+  flag: boolean;
+}
+/** The transcript's "written by this agent" flag on each assistant row one persisted row shows. */
+function flagsOf(row: MuxMessage): Flag[] {
+  return buildDisplayedMessagesForMessage({
+    message: row,
+    hasActiveStream: false,
+    isContextBoundaryMessage: () => false,
+  }).flatMap((displayed) =>
+    displayed.type === "assistant"
+      ? [
+          {
+            part: row.parts.findIndex((_, index) => displayed.id === `${row.id}-${index}`),
+            flag: displayed.isUndeliveredEnvelope === true,
+          },
+        ]
+      : []
+  );
+}
+
 /** The checkpoints a law reads, so each property runs only what its check needs. */
 interface Needs {
   request?: boolean;
   sameTurn?: boolean;
   transcript?: boolean;
+  flags?: boolean;
   again?: boolean;
 }
 type Observe = (checkpoint: string, value: unknown) => void;
@@ -1214,6 +1335,11 @@ function historyDriver(needs: Needs) {
         attempt(() => persisted.rows.map(cardsOf))
       );
     }
+    if (needs.flags)
+      observe(
+        "transcript flags",
+        attempt(() => persisted.rows.map(flagsOf))
+      );
     if (!needs.request && !needs.sameTurn) return;
     const request = await attemptAsync(() =>
       prepareMessagesForProvider({
@@ -1297,6 +1423,7 @@ function writerOf(origin: Origin): Writer {
     case "prompt":
     case "pasted report":
     case "bare prompt":
+    case "plan feedback":
       return "user";
     case "tail copy":
       return row.report ? "quoted" : "user";
@@ -1592,6 +1719,7 @@ const planTexts = (plan: Plan): string[] => [
       case "pasted report":
       case "bare prompt":
       case "tail copy":
+      case "plan feedback":
       case "bare reply":
       case "summary":
         return [row.text];
@@ -1635,6 +1763,8 @@ const HISTORY_STATES = [
   "a scalar tool output",
   "a reply that imitates the family header",
   "a reply whose reasoning alone holds a tag",
+  "an authentic plan feedback row",
+  "a reply that only closes a tag",
 ];
 
 function keysCollide(row: PlanRow & { kind: "tool call" }): boolean {
@@ -1716,6 +1846,19 @@ function reachedBy(plan: Plan): string[] {
           (row.kind === "reply" || row.kind === "bare reply" || row.kind === "summary") &&
           (row.kind !== "reply" || row.reasoning === null) &&
           row.text.startsWith(FAMILY_HEADER_IMITATION)
+      ),
+    ],
+    [
+      "an authentic plan feedback row",
+      rows.some((row) => row.kind === "plan feedback" && row.damage === "none"),
+    ],
+    [
+      "a reply that only closes a tag",
+      rows.some(
+        (row) =>
+          (row.kind === "reply" || row.kind === "bare reply" || row.kind === "summary") &&
+          RESERVED_TAGS.some((tag) => tag.startsWith("</") && row.text.includes(tag)) &&
+          !RESERVED_TAGS.some((tag) => !tag.startsWith("</") && row.text.includes(tag))
       ),
     ],
     [
@@ -1961,6 +2104,31 @@ const HISTORY_CONSTRUCTED = [
       ]),
   },
   {
+    name: "replies that only close a tag, and payload rows that quote one",
+    enters: [
+      "a reply that only closes a tag",
+      "a damaged peer payload row",
+      "a delivered family message",
+    ],
+    build: (base: History): History =>
+      withRows(base, [
+        { kind: "reply", text: pieces("ok", CLOSE), reasoning: null },
+        { kind: "bare reply", text: pieces(closeTag(LABEL.quoted)) },
+        peerRow("not synthetic", TAGGED, null),
+        peerRow("extra text part", pieces(CLOSE), null),
+        familyRow(true, "none", pieces(CLOSE)),
+      ]),
+  },
+  {
+    name: "plan feedback whose comment holds every tag",
+    enters: ["an authentic plan feedback row"],
+    build: (base: History): History =>
+      withRows(base, [
+        { kind: "plan feedback", text: TAGGED, damage: 0 },
+        { kind: "plan feedback", text: pieces(closeTag(LABEL.user), "ok"), damage: 0 },
+      ]),
+  },
+  {
     name: "a history with no reserved tag",
     enters: ["no reserved tag"],
     build: (base: History): History => ({
@@ -2061,7 +2229,7 @@ oracleProperty({
       "For every recipient history (the user's prompts, agent-initiated prompts, sub-agent reports, the model's replies with reasoning, tool calls with their output or error text, peer and family sends through the broker, and payload rows damaged after they were written) and the turn's own step, each exact reserved tag (the wrapper or a label, open or close) in a string that reaches the request becomes the label of that string's writer: user_pasted for the user's text, self_written_undelivered for the model's text and its tool-call inputs, quoted for tool output, error text, agent-initiated rows, reports and every payload row the send path wrote. Every other character, near spellings included, stays as written, object keys too, and a key that relabels onto a taken name keeps its entry with a \" (n)\" suffix.",
     authority: `${PASS_OWNS_AUTHORITY} ${DECISION}: a damaged payload row is another agent's bytes and is labelled quoted (E-D5 B).`,
     limits:
-      "Exact spellings only: a near spelling or look-alike (case, spaces, attributes, full-width or zero-width characters, entities) stays as written (E-D1 A). Signed reasoning is not judged: a provider signature covers its bytes (E-D2 A). Plan-review tags are not generated. In the turn's own step a quoted label in assistant text may stay quoted: the same-turn pass reads no row metadata, so it cannot tell a damaged payload row's label from the model's echo of one, and the next request relabels the echo. The history pass and the step are judged where the strings are still apart; the built request merges rows.",
+      "Exact spellings only: a near spelling or look-alike (case, spaces, attributes, full-width or zero-width characters, entities) stays as written (E-D1 A). Signed reasoning is not judged: a provider signature covers its bytes (E-D2 A). Plan-review tags appear only inside authentic plan feedback rows, which keep them as written; how the passes label a plan-review tag anywhere else is the plan-review law's. In the turn's own step a quoted label in assistant text may stay quoted: the same-turn pass reads no row metadata, so it cannot tell a damaged payload row's label from the model's echo of one, and the next request relabels the echo. The history pass and the step are judged where the strings are still apart; the built request merges rows.",
   },
   histories: HISTORIES,
   resolve: resolveHistory,
@@ -2659,7 +2827,7 @@ oracleProperty({
       "For every recipient history, the transcript shows a peer card exactly for the peer payload rows the request delivers, each with the sender ID, relationship and capped title of its delivery, under one authenticity rule shared by the card and the provider pass; a damaged payload row the send path wrote (a metadata mismatch, an extra text, reasoning or tool part, the user role, a text that is no envelope) gets no card, and each reserved tag in its text reaches the request as the quoted label: it is another agent's bytes.",
     authority: `${DECISION}: one authenticity rule for the transcript's peer card and the provider pass; a damaged payload row is labelled quoted in the request and shows no peer card (E-D5 B). displayedMessageBuilder.ts getValidAgentPeerMessage's JSDoc (the card follows the provider request's rule).`,
     limits:
-      "A payload row without the synthetic flag is the model's own output, labelled as such. The transcript's \"written by this agent\" flag is not judged.",
+      "A payload row without the synthetic flag is the model's own output, labelled as such. The transcript's \"written by this agent\" flag is the flag law's.",
   },
   histories: HISTORIES,
   resolve: resolveHistory,
@@ -2738,6 +2906,157 @@ oracleProperty({
             index === 0 ? [{ fromWorkspaceId: SENDERS[0], relationship: "descendant" }] : cards
           ),
         })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P3: the transcript flags the agent's own forgery as the request labels it.
+// ---------------------------------------------------------------------------------------------
+
+const P3 = "own forgery flagged";
+
+oracleProperty({
+  id: "agent-message-transcript-flags-own-forgery",
+  owns: [
+    "src/common/utils/agentMessageEnvelope.ts#containsAgentMessageTag",
+    "src/common/utils/agentMessageEnvelope.ts#isAgentMessageSendRow",
+    "src/browser/utils/messages/displayedMessageBuilder.ts#undeliveredEnvelopeFields",
+  ],
+  law: {
+    statement:
+      "For every assistant row, the transcript's \"written by this agent\" flag (containsAgentMessageTag) is set exactly when the row's text holds a reserved tag, open or close, that the request labels self.",
+    authority: `agentMessageEnvelope.ts containsAgentMessageTag's JSDoc (only the send path writes the wrapper into a payload row, so anywhere else it is text the agent wrote, not a delivery); AssistantMessage.tsx UndeliveredEnvelopeFlag ("Written by this agent. Not a delivered message."). ${DECISION_2}.`,
+    limits:
+      "The flag is judged per transcript row of a text part, against that part's persisted text. Reasoning shows no flag.",
+  },
+  histories: HISTORIES,
+  resolve: resolveHistory,
+  reached: reachedBy,
+  model: historyModel,
+  driver: historyDriver({ flags: true }),
+  // The request labels self exactly the model's own rows (writerOf), and there every reserved
+  // tag becomes the self label: so the flag is owed on each text part of such a row that holds
+  // one of the eight exact tags, open or close, and on no other row.
+  check: (_plan, observations, expected) => {
+    const flags = returnedOrThrew<Flag[][]>(observations, "transcript flags", P3);
+    if ("verdict" in flags) return flags.verdict;
+    for (const [index, row] of expected.persisted.entries()) {
+      const shown = flags.value[index] ?? [];
+      if (shown.some((flag) => row.parts[flag.part]?.type !== "text")) {
+        return violation("transcript flags", `row ${index} shows a row of no text part`, P3);
+      }
+      const self = writerOf(expected.origins[index]) === "self";
+      const owed = row.parts.flatMap((part, slot) =>
+        self && part.type === "text" && holdsReservedTag(part.text) ? [slot] : []
+      );
+      const verdict = differs(
+        "transcript flags",
+        P3,
+        shown.filter((flag) => flag.flag).map((flag) => flag.part),
+        owed,
+        `row ${index} (${expected.origins[index].row.kind} ${expected.origins[index].role}) is flagged on other parts than the self-labelled ones that hold a reserved tag`
+      );
+      if (verdict) return verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a reply that only closes the wrapper is not flagged",
+      law: P3,
+      history: { constructed: "replies that only close a tag, and payload rows that quote one" },
+      corrupt: (trace) =>
+        replaced(trace, "transcript flags", (value) => ({
+          returned: (value as { returned: Flag[][] }).returned.map((row, index) =>
+            index === 0 ? row.map((flag) => ({ ...flag, flag: false })) : row
+          ),
+        })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P6: signed reasoning keeps its bytes.
+// ---------------------------------------------------------------------------------------------
+
+const P6 = "signed reasoning keeps its bytes";
+
+oracleProperty({
+  id: "agent-message-signed-reasoning-keeps-its-bytes",
+  owns: [
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
+  ],
+  law: {
+    statement:
+      "For every reasoning part with a signature or provider replay options, the history pass and the same-turn pass return its text byte for byte.",
+    authority: `MuxReasoningPart's JSDoc (the API validates signatures to ensure thinking blocks have not been tampered with); ${DECISION}: signed reasoning keeps its bytes (E-D2 A). ${DECISION_2}.`,
+    limits:
+      "The same-turn pass reads replay options only: a ModelMessage reasoning part carries its signature inside them.",
+  },
+  histories: HISTORIES,
+  resolve: resolveHistory,
+  reached: reachedBy,
+  model: historyModel,
+  driver: historyDriver({ sameTurn: true }),
+  check: (plan, observations, expected) => {
+    const historyPass = returnedOrThrew<{ rows: MuxMessage[] }>(observations, "history pass", P6);
+    if ("verdict" in historyPass) return historyPass.verdict;
+    for (const [index, row] of expected.persisted.entries()) {
+      for (const [slot, part] of row.parts.entries()) {
+        if (!isSignedPart(part) || part.type !== "reasoning") continue;
+        const out = historyPass.value.rows[index]?.parts[slot];
+        if (out?.type !== "reasoning" || out.text !== part.text) {
+          return violation(
+            "history pass",
+            `row ${index} part ${slot}: signed reasoning changed`,
+            P6
+          );
+        }
+      }
+    }
+    const request = requestOf(observations, P6);
+    if ("verdict" in request) return request.verdict;
+    const sameTurn = sameTurnOf(observations, P6);
+    if ("verdict" in sameTurn) return sameTurn.verdict;
+    const input = [...request.value, ...stepMessages(plan.step)];
+    for (const [index, message] of input.entries()) {
+      if (typeof message.content === "string") continue;
+      for (const [slot, part] of message.content.entries()) {
+        if (part.type !== "reasoning" || part.providerOptions == null) continue;
+        const content = sameTurn.value.messages[index]?.content;
+        const out = Array.isArray(content) ? content[slot] : undefined;
+        if (out?.type !== "reasoning" || out.text !== part.text) {
+          return violation(
+            "same-turn pass",
+            `message ${index} part ${slot}: signed reasoning changed`,
+            P6
+          );
+        }
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "signed reasoning relabelled as the model's own",
+      law: P6,
+      history: { constructed: "replies whose signed reasoning holds the wrapper" },
+      corrupt: (trace) =>
+        replaced(
+          trace,
+          "history pass",
+          mapReturned((returned) => ({
+            ...returned,
+            rows: (returned.rows as MuxMessage[]).map((row) => ({
+              ...row,
+              parts: row.parts.map((part) =>
+                part.type === "reasoning" ? { ...part, text: relabel(part.text, "self") } : part
+              ),
+            })),
+          }))
+        ),
     },
   ],
 });
@@ -3317,6 +3636,1324 @@ oracleProperty({
             error: "RangeError: Maximum call stack size exceeded",
           },
         ]),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P1: format refuses an unattributable envelope.
+// ---------------------------------------------------------------------------------------------
+
+const P1 = "format refuses an unattributable envelope";
+const EMPTY_FIELDS = ["sender ID", "message", "sender ID and message"] as const;
+interface UnattributedHistory {
+  empty: number;
+  envelope: EnvelopeHistory;
+}
+
+oracleProperty({
+  id: "agent-message-format-refuses-an-unattributable-envelope",
+  owns: ["src/common/utils/agentMessageEnvelope.ts#formatAgentMessageEnvelope"],
+  law: {
+    statement:
+      "For every envelope whose sender ID or message is empty, formatAgentMessageEnvelope throws and writes nothing.",
+    authority: `agentMessageEnvelope.test.ts "throws on empty sender or message instead of emitting an unattributable envelope". ${DECISION_2}.`,
+    limits: "An envelope with a non-empty sender ID and message is the round-trip law's.",
+  },
+  histories: {
+    arbitrary: fc.record({ empty: indexArb(EMPTY_FIELDS.length), envelope: envelopeHistoryArb }),
+    runs: 100,
+    fixedSeeds: [1],
+    states: ["an empty sender ID", "an empty message", "an empty sender ID and message"],
+    constructed: EMPTY_FIELDS.map((field, empty) => ({
+      name: `an envelope with an empty ${field}`,
+      enters: [`an empty ${field}`],
+      build: (base: UnattributedHistory): UnattributedHistory => ({ ...base, empty }),
+    })),
+  },
+  // The empty field replaces the generated one; the other keeps its non-empty words.
+  resolve: (history): EnvelopePlan => {
+    const plan = resolveEnvelope(history.envelope);
+    const field = EMPTY_FIELDS[history.empty];
+    return {
+      ...plan,
+      from: field === "message" ? plan.from : "",
+      message: field === "sender ID" ? plan.message : "",
+    };
+  },
+  reached: (plan) => [
+    `an empty ${plan.from === "" && plan.message === "" ? "sender ID and message" : plan.from === "" ? "sender ID" : "message"}`,
+  ],
+  model: () => "throws",
+  driver: (plan, observe) => {
+    observe(
+      "format",
+      attempt(() => formatAgentMessageEnvelope(envelopeOf(plan)))
+    );
+  },
+  check: (_plan, observations) => {
+    const outcome = observed(observations, "format") as Outcome<unknown> | undefined;
+    if (outcome === undefined) return violation("format", "the driver recorded no result", P1);
+    return "threw" in outcome
+      ? pass
+      : violation("format", "format wrote an envelope with no sender or no message", P1);
+  },
+  calibrations: [
+    {
+      name: "an envelope written without a sender",
+      law: P1,
+      history: { constructed: "an envelope with an empty sender ID" },
+      corrupt: (trace) =>
+        replaced(trace, "format", () => ({ returned: `${OPEN}\n{"from":""}\n${CLOSE}` })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P2: the transcript marks a server trigger by its attribution.
+// ---------------------------------------------------------------------------------------------
+
+const P2 = "trigger marked by its attribution";
+/** Each attribution field: valid values, damaged ones, and absent (undefined). */
+const TRIGGER_SENDERS: readonly unknown[] = [SENDERS[0], "", 42, undefined];
+const TRIGGER_RELATIONSHIPS: readonly unknown[] = [...RELATIONSHIPS, "boss", undefined];
+const TRIGGER_TITLES: readonly unknown[] = [undefined, "Boss", "", null, 42];
+const TRIGGER_PAYLOAD_IDS: readonly unknown[] = [undefined, "family-message-1", "", 7];
+/** Where the attribution sits: on the peer trigger, or nested on a workspace-turn trigger. */
+const TRIGGER_CARRIERS = ["peer trigger", "workspace-turn trigger", "legacy flag"] as const;
+interface TriggerHistory {
+  carrier: number;
+  sender: number;
+  relationship: number;
+  title: number;
+  payloadId: number;
+}
+interface TriggerPlan {
+  carrier: (typeof TRIGGER_CARRIERS)[number];
+  sender: unknown;
+  relationship: unknown;
+  title: unknown;
+  payloadId: unknown;
+}
+const isRealString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+/** The attribution the trigger carries, with each absent field left out. */
+const attributionOf = (plan: TriggerPlan): Record<string, unknown> =>
+  Object.fromEntries(
+    (
+      [
+        ["fromWorkspaceId", plan.sender],
+        ["relationship", plan.relationship],
+        ["fromTitle", plan.title],
+        ["payloadMessageId", plan.payloadId],
+      ] as const
+    ).filter(([, value]) => value !== undefined)
+  );
+interface TriggerMark {
+  marked: boolean;
+  payload: { payloadMessageId: string; fromWorkspaceId: string } | null;
+}
+
+oracleProperty({
+  id: "agent-message-trigger-marked-by-its-attribution",
+  owns: [
+    "src/common/utils/agentMessageEnvelope.ts#getValidAgentPeerTriggerMeta",
+    "src/common/utils/agentMessageEnvelope.ts#getValidAgentPeerMessageMeta",
+  ],
+  law: {
+    statement:
+      "For every synthetic user row with peer attribution (an agent-peer-message trigger, or a workspace-turn trigger's agentPeerMessageTrigger), the transcript marks it as a machine notification that points at its payload row exactly when the attribution is valid (non-empty sender ID, known relationship, title absent or a string; a malformed payloadMessageId is dropped), and renders it as an ordinary prompt otherwise.",
+    authority: `displayedMessageBuilder.ts getAgentPeerTriggerRowMeta's JSDoc (SECURITY/self-healing: validated attribution, or ordinary rendering) and agentMessageEnvelope.ts getValidAgentPeerTriggerMeta's (a malformed payloadMessageId is dropped, the earlier boolean flag fails closed). ${DECISION_2}.`,
+    limits:
+      "A user row without the synthetic flag, or with another metadata type, is outside the law. A null title counts as absent, as JSON writes an absent one.",
+  },
+  histories: {
+    arbitrary: fc.record({
+      carrier: indexArb(TRIGGER_CARRIERS.length),
+      sender: indexArb(TRIGGER_SENDERS.length),
+      relationship: indexArb(TRIGGER_RELATIONSHIPS.length),
+      title: indexArb(TRIGGER_TITLES.length),
+      payloadId: indexArb(TRIGGER_PAYLOAD_IDS.length),
+    }),
+    runs: 100,
+    fixedSeeds: [1],
+    states: [
+      "a valid trigger that points at its payload",
+      "a valid trigger with a malformed payload ID",
+      "a damaged sender",
+      "an unknown relationship",
+      "a title that is no string",
+      "a valid workspace-turn trigger",
+      "a legacy flag",
+    ],
+    constructed: [
+      {
+        name: "a peer trigger and its payload ID",
+        enters: ["a valid trigger that points at its payload"],
+        build: (): TriggerHistory => ({
+          carrier: 0,
+          sender: 0,
+          relationship: 0,
+          title: 1,
+          payloadId: 1,
+        }),
+      },
+      ...[0, 2, 3].map((payloadId) => ({
+        name: `a peer trigger with payload ID ${String(TRIGGER_PAYLOAD_IDS[payloadId])}`,
+        enters: ["a valid trigger with a malformed payload ID"],
+        build: (): TriggerHistory => ({
+          carrier: 0,
+          sender: 0,
+          relationship: 2,
+          title: 3,
+          payloadId,
+        }),
+      })),
+      ...[1, 2, 3].map((sender) => ({
+        name: `a trigger whose sender is ${String(TRIGGER_SENDERS[sender])}`,
+        enters: ["a damaged sender"],
+        build: (): TriggerHistory => ({
+          carrier: sender % 2,
+          sender,
+          relationship: 1,
+          title: 0,
+          payloadId: 1,
+        }),
+      })),
+      ...[6, 7].map((relationship) => ({
+        name: `a trigger whose relationship is ${String(TRIGGER_RELATIONSHIPS[relationship])}`,
+        enters: ["an unknown relationship"],
+        build: (): TriggerHistory => ({
+          carrier: relationship % 2,
+          sender: 0,
+          relationship,
+          title: 1,
+          payloadId: 1,
+        }),
+      })),
+      {
+        name: "a trigger whose title is a number",
+        enters: ["a title that is no string"],
+        build: (): TriggerHistory => ({
+          carrier: 1,
+          sender: 0,
+          relationship: 3,
+          title: 4,
+          payloadId: 1,
+        }),
+      },
+      {
+        name: "a workspace-turn trigger and its payload ID",
+        enters: ["a valid workspace-turn trigger", "a valid trigger that points at its payload"],
+        build: (): TriggerHistory => ({
+          carrier: 1,
+          sender: 0,
+          relationship: 5,
+          title: 2,
+          payloadId: 1,
+        }),
+      },
+      {
+        name: "a workspace-turn trigger with the legacy flag",
+        enters: ["a legacy flag"],
+        build: (): TriggerHistory => ({
+          carrier: 2,
+          sender: 0,
+          relationship: 0,
+          title: 0,
+          payloadId: 1,
+        }),
+      },
+    ],
+  },
+  resolve: (history): TriggerPlan => ({
+    carrier: TRIGGER_CARRIERS[history.carrier],
+    sender: TRIGGER_SENDERS[history.sender],
+    relationship: TRIGGER_RELATIONSHIPS[history.relationship],
+    title: TRIGGER_TITLES[history.title],
+    payloadId: TRIGGER_PAYLOAD_IDS[history.payloadId],
+  }),
+  reached: (plan, _trace, expected: TriggerMark) => {
+    const valid = expected.marked;
+    return [
+      ...(valid && expected.payload !== null ? ["a valid trigger that points at its payload"] : []),
+      ...(valid && expected.payload === null
+        ? ["a valid trigger with a malformed payload ID"]
+        : []),
+      ...(plan.carrier !== "legacy flag" && !isRealString(plan.sender) ? ["a damaged sender"] : []),
+      ...(plan.carrier !== "legacy flag" &&
+      !RELATIONSHIPS.includes(plan.relationship as AgentMessageRelationship)
+        ? ["an unknown relationship"]
+        : []),
+      ...(plan.carrier !== "legacy flag" && plan.title != null && typeof plan.title !== "string"
+        ? ["a title that is no string"]
+        : []),
+      ...(valid && plan.carrier === "workspace-turn trigger"
+        ? ["a valid workspace-turn trigger"]
+        : []),
+      ...(plan.carrier === "legacy flag" ? ["a legacy flag"] : []),
+    ];
+  },
+  // Valid attribution: a non-empty sender ID, one of the six relationships, a title absent or a
+  // string. The legacy flag is no attribution. The pointer is the payload ID when it is a
+  // non-empty string, with the sender it names.
+  model: (plan): TriggerMark => {
+    const valid =
+      plan.carrier !== "legacy flag" &&
+      isRealString(plan.sender) &&
+      RELATIONSHIPS.includes(plan.relationship as AgentMessageRelationship) &&
+      (plan.title == null || typeof plan.title === "string");
+    return {
+      marked: valid,
+      payload:
+        valid && isRealString(plan.payloadId) && isRealString(plan.sender)
+          ? { payloadMessageId: plan.payloadId, fromWorkspaceId: plan.sender }
+          : null,
+    };
+  },
+  driver: (plan, observe) => {
+    const attribution = attributionOf(plan);
+    const muxMetadata =
+      plan.carrier === "peer trigger"
+        ? { type: "agent-peer-message", ...attribution }
+        : {
+            type: "workspace-turn-task",
+            taskHandleId: "handle-1",
+            ownerWorkspaceId: "ws-owner",
+            turnId: "turn-1",
+            agentPeerMessageTrigger: plan.carrier === "legacy flag" ? true : attribution,
+          };
+    const row = createMuxMessage("trigger-row", "user", "Peer agent sent an agent message.", {
+      timestamp: 1,
+      synthetic: true,
+      muxMetadata: muxMetadata as unknown as NonNullable<MuxMessage["metadata"]>["muxMetadata"],
+    });
+    observe(
+      "transcript",
+      attempt(() => {
+        const shown = buildDisplayedMessagesForMessage({
+          message: row,
+          hasActiveStream: false,
+          isContextBoundaryMessage: () => false,
+        }).find((displayed) => displayed.type === "user");
+        if (shown?.type !== "user") return null;
+        return {
+          marked: shown.agentPeerMessageTrigger === true,
+          payload: shown.agentPeerTriggerPayload ?? null,
+        };
+      })
+    );
+  },
+  check: (_plan, observations, expected: TriggerMark) => {
+    const shown = returnedOrThrew<TriggerMark | null>(observations, "transcript", P2);
+    if ("verdict" in shown) return shown.verdict;
+    return (
+      differs(
+        "transcript",
+        P2,
+        shown.value,
+        expected,
+        expected.marked
+          ? "a trigger with valid attribution is not a notification pointing at its payload"
+          : "a trigger with damaged attribution is not an ordinary prompt"
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "a valid trigger that lost its payload pointer",
+      law: P2,
+      history: { constructed: "a peer trigger and its payload ID" },
+      corrupt: (trace) =>
+        replaced(trace, "transcript", () => ({ returned: { marked: true, payload: null } })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P8: the notification names the send's kind.
+// ---------------------------------------------------------------------------------------------
+
+const P8 = "notification names the kind";
+/** The kind the server's family header names (parseFamilyMessageSender's header). */
+const HEADER_KIND = /^\[Untrusted family message from (child|sibling) task /;
+const FAMILY_KINDS = ["child", "sibling"] as const;
+interface FamilySendHistory {
+  child: boolean;
+  sender: number;
+  title: Text;
+  message: Text;
+}
+interface FamilySendPlan {
+  kind: (typeof FAMILY_KINDS)[number];
+  sender: string;
+  title: string;
+  message: string;
+}
+interface FamilySent {
+  payloadContent: unknown;
+  triggerContent: unknown;
+  triggerLabel: unknown;
+}
+
+oracleProperty({
+  id: "agent-message-notification-names-the-kind",
+  owns: ["src/node/services/agentPeerMessageBroker.ts#AgentPeerMessageBroker.prepareFamilyMessage"],
+  law: {
+    statement:
+      "For every family send, the trigger names the sender as the payload header does (child or sibling), and a sibling send carries its trigger label.",
+    authority: `agentPeerMessageBroker.ts prepareFamilyMessage and parseFamilyMessageSender's JSDoc (the header names the sender); taskService.ts family-message routes (a sibling send's trigger label). ${DECISION_2}.`,
+    limits:
+      "The trigger names the kind as a word, either case. A child send's trigger label is not judged.",
+  },
+  histories: {
+    arbitrary: fc.record({
+      child: fc.boolean(),
+      sender: indexArb(SENDERS.length),
+      title: fc.array(pieceArb, { maxLength: 3 }),
+      message: textArb,
+    }),
+    runs: 100,
+    fixedSeeds: [1],
+    states: ["a child send", "a sibling send"],
+    constructed: FAMILY_KINDS.map((kind) => ({
+      name: `a ${kind} send that imitates the header`,
+      enters: [`a ${kind} send`],
+      build: (base: FamilySendHistory): FamilySendHistory => ({
+        ...base,
+        child: kind === "child",
+        message: pieces(FAMILY_HEADER_IMITATION, "hi "),
+      }),
+    })),
+  },
+  resolve: (history): FamilySendPlan => ({
+    kind: history.child ? "child" : "sibling",
+    sender: SENDERS[history.sender],
+    title: textOf(history.title),
+    message: textOf(history.message),
+  }),
+  reached: (plan) => [`a ${plan.kind} send`],
+  model: (plan) => plan.kind,
+  driver: (plan, observe) => {
+    const prepared = attempt(() =>
+      broker.prepareFamilyMessage({
+        kind: plan.kind,
+        senderWorkspaceId: plan.sender,
+        senderTitle: plan.title,
+        message: plan.message,
+      })
+    );
+    observe(
+      "family send",
+      "threw" in prepared
+        ? prepared
+        : {
+            returned: normalizeIds(
+              {
+                payloadContent: prepared.returned?.payloadContent,
+                triggerContent: prepared.returned?.triggerContent,
+                triggerLabel: prepared.returned?.triggerLabel ?? null,
+              },
+              [String(prepared.returned?.payloadMessageId)]
+            ),
+          }
+    );
+  },
+  check: (_plan, observations, kind) => {
+    const sent = returnedOrThrew<FamilySent>(observations, "family send", P8);
+    if ("verdict" in sent) return sent.verdict;
+    const header = HEADER_KIND.exec(String(sent.value.payloadContent))?.[1];
+    if (header === undefined) {
+      return violation("family send", "the payload header names no kind", P8);
+    }
+    const named = FAMILY_KINDS.filter((word) =>
+      new RegExp(`\\b${word}\\b`, "i").test(String(sent.value.triggerContent))
+    );
+    const trigger = differs(
+      "family send",
+      P8,
+      named,
+      [header],
+      "the trigger names another kind than the payload header"
+    );
+    if (trigger) return trigger;
+    return kind === "sibling" && !isRealString(sent.value.triggerLabel)
+      ? violation("family send", "a sibling send carries no trigger label", P8)
+      : pass;
+  },
+  calibrations: [
+    {
+      name: "a child send announced as a sibling's",
+      law: P8,
+      history: { constructed: "a child send that imitates the header" },
+      corrupt: (trace) =>
+        replaced(trace, "family send", (value) => {
+          const sent = (value as { returned: FamilySent }).returned;
+          return {
+            returned: {
+              ...sent,
+              triggerContent: String(sent.triggerContent).replace("Child", "Sibling"),
+            },
+          };
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P7: shared references and cycles. A payload is a graph of objects and arrays, each with a text
+// and its children; repeated references make a node shared, and one to an ancestor a cycle.
+// ---------------------------------------------------------------------------------------------
+
+const P7 = "shared references and cycles";
+const MAX_NODES = 5;
+interface GraphHistory {
+  nodes: { array: boolean; text: Text }[];
+  /** Node i + 1 hangs under node `parents[i] % (i + 1)`: an earlier node, so the tree is legal. */
+  parents: number[];
+  /** Repeated references, each from one node to any node (read modulo the node count). */
+  extra: { from: number; to: number }[];
+}
+interface GraphPlan {
+  nodes: { array: boolean; text: string }[];
+  /** Each node's children: its tree children, then its repeated references. */
+  children: number[][];
+  /** The same payload without the repeated references: a tree with every node once. */
+  tree: number[][];
+}
+const graphArb: fc.Arbitrary<GraphHistory> = fc.record({
+  nodes: fc.array(fc.record({ array: fc.boolean(), text: textArb }), {
+    minLength: 1,
+    maxLength: MAX_NODES,
+  }),
+  parents: fc.array(fc.nat({ max: MAX_NODES }), { maxLength: MAX_NODES - 1 }),
+  extra: fc.array(
+    fc.record({ from: fc.nat({ max: MAX_NODES - 1 }), to: fc.nat({ max: MAX_NODES - 1 }) }),
+    { minLength: 1, maxLength: 3 }
+  ),
+});
+function resolveGraph(history: GraphHistory): GraphPlan {
+  const count = history.nodes.length;
+  const tree: number[][] = history.nodes.map(() => []);
+  for (let node = 1; node < count; node++) tree[(history.parents[node - 1] ?? 0) % node].push(node);
+  const children = tree.map((kids) => [...kids]);
+  for (const edge of history.extra) children[edge.from % count].push(edge.to % count);
+  return {
+    nodes: history.nodes.map((node) => ({ array: node.array, text: textOf(node.text) })),
+    children,
+    tree,
+  };
+}
+
+/** The nodes `from` reaches, itself included. */
+function reachableFrom(children: readonly number[][], from: number): Set<number> {
+  const seen = new Set<number>();
+  for (const stack = [from]; stack.length > 0; ) {
+    const node = stack.pop()!;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    stack.push(...children[node]);
+  }
+  return seen;
+}
+/** How many references point at each node: the tool part holds the root once. */
+const referencesTo = (plan: GraphPlan): number[] =>
+  plan.nodes.map(
+    (_, node) =>
+      (node === 0 ? 1 : 0) + plan.children.flat().filter((child) => child === node).length
+  );
+/** A node whose subgraph holds no reserved tag: no pass changes a string in it. */
+const isUnchanged = (plan: GraphPlan, node: number): boolean =>
+  [...reachableFrom(plan.children, node)].every((each) => !holdsReservedTag(plan.nodes[each].text));
+const isCyclic = (plan: GraphPlan): boolean =>
+  plan.children.some((kids, node) =>
+    kids.some((kid) => reachableFrom(plan.children, kid).has(node))
+  );
+
+/**
+ * The per-call deadline: every read of the payload counts, and a call that passes the budget
+ * gets an error from inside the walk, so a walk that loops on a cycle ends with a result to
+ * judge. Counted in reads, not time, so load cannot change a verdict. `walks[n]` counts how often
+ * the call enumerated node n's keys: the walk's visit of an object.
+ */
+interface Meter {
+  armed: boolean;
+  reads: number;
+  budget: number;
+  walks: number[];
+}
+function meteredPayload(plan: GraphPlan, children: readonly number[][], meter: Meter): object[] {
+  const read = () => {
+    if (!meter.armed) return;
+    meter.reads += 1;
+    if (meter.reads > meter.budget) {
+      throw new Error(`the call passed its deadline of ${meter.budget} payload reads`);
+    }
+  };
+  const targets = plan.nodes.map((node): object => (node.array ? [] : {}));
+  const proxies = targets.map(
+    (target, node) =>
+      new Proxy(target, {
+        get: (object, key, receiver): unknown => {
+          read();
+          return Reflect.get(object, key, receiver) as unknown;
+        },
+        has: (object, key) => {
+          read();
+          return Reflect.has(object, key);
+        },
+        getOwnPropertyDescriptor: (object, key) => {
+          read();
+          return Reflect.getOwnPropertyDescriptor(object, key);
+        },
+        ownKeys: (object) => {
+          read();
+          if (meter.armed) meter.walks[node] += 1;
+          return Reflect.ownKeys(object);
+        },
+      })
+  );
+  targets.forEach((target, node) => {
+    const values = [plan.nodes[node].text, ...children[node].map((child) => proxies[child])];
+    if (Array.isArray(target)) target.push(...values);
+    else
+      values.forEach((value, slot) => {
+        (target as Record<string, unknown>)[slot === 0 ? "text" : `k${slot}`] = value;
+      });
+  });
+  return proxies;
+}
+
+/** For each node, the distinct objects the output holds where the input referenced it. */
+function outputsPerNode(root: unknown, plan: GraphPlan): number[] {
+  const objects = plan.nodes.map(() => new Set<unknown>());
+  const expanded = new Set<unknown>();
+  for (const stack: [unknown, number][] = [[root, 0]]; stack.length > 0; ) {
+    const [object, node] = stack.pop()!;
+    objects[node].add(object);
+    if (typeof object !== "object" || object === null || expanded.has(object)) continue;
+    expanded.add(object);
+    plan.children[node].forEach((child, slot) => {
+      const value = Array.isArray(object)
+        ? (object as unknown[])[slot + 1]
+        : (object as Record<string, unknown>)[`k${slot + 1}`];
+      stack.push([value, child]);
+    });
+  }
+  return objects.map((set) => set.size);
+}
+
+const GRAPH_PASSES = ["history pass", "same-turn pass"] as const;
+/** One pass over the payload, as the tool output it is in each pass's input. */
+function graphPass(passName: (typeof GRAPH_PASSES)[number], root: object): unknown {
+  if (passName === "history pass") {
+    const [row] = neutralizeAgentEnvelopeLookalikesForProvider([
+      {
+        id: "graph-row",
+        role: "assistant",
+        metadata: { timestamp: 1 },
+        parts: [toolCallPart("graph-call", { script: "ok" }, { output: root })],
+      },
+    ]);
+    return (row?.parts[0] as { output?: unknown } | undefined)?.output;
+  }
+  const [message] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "graph-call",
+          toolName: "bash",
+          output: { type: "json", value: root as never },
+        },
+      ],
+    },
+  ]);
+  const [part] = message?.role === "tool" ? message.content : [];
+  return (part as { output?: { value?: unknown } } | undefined)?.output?.value;
+}
+interface GraphRun {
+  walks: number[];
+  outputs: number[];
+}
+
+oracleProperty({
+  id: "agent-message-shared-references-and-cycles",
+  owns: [
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
+  ],
+  law: {
+    statement:
+      "For every tool payload with a repeated reference or a cycle, each pass returns after walking each object once, and keeps an unchanged shared subtree shared.",
+    authority: `neutralizeAgentEnvelopeLookalikesForProvider.ts neutralizeStringsDeep's JSDoc (a repeated reference is walked once and a cycle is not re-entered). ${DECISION_2}: a hang is judged by a per-call deadline.`,
+    limits:
+      "A walk is a key enumeration of the object, so walking once is judged as the same count of enumerations as the same pass gives the payload without its repeated references. A changed shared subtree may come back as copies. The deadline is counted in payload reads.",
+  },
+  histories: {
+    arbitrary: graphArb,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [
+      "a repeated reference",
+      "a cycle",
+      "a self reference",
+      "an unchanged shared subtree",
+      "a changed shared subtree",
+      "a shared array",
+      "a shared object",
+    ],
+    constructed: [
+      {
+        name: "a repeated reference to an unchanged array",
+        enters: ["a repeated reference", "an unchanged shared subtree", "a shared array"],
+        build: (): GraphHistory => ({
+          nodes: [
+            { array: false, text: pieces("hi ") },
+            { array: false, text: TAGGED },
+            { array: true, text: pieces("ok") },
+          ],
+          parents: [0, 1],
+          extra: [{ from: 0, to: 2 }],
+        }),
+      },
+      {
+        name: "a repeated reference to a changed object",
+        enters: ["a repeated reference", "a changed shared subtree", "a shared object"],
+        build: (): GraphHistory => ({
+          nodes: [
+            { array: true, text: pieces("ok") },
+            { array: false, text: pieces("hi ") },
+            { array: false, text: TAGGED },
+          ],
+          parents: [0, 0],
+          extra: [{ from: 1, to: 2 }],
+        }),
+      },
+      {
+        name: "a cycle through an unchanged subtree",
+        enters: ["a cycle", "an unchanged shared subtree", "a shared object"],
+        build: (): GraphHistory => ({
+          nodes: [
+            { array: false, text: TAGGED },
+            { array: false, text: pieces("hi ") },
+            { array: true, text: pieces("ok") },
+          ],
+          parents: [0, 1],
+          extra: [{ from: 2, to: 1 }],
+        }),
+      },
+      {
+        name: "a cycle back to a changed root",
+        enters: ["a cycle", "a changed shared subtree", "a shared array"],
+        build: (): GraphHistory => ({
+          nodes: [
+            { array: true, text: pieces("ok") },
+            { array: true, text: TAGGED },
+            { array: false, text: pieces("hi ") },
+          ],
+          parents: [0, 1],
+          extra: [{ from: 2, to: 0 }],
+        }),
+      },
+      {
+        name: "a node that references itself",
+        enters: ["a cycle", "a self reference", "a changed shared subtree", "a shared object"],
+        build: (): GraphHistory => ({
+          nodes: [
+            { array: false, text: pieces("hi ") },
+            { array: false, text: TAGGED },
+          ],
+          parents: [0],
+          extra: [{ from: 1, to: 1 }],
+        }),
+      },
+    ],
+  },
+  resolve: resolveGraph,
+  reached: (plan) => {
+    const references = referencesTo(plan);
+    const shared = plan.nodes.flatMap((_, node) => (references[node] > 1 ? [node] : []));
+    const cyclic = isCyclic(plan);
+    return [
+      ...(shared.length > 0 && !cyclic ? ["a repeated reference"] : []),
+      ...(cyclic ? ["a cycle"] : []),
+      ...(plan.children.some((kids, node) => kids.includes(node)) ? ["a self reference"] : []),
+      ...(shared.some((node) => isUnchanged(plan, node)) ? ["an unchanged shared subtree"] : []),
+      ...(shared.some((node) => !isUnchanged(plan, node)) ? ["a changed shared subtree"] : []),
+      ...(shared.some((node) => plan.nodes[node].array) ? ["a shared array"] : []),
+      ...(shared.some((node) => !plan.nodes[node].array) ? ["a shared object"] : []),
+    ];
+  },
+  // The shared nodes whose subgraph no pass changes: each must stay one object in the output.
+  model: (plan) => {
+    const references = referencesTo(plan);
+    return plan.nodes.flatMap((_, node) =>
+      references[node] > 1 && isUnchanged(plan, node) ? [node] : []
+    );
+  },
+  driver: (plan, observe) => {
+    const budget = 60 * (plan.nodes.length + plan.children.flat().length) + 200;
+    for (const passName of GRAPH_PASSES) {
+      for (const [run, children] of [
+        ["payload", plan.children],
+        ["tree", plan.tree],
+      ] as const) {
+        const meter: Meter = { armed: true, reads: 0, budget, walks: plan.nodes.map(() => 0) };
+        const [root] = meteredPayload(plan, children, meter);
+        const outcome = attempt(() => graphPass(passName, root));
+        meter.armed = false;
+        observe(
+          `${passName} ${run}`,
+          "threw" in outcome
+            ? outcome
+            : {
+                returned: {
+                  walks: meter.walks,
+                  outputs: run === "payload" ? outputsPerNode(outcome.returned, plan) : [],
+                } satisfies GraphRun,
+              }
+        );
+      }
+    }
+  },
+  check: (_plan, observations, unchangedShared) => {
+    for (const passName of GRAPH_PASSES) {
+      const payload = observed(observations, `${passName} payload`) as
+        | Outcome<GraphRun>
+        | undefined;
+      if (payload === undefined || "threw" in payload) {
+        return violation(
+          `${passName} payload`,
+          `the pass did not return: ${payload === undefined ? "no result" : payload.threw}`,
+          P7
+        );
+      }
+      const tree = returnedOrThrew<GraphRun>(observations, `${passName} tree`, P7);
+      if ("verdict" in tree) return tree.verdict;
+      const walks = differs(
+        `${passName} payload`,
+        P7,
+        payload.returned.walks,
+        tree.value.walks,
+        "the pass walks some object more or less often than once"
+      );
+      if (walks) return walks;
+      const copied = unchangedShared.find((node) => payload.returned.outputs[node] !== 1);
+      if (copied !== undefined) {
+        return violation(
+          `${passName} payload`,
+          `unchanged shared node ${copied} comes back as ${payload.returned.outputs[copied]} objects`,
+          P7
+        );
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a shared array walked twice",
+      law: P7,
+      history: { constructed: "a repeated reference to an unchanged array" },
+      corrupt: (trace) =>
+        replaced(trace, "history pass payload", (value) => {
+          const run = (value as { returned: GraphRun }).returned;
+          return {
+            returned: {
+              ...run,
+              walks: run.walks.map((walks, node) => (node === 2 ? walks * 2 : walks)),
+            },
+          };
+        }),
+    },
+    {
+      name: "a cycle that never returns",
+      law: P7,
+      history: { constructed: "a cycle through an unchanged subtree" },
+      corrupt: (trace) =>
+        replaced(trace, "same-turn pass payload", () => ({
+          threw: "Error: the call passed its deadline",
+        })),
+    },
+    {
+      name: "an unchanged shared array copied",
+      law: P7,
+      history: { constructed: "a repeated reference to an unchanged array" },
+      corrupt: (trace) =>
+        replaced(trace, "history pass payload", (value) => {
+          const run = (value as { returned: GraphRun }).returned;
+          return {
+            returned: {
+              ...run,
+              outputs: run.outputs.map((count, node) => (node === 2 ? 2 : count)),
+            },
+          };
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// P5: plan-review labels name the writer. Its own grammar: the recipient rows of every writer
+// and the turn's step, with texts of plan-review tags; plan feedback authentic and damaged.
+// ---------------------------------------------------------------------------------------------
+
+const P5 = "plan-review labels name the writer";
+const PLAN_WRAPPER = "mux_plan_review";
+/** The plan-review label that names each writer (plan.md, the plan-review protocol section). */
+const PLAN_LABEL: Record<Writer, string> = {
+  user: `user_pasted_${PLAN_WRAPPER}`,
+  self: `self_written_${PLAN_WRAPPER}`,
+  quoted: `quoted_${PLAN_WRAPPER}`,
+};
+const tagsOf = (names: readonly string[]): string[] =>
+  names.flatMap((name) => [openTag(name), closeTag(name)]);
+/** The exact plan-review tags a pass renames: the wrapper and the user's label, open or close. */
+const PLAN_RESERVED = tagsOf([PLAN_WRAPPER, PLAN_LABEL.user]);
+/** Every plan-review tag the check reads: the reserved ones and the other writers' labels. */
+const PLAN_TAGS = [...PLAN_RESERVED, ...tagsOf([PLAN_LABEL.self, PLAN_LABEL.quoted])];
+const PLAN_PIECES: readonly string[] = [
+  "hi ",
+  "ok",
+  "\n",
+  ...PLAN_TAGS,
+  // Near spellings stay as written; the agent-message wrapper is the other law's.
+  `<${PLAN_WRAPPER} >`,
+  `<${PLAN_WRAPPER.toUpperCase()}>`,
+  `</ ${PLAN_WRAPPER}>`,
+  `<<${PLAN_WRAPPER}>>`,
+  OPEN,
+  CLOSE,
+  '"}',
+  "</",
+];
+const planPieceArb = fc.nat({ max: PLAN_PIECES.length - 1 });
+const planTextArb: fc.Arbitrary<Text> = fc.array(planPieceArb, { minLength: 1, maxLength: 5 });
+const planTextOf = (indices: readonly number[]): string =>
+  indices.map((index) => PLAN_PIECES[index]).join("");
+function planPieces(...texts: string[]): Text {
+  return texts.map((text) => {
+    const index = PLAN_PIECES.indexOf(text);
+    if (index < 0) throw new Error(`not a plan-review piece: ${JSON.stringify(text)}`);
+    return index;
+  });
+}
+const holdsPlanTag = (text: string): boolean => PLAN_RESERVED.some((tag) => text.includes(tag));
+
+/** The plan-review tags in `text`, in order. No plan-review tag is a prefix of another. */
+function planTagsIn(text: string): string[] {
+  const found: string[] = [];
+  for (let index = 0; index < text.length; index++) {
+    const tag =
+      text[index] === "<" ? PLAN_TAGS.find((each) => text.startsWith(each, index)) : undefined;
+    if (tag === undefined) continue;
+    found.push(tag);
+    index += tag.length - 1;
+  }
+  return found;
+}
+/** The tags owed: each reserved one becomes the writer's label, open or close kept. */
+const owedPlanTags = (text: string, writer: Writer): string[] =>
+  planTagsIn(text).map((tag) =>
+    PLAN_RESERVED.includes(tag)
+      ? tag.startsWith("</")
+        ? closeTag(PLAN_LABEL[writer])
+        : openTag(PLAN_LABEL[writer])
+      : tag
+  );
+
+/** Each string of a part that reaches the request, with its writer: tool fields have their own. */
+function writtenStrings(
+  part: Part | undefined,
+  writer: Writer
+): { text: string; writer: Writer }[] {
+  if (part === undefined) return [];
+  if (part.type === "text") return [{ text: part.text, writer }];
+  // Signed reasoning keeps its bytes (P6).
+  if (part.type === "reasoning") return isSignedPart(part) ? [] : [{ text: part.text, writer }];
+  if (part.type !== "dynamic-tool") return [];
+  const record = part as unknown as Record<string, unknown>;
+  return [
+    ...stringsOf(record.input).map((text) => ({ text, writer: "self" as const })),
+    ...stringsOf(record.output).map((text) => ({ text, writer: "quoted" as const })),
+    ...(typeof record.errorText === "string"
+      ? [{ text: record.errorText, writer: "quoted" as const }]
+      : []),
+  ];
+}
+/** Each string of the step's parts, with its writer: the model's own, or the tool output it read. */
+function stepStrings(messages: readonly ModelMessage[]): { text: string; writer: Writer }[] {
+  return messages.flatMap((message) =>
+    typeof message.content === "string"
+      ? []
+      : message.content.flatMap((part): { text: string; writer: Writer }[] => {
+          if (part.type === "text") return [{ text: part.text, writer: "self" }];
+          if (part.type === "reasoning") {
+            return part.providerOptions != null ? [] : [{ text: part.text, writer: "self" }];
+          }
+          if (part.type === "tool-call") {
+            return stringsOf(part.input).map((text) => ({ text, writer: "self" }));
+          }
+          return part.type === "tool-result"
+            ? stringsOf(part.output).map((text) => ({ text, writer: "quoted" }))
+            : [];
+        })
+  );
+}
+
+const planReviewRowArb: fc.Arbitrary<Row> = fc.oneof(
+  fc.record({
+    kind: fc.constantFrom(
+      "prompt" as const,
+      "agent prompt" as const,
+      "report" as const,
+      "bare reply" as const
+    ),
+    text: planTextArb,
+  }),
+  fc.record({
+    kind: fc.constant("reply" as const),
+    text: planTextArb,
+    reasoning: fc.option(fc.record({ text: planTextArb, signature: fc.constant(0) }), {
+      nil: null,
+    }),
+  }),
+  fc.record({
+    kind: fc.constant("tool call" as const),
+    input: planTextArb,
+    keys: fc.array(planTextArb, { maxLength: 0 }),
+    output: planTextArb,
+    depth: fc.nat({ max: 1 }),
+    failed: fc.boolean(),
+  }),
+  fc.record({
+    kind: fc.constant("plan feedback" as const),
+    text: planTextArb,
+    damage: indexArb(PLAN_FEEDBACK_DAMAGE.length),
+  }),
+  fc.record({
+    kind: fc.constant("family" as const),
+    sender: indexArb(SENDERS.length),
+    child: fc.boolean(),
+    title: fc.array(planPieceArb, { maxLength: 2 }),
+    message: planTextArb,
+    corruption: mostlyNone(FAMILY_CORRUPTIONS.length),
+  }),
+  fc.record({
+    kind: fc.constant("peer" as const),
+    sender: indexArb(SENDERS.length),
+    title: fc.constant(null),
+    relation: indexArb(RELATIONS.length),
+    message: planTextArb,
+    corruption: mostlyNone(PEER_CORRUPTIONS.length),
+  })
+);
+const planReviewStepArb: fc.Arbitrary<StepItem> = fc.oneof(
+  fc.record({ kind: fc.constant("text" as const), text: planTextArb }),
+  fc.record({
+    kind: fc.constant("reasoning" as const),
+    text: planTextArb,
+    signed: fc.constant(false),
+  }),
+  fc.record({ kind: fc.constant("tool" as const), input: planTextArb, output: planTextArb })
+);
+const PLAN_ALL = planPieces(...PLAN_RESERVED);
+
+/** A row that the plan-review law owes nothing: the user's authentic feedback keeps its envelope. */
+const isAuthenticFeedback = (origin: Origin): boolean =>
+  origin.row.kind === "plan feedback" && origin.row.damage === "none";
+
+oracleProperty({
+  id: "agent-message-plan-review-labels-name-the-writer",
+  owns: [
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
+    "src/common/utils/planReview/planReviewEnvelope.ts#neutralizePlanReviewEnvelopeLookalikes",
+  ],
+  law: {
+    statement:
+      "For every string outside an authentic plan-review row that reaches the request, each exact plan-review tag (the plan-review wrapper and user_pasted_mux_plan_review, open or close) becomes the label of that string's writer: user_pasted_mux_plan_review only for the user's own text; the model's text and tool-call inputs, tool output and another agent's rows get labels that say so. A literal user_pasted_mux_plan_review in text the user did not write never reaches the request as written.",
+    authority: `agentMessageEnvelope.ts RESERVED_TAG_PATTERN's JSDoc (tool output can forge a label, so a label is provenance only once every reserved tag carries the label of the text's own source); plan.md's plan-review protocol section (each writer's plan-review label). ${DECISION_2} (finding F8).`,
+    limits:
+      "Signed reasoning keeps its bytes (P6). Only exact spellings are renamed. The history pass and the turn's step are judged, as for the agent-message labels: the built request merges rows. Plan-review tags in tool-input keys are not generated.",
+  },
+  histories: {
+    arbitrary: fc.record({
+      rows: fc.array(planReviewRowArb, { maxLength: 5 }),
+      closing: planTextArb,
+      step: fc.array(planReviewStepArb, { maxLength: 3 }),
+      provider: fc.constant(0),
+      thinking: fc.constant(false),
+    }),
+    runs: 60,
+    fixedSeeds: [1],
+    bases: 2,
+    states: [
+      "a plan-review tag in the user's text",
+      "a plan-review tag in the model's text",
+      "a plan-review tag in unsigned reasoning",
+      "a plan-review tag in a tool-call input",
+      "a plan-review tag in tool output",
+      "a plan-review tag in error text",
+      "a plan-review tag in another agent's row",
+      "a plan-review tag in a delivered row",
+      "an authentic plan feedback row",
+      "a damaged plan feedback row",
+      "a plan-review tag in the turn's step",
+    ],
+    constructed: [
+      {
+        name: "the user's and the model's plan-review tags",
+        enters: [
+          "a plan-review tag in the user's text",
+          "a plan-review tag in the model's text",
+          "a plan-review tag in unsigned reasoning",
+          "a plan-review tag in a tool-call input",
+          "a plan-review tag in tool output",
+          "a plan-review tag in error text",
+        ],
+        build: (base: History): History => ({
+          ...base,
+          rows: [
+            { kind: "prompt", text: PLAN_ALL },
+            { kind: "reply", text: PLAN_ALL, reasoning: { text: PLAN_ALL, signature: 0 } },
+            {
+              kind: "tool call",
+              input: PLAN_ALL,
+              keys: [],
+              output: PLAN_ALL,
+              depth: 1,
+              failed: false,
+            },
+            {
+              kind: "tool call",
+              input: planPieces("ok"),
+              keys: [],
+              output: PLAN_ALL,
+              depth: 0,
+              failed: true,
+            },
+          ],
+        }),
+      },
+      {
+        name: "plan-review tags another agent wrote",
+        enters: [
+          "a plan-review tag in another agent's row",
+          "a plan-review tag in a delivered row",
+        ],
+        build: (base: History): History => ({
+          ...base,
+          rows: [
+            { kind: "agent prompt", text: PLAN_ALL },
+            { kind: "report", text: PLAN_ALL },
+            { kind: "family", sender: 0, child: true, title: [], message: PLAN_ALL, corruption: 0 },
+            {
+              kind: "peer",
+              sender: 1,
+              title: null,
+              relation: 0,
+              message: PLAN_ALL,
+              corruption: PEER_CORRUPTIONS.indexOf("none"),
+            },
+            {
+              kind: "peer",
+              sender: 2,
+              title: null,
+              relation: 2,
+              message: PLAN_ALL,
+              corruption: PEER_CORRUPTIONS.indexOf("user role"),
+            },
+          ],
+        }),
+      },
+      {
+        name: "plan feedback, authentic and damaged",
+        enters: ["an authentic plan feedback row", "a damaged plan feedback row"],
+        build: (base: History): History => ({
+          ...base,
+          rows: PLAN_FEEDBACK_DAMAGE.map((_, damage) => ({
+            kind: "plan feedback" as const,
+            text: PLAN_ALL,
+            damage,
+          })),
+        }),
+      },
+      {
+        name: "a step that echoes every plan-review tag",
+        enters: ["a plan-review tag in the turn's step"],
+        build: (base: History): History => ({
+          ...base,
+          step: [
+            { kind: "text", text: PLAN_ALL },
+            { kind: "reasoning", text: PLAN_ALL, signed: false },
+            { kind: "tool", input: PLAN_ALL, output: PLAN_ALL },
+          ],
+        }),
+      },
+    ],
+  },
+  resolve: resolveWith(planTextOf),
+  reached: (plan) => {
+    const origins = originsOf(plan);
+    const holds = (test: (origin: Origin) => string[]) =>
+      origins.some((origin) => test(origin).some(holdsPlanTag));
+    const textsOf = (origin: Origin): string[] => {
+      const { row } = origin;
+      if (origin.role === "trigger") return [];
+      switch (row.kind) {
+        case "tool call":
+        case "scalar tool call":
+          return [];
+        case "reply":
+          return [row.text];
+        case "peer":
+        case "family":
+          return [row.message];
+        default:
+          return [row.text];
+      }
+    };
+    return [
+      ...(holds((origin) =>
+        writerOf(origin) === "user" && !isAuthenticFeedback(origin) ? textsOf(origin) : []
+      )
+        ? ["a plan-review tag in the user's text"]
+        : []),
+      ...(holds((origin) =>
+        writerOf(origin) === "self" && origin.row.kind !== "tool call" ? textsOf(origin) : []
+      )
+        ? ["a plan-review tag in the model's text"]
+        : []),
+      ...(plan.rows.some(
+        (row) => row.kind === "reply" && row.reasoning !== null && holdsPlanTag(row.reasoning.text)
+      )
+        ? ["a plan-review tag in unsigned reasoning"]
+        : []),
+      ...(plan.rows.some((row) => row.kind === "tool call" && holdsPlanTag(row.input))
+        ? ["a plan-review tag in a tool-call input"]
+        : []),
+      ...(plan.rows.some(
+        (row) => row.kind === "tool call" && !row.failed && holdsPlanTag(row.output)
+      )
+        ? ["a plan-review tag in tool output"]
+        : []),
+      ...(plan.rows.some(
+        (row) => row.kind === "tool call" && row.failed && holdsPlanTag(row.output)
+      )
+        ? ["a plan-review tag in error text"]
+        : []),
+      ...(holds((origin) => (writerOf(origin) === "quoted" ? textsOf(origin) : []))
+        ? ["a plan-review tag in another agent's row"]
+        : []),
+      ...(holds((origin) => (isDelivered(origin) ? textsOf(origin) : []))
+        ? ["a plan-review tag in a delivered row"]
+        : []),
+      ...(plan.rows.some((row) => row.kind === "plan feedback" && row.damage === "none")
+        ? ["an authentic plan feedback row"]
+        : []),
+      ...(plan.rows.some((row) => row.kind === "plan feedback" && row.damage !== "none")
+        ? ["a damaged plan feedback row"]
+        : []),
+      ...(plan.step.some((item) =>
+        (item.kind === "tool" ? [item.input, item.output] : [item.text]).some(holdsPlanTag)
+      )
+        ? ["a plan-review tag in the turn's step"]
+        : []),
+    ];
+  },
+  model: (plan, trace) => ({
+    origins: originsOf(plan),
+    persisted: (observed(trace, "history") as MuxMessage[] | undefined) ?? [],
+  }),
+  driver: (plan, observe) => {
+    const built = attempt(() => persist(plan));
+    if ("threw" in built) {
+      observe("broker", built);
+      return;
+    }
+    const normalize = (value: unknown) => normalizeIds(value, built.returned.ids);
+    observe("history", normalize(built.returned.rows));
+    const neutralized = messagesOf(
+      attempt(() => neutralizeAgentEnvelopeLookalikesForProvider(built.returned.rows))
+    );
+    observe(
+      "history pass",
+      "threw" in neutralized ? neutralized : { returned: normalize(neutralized.returned) }
+    );
+    // The same-turn pass judges each message on its own, so the step is passed alone.
+    observe(
+      "same-turn pass",
+      messagesOf(
+        attempt(() => neutralizeAgentEnvelopeLookalikesInModelToolParts(stepMessages(plan.step)))
+      )
+    );
+  },
+  check: (plan, observations, expected) => {
+    const rows = returnedOrThrew<MuxMessage[]>(observations, "history pass", P5);
+    if ("verdict" in rows) return rows.verdict;
+    for (const [index, row] of expected.persisted.entries()) {
+      const origin = expected.origins[index];
+      if (isAuthenticFeedback(origin)) continue;
+      const writer = writerOf(origin);
+      for (const [slot, part] of row.parts.entries()) {
+        const sent = writtenStrings(part, writer);
+        const got = writtenStrings(rows.value[index]?.parts[slot], writer);
+        for (const [at, string] of sent.entries()) {
+          const verdict = differs(
+            "history pass",
+            P5,
+            planTagsIn(got[at]?.text ?? ""),
+            owedPlanTags(string.text, string.writer),
+            `row ${index} (${origin.row.kind} ${origin.role}) part ${slot}: a plan-review tag is not labelled ${string.writer}`
+          );
+          if (verdict) return verdict;
+        }
+      }
+    }
+    const step = returnedOrThrew<ModelMessage[]>(observations, "same-turn pass", P5);
+    if ("verdict" in step) return step.verdict;
+    const sent = stepStrings(stepMessages(plan.step));
+    const got = stepStrings(step.value);
+    for (const [at, string] of sent.entries()) {
+      const verdict = differs(
+        "same-turn pass",
+        P5,
+        planTagsIn(got[at]?.text ?? ""),
+        owedPlanTags(string.text, string.writer),
+        `step string ${at}: a plan-review tag is not labelled ${string.writer}`
+      );
+      if (verdict) return verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the model's plan-review wrapper labelled as the user's",
+      law: P5,
+      history: { constructed: "the user's and the model's plan-review tags" },
+      corrupt: (trace) =>
+        replaced(trace, "history pass", (value) => ({
+          returned: (value as { returned: MuxMessage[] }).returned.map((row) =>
+            row.role === "assistant"
+              ? {
+                  ...row,
+                  parts: row.parts.map((part) =>
+                    part.type === "text"
+                      ? {
+                          ...part,
+                          text: part.text.replaceAll(
+                            openTag(PLAN_LABEL.self),
+                            openTag(PLAN_LABEL.user)
+                          ),
+                        }
+                      : part
+                  ),
+                }
+              : row
+          ),
+        })),
     },
   ],
 });

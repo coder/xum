@@ -1,6 +1,7 @@
 import {
   AGENT_MESSAGE_DELIVERY_TOOL_NAME,
   getAuthenticAgentPeerPayload,
+  isAgentMessageSendRow,
   isFamilyMessagePayloadRow,
   neutralizeAgentEnvelopeLookalikes,
   neutralizeAgentEnvelopeLookalikesInOwnText,
@@ -34,8 +35,8 @@ import type {
  * `plan-review` metadata that matches the envelope. Any other occurrence is user-pasted text
  * (which must keep user authority), model-emitted text (which must not be able to forge a
  * protocol message into its own later context), or text a tool result or another agent quotes.
- * Rewriting every non-authentic row makes the exact wrapper server-controlled provenance, and the
- * agent-message rename names that source (AgentEnvelopeLookalikeSource).
+ * Rewriting every non-authentic row makes the exact wrapper server-controlled provenance, and each
+ * rename names that source (AgentEnvelopeLookalikeSource).
  *
  * Notes:
  * - Request-only: does not mutate persisted history/UI.
@@ -61,7 +62,7 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
       if (part.type === "text") {
         let text = part.text;
         if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text, source);
-        if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text);
+        if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text, source);
         if (text === part.text) {
           return part;
         }
@@ -71,7 +72,7 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
       if (part.type === "reasoning") {
         // Signed reasoning keeps its bytes: the provider checks the signature over them (E-D2).
         if (part.signature != null || part.providerOptions != null) return part;
-        const text = neutralizeAgentEnvelopeLookalikes(part.text, source);
+        const text = neutralizeString(part.text, source);
         if (text === part.text) return part;
         msgChanged = true;
         return { ...part, text };
@@ -119,19 +120,6 @@ function textSourceOf(msg: MuxMessage): AgentEnvelopeLookalikeSource {
   if (isAgentMessageSendRow(msg)) return "quoted";
   if (msg.role === "user") return isAgentSourcedUserRow(msg) ? "quoted" : "user";
   return "self";
-}
-
-/**
- * A row an agent-message send wrote: a peer or family payload row, or a peer trigger. Its text is
- * another agent's bytes (or the server's sentence about them) however damaged the row is now, so
- * a payload row that fails the authenticity check is quoted, never the model's own reply or the
- * user's prompt. The synthetic flag is the server's mark: a row without it is ordinary output.
- */
-function isAgentMessageSendRow(msg: MuxMessage): boolean {
-  const type = msg.metadata?.muxMetadata?.type;
-  return (
-    msg.metadata?.synthetic === true && (type === "agent-peer-message" || type === "family-message")
-  );
 }
 
 /**
@@ -225,11 +213,12 @@ function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null 
  * unsigned reasoning. The model's own text from an earlier step of this turn reached step N+1
  * with the exact wrapper, so a reply that forged a peer envelope read like one at once. Assistant
  * content can carry no authentic agent-message envelope here (deliveries replay as tool
- * results). Its rename (neutralizeAgentEnvelopeLookalikesInOwnText) keeps the self and quoted
- * labels the history path gave the built request, so a second pass over it changes nothing and
- * the prefix of every later step stays the same. User text is left alone: at this seam the row
- * metadata that proves a plan-feedback envelope authentic is gone, and the history path has
- * already neutralized every non-authentic user row. Returns the same array when nothing changed.
+ * results). Its renames (neutralizeAgentEnvelopeLookalikesInOwnText, and the plan-review rename
+ * as self) keep the self and quoted labels the history path gave the built request, so a second
+ * pass over it changes nothing and the prefix of every later step stays the same. User text is
+ * left alone: at this seam the row metadata that proves a plan-feedback envelope authentic is
+ * gone, and the history path has already neutralized every non-authentic user row. Returns the
+ * same array when nothing changed.
  */
 export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   messages: ModelMessage[]
@@ -265,7 +254,10 @@ function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () =
     const textPart = part as P & TextPart;
     // Signed reasoning keeps its bytes, as in the history pass.
     if (part.type === "reasoning" && textPart.providerOptions != null) return part;
-    const text = neutralizeAgentEnvelopeLookalikesInOwnText(textPart.text);
+    const text = neutralizePlanReviewEnvelopeLookalikes(
+      neutralizeAgentEnvelopeLookalikesInOwnText(textPart.text),
+      "self"
+    );
     if (text === textPart.text) return part;
     onChange();
     return { ...part, text };
@@ -301,9 +293,12 @@ function toolFieldSource(field: "input" | "output" | "errorText"): AgentEnvelope
   return field === "input" ? "self" : "quoted";
 }
 
-/** Both neutralizers return the same reference when their tag is absent. */
+/** Both renames, each labelling its tags with the text's writer. */
 function neutralizeString(value: string, source: AgentEnvelopeLookalikeSource): string {
-  return neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikes(value, source));
+  return neutralizePlanReviewEnvelopeLookalikes(
+    neutralizeAgentEnvelopeLookalikes(value, source),
+    source
+  );
 }
 
 /**

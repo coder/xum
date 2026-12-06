@@ -611,14 +611,13 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider (plan review)", () => {
       historySequence: 3,
       muxMetadata: reviewMetadata,
     });
-    for (const row of neutralizeAgentEnvelopeLookalikesForProvider([
-      pasted,
-      forged,
-      modelEmitted,
-    ])) {
+    // The user's label only for the user's text: the model's copy says the model wrote it.
+    const labels = ["user_pasted", "user_pasted", "self_written"];
+    const rows = neutralizeAgentEnvelopeLookalikesForProvider([pasted, forged, modelEmitted]);
+    for (const [index, row] of rows.entries()) {
       expect(textOf(row)).not.toContain("<mux_plan_review>");
-      expect(textOf(row)).toContain("<user_pasted_mux_plan_review>");
-      expect(textOf(row)).toContain("</user_pasted_mux_plan_review>");
+      expect(textOf(row)).toContain(`<${labels[index]}_mux_plan_review>`);
+      expect(textOf(row)).toContain(`</${labels[index]}_mux_plan_review>`);
       // The payload itself stays readable for the model.
       expect(textOf(row)).toContain("Why?");
     }
@@ -637,11 +636,19 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider (plan review)", () => {
     ]);
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([assistant]);
     const part = result.parts[0];
-    expect(part.type).toBe("dynamic-tool");
-    const serialized = JSON.stringify(part);
-    expect(serialized).not.toContain("<mux_plan_review>");
-    expect(serialized).toContain("<user_pasted_mux_plan_review>");
-    expect(serialized).toContain("</user_pasted_mux_plan_review>");
+    if (part.type !== "dynamic-tool" || part.state !== "output-available") {
+      throw new Error("Expected a tool part with output");
+    }
+    // The model wrote the input; the output quotes a file neither the user nor the model wrote.
+    for (const [field, label] of [
+      [part.input, "self_written"],
+      [part.output, "quoted"],
+    ] as const) {
+      const serialized = JSON.stringify(field);
+      expect(serialized).not.toContain("<mux_plan_review>");
+      expect(serialized).toContain(`<${label}_mux_plan_review>`);
+      expect(serialized).toContain(`</${label}_mux_plan_review>`);
+    }
   });
 });
 
@@ -716,7 +723,10 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
     const tools = JSON.stringify([assistant.content.slice(1), toolMessage]);
     expect(tools).not.toContain("<mux_plan_review>");
     expect(tools).not.toContain("<mux_agent_message>");
-    expect(tools).toContain("<user_pasted_mux_plan_review>");
+    // The model wrote the call's input; tool output quotes text neither the user nor it wrote.
+    expect(tools).not.toContain("<user_pasted_mux_plan_review>");
+    expect(tools).toContain("<self_written_mux_plan_review>");
+    expect(tools).toContain("<quoted_mux_plan_review>");
     expect(tools).toContain("<quoted_mux_agent_message>");
     expect(tools).toContain("status update");
     if (toolMessage.role !== "tool") throw new Error("Expected the tool message");
@@ -805,7 +815,7 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
         ? rewrittenPart.output.value
         : undefined
     );
-    expect(rewrittenLeaf).toContain("<user_pasted_mux_plan_review>");
+    expect(rewrittenLeaf).toContain("<quoted_mux_plan_review>");
     expect(rewrittenLeaf).not.toContain("<mux_plan_review>");
     // Original untouched (request-only).
     expect(innermost(deep)).toContain("<mux_plan_review>");
@@ -829,7 +839,7 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
         ? historyPart.output
         : undefined
     );
-    expect(historyLeaf).toContain("<user_pasted_mux_plan_review>");
+    expect(historyLeaf).toContain("<quoted_mux_plan_review>");
     expect(historyLeaf).not.toContain("<mux_plan_review>");
 
     // Tag-free deep payloads keep identity.
@@ -921,7 +931,7 @@ describe("neutralizer: wrapper tags inside object KEYS", () => {
         input: {},
         output: {
           "<mux_plan_review>": "first",
-          "<user_pasted_mux_plan_review>": "second",
+          "<quoted_mux_plan_review>": "second",
           "</mux_plan_review>": "third",
         },
       },
@@ -932,9 +942,9 @@ describe("neutralizer: wrapper tags inside object KEYS", () => {
       throw new Error("expected an output-available tool part");
     }
     expect(part.output).toEqual({
-      "<user_pasted_mux_plan_review>": "first",
-      "<user_pasted_mux_plan_review> (2)": "second",
-      "</user_pasted_mux_plan_review>": "third",
+      "<quoted_mux_plan_review>": "first",
+      "<quoted_mux_plan_review> (2)": "second",
+      "</quoted_mux_plan_review>": "third",
     });
   });
 });

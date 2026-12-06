@@ -163,10 +163,22 @@ function parseSoleTextPartEnvelope(parts: MuxMessage["parts"]): AgentMessageEnve
 }
 
 /**
+ * A row an agent-message send wrote: a peer or family payload row, or a peer trigger. Its text is
+ * another agent's bytes (or the server's sentence about them) however damaged the row is now, so
+ * the provider request labels it quoted and the transcript never flags it as the agent's own
+ * writing. The synthetic flag is the server's mark: a row without it is ordinary output.
+ */
+export function isAgentMessageSendRow(msg: MuxMessage): boolean {
+  const type = msg.metadata?.muxMetadata?.type;
+  return (
+    msg.metadata?.synthetic === true && (type === "agent-peer-message" || type === "family-message")
+  );
+}
+
+/**
  * A family-message payload row (task_message_parent, task_message_sibling): another agent's
- * bytes that the server writes as a synthetic assistant row. The model can write neither marker,
- * so the provider request labels its text quoted and the transcript does not flag it as the
- * agent's own writing.
+ * bytes that the server writes as a synthetic assistant row, replayed to the model as a delivery
+ * when its header parses.
  */
 // dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
 export function isFamilyMessagePayloadRow(msg: {
@@ -241,16 +253,17 @@ export function neutralizeAgentEnvelopeLookalikesInOwnText(text: string): string
   return text.replace(OWN_TEXT_RENAMED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE.self}>`);
 }
 
-/** An opening reserved tag: the wrapper or any label. */
-const RESERVED_OPEN_TAG_PATTERN = new RegExp(`<(?:${RESERVED_TAG_NAMES})>`);
+/** A reserved tag, open or close: the wrapper or any label. */
+const RESERVED_TAG_TEST_PATTERN = new RegExp(`</?(?:${RESERVED_TAG_NAMES})>`);
 
 /**
- * True when text holds the wrapper or a label tag. Only the send path writes the wrapper into a
- * payload row, so anywhere else (an assistant reply, for one) it is text the agent wrote, not a
- * delivery, including a label the model echoed from an earlier request.
+ * True when text holds the wrapper or a label tag, open or close. Only the send path writes the
+ * wrapper into a payload row, so anywhere else (an assistant reply, for one) it is text the agent
+ * wrote, not a delivery, including a label the model echoed from an earlier request. A reply that
+ * only closes the wrapper is flagged too: the request labels that tag the model's own as well.
  */
 export function containsAgentMessageTag(text: string): boolean {
-  return RESERVED_OPEN_TAG_PATTERN.test(text);
+  return RESERVED_TAG_TEST_PATTERN.test(text);
 }
 
 export function parseAgentMessageEnvelope(content: string): AgentMessageEnvelope | null {
