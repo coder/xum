@@ -391,11 +391,11 @@ type AdaptiveThinkingShape = Extract<AnthropicThinkingShape, { kind: "adaptive" 
  */
 function resolveAnthropicThinkingShape(
   capabilityModel: string,
-  capModelName: string | undefined,
+  capModelName: string,
   level: ThinkingLevel
 ): AnthropicThinkingShape {
-  if (!anthropicUsesAdaptiveThinking(capabilityModel, capModelName ?? "")) {
-    return budgetThinkingShape(capabilityModel, capModelName ?? "", level);
+  if (!anthropicUsesAdaptiveThinking(capabilityModel, capModelName)) {
+    return budgetThinkingShape(capabilityModel, capModelName, level);
   }
   const thinking =
     level === "off"
