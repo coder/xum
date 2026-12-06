@@ -3,9 +3,12 @@
  * `buildStreamErrorPayload` gives a documented provider failure, and what `RetryManager` does
  * with that type, live and after a restart. It owns `classifyDocumentedFailure` (the classifier
  * of documented signals in `streamErrors.ts`, with `classify429Capacity` and
- * `coerceStreamErrorTypeForMessage`), the retry tables in `retryEligibility.ts`, and
- * `RetryManager.handleStreamFailure` and `hasExhaustedRetryLimit`. The wording rules, messages and
- * self-classified attempt-loop errors that `buildStreamErrorPayload` also calls are not owned.
+ * `coerceStreamErrorTypeForMessage`), the retry tables in `retryEligibility.ts`, RetryManager's
+ * run count (`exceedsConsecutiveRetryLimit`, `hasExhaustedRetryLimit`) and `calculateRetryDelay`.
+ * The wording rules, messages and self-classified attempt-loop errors that
+ * `buildStreamErrorPayload` also calls are not owned, nor RetryManager's Stop and ownership
+ * contract (the retry fiber, a Stop, a disabled manager, re-entrant observers, a failing retry
+ * callback): formal-stop-retry and retryManager.test.ts check that one, outside oracle A.
  *
  * ```ts
  * buildStreamErrorPayload(info, http(429, { type: "rate_limit_error" }, { "retry-after": "12" }))
@@ -42,6 +45,13 @@
  * retry and the next abandons; a deferred retry or a repeated report counts nothing, another type
  * or a success starts the count over, and a restart after a used-up run starts none ("bounded types
  * stay bounded"). Never-retried types have k = 0; the force-all-retryable debug flag lifts every k.
+ * For every byte-limit failure (a 413, a request_too_large event, Google's payload-size text), the
+ * type is request_too_large, which retries once ("byte limits retry once"). For every 408 or 409
+ * the SDK retried and gave up on, the type is retry_failed ("the SDK's give-up is retry_failed").
+ * For every rate limit, the payload carries its Retry-After when it is zero or more, and none when
+ * it is negative, malformed or past ("a rate limit carries its Retry-After"). For every failure
+ * with no documented signal, the type is the one its words give, and building it never throws
+ * ("undocumented failures go by their words").
  *
  * The model is a table: each documented failure with the class its docs give it, and each type
  * with its k. The histories cross every documented shape with four routes, message noise (an API
@@ -54,9 +64,11 @@
  * the marker, the driver stands in for AgentSession, which saves it exactly when the type is never
  * retried or its run is used up.
  *
- * Limits: failures known only by their wording (transport errors, a gateway that rewrites the
- * body, a billing 400 told apart only by its message) are not judged, nor is a Retry-After on
- * another status or past RetryManager's five-minute bound, nor the retry's backoff.
+ * Limits: the wording rules are not owned. A failure known only by its wording (a transport
+ * error, a gateway that rewrites the body, a billing 400 told apart only by its message) is judged
+ * only at the sampled messages of "undocumented failures go by their words". A Retry-After on
+ * another status or past RetryManager's five-minute bound is not judged, nor the backoff above
+ * the Retry-After.
  */
 
 import fc from "fast-check";
@@ -78,6 +90,8 @@ import type { WorkspaceStreamInfo } from "@/node/services/turnEngine/turnState";
 // https://ai.google.dev/gemini-api/docs/troubleshooting.
 const DOCS_AUTHORITY =
   'Anthropic errors page: 401 authentication_error, 402 billing_error, 403 permission_error, 404 not_found_error; a spend-cap 429 "keeps failing until access resumes" and carries error.details.error_code enforced_spend_limit_reached; 500 api_error, do not retry when x-should-retry is false; 529 overloaded_error; an error can arrive after a 200 as a stream event; the SDK retries 408, 409, 429 and 5xx and honors retry-after. OpenAI error codes: 429 rate limit and slow_down "follow the Retry-After header"; the billing codes credit_balance_exhausted, organization_spend_limit_exceeded, project_spend_limit_exceeded, api_key_spend_limit_exceeded and organization_usage_limit_exceeded, and "Retrying billing, spend, or quota errors won\'t restore API access"; 500 and 503 server_is_overloaded retry; previous_response_not_found: "Retry with full input context". Gemini troubleshooting: retry 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE, 408 and 5xx; "Do not retry on client errors (like 400, 402, or 403)".';
+const DELEGATED_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DECISION =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06: typed provider errors (invalid_request_error, permission_error, PERMISSION_DENIED, documented 403s) never retry, and untyped gateway 4xx keep up to 10 retries; a mid-stream error is classified by the SDK's event type and statusCode before message keywords; documented spend-cap and usage-limit 429 codes never retry and are config-fixable; a restart with a used-up bounded-type marker starts no retry; x-should-retry: false is honored.";
 
@@ -88,7 +102,9 @@ const DECISION =
 type DocClass =
   | { kind: "transient" }
   | { kind: "permanent"; configFixable: boolean }
-  | { kind: "untyped 4xx" };
+  | { kind: "untyped 4xx" }
+  | { kind: "byte limit" }
+  | { kind: "not a byte limit" };
 
 interface FailureShape {
   name: string;
@@ -118,6 +134,8 @@ interface FailureShape {
   headers?: Readonly<Record<string, string>>;
   /** A 429 rate limit, which may carry a Retry-After (O5, A13). */
   rateLimit?: boolean;
+  /** Only its words say it is a byte limit, so noise that names tokens would make it another. */
+  wordsOnly?: boolean;
   doc: DocClass;
 }
 
@@ -125,6 +143,8 @@ const TRANSIENT: DocClass = { kind: "transient" };
 const NEVER: DocClass = { kind: "permanent", configFixable: false };
 const FIXABLE: DocClass = { kind: "permanent", configFixable: true };
 const UNTYPED: DocClass = { kind: "untyped 4xx" };
+const BYTES: DocClass = { kind: "byte limit" };
+const NOT_BYTES: DocClass = { kind: "not a byte limit" };
 
 const anthropicBody =
   (type: string, extra: Record<string, unknown> = {}) =>
@@ -587,6 +607,7 @@ const NOISE = [
   ' The upstream said {"error":{"type":"overloaded_error"}}',
 ];
 const API_KEY_NOISE = 1;
+const TOKENS_NOISE = 2;
 const QUOTED_BODY_NOISE = 4;
 
 /**
@@ -599,7 +620,16 @@ const WRAPS = ["raw", "cause", "sdk retry", "proxy"] as const;
 const SDK_RETRIED = (status: number | undefined): boolean =>
   status === 408 || status === 409 || status === 429 || (status !== undefined && status >= 500);
 
-const RETRY_AFTER_FORMS = ["none", "seconds", "ms", "http date", "past http date"] as const;
+const RETRY_AFTER_FORMS = [
+  "none",
+  "seconds",
+  "ms",
+  "http date",
+  "past http date",
+  "zero",
+  "negative",
+  "malformed",
+] as const;
 
 // The driver's wall clock while it runs: a whole second, so an HTTP date reads back exactly.
 const DRIVER_NOW = Date.UTC(2026, 5, 1, 12, 0, 0);
@@ -667,7 +697,10 @@ function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory
       ? isHttp && SDK_RETRIED(shape.status)
       : drawn !== "proxy" || (!isHttp && shape.name.startsWith("Anthropic"));
   const wrap = shape.proxyOnly === true ? "proxy" : legal ? drawn : "raw";
-  const noise = shape.doc.kind === "untyped 4xx" ? 0 : history.noise;
+  const noise =
+    shape.doc.kind === "untyped 4xx" || (shape.wordsOnly === true && history.noise === TOKENS_NOISE)
+      ? 0
+      : history.noise;
   const shouldRetry = shape.doc.kind === "transient" ? "true" : "false";
   const headers: Record<string, string> = { ...shape.headers };
   if (isHttp && history.header === 1 && shape.doc.kind !== "untyped 4xx")
@@ -685,9 +718,15 @@ function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory
     headers["retry-after"] = new Date(DRIVER_NOW + seconds * 1000).toUTCString();
     retryAfterMs = seconds * 1000;
   } else if (retryAfterForm === "past http date") {
-    // A date in the past (a clock behind the provider's) asks for no wait.
+    // A date in the past (a clock behind the provider's) is no Retry-After: the backoff decides.
     headers["retry-after"] = new Date(DRIVER_NOW - seconds * 1000).toUTCString();
+  } else if (retryAfterForm === "zero") {
+    headers["retry-after"] = "0";
     retryAfterMs = 0;
+  } else if (retryAfterForm === "negative") {
+    headers["retry-after"] = String(-seconds);
+  } else if (retryAfterForm === "malformed") {
+    headers["retry-after"] = "soon";
   }
   return {
     shape,
@@ -864,6 +903,22 @@ const failureReached = (plan: FailurePlan): string[] => [
   ...(plan.headers["x-should-retry"] === "false" ? ["x-should-retry: false"] : []),
 ];
 
+/** Every state `failureReached` reports. */
+const FAILURE_STATES = [
+  "stream error event",
+  "retried by the SDK first",
+  "wrapped as a cause",
+  "wrapped by a proxy",
+  "an API key in the message",
+  "a body quoted in the message",
+  "a body the SDK could not parse",
+  "gateway route",
+  "x-should-retry: false",
+] as const;
+/** The `failureReached` states a property counts but does not need. */
+const measuredBesides = (states: readonly string[]): string[] =>
+  FAILURE_STATES.filter((state) => !states.includes(state));
+
 // ---------------------------------------------------------------------------------------------
 // "transient failures retry"
 // ---------------------------------------------------------------------------------------------
@@ -879,7 +934,9 @@ oracleProperty({
     "src/common/utils/errors/classify429Capacity.ts#classify429Capacity",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableStreamError",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableSendError",
-    "src/node/services/retryManager.ts#RetryManager.handleStreamFailure",
+    "src/node/services/retryManager.ts#RetryManager.exceedsConsecutiveRetryLimit",
+    "src/node/services/retryManager.ts#RetryManager.hasExhaustedRetryLimit",
+    "src/common/utils/messages/retryState.ts#calculateRetryDelay",
   ],
   law: {
     statement:
@@ -1136,7 +1193,9 @@ oracleProperty({
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableSendError",
     "src/common/utils/messages/retryEligibility.ts#getConsecutiveAutoRetryLimit",
     "src/common/utils/messages/retryEligibility.ts#isProviderConfigFixableError",
-    "src/node/services/retryManager.ts#RetryManager.handleStreamFailure",
+    "src/node/services/retryManager.ts#RetryManager.exceedsConsecutiveRetryLimit",
+    "src/node/services/retryManager.ts#RetryManager.hasExhaustedRetryLimit",
+    "src/common/utils/messages/retryState.ts#calculateRetryDelay",
   ],
   law: {
     statement:
@@ -1791,8 +1850,9 @@ const run = (
 oracleProperty({
   id: "retry-classes-bounded-types-stay-bounded",
   owns: [
-    "src/node/services/retryManager.ts#RetryManager.handleStreamFailure",
+    "src/node/services/retryManager.ts#RetryManager.exceedsConsecutiveRetryLimit",
     "src/node/services/retryManager.ts#RetryManager.hasExhaustedRetryLimit",
+    "src/common/utils/messages/retryState.ts#calculateRetryDelay",
     "src/common/utils/messages/retryEligibility.ts#getConsecutiveAutoRetryLimit",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableStreamError",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableSendError",
@@ -1803,7 +1863,7 @@ oracleProperty({
       "For every type with limit k (10 for api, 1 for request_too_large, 0 for a never-retried type, none for the rest) and every run of failures of one type in a row, the first k start a retry and the next abandons, and hasExhaustedRetryLimit holds from then until the run ends; a deferred retry or a repeated report of a failure whose retry still sleeps counts nothing, another type or a success starts the count over, and a restart after a used-up run (whose marker the session saves) starts no retry: isStartupAbandonReason holds for its type. With the force-all-retryable debug flag, no type has a limit.",
     authority: `retryEligibility.ts CONSECUTIVE_AUTO_RETRY_LIMITS: "RetryManager retries each at most this many times in a row, then abandons". retryManager.ts exceedsConsecutiveRetryLimit: "A repeated report before the retry runs is the same failure, and a deferred retry sent no request: neither counts nor breaks the run"; hasExhaustedRetryLimit: "True once handleStreamFailure abandoned type at its consecutive limit, until cancel()". agentSession.ts updateStartupAutoRetryAbandonFromFailure: "A type past its consecutive retry limit would only fail the same way after a restart"; agentSession.requestTooLarge.test.ts: "Nor does a restart start the episode again." retryEligibility.ts FORCE_ALL_RETRYABLE_FLAG: "Debug flag to force all errors to be retryable". ${DECISION}`,
     limits:
-      "The backoff and the attempt numbers are not judged, nor a Stop, a disabled RetryManager or a retry callback that fails (formal-stop-retry owns the Stop race). A restart before the run is used up is not judged: the session clears its marker then.",
+      "The backoff and the attempt numbers are not judged, nor RetryManager's Stop and ownership contract: a Stop, a disabled RetryManager, re-entrant observers or a retry callback that fails are outside oracle A (formal-stop-retry and retryManager.test.ts check them). A restart before the run is used up is not judged: the session clears its marker then.",
   },
   histories: {
     arbitrary: runHistory,
@@ -2029,6 +2089,571 @@ oracleProperty({
             ? { ...observation, value: { ...value, honored: false } }
             : observation;
         }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "byte limits retry once"
+// ---------------------------------------------------------------------------------------------
+
+/** Byte-limit failures, and two that only look like one ("byte limits retry once"). */
+const BYTE_LIMIT_SHAPES: readonly FailureShape[] = [
+  http(
+    "Anthropic 413 request_too_large",
+    413,
+    anthropicBody("request_too_large"),
+    "Request exceeds the maximum allowed number of bytes.",
+    BYTES
+  ),
+  http("a proxy's bare 413", 413, undefined, "Request Entity Too Large", BYTES),
+  http(
+    "Gemini 400 request payload size",
+    400,
+    geminiBody(400, "INVALID_ARGUMENT"),
+    "Request payload size exceeds the limit: 20971520 bytes.",
+    BYTES,
+    { wordsOnly: true }
+  ),
+  http("gateway 400 payload too large", 400, gatewayBody(400), "Payload Too Large", BYTES, {
+    wordsOnly: true,
+  }),
+  event(
+    "Anthropic request_too_large event",
+    "request_too_large",
+    413,
+    "Request exceeds the maximum allowed number of bytes.",
+    BYTES
+  ),
+  http(
+    "OpenAI 429 request too large for tokens per min",
+    429,
+    openAIBody("tokens", "rate_limit_exceeded"),
+    "Request too large for gpt-4o in organization org-abc on tokens per min (TPM): Limit 30000, Requested 50000.",
+    NOT_BYTES,
+    { rateLimit: true }
+  ),
+  http(
+    "gateway 400 request too large naming tokens",
+    400,
+    gatewayBody(400),
+    "request too large: maximum token limit exceeded",
+    NOT_BYTES
+  ),
+];
+const byteLimitShape = (name: string): number =>
+  BYTE_LIMIT_SHAPES.findIndex((shape) => shape.name === name);
+const BYTE_LIMIT_K = 1;
+const BYTE_LIMIT_STATES = [
+  "a 413",
+  "a byte limit only its words name",
+  "stream error event",
+  "wrapped by a proxy",
+  "only looks like a byte limit",
+];
+
+oracleProperty({
+  id: "retry-classes-byte-limits-retry-once",
+  owns: [
+    "src/node/services/turnEngine/streamErrors.ts#classifyDocumentedFailure",
+    "src/common/utils/messages/retryEligibility.ts#isNonRetryableStreamError",
+    "src/common/utils/messages/retryEligibility.ts#isNonRetryableSendError",
+    "src/common/utils/messages/retryEligibility.ts#getConsecutiveAutoRetryLimit",
+    "src/node/services/retryManager.ts#RetryManager.exceedsConsecutiveRetryLimit",
+    "src/node/services/retryManager.ts#RetryManager.hasExhaustedRetryLimit",
+  ],
+  law: {
+    statement:
+      'For every byte-limit failure, the type is request_too_large: the first failure schedules a retry and the second in a row abandons. Byte-limit failures are an HTTP 413 (Anthropic request_too_large, or a proxy\'s bare 413); a request_too_large stream event, raw (the SDK gives it 413) or wrapped by a proxy; Google\'s "Request payload size exceeds the limit"; and a body saying "request entity too large" or "payload too large" that names no tokens or context. "Request too large" text that names tokens or context, and OpenAI\'s "Request too large for <model> ... tokens per min" 429, are not byte limits.',
+    authority: `streamErrors.ts REQUEST_TOO_LARGE_PATTERN: "Bytes, not tokens: context_exceeded recovery does not shrink attachments". retryEligibility.ts CONSECUTIVE_AUTO_RETRY_LIMITS: request_too_large: 1, "The retry is smaller (AgentSession drops older tool attachments); another one is not". agentSession.requestTooLarge.test.ts. Anthropic errors page: 413 request_too_large; @ai-sdk/anthropic getAnthropicStreamErrorMetadata gives the event 413. ${DELEGATED_DECISION} (PL-1).`,
+    limits:
+      "A byte-limit body on a 5xx is not judged: a 5xx is a server error first. The second failure's abandon is judged through the type's limit, which \"bounded types stay bounded\" runs.",
+  },
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: failureHistory(BYTE_LIMIT_SHAPES),
+    runs: 100,
+    fixedSeeds: [1],
+    states: BYTE_LIMIT_STATES,
+    measured: measuredBesides(BYTE_LIMIT_STATES),
+    constructed: [
+      ...(["Anthropic 413 request_too_large", "a proxy's bare 413"] as const).map((name) => ({
+        name: `a 413: ${name}`,
+        enters: ["a 413"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: byteLimitShape(name),
+        }),
+      })),
+      ...(["Gemini 400 request payload size", "gateway 400 payload too large"] as const).map(
+        (name) => ({
+          name: `a byte limit only its words name: ${name}`,
+          enters: ["a byte limit only its words name"],
+          build: (base: FailureHistory): FailureHistory => ({
+            ...base,
+            shape: byteLimitShape(name),
+          }),
+        })
+      ),
+      {
+        name: "a request_too_large event",
+        enters: ["stream error event"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: byteLimitShape("Anthropic request_too_large event"),
+          wrap: 0,
+        }),
+      },
+      {
+        name: "a proxy-wrapped request_too_large event that names tokens",
+        enters: ["stream error event", "wrapped by a proxy"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: byteLimitShape("Anthropic request_too_large event"),
+          wrap: WRAPS.indexOf("proxy"),
+          noise: TOKENS_NOISE,
+        }),
+      },
+      ...(
+        [
+          "OpenAI 429 request too large for tokens per min",
+          "gateway 400 request too large naming tokens",
+        ] as const
+      ).map((name) => ({
+        name: `not a byte limit: ${name}`,
+        enters: ["only looks like a byte limit"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: byteLimitShape(name),
+        }),
+      })),
+    ],
+  },
+  resolve: (history) => resolveFailure(BYTE_LIMIT_SHAPES, history),
+  reached: (plan) => [
+    ...failureReached(plan),
+    ...(plan.shape.status === 413 && plan.shape.wire === "http" ? ["a 413"] : []),
+    ...(plan.shape.wordsOnly === true ? ["a byte limit only its words name"] : []),
+    ...(plan.shape.doc.kind === "not a byte limit" ? ["only looks like a byte limit"] : []),
+  ],
+  // The model: whether the failure is a byte limit.
+  model: (plan) => plan.shape.doc,
+  driver: driveFailure,
+  check: (_plan, observations, doc) => {
+    const law = "byte limits retry once";
+    const result = retryVerdictOf(observations, law);
+    if ("failed" in result) return result.failed;
+    if (doc.kind === "not a byte limit")
+      return result.errorType === "request_too_large"
+        ? violation("payload", "a failure that is no byte limit got request_too_large", law)
+        : pass;
+    if (result.errorType !== "request_too_large")
+      return violation("payload", `a byte limit got ${result.errorType}`, law);
+    const answer = firstEvent(result.verdict);
+    if (answer !== "auto-retry-scheduled")
+      return violation("retry manager", `RetryManager answered ${answer}, not a retry`, law);
+    const limit = observed(observations, "consecutive limit");
+    return limit === BYTE_LIMIT_K
+      ? pass
+      : violation("consecutive limit", `request_too_large allows ${String(limit)} in a row`, law);
+  },
+  calibrations: [
+    {
+      name: "a 413 classed as api",
+      law: "byte limits retry once",
+      history: { constructed: "a 413: Anthropic 413 request_too_large" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? { ...observation, value: { returned: { errorType: "api", retryAfterMs: null } } }
+            : observation
+        ),
+    },
+    {
+      name: "a 413 classed as context_exceeded",
+      law: "byte limits retry once",
+      history: { constructed: "a 413: a proxy's bare 413" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? {
+                ...observation,
+                value: { returned: { errorType: "context_exceeded", retryAfterMs: null } },
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "the SDK's give-up is retry_failed"
+// ---------------------------------------------------------------------------------------------
+
+/** The documented generic rejections the AI SDK retries itself: 408 and 409. */
+const GIVE_UP_SHAPES = TRANSIENT_SHAPES.filter(
+  (shape) => shape.wire === "http" && (shape.status === 408 || shape.status === 409)
+);
+const GIVE_UP_STATES = ["a 409", "an API key in the message"];
+
+oracleProperty({
+  id: "retry-classes-sdk-give-up-is-retry-failed",
+  owns: ["src/node/services/turnEngine/streamErrors.ts#classifyDocumentedFailure"],
+  law: {
+    statement:
+      'For every 408 or 409 that the SDK retried and gave up on, the type is retry_failed ("Retries exhausted", no consecutive limit), not api (limit 10).',
+    authority: `streamErrors.ts categorizeRetryError: "Keep returning retry_failed for generic/transient failures so the UI still communicates that the SDK already retried and gave up". RetryBarrier.tsx STREAM_ERROR_TITLES: retry_failed: "Retries exhausted". ${DELEGATED_DECISION} (PL-3).`,
+    limits: 'A 408 or 409 the SDK did not retry is judged by "transient failures retry".',
+  },
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: failureHistory(GIVE_UP_SHAPES),
+    runs: 50,
+    fixedSeeds: [1],
+    states: GIVE_UP_STATES,
+    measured: measuredBesides(GIVE_UP_STATES),
+    constructed: [
+      {
+        name: "a 409 the SDK gave up on",
+        enters: ["a 409"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: GIVE_UP_SHAPES.findIndex((shape) => shape.status === 409),
+        }),
+      },
+      {
+        name: "a 408 whose message names an API key",
+        enters: ["an API key in the message"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: GIVE_UP_SHAPES.findIndex((shape) => shape.status === 408),
+          noise: API_KEY_NOISE,
+        }),
+      },
+    ],
+  },
+  // Every history here is one the SDK retried.
+  resolve: (history) =>
+    resolveFailure(GIVE_UP_SHAPES, { ...history, wrap: WRAPS.indexOf("sdk retry") }),
+  reached: (plan) => [
+    ...failureReached(plan).filter((state) => state !== "retried by the SDK first"),
+    ...(plan.shape.status === 409 ? ["a 409"] : []),
+  ],
+  model: () => "retry_failed" as const,
+  driver: driveFailure,
+  check: (_plan, observations, expected) => {
+    const law = "the SDK's give-up is retry_failed";
+    const result = retryVerdictOf(observations, law);
+    if ("failed" in result) return result.failed;
+    return result.errorType === expected
+      ? pass
+      : violation("payload", `the SDK's give-up got ${result.errorType}, not ${expected}`, law);
+  },
+  calibrations: [
+    {
+      name: "a give-up labeled api",
+      law: "the SDK's give-up is retry_failed",
+      history: { constructed: "a 409 the SDK gave up on" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? { ...observation, value: { returned: { errorType: "api", retryAfterMs: null } } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "a rate limit carries its Retry-After"
+// ---------------------------------------------------------------------------------------------
+
+const RATE_LIMIT_SHAPES = TRANSIENT_SHAPES.filter((shape) => shape.rateLimit === true);
+const retryAfterForm = (form: (typeof RETRY_AFTER_FORMS)[number]): number =>
+  RETRY_AFTER_FORMS.indexOf(form);
+const RATE_LIMIT_STATES = [
+  "Retry-After in seconds",
+  "Retry-After in ms",
+  "Retry-After as an HTTP date",
+  "Retry-After in the past",
+  "a zero Retry-After",
+  "a negative Retry-After",
+  "a malformed Retry-After",
+  "retried by the SDK first",
+];
+
+oracleProperty({
+  id: "retry-classes-rate-limit-carries-retry-after",
+  owns: [
+    "src/node/services/turnEngine/streamErrors.ts#classifyDocumentedFailure",
+    "src/common/utils/errors/classify429Capacity.ts#classify429Capacity",
+  ],
+  law: {
+    statement:
+      "For every rate limit whose Retry-After is zero or more (seconds, retry-after-ms, or an HTTP date), the payload's retryAfterMs is that value in ms. A negative, malformed or past value gives none.",
+    authority: `streamManager.errorRecovery.test.ts: "carries the provider's Retry-After into a rate_limit error", "ignores Retry-After on errors that are not rate limits, and malformed values". ${DELEGATED_DECISION} (PL-4).`,
+    limits:
+      'A Retry-After on a failure that is no rate limit is judged by "transient failures retry" only.',
+  },
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: failureHistory(RATE_LIMIT_SHAPES),
+    runs: 100,
+    fixedSeeds: [1],
+    states: RATE_LIMIT_STATES,
+    measured: measuredBesides(RATE_LIMIT_STATES),
+    constructed: [
+      ...(
+        [
+          ["seconds", "Retry-After in seconds"],
+          ["ms", "Retry-After in ms"],
+          ["http date", "Retry-After as an HTTP date"],
+          ["past http date", "Retry-After in the past"],
+          ["zero", "a zero Retry-After"],
+          ["negative", "a negative Retry-After"],
+          ["malformed", "a malformed Retry-After"],
+        ] as const
+      ).map(([form, state]) => ({
+        name: `a rate limit with ${state}`,
+        enters: [state],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          wrap: 0,
+          retryAfter: retryAfterForm(form),
+        }),
+      })),
+      {
+        name: "a rate limit the SDK retried, with a Retry-After",
+        enters: ["retried by the SDK first", "Retry-After in seconds"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          wrap: WRAPS.indexOf("sdk retry"),
+          retryAfter: retryAfterForm("seconds"),
+        }),
+      },
+    ],
+  },
+  resolve: (history) => resolveFailure(RATE_LIMIT_SHAPES, history),
+  reached: (plan) => [
+    ...failureReached(plan),
+    ...(plan.retryAfterForm === "seconds" ? ["Retry-After in seconds"] : []),
+    ...(plan.retryAfterForm === "ms" ? ["Retry-After in ms"] : []),
+    ...(plan.retryAfterForm === "http date" ? ["Retry-After as an HTTP date"] : []),
+    ...(plan.retryAfterForm === "past http date" ? ["Retry-After in the past"] : []),
+    ...(plan.retryAfterForm === "zero" ? ["a zero Retry-After"] : []),
+    ...(plan.retryAfterForm === "negative" ? ["a negative Retry-After"] : []),
+    ...(plan.retryAfterForm === "malformed" ? ["a malformed Retry-After"] : []),
+  ],
+  // The model: the Retry-After the response carries, in ms, or none.
+  model: (plan) => plan.retryAfterMs,
+  driver: driveFailure,
+  check: (_plan, observations, expected) => {
+    const law = "a rate limit carries its Retry-After";
+    const payload = observed(observations, "payload") as
+      | Outcome<{ errorType: string; retryAfterMs: number | null }>
+      | undefined;
+    if (payload === undefined) return violation("payload", "the driver recorded no payload", law);
+    if ("threw" in payload)
+      return violation("payload", `buildStreamErrorPayload threw ${payload.threw}`, law);
+    const seen = payload.returned.retryAfterMs;
+    return seen === expected
+      ? pass
+      : violation("payload", `retryAfterMs is ${String(seen)}, not ${String(expected)}`, law);
+  },
+  calibrations: [
+    {
+      name: "a zero Retry-After dropped",
+      law: "a rate limit carries its Retry-After",
+      history: { constructed: "a rate limit with a zero Retry-After" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? {
+                ...observation,
+                value: { returned: { errorType: "rate_limit", retryAfterMs: null } },
+              }
+            : observation
+        ),
+    },
+    {
+      name: "a negative Retry-After kept",
+      law: "a rate limit carries its Retry-After",
+      history: { constructed: "a rate limit with a negative Retry-After" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? {
+                ...observation,
+                value: { returned: { errorType: "rate_limit", retryAfterMs: -5000 } },
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "undocumented failures go by their words"
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Messages a failure with no documented signal may carry, with the class the wording rules
+ * (streamErrors.ts categorizeErrorMessage, sendMessageError.ts coerceStreamErrorTypeForMessage)
+ * document for each: the first matching rule wins.
+ */
+const WORDED_MESSAGES = [
+  { message: "fetch failed", words: "network" },
+  {
+    message: "request to https://oauth2.googleapis.com/token failed, reason: ECONNRESET",
+    words: "network",
+  },
+  { message: "The model `claude-nope` does not exist", words: "model_not_found" },
+  { message: "Request Entity Too Large", words: "request_too_large" },
+  { message: "The context window is full", words: "context_exceeded" },
+  { message: "Your credit balance is too low; add credits", words: "quota" },
+  { message: "Invalid API key provided", words: "authentication" },
+  { message: "stream closed before message_stop", words: "stream_truncated" },
+  { message: "Something went wrong", words: "api" },
+] as const;
+
+/**
+ * plain and transport: an Error and a TypeError as a library throws them. cause: inside an Error as
+ * its cause. event: a stream event with neither a documented type nor a status. sdk give-up: the
+ * SDK retried a 429, then the next attempt threw this error instead (RetryError reason
+ * errorNotRetryable).
+ */
+const WORDED_FORMS = ["plain", "transport", "cause", "event", "sdk give-up"] as const;
+
+interface WordedHistory {
+  message: number;
+  form: number;
+  route: number;
+}
+
+interface WordedPlan {
+  message: (typeof WORDED_MESSAGES)[number];
+  form: (typeof WORDED_FORMS)[number];
+  route: (typeof ROUTES)[number];
+}
+
+const wordedHistory: fc.Arbitrary<WordedHistory> = fc.record({
+  message: fc.nat({ max: WORDED_MESSAGES.length - 1 }),
+  form: fc.nat({ max: WORDED_FORMS.length - 1 }),
+  route: fc.nat({ max: ROUTES.length - 1 }),
+});
+
+/**
+ * Legality: after the SDK's give-up, a message whose words give `api` is labeled retry_failed
+ * (\"the SDK's give-up is retry_failed\" for a documented one), so that pair is drawn as a plain
+ * error.
+ */
+function resolveWorded(history: WordedHistory): WordedPlan {
+  const message = WORDED_MESSAGES[history.message];
+  const drawn = WORDED_FORMS[history.form];
+  return {
+    message,
+    form: drawn === "sdk give-up" && message.words === "api" ? "plain" : drawn,
+    route: ROUTES[history.route],
+  };
+}
+
+function wordedError(plan: WordedPlan): unknown {
+  const text = plan.message.message;
+  if (plan.form === "transport") return new TypeError(text);
+  if (plan.form === "cause") return new Error("The stream failed.", { cause: new Error(text) });
+  if (plan.form === "event") return new StreamProviderError({ message: text, type: "mystery" });
+  if (plan.form === "sdk give-up") {
+    const rateLimited = new APICallError({
+      message: "Rate limit exceeded",
+      url: "https://api.provider.test/v1/messages",
+      requestBodyValues: {},
+      statusCode: 429,
+      responseBody: "{}",
+    });
+    return new RetryError({
+      message: `Failed after 2 attempts. Last error: ${text}`,
+      reason: "errorNotRetryable",
+      errors: [rateLimited, new Error(text)],
+    });
+  }
+  return new Error(text);
+}
+
+oracleProperty({
+  id: "retry-classes-undocumented-failures-go-by-their-words",
+  owns: [
+    "src/node/services/turnEngine/streamErrors.ts#classifyDocumentedFailure",
+    "src/node/services/utils/sendMessageError.ts#coerceStreamErrorTypeForMessage",
+  ],
+  law: {
+    statement:
+      "For every failure with no documented signal (a plain or transport error, a stream event with neither a documented type nor a status, or the SDK's RetryError whose last error is one of those), buildStreamErrorPayload returns the class its words give (categorizeErrorMessage, then coerceStreamErrorTypeForMessage) and never throws.",
+    authority: `streamErrors.ts classifyDocumentedFailure: "Null for every other failure, which only its words can classify (categorizeError)". streamErrors.test.ts: "an event with neither a known type nor a status falls back to its words". AGENTS.md: invalid state is "never allowed to brick a workspace". ${DELEGATED_DECISION} (PL-2).`,
+    limits:
+      "The wording rules are sampled at the messages above, not owned. After the SDK's give-up, words that give api are labeled retry_failed and are not drawn.",
+  },
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: wordedHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [...WORDED_FORMS.map((form) => `a ${form} failure`)],
+    constructed: WORDED_FORMS.map((form) => ({
+      name: `a ${form} failure`,
+      enters: [`a ${form} failure`],
+      build: (base: WordedHistory): WordedHistory => ({
+        ...base,
+        // Network words: a class every form keeps.
+        message: 0,
+        form: WORDED_FORMS.indexOf(form),
+      }),
+    })),
+  },
+  resolve: resolveWorded,
+  reached: (plan) => [`a ${plan.form} failure`],
+  // The model: the class the wording rules document for the message.
+  model: (plan) => plan.message.words,
+  driver: (plan, observe) => {
+    observe(
+      "payload",
+      attempt(() => {
+        const built = buildStreamErrorPayload(streamInfoFor(plan.route), wordedError(plan));
+        return { errorType: built.errorType };
+      })
+    );
+  },
+  check: (_plan, observations, expected) => {
+    const law = "undocumented failures go by their words";
+    const payload = observed(observations, "payload") as Outcome<{ errorType: string }> | undefined;
+    if (payload === undefined) return violation("payload", "the driver recorded no payload", law);
+    if ("threw" in payload)
+      return violation("payload", `buildStreamErrorPayload threw ${payload.threw}`, law);
+    return payload.returned.errorType === expected
+      ? pass
+      : violation("payload", `its words give ${expected}, not ${payload.returned.errorType}`, law);
+  },
+  calibrations: [
+    {
+      name: "a status-less event that throws",
+      law: "undocumented failures go by their words",
+      history: { constructed: "a event failure" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? { ...observation, value: { threw: "TypeError: undefined is not an object" } }
+            : observation
+        ),
+    },
+    {
+      name: "a transport error typed authentication",
+      law: "undocumented failures go by their words",
+      history: { constructed: "a transport failure" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? { ...observation, value: { returned: { errorType: "authentication" } } }
+            : observation
+        ),
     },
   ],
 });
