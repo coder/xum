@@ -239,6 +239,11 @@ struct DemoBreadthTests {
         #expect(try await perform(SandboxCalls.setProject(project, ["enabled": true]))["projects"]?[project]?["enabled"]?.bool == true)
         #expect(try await perform(SandboxCalls.get)["global"]?["allowedHosts"] == ["example.com"])
         #expect(try await perform(SandboxCalls.setLimitsEnabled(true))["enabled"]?.bool == true)
+        // A project's own limits read back through the settings screen's decoder; empty ones clear it.
+        let projectLimits = SandboxSettings.LimitsState(try await perform(SandboxCalls.setProjectLimits(project, ["cpuCores": 2, "memoryGiB": 4])))
+        #expect(projectLimits.scoped(project) == ["cpuCores": 2, "memoryGiB": 4])
+        #expect(SandboxSettings.LimitsState(try await perform(SandboxCalls.getLimits)).scoped(project) == ["cpuCores": 2, "memoryGiB": 4])
+        #expect(try await perform(SandboxCalls.setProjectLimits(project, [:]))["projects"]?[project] == nil)
 
         // Memory opened with the experiment above.
         let path = MemoryCalls.globalPrefix + "style.md"

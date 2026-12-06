@@ -94,7 +94,10 @@ extension DemoServer {
             return .ok(state.limits)
         case "agentResourceLimits/setProject":
             guard let path = body?["projectPath"]?.string, let limits = body?["limits"], limits.object != nil else { return .badRequest }
-            state.limits = state.limits.setting("projects", perProject(state.limits["projects"], path) { _ in limits })
+            state.limits = state.limits.setting("projects", perProject(state.limits["projects"], path) { _ in
+                // AgentResourceLimitsStateSchema: each entry wraps its limits; empty limits remove it.
+                limits.object?.isEmpty == false ? ["limits": limits] : [:]
+            })
             return .ok(state.limits)
 
         // The server's answer while the Artifacts experiment is off.

@@ -249,6 +249,27 @@ struct DemoTurnTests {
         }
     }
 
+    /// Stop partway through the answer keeps the text already shown in the saved partial row, so
+    /// a chat opened again does not lose it.
+    @Test func stopMidAnswerKeepsTheShownText() async throws {
+        let demo = DemoServer(pace: DemoServer.Pace(frame: .milliseconds(30), step: .milliseconds(1)))
+        let client = APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: demo.transport)
+        let turn = send(client, "Run the tests", "send-1")
+        var shown = ""
+        for _ in 0..<500 {
+            shown = try await replay(client).filter { $0["type"]?.string == "stream-delta" }.compactMap { $0["delta"]?.string }.joined()
+            if !shown.isEmpty { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try #require(!shown.isEmpty)
+        try await client.call("workspace/interruptStream", ["workspaceId": .string(workspaceId)])
+        _ = await turn.value
+        let saved = try #require(try await replay(client).last { $0["type"]?.string == "message" })
+        #expect(saved["role"]?.string == "assistant" && saved["metadata"]?["partial"]?.bool == true)
+        let text = try #require(saved["parts"]?.array?.last { $0["type"]?.string == "text" }?["text"]?.string)
+        #expect(text.hasPrefix(shown))
+    }
+
     @Test func aTurnStreamsFrameByFrameInTheServersOrder() async throws {
         let pieces = DemoServer.chunks("one two three four five\nsix seven")
         #expect(pieces == ["one two three ", "four five\nsix ", "seven"])

@@ -22,6 +22,8 @@ nonisolated struct DemoTurn: Sendable {
     var events: [JSONValue] = []
     /// The assistant row's parts as they complete.
     var parts: [JSONValue] = []
+    /// The text or reasoning part still streaming, as far as it was shown: Stop keeps it.
+    var inProgress: JSONValue?
     var task: Task<Void, Never>?
     /// The answers the turn waits for, by card kind and tool call id.
     var waiting: [String: AsyncStream<JSONValue>.Continuation] = [:]
@@ -183,11 +185,13 @@ extension DemoServer {
     private func play(_ id: String, _ messageId: String, _ step: DemoScript.Step) async throws {
         switch step {
         case .reasoning(let text):
-            try await deltas(id, messageId, "reasoning-delta", text)
+            try await deltas(id, messageId, "reasoning-delta", part: "reasoning", text)
+            state.turns[id]?.inProgress = nil
             state.turns[id]?.parts.append(["type": "reasoning", "text": .string(text), "timestamp": .number(Self.now())])
             stream(id, event(id, "reasoning-end"))
         case .text(let text):
-            try await deltas(id, messageId, "stream-delta", text)
+            try await deltas(id, messageId, "stream-delta", part: "text", text)
+            state.turns[id]?.inProgress = nil
             state.turns[id]?.parts.append(["type": "text", "text": .string(text), "timestamp": .number(Self.now())])
         case .tool(let name, let args, let liveOutput, let result, let approval, let denied):
             let call = callStart(id, name, args)
@@ -218,12 +222,16 @@ extension DemoServer {
         }
     }
 
-    private func deltas(_ id: String, _ messageId: String, _ type: String, _ text: String) async throws {
+    private func deltas(_ id: String, _ messageId: String, _ type: String, part: String, _ text: String) async throws {
+        var shown = ""
+        let start = Self.now()
         for chunk in Self.chunks(text) {
             try await Task.sleep(for: pace.frame)
             try current(id, messageId)
             let tokens = max(1, chunk.split(whereSeparator: \.isWhitespace).count)
             stream(id, event(id, type, ["delta": .string(chunk), "tokens": .number(Double(tokens)), "timestamp": .number(Self.now())]))
+            shown += chunk
+            state.turns[id]?.inProgress = ["type": .string(part), "text": .string(shown), "timestamp": .number(start)]
         }
     }
 
@@ -284,11 +292,12 @@ extension DemoServer {
         if turn.started {
             lifecycle(id, "completing")
             publish(.chat(id), event(id, "stream-abort", ["abortReason": "user"]))
-            if !turn.parts.isEmpty {
+            let parts = turn.parts + (turn.inProgress.map { [$0] } ?? [])
+            if !parts.isEmpty {
                 var metadata: [String: JSONValue] = ["historySequence": .number(Double(turn.historySequence)), "timestamp": .number(turn.startTime),
                                                      "model": .string(turn.model), "agentId": .string(turn.agentId), "partial": true]
                 if let level = turn.thinkingLevel { metadata["thinkingLevel"] = .string(level) }
-                state.histories[id, default: []].append(["id": .string(turn.messageId), "role": "assistant", "parts": .array(turn.parts), "metadata": .object(metadata)])
+                state.histories[id, default: []].append(["id": .string(turn.messageId), "role": "assistant", "parts": .array(parts), "metadata": .object(metadata)])
             }
         }
         state.turns[id] = nil
