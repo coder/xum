@@ -181,8 +181,9 @@ export async function prepareMessagesForProvider(
   // Request-only — does not mutate persisted history.
   const messagesWithInlinedSvg = inlineSvgAsTextForProvider(sanitizedMessages);
 
-  // Rename <mux_agent_message> lookalikes by who wrote them (user, the model, a quoted source) so only
-  // server-authored peer envelopes reach the provider with the exact wrapper.
+  // Rename the agent-message wrapper and its labels by who wrote them (the user, the model, a
+  // quoted source). Only an authentic payload row keeps its envelope, and the replay below turns
+  // it into a tool result, so no exact wrapper reaches the provider.
   const messagesWithNeutralizedEnvelopes =
     neutralizeAgentEnvelopeLookalikesForProvider(messagesWithInlinedSvg);
 

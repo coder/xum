@@ -5,6 +5,8 @@
  * sender's raw text forge or terminate the envelope structure.
  */
 
+import type { MuxMessage } from "@/common/types/message";
+
 /**
  * The sender's relationship to the recipient (what the receiving model reads). "unrelated" means
  * the sender shares no task-tree ancestry with the recipient (another root, or a sub-agent under
@@ -48,6 +50,10 @@ function isRelationship(value: unknown): value is AgentMessageRelationship {
   return AGENT_MESSAGE_RELATIONSHIP_SET.has(value);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 /**
  * JSON framing keeps arbitrary sender text out of the tag structure, but JSON alone does not stop
  * a literal `</mux_agent_message>` inside a string value from terminating a tag-based scan.
@@ -58,7 +64,14 @@ export function formatAgentMessageEnvelope(envelope: AgentMessageEnvelope): stri
   if (!isNonEmptyString(envelope.from) || !isNonEmptyString(envelope.message)) {
     throw new Error("Agent message envelope requires a sender id and a non-empty message");
   }
-  const json = JSON.stringify(envelope, null, 2).replaceAll("</", "<\\/");
+  // An empty title is omitted: parse drops one, so writing it would not round-trip.
+  const fields: AgentMessageEnvelope = {
+    from: envelope.from,
+    ...(isNonEmptyString(envelope.fromTitle) ? { fromTitle: envelope.fromTitle } : {}),
+    relationship: envelope.relationship,
+    message: envelope.message,
+  };
+  const json = JSON.stringify(fields, null, 2).replaceAll("</", "<\\/");
   return `${ROOT_OPEN}\n${json}\n${ROOT_CLOSE}`;
 }
 
@@ -81,10 +94,11 @@ export interface AgentPeerMessageMeta {
  * must fall back to ordinary user-message handling when this returns null (self-healing rule).
  */
 export function getValidAgentPeerMessageMeta(muxMeta: unknown): AgentPeerMessageMeta | null {
-  if (typeof muxMeta !== "object" || muxMeta === null) return null;
-  const record = muxMeta as Record<string, unknown>;
-  if (record.type !== "agent-peer-message") return null;
-  return getValidAgentPeerTriggerMeta(muxMeta);
+  const meta = getValidAgentPeerTriggerMeta(muxMeta);
+  // Valid attribution is a record, so its discriminator can be read.
+  return meta != null && (muxMeta as { type?: unknown }).type === "agent-peer-message"
+    ? meta
+    : null;
 }
 
 /**
@@ -94,28 +108,77 @@ export function getValidAgentPeerMessageMeta(muxMeta: unknown): AgentPeerMessage
  * closed to null so the row falls back to ordinary user rendering.
  */
 export function getValidAgentPeerTriggerMeta(value: unknown): AgentPeerMessageMeta | null {
-  if (typeof value !== "object" || value === null) return null;
-  const record = value as Record<string, unknown>;
-  if (!isNonEmptyString(record.fromWorkspaceId)) return null;
-  if (!isRelationship(record.relationship)) return null;
-  if (record.fromTitle != null && typeof record.fromTitle !== "string") return null;
-  return {
-    fromWorkspaceId: record.fromWorkspaceId,
-    ...(typeof record.fromTitle === "string" ? { fromTitle: record.fromTitle } : {}),
-    relationship: record.relationship,
-    // Display-only pairing hint: a malformed value is dropped (the trigger then renders as its
-    // own notification row) rather than failing the whole attribution closed.
-    ...(isNonEmptyString(record.payloadMessageId)
-      ? { payloadMessageId: record.payloadMessageId }
-      : {}),
-  };
+  return isRecord(value) &&
+    isNonEmptyString(value.fromWorkspaceId) &&
+    isRelationship(value.relationship) &&
+    (value.fromTitle == null || typeof value.fromTitle === "string")
+    ? {
+        fromWorkspaceId: value.fromWorkspaceId,
+        ...(typeof value.fromTitle === "string" ? { fromTitle: value.fromTitle } : {}),
+        relationship: value.relationship,
+        // Display-only pairing hint: a malformed value is dropped (the trigger then renders as
+        // its own notification row) rather than failing the whole attribution closed.
+        ...(isNonEmptyString(value.payloadMessageId)
+          ? { payloadMessageId: value.payloadMessageId }
+          : {}),
+      }
+    : null;
+}
+
+/**
+ * A peer payload row the send path wrote, as its attribution and envelope, or null. One rule for
+ * the provider request (only such a row is replayed as a delivery) and the transcript (only such
+ * a row shows a peer card), so the two never disagree about a row. The row must be an assistant
+ * row with SYNTHETIC provenance (the send path persists payload rows only as synthetic pre-turn
+ * rows; ordinary model output can carry valid-looking metadata, never this marker), VALID peer
+ * metadata, and ONE text part that is a well-formed envelope whose sender fields MATCH the
+ * metadata (the send path writes both from the same values). Any other part shape is corrupted
+ * too: the delivery replays exactly one part, so an extra part would be dropped silently.
+ */
+export function getAuthenticAgentPeerPayload(
+  msg: MuxMessage
+): { meta: AgentPeerMessageMeta; envelope: AgentMessageEnvelope } | null {
+  const meta = getSyntheticAgentPeerMessageMeta(msg);
+  const envelope = parseSoleTextPartEnvelope(msg.parts);
+  return meta != null &&
+    envelope != null &&
+    envelope.from === meta.fromWorkspaceId &&
+    envelope.relationship === meta.relationship &&
+    envelope.fromTitle === meta.fromTitle
+    ? { meta, envelope }
+    : null;
+}
+
+/** Valid peer metadata on a synthetic assistant row (the only kind the send path writes). */
+function getSyntheticAgentPeerMessageMeta(msg: MuxMessage): AgentPeerMessageMeta | null {
+  return msg.role === "assistant" && msg.metadata?.synthetic === true
+    ? getValidAgentPeerMessageMeta(msg.metadata.muxMetadata)
+    : null;
+}
+
+/** The envelope in a row whose only part is text; null for any other part shape. */
+function parseSoleTextPartEnvelope(parts: MuxMessage["parts"]): AgentMessageEnvelope | null {
+  const [part] = parts;
+  return parts.length === 1 && part.type === "text" ? parseAgentMessageEnvelope(part.text) : null;
+}
+
+/**
+ * A row an agent-message send wrote: a peer or family payload row, or a peer trigger. Its text is
+ * another agent's bytes (or the server's sentence about them) however damaged the row is now, so
+ * the provider request labels it quoted and the transcript never flags it as the agent's own
+ * writing. The synthetic flag is the server's mark: a row without it is ordinary output.
+ */
+export function isAgentMessageSendRow(msg: MuxMessage): boolean {
+  const type = msg.metadata?.muxMetadata?.type;
+  return (
+    msg.metadata?.synthetic === true && (type === "agent-peer-message" || type === "family-message")
+  );
 }
 
 /**
  * A family-message payload row (task_message_parent, task_message_sibling): another agent's
- * bytes that the server writes as a synthetic assistant row. The model can write neither marker,
- * so the provider request labels its text quoted and the transcript does not flag it as the
- * agent's own writing.
+ * bytes that the server writes as a synthetic assistant row, replayed to the model as a delivery
+ * when its header parses.
  */
 // dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
 export function isFamilyMessagePayloadRow(msg: {
@@ -150,69 +213,84 @@ const LOOKALIKE_TAG_BY_SOURCE: Record<AgentEnvelopeLookalikeSource, string> = {
  * label it read (the user-pasted one, say) into its own reply, and tool output can forge one, so
  * a label is provenance only once every reserved tag carries the label of the text's own source.
  */
-const RESERVED_TAG_PATTERN = new RegExp(
-  `<(/?)(?:${[ROOT_TAG, ...Object.values(LOOKALIKE_TAG_BY_SOURCE)].join("|")})>`,
-  "g"
-);
+const RESERVED_TAG_NAMES = [
+  ROOT_TAG,
+  LOOKALIKE_TAG_BY_SOURCE.user,
+  LOOKALIKE_TAG_BY_SOURCE.self,
+  LOOKALIKE_TAG_BY_SOURCE.quoted,
+].join("|");
+const RESERVED_TAG_PATTERN = new RegExp(`<(/?)(?:${RESERVED_TAG_NAMES})>`, "g");
 
 /**
- * Anti-spoof provenance for the model request: every wrapper that did not come from the
- * peer-message send path, and every label tag, is renamed to the label of its source, so the
- * exact wrapper a provider sees is server provenance and each label names who wrote the text.
- * Renamed rather than stripped so the model still sees the text. Deterministic and idempotent:
- * a second pass with the same source maps each label to itself, so a replayed prefix stays the
- * same.
+ * Anti-spoof provenance for the model request: every reserved tag is renamed to the label of
+ * the text's source, so each label names who wrote the text. No exact wrapper reaches a
+ * provider: request building skips only an authentic payload row, and replays that row as the
+ * fields of a receive_agent_message result, not as wrapper text. Renamed rather than stripped so
+ * the model still sees the text. Deterministic and idempotent: a second pass with the same
+ * source maps each label to itself, so a replayed prefix stays the same.
  */
 export function neutralizeAgentEnvelopeLookalikes(
   text: string,
   source: AgentEnvelopeLookalikeSource
 ): string {
-  // Every reserved tag ends with the wrapper's name.
-  if (!text.includes(ROOT_TAG)) return text;
   return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
 }
 
-/** An opening reserved tag: the wrapper or any label, as RESERVED_TAG_PATTERN lists them. */
-const RESERVED_OPEN_TAG_PATTERN = new RegExp(
-  `<(?:${[ROOT_TAG, ...Object.values(LOOKALIKE_TAG_BY_SOURCE)].join("|")})>`
+/** The tags the model's own text in a turn must not keep: the wrapper and the user's label. */
+const OWN_TEXT_RENAMED_TAG_PATTERN = new RegExp(
+  `<(/?)(?:${ROOT_TAG}|${LOOKALIKE_TAG_BY_SOURCE.user})>`,
+  "g"
 );
 
 /**
- * True when text holds the wrapper or a label tag. Only the send path writes the wrapper into a
- * payload row, so anywhere else (an assistant reply, for one) it is text the agent wrote, not a
- * delivery, including a label the model echoed from an earlier request.
+ * The same-turn rename of assistant text and unsigned reasoning: the wrapper and the user's label
+ * become the model's own label, and the self and quoted labels stay. That text may already carry
+ * the history pass's labels (a damaged payload row's text is quoted), and keeping both leaves a
+ * built request unchanged from one step to the next. Limit: a quoted label the model echoes
+ * during the turn stays quoted until the next turn's history pass labels its row self.
+ */
+export function neutralizeAgentEnvelopeLookalikesInOwnText(text: string): string {
+  return text.replace(OWN_TEXT_RENAMED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE.self}>`);
+}
+
+/** A reserved tag, open or close: the wrapper or any label. */
+const RESERVED_TAG_TEST_PATTERN = new RegExp(`</?(?:${RESERVED_TAG_NAMES})>`);
+
+/**
+ * True when text holds the wrapper or a label tag, open or close. Only the send path writes the
+ * wrapper into a payload row, so anywhere else (an assistant reply, for one) it is text the agent
+ * wrote, not a delivery, including a label the model echoed from an earlier request. A reply that
+ * only closes the wrapper is flagged too: the request labels that tag the model's own as well.
  */
 export function containsAgentMessageTag(text: string): boolean {
-  return RESERVED_OPEN_TAG_PATTERN.test(text);
+  return RESERVED_TAG_TEST_PATTERN.test(text);
 }
 
 export function parseAgentMessageEnvelope(content: string): AgentMessageEnvelope | null {
-  const root = /^<mux_agent_message>\n([\s\S]*)\n<\/mux_agent_message>$/.exec(content);
-  if (!root) return null;
+  const json = /^<mux_agent_message>\n([\s\S]*)\n<\/mux_agent_message>$/.exec(content)?.[1];
+  const record = json === undefined ? undefined : parseJsonObject(json);
+  return record !== undefined &&
+    isNonEmptyString(record.from) &&
+    isRelationship(record.relationship) &&
+    isNonEmptyString(record.message)
+    ? {
+        from: record.from,
+        relationship: record.relationship,
+        message: record.message,
+        // Title is display metadata: tolerate absent or malformed values so a bad producer can
+        // never invalidate an otherwise well-formed message.
+        ...(isNonEmptyString(record.fromTitle) ? { fromTitle: record.fromTitle } : {}),
+      }
+    : null;
+}
 
+/** The JSON object that `json` holds; undefined for invalid JSON and for any other value. */
+function parseJsonObject(json: string): Record<string, unknown> | undefined {
   let value: unknown;
   try {
-    value = JSON.parse(root[1]);
+    value = JSON.parse(json);
   } catch {
-    return null;
+    return undefined;
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-
-  const record = value as Record<string, unknown>;
-  if (
-    !isNonEmptyString(record.from) ||
-    !isRelationship(record.relationship) ||
-    !isNonEmptyString(record.message)
-  ) {
-    return null;
-  }
-
-  return {
-    from: record.from,
-    relationship: record.relationship,
-    message: record.message,
-    // Title is display metadata: tolerate absent or malformed values so a bad producer can
-    // never invalidate an otherwise well-formed message.
-    ...(isNonEmptyString(record.fromTitle) ? { fromTitle: record.fromTitle } : {}),
-  };
+  return isRecord(value) ? value : undefined;
 }
