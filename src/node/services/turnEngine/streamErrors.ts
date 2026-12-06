@@ -304,12 +304,14 @@ function streamEventFailure(error: StreamProviderError): ProviderFailure | null 
 }
 
 function isModelNotFoundFailure(failure: ProviderFailure): boolean {
-  if (!hasErrorType(failure.data)) return false;
-  // OpenAI: error.code === 'model_not_found'. The status has flipped between 400 and
-  // 404 over time, so key on the code rather than the status.
-  if (failure.data.error.code === "model_not_found") return true;
-  // Anthropic: 404 with error.type === 'not_found_error'
-  return failure.statusCode === 404 && failure.data.error.type === "not_found_error";
+  const error = hasErrorType(failure.data) ? failure.data.error : null;
+  return (
+    // OpenAI: error.code === 'model_not_found'. The status has flipped between 400 and
+    // 404 over time, so key on the code rather than the status.
+    error?.code === "model_not_found" ||
+    // Anthropic: 404 with error.type === 'not_found_error'
+    (failure.statusCode === 404 && error?.type === "not_found_error")
+  );
 }
 
 /**
