@@ -2,7 +2,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import fs from "fs";
 import os from "os";
 import * as path from "path";
-import { publishCompactionFile } from "./continuousCompactionJournal";
+import type { ModelMessage } from "ai";
+import { publishCompactionFile, requestSystemPrefix } from "./continuousCompactionJournal";
 
 // rename(2) is durable only once the parent directory entry is flushed (#5331, #5344). Windows
 // cannot fsync directory handles, so it skips this step.
@@ -39,3 +40,27 @@ describe.skipIf(process.platform === "win32")("publishCompactionFile", () => {
   });
 });
 /* eslint-enable local/no-sync-fs-methods */
+
+describe("requestSystemPrefix", () => {
+  test("keeps the system section's markers and drops a later tail row's", () => {
+    const marker = { anthropic: { cacheControl: { type: "ephemeral" as const } } };
+    const messages: ModelMessage[] = [
+      { role: "system", content: "stable", providerOptions: marker },
+      { role: "system", content: "volatile" },
+      { role: "user", content: [{ type: "text", text: "question" }] },
+      // A volatile-tail change after the user row is the request's last message, so it
+      // carries the conversation's marker; a swapped prefix must not keep it.
+      { role: "system", content: "tail", providerOptions: marker },
+    ];
+    expect(
+      requestSystemPrefix(messages).map((message) => [
+        message.content,
+        message.providerOptions?.anthropic?.cacheControl ?? null,
+      ])
+    ).toEqual([
+      ["stable", { type: "ephemeral" }],
+      ["volatile", null],
+      ["tail", null],
+    ]);
+  });
+});

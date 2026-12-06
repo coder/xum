@@ -267,6 +267,35 @@ describe("cacheStrategy", () => {
       });
     });
 
+    it("keeps the other Anthropic options of the marked part and the marked row", () => {
+      // A signed reasoning part without its signature drops its thinking block from the wire.
+      const reasoning: ModelMessage = {
+        role: "assistant",
+        content: [
+          { type: "text", text: "answer" },
+          {
+            type: "reasoning",
+            text: "thought",
+            providerOptions: { anthropic: { signature: "sig" }, openai: { itemId: "rs_1" } },
+          },
+        ],
+      };
+      const [marked] = applyCacheControl([reasoning], "anthropic:claude-opus-4-6", "1h");
+      expect((marked.content as Array<{ providerOptions?: unknown }>)[1].providerOptions).toEqual({
+        anthropic: { signature: "sig", cacheControl: { type: "ephemeral", ttl: "1h" } },
+        openai: { itemId: "rs_1" },
+      });
+
+      const row: ModelMessage = {
+        role: "system",
+        content: "tail",
+        providerOptions: { anthropic: { origin: "tail" } },
+      };
+      expect(applyCacheControl([row], "anthropic:claude-opus-4-6")[0].providerOptions).toEqual({
+        anthropic: { origin: "tail", cacheControl: { type: "ephemeral" } },
+      });
+    });
+
     it("should include cache TTL when provided", () => {
       const messages: ModelMessage[] = [{ role: "user", content: "Hello" }];
       const result = applyCacheControl(messages, "anthropic:claude-3-5-sonnet", "1h");

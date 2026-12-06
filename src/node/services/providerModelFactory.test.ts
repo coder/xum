@@ -3634,6 +3634,38 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
 
     expect(markerTtls(parseSentBody(calls[0]))).toEqual(["5m", "5m", undefined, "1h"]);
   });
+
+  it("drops the extra's top-level marker and uses its TTL when no other is set", async () => {
+    // A providers.jsonc cacheControl extra reaches the body as a top-level cache_control, which
+    // Anthropic counts as a fifth breakpoint beside the four explicit markers of a tool step.
+    const { calls, fakeFetch } = createCapturingFetch();
+    const extra = { cache_control: { type: "ephemeral", ttl: "1h" } };
+    await send(
+      wrapFetchWithAnthropicCacheControl(fakeFetch, () => undefined),
+      {
+        ...mixedMessagesBody,
+        ...extra,
+      }
+    );
+    await send(wrapFetchWithAnthropicCacheControl(fakeFetch, "5m"), {
+      ...mixedMessagesBody,
+      ...extra,
+    });
+    await send(
+      wrapFetchWithAnthropicCacheControl(fakeFetch, undefined, { injectCacheControl: false }),
+      { ...mixedMessagesBody, ...extra }
+    );
+
+    const [extraTtl, configuredTtl, zdr] = calls.map(parseSentBody);
+    expect(calls.map((call) => "cache_control" in parseSentBody(call))).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    expect(markerTtls(extraTtl)).toEqual(["1h", "1h", "1h", "1h"]);
+    expect(markerTtls(configuredTtl)).toEqual(["5m", "5m", "5m", "5m"]);
+    expect(markerTtls(zdr)).toEqual([]);
+  });
 });
 
 describe("wrapFetchWithAnthropicCacheControl — deferred tools (#5262)", () => {
