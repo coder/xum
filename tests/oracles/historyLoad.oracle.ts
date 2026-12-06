@@ -370,10 +370,11 @@ const LINE_FORMS: readonly LineForm[] = [
     },
   },
   {
+    // Sized: the status read's projection cuts an oversized row's tool payload; no other read may.
     name: "tool message",
     kind: "row",
     resetMarker: false,
-    sized: false,
+    sized: true,
     variants: 1,
     build: (c) => {
       const parts = [{ type: "text", text: c.text }, toolPart(c.id, { script: "ls" })];
@@ -1068,6 +1069,7 @@ async function openRoot(plan: FilePlan): Promise<Root> {
   };
 }
 
+/** A window as the model writes it; any kind but a window keeps its value, so a wrong one differs. */
 const windowView = (
   data:
     | { kind: "window"; reachedEpochStart: boolean; messages: unknown[] }
@@ -1079,7 +1081,7 @@ const windowView = (
         reachedEpochStart: data.reachedEpochStart,
         messages: data.messages.map(fingerprint),
       }
-    : { kind: "not-windowable" };
+    : { kind: data.kind };
 
 const READS = ["provider", "window", "tight window", "full", "full backward", "last"] as const;
 type Read = (typeof READS)[number];
@@ -1371,7 +1373,11 @@ const FILE_CONSTRUCTED = [
     name: "a row one byte over the line limit",
     enters: ["oversized row"],
     build: (generated: FileHistory): FileHistory => ({
-      ...withChat(generated, line(MESSAGE, { size: 2 }), line(MESSAGE, { role: ASSISTANT })),
+      ...withChat(
+        generated,
+        line(formNamed("tool message"), { size: 2 }),
+        line(MESSAGE, { role: ASSISTANT })
+      ),
       archive: [],
     }),
   },
@@ -1868,6 +1874,7 @@ const opsReached = (plan: OpsPlan): string[] => {
   const restartIndex = plan.ops.findIndex((op) => op.kind === "restart");
   return [
     ...(staleCounter(plan) ? ["a second backend appended between two appends"] : []),
+    ...(plan.floorName === "256 bytes" ? ["floor of exactly 256 bytes"] : []),
     ...(appends.length > 0 && (plan.chat === null || plan.chat.length === 0)
       ? ["append to a missing or empty chat.jsonl"]
       : []),
@@ -1911,6 +1918,7 @@ const opsReached = (plan: OpsPlan): string[] => {
 };
 const OPS_MEASURED = [
   "a second backend appended between two appends",
+  "floor of exactly 256 bytes",
   "append to a missing or empty chat.jsonl",
   "append past a floor file no build wrote",
   "out-of-order sequences in chat.jsonl",
@@ -2150,6 +2158,7 @@ oracleProperty({
 
 const FRESH_STATES = [
   "a second backend appended between two appends",
+  "floor of exactly 256 bytes",
   "out-of-order sequences in chat.jsonl",
   "huge sequence in a row",
   "sequence just below the maximum",
@@ -2254,6 +2263,15 @@ oracleProperty({
           withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
       },
       {
+        name: "a 256-byte floor above the rows, then an append",
+        enters: ["floor of exactly 256 bytes"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append")),
+          floor: floorNamed("256 bytes"),
+          base: 0,
+        }),
+      },
+      {
         // A foreign backend's append lands between two of this one's (the in-lock refresh).
         name: "a second backend appends between two appends",
         enters: ["a second backend appended between two appends"],
@@ -2261,8 +2279,9 @@ oracleProperty({
           withOps(generated, op("append"), op("second append", 1), op("append")),
       },
       {
-        // A 1 MiB row between them puts the newer and the older sequence in different chunks.
-        name: "a newer sequence, a 1 MiB row and an older one, then an append",
+        // The newest sequence comes first, with an older one in its chunk and another past a
+        // 1 MiB row, in the next chunk.
+        name: "a newer sequence before older ones and a 1 MiB row, then an append",
         enters: ["out-of-order sequences in chat.jsonl"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
@@ -2270,8 +2289,9 @@ oracleProperty({
           noChat: false,
           chat: [
             line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
-            line(MESSAGE, { role: ASSISTANT, size: 1 }),
-            line(MESSAGE),
+            line(MESSAGE, { role: ASSISTANT }),
+            line(MESSAGE, { size: 1 }),
+            line(MESSAGE, { role: ASSISTANT }),
           ],
           floor: floorNamed("absent"),
         }),

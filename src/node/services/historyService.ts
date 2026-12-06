@@ -2439,13 +2439,7 @@ export class HistoryService {
 
     for (const message of messages) {
       const sequence = message.metadata?.historySequence;
-      if (!isSafeNonNegativeInteger(sequence)) {
-        continue;
-      }
-
-      if (newest === undefined || sequence > newest) {
-        newest = sequence;
-      }
+      if (isSafeNonNegativeInteger(sequence)) newest = Math.max(newest ?? sequence, sequence);
     }
 
     return newest;
@@ -2527,10 +2521,7 @@ export class HistoryService {
     // Full scan of the active file (cheap post-rotation; see refreshSequenceCounterUnderWriteLock
     // for why we don't trust the tail alone).
     await this.iterateForward(this.getChatHistoryPath(workspaceId), (messages) => {
-      const newest = this.getNewestHistorySequence(messages);
-      if (newest !== undefined && newest > maxSequence) {
-        maxSequence = newest;
-      }
+      maxSequence = Math.max(maxSequence, this.getNewestHistorySequence(messages) ?? -1);
     });
 
     // The archive holds strictly-older sequences than chat.jsonl, so it only
@@ -2548,10 +2539,7 @@ export class HistoryService {
   private async getArchiveTailMaxSequence(workspaceId: string): Promise<number> {
     let archiveMax = -1;
     await this.iterateBackward(this.getChatArchivePath(workspaceId), (messages) => {
-      const newest = this.getNewestHistorySequence(messages);
-      if (newest !== undefined && newest > archiveMax) {
-        archiveMax = newest;
-      }
+      archiveMax = Math.max(archiveMax, this.getNewestHistorySequence(messages) ?? -1);
       return archiveMax === -1; // keep scanning until any sequence is found
     });
     return archiveMax;
