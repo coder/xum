@@ -33,6 +33,17 @@ describe("agentMessageEnvelope", () => {
     expect(parseAgentMessageEnvelope(formatAgentMessageEnvelope(envelope))).toEqual(envelope);
   });
 
+  test("omits an empty title, which parse would drop, so the envelope round-trips", () => {
+    const untitled: AgentMessageEnvelope = {
+      from: "task-sibling-1",
+      relationship: "sibling",
+      message: "hi",
+    };
+    const formatted = formatAgentMessageEnvelope({ ...untitled, fromTitle: "" });
+    expect(formatted).toBe(formatAgentMessageEnvelope(untitled));
+    expect(parseAgentMessageEnvelope(formatted)).toEqual(untitled);
+  });
+
   test.each(["main_chat", "side_chat"] as const)(
     "round-trips %s envelopes and validates persisted attribution",
     (relationship) => {

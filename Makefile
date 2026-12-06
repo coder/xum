@@ -703,7 +703,7 @@ test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate
 # way agents run the oracles (see "Oracle tests" in AGENTS.md). Add a new oracle's owned source
 # to ORACLE_SOURCES (comma-separated). Exit 0 means the check completed, whatever its gaps, and
 # even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
-ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts
+ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/common/utils/agentMessageEnvelope.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/agentPeerMessageBroker.ts,src/browser/utils/messages/displayedMessageBuilder.ts,src/common/utils/planReview/planReviewEnvelope.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts
 ORACLE_GAPS_ARGS ?= --seed 1
 
 test-oracles: node_modules/.installed ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--only <id>"]

@@ -7,7 +7,8 @@ import {
   injectAgentTransition,
   filterEmptyAssistantMessages,
   injectPostCompactionAttachments,
-  stripOrphanedToolCalls,
+  keepSendableParts,
+  coalesceAssistantParts,
 } from "./modelMessageTransform";
 import { MAX_POST_COMPACTION_INJECTION_CHARS } from "@/common/constants/attachments";
 import type { MuxMessage } from "@/common/types/message";
@@ -32,7 +33,9 @@ describe("modelMessageTransform", () => {
       expect(result).toEqual(messages);
     });
 
-    it("should split mixed text and tool-call content into ordered segments", () => {
+    // One response goes back as one assistant message: the in-turn request repeated it so, and
+    // the next turn must repeat the same bytes (prompt cache, preserved thinking).
+    it("keeps text after a tool call in its response's message", () => {
       const assistantMsg: AssistantModelMessage = {
         role: "assistant",
         content: [
@@ -53,28 +56,15 @@ describe("modelMessageTransform", () => {
         ],
       };
 
-      const result = transformModelMessages([assistantMsg, toolMsg], "anthropic");
-
-      expect(result).toHaveLength(3);
-      expect(result[0].role).toBe("assistant");
-      expect((result[0] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "Before" },
-        { type: "tool-call", toolCallId: "call1", toolName: "bash", input: { script: "pwd" } },
-      ]);
-      expect(result[1].role).toBe("tool");
-      expect((result[1] as ToolModelMessage).content[0]).toEqual({
-        type: "tool-result",
-        toolCallId: "call1",
-        toolName: "bash",
-        output: { type: "json", value: { stdout: "/home/user" } },
-      });
-      expect(result[2].role).toBe("assistant");
-      expect((result[2] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "After" },
-      ]);
+      for (const provider of ["anthropic", "openai"]) {
+        expect(transformModelMessages([assistantMsg, toolMsg], provider)).toEqual([
+          assistantMsg,
+          toolMsg,
+        ]);
+      }
     });
 
-    it("should interleave multiple tool-call groups with their results", () => {
+    it("keeps a response that calls two tools as one message, both results after it", () => {
       const assistantMsg: AssistantModelMessage = {
         role: "assistant",
         content: [
@@ -102,23 +92,10 @@ describe("modelMessageTransform", () => {
         ],
       };
 
-      const result = transformModelMessages([assistantMsg, toolMsg], "anthropic");
-
-      expect(result).toHaveLength(4);
-      expect(result[0].role).toBe("assistant");
-      expect((result[0] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "Step 1" },
-        { type: "tool-call", toolCallId: "call1", toolName: "bash", input: { script: "pwd" } },
+      expect(transformModelMessages([assistantMsg, toolMsg], "anthropic")).toEqual([
+        assistantMsg,
+        toolMsg,
       ]);
-      expect(result[1].role).toBe("tool");
-      expect((result[1] as ToolModelMessage).content[0]).toMatchObject({ toolCallId: "call1" });
-      expect(result[2].role).toBe("assistant");
-      expect((result[2] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "Step 2" },
-        { type: "tool-call", toolCallId: "call2", toolName: "bash", input: { script: "ls" } },
-      ]);
-      expect(result[3].role).toBe("tool");
-      expect((result[3] as ToolModelMessage).content[0]).toMatchObject({ toolCallId: "call2" });
     });
 
     it("preserves signed reasoning in assistant messages that contain tool calls when thinking is enabled", () => {
@@ -148,7 +125,7 @@ describe("modelMessageTransform", () => {
       };
 
       const result = transformModelMessages([assistantMsg, toolMsg], "anthropic", {
-        anthropicThinkingEnabled: true,
+        anthropicThinking: "manual",
       });
 
       expect(result).toHaveLength(2);
@@ -158,25 +135,19 @@ describe("modelMessageTransform", () => {
       });
     });
 
-    it("should insert empty reasoning for final assistant message when Anthropic thinking is enabled", () => {
+    it("adds no placeholder thinking to an open turn without thinking", () => {
+      // The SDK drops reasoning without a signature, so a placeholder never reached the wire.
       const messages: ModelMessage[] = [
         { role: "user", content: [{ type: "text", text: "Hello" }] },
         { role: "assistant", content: [{ type: "text", text: "Subagent report text" }] },
         { role: "user", content: [{ type: "text", text: "Continue" }] },
+        { role: "assistant", content: "Partial answer" },
       ];
 
-      const result = transformModelMessages(messages, "anthropic", {
-        anthropicThinkingEnabled: true,
-      });
-
-      // Find last assistant message and ensure it starts with reasoning
-      const lastAssistant = [...result]
-        .reverse()
-        .find((m): m is AssistantModelMessage => m.role === "assistant");
-      expect(lastAssistant).toBeTruthy();
-      expect(Array.isArray(lastAssistant?.content)).toBe(true);
-      if (Array.isArray(lastAssistant?.content)) {
-        expect(lastAssistant.content[0]).toEqual({ type: "reasoning", text: "..." });
+      for (const anthropicThinking of ["manual", "adaptive"] as const) {
+        expect(transformModelMessages(messages, "anthropic", { anthropicThinking })).toEqual(
+          messages
+        );
       }
     });
     it("merges consecutive text-only assistant messages (Anthropic alternation)", () => {
@@ -660,79 +631,6 @@ describe("modelMessageTransform", () => {
       expect(transformModelMessages(messages, "google")).toEqual(messages);
     });
 
-    it("filters empty text parts from both sides of the merge", () => {
-      // History recorded with extended thinking can carry a signed-reasoning
-      // assistant row whose trailing text part is empty; when a synthetic
-      // summary merges into it (replayed with thinking off — reasoning parts
-      // inside mixed rows are preserved), the previous row's empty block must
-      // be dropped too, not just the incoming row's — Anthropic rejects empty
-      // text blocks. The signed reasoning part itself is preserved verbatim.
-      // (With thinking ON the summary row gains a placeholder reasoning part
-      // and is no longer text-only, so this merge does not fire there.)
-      const messages: ModelMessage[] = [
-        { role: "user", content: [{ type: "text", text: "question" }] },
-        {
-          role: "assistant",
-          content: [
-            {
-              type: "reasoning",
-              text: "thinking...",
-              providerOptions: { anthropic: { signature: "sig" } },
-            },
-            { type: "text", text: "" },
-          ],
-        },
-        {
-          role: "assistant",
-          content: [{ type: "text", text: "Summary of the abandoned branch: explored a race." }],
-        },
-      ];
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(2);
-      expect(result[1].content).toEqual([
-        {
-          type: "reasoning",
-          text: "thinking...",
-          providerOptions: { anthropic: { signature: "sig" } },
-        },
-        { type: "text", text: "Summary of the abandoned branch: explored a race." },
-      ]);
-    });
-
-    it("filters whitespace-only text from both sides of the merge (r46)", () => {
-      // An interrupted stream can persist a whitespace-only text delta on the
-      // signed-reasoning row; Anthropic rejects text blocks without
-      // non-whitespace content, so a nonzero-length whitespace part must be
-      // dropped like an empty one — from the previous row's parts and from
-      // incoming string content alike.
-      const messages: ModelMessage[] = [
-        { role: "user", content: [{ type: "text", text: "question" }] },
-        {
-          role: "assistant",
-          content: [
-            {
-              type: "reasoning",
-              text: "thinking...",
-              providerOptions: { anthropic: { signature: "sig" } },
-            },
-            { type: "text", text: "  \n" },
-          ],
-        },
-        { role: "assistant", content: "Summary of the abandoned branch: explored a race." },
-        { role: "assistant", content: " \t" },
-      ];
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(2);
-      expect(result[1].content).toEqual([
-        {
-          type: "reasoning",
-          text: "thinking...",
-          providerOptions: { anthropic: { signature: "sig" } },
-        },
-        { type: "text", text: "Summary of the abandoned branch: explored a race." },
-      ]);
-    });
-
     it("keeps a summary row standalone after a tool-call/tool-result pair", () => {
       // Tool-call/tool-result adjacency must stay intact: when the branch
       // point turn ended in tool calls, the summary follows the TOOL message
@@ -924,7 +822,7 @@ describe("modelMessageTransform", () => {
   describe("Anthropic preserved thinking blocks", () => {
     // Newer Claude models bind every replayed thinking block to its prefix, so
     // each block must go back as returned: own signature, own position.
-    const thinkingOn = { anthropicThinkingEnabled: true };
+    const thinkingOn = { anthropicThinking: "manual" } as const;
     const sig = (signature: string) => ({ anthropic: { signature } });
 
     function assistantContent(messages: ModelMessage[]) {
@@ -933,6 +831,12 @@ describe("modelMessageTransform", () => {
       );
       expect(assistant).toBeDefined();
       return assistant?.content;
+    }
+
+    /** The first assistant message's parts, coalesced per block (the stage's first pass). */
+    function coalesced(messages: ModelMessage[]) {
+      const content = assistantContent(messages);
+      return Array.isArray(content) ? coalesceAssistantParts(content) : content;
     }
 
     it("joins the streamed deltas of one block but keeps adjacent signed blocks apart", () => {
@@ -953,7 +857,7 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      expect(assistantContent(transformModelMessages(messages, "anthropic", thinkingOn))).toEqual([
+      expect(coalesced(messages)).toEqual([
         { type: "reasoning", text: "plan", providerOptions: sig("sig-1") },
         { type: "reasoning", text: "check", providerOptions: sig("sig-2") },
         { type: "reasoning", text: "", providerOptions: sig("sig-3") },
@@ -977,12 +881,36 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      expect(assistantContent(transformModelMessages(messages, "anthropic", thinkingOn))).toEqual([
+      expect(coalesced(messages)).toEqual([
         { type: "reasoning", text: "", providerOptions: redacted },
         { type: "reasoning", text: "", providerOptions: redacted },
         { type: "reasoning", text: "next", providerOptions: sig("sig-1") },
         { type: "text", text: "done" },
       ]);
+    });
+
+    it("keeps the parts of two OpenAI reasoning items apart", () => {
+      const item = (itemId: string, text: string) => ({
+        type: "reasoning" as const,
+        text,
+        providerOptions: { openai: { itemId } },
+      });
+      // The SDK sends one input item per itemId: a fused part would drop rs_1.
+      expect(
+        coalesceAssistantParts([item("rs_1", "a"), item("rs_1", "b"), item("rs_2", "c")])
+      ).toEqual([item("rs_1", "ab"), item("rs_2", "c")]);
+    });
+
+    it("leaves the parts it merges as they were", () => {
+      const parts: AssistantModelMessage["content"] = [
+        { type: "text", text: "a" },
+        { type: "text", text: "b" },
+        { type: "reasoning", text: "c" },
+        { type: "reasoning", text: "d", providerOptions: sig("sig-1") },
+      ];
+      const before = structuredClone(parts);
+      coalesceAssistantParts(parts);
+      expect(parts).toEqual(before);
     });
 
     it("still merges OpenAI reasoning deltas that carry the itemId on the first part", () => {
@@ -1002,7 +930,7 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      expect(assistantContent(transformModelMessages(messages, "openai"))).toEqual([
+      expect(coalesced(messages)).toEqual([
         {
           type: "reasoning",
           text: "ab",
@@ -1056,16 +984,16 @@ describe("modelMessageTransform", () => {
       }
     });
 
-    it("still moves thinking first when a tool-call message starts with text", () => {
+    it("moves thinking first only for manual thinking, in the open turn's first message", () => {
       // Manual extended thinking requires the final assistant turn to start with thinking.
-      const messages: ModelMessage[] = [
-        { role: "user", content: [{ type: "text", text: "go" }] },
+      // Adaptive thinking has no such rule, and a finished turn goes back as it was sent.
+      const step = (id: string): ModelMessage[] => [
         {
           role: "assistant",
           content: [
             { type: "text", text: "Let me check." },
-            { type: "reasoning", text: "check", providerOptions: sig("sig-1") },
-            { type: "tool-call", toolCallId: "c1", toolName: "bash", input: {} },
+            { type: "reasoning", text: "check", providerOptions: sig(`sig-${id}`) },
+            { type: "tool-call", toolCallId: id, toolName: "bash", input: {} },
           ],
         },
         {
@@ -1073,17 +1001,27 @@ describe("modelMessageTransform", () => {
           content: [
             {
               type: "tool-result",
-              toolCallId: "c1",
+              toolCallId: id,
               toolName: "bash",
               output: { type: "text", value: "ok" },
             },
           ],
         },
       ];
+      const messages: ModelMessage[] = [
+        { role: "user", content: [{ type: "text", text: "go" }] },
+        ...step("c1"),
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+        { role: "user", content: [{ type: "text", text: "again" }] },
+        ...step("c2"),
+      ];
+      const openers = (anthropicThinking: "manual" | "adaptive") =>
+        transformModelMessages(messages, "anthropic", { anthropicThinking }).flatMap((msg) =>
+          msg.role === "assistant" && Array.isArray(msg.content) ? [msg.content[0]?.type] : []
+        );
 
-      expect(
-        assistantContent(transformModelMessages(messages, "anthropic", thinkingOn))?.[0]
-      ).toEqual({ type: "reasoning", text: "check", providerOptions: sig("sig-1") });
+      expect(openers("manual")).toEqual(["text", "text", "reasoning"]);
+      expect(openers("adaptive")).toEqual(["text", "text", "text"]);
     });
   });
 
@@ -1114,33 +1052,36 @@ describe("modelMessageTransform", () => {
       ]);
     });
 
-    it("should preserve reasoning parts for Anthropic provider", () => {
+    it("keeps signed reasoning for Anthropic and drops the unsigned run the SDK cannot replay", () => {
+      const signed = {
+        type: "reasoning" as const,
+        text: "Let me think about this...",
+        providerOptions: { anthropic: { signature: "sig" } },
+      };
       const messages: ModelMessage[] = [
+        { role: "user", content: [{ type: "text", text: "Solve this problem" }] },
         {
-          role: "user",
-          content: [{ type: "text", text: "Solve this problem" }],
+          role: "assistant",
+          content: [signed, { type: "text", text: "Here's the solution" }],
         },
+        { role: "user", content: [{ type: "text", text: "And this one?" }] },
         {
           role: "assistant",
           content: [
-            { type: "reasoning", text: "Let me think about this..." },
-            { type: "text", text: "Here's the solution" },
+            { type: "reasoning", text: "Stopped before its signature" },
+            { type: "text", text: "Here's the second" },
           ],
         },
       ];
 
       const result = transformModelMessages(messages, "anthropic");
 
-      // Should have 2 messages, assistant message should have both reasoning and text
-      expect(result).toHaveLength(2);
-      expect(result[1].role).toBe("assistant");
-      const content = (result[1] as AssistantModelMessage).content;
-      expect(Array.isArray(content)).toBe(true);
-      if (Array.isArray(content)) {
-        expect(content).toHaveLength(2);
-        expect(content[0]).toEqual({ type: "reasoning", text: "Let me think about this..." });
-        expect(content[1]).toEqual({ type: "text", text: "Here's the solution" });
-      }
+      expect(result.map((message) => message.content)).toEqual([
+        messages[0].content,
+        [signed, { type: "text", text: "Here's the solution" }],
+        messages[2].content,
+        [{ type: "text", text: "Here's the second" }],
+      ]);
     });
 
     it("should filter out reasoning-only messages for OpenAI", () => {
@@ -1234,20 +1175,38 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      const result = transformModelMessages(messages, "openai");
-
-      // Should have 2 messages, assistant should keep all reasoning + text (coalesced)
-      expect(result).toHaveLength(2);
-      expect(result[1].role).toBe("assistant");
-      expect((result[1] as AssistantModelMessage).content).toEqual([
-        { type: "reasoning", text: "First, I'll consider...Then, I'll analyze..." },
-        { type: "text", text: "Final answer" },
-      ]);
+      // Every reasoning part and the text stay (coalescing is the sanitize pass's job).
+      expect(transformModelMessages(messages, "openai")).toEqual(messages);
     });
   });
 });
 
-describe("stripOrphanedToolCalls", () => {
+describe("keepSendableParts", () => {
+  const call = (id: string): ModelMessage => ({
+    role: "assistant",
+    content: [{ type: "tool-call", toolCallId: id, toolName: "bash", input: {} }],
+  });
+  const results = (...ids: string[]): ModelMessage => ({
+    role: "tool",
+    content: ids.map((id) => ({
+      type: "tool-result" as const,
+      toolCallId: id,
+      toolName: "bash",
+      output: { type: "text" as const, value: id },
+    })),
+  });
+
+  // Anthropic needs each result in the message right after its call, and the AI SDK throws on
+  // a call whose result comes later: a misplaced pair leaves whole (P-DQ3 A, by position).
+  it("drops a call whose result sits in a later tool message, and that result", () => {
+    const user: ModelMessage = { role: "user", content: [{ type: "text", text: "next" }] };
+    expect(keepSendableParts([call("a"), user, call("b"), results("b", "a")], () => true)).toEqual([
+      user,
+      call("b"),
+      results("b"),
+    ]);
+  });
+
   it("drops tool calls without results and orphaned tool results", () => {
     const messages: ModelMessage[] = [
       { role: "user", content: [{ type: "text", text: "Run it" }] },
@@ -1268,7 +1227,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toHaveLength(1);
     expect(result[0].role).toBe("user");
@@ -1290,7 +1249,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual(messages);
   });
@@ -1311,7 +1270,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual([
       {
@@ -1340,7 +1299,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual(messages);
   });
