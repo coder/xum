@@ -48,21 +48,13 @@ function isTrailingPunctuation(ch: string): boolean {
   return TRAILING_ASCII.has(ch) || TRAILING_UNICODE_RE.test(ch);
 }
 
+/** The token without its trailing punctuation: everything after its last character that stays. */
 function stripTrailingPunctuation(token: string): string {
   const chars = Array.from(token);
-  while (chars.length > 0) {
-    const last = chars[chars.length - 1];
-    if (last === "~") {
-      let run = 1;
-      while (chars[chars.length - 1 - run] === "~") run++;
-      if (run < 2) break;
-      chars.length -= run;
-      continue;
-    }
-    if (!isTrailingPunctuation(last)) break;
-    chars.pop();
-  }
-  return chars.join("");
+  // A `~` goes only as part of a run of two or more.
+  const strips = (ch: string, index: number): boolean =>
+    ch === "~" ? chars[index - 1] === "~" || chars[index + 1] === "~" : isTrailingPunctuation(ch);
+  return chars.slice(0, chars.findLastIndex((ch, index) => !strips(ch, index)) + 1).join("");
 }
 
 /** The text with its code spans, fences and URLs blanked, so an `@` inside one starts no mention. */

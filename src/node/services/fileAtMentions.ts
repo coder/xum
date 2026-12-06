@@ -1,7 +1,11 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 
-import { extractAtMentions, type AtMention } from "@/common/utils/atMentions";
+import {
+  extractAtMentions,
+  type AtMention,
+  type AtMentionLineRange,
+} from "@/common/utils/atMentions";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { SSHRuntime } from "@/node/runtime/SSHRuntime";
 import { MAX_FILE_SIZE } from "@/node/services/tools/fileCommon";
@@ -214,30 +218,37 @@ async function readMentionedFile(
   mention: AtMention
 ): Promise<MentionRead> {
   try {
+    const chunks = chunksOf(runtime.readFile(filePath, undefined, { requireRegularFile: true }));
     const head: Uint8Array[] = [];
     let size = 0;
-    let window: ReturnType<typeof lineWindow> | undefined;
-    const stream = runtime.readFile(filePath, undefined, { requireRegularFile: true });
-    for await (const chunk of chunksOf(stream)) {
-      if (window) {
-        if (window.take(chunk)) return { lines: window.lines };
-        continue;
-      }
+    for await (const chunk of chunks) {
       head.push(chunk);
       size += chunk.byteLength;
-      if (size <= MAX_FILE_SIZE) continue;
-      if (!mention.range) return "too big";
-      // One line past the 500 kept, so a longer range reads as truncated.
-      const { startLine, endLine } = mention.range;
-      window = lineWindow(startLine, Math.min(endLine, startLine + MAX_LINES_PER_FILE));
-      for (const part of head) if (window.take(part)) return { lines: window.lines };
+      if (size > MAX_FILE_SIZE) {
+        return mention.range ? await readRange(head, chunks, mention.range) : "too big";
+      }
     }
-    if (!window) return { content: new TextDecoder().decode(Buffer.concat(head)) };
-    const lines = window.end();
-    return lines === null ? "nothing" : { lines };
+    return { content: new TextDecoder().decode(Buffer.concat(head)) };
   } catch {
     return "nothing";
   }
+}
+
+/** The lines a range names in a file over 1 MB: from the bytes read so far, then the rest. */
+async function readRange(
+  head: readonly Uint8Array[],
+  rest: AsyncGenerator<Uint8Array>,
+  range: AtMentionLineRange
+): Promise<MentionRead> {
+  // One line past the 500 kept, so a longer range reads as truncated.
+  const window = lineWindow(
+    range.startLine,
+    Math.min(range.endLine, range.startLine + MAX_LINES_PER_FILE)
+  );
+  for (const chunk of head) if (window.take(chunk)) return { lines: window.lines };
+  for await (const chunk of rest) if (window.take(chunk)) return { lines: window.lines };
+  const lines = window.end();
+  return lines === null ? "nothing" : { lines };
 }
 
 /**
