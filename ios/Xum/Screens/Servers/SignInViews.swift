@@ -161,7 +161,7 @@ struct SignInChoiceView: View {
         if let id = t.serverID {
             await model.servers.refresh(id)
         } else {
-            checkedGitHub = await ServerProbe.offersGitHub(at: t.url, transport: APIClient.liveTransport)
+            checkedGitHub = await ServerProbe.offersGitHub(at: t.url, transport: APIClient.probeTransport)
         }
     }
 }
@@ -285,7 +285,7 @@ struct TokenForm: View {
         }
         verifying = true
         let credential = ServerCredential.token(secret)
-        check.start(credential, at: target.url, transport: APIClient.liveTransport) { answer in
+        check.start(credential, at: target.url, transport: APIClient.probeTransport) { answer in
             verifying = false
             switch answer {
             case .ok:

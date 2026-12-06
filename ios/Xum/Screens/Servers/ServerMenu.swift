@@ -20,13 +20,20 @@ struct ServerMenuButton: View {
             Section {
                 Button { model.openAddServer() } label: { Label("Add Server", systemImage: "plus") }
                 Button { model.openServers() } label: { Label("Manage Servers", systemImage: "server.rack") }
+                if model.inDemo {
+                    Button { model.exitDemo() } label: { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
+                }
             }
         } label: {
             HStack(spacing: 8) {
                 StatusMark(status: currentStatus)
-                Text(currentName)
-                    .textStyle(.rowTitle, size: 15)
-                    .lineLimit(1)
+                if model.inDemo {
+                    DemoChip()
+                } else {
+                    Text(currentName)
+                        .textStyle(.rowTitle, size: 15)
+                        .lineLimit(1)
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))
             }

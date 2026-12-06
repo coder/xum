@@ -19,6 +19,8 @@ extension AppModel {
     func statusLine(for id: String) -> String {
         let status = servers.shownStatus(id)
         guard case .connected(let ms, _, _) = status else { return status.label }
+        // The demo has no connection to time: its line is what runs, beside its name.
+        if servers.server(id)?.isDemo == true { return countsLine(for: id) ?? DemoServer.summary }
         return ([status.label, "\(ms) ms"] + [countsLine(for: id)].compactMap { $0 }).joined(separator: " · ")
     }
 
@@ -26,7 +28,9 @@ extension AppModel {
     func menuLine(for id: String) -> String {
         let status = servers.shownStatus(id)
         if status.isConnected, let counts = countsLine(for: id), counts != "nothing running" { return counts }
-        if status.isConnected, let counts = countsLine(for: id) { return "\(status.label) · \(counts)" }
+        if status.isConnected, let counts = countsLine(for: id) {
+            return servers.server(id)?.isDemo == true ? counts : "\(status.label) · \(counts)"
+        }
         return status.label
     }
 }
@@ -97,9 +101,14 @@ struct ServerActions: ViewModifier {
     /// Buttons for swipe actions and context menus, in one order.
     @ViewBuilder
     static func buttons(_ server: ServerRecord, rename: @escaping () -> Void, forget: @escaping () -> Void) -> some View {
-        Button(role: .destructive, action: forget) { Label("Forget", systemImage: "trash") }
-        Button(action: rename) { Label("Rename", systemImage: "pencil") }
-            .tint(XumColor.contentSecondary)
+        if server.isDemo {
+            // The demo keeps its name, and leaving it needs no confirmation: `forget` exits.
+            Button(action: forget) { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
+        } else {
+            Button(role: .destructive, action: forget) { Label("Forget", systemImage: "trash") }
+            Button(action: rename) { Label("Rename", systemImage: "pencil") }
+                .tint(XumColor.contentSecondary)
+        }
     }
 }
 
@@ -137,7 +146,7 @@ struct FoundNearbySection: View {
             guard let url = s.url else { return false }
             return model.servers.servers.match(url: url, bonjourName: s.name) == nil
         }
-        if !model.nearby.denied {
+        if !model.nearby.denied, !model.nearby.suspended {
             Section {
                 ForEach(shown) { service in
                     HStack(spacing: 12) {
