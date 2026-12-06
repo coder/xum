@@ -168,3 +168,6 @@ ds-bundle/
 
 # Written from bun.lock at pack time (scripts/generate-npm-shrinkwrap.ts)
 /npm-shrinkwrap.json
+
+# oracle-gaps scratch configs while `make test-oracles` runs
+.oracle-gaps-*/
