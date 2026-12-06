@@ -424,7 +424,9 @@ function serializesThinkingOff(providerOptions: ReturnType<typeof buildProviderO
     return bedrockThinkingDisabled(providerOptions.bedrock.additionalModelRequestFields?.thinking);
   }
   if ("openrouter" in providerOptions) {
-    return providerOptions.openrouter.reasoning?.effort === "none";
+    // Claude turns reasoning off with `enabled: false`; other models with effort "none".
+    const reasoning = providerOptions.openrouter.reasoning;
+    return reasoning?.enabled === false || reasoning?.effort === "none";
   }
   return false;
 }
