@@ -177,7 +177,11 @@ function wireLayout(body: JsonRecord): { blocks: WireBlock[]; markers: WireMarke
     });
   };
   for (const entry of recordsOf(body.tools)) {
-    visit(`tool:${typeof entry.name === "string" ? entry.name : JSON.stringify(entry.name)}`, entry, entry.defer_loading === true);
+    visit(
+      `tool:${typeof entry.name === "string" ? entry.name : JSON.stringify(entry.name)}`,
+      entry,
+      entry.defer_loading === true
+    );
   }
   const system =
     typeof body.system === "string" ? [{ type: "text", text: body.system }] : body.system;
@@ -1294,21 +1298,19 @@ const chatReach = (plan: ChatPlan): string[] => [
     : []),
 ];
 
-const CHAT_OWNS = [
-  "src/common/utils/ai/cacheStrategy.ts#applyCacheControl",
-  "src/common/utils/ai/cacheStrategy.ts#createCachedSystemMessage",
-  "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
-  "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
-  "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
-  "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
-  "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
-  "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
-  "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
-];
-
 oracleProperty({
   id: "cache-strategy-accepted-markers",
-  owns: CHAT_OWNS,
+  owns: [
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControl",
+    "src/common/utils/ai/cacheStrategy.ts#createCachedSystemMessage",
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
+    "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
+    "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
+    "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
+    "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
+  ],
   law: {
     statement:
       "For every Anthropic-wire body, at every step of every turn on any config: explicit markers plus a top-level marker number at most 4; with a top-level marker there are at most 3 explicit ones; no marker sits on a thinking, redacted-thinking or empty text block, or on a deferred tool; no 1h marker follows a 5m one; a top-level marker never follows an explicit last-block marker of another TTL. The wire never carries a top-level cache_control.",
@@ -1430,7 +1432,17 @@ oracleProperty({
 
 oracleProperty({
   id: "cache-strategy-growing-chat-reads-cache",
-  owns: CHAT_OWNS,
+  owns: [
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControl",
+    "src/common/utils/ai/cacheStrategy.ts#createCachedSystemMessage",
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
+    "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
+    "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
+    "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
+    "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
+  ],
   law: {
     statement:
       "For every consecutive pair of requests of a chat where the later request extends the earlier one by fewer than 20 lookback positions, the later request keeps the earlier request's blocks up to its last marker byte for byte (markers aside), and it has a marker at most 19 positions after that point. A prefix-swap step is exempt, and the law restarts at it.",
@@ -1547,7 +1559,17 @@ oracleProperty({
 
 oracleProperty({
   id: "cache-strategy-stable-placement",
-  owns: CHAT_OWNS,
+  owns: [
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControl",
+    "src/common/utils/ai/cacheStrategy.ts#createCachedSystemMessage",
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
+    "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
+    "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
+    "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
+    "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
+  ],
   law: {
     statement:
       "For every request with a non-empty stable system block, that block is marked and the volatile tail is not. With at least one non-deferred tool, exactly one tool is marked: the last non-deferred one. Both hold on the wire and in the request Xum hands to the SDK.",
@@ -1670,7 +1692,17 @@ oracleProperty({
 
 oracleProperty({
   id: "cache-strategy-one-ttl",
-  owns: CHAT_OWNS,
+  owns: [
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControl",
+    "src/common/utils/ai/cacheStrategy.ts#createCachedSystemMessage",
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
+    "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
+    "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
+    "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
+    "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
+    "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
+  ],
   law: {
     statement:
       "For every request, every marker, top-level included, carries the turn's TTL: the running agent's on a cache-capable model, else anthropic.cacheTtl, else the extra's cacheControl.ttl, else 5m. That holds on the wire and in the request Xum hands to the SDK, swapped prefixes included.",
