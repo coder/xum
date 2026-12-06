@@ -6,7 +6,7 @@ import {
   estimateToolResultTokensForModel,
 } from "./contextBudgetCounting";
 import { getRequestAnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
-import { type ContinuousPrefixSwap } from "./continuousCompactionJournal";
+import { requestSystemPrefix, type ContinuousPrefixSwap } from "./continuousCompactionJournal";
 import type { Scope } from "effect";
 import { type streamText, type stepCountIs } from "ai";
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
@@ -1004,7 +1004,7 @@ export class StreamManager {
     const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
     return {
       requestProviderOptions: info.request.providerOptions,
-      systemPrefix: info.request.messages.filter((message) => message.role === "system"),
+      systemPrefix: requestSystemPrefix(info.request.messages),
       cacheEnabled: info.request.cacheEnabled ?? false,
       preparation: {
         effectiveAgentId: info.initialMetadata?.agentId ?? "exec",

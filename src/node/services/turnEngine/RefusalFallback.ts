@@ -21,6 +21,7 @@ import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { rebaseAutoThinkingEscalation } from "@/node/services/autoThinkingEscalation";
 import { ContextBudgetExceededError } from "@/node/services/contextBudgetError";
 import {
+  requestSystemPrefix,
   stripMessageCacheControl,
   type ContinuousPrefixSwap,
 } from "@/node/services/continuousCompactionJournal";
@@ -163,7 +164,7 @@ export function buildFallbackPrefix(
     consumedSwap.prefix.filter((message) => message.role !== "system")
   );
   return [
-    ...nextRequest.messages.filter((message) => message.role === "system"),
+    ...requestSystemPrefix(nextRequest.messages),
     ...(nextRequest.cacheEnabled
       ? applyCacheControl(
           conversation,

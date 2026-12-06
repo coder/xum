@@ -61,6 +61,11 @@ export function stripMessageCacheControl(messages: ModelMessage[]): ModelMessage
   })) as ModelMessage[];
 }
 
+/** The request's system rows: a swapped prefix keeps them in front of its conversation prefix. */
+export function requestSystemPrefix(messages: ModelMessage[]): ModelMessage[] {
+  return messages.filter((message) => message.role === "system");
+}
+
 export async function rebuildContinuousPrefix(
   journal: ContinuousCompactionJournal,
   workspaceId: string

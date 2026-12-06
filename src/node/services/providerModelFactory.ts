@@ -1071,12 +1071,94 @@ function finalizeAnthropicCacheMarkers(
 }
 
 /** The running agent's TTL wins over the configured one, read per request (see CreateModelOptions). */
-function wireAnthropicCacheTtl(
+export function wireAnthropicCacheTtl(
   configured: AnthropicCacheTtl | undefined,
   opts: CreateModelOptions | undefined
 ): AnthropicCacheTtlSource {
   const getOverride = opts?.getAnthropicCacheTtlOverride;
   return getOverride ? () => getOverride() ?? configured : configured;
+}
+
+/**
+ * The Anthropic request body with Xum's cache markers, or undefined when the wrapper must forward
+ * the request unchanged (not a POST with a JSON body).
+ *
+ * Injects cache_control on:
+ * 1. Last non-deferred tool (caches all tool definitions)
+ * 2. Last message's last content part (caches entire conversation)
+ *
+ * When injectCacheControl is false (beta features disabled), existing markers
+ * are STRIPPED instead (see stripAnthropicCacheControlMarkers).
+ */
+function markAnthropicCacheBody(
+  init: RequestInit,
+  injectCacheControl: boolean,
+  cacheTtl: AnthropicCacheTtlSource
+): Record<string, unknown> | undefined {
+  // Only modify POST requests with JSON body
+  if (init.method?.toUpperCase() !== "POST" || typeof init.body !== "string") {
+    return undefined;
+  }
+  try {
+    const json = JSON.parse(init.body) as Record<string, unknown>;
+    injectAnthropicCacheMarkers(json, injectCacheControl);
+    finalizeAnthropicCacheMarkers(json, injectCacheControl, cacheTtl);
+    return json;
+  } catch {
+    // A body that is not a JSON object cannot be marked; forward it unchanged.
+    return undefined;
+  }
+}
+
+/** Adds the wrapper's own markers (the last tool and the newest block) when injection is on. */
+function injectAnthropicCacheMarkers(json: Record<string, unknown>, injectCacheControl: boolean) {
+  // Inject cache_control on the last non-deferred tool if tools array exists.
+  // If the SDK already populated cache_control, preserve it (the final pass
+  // sets a configured TTL on every marker). Anthropic rejects
+  // cache_control on a defer_loading tool (#5262), so none may keep one.
+  if (injectCacheControl && Array.isArray(json.tools) && json.tools.length > 0) {
+    const tools = json.tools.filter(isRecord);
+    for (const tool of tools) {
+      if (isWireDeferLoadingTool(tool)) delete tool.cache_control;
+    }
+    const lastTool = tools.findLast((tool) => !isWireDeferLoadingTool(tool));
+    if (lastTool) {
+      lastTool.cache_control = mergeAnthropicCacheControl(lastTool.cache_control);
+    }
+  }
+
+  // Inject cache_control on last message's last content part
+  // This caches the entire conversation
+  // Handle both formats:
+  // - Direct Anthropic provider: json.messages (Anthropic API format)
+  // - AI SDK prompt form: json.prompt
+  const messages =
+    injectCacheControl && Array.isArray(json.messages)
+      ? json.messages
+      : injectCacheControl && Array.isArray(json.prompt)
+        ? json.prompt
+        : null;
+
+  if (messages && messages.length >= 1) {
+    const lastMsg = messages[messages.length - 1] as Record<string, unknown>;
+
+    // For the prompt form: add providerOptions.anthropic.cacheControl at message level
+    // (that schema is validated strictly and has no raw cache_control on messages)
+    if (Array.isArray(json.prompt)) {
+      const providerOpts = (lastMsg.providerOptions ?? {}) as Record<string, unknown>;
+      const anthropicOpts = (providerOpts.anthropic ?? {}) as Record<string, unknown>;
+      anthropicOpts.cacheControl = mergeAnthropicCacheControl(anthropicOpts.cacheControl);
+      providerOpts.anthropic = anthropicOpts;
+      lastMsg.providerOptions = providerOpts;
+    }
+
+    // For direct Anthropic: add cache_control to last content part
+    const content = lastMsg.content;
+    if (Array.isArray(content) && content.length > 0) {
+      const lastPart = content[content.length - 1] as Record<string, unknown>;
+      lastPart.cache_control = mergeAnthropicCacheControl(lastPart.cache_control);
+    }
+  }
 }
 
 /**
@@ -1149,14 +1231,8 @@ async function fetchRecordingPromptCacheWire(
  * Wrap fetch to normalize Anthropic cache_control directly on the final request body.
  *
  * This keeps routed Anthropic payloads aligned with Xum's manual cache markers
- * and lets a higher-level cacheTtl override win at the last wire-shaping step.
- *
- * Injects cache_control on:
- * 1. Last non-deferred tool (caches all tool definitions)
- * 2. Last message's last content part (caches entire conversation)
- *
- * When injectCacheControl is false (beta features disabled), existing markers
- * are STRIPPED instead (see stripAnthropicCacheControlMarkers).
+ * and lets a higher-level cacheTtl override win at the last wire-shaping step
+ * (see markAnthropicCacheBody).
  */
 export function wrapFetchWithAnthropicCacheControl(
   baseFetch: typeof fetch,
@@ -1183,75 +1259,17 @@ export function wrapFetchWithAnthropicCacheControl(
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1]
   ): Promise<Response> => {
-    // Only modify POST requests with JSON body
-    if (init?.method?.toUpperCase() !== "POST" || typeof init?.body !== "string") {
+    if (init === undefined) {
       return baseFetch(input, init);
     }
-
-    let json: Record<string, unknown>;
-    let newBody: string;
-    try {
-      json = JSON.parse(init.body) as Record<string, unknown>;
-
-      // Inject cache_control on the last non-deferred tool if tools array exists.
-      // If the SDK already populated cache_control, preserve it (the final pass
-      // sets a configured TTL on every marker). Anthropic rejects
-      // cache_control on a defer_loading tool (#5262), so none may keep one.
-      if (injectCacheControl && Array.isArray(json.tools) && json.tools.length > 0) {
-        const tools = json.tools.filter(isRecord);
-        for (const tool of tools) {
-          if (isWireDeferLoadingTool(tool)) delete tool.cache_control;
-        }
-        const lastTool = tools.findLast((tool) => !isWireDeferLoadingTool(tool));
-        if (lastTool) {
-          lastTool.cache_control = mergeAnthropicCacheControl(lastTool.cache_control);
-        }
-      }
-
-      // Inject cache_control on last message's last content part
-      // This caches the entire conversation
-      // Handle both formats:
-      // - Direct Anthropic provider: json.messages (Anthropic API format)
-      // - AI SDK prompt form: json.prompt
-      const messages =
-        injectCacheControl && Array.isArray(json.messages)
-          ? json.messages
-          : injectCacheControl && Array.isArray(json.prompt)
-            ? json.prompt
-            : null;
-
-      if (messages && messages.length >= 1) {
-        const lastMsg = messages[messages.length - 1] as Record<string, unknown>;
-
-        // For the prompt form: add providerOptions.anthropic.cacheControl at message level
-        // (that schema is validated strictly and has no raw cache_control on messages)
-        if (Array.isArray(json.prompt)) {
-          const providerOpts = (lastMsg.providerOptions ?? {}) as Record<string, unknown>;
-          const anthropicOpts = (providerOpts.anthropic ?? {}) as Record<string, unknown>;
-          anthropicOpts.cacheControl = mergeAnthropicCacheControl(anthropicOpts.cacheControl);
-          providerOpts.anthropic = anthropicOpts;
-          lastMsg.providerOptions = providerOpts;
-        }
-
-        // For direct Anthropic: add cache_control to last content part
-        const content = lastMsg.content;
-        if (Array.isArray(content) && content.length > 0) {
-          const lastPart = content[content.length - 1] as Record<string, unknown>;
-          lastPart.cache_control = mergeAnthropicCacheControl(lastPart.cache_control);
-        }
-      }
-
-      finalizeAnthropicCacheMarkers(json, injectCacheControl, cacheTtl);
-
-      // Update body with modified JSON
-      newBody = JSON.stringify(json);
-    } catch {
-      // If JSON parsing fails we can't touch the body; forward unchanged.
+    const json = markAnthropicCacheBody(init, injectCacheControl, cacheTtl);
+    if (json === undefined) {
       return baseFetch(input, init);
     }
+    const newBody = JSON.stringify(json);
     const outHeaders = new Headers(init.headers);
     outHeaders.delete("content-length"); // Body size changed
-    // Outside the try above: a rejected dispatch must not be re-sent unchanged.
+    // After the body is built: a rejected dispatch must not be re-sent unchanged.
     const response = await fetchRecordingPromptCacheWire(
       baseFetch,
       input,
