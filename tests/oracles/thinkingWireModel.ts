@@ -391,11 +391,12 @@ export type Prior = readonly (Level | null)[];
 /**
  * The earlier turns a history sends after. Only Claude Sonnet 5.5's request depends on them
  * (A5c: between_tools only while the effort stayed pinned), so its cells take each kind of
- * earlier turn and the others take none.
+ * earlier turn and the others take none. Its dated snapshot reads the same rule, so the
+ * snapshot's cells take none either: they show that the snapshot is read as Sonnet 5.5.
  */
 const SONNET_PRIORS: readonly Prior[] = [[], ["off"], ["low"], [null], ["high"], ["low", "medium"]];
 export function priorsFor(id: string): readonly Prior[] {
-  return familyOf(id) === "claude-sonnet-5-5" ? SONNET_PRIORS : [[]];
+  return id === "anthropic:claude-sonnet-5-5" ? SONNET_PRIORS : [[]];
 }
 
 /** One place a history can send from: a route, a canonical model id and the raw string. */

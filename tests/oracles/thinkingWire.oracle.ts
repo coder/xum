@@ -48,9 +48,10 @@
  * string a user picks there, after each kind of earlier turn the request depends on. The universe
  * is small enough to enumerate, so no law samples it. Mapped histories put a custom name on the
  * built-in provider, Chat Completions, a Coder instance and a custom provider. The driver sends
- * every level through the factory and `buildProviderOptions` into the real SDK against a fake
- * fetch, and records the body. The listed levels it reads are the policy's ladder, which this
- * oracle does not judge.
+ * each level through the factory and `buildProviderOptions` into the real SDK against a fake
+ * fetch, once per process, and records the body; the no-throw law sends one level of each
+ * history a second time. The listed levels it reads are the policy's ladder, which this oracle
+ * does not judge.
  *
  * Limits: no page documents Copilot's or a custom provider's thinking fields, so those routes (and
  * a Coder OpenAI-compatible instance) are outside the first, third and fourth laws, as are the
@@ -89,7 +90,7 @@ import {
   type Route,
   type RouteName,
 } from "./thinkingWireModel";
-import { ladderSends, send, withEnv, type Sent, type Setup } from "./thinkingWireDriver";
+import { ladderSends, sendAgain, type Sent, type Setup } from "./thinkingWireDriver";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DOCS =
@@ -103,15 +104,18 @@ const UNDOCUMENTED =
 
 /** One place to send from and the turns before it. A history is its index in WIRE_PLANS. */
 interface WirePlan {
+  index: number;
   cell: Cell;
   route: Route;
   prior: Prior;
 }
 const WIRE_PLANS: readonly WirePlan[] = CELLS.flatMap((cell) =>
   priorsFor(cell.id).map((prior) => ({ cell, route: ROUTES[cell.route], prior }))
-);
+).map((plan, index) => ({ index, ...plan }));
 const priorText = (prior: Prior) =>
-  prior.length === 0 ? "" : ` after ${prior.map((level) => level ?? "an unrecorded turn").join(", ")}`;
+  prior.length === 0
+    ? ""
+    : ` after ${prior.map((level) => level ?? "an unrecorded turn").join(", ")}`;
 const wireLabel = (plan: WirePlan) => `${plan.route.name} ${plan.cell.raw}${priorText(plan.prior)}`;
 const WIRE_LABELS = WIRE_PLANS.map(wireLabel);
 if (new Set(WIRE_LABELS).size !== WIRE_LABELS.length) throw new Error("duplicate wire history");
@@ -138,9 +142,9 @@ async function driveWire(
   plan: WirePlan,
   observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
-  const { ladder, sends } = await ladderSends(setupOf(plan.route), plan.cell.raw, plan.prior);
+  const { ladder, sendAt } = await ladderSends(setupOf(plan.route), plan.cell.raw, plan.prior);
   observe("ladder", ladder);
-  for (const level of ladder) observe(`send ${level}`, sends[level]);
+  for (const level of ladder) observe(`send ${level}`, await sendAt(level));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -313,8 +317,7 @@ function plantedGemini(sent: Sent, level: string): Sent {
 
 /** A mapped history is the mapping's index in MAPPINGS. */
 const MAPPED_HISTORIES = MAPPINGS.map((_, index) => index);
-const labelMapped = (index: number): string =>
-  `${MAPPINGS[index].kind} ${MAPPINGS[index].alias}`;
+const labelMapped = (index: number): string => `${MAPPINGS[index].kind} ${MAPPINGS[index].alias}`;
 /** The label of the history that maps a custom name of `kind` to `id`, for a calibration. */
 const mappedLabel = (kind: Mapping["kind"], id: string): string => {
   const mapping = MAPPINGS.find((entry) => entry.kind === kind && entry.id === id);
@@ -387,8 +390,8 @@ oracleProperty({
     const levels = alias.ladder.filter((level) => target.ladder.includes(level));
     observe("ladder", levels);
     for (const level of levels) {
-      observe(`send ${level}`, alias.sends[level]);
-      observe(`target ${level}`, target.sends[level]);
+      observe(`send ${level}`, await alias.sendAt(level));
+      observe(`target ${level}`, await target.sendAt(level));
     }
   },
   check: (_mapping, observations) => {
@@ -748,6 +751,12 @@ oracleProperty({
 // no throw, same request
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * The level a history sends a second time. One per history keeps the oracle fast; the level
+ * rotates with the history's index, so each route's ids are sent again at every level.
+ */
+const againLevel = (plan: WirePlan): Level => LEVELS[plan.index % LEVELS.length];
+
 const SAME_STATES: StateTable = {
   "a Coder instance": (plan) => plan.route.name === "coder",
   "Bedrock Converse": (plan) => plan.route.name === "bedrock",
@@ -787,7 +796,7 @@ oracleProperty({
       "For every model id, route and level, listed or not, building and sending the request never throws, and sending the same inputs again gives the same thinking fields.",
     authority: `${DECISION}: L6 adopted as written.`,
     limits:
-      "A route that refuses to build a model (a missing key, an unknown Coder model) is not a throw. Two sends in one process, each in a fresh providers setup, are compared, not two processes.",
+      "A route that refuses to build a model (a missing key, an unknown Coder model) is not a throw. Each history sends one level twice, the level rotating across histories, and the two sends share one providers setup and process.",
   },
   histories: {
     enumerated: WIRE_HISTORIES,
@@ -796,35 +805,33 @@ oracleProperty({
   label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(SAME_STATES),
-  // Each level's second send is owed the first one's fields.
-  model: () => undefined,
+  // The level the driver sends twice; its second send is owed the first one's fields.
+  model: againLevel,
   driver: async (plan, observe) => {
     const setup = setupOf(plan.route);
-    const first = await ladderSends(setup, plan.cell.raw, plan.prior);
-    await withEnv(setup, async (env) => {
-      for (const level of LEVELS) {
-        observe(`send ${level}`, first.sends[level]);
-        observe(`again ${level}`, await send(env, plan.cell.raw, level, setup.mux, plan.prior));
-      }
-    });
+    const { sendAt } = await ladderSends(setup, plan.cell.raw, plan.prior);
+    for (const level of LEVELS) observe(`send ${level}`, await sendAt(level));
+    const again = againLevel(plan);
+    observe(`again ${again}`, await sendAgain(setup, plan.cell.raw, again, plan.prior));
   },
-  check: (_plan, observations) => {
+  check: (_plan, observations, again) => {
     for (const level of LEVELS) {
-      const first = readSend(observations, `send ${level}`, level);
-      if ("verdict" in first) return first.verdict;
-      const second = readSend(observations, `again ${level}`, level);
-      if ("verdict" in second) return second.verdict;
-      const firstFields = first.request ? fieldsText(first.request) : "(refused)";
-      const secondFields = second.request ? fieldsText(second.request) : "(refused)";
-      if (firstFields !== secondFields) {
-        return violation(
-          `again ${level}`,
+      const read = readSend(observations, `send ${level}`, level);
+      if ("verdict" in read) return read.verdict;
+    }
+    const first = readSend(observations, `send ${again}`, again);
+    const second = readSend(observations, `again ${again}`, again);
+    if ("verdict" in first) return first.verdict;
+    if ("verdict" in second) return second.verdict;
+    const firstFields = first.request ? fieldsText(first.request) : "(refused)";
+    const secondFields = second.request ? fieldsText(second.request) : "(refused)";
+    return firstFields === secondFields
+      ? pass
+      : violation(
+          `again ${again}`,
           `sent ${firstFields}, then ${secondFields}`,
           "no throw, same request"
         );
-      }
-    }
-    return pass;
   },
   calibrations: [
     {

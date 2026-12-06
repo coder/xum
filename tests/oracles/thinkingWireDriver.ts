@@ -23,7 +23,7 @@ import { getModelStats, getModelStatsResolved } from "@/common/utils/tokens/mode
 import type { MuxMessage } from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
 import { Ok } from "@/common/types/result";
-import { CODER_URL, LEVELS, record, type Fields, type Level, type Prior } from "./thinkingWireModel";
+import { CODER_URL, record, type Fields, type Level, type Prior } from "./thinkingWireModel";
 
 // A base URL from the host moves a route, and a host key must never reach a recorded request.
 for (const name of [
@@ -118,29 +118,49 @@ export interface Env {
   factory: ProviderModelFactory;
   providers: () => ReturnType<ProviderService["getConfig"]>;
 }
-export async function withEnv<T>(setup: Setup, run: (env: Env) => Promise<T>): Promise<T> {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "thinking-wire-"));
+
+/**
+ * One Env per setup and process: writing a Xum root costs more than the six sends that use it,
+ * and the histories of one route share their setup. Nothing writes the providers file after
+ * setup, so the service's file watcher is released at once; the roots go when the process ends.
+ */
+const envs = new Map<string, Promise<Env>>();
+// Every send reads providers.jsonc from the root; on a network or VM-shared /tmp that read costs
+// more than the send, so the roots live in memory where Linux offers it.
+const TMP_BASE = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+const roots: string[] = [];
+process.once("exit", () => {
+  for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
+});
+async function createEnv(setup: Setup): Promise<Env> {
+  const root = fs.mkdtempSync(path.join(TMP_BASE, "thinking-wire-"));
+  roots.push(root);
   const config = new Config(root);
   const store = new ProvidersConfigStore(config.rootDir);
   store.saveProvidersConfig(setup.providers as ProvidersConfig);
   await config.editConfig((current) => ({ ...current, routePriority: [...setup.routePriority] }));
   const providerService = new ProviderService(config, store);
-  try {
-    const factory = new ProviderModelFactory(
-      config,
-      providerService,
-      { coderOauthService },
-      undefined,
-      store
-    );
-    return await run({
-      factory,
-      providers: () => providerService.getConfig(store.loadProvidersConfig() ?? {}),
-    });
-  } finally {
-    providerService.dispose();
-    fs.rmSync(root, { recursive: true, force: true });
+  providerService.dispose();
+  const factory = new ProviderModelFactory(
+    config,
+    providerService,
+    { coderOauthService },
+    undefined,
+    store
+  );
+  return {
+    factory,
+    providers: () => providerService.getConfig(store.loadProvidersConfig() ?? {}),
+  };
+}
+export async function withEnv<T>(setup: Setup, run: (env: Env) => Promise<T>): Promise<T> {
+  const key = JSON.stringify([setup.providers, setup.routePriority]);
+  let env = envs.get(key);
+  if (env === undefined) {
+    env = createEnv(setup);
+    envs.set(key, env);
   }
+  return run(await env);
 }
 
 /** The levels the picker lists for a model with the floor lowered to "off". */
@@ -258,30 +278,49 @@ export async function send(
   }
 }
 
-/** The levels the picker lists for one model and every level's request. */
+/** The levels the picker lists for one model, and each level's request, sent on first read. */
 export interface Ladder {
   ladder: Level[];
-  sends: Record<Level, Sent>;
+  sendAt: (level: Level) => Promise<Sent>;
 }
 
 /**
- * Every level's request of `raw` in one setup after `prior`, sent once per process and read by
- * every law that judges it. A user picks only the listed levels, but a headless caller can send
- * one the picker does not list (branchSummary sends "off" without asking the policy), so the
- * no-throw law reads every level. Sending is deterministic, and the no-throw law sends each level
- * again itself to show it.
+ * Each level's request of `raw` in one setup after `prior`, sent once per process on its first
+ * read and read by every law that judges it. A user picks only the listed levels, but a headless
+ * caller can send one the picker does not list (branchSummary sends "off" without asking the
+ * policy), so the no-throw law reads every level. Sending is deterministic, and the no-throw law
+ * sends a level again itself to show it.
  */
 const ladders = new Map<string, Promise<Ladder>>();
+// The fake fetch records into one slot, so sends run one at a time.
+let lastSend: Promise<unknown> = Promise.resolve();
+function serialSend(env: Env, raw: string, level: Level, mux: Fields | undefined, prior: Prior) {
+  const sent = lastSend.then(() => send(env, raw, level, mux, prior));
+  lastSend = sent;
+  return sent;
+}
 export function ladderSends(setup: Setup, raw: string, prior: Prior): Promise<Ladder> {
   const key = JSON.stringify([setup, raw, prior]);
   let ladder = ladders.get(key);
   if (ladder === undefined) {
-    ladder = withEnv(setup, async (env) => {
-      const sends: Partial<Record<Level, Sent>> = {};
-      for (const level of LEVELS) sends[level] = await send(env, raw, level, setup.mux, prior);
-      return { ladder: ladderOf(env, raw), sends: sends as Record<Level, Sent> };
+    ladder = withEnv(setup, (env) => {
+      const sends = new Map<Level, Promise<Sent>>();
+      const sendAt = (level: Level): Promise<Sent> => {
+        let sent = sends.get(level);
+        if (sent === undefined) {
+          sent = serialSend(env, raw, level, setup.mux, prior);
+          sends.set(level, sent);
+        }
+        return sent;
+      };
+      return Promise.resolve({ ladder: ladderOf(env, raw), sendAt });
     });
     ladders.set(key, ladder);
   }
   return ladder;
+}
+
+/** Send `raw` at `level` after `prior` once more in its setup, past the per-process memo. */
+export function sendAgain(setup: Setup, raw: string, level: Level, prior: Prior): Promise<Sent> {
+  return withEnv(setup, (env) => serialSend(env, raw, level, setup.mux, prior));
 }
