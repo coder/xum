@@ -11,6 +11,7 @@ import type { GoogleGenerativeAIProviderOptions } from "@ai-sdk/google";
 import type { OpenAIResponsesProviderOptions } from "@ai-sdk/openai";
 import type { OpenAICompatibleLanguageModelChatOptions } from "@ai-sdk/openai-compatible";
 import type { JSONObject, JSONValue } from "@ai-sdk/provider";
+import type { DeepSeekLanguageModelChatOptions } from "@ai-sdk/deepseek";
 import type { ZaiLanguageModelChatOptions } from "@ai-sdk/zai";
 import type {
   XaiProviderOptions,
@@ -41,10 +42,11 @@ import {
   grokSupportsNativeXhigh,
   isGrokFrontierModel,
   isGlm53Model,
+  isDeepSeekV4Model,
   isKimiK3Model,
   openaiSupportsProMode,
   OPENROUTER_REASONING_EFFORT,
-  anthropicThinksUnlessDisabled,
+  stripModelProviderPrefixes,
 } from "@/common/types/thinking";
 import {
   isGeminiFlashMinimalRejectingModelName,
@@ -194,7 +196,7 @@ function geminiThinkingConfig(
   if (isGeminiFlashThinkingLevelModelName(capBareModelName) && effectiveThinking === "off") {
     // Gemini Flash chat models default to medium and do not support true thinking-off;
     // send minimal explicitly so Xum's "off" setting means lowest-effort behavior.
-    // Gemini 3.8 Flash rejects "minimal" with a 400 (policy already excludes "off");
+    // Gemini 3.7 and 3.8 Flash reject "minimal" with a 400 (policy already excludes "off");
     // clamp to "low" here too so a caller bypassing policy cannot trigger the error.
     return isGeminiFlashMinimalRejectingModelName(capBareModelName)
       ? { includeThoughts: true, thinkingLevel: "low" }
@@ -227,9 +229,7 @@ interface OpenRouterReasoningOptions {
   reasoning?: {
     enabled?: boolean;
     exclude?: boolean;
-    // "max" is not in OpenRouter's generic low/medium/high set; it is the only
-    // effort Kimi K3 accepts (model metadata supported_efforts: ["max"]).
-    effort?: "none" | "low" | "medium" | "high" | "max";
+    effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
   };
 }
 
@@ -264,12 +264,22 @@ type ProviderOptions =
   | { openrouter: OpenRouterReasoningOptions }
   | { moonshotai: MoonshotAIProviderOptions }
   | { zai: ZaiLanguageModelChatOptions }
+  | { deepseek: DeepSeekLanguageModelChatOptions }
   | { xai: XaiBuiltProviderOptions }
   | { "github-copilot": OpenAICompatibleGatewayProviderOptions }
   | { bedrock: BedrockProviderOptions }
   | { openaiCompatible: OpenAICompatibleLanguageModelChatOptions }
   | { [CODER_GOOGLE_PROVIDER_OPTIONS_NAMESPACE]: JSONObject }
   | Record<string, never>; // Empty object for unsupported providers
+
+/**
+ * DeepSeek V4's thinking fields for a level: off disables thinking, and the levels
+ * take DeepSeek's three efforts (its docs run medium as high).
+ */
+function deepseekV4Thinking(thinking: ThinkingLevel): DeepSeekLanguageModelChatOptions {
+  if (thinking === "off") return { thinking: { type: "disabled" } };
+  return { reasoningEffort: thinking === "low" ? "low" : thinking === "max" ? "max" : "high" };
+}
 
 /** GLM 5.3's reasoning effort for a level, on Z.ai and on OpenAI-compatible hosts alike. */
 function glm53ReasoningEffort(thinking: ThinkingLevel): "low" | "high" | "max" {
@@ -293,6 +303,10 @@ const DIRECT_REASONING_BUILDERS: Record<
       reasoningSummary: "auto",
     },
   }),
+  // DeepSeek V4 thinks at its default effort unless told otherwise, so "off" and
+  // every level must be sent (https://api-docs.deepseek.com/guides/thinking_mode).
+  deepseek: (model, thinking): ProviderOptions =>
+    isDeepSeekV4Model(model) ? { deepseek: deepseekV4Thinking(thinking) } : {},
   moonshotai: (model): ProviderOptions => {
     // Kimi K3 always reasons and supports only max; do not rely on the API default.
     return isKimiK3Model(model) ? { moonshotai: { reasoningEffort: "max" } } : {};
@@ -370,7 +384,7 @@ function resolveAnthropicThinkingShape(
       ? adaptiveModelOffThinking(capabilityModel)
       : ({
           type: "adaptive",
-          summarized: anthropicSupportsNativeXhigh(capabilityModel),
+          summarized: anthropicAdaptiveGeneration(capabilityModel),
         } as const);
   return {
     usesAdaptiveThinking: true,
@@ -383,7 +397,19 @@ function anthropicUsesAdaptiveThinking(capabilityModel: string, capModelName: st
   return (
     capModelName.includes("opus-4-6") ||
     capModelName.includes("sonnet-4-6") ||
-    anthropicSupportsNativeXhigh(capabilityModel)
+    anthropicAdaptiveGeneration(capabilityModel)
+  );
+}
+
+/**
+ * The Claude models that think adaptively and return their thinking only with
+ * `display: "summarized"`: the native-xhigh models, and Claude Mythos Preview,
+ * which always thinks but stops at effort max.
+ */
+function anthropicAdaptiveGeneration(capabilityModel: string): boolean {
+  return (
+    anthropicSupportsNativeXhigh(capabilityModel) ||
+    anthropicRejectsDisabledThinking(capabilityModel)
   );
 }
 
@@ -775,14 +801,30 @@ function coderBedrockOpenAIWire(
 }
 
 /**
+ * Whether @ai-sdk/openai treats a bare model id as a reasoning model: the o-series,
+ * and GPT-5 and later apart from the undotted chat variants (`gpt-5-chat-latest`).
+ * The SDK drops the whole `reasoning` object for any other id, a mapped name's own
+ * id (`team-sol`) included.
+ */
+function openaiSdkReasoningModel(modelId: string): boolean {
+  const gpt = /^gpt-(\d+)(\.\d+)?(?:-(.+))?$/.exec(modelId);
+  return (
+    /^o\d+(?:-|$)/.test(modelId) ||
+    (gpt != null && Number(gpt[1]) >= 5 && (gpt[2] != null || !gpt[3]?.startsWith("chat")))
+  );
+}
+
+/**
  * The thinking fields of an OpenAI-wire request for one level.
  *
  * Model-aware: native-max models (the GPT-6 tiers and the GPT-5.6 family, see
  * openaiSupportsNativeMaxEffort) map ThinkingLevel "max" to the native "max"
  * effort; other OpenAI models keep the max -> "xhigh" downgrade. Use
  * capabilityModel so mapped aliases (mappedToModel) inherit their target's
- * native effort. GPT-6 Luna and GPT-5.6 "off" must be explicit "none" because
- * omission defaults to medium; the other GPT-6 tiers instead clamp "off" to "low".
+ * native effort, and force the SDK's reasoning classification from it so the
+ * alias's request reasons as its target's does. GPT-6 Luna and GPT-5.6 "off"
+ * must be explicit "none" because omission defaults to medium; the other GPT-6
+ * tiers instead clamp "off" to "low".
  */
 function openaiReasoningOptions(
   capabilityModel: string,
@@ -800,8 +842,10 @@ function openaiReasoningOptions(
     !isResponses && isGpt6LunaModel(capabilityModel)
       ? "none"
       : getOpenAIReasoningEffort(thinking, capabilityModel);
+  const forceReasoning =
+    bedrockOpenAIWire || openaiSdkReasoningModel(stripModelProviderPrefixes(capabilityModel));
   return {
-    ...(bedrockOpenAIWire && { forceReasoning: true }),
+    ...(forceReasoning && { forceReasoning: true }),
     ...(reasoningEffort && {
       reasoningEffort,
       ...(isResponses && {
@@ -831,10 +875,22 @@ function openRouterReasoning(
     // Don't exclude reasoning content - we want to display it in the UI
     return { enabled: true, effort, exclude: false };
   }
-  // Haiku 5.5 reasons adaptively when `reasoning` is omitted, so "off" must
-  // disable it explicitly, as on the direct and Bedrock routes. OpenRouter
-  // documents effort "none" as disabling reasoning entirely.
-  return thinking === "off" && anthropicThinksUnlessDisabled(capabilityModel)
+  return openRouterOffReasoning(capabilityModel);
+}
+
+/**
+ * OpenRouter's "off" for one model, or undefined to omit `reasoning`. Claude turns
+ * reasoning off with `enabled: false` (it rejects effort "none"); a model whose own
+ * API takes effort "none" gets it, which OpenRouter documents as disabling reasoning
+ * entirely. Omitting `reasoning` would leave a model that thinks by default thinking.
+ */
+function openRouterOffReasoning(capabilityModel: string): OpenRouterReasoningOptions["reasoning"] {
+  if (stripModelProviderPrefixes(capabilityModel).startsWith("claude-")) {
+    // Models that cannot turn thinking off keep their default (the policy offers no "off").
+    return anthropicRejectsDisabledThinking(capabilityModel) ? undefined : { enabled: false };
+  }
+  return getOpenAIReasoningEffort("off", capabilityModel) === "none" ||
+    isDeepSeekV4Model(capabilityModel)
     ? { effort: "none" }
     : undefined;
 }

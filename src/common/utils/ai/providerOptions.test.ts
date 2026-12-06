@@ -822,6 +822,51 @@ describe("buildProviderOptions - Anthropic", () => {
 });
 
 describe("buildProviderOptions - mappedToModel resolution", () => {
+  // The OpenAI SDK decides from the wire id whether a model reasons and drops the
+  // whole `reasoning` object for an id it does not know, such as a mapped name's.
+  test("a mapped GPT name's request reasons like its target's", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const captureFetch: typeof fetch = Object.assign(
+      (_input: RequestInfo | URL, init?: RequestInit) => {
+        bodies.push(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>
+        );
+        return Promise.resolve(new Response("{}", { status: 400 }));
+      },
+      { preconnect: fetch.preconnect.bind(fetch) }
+    );
+    const providersConfig: ProvidersConfigMap = {
+      openai: {
+        apiKeySet: true,
+        isEnabled: true,
+        isConfigured: true,
+        models: [{ id: "team-sol", mappedToModel: "openai:gpt-6.2-sol" }],
+      },
+    };
+    for (const wireId of ["team-sol", "gpt-6.2-sol"]) {
+      const options = buildProviderOptions(
+        `openai:${wireId}`,
+        "max",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        providersConfig,
+        "openai"
+      );
+      await generateText({
+        model: createOpenAI({ apiKey: "test", fetch: captureFetch }).responses(wireId),
+        prompt: "Return ok.",
+        providerOptions: options as Parameters<typeof generateText>[0]["providerOptions"],
+        maxRetries: 0,
+      }).catch(() => undefined);
+    }
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].reasoning).toEqual({ effort: "max", summary: "detailed" });
+    expect(bodies[0].reasoning).toEqual(bodies[1].reasoning);
+  });
+
   test("resolves custom alias to claude-sonnet-4-5 for thinking budget", () => {
     const providersConfig = createMockProvidersConfig({
       "anthropic:claude/sonnet": "anthropic:claude-sonnet-4-5-20250514",
@@ -1181,7 +1226,7 @@ describe("Coder gateway-scoped models (wire-canonical option building)", () => {
       );
     });
 
-    test("openai-typed instances keep the default classification and summary", () => {
+    test("openai-typed instances keep the default summary", () => {
       const options = buildProviderOptions(
         "coder:openai/gpt-6.1-sol",
         "high",
@@ -1193,7 +1238,6 @@ describe("Coder gateway-scoped models (wire-canonical option building)", () => {
         mantleConfig,
         "coder"
       ) as { openai?: Record<string, unknown> };
-      expect(options.openai).not.toHaveProperty("forceReasoning");
       expect(options.openai).toMatchObject({ reasoningSummary: "detailed" });
     });
   });
@@ -1328,7 +1372,7 @@ describe("Coder gateway-scoped models (wire-canonical option building)", () => {
       expect(standardMax).not.toHaveProperty("reasoningMode");
     });
 
-    test("does not force the classification for the real OpenAI upstream on an openai-typed instance", () => {
+    test("keeps the real OpenAI upstream's summary on an openai-typed instance", () => {
       const options = buildProviderOptions(
         "coder:openai/gpt-6-astra",
         "max",
@@ -1342,7 +1386,6 @@ describe("Coder gateway-scoped models (wire-canonical option building)", () => {
         undefined,
         "pro"
       ) as { openai?: Record<string, unknown> };
-      expect(options.openai).not.toHaveProperty("forceReasoning");
       expect(options.openai).toMatchObject({
         reasoningEffort: "max",
         reasoningMode: "pro",
@@ -2227,12 +2270,13 @@ describe("buildProviderOptions - OpenAI", () => {
       expect(openai!.reasoningEffort).toBe("none");
     });
 
-    test("keeps omitting reasoning options for older OpenAI off", () => {
-      const result = buildProviderOptions("openai:gpt-5.5", "off");
-      const openai = getOpenAIOptions(result);
-
-      expect(openai).toBeDefined();
-      expect(openai!.reasoningEffort).toBeUndefined();
+    test("sends GPT-5.5's documented none for off, and omits it for older OpenAI off", () => {
+      expect(getOpenAIOptions(buildProviderOptions("openai:gpt-5.5", "off"))!.reasoningEffort).toBe(
+        "none"
+      );
+      const older = getOpenAIOptions(buildProviderOptions("openai:gpt-5.4", "off"));
+      expect(older).toBeDefined();
+      expect(older!.reasoningEffort).toBeUndefined();
     });
 
     test("omits the effort for GPT-6 Luna off on the Copilot gateway (none unpublished upstream)", () => {
@@ -3184,8 +3228,8 @@ describe("buildProviderOptions - Google", () => {
     });
   });
 
-  test("maps Gemini 3.7 Flash off to minimal thinking without thoughts", () => {
-    expect(buildProviderOptions("google:gemini-3.7-flash", "off")).toEqual({
+  test("maps Gemini 3.6 Flash off to minimal thinking without thoughts", () => {
+    expect(buildProviderOptions("google:gemini-3.6-flash", "off")).toEqual({
       google: {
         thinkingConfig: {
           thinkingLevel: "minimal",
@@ -3205,18 +3249,20 @@ describe("buildProviderOptions - Google", () => {
     });
   });
 
-  test("clamps Gemini 3.8 Flash off to low thinking because the API rejects minimal", () => {
-    // Policy already excludes "off" for 3.8 Flash; this guards callers that bypass it.
-    expect(buildProviderOptions("google:gemini-3.8-flash", "off")).toEqual({
-      google: {
-        thinkingConfig: {
-          includeThoughts: true,
-          thinkingLevel: "low",
+  test("clamps Gemini 3.7 and 3.8 Flash off to low thinking because the API rejects minimal", () => {
+    // Policy already excludes "off" for them; this guards callers that bypass it.
+    for (const model of ["google:gemini-3.7-flash", "google:gemini-3.8-flash"]) {
+      expect(buildProviderOptions(model, "off")).toEqual({
+        google: {
+          thinkingConfig: {
+            includeThoughts: true,
+            thinkingLevel: "low",
+          },
         },
-      },
-    });
+      });
+    }
     // Older Flash tiers keep the minimal mapping.
-    expect(buildProviderOptions("google:gemini-3.7-flash", "off")).toEqual({
+    expect(buildProviderOptions("google:gemini-3.6-flash", "off")).toEqual({
       google: { thinkingConfig: { thinkingLevel: "minimal" } },
     });
   });
@@ -3594,6 +3640,21 @@ describe.each(["openrouter", "github-copilot"] as const)(
   }
 );
 
+describe("buildProviderOptions - DeepSeek", () => {
+  test("turns DeepSeek V4 thinking off and sends its three efforts", () => {
+    const deepseek = (level: ThinkingLevel) =>
+      buildProviderOptions("deepseek:deepseek-v4-pro", level);
+    expect(deepseek("off")).toEqual({ deepseek: { thinking: { type: "disabled" } } });
+    expect(deepseek("low")).toEqual({ deepseek: { reasoningEffort: "low" } });
+    // DeepSeek runs medium as high.
+    expect(deepseek("medium")).toEqual({ deepseek: { reasoningEffort: "high" } });
+    expect(deepseek("high")).toEqual({ deepseek: { reasoningEffort: "high" } });
+    expect(deepseek("max")).toEqual({ deepseek: { reasoningEffort: "max" } });
+    // Older DeepSeek models keep the API defaults.
+    expect(buildProviderOptions("deepseek:deepseek-chat", "off")).toEqual({});
+  });
+});
+
 describe("buildProviderOptions - OpenRouter", () => {
   test("sends the explicit max effort for OpenRouter-routed Kimi K3", () => {
     // `enabled: true` alone falls back to OpenRouter's default (medium) effort,
@@ -3635,7 +3696,8 @@ describe("buildProviderOptions - OpenRouter", () => {
   });
 
   // Haiku 5.5 reasons adaptively when `reasoning` is omitted (a live OpenRouter call
-  // spent ~200 reasoning tokens on a short prompt), so "off" must disable it.
+  // spent ~200 reasoning tokens on a short prompt), so "off" must disable it, and
+  // OpenRouter's Claude docs reject effort "none": `enabled: false` turns it off.
   test.each([
     ["the canonical alias routed to OpenRouter", "anthropic:claude-haiku-5-5"],
     ["an explicit OpenRouter model", "openrouter:anthropic/claude-haiku-5.5"],
@@ -3687,10 +3749,65 @@ describe("buildProviderOptions - OpenRouter", () => {
     });
 
     expect(capturedBodies).toHaveLength(1);
-    expect(capturedBodies[0].reasoning).toEqual({ effort: "none" });
+    expect(capturedBodies[0].reasoning).toEqual({ enabled: false });
   });
 
-  test("leaves other levels and older Claude models on the OpenRouter defaults", () => {
+  test("turns reasoning off the way each model's docs do", () => {
+    const off = (model: string) =>
+      buildProviderOptions(
+        model,
+        "off",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "openrouter"
+      );
+    // Claude that accepts disabled thinking, on by default (Opus 5) or not (Haiku 4.5).
+    expect(off("openrouter:anthropic/claude-opus-5")).toEqual({
+      openrouter: { reasoning: { enabled: false } },
+    });
+    expect(off("anthropic:claude-haiku-4-5")).toEqual({
+      openrouter: { reasoning: { enabled: false } },
+    });
+    // Claude that cannot turn thinking off keeps its default (the policy offers no "off").
+    expect(off("anthropic:claude-opus-5-5")).toEqual({});
+    // Models whose own API takes effort none: GPT-6 Luna, GPT-5.6, GPT-5.5 and DeepSeek V4.
+    for (const model of [
+      "openai:gpt-6-luna",
+      "openrouter:openai/gpt-5.6-sol",
+      "openai:gpt-5.5",
+      "openrouter:deepseek/deepseek-v4-pro",
+    ]) {
+      expect(off(model)).toEqual({ openrouter: { reasoning: { effort: "none" } } });
+    }
+    // Anything else keeps omitting `reasoning`.
+    expect(off("openrouter:z-ai/glm-4.6")).toEqual({});
+  });
+
+  test("sends the documented xhigh and max efforts", () => {
+    for (const level of ["xhigh", "max"] as const) {
+      expect(
+        buildProviderOptions(
+          "openrouter:openai/gpt-6.2-sol",
+          level,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          "openrouter"
+        )
+      ).toEqual({
+        openrouter: { reasoning: { enabled: true, effort: level, exclude: false } },
+      });
+    }
+  });
+
+  test("leaves other levels on the OpenRouter defaults", () => {
     const openRouterOptions = (model: string, level: Parameters<typeof buildProviderOptions>[1]) =>
       buildProviderOptions(
         model,
@@ -3707,8 +3824,6 @@ describe("buildProviderOptions - OpenRouter", () => {
     expect(openRouterOptions("anthropic:claude-haiku-5-5", "low")).toEqual({
       openrouter: { reasoning: { enabled: true, effort: "low", exclude: false } },
     });
-    // Haiku 4.5 does not reason unless asked, so omitting `reasoning` already means "off".
-    expect(openRouterOptions("anthropic:claude-haiku-4-5", "off")).toEqual({});
   });
 });
 
