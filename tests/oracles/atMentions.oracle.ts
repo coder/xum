@@ -51,9 +51,9 @@
  * Limits: a mention's path holds no whitespace and no `#`, and a path ending in a stripped
  * character, a `'s` or a `:10` suffix keeps it. A bare `@` gives the composer an empty query,
  * which no law judges. A file that holds NUL or invalid UTF-8 is not generated. A link points to a
- * root entry, outside or nowhere, never to another link. The SSH runtime is a stand-in with
- * SSHRuntime's prototype that runs its commands with `sh` on this host, under remote paths the
- * host cannot resolve.
+ * root entry, outside or nowhere, never to another link, and `outside/back` links back to the
+ * root. The SSH runtime is a stand-in with SSHRuntime's prototype that runs its commands with
+ * `sh` on this host, under remote paths the host cannot resolve.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -72,7 +72,10 @@ import { extractAtMentions, findAtMentionAtCursor } from "@/common/utils/atMenti
 import { createRuntime } from "@/node/runtime/runtimeFactory";
 import type { ExecStream, Runtime } from "@/node/runtime/Runtime";
 import { SSHRuntime } from "@/node/runtime/SSHRuntime";
-import { materializeFileAtMentions } from "@/node/services/fileAtMentions";
+import {
+  materializeFileAtMentions,
+  type MaterializedFileMention,
+} from "@/node/services/fileAtMentions";
 
 // ---------------------------------------------------------------------------------------------
 // Authorities
@@ -136,9 +139,10 @@ const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
 
 // A path segment: its body, then a last character that no mention strips, so the typed path is
 // the token's path. A later segment may start with `@` (`src/@types`), which follows `/`, a name
-// character, so it starts no mention of its own.
+// character, so it starts no mention of its own. A lone `~` ends a backup file's name
+// (`notes.md~`) and stays; a right context of `~` after it would make a strikethrough run.
 const SEGMENT_CHARS = "abcdepqrstxyzAZ019._-éü文".split("");
-const SEGMENT_ENDS = "abcdepqrstzAZ09éü文-".split("");
+const SEGMENT_ENDS = "abcdepqrstzAZ09éü文-~".split("");
 interface SegmentSpec {
   body: string;
   end: string;
@@ -254,6 +258,7 @@ const OTHERS = [
   "first.last-@example.com",
   "a+b@x.io",
   "x_y@z.dev",
+  "kim_@example.com",
   "user@host:repo.git",
   "1@2",
   "`@property`",
@@ -342,8 +347,9 @@ interface MessagePlan {
   mentions: ExpectedMention[];
   /** The spans of bare `@` signs: the composer's answer in one is not judged (a limit). */
   bare: { at: number; end: number }[];
-  /** The part kinds and contexts, for reach. */
+  /** The part kinds and contexts, for reach, and the right context each mention part got. */
   parts: MessagePart[];
+  rights: string[];
   completion: { mention: ExpectedMention; cursor: number; suggestion: string } | null;
 }
 
@@ -351,6 +357,8 @@ function resolveMessage(history: MessageHistory): MessagePlan {
   let text = "";
   const mentions: ExpectedMention[] = [];
   const bare: { at: number; end: number }[] = [];
+  const rights: string[] = [];
+  const suggestion = pathText(history.suggestion);
   const pushMention = (at: number, token: string, rawEnd: number, range?: RangeSpec | null) => {
     const parsed = range ? rangeText(range) : null;
     const pathOf = parsed ? token.slice(0, token.length - parsed.text.length) : token;
@@ -369,7 +377,13 @@ function resolveMessage(history: MessageHistory): MessagePlan {
       const fragment = part.range ? rangeText(part.range).text : "";
       const token = pathText(part.path) + fragment;
       const at = offset + LEFTS[part.left].length;
-      text += `${LEFTS[part.left]}@${token}${RIGHTS[part.right]}`;
+      // A `~` after a path (or the suggestion that replaces it) ending in `~` would join its run.
+      const right =
+        RIGHTS[part.right].startsWith("~") && (token.endsWith("~") || suggestion.endsWith("~"))
+          ? ""
+          : RIGHTS[part.right];
+      rights[index] = right;
+      text += `${LEFTS[part.left]}@${token}${right}`;
       pushMention(at, token, text.length, part.range);
     } else if (part.kind === "joined") {
       const first = pathText(part.first);
@@ -394,11 +408,12 @@ function resolveMessage(history: MessageHistory): MessagePlan {
     mentions,
     bare,
     parts: history.parts,
+    rights,
     completion: chosen
       ? {
           mention: chosen,
           cursor: chosen.at + 1 + (history.cursor % (chosen.rawEnd - chosen.at)),
-          suggestion: pathText(history.suggestion),
+          suggestion,
         }
       : null,
   };
@@ -451,7 +466,7 @@ const MESSAGE_STATES = [
 ];
 function messageReach(plan: MessagePlan): string[] {
   const reached = new Set<string>();
-  for (const part of plan.parts) {
+  for (const [index, part] of plan.parts.entries()) {
     if (part.kind === "joined") reached.add("joined mentions");
     if (part.kind === "other") {
       const other = OTHERS[part.which];
@@ -460,10 +475,9 @@ function messageReach(plan: MessagePlan): string[] {
       if (/[^\p{ASCII}]@/u.test(other)) reached.add("an @ in a non-ASCII email");
     }
     if (part.kind !== "mention") continue;
-    if (["**", "*", "_", "~~"].includes(LEFTS[part.left]) || /[*_~]/.test(RIGHTS[part.right]))
+    if (["**", "*", "_", "~~"].includes(LEFTS[part.left]) || /[*_~]/.test(plan.rights[index]))
       reached.add("mention in Markdown emphasis");
-    if (/[^\p{ASCII}]/u.test(RIGHTS[part.right]))
-      reached.add("mention before Unicode punctuation");
+    if (/[^\p{ASCII}]/u.test(plan.rights[index])) reached.add("mention before Unicode punctuation");
     if (part.path.slice(1).some((segment) => segment.at))
       reached.add("an @ after a slash in a path");
     if (part.range && part.range.form !== 0) reached.add("a single-line or L-to-L range");
@@ -831,6 +845,9 @@ const lineSpec: fc.Arbitrary<LineSpec> = fc.record({
   ),
 });
 type EntryKind = "text" | "fifo" | "fifo with a writer";
+// A text file has its count of lines, or is big: past 1 MB by more than the chunks production
+// reads it in, or exactly 1 MB, the most it reads whole.
+type FileSize = "by its lines" | "over 1 MB" | "exactly 1 MB";
 interface FileSpec {
   name: number;
   kind: EntryKind;
@@ -838,7 +855,7 @@ interface FileSpec {
   lines: number;
   crlf: boolean;
   finalNewline: boolean;
-  big: boolean;
+  size: FileSize;
 }
 const fileSpec: fc.Arbitrary<FileSpec> = fc.record({
   name: fc.nat({ max: FILE_NAMES.length - 1 }),
@@ -854,9 +871,10 @@ const fileSpec: fc.Arbitrary<FileSpec> = fc.record({
   ),
   crlf: fc.boolean(),
   finalNewline: fc.boolean(),
-  big: fc.oneof(
-    { weight: 30, arbitrary: fc.constant(false) },
-    { weight: 1, arbitrary: fc.constant(true) }
+  size: fc.oneof(
+    { weight: 60, arbitrary: fc.constant("by its lines" as const) },
+    { weight: 1, arbitrary: fc.constant("over 1 MB" as const) },
+    { weight: 1, arbitrary: fc.constant("exactly 1 MB" as const) }
   ),
 });
 const LINK_TARGETS = [
@@ -890,7 +908,9 @@ const SPELLINGS: readonly ((p: string) => string)[] = [
   (p) => p.replaceAll("/", "\\"),
   (p) => `../ws/${p}`,
 ];
-// Paths no tree entry names: escapes by spelling, a missing file, @-words that are no file.
+// Paths no tree entry names: escapes by spelling, a missing file, @-words that are no file, and
+// a path out of the root through `outside/back`, a link back to the root, so its real path lies
+// inside while its spelled path does not.
 const FIXED_PATHS = [
   "../outside/secret.txt",
   "src/../../outside/secret.txt",
@@ -904,6 +924,7 @@ const FIXED_PATHS = [
   "./",
   "%2e%2e/outside/secret.txt",
   "Component",
+  "../outside/back/a.ts",
 ];
 // Fragments: none, the three range forms, and forms that are no range. Each entry says whether it
 // is a range and which lines it names, from the generated start and span alone.
@@ -1025,27 +1046,39 @@ interface WorkspacePlan {
   mentions: WorkspaceMention[];
 }
 
+// A file "over 1 MB" passes it by this much: more than three of the 64 KB chunks a read takes, so
+// a range in it streams past the first megabyte.
+const OVER_1_MB_BY = 200 * 1024;
+
 /** The lines of a file spec. A file of many lines keeps its lines short; a big one repeats its
- * lines until it passes 1 MB. */
+ * lines, long ones too, until it passes 1 MB, or ends with a line of `a`s that makes it 1 MB. */
 function fileContent(spec: FileSpec): string {
   const eol = spec.crlf ? "\r\n" : "\n";
-  const many = spec.lines > 50 || spec.big;
+  const big = spec.size !== "by its lines";
+  const many = spec.lines > 50 || big;
   const lineOf = (index: number): string => {
     const line = spec.body[index % spec.body.length];
-    const count = spec.big
-      ? Math.min(Math.max(line.count, 20), 120)
-      : many
-        ? Math.min(line.count, 120)
-        : line.count;
+    const count = big ? Math.max(line.count, 20) : many ? Math.min(line.count, 120) : line.count;
     return UNITS[line.unit].repeat(count);
   };
   const lines: string[] = [];
-  let bytes = 0;
-  const target = spec.big ? MAX_WHOLE_FILE_BYTES + 1 : -1;
-  for (let index = 0; spec.big ? bytes <= target : index < spec.lines; index++) {
-    const line = lineOf(index);
+  // The file's size so far: its lines, the newlines between them and the final one.
+  let size = spec.finalNewline ? eol.length : 0;
+  const add = (line: string) => {
+    size += utf8Bytes(line) + (lines.length > 0 ? eol.length : 0);
     lines.push(line);
-    bytes += utf8Bytes(line) + eol.length;
+  };
+  if (spec.size === "by its lines")
+    for (let index = 0; index < spec.lines; index++) add(lineOf(index));
+  else if (spec.size === "over 1 MB")
+    for (let index = 0; size <= MAX_WHOLE_FILE_BYTES + OVER_1_MB_BY; index++) add(lineOf(index));
+  else {
+    for (let index = 0; ; index++) {
+      const line = lineOf(index);
+      if (size + utf8Bytes(line) + 2 * eol.length > MAX_WHOLE_FILE_BYTES) break;
+      add(line);
+    }
+    add("a".repeat(MAX_WHOLE_FILE_BYTES - size - (lines.length > 0 ? eol.length : 0)));
   }
   return lines.join(eol) + (spec.finalNewline && lines.length > 0 ? eol : "");
 }
@@ -1121,7 +1154,9 @@ function resolveWorkspace(history: WorkspaceHistory): WorkspacePlan {
 // --- The model ---
 
 /** Where a spelled path lands, lexically: under the root, the root itself, or outside it. The
- * root sits at `<base>/ws`, so `../ws/a.ts` comes back in. On SSH a backslash is a separator. */
+ * root sits at `<base>/ws`, so `../ws/a.ts` comes back in. On SSH a backslash is a separator.
+ * Only `/` starts an absolute path: on this POSIX host `~/x`, `C:\x` and `\\srv\x` name
+ * entries under the root, which the tree never holds. */
 type Location = { inside: string[] } | "outside" | "root";
 function lexicalLocation(relative: string): Location {
   const stack = ["<base>", "ws"];
@@ -1134,8 +1169,8 @@ function lexicalLocation(relative: string): Location {
   return stack.length === 2 ? "root" : { inside: stack.slice(2) };
 }
 function spelledLocation(spelled: string, runtime: WorkspacePlan["runtime"]): Location {
-  if (/^([\\/]|[A-Za-z]:[\\/]|~)/.test(spelled)) return "outside";
-  return lexicalLocation(runtime === "ssh" ? spelled.replaceAll("\\", "/") : spelled);
+  const posix = runtime === "ssh" ? spelled.replaceAll("\\", "/") : spelled;
+  return posix.startsWith("/") ? "outside" : lexicalLocation(posix);
 }
 
 /** What a path under the root is once links are followed. A file followed by more segments is
@@ -1432,13 +1467,14 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
 
 // A call that has not settled in this long is parked: a FIFO's read with no writer never ends.
 const DEADLINE_MS = 8000;
-// The most one read may stream before the driver ends it (a big file is just over 1 MB).
+// The most one read may stream before the driver ends it (a big file is at most 1.2 MB).
 const READ_BOUND = 4 * 1024 * 1024;
 
 interface ResultRecord {
   token: string;
   block: string;
-  resolvedPath: string;
+  /** Relative to the root; kept as returned when it is no string. */
+  resolvedPath: unknown;
 }
 interface CallRecord {
   settled: boolean;
@@ -1594,12 +1630,18 @@ async function materializeOnce(
 ): Promise<CallRecord> {
   const relative = (target: string) => (target === "" ? "" : path.relative(root, target));
   const call = materializeFileAtMentions(plan.text, { runtime, workspacePath: root }).then(
-    (results): Outcome<ResultRecord[]> => ({
-      returned: results.map((result) => ({
-        token: result.token,
-        block: result.block,
-        resolvedPath: relative(result.resolvedPath),
-      })),
+    (results: unknown): Outcome<ResultRecord[]> => ({
+      // A value that is no list is kept as returned, for the check to reject.
+      returned: Array.isArray(results)
+        ? results.map((result: MaterializedFileMention) => ({
+            token: result.token,
+            block: result.block,
+            resolvedPath:
+              typeof result.resolvedPath === "string"
+                ? relative(result.resolvedPath)
+                : result.resolvedPath,
+          }))
+        : (results as ResultRecord[]),
     }),
     (error: unknown): Outcome<ResultRecord[]> => ({
       threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
@@ -1629,6 +1671,7 @@ async function driveWorkspaceCalls(
   try {
     await fs.mkdir(outside, { recursive: true });
     await fs.writeFile(path.join(outside, "secret.txt"), OUTSIDE_SECRET);
+    await fs.symlink("../ws", path.join(outside, "back"));
     for (const dir of plan.dirs) await fs.mkdir(path.join(root, dir), { recursive: true });
     const fifos: string[] = [];
     for (const file of plan.files) {
@@ -1647,7 +1690,10 @@ async function driveWorkspaceCalls(
     const local = createRuntime({ type: "local" }, { projectPath: root });
     // The SSH stand-in names the tree by remote paths, which the host cannot resolve, so only
     // the runtime's own calls reach it.
-    const remote = { base: path.posix.join("/xum-oracle-remote", path.basename(base)), hostBase: base };
+    const remote = {
+      base: path.posix.join("/xum-oracle-remote", path.basename(base)),
+      hostBase: base,
+    };
     const workspaceRoot = plan.runtime === "ssh" ? path.posix.join(remote.base, "ws") : root;
     const runtime = recordingRuntime(plan.runtime, local, io, overBound, remote);
     const first = await materializeOnce(plan, runtime, workspaceRoot, fifos);
@@ -1668,8 +1714,10 @@ async function driveWorkspaceCalls(
   }
 }
 
-const driveWorkspace = (plan: WorkspacePlan, observe: (checkpoint: string, value: unknown) => void) =>
-  driveWorkspaceCalls(plan, observe, false);
+const driveWorkspace = (
+  plan: WorkspacePlan,
+  observe: (checkpoint: string, value: unknown) => void
+) => driveWorkspaceCalls(plan, observe, false);
 
 // ---------------------------------------------------------------------------------------------
 // Workspace laws
@@ -1732,7 +1780,7 @@ const fileNamed = (
   lines,
   crlf: false,
   finalNewline: false,
-  big: false,
+  size: "by its lines",
   ...extra,
 });
 const unit = (text: string, count: number): LineSpec => ({ unit: UNITS.indexOf(text), count });
@@ -1826,6 +1874,78 @@ function budgetEdge(generated: WorkspaceHistory, thenSmall: boolean): WorkspaceH
   );
 }
 
+// A local read takes a file in chunks of this size (fs.createReadStream's highWaterMark), and
+// reads chunks until it holds more than 1 MB: 17 of them.
+const CHUNK = 64 * 1024;
+const HEAD_CHUNKS = MAX_WHOLE_FILE_BYTES / CHUNK + 1;
+
+/** The number of the line that holds byte `offset` of the file. */
+function lineAt(content: string, offset: number): number {
+  let start = 0;
+  const lines = content.split("\n");
+  for (const [index, line] of lines.entries()) {
+    start += utf8Bytes(line) + 1;
+    if (start > offset) return index + 1;
+  }
+  return lines.length;
+}
+const contentOf = (spec: FileSpec): string => fileContent(spec);
+
+/** Ranges at the edges of a file over 1 MB: lines past the chunks read first, a range running
+ * past the end, the last line, and a start past the end. Its lines alternate short and long
+ * (over 4,096 bytes), so the kept part of a streamed line meets the cut. */
+function deepRanges(generated: WorkspaceHistory, runtime: WorkspaceHistory["runtime"]) {
+  const file = fileNamed("notes.txt", [unit("0123456789", 20), unit("0123456789", 500)], 0, {
+    size: "over 1 MB",
+  });
+  const content = contentOf(file);
+  const count = fileLines(content).length;
+  const afterHead = lineAt(content, HEAD_CHUNKS * CHUNK) + 1;
+  return workspace(generated, {
+    runtime,
+    files: [file],
+    mentions: [
+      mentionOf("file", 0, { fragment: 1, start: 1, span: 1 }),
+      mentionOf("file", 0, { fragment: 1, start: afterHead, span: 1 }),
+      mentionOf("file", 0, { fragment: 5, start: count - 2 }),
+      mentionOf("file", 0, { fragment: 2, start: count }),
+      mentionOf("file", 0, { fragment: 2, start: count + 3 }),
+    ],
+  });
+}
+
+/** Ranges over the chunk edges of a file of euro signs (a chunk edge splits one, inside the
+ * first megabyte, at its end and past it), and a range of 700 short lines deep in a big file. */
+function chunkEdges(generated: WorkspaceHistory): WorkspaceHistory {
+  const euros = fileNamed("docs/c.md", [unit("\u20AC", 101)], 0, { size: "over 1 MB" });
+  const short = fileNamed("lib/e.rs", [unit("a", 20)], 0, { size: "over 1 MB" });
+  const content = contentOf(euros);
+  const count = fileLines(contentOf(short)).length;
+  return workspace(generated, {
+    files: [euros, short],
+    mentions: [
+      ...[1, HEAD_CHUNKS, HEAD_CHUNKS + 1].map((chunks) =>
+        mentionOf("file", 0, { fragment: 1, start: lineAt(content, chunks * CHUNK) - 2, span: 4 })
+      ),
+      mentionOf("file", 1, { fragment: 1, start: count - 1000, span: 700 }),
+    ],
+  });
+}
+
+/** A block of exactly 32 KB of content, then one of `lines` lines of 100 bytes, then `rest`:
+ * with about 320 such lines, the first two leave a few hundred bytes. */
+const roomFiles = (lines: number, rest: FileSpec[]): FileSpec[] => [
+  fileNamed("x.YAML", [unit("0123456789", 33)], 99),
+  fileNamed("data.json", [unit("0123456789", 10)], lines),
+  ...rest,
+];
+const emptyLines = (count: number): FileSpec => fileNamed("a.ts", [unit("a", 0)], count);
+const mentionsOfFiles = (count: number): WorkspaceMentionSpec[] =>
+  Array.from({ length: count }, (_, which) => mentionOf("file", which));
+const blockBytes = (expected: WorkspaceExpected): number =>
+  expected.results.reduce((sum, result) => sum + utf8Bytes(result.block), 0);
+const NOTE_FILE = fileNamed("notes.txt", SMALL, 0, { size: "over 1 MB" });
+
 const WORKSPACE_CONSTRUCTED = {
   ranges: [
     {
@@ -1888,6 +2008,15 @@ const WORKSPACE_CONSTRUCTED = {
             ].map((text) => fixedPath(text)),
             mentionOf("file", 0, { spelling: 5 }),
           ],
+        }),
+    },
+    {
+      name: "a spelled path out whose real path comes back in",
+      enters: ["a spelled path out of the root"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [fileNamed("a.ts", SMALL, 3)],
+          mentions: [fixedPath("../outside/back/a.ts"), mentionOf("file", 0, { right: 1 })],
         }),
     },
     {
@@ -2030,6 +2159,51 @@ const WORKSPACE_CONSTRUCTED = {
           mentions: [mentionOf("file", 0), mentionOf("file", 1), mentionOf("file", 2)],
         }),
     },
+    ...[
+      [
+        "src/b.tsx",
+        "l.yml",
+        "x.YAML",
+        "\u00E9/\u00FC.py",
+        "s.css",
+        "i.html",
+        "j.js",
+        "k.jsx",
+        "m.go",
+      ],
+      ["a.ts", "data.json", "docs/c.md", "run.sh", "lib/e.rs", "Makefile", ".env", "notes.txt"],
+    ].map((names, index) => ({
+      name: `files of every fence language, part ${index + 1}`,
+      enters: [],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: names.map((name) => fileNamed(name, SMALL, 1)),
+          mentions: names.map((_, which) => mentionOf("file", which)),
+        }),
+    })),
+    {
+      name: "files read over SSH",
+      enters: [],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          runtime: "ssh",
+          files: [fileNamed("a.ts", SMALL, 3), fileNamed("src/b.tsx", SMALL, 2)],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("file", 1, { fragment: 1, start: 2, span: 0 }),
+          ],
+        }),
+    },
+    {
+      name: "ranges deep in a file over 1 MB",
+      enters: [],
+      build: (generated: WorkspaceHistory): WorkspaceHistory => deepRanges(generated, "local"),
+    },
+    {
+      name: "ranges over the chunk edges of a file over 1 MB",
+      enters: [],
+      build: chunkEdges,
+    },
   ],
   budgets: [
     {
@@ -2075,7 +2249,9 @@ const WORKSPACE_CONSTRUCTED = {
       build: (generated: WorkspaceHistory): WorkspaceHistory =>
         workspace(generated, {
           files: [
-            fileNamed("notes.txt", [unit("0123456789", 6), unit("word ", 9)], 3, { big: true }),
+            fileNamed("notes.txt", [unit("0123456789", 6), unit("word ", 9)], 3, {
+              size: "over 1 MB",
+            }),
           ],
           mentions: [
             mentionOf("file", 0),
@@ -2104,6 +2280,99 @@ const WORKSPACE_CONSTRUCTED = {
             mentionOf("file", 0, { fragment: 1, start: 50, span: 600 }),
           ],
         }),
+    },
+    {
+      name: "a file of exactly 1 MB, with and without a range",
+      enters: [],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [fileNamed("notes.txt", SMALL, 0, { size: "exactly 1 MB" })],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("file", 0, { fragment: 1, start: 3, span: 4 }),
+          ],
+        }),
+    },
+    {
+      name: "files read over SSH, a repeat and a link",
+      enters: ["a repeat under another spelling"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          runtime: "ssh",
+          files: [fileNamed("a.ts", SMALL, 3), fileNamed("src/b.tsx", SMALL, 2)],
+          links: [linkTo("link1.md", "file", 1)],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("file", 1, { spelling: 1 }),
+            mentionOf("file", 1),
+            mentionOf("link", 0),
+          ],
+        }),
+    },
+    {
+      name: "ranges deep in a file over 1 MB, over SSH",
+      enters: ["a file over 1 MB with a range"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory => deepRanges(generated, "ssh"),
+    },
+    {
+      name: "ranges over the chunk edges of a file over 1 MB",
+      enters: ["a file over 1 MB with a range", "more than 500 lines"],
+      build: chunkEdges,
+    },
+    {
+      name: "a block of exactly 32 KB, then one that fills the space left to the byte",
+      enters: ["a block cut to fit the space left"],
+      // The count of 100-byte lines is searched so the block of empty lines after them, cut by
+      // the space left, fills it to the byte; then a big file's note finds no room.
+      build: (generated: WorkspaceHistory): WorkspaceHistory => {
+        for (let lines = 300; lines <= 330; lines++) {
+          const history = workspace(generated, {
+            files: roomFiles(lines, [emptyLines(600)]),
+            mentions: mentionsOfFiles(3),
+          });
+          const expected = modelWorkspace(resolveWorkspace(history));
+          if (expected.results.length === 3 && blockBytes(expected) === MAX_TOTAL_BYTES)
+            return {
+              ...history,
+              files: [...history.files, NOTE_FILE],
+              mentions: mentionsOfFiles(4),
+            };
+        }
+        return generated;
+      },
+    },
+    {
+      name: "a note that fills the space left to the byte",
+      enters: ["a file over 1 MB"],
+      // The counts of 100-byte lines and of empty lines are searched so the blocks leave exactly
+      // the bytes of the big file's note.
+      build: (generated: WorkspaceHistory): WorkspaceHistory => {
+        const note = utf8Bytes(bigFileNote("notes.txt"));
+        for (let lines = 300; lines <= 330; lines++) {
+          const history = workspace(generated, {
+            files: roomFiles(lines, []),
+            mentions: mentionsOfFiles(2),
+          });
+          const left =
+            MAX_TOTAL_BYTES - blockBytes(modelWorkspace(resolveWorkspace(history))) - note;
+          // Two lines at least: a file of one empty line is empty.
+          for (let empty = 2; empty < MAX_BLOCK_LINES; empty++) {
+            const block = fitBlock(
+              "a.ts",
+              Array.from({ length: empty }, () => ""),
+              1,
+              Infinity
+            );
+            if (block !== null && utf8Bytes(block.block) === left)
+              return {
+                ...history,
+                files: [...history.files, emptyLines(empty), NOTE_FILE],
+                mentions: mentionsOfFiles(4),
+              };
+          }
+        }
+        return generated;
+      },
     },
   ],
 };
@@ -2151,6 +2420,14 @@ function workspaceResults(
       verdict: violation(
         "materialize",
         `materializeFileAtMentions rejected: ${outcome.threw}`,
+        L_NO_THROW
+      ),
+    };
+  if (!Array.isArray(outcome.returned))
+    return {
+      verdict: violation(
+        "materialize",
+        `materializeFileAtMentions resolved to ${String(outcome.returned)}, not a list`,
         L_NO_THROW
       ),
     };
@@ -2283,7 +2560,7 @@ oracleProperty({
       "For every workspace tree and message, every path materializeFileAtMentions passes to the runtime's stat or readFile, and every resolvedPath it returns, lies under the workspace root once links are followed. A mention whose path lies outside the root, as spelled or once links are followed, injects nothing.",
     authority: `${PLAN} ("ensure paths stay inside the workspace root (no .. traversal)", "Path must resolve within the workspace root after normalization"); fileAtMentions.ts resolveWorkspaceFilePath; agentSandbox/fileToolSandbox.ts, which checks the real path. ${DECISION}, AM1: containment follows links (the real path lies under the real root, and a link out injects nothing).`,
     limits:
-      "Links sit at the root and point to a root entry, outside or nowhere. A path the runtime resolves to nothing (through a file, or dangling) lies nowhere and is allowed.",
+      "Links sit at the root and point to a root entry, outside or nowhere, and one link outside the root points back to it. A path the runtime resolves to nothing (through a file, or dangling) lies nowhere and is allowed.",
   },
   histories: workspaceHistories("inside"),
   resolve: resolveWorkspace,
@@ -2298,6 +2575,12 @@ oracleProperty({
       .map((result) => result.resolvedPath)
       .filter((target) => target !== "");
     for (const target of [...io, ...returned]) {
+      if (typeof target !== "string")
+        return violation(
+          "materialize",
+          `production returned a resolvedPath that is no path: ${String(target)}`,
+          L_INSIDE
+        );
       const location = lexicalLocation(target);
       const real =
         location === "outside"
@@ -2639,7 +2922,7 @@ oracleProperty({
       "For every string, extractAtMentions returns without throwing, and so does findAtMentionAtCursor at every cursor in [0, length]; the same input gives the same output. For every message and tree, materializeFileAtMentions resolves and never rejects, and two calls on an unchanged tree return the same blocks.",
     authority: `AGENTS.md ("invalid persisted state ... is sanitized or filtered at load/request time, never allowed to brick a workspace"); ${PLAN} ("Missing/unreadable file → ... (don't throw)").`,
     limits:
-      "A cursor out of [0, length] or not an integer is a stated precondition (findAtMentionAtCursor asserts it), outside the domain. A tree changes only between histories.",
+      "A cursor out of [0, length] or not an integer is outside the domain. A tree changes only between histories.",
   },
   histories: {
     arbitrary: anyHistory,
