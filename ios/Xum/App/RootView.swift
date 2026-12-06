@@ -28,6 +28,7 @@ struct RootView: View {
             }
             .xumPresentationTheme()
         }
+        .measuresTopBarRoom()
         .modifier(WorkspaceDialogs())
         .fullScreenCover(isPresented: scannerBinding) {
             ScannerView { model.openAddServer(prefill: $0) }
@@ -102,6 +103,7 @@ struct RegularRootView: View {
                 sidebarContent
                     .toolbar(removing: .sidebarToggle)
                     .environment(\.inSidebar, true)
+                    .measuresTopBarRoom()
                     .safeAreaInset(edge: .bottom) { SidebarTabs().padding(.horizontal, 12).padding(.bottom, 8) }
             }
             .navigationSplitViewColumnWidth(min: 290, ideal: 320, max: 360)
