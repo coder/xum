@@ -60,7 +60,9 @@
  * which no law judges. A file that holds invalid UTF-8 is not generated. A link points to a
  * root entry, outside or nowhere, never to another link, and `outside/back` links back to the
  * root. The SSH runtime is a stand-in with SSHRuntime's prototype that runs its commands with
- * `sh` on this host, under remote paths the host cannot resolve.
+ * `sh` on this host, under remote paths the host cannot resolve. The oracle runs under Node, as
+ * every shipped runtime does; Bun 1.4.3's fs.realpath treats `\` as a separator on Linux, so
+ * under Bun the containment check can judge a different file than the read opens (#8270).
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -1509,8 +1511,10 @@ function modelWorkspace(plan: WorkspacePlan): WorkspaceExpected {
   if (pastCap > 0) {
     met.add("more than ten mentions");
     const note = capNote(pastCap);
-    if (utf8Bytes(note) <= MAX_TOTAL_BYTES - used)
+    if (utf8Bytes(note) <= MAX_TOTAL_BYTES - used) {
+      met.add("a note on mentions past the cap, which names no path");
       add({ token: "", block: note, shown: null, resolvedPath: "", ...NO_STATE });
+    }
   }
   const extracted = plan.mentions.map((mention) => ({
     token: mention.token,
@@ -1920,6 +1924,7 @@ const WORKSPACE_STATES = {
     "a range of a file read whole",
     "a file's block through a link",
     "a range of a file over 1 MB, which records no state",
+    "a note on mentions past the cap, which names no path",
   ],
   closed: ["a read stopped at 1 MB", "a read stopped at a range's end", "a read that fails"],
   local: ["a local mention checked once links are followed"],
@@ -2622,6 +2627,30 @@ const WORKSPACE_CONSTRUCTED = {
           ],
         }),
     },
+    {
+      name: "file states beside the note on mentions past the cap",
+      enters: ["a whole file's block", "a note on mentions past the cap, which names no path"],
+      build: (generated: WorkspaceHistory): WorkspaceHistory =>
+        workspace(generated, {
+          files: [fileNamed("a.ts", SMALL, 3), fileNamed("docs/c.md", SMALL, 2)],
+          mentions: [
+            mentionOf("file", 0),
+            mentionOf("file", 1),
+            ...[
+              "missing.ts",
+              "here",
+              "types/node",
+              "Component",
+              "~/x.txt",
+              "C:\\x",
+              "\\\\srv\\x",
+              "/etc/hostname",
+              "../outside/secret.txt",
+              "src/../../outside/secret.txt",
+            ].map((text) => fixedPath(text)),
+          ],
+        }),
+    },
   ],
   closed: [
     {
@@ -2865,8 +2894,7 @@ oracleProperty({
     statement:
       "For every workspace tree and message, every path materializeFileAtMentions passes to the runtime's stat or readFile, and every resolvedPath it returns, lies under the workspace root once links are followed. A mention whose path lies outside the root, as spelled or once links are followed, injects nothing.",
     authority: `${PLAN} ("ensure paths stay inside the workspace root (no .. traversal)", "Path must resolve within the workspace root after normalization"); fileAtMentions.ts resolveWorkspaceFilePath; agentSandbox/fileToolSandbox.ts, which checks the real path. ${DECISION}, AM1: containment follows links (the real path lies under the real root, and a link out injects nothing).`,
-    limits:
-      "Links sit at the root and point to a root entry, outside or nowhere, and one link outside the root points back to it. A path the runtime resolves to nothing (through a file, or dangling) lies nowhere and is allowed.",
+    limits: `Links sit at the root and point to a root entry, outside or nowhere, and one link outside the root points back to it. A path the runtime resolves to nothing (through a file, or dangling) lies nowhere and is allowed. The oracle runs under Node; Bun 1.4.3's fs.realpath treats \`\\\` as a separator on Linux, so under Bun the containment check can judge a different file than the read opens (a link named a\\b is judged as a/b), which this law does not see (#8270; ${DELEGATED_DECISION}: a limit, not a law, while every shipped runtime is Node).`,
   },
   histories: workspaceHistories("inside"),
   resolve: resolveWorkspace,
@@ -3212,8 +3240,8 @@ oracleProperty({
   owns: ["src/node/services/fileAtMentions.ts#materializeFileAtMentions"],
   law: {
     statement:
-      "For every result materializeFileAtMentions returns, the file state it hands AgentSession for later change notices is its own read's: a block from a file read whole (at most 1 MB, with a range or without) carries as resolvedPath the path the mention spells, resolved against the root (a link's own path, not its target's), with that file's whole content and its modification time in ms; a block of a range in a file over 1 MB, which reads only some of its lines, and a note carry neither content nor a modification time.",
-    authority: `${BASE}: MaterializedFileMention's resolvedPath, content and modifiedTimeMs ("for recordFileState") and its JSDoc ("File changes are detected via recordFileState and surfaced as <system-file-update> notices"); agentSession.ts materializeFileAtMentionsSnapshot, which records { content, timestamp: modifiedTimeMs } at resolvedPath when both are set. ${DELEGATED_DECISION}: the state recorded for a mention is the content and modification time its expansion read, not values from an earlier or later read.`,
+      "For every result materializeFileAtMentions returns, the file state it hands AgentSession for later change notices is its own read's: a block from a file read whole (at most 1 MB, with a range or without) carries as resolvedPath the path the mention spells, resolved against the root (a link's own path, not its target's), with that file's whole content and its modification time in ms; a block of a range in a file over 1 MB, which reads only some of its lines, and a note carry neither content nor a modification time; and the note on mentions past the cap names no path (resolvedPath \"\").",
+    authority: `${BASE}: MaterializedFileMention's resolvedPath, content and modifiedTimeMs ("for recordFileState") and its JSDoc ("File changes are detected via recordFileState and surfaced as <system-file-update> notices"); MaterializedFileMention.resolvedPath, a string ("" for the note on mentions past the cap); agentSession.ts materializeFileAtMentionsSnapshot, which records { content, timestamp: modifiedTimeMs } at resolvedPath when both are set. ${DELEGATED_DECISION}: the state recorded for a mention is the content and modification time its expansion read, not values from an earlier or later read.`,
     limits:
       "The tree does not change while a call runs, so the law cannot tell a stat taken before the read from one taken after it: it judges that the state is this file's content, read whole, with this file's time. Content is compared by its SHA-256 digest. Which results there are, and whether each is a block or a note, is \"budgets and caps\".",
   },
@@ -3241,7 +3269,7 @@ oracleProperty({
           content: owed.content,
           modifiedTimeMs: owed.modifiedTimeMs,
         },
-        `the file state for @${result.token} is not the one its read gave`
+        `the file state for ${result.token === "" ? "the note on mentions past the cap" : `@${result.token}`} is not the one its read gave`
       );
       if (verdict) return verdict;
     }
