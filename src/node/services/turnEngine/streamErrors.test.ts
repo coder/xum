@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { APICallError, LoadAPIKeyError, RetryError, StreamProviderError } from "ai";
 import {
-  categorizeAPICallError,
   categorizeError,
   categorizeErrorMessage,
+  categorizeProviderFailure,
   categorizeStructuredError,
   describeProviderStreamError,
   EmptyStreamOutputError,
@@ -19,7 +19,12 @@ import {
 import { OPENAI_RESPONSES_BASE_URL_HINT } from "@/node/services/utils/openAIResponsesBaseUrlHint";
 import type { StreamErrorType } from "@/common/types/errors";
 
-function apiError(statusCode: number, message: string, data?: unknown): APICallError {
+function apiError(
+  statusCode: number,
+  message: string,
+  data?: unknown,
+  responseHeaders?: Record<string, string>
+): APICallError {
   return new APICallError({
     message,
     url: "https://api.example.com/v1/responses",
@@ -27,6 +32,7 @@ function apiError(statusCode: number, message: string, data?: unknown): APICallE
     statusCode,
     responseBody: "{}",
     ...(data !== undefined ? { data } : {}),
+    ...(responseHeaders !== undefined ? { responseHeaders } : {}),
   });
 }
 
@@ -44,8 +50,8 @@ describe("categorizeError", () => {
     // A structured shape without a known code falls through to the message rules.
     ["unknown structured code", Object.assign(new Error("network down"), { error: {} }), "network"],
     [
-      "provider stream error typed request_too_large",
-      new StreamProviderError({ message: "too big", type: "request_too_large" }),
+      "provider stream error typed request_too_large, with the SDK's 413",
+      new StreamProviderError({ message: "too big", type: "request_too_large", statusCode: 413 }),
       "request_too_large",
     ],
     [
@@ -56,7 +62,37 @@ describe("categorizeError", () => {
       }),
       "request_too_large",
     ],
+    // A stream event's type stands for its documented status, before its words.
+    [
+      "a rate_limit_error event that counts tokens is a rate limit",
+      new StreamProviderError({
+        message: "This request would exceed 450,000 input tokens per minute.",
+        type: "rate_limit_error",
+        statusCode: 429,
+      }),
+      "rate_limit",
+    ],
+    [
+      "a billing_error event the SDK gives 400 is quota",
+      new StreamProviderError({
+        message: "credit too low",
+        type: "billing_error",
+        statusCode: 400,
+      }),
+      "quota",
+    ],
+    [
+      "a timeout_error event without a status is server_error",
+      new StreamProviderError({ message: "Request timed out", type: "timeout_error" }),
+      "server_error",
+    ],
+    [
+      "an event with neither a known type nor a status falls back to its words",
+      new StreamProviderError({ message: "context window full", type: "mystery" }),
+      "context_exceeded",
+    ],
     ["plain error", new Error("boom"), "api"],
+    ["a plain error that names an API key", new Error("Invalid API key: token"), "authentication"],
     ["non-error value", "boom", "unknown"],
   ];
   for (const [name, error, expected] of cases) {
@@ -74,7 +110,7 @@ describe("categorizeError", () => {
   });
 });
 
-describe("categorizeAPICallError", () => {
+describe("categorizeProviderFailure", () => {
   const cases: Array<[string, APICallError, StreamErrorType]> = [
     ["402 is quota", apiError(402, "Payment required"), "quota"],
     ["429 throttling is rate_limit", apiError(429, "Too many requests"), "rate_limit"],
@@ -89,10 +125,48 @@ describe("categorizeAPICallError", () => {
       apiError(404, "x", { error: { type: "not_found_error" } }),
       "model_not_found",
     ],
+    // A typed rejection fails the same way again; a gateway's untyped one keeps bounded retries.
     [
-      "not_found_error off 404 stays api",
+      "a typed 400 is rejected",
       apiError(400, "x", { error: { type: "not_found_error" } }),
+      "request_rejected",
+    ],
+    [
+      "Gemini's typed 403 is rejected",
+      apiError(403, "Denied", { error: { code: 403, status: "PERMISSION_DENIED" } }),
+      "request_rejected",
+    ],
+    [
+      "a typed 400 that names an API key is authentication",
+      apiError(400, "API key not valid", { error: { code: 400, status: "INVALID_ARGUMENT" } }),
+      "authentication",
+    ],
+    [
+      "a gateway's untyped 400 stays api",
+      apiError(400, "Bad Request", { error: { message: "Bad Request", code: 400 } }),
       "api",
+    ],
+    [
+      "OpenAI's lost previous response stays api",
+      apiError(400, "x", {
+        error: { type: "invalid_request_error", code: "previous_response_not_found" },
+      }),
+      "api",
+    ],
+    [
+      "a typed 409 stays api",
+      apiError(409, "Conflict", { error: { type: "conflict_error" } }),
+      "api",
+    ],
+    [
+      "a 500 that says not to retry is rejected",
+      apiError(500, "Internal", { error: { type: "api_error" } }, { "x-should-retry": "false" }),
+      "request_rejected",
+    ],
+    [
+      "a 500 that says to retry is server_error",
+      apiError(500, "Internal", undefined, { "x-should-retry": "true" }),
+      "server_error",
     ],
     ["prompt is too long", apiError(400, "Prompt is too long"), "context_exceeded"],
     ["input is too long", apiError(400, "input is too long"), "context_exceeded"],
@@ -132,7 +206,7 @@ describe("categorizeAPICallError", () => {
   ];
   for (const [name, error, expected] of cases) {
     test(name, () => {
-      expect(categorizeAPICallError(error)).toBe(expected);
+      expect(categorizeProviderFailure(error)).toBe(expected);
     });
   }
 });
@@ -301,7 +375,7 @@ describe("describeProviderStreamError", () => {
         actualError: new Error("x"),
         model,
       });
-      expect(described.errorMessage).toStartWith(`Model '${name}' does not exist`);
+      expect(described).toStartWith(`Model '${name}' does not exist`);
     }
   });
 
@@ -313,7 +387,7 @@ describe("describeProviderStreamError", () => {
         actualError: apiError(400, "Bad request", data),
         model: "openai:gpt-x",
         routeProvider: "openai",
-      }).errorMessage;
+      });
     expect(describe400()).toBe(`raw\n\n${OPENAI_RESPONSES_BASE_URL_HINT}`);
     const accessProgram = describe400({
       error: { code: "invalid_access_program", message: "Nope." },
@@ -322,23 +396,22 @@ describe("describeProviderStreamError", () => {
     expect(accessProgram).not.toContain(OPENAI_RESPONSES_BASE_URL_HINT);
   });
 
-  test("maps an overload to server_error only on Anthropic models", () => {
+  test("rewrites an overload only on Anthropic models", () => {
     const anthropic = describeProviderStreamError({
       ...base,
       errorType: "api",
       actualError: overload,
       model: "anthropic:claude-x",
     });
-    expect(anthropic).toEqual({
-      errorMessage: "Anthropic is temporarily overloaded (HTTP 529). Please try again later.",
-      errorType: "server_error",
-    });
+    expect(anthropic).toBe(
+      "Anthropic is temporarily overloaded (HTTP 529). Please try again later."
+    );
     const openai = describeProviderStreamError({
       ...base,
       errorType: "api",
       actualError: overload,
       model: "openai:gpt-x",
     });
-    expect(openai).toEqual({ errorMessage: "raw", errorType: "api" });
+    expect(openai).toBe("raw");
   });
 });

@@ -100,6 +100,26 @@ test("a request too large retries once without older tool media, then stops", as
     expect(JSON.parse(await fs.readFile(preference, "utf-8"))).toMatchObject({
       startupAutoRetryAbandon: { reason: "request_too_large" },
     });
+    await h.session.dispose();
+    const restarted = await createAgentSessionHarness({
+      workspaceId,
+      config: h.config,
+      historyService: h.historyService,
+      aiService: h.aiService,
+      initStateManager: h.initStateManager,
+      backgroundProcessManager: h.backgroundProcessManager,
+      captureEvents: true,
+    });
+    try {
+      await restarted.session.ensureStartupAutoRetryCheck();
+      expect(restarted.session.hasPendingAutoRetry()).toBe(false);
+      expect(restarted.events).toContainEqual({
+        type: "auto-retry-abandoned",
+        reason: "request_too_large",
+      });
+    } finally {
+      await restarted.session.dispose();
+    }
   } finally {
     await h.cleanup();
   }

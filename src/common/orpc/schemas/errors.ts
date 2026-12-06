@@ -68,6 +68,7 @@ export const StreamErrorTypeSchema = z.enum([
   "rate_limit", // 429 rate limiting
   "server_error", // 5xx server errors
   "api", // Generic API errors
+  "request_rejected", // A typed 4xx (invalid_request_error, permission_error, PERMISSION_DENIED) or x-should-retry: false; never retried
   "retry_failed", // Retry exhausted
   "aborted", // User aborted
   "network", // Network/fetch errors

@@ -1,9 +1,11 @@
 /**
  * This oracle owns the retry class of a failed provider request: the stream error type
  * `buildStreamErrorPayload` gives a documented provider failure, and what `RetryManager` does
- * with that type, live and after a restart. It owns the classifiers in `streamErrors.ts`,
- * `classify429Capacity`, `coerceStreamErrorTypeForMessage`, the retry tables in
- * `retryEligibility.ts`, and `RetryManager.handleStreamFailure` and `hasExhaustedRetryLimit`.
+ * with that type, live and after a restart. It owns `classifyDocumentedFailure` (the classifier
+ * of documented signals in `streamErrors.ts`, with `classify429Capacity` and
+ * `coerceStreamErrorTypeForMessage`), the retry tables in `retryEligibility.ts`, and
+ * `RetryManager.handleStreamFailure` and `hasExhaustedRetryLimit`. The wording rules, messages and
+ * self-classified attempt-loop errors that `buildStreamErrorPayload` also calls are not owned.
  *
  * ```ts
  * buildStreamErrorPayload(info, http(429, { type: "rate_limit_error" }, { "retry-after": "12" }))
@@ -43,8 +45,8 @@
  *
  * The model is a table: each documented failure with the class its docs give it, and each type
  * with its k. The histories cross every documented shape with four routes, message noise (an API
- * key, tokens, a limit), a cause wrapper or the SDK's own RetryError, `x-should-retry` and the
- * three Retry-After forms; and runs of failures with repeats, deferred retries, type switches,
+ * key, tokens, a limit), a cause wrapper, the SDK's own RetryError or a proxy's generic error
+ * event, `x-should-retry` and the Retry-After forms; and runs of failures with repeats, deferred retries, type switches,
  * successes and restarts. The driver builds each failure as the AI SDK does, calls
  * `buildStreamErrorPayload`, and hands its type to a real RetryManager on a test clock; it records
  * what RetryManager emits, its exhausted flag, and the startup abandon check a restart runs. For
@@ -284,6 +286,23 @@ const TRANSIENT_SHAPES: readonly FailureShape[] = [
     TRANSIENT,
     "previous_response_not_found"
   ),
+  // OpenAI Responses `response.failed`: the SDK types it so and reads the status off its code.
+  event(
+    "OpenAI response.failed server_error",
+    "response.failed",
+    500,
+    "The server had an error while processing your request",
+    TRANSIENT,
+    "server_error"
+  ),
+  event(
+    "OpenAI response.failed rate_limit_exceeded",
+    "response.failed",
+    429,
+    "Rate limit reached for requests",
+    TRANSIENT,
+    "rate_limit_exceeded"
+  ),
 ];
 
 /** Documented permanent failures, and the untyped gateway 4xx ("permanent failures never retry"). */
@@ -425,6 +444,14 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
     FIXABLE
   ),
   event("Anthropic not_found_error event", "not_found_error", 404, "model: claude-nope", NEVER),
+  event(
+    "OpenAI response.failed insufficient_quota",
+    "response.failed",
+    429,
+    "You exceeded your current quota, please check your plan and billing details.",
+    FIXABLE,
+    "insufficient_quota"
+  ),
   // RE1's other half: a gateway 4xx without a provider type.
   http("gateway 400", 400, gatewayBody(400), "Bad Request", UNTYPED),
   http("gateway 403", 403, undefined, "Forbidden", UNTYPED),
@@ -457,13 +484,15 @@ const API_KEY_NOISE = 1;
 
 /**
  * raw: the error as the SDK throws it. cause: inside an Error as its cause. sdk retry: the AI SDK
- * retried it itself and gave up (RetryError), which it does only for a retryable status.
+ * retried it itself and gave up (RetryError), which it does only for a retryable status. proxy:
+ * an Anthropic error event that a proxy in front of Anthropic wrapped in a generic one (type
+ * `error`, the provider's body in its message), which the SDK gives no status.
  */
-const WRAPS = ["raw", "cause", "sdk retry"] as const;
+const WRAPS = ["raw", "cause", "sdk retry", "proxy"] as const;
 const SDK_RETRIED = (status: number | undefined): boolean =>
   status === 408 || status === 409 || status === 429 || (status !== undefined && status >= 500);
 
-const RETRY_AFTER_FORMS = ["none", "seconds", "ms", "http date"] as const;
+const RETRY_AFTER_FORMS = ["none", "seconds", "ms", "http date", "past http date"] as const;
 
 // The driver's wall clock while it runs: a whole second, so an HTTP date reads back exactly.
 const DRIVER_NOW = Date.UTC(2026, 5, 1, 12, 0, 0);
@@ -512,19 +541,23 @@ const failureHistory = (shapes: readonly FailureShape[]): fc.Arbitrary<FailureHi
  * The plan of a failure history. Legality: the SDK retries only a retryable HTTP status, a stream
  * event has no headers, only a rate limit carries a Retry-After, a transient failure may say
  * `x-should-retry: true` and a permanent one `false` (the opposite would change its documented
- * class), and an untyped gateway 4xx has no noise (wording is a limit).
+ * class), and an untyped gateway 4xx has neither noise nor `x-should-retry` (no rule decides
+ * what either does to it).
  */
 function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory): FailurePlan {
   const shape = shapes[history.shape];
   const isHttp = shape.wire === "http";
-  const wrap =
-    WRAPS[history.wrap] === "sdk retry" && !(isHttp && SDK_RETRIED(shape.status))
-      ? "raw"
-      : WRAPS[history.wrap];
+  const drawn = WRAPS[history.wrap];
+  const legal =
+    drawn === "sdk retry"
+      ? isHttp && SDK_RETRIED(shape.status)
+      : drawn !== "proxy" || (!isHttp && shape.name.startsWith("Anthropic"));
+  const wrap = legal ? drawn : "raw";
   const noise = shape.doc.kind === "untyped 4xx" ? 0 : history.noise;
   const shouldRetry = shape.doc.kind === "transient" ? "true" : "false";
   const headers: Record<string, string> = { ...shape.headers };
-  if (isHttp && history.header === 1) headers["x-should-retry"] = shouldRetry;
+  if (isHttp && history.header === 1 && shape.doc.kind !== "untyped 4xx")
+    headers["x-should-retry"] = shouldRetry;
   const retryAfterForm = shape.rateLimit === true ? RETRY_AFTER_FORMS[history.retryAfter] : "none";
   const seconds = history.seconds;
   let retryAfterMs: number | null = null;
@@ -537,6 +570,10 @@ function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory
   } else if (retryAfterForm === "http date") {
     headers["retry-after"] = new Date(DRIVER_NOW + seconds * 1000).toUTCString();
     retryAfterMs = seconds * 1000;
+  } else if (retryAfterForm === "past http date") {
+    // A date in the past (a clock behind the provider's) asks for no wait.
+    headers["retry-after"] = new Date(DRIVER_NOW - seconds * 1000).toUTCString();
+    retryAfterMs = 0;
   }
   return {
     shape,
@@ -555,7 +592,15 @@ function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory
 function failureError(plan: FailurePlan): Error {
   const { shape, message } = plan;
   let error: Error;
-  if (shape.wire === "event") {
+  if (plan.wrap === "proxy") {
+    const body = JSON.stringify({ type: "error", error: { type: shape.eventType, message } });
+    const wrapped = `unknown stream error: received error while streaming: ${body}`;
+    error = new StreamProviderError({
+      message: wrapped,
+      type: "error",
+      data: { type: "error", message: wrapped },
+    });
+  } else if (shape.wire === "event") {
     error = new StreamProviderError({
       message,
       type: shape.eventType,
@@ -692,6 +737,7 @@ const failureReached = (plan: FailurePlan): string[] => [
   ...(plan.shape.wire === "event" ? ["stream error event"] : []),
   ...(plan.wrap === "sdk retry" ? ["retried by the SDK first"] : []),
   ...(plan.wrap === "cause" ? ["wrapped as a cause"] : []),
+  ...(plan.wrap === "proxy" ? ["wrapped by a proxy"] : []),
   ...(plan.noise === API_KEY_NOISE ? ["an API key in the message"] : []),
   ...(plan.routeIndex === GATEWAY_ROUTE ? ["gateway route"] : []),
   ...(plan.headers["x-should-retry"] === "false" ? ["x-should-retry: false"] : []),
@@ -708,17 +754,15 @@ const transientShape = (name: string): number =>
 oracleProperty({
   id: "retry-classes-transient-failures-retry",
   owns: [
-    "src/node/services/turnEngine/streamErrors.ts#buildStreamErrorPayload",
-    "src/node/services/turnEngine/streamErrors.ts#categorizeError",
+    "src/node/services/turnEngine/streamErrors.ts#classifyDocumentedFailure",
     "src/common/utils/errors/classify429Capacity.ts#classify429Capacity",
-    "src/node/services/utils/sendMessageError.ts#coerceStreamErrorTypeForMessage",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableStreamError",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableSendError",
     "src/node/services/retryManager.ts#RetryManager.handleStreamFailure",
   ],
   law: {
     statement:
-      "For every documented transient failure (408, 409, a 429 without a billing code, a 500 without x-should-retry: false, 502, 503, 504, 529; the stream events overloaded_error, api_error, rate_limit_error and timeout_error; OpenAI rate_limit_exceeded, slow_down, server_is_overloaded and previous_response_not_found; Gemini RESOURCE_EXHAUSTED, UNAVAILABLE and DEADLINE_EXCEEDED), on any route, raw, as a cause or after the SDK's own retries, and whatever its message says, the type buildStreamErrorPayload gives it is one RetryManager schedules a retry for, and for a 429 that retry comes no sooner than its Retry-After (seconds, milliseconds or an HTTP date).",
+      "For every documented transient failure (408, 409, a 429 without a billing code, a 500 without x-should-retry: false, 502, 503, 504, 529; the stream events overloaded_error, api_error, rate_limit_error and timeout_error; OpenAI rate_limit_exceeded, slow_down, server_is_overloaded and previous_response_not_found; Gemini RESOURCE_EXHAUSTED, UNAVAILABLE and DEADLINE_EXCEEDED), on any route, raw, as a cause, after the SDK's own retries or (an Anthropic event) wrapped by a proxy in a generic error event, and whatever its message says, the type buildStreamErrorPayload gives it is one RetryManager schedules a retry for, and for a 429 that retry comes no sooner than its Retry-After (seconds, milliseconds or an HTTP date, where a date in the past asks for no wait).",
     authority: `${DOCS_AUTHORITY} src/common/orpc/schemas/errors.ts: "rate_limit", // 429 rate limiting. streamErrors.ts buildStreamErrorPayload: "Xum's auto-retry must not come back sooner than the provider asked". ${DECISION}`,
     limits:
       "Failures known only by their wording (transport errors, a gateway that rewrites the body) are not judged. A Retry-After on a status other than 429, or past MAX_RETRY_AFTER_DELAY_MS (retryState.ts), is not judged, nor the backoff.",
@@ -733,8 +777,10 @@ oracleProperty({
       "Retry-After in seconds",
       "Retry-After in ms",
       "Retry-After as an HTTP date",
+      "Retry-After in the past",
       "retried by the SDK first",
       "wrapped as a cause",
+      "wrapped by a proxy",
       "an API key in the message",
       "gateway route",
     ],
@@ -760,6 +806,39 @@ oracleProperty({
           seconds: 30,
         }),
       })),
+      {
+        name: "a 429 with a Retry-After in the past",
+        enters: ["Retry-After in the past"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: transientShape("Gemini 429 RESOURCE_EXHAUSTED"),
+          retryAfter: RETRY_AFTER_FORMS.indexOf("past http date"),
+        }),
+      },
+      ...(
+        [
+          "Anthropic overloaded_error event",
+          "Anthropic rate_limit_error event counting tokens",
+          "Anthropic timeout_error event",
+        ] as const
+      ).map((name) => ({
+        name: `a proxy-wrapped ${name}`,
+        enters: ["stream error event", "wrapped by a proxy"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: transientShape(name),
+          wrap: WRAPS.indexOf("proxy"),
+        }),
+      })),
+      {
+        name: "an OpenAI response.failed server error that counts tokens",
+        enters: ["stream error event"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: transientShape("OpenAI response.failed server_error"),
+          noise: NOISE.indexOf(" Count your input tokens."),
+        }),
+      },
       {
         name: "a 429 the SDK retried, with a Retry-After",
         enters: ["retried by the SDK first", "Retry-After in seconds"],
@@ -835,6 +914,7 @@ oracleProperty({
     ...(plan.retryAfterForm === "seconds" ? ["Retry-After in seconds"] : []),
     ...(plan.retryAfterForm === "ms" ? ["Retry-After in ms"] : []),
     ...(plan.retryAfterForm === "http date" ? ["Retry-After as an HTTP date"] : []),
+    ...(plan.retryAfterForm === "past http date" ? ["Retry-After in the past"] : []),
   ],
   // The model: the retry is owed, no sooner than the Retry-After the response carries.
   model: (plan) => ({ minDelayMs: plan.retryAfterMs ?? 0 }),
@@ -906,12 +986,7 @@ const UNTYPED_4XX_LIMIT = 10;
 oracleProperty({
   id: "retry-classes-permanent-failures-never-retry",
   owns: [
-    "src/node/services/turnEngine/streamErrors.ts#buildStreamErrorPayload",
-    "src/node/services/turnEngine/streamErrors.ts#categorizeError",
-    "src/node/services/turnEngine/streamErrors.ts#categorizeAPICallError",
-    "src/node/services/turnEngine/streamErrors.ts#categorizeStructuredError",
-    "src/node/services/turnEngine/streamErrors.ts#categorizeErrorMessage",
-    "src/node/services/turnEngine/streamErrors.ts#describeProviderStreamError",
+    "src/node/services/turnEngine/streamErrors.ts#classifyDocumentedFailure",
     "src/common/utils/errors/classify429Capacity.ts#classify429Capacity",
     "src/node/services/utils/sendMessageError.ts#coerceStreamErrorTypeForMessage",
     "src/common/utils/messages/retryEligibility.ts#isNonRetryableStreamError",
@@ -922,10 +997,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every documented permanent failure (a 401, a 402, a typed 4xx: invalid_request_error, permission_error, PERMISSION_DENIED, INVALID_ARGUMENT or another documented 403; a 404 not_found_error; a 429 with a documented billing or spend code; a 500 with x-should-retry: false), as an HTTP response or a stream event, on any route, raw, as a cause or after the SDK's own retries, and whatever its message says, RetryManager abandons at the first failure, and a billing or credential failure (401, 402, a billing code, billing_error, authentication_error) gets a provider config-fixable type. For every untyped gateway 4xx, the first failure schedules a retry and its type allows 10 in a row.",
+      "For every documented permanent failure (a 401, a 402, a typed 4xx: invalid_request_error, permission_error, PERMISSION_DENIED, INVALID_ARGUMENT or another documented 403; a 404 not_found_error; a 429 with a documented billing or spend code; a 500 with x-should-retry: false), as an HTTP response or a stream event, on any route, raw, as a cause, after the SDK's own retries or (an Anthropic event) wrapped by a proxy in a generic error event, and whatever its message says, RetryManager abandons at the first failure, and a billing or credential failure (401, 402, a billing code, billing_error, authentication_error) gets a provider config-fixable type. For every untyped gateway 4xx, the first failure schedules a retry and its type allows 10 in a row.",
     authority: `${DOCS_AUTHORITY} retryEligibility.ts PROVIDER_CONFIG_FIXABLE_STREAM_ERRORS: "Error types that should NOT be auto-retried because they require user action". ${DECISION}`,
     limits:
-      "A billing failure that only its wording tells apart (Anthropic's spend-limit 400) is judged as never retried, not as config-fixable. An untyped gateway 4xx with a message the wording rules read (an API key, a model, a context) is not generated. A 403 or 404 that a gateway rewrites is not judged.",
+      "A billing failure that only its wording tells apart (Anthropic's spend-limit 400) is judged as never retried, not as config-fixable. An untyped gateway 4xx with a message the wording rules read (an API key, a model, a context) or with x-should-retry is not generated, and x-should-retry: false decides only a 5xx here (every other failure that carries it is permanent already). A 403 or 404 that a gateway rewrites is not judged.",
   },
   histories: {
     arbitrary: permanentHistory,
@@ -940,6 +1015,7 @@ oracleProperty({
       "a billing stream event",
       "retried by the SDK first",
       "wrapped as a cause",
+      "wrapped by a proxy",
       "an API key in the message",
     ],
     measured: ["gateway route"],
@@ -1040,6 +1116,32 @@ oracleProperty({
           noise: 0,
         }),
       })),
+      ...(
+        [
+          "Anthropic billing_error event",
+          "Anthropic permission_error event",
+          "Anthropic authentication_error event",
+          "Anthropic invalid_request_error event",
+          "Anthropic not_found_error event",
+        ] as const
+      ).map((name) => ({
+        name: `a proxy-wrapped ${name}`,
+        enters: ["stream error event", "wrapped by a proxy"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: permanentShape(name),
+          wrap: WRAPS.indexOf("proxy"),
+        }),
+      })),
+      {
+        name: "an OpenAI insufficient_quota event",
+        enters: ["stream error event", "a billing code on a 429"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: permanentShape("OpenAI response.failed insufficient_quota"),
+          noise: 0,
+        }),
+      },
       {
         name: "a billing stream event",
         enters: ["stream error event", "a billing stream event"],
@@ -1285,6 +1387,9 @@ function resolveRuns(history: RunHistory): RunPlan {
   return { force: history.force, steps };
 }
 
+// The types with a limit above 0, whose exhausted flag every step reads.
+const BOUNDED_TYPES = ["api", "request_too_large"] as const;
+
 interface StepExpectation {
   /** report: RetryManager's answer; fire: the retries that start. */
   answer?: "auto-retry-scheduled" | "auto-retry-abandoned";
@@ -1293,6 +1398,8 @@ interface StepExpectation {
   limit?: number | null;
   /** restart: the startup abandon check must honor the marker the session saved. */
   honored?: true;
+  /** Every step: hasExhaustedRetryLimit of each bounded type, after the step. */
+  bounded: Record<(typeof BOUNDED_TYPES)[number], boolean>;
 }
 
 /**
@@ -1313,25 +1420,32 @@ function expectRuns(plan: RunPlan): StepExpectation[] {
   };
   let run: { type: string; count: number } | null = null;
   let retryPending = false;
+  const exhaustedOf = (type: string): boolean => {
+    const bound = boundOf(type);
+    return bound !== null && run?.type === type && run.count > bound;
+  };
+  const bounded = () => ({
+    api: exhaustedOf("api"),
+    request_too_large: exhaustedOf("request_too_large"),
+  });
   return plan.steps.map((step): StepExpectation => {
     if (step.kind === "fire") {
       const starts = retryPending ? 1 : 0;
       retryPending = false;
-      return { starts };
+      return { starts, bounded: bounded() };
     }
     if (step.kind === "success") {
       run = null;
       retryPending = false;
-      return {};
+      return { bounded: bounded() };
     }
     if (step.kind === "restart") {
       const k = limitOf(step.type);
       const usedUp = k === 0 || (k !== null && run?.type === step.type && run.count > k);
-      const bound = boundOf(step.type);
-      const exhausted = bound !== null && run?.type === step.type && run.count > bound;
+      const owed = { exhausted: exhaustedOf(step.type), bounded: bounded() };
       run = null;
       retryPending = false;
-      return usedUp ? { exhausted, honored: true } : { exhausted };
+      return usedUp ? { ...owed, honored: true } : owed;
     }
     const k = step.deferred ? null : limitOf(step.type);
     const repeatsPending = step.repeat && retryPending;
@@ -1344,17 +1458,34 @@ function expectRuns(plan: RunPlan): StepExpectation[] {
     const count = run?.type === step.type ? run.count : 0;
     const retries = k === null || (k > 0 && count <= k) || step.deferred;
     retryPending = retries;
-    const bound = boundOf(step.type);
     return {
       answer: retries ? "auto-retry-scheduled" : "auto-retry-abandoned",
-      exhausted: bound !== null && run?.type === step.type && run.count > bound,
+      exhausted: exhaustedOf(step.type),
       limit: step.deferred ? null : limitOf(step.type) === 0 ? null : limitOf(step.type),
+      bounded: bounded(),
     };
   });
 }
 
 // Past every backoff (60 s at most); runs carry no Retry-After.
 const FIRE_AFTER_MS = 60_000;
+
+/**
+ * What a report's first event says, as its type requires it: an abandon names its reason, a
+ * scheduled retry a positive attempt number, a delay and the time it was scheduled. The values of
+ * the attempt, the delay and the time are not judged.
+ */
+function eventShape(retryEvent: RetryStatusEvent | undefined): Record<string, unknown> | null {
+  if (retryEvent?.type === "auto-retry-abandoned") return { reason: retryEvent.reason };
+  if (retryEvent?.type !== "auto-retry-scheduled") return null;
+  return {
+    wellFormed:
+      Number.isInteger(retryEvent.attempt) &&
+      retryEvent.attempt > 0 &&
+      Number.isFinite(retryEvent.delayMs) &&
+      Number.isFinite(retryEvent.scheduledAt),
+  };
+}
 
 /**
  * Runs the plan through one RetryManager on a test clock, as AgentSession does: each failure is
@@ -1383,6 +1514,12 @@ async function driveRuns(
       clock.runner
     );
   let retries = fresh();
+  // Each bounded type's exhausted flag, whatever the step's type: a run of another type, or none,
+  // has used up no bounded type's limit.
+  const bounded = () =>
+    Object.fromEntries(
+      BOUNDED_TYPES.map((type) => [type, attempt(() => retries.hasExhaustedRetryLimit(type))])
+    );
   try {
     for (const [index, step] of plan.steps.entries()) {
       const checkpoint = `step ${index}`;
@@ -1397,8 +1534,10 @@ async function driveRuns(
         observe(checkpoint, {
           threw: "threw" in handled ? handled.threw : null,
           answer: events[0]?.type ?? "no event",
+          event: eventShape(events[0]),
           exhausted: retries.hasExhaustedRetryLimit(step.type),
           limit: getConsecutiveAutoRetryLimit(step.type) ?? null,
+          bounded: bounded(),
         });
       } else if (step.kind === "fire") {
         starts = 0;
@@ -1406,13 +1545,16 @@ async function driveRuns(
         observe(checkpoint, {
           starts,
           started: events.filter((e) => e.type === "auto-retry-starting").length,
+          bounded: bounded(),
         });
       } else if (step.kind === "success") {
         retries.handleStreamSuccess();
+        observe(checkpoint, { bounded: bounded() });
       } else {
         observe(checkpoint, {
           exhausted: retries.hasExhaustedRetryLimit(step.type),
           honored: isStartupAbandonReason(step.type),
+          bounded: bounded(),
         });
         retries.dispose();
         retries = fresh();
@@ -1580,7 +1722,6 @@ oracleProperty({
     for (const [index, owed] of expected.entries()) {
       const checkpoint = `step ${index}`;
       const step = plan.steps[index];
-      if (step.kind === "success") continue;
       const seen = observed(observations, checkpoint) as Record<string, unknown> | undefined;
       if (seen === undefined) return violation(checkpoint, "the driver recorded nothing", law);
       if (typeof seen.threw === "string")
@@ -1620,6 +1761,25 @@ oracleProperty({
           `a restart after a used-up ${what} run would retry it: its marker is not honored`,
           law
         );
+      const event = seen.event as { reason?: unknown; wellFormed?: unknown } | null | undefined;
+      if (
+        step.kind === "report" &&
+        owed.answer === "auto-retry-abandoned" &&
+        event?.reason !== step.type
+      )
+        return violation(checkpoint, `${what}: the abandon names ${String(event?.reason)}`, law);
+      if (owed.answer === "auto-retry-scheduled" && event?.wellFormed !== true)
+        return violation(checkpoint, `${what}: the scheduled retry event is malformed`, law);
+      const flags = seen.bounded as Record<string, Outcome<boolean>>;
+      for (const type of BOUNDED_TYPES) {
+        const flag = flags[type];
+        if (!("returned" in flag) || flag.returned !== owed.bounded[type])
+          return violation(
+            checkpoint,
+            `after ${what}, hasExhaustedRetryLimit(${type}) is ${JSON.stringify(flag)}, not ${owed.bounded[type]}`,
+            law
+          );
+      }
     }
     return pass;
   },
@@ -1635,6 +1795,23 @@ oracleProperty({
             ? {
                 ...observation,
                 value: { ...value, answer: "auto-retry-scheduled", exhausted: false },
+              }
+            : observation;
+        }),
+    },
+    {
+      name: "an api run still used up after a success",
+      law: "bounded types stay bounded",
+      history: { constructed: "a success after ten api failures" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const value = observation.value as Record<string, unknown>;
+          return Object.keys(value).length === 1 && "bounded" in value
+            ? {
+                ...observation,
+                value: {
+                  bounded: { api: { returned: true }, request_too_large: { returned: false } },
+                },
               }
             : observation;
         }),

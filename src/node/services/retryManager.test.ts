@@ -167,6 +167,19 @@ describe("RetryManager", () => {
     expect(manager.isRetryPending).toBe(true);
   });
 
+  it("a never-retried failure ends the run before it", async () => {
+    const { manager } = createRetryManager();
+
+    manager.handleStreamFailure({ type: "request_too_large" });
+    await adjustPastAnyBackoff();
+    manager.handleStreamFailure({ type: "authentication" });
+    expect(manager.isRetryPending).toBe(false);
+
+    // The next request_too_large is the first of a new run, so it retries.
+    manager.handleStreamFailure({ type: "request_too_large" });
+    expect(manager.isRetryPending).toBe(true);
+  });
+
   it("non-retryable error cancels pending retryable timer", async () => {
     const { manager, onRetry, events } = createRetryManager();
 

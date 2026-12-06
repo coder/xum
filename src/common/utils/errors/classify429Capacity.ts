@@ -10,6 +10,13 @@ const BILLING_429_MARKERS = [
   "add credits",
   "credit balance",
   "hard limit",
+  // Spend caps and usage limits keep failing until the user raises them: Anthropic's
+  // error.details.error_code and OpenAI's billing error codes (credit_balance_exhausted,
+  // {organization,project,api_key}_spend_limit_exceeded, organization_usage_limit_exceeded).
+  "enforced_spend_limit_reached",
+  "credit_balance_exhausted",
+  "spend_limit_exceeded",
+  "usage_limit_exceeded",
 ] as const;
 
 function stringifyData(data: unknown): string {
