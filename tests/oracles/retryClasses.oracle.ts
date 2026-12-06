@@ -45,13 +45,15 @@
  * retry and the next abandons; a deferred retry or a repeated report counts nothing, another type
  * or a success starts the count over, and a restart after a used-up run starts none ("bounded types
  * stay bounded"). Never-retried types have k = 0; the force-all-retryable debug flag lifts every k.
- * For every byte-limit failure (a 413, a request_too_large event, Google's payload-size text), the
- * type is request_too_large, which retries once ("byte limits retry once"). For every 408 or 409
- * the SDK retried and gave up on, the type is retry_failed ("the SDK's give-up is retry_failed").
- * For every rate limit, the payload carries its Retry-After when it is zero or more, and none when
- * it is negative, malformed or past ("a rate limit carries its Retry-After"). For every failure
- * with no documented signal, the type is the one its words give, and building it never throws
- * ("undocumented failures go by their words").
+ * For every byte-limit failure (a 413, a body or event typed request_too_large, Google's
+ * payload-size text), the type is request_too_large, which retries once ("byte limits retry
+ * once"). For every 408 or 409 the SDK retried and gave up on, the type is retry_failed ("the
+ * SDK's give-up is retry_failed"). For every rate limit, the payload carries its Retry-After when
+ * it is zero or more, and none when it is negative, malformed or past ("a rate limit carries its
+ * Retry-After"). For every failure with no documented signal, the type is the one its words give,
+ * and building it never throws ("undocumented failures go by their words"). For every attempt and
+ * Retry-After, `calculateRetryDelay` returns a finite delay when both are usable and throws when
+ * either is not ("a retry delay needs usable inputs").
  *
  * The model is a table: each documented failure with the class its docs give it, and each type
  * with its k. The histories cross every documented shape with four routes, message noise (an API
@@ -79,6 +81,7 @@ import {
   isProviderConfigFixableError,
   isStartupAbandonReason,
 } from "@/common/utils/messages/retryEligibility";
+import { calculateRetryDelay } from "@/common/utils/messages/retryState";
 import { makeTestEffectRunner } from "@/node/services/di/testEffectRunner";
 import { RetryManager, type RetryStatusEvent } from "@/node/services/retryManager";
 import { buildStreamErrorPayload } from "@/node/services/turnEngine/streamErrors";
@@ -1130,7 +1133,8 @@ oracleProperty({
         `type ${result.errorType}: RetryManager answered ${firstEvent(result.verdict)}, not a scheduled retry`,
         law
       );
-    if ((scheduled.delayMs ?? 0) < expected.minDelayMs)
+    // A delay that is no number is no wait at all: NaN is never at least the floor.
+    if (!((scheduled.delayMs ?? Number.NaN) >= expected.minDelayMs))
       return violation(
         "retry manager",
         `the retry comes after ${scheduled.delayMs} ms, before the provider's Retry-After of ${expected.minDelayMs} ms`,
@@ -1165,6 +1169,23 @@ oracleProperty({
                 value: {
                   threw: null,
                   events: [{ type: "auto-retry-scheduled", attempt: 1, delayMs: 2000 }],
+                },
+              }
+            : observation
+        ),
+    },
+    {
+      name: "a retry whose delay is no number",
+      law: "transient failures retry",
+      history: { constructed: "a 429 with Retry-After in seconds" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "retry manager"
+            ? {
+                ...observation,
+                value: {
+                  threw: null,
+                  events: [{ type: "auto-retry-scheduled", attempt: 1, delayMs: Number.NaN }],
                 },
               }
             : observation
@@ -2108,6 +2129,13 @@ const BYTE_LIMIT_SHAPES: readonly FailureShape[] = [
   ),
   http("a proxy's bare 413", 413, undefined, "Request Entity Too Large", BYTES),
   http(
+    "Anthropic request_too_large type off 413",
+    400,
+    anthropicBody("request_too_large"),
+    "Request exceeds the maximum allowed number of bytes.",
+    BYTES
+  ),
+  http(
     "Gemini 400 request payload size",
     400,
     geminiBody(400, "INVALID_ARGUMENT"),
@@ -2150,6 +2178,7 @@ const BYTE_LIMIT_STATES = [
   "stream error event",
   "wrapped by a proxy",
   "only looks like a byte limit",
+  "a typed byte limit off 413",
 ];
 
 oracleProperty({
@@ -2164,10 +2193,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every byte-limit failure, the type is request_too_large: the first failure schedules a retry and the second in a row abandons. Byte-limit failures are an HTTP 413 (Anthropic request_too_large, or a proxy\'s bare 413); a request_too_large stream event, raw (the SDK gives it 413) or wrapped by a proxy; Google\'s "Request payload size exceeds the limit"; and a body saying "request entity too large" or "payload too large" that names no tokens or context. "Request too large" text that names tokens or context, and OpenAI\'s "Request too large for <model> ... tokens per min" 429, are not byte limits.',
-    authority: `streamErrors.ts REQUEST_TOO_LARGE_PATTERN: "Bytes, not tokens: context_exceeded recovery does not shrink attachments". retryEligibility.ts CONSECUTIVE_AUTO_RETRY_LIMITS: request_too_large: 1, "The retry is smaller (AgentSession drops older tool attachments); another one is not". agentSession.requestTooLarge.test.ts. Anthropic errors page: 413 request_too_large; @ai-sdk/anthropic getAnthropicStreamErrorMetadata gives the event 413. ${DELEGATED_DECISION} (PL-1).`,
+      'For every byte-limit failure, the type is request_too_large: the first failure schedules a retry and the second in a row abandons. Byte-limit failures are an HTTP 413 (Anthropic request_too_large, or a proxy\'s bare 413); a 4xx other than a 401, 402 or 429 whose body is typed request_too_large, whatever its words; a request_too_large stream event, raw (the SDK gives it 413) or wrapped by a proxy; Google\'s "Request payload size exceeds the limit"; and a body saying "request entity too large" or "payload too large" that names no tokens or context. "Request too large" text that names tokens or context, and OpenAI\'s "Request too large for <model> ... tokens per min" 429, are not byte limits.',
+    authority: `streamErrors.ts REQUEST_TOO_LARGE_PATTERN: "Bytes, not tokens: context_exceeded recovery does not shrink attachments". retryEligibility.ts CONSECUTIVE_AUTO_RETRY_LIMITS: request_too_large: 1, "The retry is smaller (AgentSession drops older tool attachments); another one is not". agentSession.requestTooLarge.test.ts. Anthropic errors page: 413 request_too_large; @ai-sdk/anthropic getAnthropicStreamErrorMetadata gives the event 413. streamErrors.test.ts: "Anthropic request_too_large type off 413". ${DELEGATED_DECISION} (PL-1, PL-6).`,
     limits:
-      "A byte-limit body on a 5xx is not judged: a 5xx is a server error first. The second failure's abandon is judged through the type's limit, which \"bounded types stay bounded\" runs.",
+      "A byte-limit body on a 5xx is not judged: a 5xx is a server error first. A typed body off 413 is drawn on a 400 only; a 401, 402 or 429 is decided by its status first. The second failure's abandon is judged through the type's limit, which \"bounded types stay bounded\" runs.",
   },
   work: { ratio: 1 },
   histories: {
@@ -2205,6 +2234,16 @@ oracleProperty({
         }),
       },
       {
+        name: "a typed request_too_large 400 that names tokens",
+        enters: ["a typed byte limit off 413"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: byteLimitShape("Anthropic request_too_large type off 413"),
+          wrap: 0,
+          noise: TOKENS_NOISE,
+        }),
+      },
+      {
         name: "a proxy-wrapped request_too_large event that names tokens",
         enters: ["stream error event", "wrapped by a proxy"],
         build: (base: FailureHistory): FailureHistory => ({
@@ -2235,6 +2274,9 @@ oracleProperty({
     ...(plan.shape.status === 413 && plan.shape.wire === "http" ? ["a 413"] : []),
     ...(plan.shape.wordsOnly === true ? ["a byte limit only its words name"] : []),
     ...(plan.shape.doc.kind === "not a byte limit" ? ["only looks like a byte limit"] : []),
+    ...(plan.shape.name === "Anthropic request_too_large type off 413"
+      ? ["a typed byte limit off 413"]
+      : []),
   ],
   // The model: whether the failure is a byte limit.
   model: (plan) => plan.shape.doc,
@@ -2266,6 +2308,20 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "payload"
             ? { ...observation, value: { returned: { errorType: "api", retryAfterMs: null } } }
+            : observation
+        ),
+    },
+    {
+      name: "a typed byte limit off 413 classed by its words",
+      law: "byte limits retry once",
+      history: { constructed: "a typed request_too_large 400 that names tokens" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "payload"
+            ? {
+                ...observation,
+                value: { returned: { errorType: "request_rejected", retryAfterMs: null } },
+              }
             : observation
         ),
     },
@@ -2652,6 +2708,161 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "payload"
             ? { ...observation, value: { returned: { errorType: "authentication" } } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "a retry delay needs usable inputs"
+// ---------------------------------------------------------------------------------------------
+
+/** Attempts: whole numbers from 0, and ones no counter gives (negative, fractional, no number). */
+const DELAY_ATTEMPTS = [0, 1, 2, 6, 7, 40, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY] as const;
+/**
+ * Retry-After values in ms: none, zero, within and past MAX_RETRY_AFTER_DELAY_MS, and ones no
+ * header gives (negative, no number, infinite).
+ */
+const DELAY_RETRY_AFTERS = [
+  undefined,
+  0,
+  250,
+  12_000,
+  900_000,
+  -1,
+  Number.NaN,
+  Number.POSITIVE_INFINITY,
+  Number.NEGATIVE_INFINITY,
+] as const;
+
+interface DelayHistory {
+  attempt: number;
+  retryAfter: number;
+}
+
+interface DelayPlan {
+  attempt: number;
+  retryAfterMs: number | undefined;
+}
+
+const delayHistory: fc.Arbitrary<DelayHistory> = fc.record({
+  attempt: fc.nat({ max: DELAY_ATTEMPTS.length - 1 }),
+  retryAfter: fc.nat({ max: DELAY_RETRY_AFTERS.length - 1 }),
+});
+const delayAttempt = (attempt: number): number =>
+  DELAY_ATTEMPTS.findIndex((value) => Object.is(value, attempt));
+const delayRetryAfter = (retryAfterMs: number | undefined): number =>
+  DELAY_RETRY_AFTERS.findIndex((value) => Object.is(value, retryAfterMs));
+
+const usableAttempt = (attempt: number): boolean => Number.isInteger(attempt) && attempt >= 0;
+const usableRetryAfter = (retryAfterMs: number | undefined): boolean =>
+  retryAfterMs === undefined || (Number.isFinite(retryAfterMs) && retryAfterMs >= 0);
+
+oracleProperty({
+  id: "retry-classes-retry-delay-needs-usable-inputs",
+  owns: ["src/common/utils/messages/retryState.ts#calculateRetryDelay"],
+  law: {
+    statement:
+      "For every attempt that is not a whole number of at least 0, or Retry-After that is not a finite number of at least 0, calculateRetryDelay throws instead of returning a delay. For every usable input, attempt 0 included, it returns a finite delay.",
+    authority: `retryState.ts asserts: "calculateBackoffDelay: attempt must be >= 0", "calculateRetryDelay: retryAfterMs must be a finite non-negative number". Callers that pass unchecked values: mockAiRouter.ts scenarios (retryAfterMs), workspaceGoalService.ts (calculateBackoffDelay). ${DELEGATED_DECISION} (PL-7).`,
+    limits:
+      'The delay\'s size is judged by "transient failures retry" (no sooner than the Retry-After) and "bounded types stay bounded", not here.',
+  },
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: delayHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: ["attempt 0", "an unusable attempt", "an unusable Retry-After", "no Retry-After"],
+    measured: ["a Retry-After past the bound"],
+    constructed: [
+      {
+        name: "attempt 0 with a Retry-After",
+        enters: ["attempt 0"],
+        build: (base: DelayHistory): DelayHistory => ({
+          ...base,
+          attempt: delayAttempt(0),
+          retryAfter: delayRetryAfter(12_000),
+        }),
+      },
+      ...([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY] as const).map((attempt) => ({
+        name: `an unusable attempt: ${String(attempt)}`,
+        enters: ["an unusable attempt", "no Retry-After"],
+        build: (base: DelayHistory): DelayHistory => ({
+          ...base,
+          attempt: delayAttempt(attempt),
+          retryAfter: delayRetryAfter(undefined),
+        }),
+      })),
+      ...([-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY] as const).map(
+        (retryAfterMs) => ({
+          name: `an unusable Retry-After: ${String(retryAfterMs)}`,
+          enters: ["an unusable Retry-After"],
+          build: (base: DelayHistory): DelayHistory => ({
+            ...base,
+            attempt: delayAttempt(1),
+            retryAfter: delayRetryAfter(retryAfterMs),
+          }),
+        })
+      ),
+    ],
+  },
+  resolve: (history): DelayPlan => ({
+    attempt: DELAY_ATTEMPTS[history.attempt],
+    retryAfterMs: DELAY_RETRY_AFTERS[history.retryAfter],
+  }),
+  reached: (plan) => [
+    ...(plan.attempt === 0 ? ["attempt 0"] : []),
+    ...(usableAttempt(plan.attempt) ? [] : ["an unusable attempt"]),
+    ...(usableRetryAfter(plan.retryAfterMs) ? [] : ["an unusable Retry-After"]),
+    ...(plan.retryAfterMs === undefined ? ["no Retry-After"] : []),
+    ...(plan.retryAfterMs === 900_000 ? ["a Retry-After past the bound"] : []),
+  ],
+  // The model: whether both inputs are usable.
+  model: (plan) => usableAttempt(plan.attempt) && usableRetryAfter(plan.retryAfterMs),
+  driver: (plan, observe) => {
+    observe(
+      "delay",
+      attempt(() => calculateRetryDelay(plan.attempt, plan.retryAfterMs))
+    );
+  },
+  check: (_plan, observations, usable) => {
+    const law = "a retry delay needs usable inputs";
+    const delay = observed(observations, "delay") as Outcome<number> | undefined;
+    if (delay === undefined) return violation("delay", "the driver recorded no delay", law);
+    if (!usable)
+      return "threw" in delay
+        ? pass
+        : violation("delay", `an unusable input gave the delay ${String(delay.returned)}`, law);
+    if ("threw" in delay) return violation("delay", `a usable input threw ${delay.threw}`, law);
+    return Number.isFinite(delay.returned)
+      ? pass
+      : violation("delay", `a usable input gave the delay ${String(delay.returned)}`, law);
+  },
+  calibrations: [
+    {
+      name: "a NaN Retry-After that returns NaN",
+      law: "a retry delay needs usable inputs",
+      history: { constructed: "an unusable Retry-After: NaN" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "delay"
+            ? { ...observation, value: { returned: Number.NaN } }
+            : observation
+        ),
+    },
+    {
+      name: "attempt 0 refused",
+      law: "a retry delay needs usable inputs",
+      history: { constructed: "attempt 0 with a Retry-After" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "delay"
+            ? {
+                ...observation,
+                value: { threw: "AssertionError: calculateBackoffDelay: attempt must be >= 0" },
+              }
             : observation
         ),
     },
