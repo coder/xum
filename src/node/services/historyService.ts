@@ -33,6 +33,7 @@ import {
   readHistoryControlEvidenceFromLatestBoundary,
   type HistoryControlRow,
   type BoundedHistoryScanOptions,
+  parseHistoryRow,
 } from "./historyScanner";
 import {
   scanHistoryReplacementRows,
@@ -123,7 +124,12 @@ import {
 } from "@/node/services/subagentTranscriptArtifacts";
 import { isRefusalFinishReason } from "@/common/utils/messages/refusalFinishReason";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isNonNegativeInteger, isPositiveInteger } from "@/common/utils/numbers";
+import {
+  isNonNegativeInteger,
+  isPositiveInteger,
+  isSafeNonNegativeInteger,
+} from "@/common/utils/numbers";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   historyWriteLockPath,
   isWorkspaceRemovalTombstoned,
@@ -140,16 +146,18 @@ const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
 
-/** The floor file's `next`; malformed, negative or fractional values read as 0 (self-healing). */
+/**
+ * The floor file's `next`; malformed, negative, fractional and unsafe values read as 0
+ * (self-healing): allocation counts only safe sequences (isSafeNonNegativeInteger).
+ */
 function parseHistorySequenceFloor(text: string): number {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    const next = isPlainObject(parsed) ? parsed.next : undefined;
+    return isSafeNonNegativeInteger(next) ? next : 0;
   } catch {
     return 0;
   }
-  const next = typeof parsed === "object" && parsed !== null && "next" in parsed && parsed.next;
-  return isNonNegativeInteger(next) ? next : 0;
 }
 
 const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary";
@@ -640,6 +648,49 @@ class TruncateRecoveryError extends Error {}
 
 /** Size of each chunk when scanning the file in reverse (256KB covers typical post-compaction content). */
 const REVERSE_READ_CHUNK_SIZE = 256 * 1024;
+
+/** One line of a history file: its bytes without the newline, and where they start. */
+interface HistoryFileLine {
+  offset: number;
+  bytes: Buffer;
+}
+
+/**
+ * The lines of the first `size` bytes of an open history file, newest first, in one batch per
+ * chunk read (the file's first line comes last, alone). Lines split on raw 0x0A bytes, which never
+ * occur inside a multi-byte UTF-8 sequence, so a chunk boundary that splits a character corrupts
+ * neither a line nor its offset. Empty lines and empty batches are yielded too; every reader skips
+ * them as no row.
+ */
+async function* historyLinesBackward(
+  handle: fs.FileHandle,
+  size: number
+): AsyncGenerator<HistoryFileLine[]> {
+  // The start of a line whose rest a later chunk held. It holds no newline.
+  let carryover = Buffer.alloc(0);
+  // Chunk by index, not by a moving offset, so every chunk is read once and the loop always ends.
+  for (let index = Math.ceil(size / REVERSE_READ_CHUNK_SIZE) - 1; index >= 0; index--) {
+    const readStart = index * REVERSE_READ_CHUNK_SIZE;
+    const chunk = Buffer.alloc(Math.min(size, readStart + REVERSE_READ_CHUNK_SIZE) - readStart);
+    await handle.read(chunk, 0, chunk.length, readStart);
+    // Contiguous file bytes [readStart, readStart + buffer.length).
+    const buffer = Buffer.concat([chunk, carryover]);
+    // latin1 decodes one character per byte, so each part's length is its byte length.
+    const parts = buffer.toString("latin1").split("\n");
+    const lines: HistoryFileLine[] = [];
+    let end = buffer.length;
+    for (let part = parts.length - 1; part > 0; part--) {
+      const start = end - parts[part].length;
+      lines.push({ offset: readStart + start, bytes: buffer.subarray(start, end) });
+      end = start - 1;
+    }
+    // A copy, so the carried bytes do not keep the whole chunk alive.
+    carryover = Buffer.from(buffer.subarray(0, end));
+    yield lines;
+  }
+  // The file's first line, which no chunk ended.
+  yield [{ offset: 0, bytes: carryover }];
+}
 
 /** String-search needles for context boundary lines. */
 const BOUNDARY_NEEDLES = [
@@ -1402,7 +1453,8 @@ export class HistoryService {
     const messages: MuxMessage[] = [];
     for (let i = 0; i < lines.length; i++) {
       try {
-        const message = normalize(JSON.parse(lines[i]) as unknown);
+        // The row rule of parseHistoryRow: whitespace around a row follows trim().
+        const message = normalize(JSON.parse(lines[i].trim()) as unknown);
         if (message) messages.push(message);
       } catch (parseError) {
         log.warn(
@@ -1968,95 +2020,20 @@ export class HistoryService {
     } catch {
       return null;
     }
-    if (fileSize === 0) return null;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let readEnd = fileSize;
-      // Raw bytes of the incomplete first line from the previous (rightward) chunk.
-      // Kept as Buffer (not string) so multi-byte chars split at chunk boundaries
-      // don't corrupt byte offsets via UTF-8 replacement characters.
-      let carryoverBytes = Buffer.alloc(0);
       let skipped = 0;
-
-      while (readEnd > 0) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        // Combine with carryover (the start of a line whose tail was in the previous chunk).
-        // The combined buffer represents contiguous file bytes [readStart, readStart + buffer.length).
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        // Find \n byte positions in the raw buffer for accurate byte offsets.
-        // 0x0A never appears inside multi-byte UTF-8 sequences, so this is byte-safe
-        // even when a chunk boundary splits a multibyte character.
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          // No newlines — entire buffer is one partial line, carry it all forward
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        // Bytes before the first \n are an incomplete line — carry forward
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Scan complete lines in reverse. Each line occupies
-        // [newlinePositions[nl] + 1, nextNewline) in the buffer.
-        for (let nl = newlinePositions.length - 1; nl >= 0; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue; // empty line
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8");
-          if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-            try {
-              const msg = JSON.parse(line) as MuxMessage;
-              if (isDurableContextBoundaryMarker(msg)) {
-                if (skipped < skip) {
-                  skipped++;
-                } else {
-                  return readStart + lineStart;
-                }
-              }
-            } catch {
-              // Malformed line — not a real boundary, skip
-            }
-          }
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line (accumulated in carryover)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8");
-        if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-          try {
-            const msg = JSON.parse(line) as MuxMessage;
-            if (isDurableContextBoundaryMarker(msg)) {
-              if (skipped < skip) {
-                // Not enough boundaries in the file to satisfy skip
-                return null;
-              }
-              return 0;
-            }
-          } catch {
-            // skip
-          }
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        for (const line of lines) {
+          const text = line.bytes.toString("utf-8");
+          if (!BOUNDARY_NEEDLES.some((needle) => text.includes(needle))) continue;
+          // The provider read's row rule: rotation seals only behind a boundary it can see.
+          const msg = parseHistoryRow(text);
+          if (!msg || !isDurableContextBoundaryMarker(msg)) continue;
+          if (skipped >= skip) return line.offset;
+          skipped++;
         }
       }
-
       return null;
     } finally {
       await fh.close();
@@ -2076,19 +2053,12 @@ export class HistoryService {
     try {
       const buffer = Buffer.alloc(tailSize);
       await fh.read(buffer, 0, tailSize, byteOffset);
-      const lines = buffer
+      // Lines that are no row are skipped (self-healing), as every history read does.
+      return buffer
         .toString("utf-8")
         .split("\n")
-        .filter((l) => l.trim());
-      const messages: MuxMessage[] = [];
-      for (const line of lines) {
-        try {
-          messages.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-        } catch {
-          // Skip malformed lines — same self-healing behavior as readChatHistory
-        }
-      }
-      return messages;
+        .map(parseHistoryRow)
+        .filter((message): message is MuxMessage => message !== null);
     } finally {
       await fh.close();
     }
@@ -2098,8 +2068,8 @@ export class HistoryService {
    * Read the last N messages from a history file by scanning it in reverse.
    * Much cheaper than a full read when only the tail is needed.
    *
-   * Uses raw byte scanning for \n positions (same approach as findLastBoundaryByteOffset)
-   * so that chunk boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
+   * Reads the lines of historyLinesBackward, as findLastBoundaryByteOffset does, so chunk
+   * boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
    */
   private async readLastMessagesFromFile(filePath: string, n: number): Promise<MuxMessage[]> {
     let fileSize: number;
@@ -2109,72 +2079,19 @@ export class HistoryService {
     } catch {
       return [];
     }
-    if (fileSize === 0) return [];
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
       const collected: MuxMessage[] = [];
-      let readEnd = fileSize;
-      let carryoverBytes = Buffer.alloc(0);
-
-      while (readEnd > 0 && collected.length < n) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Parse complete lines in reverse, stopping once we have enough
-        for (let nl = newlinePositions.length - 1; nl >= 0 && collected.length < n; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue;
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8").trim();
-          if (line.length === 0) continue;
-          try {
-            collected.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // Skip malformed lines
-          }
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line if we still need more
-      if (collected.length < n && carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          try {
-            collected.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // skip
-          }
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        for (const line of lines) {
+          // Stop reading once there are enough.
+          if (collected.length >= n) return collected.reverse();
+          const message = parseHistoryRow(line.bytes.toString("utf-8"));
+          if (message) collected.push(message);
         }
       }
-
       // Reverse to restore chronological order
-      collected.reverse();
-      return collected;
+      return collected.reverse();
     } finally {
       await fh.close();
     }
@@ -2190,7 +2107,7 @@ export class HistoryService {
     return data === null
       ? []
       : this.parseMessages(data, logLabel, (value) =>
-          normalizePersistedMessage(value as MuxMessage)
+          isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null
         );
   }
 
@@ -2222,7 +2139,7 @@ export class HistoryService {
 
   /**
    * Read a history file from start to end in chunks, calling visitor with each
-   * batch of parsed messages and the original trimmed lines. Uses raw byte scanning for \n to handle
+   * batch of parsed messages and the raw bytes of its lines. Uses raw byte scanning for \n to handle
    * multi-byte UTF-8 safely at chunk boundaries.
    *
    * Returns false when the visitor stopped iteration early, true otherwise —
@@ -2230,11 +2147,7 @@ export class HistoryService {
    */
   private async iterateForward(
     filePath: string,
-    visitor: (
-      messages: MuxMessage[],
-      rawLines: readonly string[],
-      rawBytes: Buffer
-    ) => boolean | void | Promise<boolean | void>
+    visitor: (messages: MuxMessage[], rawBytes: Buffer) => boolean | void | Promise<boolean | void>
   ): Promise<boolean> {
     let fileSize: number;
     try {
@@ -2246,8 +2159,6 @@ export class HistoryService {
       }
       throw error;
     }
-    if (fileSize === 0) return true;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
       let readPos = 0;
@@ -2264,18 +2175,11 @@ export class HistoryService {
         const rawChunk = allocation.subarray(0, bytesRead);
         readPos += bytesRead;
 
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([carryoverBytes, rawChunk]) : rawChunk;
+        const buffer = Buffer.concat([carryoverBytes, rawChunk]);
 
         // Find the last \n to split complete lines from the trailing incomplete line.
         // 0x0A is byte-safe (never inside multi-byte UTF-8 sequences).
-        let lastNewline = -1;
-        for (let b = buffer.length - 1; b >= 0; b--) {
-          if (buffer[b] === 0x0a) {
-            lastNewline = b;
-            break;
-          }
-        }
+        const lastNewline = buffer.lastIndexOf(0x0a);
 
         if (lastNewline === -1) {
           // No newline in entire buffer — carry everything forward
@@ -2287,42 +2191,24 @@ export class HistoryService {
         const completeText = buffer.subarray(0, lastNewline).toString("utf-8");
         carryoverBytes = Buffer.from(buffer.subarray(lastNewline + 1));
 
-        const messages: MuxMessage[] = [];
-        const rawLines = completeText
+        // Lines that are no row are skipped (self-healing).
+        const messages = completeText
           .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean);
-        for (const trimmed of rawLines) {
-          try {
-            messages.push(normalizePersistedMessage(JSON.parse(trimmed) as MuxMessage));
-          } catch {
-            // Skip malformed lines — same self-healing behavior as readChatHistory
-          }
-        }
+          .map(parseHistoryRow)
+          .filter((message): message is MuxMessage => message !== null);
 
         if (messages.length > 0) {
-          const shouldContinue = await visitor(
-            messages,
-            rawLines,
-            buffer.subarray(0, lastNewline + 1)
-          );
+          const shouldContinue = await visitor(messages, buffer.subarray(0, lastNewline + 1));
           if (shouldContinue === false) return false;
         }
       }
 
-      // Handle remaining carryover (last line without trailing newline)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          let msg: MuxMessage;
-          try {
-            msg = normalizePersistedMessage(JSON.parse(line) as MuxMessage);
-          } catch {
-            return true; // Skip malformed JSON, but never swallow a visitor's I/O failure.
-          }
-          const shouldContinue = await visitor([msg], [line], carryoverBytes);
-          if (shouldContinue === false) return false;
-        }
+      // Handle remaining carryover (last line without trailing newline). A line that is no row
+      // is skipped, but a visitor's I/O failure is never swallowed.
+      const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
+      if (msg) {
+        const shouldContinue = await visitor([msg], carryoverBytes);
+        if (shouldContinue === false) return false;
       }
       return true;
     } finally {
@@ -2332,8 +2218,8 @@ export class HistoryService {
 
   /**
    * Read a history file from end to start in chunks, calling visitor with each
-   * batch of parsed messages (newest first within each chunk). Uses the same
-   * raw-byte \n scanning as findLastBoundaryByteOffset.
+   * batch of parsed messages (newest first within each chunk), from the lines of
+   * historyLinesBackward.
    *
    * Returns false when the visitor stopped iteration early, true otherwise.
    */
@@ -2351,73 +2237,17 @@ export class HistoryService {
       }
       throw error;
     }
-    if (fileSize === 0) return true;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let readEnd = fileSize;
-      let carryoverBytes = Buffer.alloc(0);
-
-      while (readEnd > 0) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Parse complete lines in reverse (newest → oldest for backward iteration)
-        const messages: MuxMessage[] = [];
-        for (let nl = newlinePositions.length - 1; nl >= 0; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue;
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8").trim();
-          if (line.length === 0) continue;
-          try {
-            messages.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // Skip malformed lines
-          }
-        }
-
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        // Newest first; a line that is no row is skipped, and a visitor's failure is not
+        // swallowed.
+        const messages = lines
+          .map((line) => parseHistoryRow(line.bytes.toString("utf-8")))
+          .filter((message): message is MuxMessage => message !== null);
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages);
           if (shouldContinue === false) return false;
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line (accumulated in carryover)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          try {
-            const msg = normalizePersistedMessage(JSON.parse(line) as MuxMessage);
-            const shouldContinue = await visitor([msg]);
-            if (shouldContinue === false) return false;
-          } catch {
-            // Skip malformed line
-          }
         }
       }
       return true;
@@ -2600,18 +2430,16 @@ export class HistoryService {
     return oldest;
   }
 
+  /**
+   * Newest sequence allocation counts. An unsafe one (2^53, 1e300) counts for nothing, as a
+   * fraction does: above Number.MAX_SAFE_INTEGER, n + 1 can equal n and repeat a sequence.
+   */
   private getNewestHistorySequence(messages: readonly MuxMessage[]): number | undefined {
     let newest: number | undefined;
 
     for (const message of messages) {
       const sequence = message.metadata?.historySequence;
-      if (!isNonNegativeInteger(sequence)) {
-        continue;
-      }
-
-      if (newest === undefined || sequence > newest) {
-        newest = sequence;
-      }
+      if (isSafeNonNegativeInteger(sequence)) newest = Math.max(newest ?? sequence, sequence);
     }
 
     return newest;
@@ -2619,7 +2447,7 @@ export class HistoryService {
 
   /**
    * Newest sequence any row ever held: the persisted rows and the durable no-reuse floor.
-   * Allocation starts above it (getNextHistorySequence, refreshSequenceCounterUnderWriteLock).
+   * Allocation starts above it (refreshSequenceCounterUnderWriteLock).
    */
   private async getMaxHistorySequence(workspaceId: string): Promise<number> {
     const rowMax = await this.getMaxRowHistorySequence(workspaceId);
@@ -2690,13 +2518,10 @@ export class HistoryService {
   private async getMaxRowHistorySequence(workspaceId: string): Promise<number> {
     let maxSequence = -1;
 
-    // Full scan of the active file (cheap post-rotation; see getNextHistorySequence
+    // Full scan of the active file (cheap post-rotation; see refreshSequenceCounterUnderWriteLock
     // for why we don't trust the tail alone).
     await this.iterateForward(this.getChatHistoryPath(workspaceId), (messages) => {
-      const newest = this.getNewestHistorySequence(messages);
-      if (newest !== undefined && newest > maxSequence) {
-        maxSequence = newest;
-      }
+      maxSequence = Math.max(maxSequence, this.getNewestHistorySequence(messages) ?? -1);
     });
 
     // The archive holds strictly-older sequences than chat.jsonl, so it only
@@ -2714,10 +2539,7 @@ export class HistoryService {
   private async getArchiveTailMaxSequence(workspaceId: string): Promise<number> {
     let archiveMax = -1;
     await this.iterateBackward(this.getChatArchivePath(workspaceId), (messages) => {
-      const newest = this.getNewestHistorySequence(messages);
-      if (newest !== undefined && newest > archiveMax) {
-        archiveMax = newest;
-      }
+      archiveMax = Math.max(archiveMax, this.getNewestHistorySequence(messages) ?? -1);
       return archiveMax === -1; // keep scanning until any sequence is found
     });
     return archiveMax;
@@ -3316,7 +3138,7 @@ export class HistoryService {
     });
     const verifiedCopies = new Set<string>();
     if (candidates.size > 0) {
-      await this.iterateForward(archivePath, (_messages, _rawLines, rawBytes) => {
+      await this.iterateForward(archivePath, (_messages, rawBytes) => {
         for (const line of splitHistoryLines(rawBytes)) {
           const key = fingerprint(line);
           if (candidates.delete(key)) verifiedCopies.add(key);
@@ -3903,25 +3725,13 @@ export class HistoryService {
   }
 
   /**
-   * Get or initialize the next history sequence number for a workspace.
+   * The next free history sequence of a workspace. Every path that assigns sequences calls
+   * refreshSequenceCounterUnderWriteLock first, under the write lock, so the counter is set.
    */
-  private async getNextHistorySequence(workspaceId: string): Promise<number> {
-    // Check if we already have it in memory.
-    const cachedCounter = this.sequenceCounters.get(workspaceId);
-    if (cachedCounter !== undefined) {
-      return cachedCounter;
-    }
-
-    // User rationale: a stale partial or hand-edited chat.jsonl can leave an old
-    // historySequence at the tail. Initializing from the tail would make the next
-    // live message look like an edit/truncation to the renderer, so scan for max.
-    const nextSeqNum = (await this.getMaxHistorySequence(workspaceId)) + 1;
-    assert(
-      isNonNegativeInteger(nextSeqNum),
-      "next history sequence counter must be a non-negative integer"
-    );
-    this.sequenceCounters.set(workspaceId, nextSeqNum);
-    return nextSeqNum;
+  private getNextHistorySequence(workspaceId: string): number {
+    const next = this.sequenceCounters.get(workspaceId);
+    assert(next !== undefined, "refresh the sequence counter before assigning a sequence");
+    return next;
   }
 
   /**
@@ -3935,73 +3745,31 @@ export class HistoryService {
       const workspaceDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(workspaceDir);
 
-      // DEBUG: Log message append with caller stack trace
-      const stack = new Error().stack?.split("\n").slice(2, 6).join("\n") ?? "no stack";
-      log.debug(
-        `[HISTORY APPEND] workspaceId=${workspaceId} role=${message.role} id=${message.id}`
-      );
-      log.debug(`[HISTORY APPEND] Call stack:\n${stack}`);
-
-      // Ensure message has a history sequence number
-      if (!message.metadata) {
-        // Create metadata with history sequence
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-        assert(
-          isNonNegativeInteger(nextSeqNum),
-          "getNextHistorySequence must return a non-negative integer"
+      // A message without a sequence takes the next one; one that brings its own keeps it. The
+      // next comes from the persisted max, so a stale recovered row cannot regress the counter and
+      // make the next live append look like a user edit/truncation in the renderer.
+      const next = this.getNextHistorySequence(workspaceId);
+      const sequence = message.metadata?.historySequence ?? next;
+      if (sequence < next) {
+        return Err(
+          `Refusing to append stale historySequence ${sequence}; next sequence is ${next}`
         );
-        message.metadata = {
-          historySequence: nextSeqNum,
-        };
-        this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
-      } else {
-        // Message already has metadata, but may need historySequence assigned
-        const existingSeqNum = message.metadata.historySequence;
-        if (existingSeqNum !== undefined) {
-          assert(
-            isNonNegativeInteger(existingSeqNum),
-            "appendToHistory requires historySequence to be a non-negative integer when provided"
-          );
-
-          // Already has a history sequence. Initialize from persisted max first so a stale
-          // recovered row cannot regress the counter and make the next live append look like
-          // a user edit/truncation in the renderer.
-          const currentCounter = await this.getNextHistorySequence(workspaceId);
-          assert(
-            isNonNegativeInteger(currentCounter),
-            "history sequence counter must remain a non-negative integer"
-          );
-          if (existingSeqNum < currentCounter) {
-            return Err(
-              `Refusing to append stale historySequence ${existingSeqNum}; next sequence is ${currentCounter}`
-            );
-          }
-          this.sequenceCounters.set(workspaceId, existingSeqNum + 1);
-        } else {
-          // Has metadata but no historySequence, assign one
-          const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-          assert(
-            isNonNegativeInteger(nextSeqNum),
-            "getNextHistorySequence must return a non-negative integer"
-          );
-          message.metadata = {
-            ...message.metadata,
-            historySequence: nextSeqNum,
-          };
-          this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
-        }
       }
+      // An unsafe sequence (2^53, 1e300, or past Number.MAX_SAFE_INTEGER once the sequences are
+      // exhausted) would leave the counter where n + 1 can equal n.
+      if (!isSafeNonNegativeInteger(sequence)) {
+        return Err(
+          `Refusing to append historySequence ${String(sequence)}; it is not a safe non-negative integer`
+        );
+      }
+      message.metadata = { ...message.metadata, historySequence: sequence };
+      this.sequenceCounters.set(workspaceId, sequence + 1);
 
       // Store the message with workspace context
       const historyEntry = {
         ...message,
         workspaceId,
       };
-
-      // DEBUG: Log assigned sequence number
-      log.debug(
-        `[HISTORY APPEND] Assigned historySequence=${message.metadata.historySequence ?? "unknown"} role=${message.role}`
-      );
 
       await this.fenceContextResetUnderHistoryLock(workspaceId, [message]);
       await this.getAppendProvenance(workspaceId).appendChat(
@@ -4245,13 +4013,17 @@ export class HistoryService {
    * the lock lands — a foreign backend may have appended rows with higher
    * sequences, or removed rows and raised the no-reuse floor, since this
    * process last looked — and a stale assignment would duplicate a foreign
-   * row's sequence (updateHistory() replaces the first row matching a
-   * sequence, so a duplicate lets a later stream finalization overwrite an
-   * unrelated foreign row). Advance-only: delete/truncate flows reserve their
+   * row's sequence (citations name a row by its sequence, see
+   * reserveRemovedHistorySequencesUnderWriteLock, and updateHistory() finds a
+   * row by its message id and checks that sequence). Advance-only: delete/truncate flows reserve their
    * removed sequences in the floor file instead
    * (reserveRemovedHistorySequencesUnderWriteLock). Same cost class as the
    * recovery scan that precedes every operation (active file is bounded by
    * rotation).
+   *
+   * User rationale: a stale partial or hand-edited chat.jsonl can leave an old
+   * historySequence at the tail. Initializing from the tail would make the next
+   * live message look like an edit/truncation to the renderer, so scan for max.
    */
   private async refreshSequenceCounterUnderWriteLock(workspaceId: string): Promise<void> {
     const persistedNext = (await this.getMaxHistorySequence(workspaceId)) + 1;
@@ -5050,7 +4822,7 @@ export class HistoryService {
           message.metadata?.historySequence === undefined,
           "appendManyToHistory messages must not carry pre-assigned historySequence values"
         );
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
+        const nextSeqNum = this.getNextHistorySequence(workspaceId);
         assert(
           isNonNegativeInteger(nextSeqNum),
           "getNextHistorySequence must return a non-negative integer"
@@ -5718,7 +5490,7 @@ export class HistoryService {
           summaryMessage.metadata?.historySequence === undefined,
           "persistBoundaryWithTailCopies append expects an unsequenced summary"
         );
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
+        const nextSeqNum = this.getNextHistorySequence(workspaceId);
         persistedSummary = {
           ...summaryMessage,
           metadata: { ...summaryMessage.metadata, historySequence: nextSeqNum },
@@ -5733,7 +5505,7 @@ export class HistoryService {
           copy.metadata?.historySequence === undefined,
           "persistBoundaryWithTailCopies expects unsequenced tail copies"
         );
-        const seq = await this.getNextHistorySequence(workspaceId);
+        const seq = this.getNextHistorySequence(workspaceId);
         const persistedCopy = { ...copy, metadata: { ...copy.metadata, historySequence: seq } };
         this.sequenceCounters.set(workspaceId, seq + 1);
         appended.set(copy, persistedCopy);

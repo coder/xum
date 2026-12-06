@@ -18,40 +18,23 @@ export function isDurableCompactedMarker(
 }
 
 export function isDurableCompactionBoundaryMarker(message: MuxMessage | undefined): boolean {
-  if (message?.metadata?.compactionBoundary !== true) {
-    return false;
-  }
-
-  if (message.role !== "assistant") {
-    return false;
-  }
-
   // Self-healing read path: malformed persisted boundary metadata should be ignored,
   // not crash request assembly.
-  if (!isDurableCompactedMarker(message.metadata.compacted)) {
-    return false;
-  }
-
-  const epoch = message.metadata.compactionEpoch;
-  if (!isPositiveInteger(epoch)) {
-    return false;
-  }
-
-  return true;
+  return (
+    message?.role === "assistant" &&
+    message.metadata?.compactionBoundary === true &&
+    isDurableCompactedMarker(message.metadata.compacted) &&
+    isPositiveInteger(message.metadata.compactionEpoch)
+  );
 }
 
 export function isDurableContextResetBoundaryMarker(message: MuxMessage | undefined): boolean {
-  if (message?.metadata?.contextBoundaryKind !== CONTEXT_BOUNDARY_KINDS.RESET) {
-    return false;
-  }
-
   // Context resets are transcript structure, not model content. Persist them as
   // assistant rows so existing chat event and display plumbing can carry them.
-  if (message.role !== "assistant") {
-    return false;
-  }
-
-  return true;
+  return (
+    message?.role === "assistant" &&
+    message.metadata?.contextBoundaryKind === CONTEXT_BOUNDARY_KINDS.RESET
+  );
 }
 
 export function getContextBoundaryKind(

@@ -703,7 +703,7 @@ test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate
 # way agents run the oracles (see "Oracle tests" in AGENTS.md). Add a new oracle's owned source
 # to ORACLE_SOURCES (comma-separated). Exit 0 means the check completed, whatever its gaps, and
 # even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
-ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts
+ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/common/utils/messages/compactionBoundary.ts
 ORACLE_GAPS_ARGS ?= --seed 1
 
 test-oracles: node_modules/.installed ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--only <id>"]
