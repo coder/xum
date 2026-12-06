@@ -12,6 +12,16 @@ function mimeTypeFor(result: OkReadResult): string {
   return "text/plain;charset=utf-8";
 }
 
+/** The read the panel may offer for download, or null when saving it would not give the file. */
+export function downloadableArtifact(result: ArtifactReadResult): OkReadResult | null {
+  if (result.status !== "ok") return null;
+  // Text arrives decoded as UTF-8 with U+FFFD for invalid bytes (e.g. Windows-1252 files).
+  // Downloading would re-encode that string and save different bytes than the file on disk,
+  // so such files are not downloadable here; the original stays in the artifacts folder.
+  const lossyText = result.encoding === "utf8" && result.content.includes("\uFFFD");
+  return lossyText ? null : result;
+}
+
 /** Blob of the artifact's bytes from an already completed read (no extra backend route). */
 export function artifactToBlob(result: OkReadResult): Blob {
   if (result.encoding === "base64") {

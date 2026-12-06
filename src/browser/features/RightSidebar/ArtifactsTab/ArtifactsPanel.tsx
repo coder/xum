@@ -53,7 +53,7 @@ import {
 } from "./artifactAnnotation";
 import { ArtifactAnnotationPopover } from "./ArtifactAnnotationPopover";
 import { shareArtifactListing, useArtifactsPanelListing } from "./agentInterfaceView";
-import { downloadArtifact } from "./artifactDownload";
+import { downloadableArtifact, downloadArtifact } from "./artifactDownload";
 import { ArtifactPinMenu } from "./ArtifactPinMenu";
 import { useArtifactInteractions } from "./useArtifactInteractions";
 import { useArtifactsRefreshTick } from "./useArtifactsRefreshTick";
@@ -805,14 +805,7 @@ export function ArtifactsPanel(props: {
 
   const currentRead = readKey != null && readState?.key === readKey ? readState : null;
   const currentResult = currentRead?.result ?? null;
-  // Text arrives decoded as UTF-8 with U+FFFD for invalid bytes (e.g. Windows-1252 files).
-  // Downloading would re-encode that string and save different bytes than the file on disk,
-  // so such files are not downloadable here; the original stays in the artifacts folder.
-  const lossyText =
-    currentResult?.status === "ok" &&
-    currentResult.encoding === "utf8" &&
-    currentResult.content.includes("\uFFFD");
-  const downloadableResult = currentResult?.status === "ok" && !lossyText ? currentResult : null;
+  const downloadableResult = currentResult == null ? null : downloadableArtifact(currentResult);
 
   const viewerBody =
     selected == null && !waitingForPinned ? null : currentRead?.result ? (
