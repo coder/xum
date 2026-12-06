@@ -465,7 +465,7 @@ function adaptiveModelOffThinking(capabilityModel: string): AdaptiveThinkingShap
 }
 
 /**
- * The canonical `anthropic:claude-*` id of a Claude model on Bedrock, or null for
+ * The canonical `anthropic:claude-*` id of a Claude model on Bedrock, or undefined for
  * other models. Cross-region inference profiles (`us.`, `global.` ...) keep the
  * `bedrock:` origin, and Bedrock ids end in -vN[:M]; both defeat the anchored
  * capability matchers (a missed "rejects disabled" match would send a 400).
@@ -473,10 +473,10 @@ function adaptiveModelOffThinking(capabilityModel: string): AdaptiveThinkingShap
 function bedrockClaudeCapabilityModel(
   formatProvider: string | undefined,
   capabilityModel: string
-): string | null {
-  if (formatProvider !== "bedrock") return null;
+): string | undefined {
+  if (formatProvider !== "bedrock") return undefined;
   const match = /(?:^|[.:])(claude-[a-z0-9-]+?)(?:-v\d+(?::\d+)?)?$/i.exec(capabilityModel);
-  return match ? `anthropic:${match[1].toLowerCase()}` : null;
+  return match ? `anthropic:${match[1].toLowerCase()}` : undefined;
 }
 
 /**
@@ -731,9 +731,8 @@ export function anthropicBetweenToolsRouteAvailable(
   routeProvider: ProviderName | undefined,
   providersConfig: ProvidersConfigMap | null | undefined
 ): boolean {
-  if (!resolveOptionsCanonicalModel(modelString, providersConfig).startsWith("anthropic:")) {
-    return false;
-  }
+  // Each route checks the Anthropic origin itself: an `anthropic:` string on the built-in
+  // provider, the canonical model inside anthropicTypedCoderRoute on Coder.
   if (routeProvider === "anthropic") {
     const anthropicConfig = providersConfig?.anthropic;
     return (
