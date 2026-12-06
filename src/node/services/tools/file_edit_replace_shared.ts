@@ -143,15 +143,20 @@ export interface LineBreakView {
 }
 
 export function lineBreakView(content: string): LineBreakView {
-  // Where each `\r\n` sits in `text`: the k-th one is k characters left of its place in the file.
-  const pairs = Array.from(content.matchAll(/\r\n/g), (pair, k) => pair.index - k);
-  let passed = 0;
+  // Neither the text nor the walk keeps anything per pair, and no regex replaces a million of
+  // them (Codex security review: an array of every `\r\n` and two replaces took 43 MiB on a
+  // 1 MiB file of CRLF).
+  let read = 0;
+  let reached = 0;
   return {
-    text: normalizeNewlinesToLF(content),
+    text: content.split("\r\n").join("\n").split("\r").join("\n"),
     at: (index) => {
-      // Past the last pair, `pairs[passed]` is undefined and the comparison false.
-      while (pairs[passed] < index) passed++;
-      return index + passed;
+      // A `\r\n` is one character of `text` and two of the file.
+      while (read < index) {
+        reached += content.startsWith("\r\n", reached) ? 2 : 1;
+        read++;
+      }
+      return reached;
     },
   };
 }
