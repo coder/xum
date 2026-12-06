@@ -1,3 +1,4 @@
+import CoreTransferable
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -8,6 +9,34 @@ nonisolated struct PickedFile: Sendable {
     var filename: String
     /// Nil when the source does not say (the file's extension decides then).
     var mediaType: String?
+}
+
+/// An image pasted into the composer's field. Text-only items carry none: the field pastes
+/// those itself.
+nonisolated struct PastedImage: Transferable, Equatable {
+    var data: Data
+    var type: UTType
+
+    /// The first representation the item has wins: PNG keeps a screenshot lossless, so it goes
+    /// before the JPEG copy some apps put beside it.
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .png) { PastedImage(data: $0, type: .png) }
+        DataRepresentation(importedContentType: .jpeg) { PastedImage(data: $0, type: .jpeg) }
+        DataRepresentation(importedContentType: .image) { PastedImage(data: $0, type: sniffedType($0)) }
+    }
+
+    /// An item that only says "image" (HEIC from Photos, for one) is named by its bytes.
+    static func sniffedType(_ data: Data) -> UTType {
+        CGImageSourceCreateWithData(data as CFData, nil).flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) } ?? .png
+    }
+
+    static func files(_ images: [PastedImage]) -> [PickedFile] {
+        images.enumerated().map { i, image in
+            let name = images.count == 1 ? "image" : "image-\(i + 1)"
+            return PickedFile(data: image.data, filename: "\(name).\(image.type.preferredFilenameExtension ?? "png")",
+                              mediaType: image.type.preferredMIMEType)
+        }
+    }
 }
 
 /// A provider file part (`FilePartSchema`): a `data:` URL sent inline with the message.
