@@ -100,6 +100,19 @@ struct InlineSkillsTests {
         // For a known plugin the user meant one of its skills: no fallback to a bare `pstack`.
         let pstackSkill = listed + [InvocableSkill(name: "pstack", description: "A bare skill", scope: "global")]
         #expect(InlineSkills.refs(in: "$pstack:missing", skills: pstackSkill).isEmpty)
+        // A plugin is known by any listed skill, also one the user cannot invoke.
+        let modelOnly = [InvocableSkill(name: "pstack", description: "A bare skill", scope: "global"),
+                         InvocableSkill(name: "tdd", description: "Model only", scope: "global", userInvocable: false, pluginName: "pstack")]
+        #expect(InlineSkills.refs(in: "$pstack:tdd $pstack:missing", skills: modelOnly).isEmpty)
+    }
+
+    /// A long pasted message with many code spans: the scan stays linear (a quadratic one took
+    /// seconds before Send returned).
+    @Test func scanningALongMessageStaysFast() {
+        let text = String(repeating: "`code` text ", count: 20_000) + "$tdd"
+        let start = ContinuousClock.now
+        #expect(names(text) == ["tdd"])
+        #expect(ContinuousClock.now - start < .seconds(2))
     }
 
     @Test func refsJoinTheMessagesMetadataAndASlashRefWins() {

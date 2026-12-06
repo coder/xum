@@ -169,9 +169,11 @@ nonisolated enum InlineSkills {
         let t = Array(text)
         let code = codeRanges(t)
         var out: [Candidate] = []
-        var i = 0
+        var i = 0, next = 0
         while i < t.count {
-            if let r = code.first(where: { $0.contains(i) }) { i = r.upperBound; continue }
+            // The ranges are sorted and disjoint: one pass over them keeps the scan linear.
+            while next < code.count, code[next].upperBound <= i { next += 1 }
+            if next < code.count, code[next].contains(i) { i = code[next].upperBound; continue }
             guard t[i] == "$", saneLeft(t, i), i + 1 < t.count, isStart(t[i + 1]) else { i += 1; continue }
             var end = i + 2
             while end < t.count, isContinuation(t[end]) { end += 1 }
@@ -237,18 +239,18 @@ nonisolated enum InlineSkills {
         var seen = Set<String>()
         var refs: [Ref] = []
         for c in candidates(text) where seen.insert(c.name).inserted {
-            guard let skill = find(invocable, c.name) ?? proseFallback(c, invocable) else { continue }
+            guard let skill = find(invocable, c.name) ?? proseFallback(c, listed: skills, invocable: invocable) else { continue }
             refs.append(Ref(skillName: skill.name, scope: skill.scope, source: "inline"))
         }
         return dedupe(refs)
     }
 
-    /// `$tdd:notes` loads `tdd` only when no listed skill belongs to a plugin `tdd`: for a known
-    /// plugin the user meant one of its skills.
-    private static func proseFallback(_ c: Candidate, _ skills: [InvocableSkill]) -> InvocableSkill? {
+    /// `$tdd:notes` loads `tdd` only when no listed skill belongs to a plugin `tdd`, invocable or
+    /// not: for a known plugin the user meant one of its skills.
+    private static func proseFallback(_ c: Candidate, listed: [InvocableSkill], invocable: [InvocableSkill]) -> InvocableSkill? {
         guard let fallback = c.fallback, let plugin = lookup(c.name)?.plugin,
-              !skills.contains(where: { $0.pluginName == plugin }) else { return nil }
-        return find(skills, fallback)
+              !listed.contains(where: { $0.pluginName == plugin }) else { return nil }
+        return find(invocable, fallback)
     }
 
     /// dedupeAgentSkillRefs: the first ref per skill. A slash invocation's own ref comes first, so
