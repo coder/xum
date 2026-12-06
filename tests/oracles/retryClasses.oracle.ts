@@ -45,8 +45,9 @@
  *
  * The model is a table: each documented failure with the class its docs give it, and each type
  * with its k. The histories cross every documented shape with four routes, message noise (an API
- * key, tokens, a limit), a cause wrapper, the SDK's own RetryError or a proxy's generic error
- * event, `x-should-retry` and the Retry-After forms; and runs of failures with repeats, deferred retries, type switches,
+ * key, tokens, a limit, a quoted body), a cause wrapper, the SDK's own RetryError or a proxy's
+ * generic error event, a 429 body the SDK could not parse, `x-should-retry` and the Retry-After
+ * forms; and runs of failures with repeats, deferred retries, type switches,
  * successes and restarts. The driver builds each failure as the AI SDK does, calls
  * `buildStreamErrorPayload`, and hands its type to a real RetryManager on a test clock; it records
  * what RetryManager emits, its exhausted flag, and the startup abandon check a restart runs. For
@@ -106,6 +107,14 @@ interface FailureShape {
   /** Event: the event's error type and code. */
   eventType?: string;
   eventCode?: string;
+  /** Event: more fields of the event's error object (Anthropic's `details`). */
+  eventFields?: Readonly<Record<string, unknown>>;
+  /**
+   * Its documented code reaches Xum only inside a proxy's wrapper: the provider SDK's own parse
+   * keeps no `details` (@ai-sdk/anthropic's stream error chunk schema has none), so the raw event
+   * carries no documented code.
+   */
+  proxyOnly?: boolean;
   headers?: Readonly<Record<string, string>>;
   /** A 429 rate limit, which may carry a Retry-After (O5, A13). */
   rateLimit?: boolean;
@@ -143,8 +152,9 @@ const event = (
   status: number | undefined,
   message: string,
   doc: DocClass,
-  eventCode?: string
-): FailureShape => ({ name, wire: "event", status, eventType, eventCode, message, doc });
+  eventCode?: string,
+  extra: Partial<FailureShape> = {}
+): FailureShape => ({ name, wire: "event", status, eventType, eventCode, message, doc, ...extra });
 
 /** Documented transient failures ("transient failures retry"). */
 const TRANSIENT_SHAPES: readonly FailureShape[] = [
@@ -295,6 +305,16 @@ const TRANSIENT_SHAPES: readonly FailureShape[] = [
     TRANSIENT,
     "server_error"
   ),
+  // OpenAI Responses' `error` event: the SDK keeps its type, `error`, and reads the status off
+  // its code, as for a proxy's generic event, but its message holds no body.
+  event(
+    "OpenAI error event rate_limit_exceeded",
+    "error",
+    429,
+    "Rate limit reached for requests",
+    TRANSIENT,
+    "rate_limit_exceeded"
+  ),
   event(
     "OpenAI response.failed rate_limit_exceeded",
     "response.failed",
@@ -336,6 +356,14 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
     "Your credit balance is too low to access the Anthropic API.",
     FIXABLE
   ),
+  // A typed 400 whose words name a full context window, which context recovery reads.
+  http(
+    "Anthropic 400 prompt is too long",
+    400,
+    anthropicBody("invalid_request_error"),
+    "prompt is too long: 210000 tokens > 200000 maximum",
+    NEVER
+  ),
   http(
     "Anthropic 403 permission_error",
     403,
@@ -373,6 +401,14 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
     openAIBody("invalid_request_error", "invalid_api_key"),
     "Incorrect API key provided",
     FIXABLE
+  ),
+  // OpenAI types an unknown model as an invalid request and names it in the code.
+  http(
+    "OpenAI 404 model_not_found",
+    404,
+    openAIBody("invalid_request_error", "model_not_found"),
+    "The model `gpt-nope` does not exist or you do not have access to it.",
+    NEVER
   ),
   http(
     "OpenAI 403 unsupported country",
@@ -444,11 +480,38 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
     FIXABLE
   ),
   event("Anthropic not_found_error event", "not_found_error", 404, "model: claude-nope", NEVER),
+  // A spend cap after a 200: only a proxy that passes Anthropic's body through keeps its code.
+  event(
+    "Anthropic rate_limit_error event enforced_spend_limit_reached",
+    "rate_limit_error",
+    429,
+    "You have reached your API usage limits.",
+    FIXABLE,
+    undefined,
+    { eventFields: { details: { error_code: "enforced_spend_limit_reached" } }, proxyOnly: true }
+  ),
   event(
     "OpenAI response.failed insufficient_quota",
     "response.failed",
     429,
     "You exceeded your current quota, please check your plan and billing details.",
+    FIXABLE,
+    "insufficient_quota"
+  ),
+  event(
+    "OpenAI error event insufficient_quota",
+    "error",
+    429,
+    "You exceeded your current quota",
+    FIXABLE,
+    "insufficient_quota"
+  ),
+  // The same failure with the message's first sentence only: its code alone names the billing.
+  event(
+    "OpenAI response.failed insufficient_quota, short message",
+    "response.failed",
+    429,
+    "You exceeded your current quota",
     FIXABLE,
     "insufficient_quota"
   ),
@@ -473,14 +536,17 @@ const ROUTES = [
 ] as const;
 const GATEWAY_ROUTE = 3;
 
-// Words a provider message may carry that the wording rules read: an API key, tokens, a limit.
+// Words a provider message may carry that the wording rules read: an API key, tokens, a limit,
+// and another failure's body quoted in it (only a proxy's generic event is read for a body).
 const NOISE = [
   "",
   " Check the API key you sent.",
   " Count your input tokens.",
   " Stay under the per-minute limit.",
+  ' The upstream said {"error":{"type":"overloaded_error"}}',
 ];
 const API_KEY_NOISE = 1;
+const QUOTED_BODY_NOISE = 4;
 
 /**
  * raw: the error as the SDK throws it. cause: inside an Error as its cause. sdk retry: the AI SDK
@@ -511,6 +577,8 @@ interface FailureHistory {
   header: number;
   retryAfter: number;
   seconds: number;
+  /** A 429's body: 0 the route's SDK parsed it, 1 it could not (another provider's shape). */
+  body: number;
 }
 
 interface FailurePlan {
@@ -524,6 +592,8 @@ interface FailurePlan {
   /** The Retry-After the response carries, in ms, or null. */
   retryAfterMs: number | null;
   retryAfterForm: (typeof RETRY_AFTER_FORMS)[number];
+  /** The SDK could not parse the body: the error has the status text and the raw body only. */
+  unparsedBody: boolean;
 }
 
 const failureHistory = (shapes: readonly FailureShape[]): fc.Arbitrary<FailureHistory> =>
@@ -535,14 +605,17 @@ const failureHistory = (shapes: readonly FailureShape[]): fc.Arbitrary<FailureHi
     header: fc.nat({ max: 1 }),
     retryAfter: fc.nat({ max: RETRY_AFTER_FORMS.length - 1 }),
     seconds: fc.integer({ min: 5, max: 120 }),
+    body: fc.nat({ max: 1 }),
   });
 
 /**
  * The plan of a failure history. Legality: the SDK retries only a retryable HTTP status, a stream
  * event has no headers, only a rate limit carries a Retry-After, a transient failure may say
  * `x-should-retry: true` and a permanent one `false` (the opposite would change its documented
- * class), and an untyped gateway 4xx has neither noise nor `x-should-retry` (no rule decides
- * what either does to it).
+ * class), an untyped gateway 4xx has neither noise nor `x-should-retry` (no rule decides
+ * what either does to it), a code that only a proxy keeps comes wrapped by one, and only a 429's
+ * body may be one the SDK could not parse (createJsonErrorResponseHandler then keeps the raw body
+ * and the status text, and no data).
  */
 function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory): FailurePlan {
   const shape = shapes[history.shape];
@@ -552,7 +625,7 @@ function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory
     drawn === "sdk retry"
       ? isHttp && SDK_RETRIED(shape.status)
       : drawn !== "proxy" || (!isHttp && shape.name.startsWith("Anthropic"));
-  const wrap = legal ? drawn : "raw";
+  const wrap = shape.proxyOnly === true ? "proxy" : legal ? drawn : "raw";
   const noise = shape.doc.kind === "untyped 4xx" ? 0 : history.noise;
   const shouldRetry = shape.doc.kind === "transient" ? "true" : "false";
   const headers: Record<string, string> = { ...shape.headers };
@@ -585,6 +658,7 @@ function resolveFailure(shapes: readonly FailureShape[], history: FailureHistory
     headers,
     retryAfterMs,
     retryAfterForm,
+    unparsedBody: isHttp && shape.status === 429 && shape.body !== undefined && history.body === 1,
   };
 }
 
@@ -593,7 +667,10 @@ function failureError(plan: FailurePlan): Error {
   const { shape, message } = plan;
   let error: Error;
   if (plan.wrap === "proxy") {
-    const body = JSON.stringify({ type: "error", error: { type: shape.eventType, message } });
+    const body = JSON.stringify({
+      type: "error",
+      error: { type: shape.eventType, message, ...shape.eventFields },
+    });
     const wrapped = `unknown stream error: received error while streaming: ${body}`;
     error = new StreamProviderError({
       message: wrapped,
@@ -610,14 +687,15 @@ function failureError(plan: FailurePlan): Error {
     });
   } else {
     const body = shape.body?.(message);
+    const parsed = body !== undefined && !plan.unparsedBody;
     error = new APICallError({
-      message,
+      message: plan.unparsedBody ? "Too Many Requests" : message,
       url: "https://api.provider.test/v1/messages",
       requestBodyValues: {},
       statusCode: shape.status,
       responseHeaders: { "content-type": "application/json", ...plan.headers },
       responseBody: body === undefined ? message : JSON.stringify(body),
-      ...(body !== undefined ? { data: body } : {}),
+      ...(parsed ? { data: body } : {}),
     });
   }
   if (plan.wrap === "cause") return new Error("The stream failed.", { cause: error });
@@ -739,6 +817,8 @@ const failureReached = (plan: FailurePlan): string[] => [
   ...(plan.wrap === "cause" ? ["wrapped as a cause"] : []),
   ...(plan.wrap === "proxy" ? ["wrapped by a proxy"] : []),
   ...(plan.noise === API_KEY_NOISE ? ["an API key in the message"] : []),
+  ...(plan.noise === QUOTED_BODY_NOISE ? ["a body quoted in the message"] : []),
+  ...(plan.unparsedBody ? ["a body the SDK could not parse"] : []),
   ...(plan.routeIndex === GATEWAY_ROUTE ? ["gateway route"] : []),
   ...(plan.headers["x-should-retry"] === "false" ? ["x-should-retry: false"] : []),
 ];
@@ -767,6 +847,8 @@ oracleProperty({
     limits:
       "Failures known only by their wording (transport errors, a gateway that rewrites the body) are not judged. A Retry-After on a status other than 429, or past MAX_RETRY_AFTER_DELAY_MS (retryState.ts), is not judged, nor the backoff.",
   },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
   histories: {
     arbitrary: transientHistory,
     runs: 200,
@@ -782,9 +864,10 @@ oracleProperty({
       "wrapped as a cause",
       "wrapped by a proxy",
       "an API key in the message",
+      "a body the SDK could not parse",
       "gateway route",
     ],
-    measured: ["x-should-retry: false"],
+    measured: ["x-should-retry: false", "a body quoted in the message"],
     constructed: [
       {
         name: "a rate limit event counting tokens",
@@ -903,6 +986,25 @@ oracleProperty({
           shape: transientShape("OpenAI previous_response_not_found event"),
         }),
       },
+      {
+        name: "an OpenAI Responses error event",
+        enters: ["stream error event"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: transientShape("OpenAI error event rate_limit_exceeded"),
+        }),
+      },
+      {
+        name: "a rate limit whose body the SDK could not parse",
+        enters: ["a body the SDK could not parse", "Retry-After in seconds"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: transientShape("OpenAI 429 rate_limit_exceeded"),
+          wrap: 0,
+          body: 1,
+          retryAfter: RETRY_AFTER_FORMS.indexOf("seconds"),
+        }),
+      },
     ],
   },
   resolve: (history) => resolveFailure(TRANSIENT_SHAPES, history),
@@ -1002,6 +1104,8 @@ oracleProperty({
     limits:
       "A billing failure that only its wording tells apart (Anthropic's spend-limit 400) is judged as never retried, not as config-fixable. An untyped gateway 4xx with a message the wording rules read (an API key, a model, a context) or with x-should-retry is not generated, and x-should-retry: false decides only a 5xx here (every other failure that carries it is permanent already). A 403 or 404 that a gateway rewrites is not judged.",
   },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
   histories: {
     arbitrary: permanentHistory,
     runs: 200,
@@ -1017,6 +1121,8 @@ oracleProperty({
       "wrapped as a cause",
       "wrapped by a proxy",
       "an API key in the message",
+      "a body quoted in the message",
+      "a body the SDK could not parse",
     ],
     measured: ["gateway route"],
     constructed: [
@@ -1075,8 +1181,10 @@ oracleProperty({
       ...(
         [
           "Anthropic 400 invalid_request_error",
+          "Anthropic 400 prompt is too long",
           "Gemini 403 PERMISSION_DENIED",
           "OpenAI 403 unsupported country",
+          "OpenAI 404 model_not_found",
         ] as const
       ).map((name) => ({
         name: `a typed 4xx: ${name}`,
@@ -1160,6 +1268,46 @@ oracleProperty({
           noise: API_KEY_NOISE,
         }),
       },
+      // Where a billing code lives: only in the raw body, only in the event's code, or only in
+      // the message of a proxy's wrapper.
+      {
+        name: "a spend cap whose body the SDK could not parse",
+        enters: ["a billing code on a 429", "a body the SDK could not parse"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: permanentShape("OpenAI 429 credit_balance_exhausted"),
+          wrap: 0,
+          body: 1,
+        }),
+      },
+      {
+        name: "an OpenAI insufficient_quota event with a short message",
+        enters: ["stream error event", "a billing code on a 429"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: permanentShape("OpenAI response.failed insufficient_quota, short message"),
+          noise: 0,
+        }),
+      },
+      {
+        name: "a spend-cap event a proxy passed through",
+        enters: ["stream error event", "wrapped by a proxy", "a billing code on a 429"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: permanentShape("Anthropic rate_limit_error event enforced_spend_limit_reached"),
+          noise: 0,
+        }),
+      },
+      {
+        name: "a typed event whose message quotes another body",
+        enters: ["stream error event", "a body quoted in the message"],
+        build: (base: FailureHistory): FailureHistory => ({
+          ...base,
+          shape: permanentShape("Anthropic invalid_request_error event"),
+          noise: QUOTED_BODY_NOISE,
+          wrap: 0,
+        }),
+      },
     ],
   },
   resolve: (history) => resolveFailure(PERMANENT_SHAPES, history),
@@ -1169,7 +1317,7 @@ oracleProperty({
     ...(plan.shape.doc.kind === "untyped 4xx" ? ["an untyped gateway 4xx"] : []),
     ...(plan.shape.wire === "http" &&
     plan.shape.body !== undefined &&
-    [400, 403].includes(plan.shape.status ?? 0) &&
+    [400, 403, 404].includes(plan.shape.status ?? 0) &&
     plan.shape.doc.kind === "permanent"
       ? ["a typed 4xx"]
       : []),
