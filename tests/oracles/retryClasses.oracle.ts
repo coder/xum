@@ -519,6 +519,7 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
   http("gateway 400", 400, gatewayBody(400), "Bad Request", UNTYPED),
   http("gateway 403", 403, undefined, "Forbidden", UNTYPED),
   http("gateway 404", 404, gatewayBody(404), "Not Found", UNTYPED),
+  http("gateway 404, plain text", 404, undefined, "Not Found", UNTYPED),
   http("gateway 422", 422, gatewayBody(422), "Unprocessable Entity", UNTYPED),
 ];
 
@@ -1204,7 +1205,15 @@ oracleProperty({
           wrap: WRAPS.indexOf("cause"),
         }),
       },
-      ...(["gateway 400", "gateway 403", "gateway 404", "gateway 422"] as const).map((name) => ({
+      ...(
+        [
+          "gateway 400",
+          "gateway 403",
+          "gateway 404",
+          "gateway 404, plain text",
+          "gateway 422",
+        ] as const
+      ).map((name) => ({
         name: `an untyped ${name}`,
         enters: ["an untyped gateway 4xx"],
         build: (base: FailureHistory): FailureHistory => ({ ...base, shape: permanentShape(name) }),
