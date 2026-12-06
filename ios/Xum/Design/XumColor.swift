@@ -35,6 +35,8 @@ nonisolated enum XumColor {
     static let surfaceGitDeleted = dyn(0x382423, light: 0xFEE1E1, flexoki: (0x261312, light: 0xFFE1D5))
     static let highlightSky = dyn(0xA6E8F2, light: 0x16495A, flexoki: (0x3AA99F, light: 0x24837B))
     static let borderWarning = dyn(0xFDBA74, light: 0xFDBA74, flexoki: (0xD0A215, light: 0xAD8301))
+    /// The web's `--color-backgrounded`: background processes and the watching (armed monitor) dot.
+    static let backgrounded = dyn(0x3CA7DD, light: 0x269DD9, flexoki: (0x3AA99F, light: 0x24837B))
     static let surfaceGreen = dyn(0x052E16, light: 0xBBF7D0, flexoki: (0x1A1E0C, light: 0xEDEECF))
     static let surfaceSky = dyn(0x0A2833, light: 0xD0EFF6, flexoki: (0x101F1D, light: 0xDDF1E4))
     static let surfaceGrey = dyn(0x18181B, light: 0xF4F4F5, flexoki: (0x1C1B1A, light: 0xF8F5E8))
