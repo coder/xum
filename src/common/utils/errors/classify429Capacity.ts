@@ -21,6 +21,8 @@ const BILLING_429_MARKERS = [
 
 /** The data as JSON, or nothing when there is none (JSON.stringify(undefined)) or it cannot be. */
 function stringifyData(data: unknown): string | undefined {
+  // dry-duplicate-ok: the match (WorkflowRunToolCall's stringifyWorkflowArgs) only shares the
+  // shape "JSON.stringify that cannot throw"; it compares workflow args, this feeds a corpus.
   try {
     return JSON.stringify(data);
   } catch {
