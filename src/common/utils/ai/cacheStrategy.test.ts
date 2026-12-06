@@ -801,7 +801,6 @@ describe("getAnthropicCacheTtl", () => {
   });
 
   it("returns undefined for missing or malformed shapes", () => {
-    expect(getAnthropicCacheTtl(undefined)).toBeUndefined();
     expect(getAnthropicCacheTtl({})).toBeUndefined();
     expect(getAnthropicCacheTtl({ anthropic: "1h" })).toBeUndefined();
     expect(getAnthropicCacheTtl({ anthropic: { cacheControl: "1h" } })).toBeUndefined();

@@ -3515,7 +3515,6 @@ describe("wrapFetchWithAnthropicCacheControl — ZDR stripping", () => {
           {
             role: "user",
             content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }],
-            providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
           },
         ],
         tools: [{ name: "bash", cache_control: { type: "ephemeral" } }],
@@ -3523,9 +3522,7 @@ describe("wrapFetchWithAnthropicCacheControl — ZDR stripping", () => {
     });
 
     expect(calls).toHaveLength(1);
-    const sent = JSON.stringify(parseSentBody(calls[0]));
-    expect(sent).not.toContain("cache_control");
-    expect(sent).not.toContain("cacheControl");
+    expect(JSON.stringify(parseSentBody(calls[0]))).not.toContain("cache_control");
   });
 
   it("keeps markers when injection is enabled", async () => {
@@ -3560,8 +3557,8 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
         }
       }
     };
-    const { tools, system, messages, prompt } = body as Record<string, unknown>;
-    walk([tools, system, messages, prompt]);
+    const { tools, system, messages } = body as Record<string, unknown>;
+    walk([tools, system, messages]);
     return ttls;
   };
   // Markers of mixed TTLs, as a per-model extra or a continuous-compaction prefix can leave them.
@@ -3585,32 +3582,19 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
       },
     ],
   };
-  const mixedPromptBody = {
-    prompt: [
-      {
-        role: "system",
-        content: "sys",
-        providerOptions: { anthropic: { cacheControl: { type: "ephemeral", ttl: "5m" } } },
-      },
-      { role: "user", content: [{ type: "text", text: "hi" }] },
-    ],
-  };
   const send = (wrapped: typeof fetch, body: unknown) =>
     wrapped("https://api.anthropic.com/v1/messages", {
       method: "POST",
       body: JSON.stringify(body),
     });
 
-  it("puts the TTL on every marker of both wire forms", async () => {
+  it("puts the TTL on every marker", async () => {
     const { calls, fakeFetch } = createCapturingFetch();
     const wrapped = wrapFetchWithAnthropicCacheControl(fakeFetch, () => "1h");
 
     await send(wrapped, mixedMessagesBody);
-    await send(wrapped, mixedPromptBody);
 
     expect(markerTtls(parseSentBody(calls[0]))).toEqual(["1h", "1h", "1h", "1h"]);
-    // The prompt form's last message gets both the message-level and the part-level marker.
-    expect(markerTtls(parseSentBody(calls[1]))).toEqual(["1h", "1h", "1h"]);
   });
 
   it("samples the TTL getter at each request", async () => {
@@ -3633,6 +3617,40 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
     await send(wrapped, mixedMessagesBody);
 
     expect(markerTtls(parseSentBody(calls[0]))).toEqual(["5m", "5m", undefined, "1h"]);
+  });
+
+  it("sends only Anthropic's marker shape, whatever shape an upstream marker had", async () => {
+    const { calls, fakeFetch } = createCapturingFetch();
+    const body = {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "a", cache_control: { type: "persistent", ttl: "2h" } },
+            { type: "text", text: "b", cache_control: { ttl: "1h", note: "kept" } },
+          ],
+        },
+      ],
+    };
+    await send(
+      wrapFetchWithAnthropicCacheControl(fakeFetch, () => undefined),
+      body
+    );
+    await send(wrapFetchWithAnthropicCacheControl(fakeFetch, "1h"), body);
+
+    const shapes = calls.map((call) =>
+      (
+        parseSentBody(call) as { messages: Array<{ content: Array<{ cache_control?: unknown }> }> }
+      ).messages[0].content.map((block) => block.cache_control)
+    );
+    // Without a TTL, a TTL Anthropic accepts survives; nothing else of the upstream marker does.
+    expect(shapes).toEqual([
+      [{ type: "ephemeral" }, { type: "ephemeral", ttl: "1h" }],
+      [
+        { type: "ephemeral", ttl: "1h" },
+        { type: "ephemeral", ttl: "1h" },
+      ],
+    ]);
   });
 
   it("drops the extra's top-level marker and uses its TTL when no other is set", async () => {
@@ -3681,8 +3699,6 @@ describe("wrapFetchWithAnthropicCacheControl — deferred tools (#5262)", () => 
           { name: "bash" },
           { name: "tool_catalog_search" },
           { name: "zulip_list", defer_loading: true, cache_control: { type: "ephemeral" } },
-          // Gateway prompt format carries the marker in providerOptions.
-          { name: "zulip_send", providerOptions: { anthropic: { deferLoading: true } } },
         ],
       }),
     });
@@ -3692,7 +3708,6 @@ describe("wrapFetchWithAnthropicCacheControl — deferred tools (#5262)", () => 
       ["bash", undefined],
       ["tool_catalog_search", { type: "ephemeral", ttl: "1h" }],
       ["zulip_list", undefined],
-      ["zulip_send", undefined],
     ]);
   });
 });

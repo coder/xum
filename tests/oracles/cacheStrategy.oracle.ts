@@ -10,7 +10,9 @@
  * // → keeps the previous body up to its last marker, and marks within 19 lookback positions
  * // → the stable system block and the last non-deferred tool marked, the volatile tail not
  * // → every marker with the turn's TTL: the agent's, else anthropic.cacheTtl, else the extra's, else 5m
+ * // → every marker exactly { type: "ephemeral" } or { type: "ephemeral", ttl: "5m" | "1h" }
  * generateText({ model: bedrockGoogleOpenAIOrZdr, ... }) // → no marker on the wire; one OpenAI breakpoint at most
+ * generateText({ model: officialGpt6WithApiKey, system: [stable, volatile] }) // → the breakpoint on the stable block
  * applyCacheControl(messages, "anthropic:claude-opus-5-5", "1h") // → only the last part's marker changes
  * ```
  *
@@ -28,7 +30,7 @@
  * reads a cache entry at most 20 positions back, and a run of tool_use or tool_result blocks
  * counts as one position.
  *
- * Six laws hold. Accepted markers: for every Anthropic body, at every step, at most 4 markers,
+ * Eight laws hold. Accepted markers: for every Anthropic body, at every step, at most 4 markers,
  * none on a block that cannot be cached, no 1h after a 5m, and never a top-level one (Xum strips
  * the extra's and keeps its TTL). A growing chat reads its cache: a request that adds fewer than
  * 20 positions keeps the previous request's prefix up to its last marker and marks within 19
@@ -40,6 +42,10 @@
  * the direct official GPT-6 route with API-key auth, on the first input message. Marking keeps
  * everything else: the helpers and the wrapper change only the marked part's marker, are
  * idempotent and deterministic, never mutate or throw, and forward what they cannot mark as is.
+ * The OpenAI breakpoint sits on the stable block: on the direct official GPT-6 route with API-key
+ * auth, a non-empty stable block carries OpenAI's one explicit breakpoint, the volatile tail not.
+ * Marker shape: every Anthropic marker on the wire is `{ type: "ephemeral" }` with an optional
+ * ttl of 5m or 1h, and nothing else, whatever shape it had when it reached the wrapper.
  *
  * The chats run turn by turn through the real `@ai-sdk/anthropic` and the real wrapper, with
  * scripted replies and a fake fetch; each turn's history is the last one plus the SDK's response
@@ -47,13 +53,14 @@
  * the plan: the lookback positions each request adds, the last non-deferred tool, and the TTL
  * sources in their documented order. The routes table holds each route's eligibility from its
  * case in `cacheStrategy.test.ts`; law 5 sends one request per route through that route's own
- * SDK. The frame law predicts each helper's output from its input.
+ * SDK, and so does the OpenAI breakpoint law on the routes that take one. The frame law predicts
+ * each helper's output from its input.
  *
  * Limits: growth of 20 or more positions between two requests is outside law 2, and the real
  * history rebuild between turns belongs to the request-byte-parity oracle (decisions on
  * 2026-12-06). Only Messages API bodies reach the wrapper. What a marker on `web_search` caches,
- * whether a marker on thinking or empty text is a 400 or ignored, and whether the eligible OpenAI
- * route must carry its breakpoint are not judged. OpenRouter's wire is another service's.
+ * and whether a marker on thinking or empty text is a 400 or ignored, are not judged.
+ * OpenRouter's wire is another service's.
  */
 
 import fc from "fast-check";
@@ -79,7 +86,6 @@ import {
   applyCacheControlToTools,
   createCachedSystemMessage,
   createOpenAICachedSystemMessage,
-  getRequestAnthropicCacheTtl,
   resolveTurnAnthropicCacheTtl,
   supportsAnthropicCache,
 } from "@/common/utils/ai/cacheStrategy";
@@ -96,8 +102,21 @@ import {
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
-const CACHING_DOC = "https://platform.claude.com/docs/en/build-with-claude/prompt-caching";
-const OPENAI_CACHING_DOC = "https://platform.openai.com/docs/guides/prompt-caching";
+const DELEGATED_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+/** The provider docs each authority quotes, with the day it was read. */
+const DOCS = {
+  anthropicCaching: {
+    url: "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+    read: "2026-12-06",
+  },
+  openaiCaching: {
+    url: "https://platform.openai.com/docs/guides/prompt-caching",
+    read: "2026-12-05",
+  },
+} as const;
+const CACHING_DOC = `${DOCS.anthropicCaching.url} (read ${DOCS.anthropicCaching.read})`;
+const OPENAI_CACHING_DOC = `${DOCS.openaiCaching.url} (read ${DOCS.openaiCaching.read})`;
 
 type Ttl = "5m" | "1h";
 
@@ -148,6 +167,21 @@ function withoutMarkers(value: Json): Json {
       .filter(([key]) => key !== "cache_control")
       .map(([key, inner]) => [key, withoutMarkers(inner)])
   );
+}
+
+/** Every value in `value` under a key of `keys`, at its path (`$.a[0].b`), outermost first. */
+function keyValues(
+  value: Json,
+  keys: ReadonlySet<string>,
+  at = "$"
+): { where: string; value: Json }[] {
+  if (Array.isArray(value))
+    return value.flatMap((inner, i) => keyValues(inner, keys, `${at}[${i}]`));
+  if (!isJsonRecord(value)) return [];
+  return Object.entries(value).flatMap(([key, inner]) => [
+    ...(keys.has(key) ? [{ where: `${at}.${key}`, value: inner }] : []),
+    ...keyValues(inner, keys, `${at}.${key}`),
+  ]);
 }
 
 /** The blocks of a Messages API body in cache order, each with the markers it holds. */
@@ -250,7 +284,7 @@ const ZDR = { anthropic: { ...ENTRY, disableBetaFeatures: true } } as const;
 const anthropicWire = (
   name: string,
   modelString: string,
-  providersConfig: ProvidersConfigMap
+  providersConfig: ProvidersConfigMap | null
 ): Route[] => [
   {
     name,
@@ -337,6 +371,12 @@ const ROUTES: readonly Route[] = [
   ...anthropicWire("Coder Anthropic route", "coder:anthropic/claude-opus-5-5", {
     coder: { ...KEYLESS },
   }),
+  // "Without metadata, the name === type default applies" (cacheStrategy.test.ts).
+  ...anthropicWire(
+    "Coder Anthropic route without a providers config",
+    "coder:anthropic/claude-opus-5-5",
+    null
+  ),
   ...anthropicWire(
     "Coder custom-named Anthropic instance",
     "coder:prod-anthropic/claude-opus-5-5",
@@ -391,6 +431,15 @@ const ROUTES: readonly Route[] = [
     "none",
     false
   ),
+  // An empty prefix names no provider (models.ts, isValidModelFormat: the colon comes after at
+  // least one character), so no providers entry decides the route, not even one keyed "".
+  other(
+    "an empty provider prefix",
+    ":claude-opus-5-5",
+    { "": { ...KEYLESS, isCustom: true, providerType: "anthropic-messages" } },
+    "none",
+    false
+  ),
   // OpenAI's explicit breakpoint: "supported on GPT-5.6 and later; Xum supports only the GPT-6
   // tiers", "only known to work on the official direct OpenAI API with API-key auth"
   // (cacheStrategy.ts, openaiExplicitPromptCachingAvailable), case by case in its tests.
@@ -417,6 +466,22 @@ const ROUTES: readonly Route[] = [
     providersConfig: openaiConfig({ models: [{ id: "team-bare", mappedToModel: "gpt-6.1-sol" }] }),
   }),
   openai("a raw unprefixed id", "gpt-6.1-sol", false),
+  // "rejects raw unprefixed and non-OpenAI-origin model strings" on the openai route
+  // (cacheStrategy.test.ts), even when the alias's resolved target is a GPT-6 tier. It names an
+  // Anthropic model, so the helpers mark it for Anthropic's cache; no SDK speaks this route.
+  {
+    name: "an Anthropic-origin alias mapped to GPT-6.1 Sol",
+    modelString: "anthropic:team-sol",
+    routeProvider: "openai",
+    providersConfig: {
+      ...openaiConfig(),
+      anthropic: { ...ENTRY, models: [{ id: "team-sol", mappedToModel: "openai:gpt-6.1-sol" }] },
+    },
+    wire: "none",
+    wireModelId: "team-sol",
+    anthropicCache: true,
+    openaiBreakpoint: false,
+  },
   openai("an explicit OpenRouter prefix", "openrouter:openai/gpt-6.1-sol", false),
   openai("a Copilot prefix", "github-copilot:gpt-6.1-sol", false),
   ...[
@@ -504,6 +569,17 @@ const CACHING_ROUTES = ROUTES.filter((route) => route.wire === "anthropic" && ro
 
 type Thinking = "none" | "signed" | "redacted";
 type Extra = "none" | "ephemeral" | "5m" | "1h";
+/**
+ * A marker that reached the history from upstream (a restored part with its own providerOptions):
+ * the SDK passes a part's `anthropic.cacheControl` to the wire as it is, whatever its shape.
+ */
+type UpstreamMarker =
+  | "ephemeral"
+  | "ttl 2h"
+  | "numeric ttl"
+  | "other type"
+  | "extra key"
+  | "no type";
 type UserShape = "text" | "image" | "string" | "texts";
 
 interface ToolSpec {
@@ -544,6 +620,14 @@ interface ChatHistory {
   turns: TurnSpec[];
   /** A continuous-compaction prefix swap in the last turn, from request `at` on. */
   swap: { at: number; keepFrom: number } | null;
+  /**
+   * Each deferred tool keeps the marker it had before tool search deferred it (toolCatalog.ts,
+   * withDeferLoading keeps the tool's other Anthropic options). Only the accepted-markers law's
+   * chats have one: the helpers hand such a tool to the SDK as it came.
+   */
+  staleDeferred: boolean;
+  /** The first user row opens with a restored part that carries this marker (marker-shape law). */
+  upstream: UpstreamMarker | null;
 }
 
 interface PlannedTool {
@@ -567,6 +651,8 @@ interface ChatPlan {
   callable: string[];
   turns: TurnSpec[];
   swap: { at: number; keepFrom: number } | null;
+  staleDeferred: boolean;
+  upstream: UpstreamMarker | null;
 }
 
 const STABLE_TEXT = "You are the stable system prompt.";
@@ -605,7 +691,7 @@ const turnArb: fc.Arbitrary<TurnSpec> = fc.record({
   steps: fc.array(stepArb, { maxLength: MAX_STEPS }),
   final: thinkingArb,
 });
-const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
+const chatFields = {
   route: fc.nat({ max: CACHING_ROUTES.length - 1 }),
   side: fc.constantFrom(false, false, false, true),
   agentTtl: ttlArb,
@@ -622,6 +708,33 @@ const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
       at: fc.integer({ min: 1, max: MAX_STEPS }),
       keepFrom: fc.nat({ max: MAX_STEPS - 1 }),
     }),
+    { nil: null }
+  ),
+};
+const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
+  ...chatFields,
+  staleDeferred: fc.constant(false),
+  upstream: fc.constant(null),
+});
+/** The accepted-markers law's chats: a deferred tool may keep a marker from before. */
+const staleDeferredChatArb: fc.Arbitrary<ChatHistory> = fc.record({
+  ...chatFields,
+  staleDeferred: fc.boolean(),
+  upstream: fc.constant(null),
+});
+/** The marker-shape law's chats: a restored part may bring a marker of any shape. */
+const upstreamChatArb: fc.Arbitrary<ChatHistory> = fc.record({
+  ...chatFields,
+  staleDeferred: fc.constant(false),
+  upstream: fc.option(
+    fc.constantFrom<UpstreamMarker>(
+      "ephemeral",
+      "ttl 2h",
+      "numeric ttl",
+      "other type",
+      "extra key",
+      "no type"
+    ),
     { nil: null }
   ),
 });
@@ -684,6 +797,8 @@ function resolveChat(history: ChatHistory): ChatPlan {
     callable,
     turns,
     swap,
+    staleDeferred: history.staleDeferred && tools.some((t) => t.deferred),
+    upstream: history.upstream,
   };
 }
 
@@ -829,7 +944,22 @@ function scriptedAnthropicFetch(replies: JsonRecord[][], bodies: JsonRecord[]): 
   return Object.assign(fetchImpl, fetch) as typeof fetch;
 }
 
-function buildTools(tools: readonly PlannedTool[]): Record<string, Tool> {
+const UPSTREAM_MARKERS: Record<UpstreamMarker, JsonRecord> = {
+  ephemeral: { type: "ephemeral" },
+  "ttl 2h": { type: "ephemeral", ttl: "2h" },
+  "numeric ttl": { type: "ephemeral", ttl: 300 },
+  "other type": { type: "persistent", ttl: "1h" },
+  "extra key": { type: "ephemeral", ttl: "1h", scope: "global" },
+  "no type": { ttl: "5m" },
+};
+
+function buildTools(tools: readonly PlannedTool[], staleDeferred = false): Record<string, Tool> {
+  const deferredOptions = {
+    anthropic: {
+      deferLoading: true,
+      ...(staleDeferred ? { cacheControl: { type: "ephemeral" } } : {}),
+    },
+  };
   return Object.fromEntries(
     tools.map((spec): [string, Tool] => [
       spec.name,
@@ -843,7 +973,7 @@ function buildTools(tools: readonly PlannedTool[]): Record<string, Tool> {
               additionalProperties: false,
             }),
             execute: async () => `ran ${spec.name}`,
-            ...(spec.deferred ? { providerOptions: { anthropic: { deferLoading: true } } } : {}),
+            ...(spec.deferred ? { providerOptions: deferredOptions } : {}),
           }),
     ])
   );
@@ -881,21 +1011,51 @@ interface RequestObservation {
   body: JsonRecord;
 }
 
+const errorText = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
+/** The first user row, opened by a restored part with an upstream marker when the plan has one. */
+function firstUserMessage(plan: ChatPlan, turn: TurnSpec): ModelMessage {
+  const message = userMessage(turn.user, 0);
+  if (plan.upstream === null) return message;
+  const restored = {
+    type: "text" as const,
+    text: "restored context",
+    providerOptions: { anthropic: { cacheControl: UPSTREAM_MARKERS[plan.upstream] } },
+  };
+  const content =
+    typeof message.content === "string"
+      ? [{ type: "text" as const, text: message.content }]
+      : message.content;
+  return { ...message, content: [restored, ...content] } as ModelMessage;
+}
+
 /**
  * Runs the chat turn by turn and records each request's prompt and wire body. The wire TTL is
  * built as providerModelFactory.ts createModel builds it for every Anthropic-wire route: the
- * running agent's TTL, sampled per request, over the configured one.
+ * running agent's TTL, sampled per request, over the configured one. A helper that throws ends
+ * the chat with an error, as a turn that throws does.
  */
 async function driveChat(plan: ChatPlan, observe: (checkpoint: string, value: unknown) => void) {
+  try {
+    await runChat(plan, observe);
+  } catch (error) {
+    observe("chat error", errorText(error));
+  }
+}
+
+async function runChat(plan: ChatPlan, observe: (checkpoint: string, value: unknown) => void) {
   const { modelString, providersConfig } = plan.route;
   const muxProviderOptions = plan.globalTtl ? { anthropic: { cacheTtl: plan.globalTtl } } : {};
-  const providerOptions = {
-    anthropic: {
-      ...(plan.thinking ? { thinking: { type: "adaptive" } } : {}),
-      ...extraOptions(plan.extra),
-    },
+  const anthropicOptions = {
+    ...(plan.thinking ? { thinking: { type: "adaptive" } } : {}),
+    ...extraOptions(plan.extra),
   };
-  // turnRequestBuilder.ts resolves the turn's marker TTL once, from the same inputs.
+  // A turn without Anthropic options sends none: the helpers read the record as it comes.
+  const providerOptions =
+    Object.keys(anthropicOptions).length > 0 ? { anthropic: anthropicOptions } : {};
+  // turnRequestBuilder.ts resolves the turn's marker TTL once, from the same inputs, and every
+  // later prefix (continuous compaction, refusal fallback) marks with it.
   const markerTtl = resolveTurnAnthropicCacheTtl({
     agentCacheTtl: plan.agentTtl ?? undefined,
     modelString,
@@ -906,7 +1066,7 @@ async function driveChat(plan: ChatPlan, observe: (checkpoint: string, value: un
   const wireTtl = wireAnthropicCacheTtl(plan.globalTtl ?? undefined, {
     getAnthropicCacheTtlOverride: () => plan.agentTtl ?? undefined,
   });
-  const tools = buildTools(plan.tools);
+  const tools = buildTools(plan.tools, plan.staleDeferred);
   const requestTools = plan.side
     ? tools
     : applyCacheControlToTools(tools, modelString, markerTtl, providersConfig);
@@ -918,7 +1078,7 @@ async function driveChat(plan: ChatPlan, observe: (checkpoint: string, value: un
   for (const [t, turn] of plan.turns.entries()) {
     history = [
       ...history,
-      userMessage(turn.user, t),
+      t === 0 ? firstUserMessage(plan, turn) : userMessage(turn.user, t),
       ...(plan.tailChange === t && plan.tailText !== null
         ? [{ role: "system" as const, content: plan.tailText }]
         : []),
@@ -942,11 +1102,7 @@ async function driveChat(plan: ChatPlan, observe: (checkpoint: string, value: un
     const prefix = [
       ...requestSystemPrefix(messages),
       ...(supportsAnthropicCache(modelString, providersConfig)
-        ? applyCacheControl(
-            stripMessageCacheControl([SUMMARY]),
-            "anthropic:prefix",
-            getRequestAnthropicCacheTtl({ anthropicCacheTtl: markerTtl, providerOptions })
-          )
+        ? applyCacheControl(stripMessageCacheControl([SUMMARY]), "anthropic:prefix", markerTtl)
         : [SUMMARY]),
     ];
     const swapped = (stepMessages: ModelMessage[]): ModelMessage[] => {
@@ -992,10 +1148,7 @@ async function driveChat(plan: ChatPlan, observe: (checkpoint: string, value: un
       });
       history = [...history, ...result.responseMessages];
     } catch (error) {
-      observe(
-        `turn ${t} error`,
-        error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-      );
+      observe(`turn ${t} error`, errorText(error));
       return;
     } finally {
       bodies.forEach((body, step) =>
@@ -1306,7 +1459,6 @@ oracleProperty({
     "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
     "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
     "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
-    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
     "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
     "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
     "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
@@ -1319,7 +1471,7 @@ oracleProperty({
       "The docs do not say whether a marker on thinking or on empty text is a 400 or is ignored. A request never ends with an assistant message here, and the assembler drops empty text parts before marking, so neither carries the newest marker. Messages API bodies only: no route sends the SDK's prompt form through the wrapper.",
   },
   histories: {
-    arbitrary: chatArb,
+    arbitrary: staleDeferredChatArb,
     ...CHAT_RUNS,
     states: [
       "cacheControl extra",
@@ -1327,6 +1479,7 @@ oracleProperty({
       "swap after a tail row",
       "side request",
       "thinking",
+      "stale deferred marker",
     ],
     measured: ["swap"],
     constructed: [
@@ -1360,6 +1513,28 @@ oracleProperty({
         }),
       },
       {
+        name: "deferred tools that kept a marker",
+        enters: ["stale deferred marker", "tool step", "cacheControl extra"],
+        build: (base): ChatHistory =>
+          assembled(base, {
+            staleDeferred: true,
+            extra: "5m",
+            tools: [FN, DEFERRED, DEFERRED],
+            turns: [turnOf([STEP])],
+          }),
+      },
+      {
+        name: "only deferred tools, each with a marker it kept",
+        enters: ["stale deferred marker", "cacheControl extra"],
+        build: (base): ChatHistory =>
+          assembled(base, {
+            staleDeferred: true,
+            extra: "1h",
+            tools: [DEFERRED, DEFERRED],
+            turns: [turnOf(), turnOf()],
+          }),
+      },
+      {
         name: "thinking between tool steps",
         enters: ["thinking", "tool step"],
         build: (base): ChatHistory =>
@@ -1383,7 +1558,7 @@ oracleProperty({
     ],
   },
   resolve: resolveChat,
-  reached: chatReach,
+  reached: (plan) => [...chatReach(plan), ...(plan.staleDeferred ? ["stale deferred marker"] : [])],
   // The documented budget is the model: the check needs nothing the plan predicts.
   model: () => ({ breakpoints: 4 }),
   driver: driveChat,
@@ -1410,6 +1585,22 @@ oracleProperty({
               }
             : observation
         ),
+    },
+    {
+      name: "a deferred tool's marker left on the wire",
+      law: ACCEPTED,
+      difference: "a deferred tool",
+      history: { constructed: "deferred tools that kept a marker" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (!observation.checkpoint.includes(" request ")) return observation;
+          const request = structuredClone(observation.value as RequestObservation);
+          const deferred = recordsOf(request.body.tools).find(
+            (entry) => entry.defer_loading === true
+          );
+          if (deferred) deferred.cache_control = { type: "ephemeral" };
+          return { ...observation, value: request };
+        }),
     },
     {
       name: "a marker on a thinking block",
@@ -1444,7 +1635,6 @@ oracleProperty({
     "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
     "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
     "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
-    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
     "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
     "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
     "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
@@ -1571,7 +1761,6 @@ oracleProperty({
     "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
     "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
     "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
-    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
     "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
     "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
     "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
@@ -1704,7 +1893,6 @@ oracleProperty({
     "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
     "src/common/utils/ai/cacheStrategy.ts#supportsAnthropicCache",
     "src/common/utils/ai/cacheStrategy.ts#getAnthropicCacheTtl",
-    "src/common/utils/ai/cacheStrategy.ts#getRequestAnthropicCacheTtl",
     "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
     "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
     "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
@@ -1712,7 +1900,7 @@ oracleProperty({
   law: {
     statement:
       "For every request, every marker, top-level included, carries the turn's TTL: the running agent's on a cache-capable model, else anthropic.cacheTtl, else the extra's cacheControl.ttl, else 5m. That holds on the wire and in the request Xum hands to the SDK, swapped prefixes included.",
-    authority: `docs/config/providers.mdx, Prompt cache duration: the global value "applies to every Anthropic route", and "A per-agent value ... wins over it"; docs/agents/index.mdx, Prompt cache duration. cacheStrategy.ts, getAnthropicCacheTtl: "Users can set cacheControl.ttl through per-model providerOptions extras (modelParameters), so manual cache markers must honor it when the dedicated mux-level anthropic.cacheTtl setting is unset", and getRequestAnthropicCacheTtl: later prefixes use it "so no 1h marker follows a 5m one". ${CACHING_DOC}: the default TTL is 5 minutes. ${DECISION}: Xum uses the extra's TTL as the turn's TTL.`,
+    authority: `docs/config/providers.mdx, Prompt cache duration: the global value "applies to every Anthropic route", and "A per-agent value ... wins over it"; docs/agents/index.mdx, Prompt cache duration. cacheStrategy.ts, getAnthropicCacheTtl: "Users can set cacheControl.ttl through per-model providerOptions extras (modelParameters), so manual cache markers must honor it when the dedicated mux-level anthropic.cacheTtl setting is unset", and resolveTurnAnthropicCacheTtl: later prefixes use it "so no 1h marker follows a 5m one". ${CACHING_DOC}: the default TTL is 5 minutes. ${DECISION}: Xum uses the extra's TTL as the turn's TTL.`,
     limits: "Anthropic-wire routes with caching on; under ZDR no marker reaches the wire.",
   },
   histories: {
@@ -1814,6 +2002,132 @@ oracleProperty({
           const request = structuredClone(observation.value as RequestObservation);
           const last = recordsOf(recordsOf(request.body.messages).at(-1)?.content).at(-1);
           if (last) last.cache_control = { type: "ephemeral" };
+          return { ...observation, value: request };
+        }),
+    },
+  ],
+});
+
+// --- Marker shape -----------------------------------------------------------------------------
+
+const SHAPE = "marker shape";
+const ANTHROPIC_MARKER_KEYS: ReadonlySet<string> = new Set(["cache_control"]);
+
+/** `{ type: "ephemeral" }` with an optional ttl of 5m or 1h, and no other key. */
+const isAnthropicMarker = (value: Json): boolean =>
+  isJsonRecord(value) &&
+  value.type === "ephemeral" &&
+  Object.keys(value).every((key) => key === "type" || key === "ttl") &&
+  (value.ttl === undefined || value.ttl === "5m" || value.ttl === "1h");
+
+function checkMarkerShape(request: RequestObservation): Verdict {
+  const wrong = keyValues(request.body, ANTHROPIC_MARKER_KEYS).find(
+    (marker) => !isAnthropicMarker(marker.value)
+  );
+  return wrong === undefined
+    ? pass
+    : violation(
+        at(request),
+        `${wrong.where} is ${JSON.stringify(wrong.value)}, not { type: "ephemeral" } with a 5m or 1h ttl at most`,
+        SHAPE
+      );
+}
+
+/** No TTL source for the turn: the agent's, the global one and the extra's are all unset. */
+const noTurnTtl = (plan: ChatPlan): boolean =>
+  plan.agentTtl === null && plan.globalTtl === null && plan.extra !== "5m" && plan.extra !== "1h";
+
+oracleProperty({
+  id: "cache-strategy-marker-shape",
+  owns: [
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControl",
+    "src/common/utils/ai/cacheStrategy.ts#createCachedSystemMessage",
+    "src/common/utils/ai/cacheStrategy.ts#applyCacheControlToTools",
+    "src/common/utils/ai/cacheStrategy.ts#resolveTurnAnthropicCacheTtl",
+    "src/node/services/providerModelFactory.ts#markAnthropicCacheBody",
+    "src/node/services/providerModelFactory.ts#wireAnthropicCacheTtl",
+  ],
+  law: {
+    statement:
+      'For every Anthropic-wire body, at every step of every turn on any config, whatever markers reached it: every Anthropic marker on the wire is `{type: "ephemeral"}` with an optional `ttl` of `"5m"` or `"1h"`, and nothing else.',
+    authority: `${CACHING_DOC}: "\`ephemeral\` is the only supported cache type, which by default has a 5-minute lifetime", and "To use the extended cache, include \`ttl\` in the \`cache_control\` definition" ("ttl": "1h"); @ai-sdk/anthropic's providerOptions schema: cacheControl is { type: "ephemeral", ttl?: "5m" | "1h" }. ${DELEGATED_DECISION}: every Anthropic marker on the wire is {type: "ephemeral"} with an optional ttl of "5m" or "1h", and nothing else.`,
+    limits:
+      "Which TTL a marker carries is the one-TTL law's; this law judges its shape. An upstream marker comes in on a restored part of the first user row, which the SDK passes to the wire as it is; the SDK validates a request-level marker itself.",
+  },
+  histories: {
+    arbitrary: upstreamChatArb,
+    ...CHAT_RUNS,
+    states: ["upstream marker", "upstream marker without a turn TTL", "tool step"],
+    measured: ["cacheControl extra", "swap", "swap after a tail row", "side request", "thinking"],
+    constructed: [
+      {
+        name: "a restored part with a marker of another type before a tool step",
+        enters: ["upstream marker", "tool step"],
+        build: (base): ChatHistory =>
+          assembled(base, {
+            upstream: "other type",
+            globalTtl: "1h",
+            tools: [FN],
+            turns: [turnOf([STEP]), turnOf()],
+          }),
+      },
+      {
+        name: "a restored part with a 2h marker and no turn TTL",
+        enters: ["upstream marker", "upstream marker without a turn TTL"],
+        build: (base): ChatHistory =>
+          assembled(base, {
+            upstream: "ttl 2h",
+            agentTtl: null,
+            globalTtl: null,
+            extra: "none",
+            turns: [turnOf(), turnOf()],
+          }),
+      },
+      {
+        name: "a restored part with an extra key under the agent's TTL",
+        enters: ["upstream marker"],
+        build: (base): ChatHistory =>
+          assembled(base, { upstream: "extra key", agentTtl: "5m", turns: [turnOf()] }),
+      },
+    ],
+  },
+  resolve: resolveChat,
+  reached: (plan) => [
+    ...chatReach(plan),
+    ...(plan.upstream !== null ? ["upstream marker"] : []),
+    ...(plan.upstream !== null && noTurnTtl(plan) ? ["upstream marker without a turn TTL"] : []),
+  ],
+  // Anthropic's documented marker shape is the model: the check needs nothing the plan predicts.
+  model: () => ({ type: "ephemeral", ttls: ["5m", "1h"] }),
+  driver: driveChat,
+  check: (plan, observations) =>
+    checkChat(plan, observations, SHAPE, eachRequest(checkMarkerShape)),
+  calibrations: [
+    {
+      name: "a newest-block marker of another type",
+      law: SHAPE,
+      difference: 'not { type: "ephemeral" }',
+      history: { constructed: "a restored part with an extra key under the agent's TTL" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (!observation.checkpoint.includes(" request ")) return observation;
+          const request = structuredClone(observation.value as RequestObservation);
+          const last = recordsOf(recordsOf(request.body.messages).at(-1)?.content).at(-1);
+          if (last) last.cache_control = { type: "persistent" };
+          return { ...observation, value: request };
+        }),
+    },
+    {
+      name: "a 2h ttl on the stable block",
+      law: SHAPE,
+      difference: '"ttl":"2h"',
+      history: { constructed: "a restored part with an extra key under the agent's TTL" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (!observation.checkpoint.includes(" request ")) return observation;
+          const request = structuredClone(observation.value as RequestObservation);
+          const stable = recordsOf(request.body.system)[0];
+          if (stable) stable.cache_control = { type: "ephemeral", ttl: "2h" };
           return { ...observation, value: request };
         }),
     },
@@ -1944,11 +2258,26 @@ interface OffRouteObservation {
  * Builds the request as assemblePromptPayload does on a route without a cached system row: the
  * OpenAI breakpoint row (with the unmarked volatile row after it) when the route takes one,
  * else the whole system prompt as one string. The history and tools still pass the helpers.
+ * A helper that throws sends no request: the observation carries its error.
  */
 async function driveOffRoute(
   plan: OffRoutePlan,
   observe: (checkpoint: string, value: unknown) => void
 ) {
+  const bodies: Json[] = [];
+  let error: string | null = null;
+  try {
+    await sendOffRoute(plan, capturingFetch(bodies));
+  } catch (caught) {
+    error = errorText(caught);
+  }
+  observe("request", {
+    body: bodies[0] ?? null,
+    error: bodies.length > 0 ? null : error,
+  } satisfies OffRouteObservation);
+}
+
+async function sendOffRoute(plan: OffRoutePlan, fetchImpl: typeof fetch) {
   const { modelString, providersConfig, routeProvider } = plan.route;
   const user: ModelMessage = plan.upstream
     ? {
@@ -1994,37 +2323,20 @@ async function driveOffRoute(
     plan.ttl,
     providersConfig
   );
-  const bodies: Json[] = [];
-  let error: string | null = null;
-  try {
-    await generateText({
-      model: wireModel(plan.route, plan.ttl, capturingFetch(bodies)),
-      messages,
-      ...(system === undefined ? {} : { system }),
-      ...(plan.tools.length > 0 ? { tools } : {}),
-      providerOptions: { anthropic: extraOptions(plan.extra) } as never,
-      allowSystemInMessages: true,
-      maxRetries: 0,
-    });
-  } catch (caught) {
-    error = caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught);
-  }
-  observe("request", {
-    body: bodies[0] ?? null,
-    error: bodies.length > 0 ? null : error,
-  } satisfies OffRouteObservation);
+  await generateText({
+    model: wireModel(plan.route, plan.ttl, fetchImpl),
+    messages,
+    ...(system === undefined ? {} : { system }),
+    ...(plan.tools.length > 0 ? { tools } : {}),
+    providerOptions: { anthropic: extraOptions(plan.extra) } as never,
+    allowSystemInMessages: true,
+    maxRetries: 0,
+  });
 }
 
 /** Every key path in `value` whose key is one of `keys`, as `$.a[0].b`. */
-function keyPaths(value: Json, keys: ReadonlySet<string>, at = "$"): string[] {
-  if (Array.isArray(value))
-    return value.flatMap((inner, i) => keyPaths(inner, keys, `${at}[${i}]`));
-  if (!isJsonRecord(value)) return [];
-  return Object.entries(value).flatMap(([key, inner]) => [
-    ...(keys.has(key) ? [`${at}.${key}`] : []),
-    ...keyPaths(inner, keys, `${at}.${key}`),
-  ]);
-}
+const keyPaths = (value: Json, keys: ReadonlySet<string>): string[] =>
+  keyValues(value, keys).map((entry) => entry.where);
 
 const NO_MARKERS = "no markers where caching is off";
 /** Every spelling a provider wire uses for a cache marker: Anthropic's, the SDKs', Bedrock's. */
@@ -2106,7 +2418,7 @@ oracleProperty({
       "For every request on an ineligible route (a non-Anthropic model, disableBetaFeatures, a custom or Coder route whose wire is not Anthropic, Bedrock), no marker reaches the wire, even one added upstream. An OpenAI request carries at most one explicit breakpoint, only on the direct official GPT-6 route with API-key auth, on its first input message, never in instructions.",
     authority: `cacheStrategy.ts, supportsAnthropicCache: "ZDR: the backend-authoritative disableBetaFeatures flag turns prompt caching off for every Anthropic-wire route"; providerModelFactory.ts: "strict ZDR proxies reject cache_control when beta features are off". cacheStrategy.ts, openaiExplicitPromptCachingAvailable: explicit breakpoints "are only known to work on the official direct OpenAI API with API-key auth, so every branch fails closed until proven eligible". ${OPENAI_CACHING_DOC}: instructions cannot hold an explicit breakpoint. ${DECISION}: Bedrock gets no cache points; no cache point reaches the Bedrock wire. cacheStrategy.test.ts: each route's eligibility.`,
     limits:
-      "One request per route, without tool steps: the helpers mark a request before its first step, and the wrapper's ZDR strip runs on every step alike. OpenRouter and the Coder routes with no known wire are not judged here: their wire is another service's. Whether an eligible OpenAI route must carry the breakpoint is outside this law.",
+      "One request per route, without tool steps: the helpers mark a request before its first step, and the wrapper's ZDR strip runs on every step alike. OpenRouter and the Coder routes with no known wire are not judged here: their wire is another service's. Whether an eligible OpenAI route must carry the breakpoint is the stable-block breakpoint law's.",
   },
   histories: {
     enumerated: OFF_ROUTE_HISTORIES,
@@ -2169,6 +2481,193 @@ oracleProperty({
   ],
 });
 
+// --- The OpenAI breakpoint on the stable block -------------------------------------------------
+
+const STABLE_BREAKPOINT = "the OpenAI breakpoint on the stable block";
+
+/** The routes that take OpenAI's explicit breakpoint, in every shape. */
+const OPENAI_BREAKPOINT_HISTORIES = OFF_ROUTE_HISTORIES.filter(
+  (history) => OFF_ROUTES[history.route].openaiBreakpoint
+);
+
+/** The wire path of the stable block's breakpoint: the first input message's stable text block. */
+function stableBreakpointPaths(body: JsonRecord, stableText: string): string[] {
+  return (["input", "messages"] as const).flatMap((key) =>
+    recordsOf(body[key]).flatMap((row, i) =>
+      recordsOf(row.content).flatMap((block, j) =>
+        block.text === stableText ? [`$.${key}[${i}].content[${j}].prompt_cache_breakpoint`] : []
+      )
+    )
+  );
+}
+
+function checkStableBreakpoint(
+  plan: OffRoutePlan,
+  observations: readonly Observation[],
+  expected: boolean
+): Verdict {
+  const request = observations.find((observation) => observation.checkpoint === "request")
+    ?.value as OffRouteObservation | undefined;
+  if (!isJsonRecord(request?.body ?? null)) {
+    return violation(
+      "request",
+      `no request reached the wire: ${request?.error ?? "nothing observed"}`,
+      STABLE_BREAKPOINT
+    );
+  }
+  const body = request?.body as JsonRecord;
+  const breakpoints = keyValues(body, BREAKPOINT_KEYS);
+  const where = breakpoints.map((breakpoint) => breakpoint.where).join(", ");
+  if (!expected) {
+    return breakpoints.length === 0
+      ? pass
+      : violation(
+          "request",
+          `the wire carries an OpenAI breakpoint at ${where} with an empty stable block`,
+          STABLE_BREAKPOINT
+        );
+  }
+  if (breakpoints.length !== 1) {
+    return violation(
+      "request",
+      breakpoints.length === 0
+        ? "the wire carries no OpenAI breakpoint, where the stable block takes one"
+        : `the wire carries ${breakpoints.length} OpenAI breakpoints (${where}), where only the stable block takes one`,
+      STABLE_BREAKPOINT
+    );
+  }
+  const [breakpoint] = breakpoints;
+  if (!stableBreakpointPaths(body, plan.stableText).includes(breakpoint.where)) {
+    return violation(
+      "request",
+      `the OpenAI breakpoint sits at ${breakpoint.where}, not on the stable block`,
+      STABLE_BREAKPOINT
+    );
+  }
+  return sameJson(breakpoint.value, { mode: "explicit" })
+    ? pass
+    : violation(
+        "request",
+        `the stable block's breakpoint is ${JSON.stringify(breakpoint.value)}, not an explicit one`,
+        STABLE_BREAKPOINT
+      );
+}
+
+/** The eligible route with one conjunct of its eligibility flipped: production configured wrongly. */
+const flippedRoute =
+  (change: (plan: OffRoutePlan) => OffRoutePlan) =>
+  (plan: OffRoutePlan, observe: (checkpoint: string, value: unknown) => void) =>
+    driveOffRoute(change(plan), observe);
+
+oracleProperty({
+  id: "cache-strategy-openai-breakpoint-on-the-stable-block",
+  owns: [
+    "src/common/utils/ai/cacheStrategy.ts#openaiExplicitPromptCachingAvailable",
+    "src/common/utils/ai/cacheStrategy.ts#createOpenAICachedSystemMessage",
+    "src/common/utils/ai/cacheStrategy.ts#isOfficialProviderBaseUrl",
+  ],
+  law: {
+    statement:
+      "For every request on the direct official GPT-6 route with API-key auth and a non-empty stable system block, the stable block carries OpenAI's one explicit breakpoint, and the volatile tail does not.",
+    authority: `cacheStrategy.ts, createOpenAICachedSystemMessage: "one explicit OpenAI prompt cache breakpoint at the end of Xum's stable system/developer instructions", and openaiExplicitPromptCachingAvailable: explicit breakpoints are "only known to work on the official direct OpenAI API with API-key auth". ${OPENAI_CACHING_DOC}: an explicit breakpoint goes on a content block of an input message. cacheStrategy.test.ts: each route's eligibility. ${DELEGATED_DECISION}: on the direct official GPT-6 route with API-key auth, the stable block carries the breakpoint and the volatile tail does not.`,
+    limits:
+      "A route that fails any part of the eligibility conjunction carries no breakpoint: the no-markers law judges it. An empty stable block has no breakpoint. One request per route, without tool steps: the breakpoint row is built before the first step.",
+  },
+  histories: {
+    enumerated: OPENAI_BREAKPOINT_HISTORIES,
+    states: [
+      "volatile tail",
+      "Chat Completions wire",
+      "empty stable block",
+      "official base URL set",
+    ],
+  },
+  label: offRouteLabel,
+  resolve: resolveOffRoute,
+  reached: (plan) => {
+    const openaiEntry = plan.route.providersConfig?.openai;
+    return [
+      ...(plan.volatileText === null ? [] : ["volatile tail"]),
+      ...(plan.route.wire === "openai chat" ? ["Chat Completions wire"] : []),
+      ...(plan.stableText === "" ? ["empty stable block"] : []),
+      ...((openaiEntry?.baseUrl ?? openaiEntry?.baseUrlResolved) != null
+        ? ["official base URL set"]
+        : []),
+    ];
+  },
+  // The route table's fact for the route (cacheStrategy.test.ts), and a non-empty stable block.
+  model: (plan) => plan.route.openaiBreakpoint && plan.stableText !== "",
+  driver: driveOffRoute,
+  check: checkStableBreakpoint,
+  calibrations: [
+    {
+      name: "a custom base URL",
+      law: STABLE_BREAKPOINT,
+      difference: "carries no OpenAI breakpoint",
+      history: { enumerated: "GPT-6.1 Sol: rich" },
+      driver: flippedRoute((plan) => ({
+        ...plan,
+        route: {
+          ...plan.route,
+          providersConfig: openaiConfig({ baseUrl: "https://proxy.example.com/v1" }),
+        },
+      })),
+    },
+    {
+      name: "Codex OAuth without an API key",
+      law: STABLE_BREAKPOINT,
+      difference: "carries no OpenAI breakpoint",
+      history: { enumerated: "GPT-6.1 Sol: rich" },
+      driver: flippedRoute((plan) => ({
+        ...plan,
+        route: {
+          ...plan.route,
+          providersConfig: openaiConfig({
+            apiKeySet: false,
+            apiKeySource: undefined,
+            codexOauthSet: true,
+          }),
+        },
+      })),
+    },
+    {
+      name: "a model before GPT-6",
+      law: STABLE_BREAKPOINT,
+      difference: "carries no OpenAI breakpoint",
+      history: { enumerated: "GPT-6.1 Sol: rich" },
+      driver: flippedRoute((plan) => ({
+        ...plan,
+        route: { ...plan.route, modelString: "openai:gpt-5.2", wireModelId: "gpt-5.2" },
+      })),
+    },
+    {
+      name: "an empty stable block",
+      law: STABLE_BREAKPOINT,
+      difference: "carries no OpenAI breakpoint",
+      history: { enumerated: "GPT-6.1 Sol: stable only" },
+      driver: flippedRoute((plan) => ({ ...plan, stableText: "" })),
+    },
+    {
+      name: "the breakpoint on the volatile row",
+      law: STABLE_BREAKPOINT,
+      difference: "not on the stable block",
+      history: { enumerated: "GPT-6.1 Sol: rich" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "request") return observation;
+          const request = structuredClone(observation.value as OffRouteObservation);
+          const rows = isJsonRecord(request.body) ? recordsOf(request.body.input) : [];
+          const stable = recordsOf(rows[0]?.content)[0];
+          if (stable && rows[1]) {
+            delete stable.prompt_cache_breakpoint;
+            rows[1].prompt_cache_breakpoint = { mode: "explicit" };
+          }
+          return { ...observation, value: request };
+        }),
+    },
+  ],
+});
+
 // ---------------------------------------------------------------------------------------------
 // The helpers and the wrapper as functions: random message arrays, tool sets and request bodies
 // on every route. Marking is a frame: the marked part's or tool's marker changes, nothing else.
@@ -2205,6 +2704,8 @@ type BodyKind =
   | "messages"
   | "invalid json"
   | "not a POST"
+  /** An init without a method: fetch sends a GET. */
+  | "no method"
   | "not a string"
   | "no init"
   | "null"
@@ -2261,6 +2762,7 @@ const bodyArb: fc.Arbitrary<BodySpec> = fc.record({
     "messages",
     "invalid json",
     "not a POST",
+    "no method",
     "not a string",
     "no init",
     "null",
@@ -2563,10 +3065,7 @@ async function observeCall(
   try {
     observe(checkpoint, await call());
   } catch (error) {
-    observe(
-      `${checkpoint} error`,
-      error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-    );
+    observe(`${checkpoint} error`, errorText(error));
   }
 }
 
@@ -2583,7 +3082,9 @@ async function sendThroughWrapper(plan: HelperPlan, text: string): Promise<Wrapp
     plan.body.kind === "no init"
       ? undefined
       : {
-          method: plan.body.kind === "not a POST" ? "GET" : "POST",
+          ...(plan.body.kind === "no method"
+            ? {}
+            : { method: plan.body.kind === "not a POST" ? "GET" : "POST" }),
           headers: { "content-type": "application/json" },
           body: plan.body.kind === "not a string" ? new TextEncoder().encode(text) : text,
         };
@@ -2595,6 +3096,9 @@ async function sendThroughWrapper(plan: HelperPlan, text: string): Promise<Wrapp
     sameInit: got === init,
   };
 }
+
+/** A system-row helper's result as data: `null` (no row, as typed) is not `undefined`. */
+const rowJson = (row: unknown): Json => (row === undefined ? "undefined" : toJson(row));
 
 /**
  * Runs every helper twice on the plan's inputs and once on its own output, and the wrapper on
@@ -2616,16 +3120,16 @@ async function driveHelpers(
     };
   });
   await observeCall(observe, "createCachedSystemMessage", () => ({
-    output: toJson(
+    output: rowJson(
       createCachedSystemMessage(plan.stableText, modelString, plan.ttl, providersConfig)
     ),
-    repeat: toJson(
+    repeat: rowJson(
       createCachedSystemMessage(plan.stableText, modelString, plan.ttl, providersConfig)
     ),
   }));
   await observeCall(observe, "createOpenAICachedSystemMessage", () => {
     const call = () =>
-      toJson(
+      rowJson(
         createOpenAICachedSystemMessage(
           plan.stableText,
           modelString,
@@ -2916,6 +3420,15 @@ function checkTools(value: Valued<ToolsCall>, expected: HelperExpectation): Verd
   return undefined;
 }
 
+/** The requests the wrapper must forward as they came: no POST with a JSON text body. */
+const CANNOT_MARK: readonly BodyKind[] = [
+  "invalid json",
+  "not a POST",
+  "no method",
+  "not a string",
+  "no init",
+];
+
 /** A forwarded body's text as JSON with its markers removed, or the text when it is not JSON. */
 function unmarked(text: string): string {
   try {
@@ -2935,12 +3448,7 @@ function checkWrapper(
 ): Verdict | undefined {
   const { output, repeat, again } = value("wrapper");
   const { kind, text } = plan.body;
-  if (
-    kind === "invalid json" ||
-    kind === "not a POST" ||
-    kind === "not a string" ||
-    kind === "no init"
-  ) {
+  if (CANNOT_MARK.includes(kind)) {
     return output.sameInit
       ? undefined
       : violation(
@@ -3050,9 +3558,7 @@ const helperReach = (plan: HelperPlan): string[] => {
     ...(plan.route.anthropicCache && plan.tools.at(-1)?.deferred === true && marked !== undefined
       ? ["deferred tool last"]
       : []),
-    ...(["invalid json", "not a POST", "not a string", "no init"].includes(plan.body.kind)
-      ? ["body it cannot mark"]
-      : []),
+    ...(CANNOT_MARK.includes(plan.body.kind) ? ["body it cannot mark"] : []),
     ...(["null", "array", "number"].includes(plan.body.kind) ? ["body not an object"] : []),
     ...(plan.body.kind === "messages" && !plan.body.inject ? ["stripped body"] : []),
     ...(plan.body.kind === "messages" &&
@@ -3081,6 +3587,8 @@ oracleProperty({
     limits:
       "Whether an eligible OpenAI route must carry the breakpoint is outside this law: the OpenAI helper may return no row. The wrapper's bodies are the Messages API bodies @ai-sdk/anthropic sends, and bodies that are not a JSON object.",
   },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
   histories: {
     arbitrary: helperArb,
     runs: 100,
@@ -3161,7 +3669,7 @@ oracleProperty({
           ],
         }),
       },
-      ...(["invalid json", "not a POST", "not a string", "no init"] as const).map((kind) => ({
+      ...CANNOT_MARK.map((kind) => ({
         name: `a body it cannot mark: ${kind}`,
         enters: ["body it cannot mark"],
         build: (base: HelperHistory): HelperHistory => ({
