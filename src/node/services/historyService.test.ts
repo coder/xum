@@ -2993,7 +2993,7 @@ describe("HistoryService", () => {
       }
 
       // skip=1: reads from the penultimate boundary
-      const penultimate = await service.getHistoryFromLatestBoundary(workspaceId, 1);
+      const penultimate = await service.getHistoryFromEarlierBoundary(workspaceId, 1);
       expect(penultimate.success).toBe(true);
       if (penultimate.success) {
         expect(penultimate.data).toHaveLength(4);
@@ -3024,7 +3024,7 @@ describe("HistoryService", () => {
 
       let lockAcquiredCount = 0;
       let bytesRead = 0;
-      const result = await service.getHistoryFromLatestBoundary(workspaceId, 0, {
+      const result = await service.getHistoryFromLatestBoundary(workspaceId, {
         onLockAcquired: () => {
           lockAcquiredCount += 1;
         },
@@ -4188,7 +4188,7 @@ describe("HistoryService", () => {
       expect(archiveRows.map((m) => m.id)).toEqual(["e1-user", "boundary-1", "e2-user"]);
 
       // skip=1 spans archive tail + entire active file.
-      const penultimate = await service.getHistoryFromLatestBoundary(wsId, 1);
+      const penultimate = await service.getHistoryFromEarlierBoundary(wsId, 1);
       expect(penultimate.success).toBe(true);
       if (penultimate.success) {
         expect(penultimate.data.map((m) => m.id)).toEqual([

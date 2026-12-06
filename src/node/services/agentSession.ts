@@ -4158,11 +4158,11 @@ export class AgentSession {
         windowHasOlderHistory = true;
         return Ok(window.data.messages);
       };
-      // Load chat history from the latest compaction boundary onward (skip=0).
+      // Load chat history from the latest compaction boundary onward.
       // Older compaction epochs are fetched on demand through workspace.history.loadMore.
       const readFullHistory = () =>
         replayTimer.timeLocked("historyLockWait", "historyRead", (onLockAcquired) =>
-          this.historyService.getHistoryFromLatestBoundary(this.workspaceId, 0, {
+          this.historyService.getHistoryFromLatestBoundary(this.workspaceId, {
             onLockAcquired,
             onBytesRead: (bytes) => {
               historyBytesRead += bytes;

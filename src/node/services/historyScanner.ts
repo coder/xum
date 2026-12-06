@@ -740,9 +740,11 @@ export async function findProviderHistoryStart(
    * evidence keeps the row an unreadable floor (the classifier also treats reset keys in oversized
    * text as ambiguous).
    */
-  const recoverOversizedBoundary = async (start: number): Promise<MuxMessage | null> => {
-    assert(oversizedProbe, "an oversized row streams through the raw probe");
-    const evidence = oversizedProbe.finish();
+  const recoverOversizedBoundary = async (
+    start: number,
+    oversized: ReturnType<typeof createReverseRawHistoryProbe>
+  ): Promise<MuxMessage | null> => {
+    const evidence = oversized.finish();
     // Local reset evidence floors an oversized row exactly like a classified one.
     probe.possibleReset ||= evidence.reset;
     if (!evidence.boundary || probe.possibleReset) return null;
@@ -817,10 +819,7 @@ export async function findProviderHistoryStart(
       //   (including oversized rows the classifier never parses). When it completes further
       //   left, the floor is unreadableRunEnd, which also drops the NEWER rows of that run, so
       //   stopping on an unreadable row could return rows the full read excludes.
-      if (stopRequested) {
-        assert(skip === 0, "provider suffix stops require skip 0");
-        return STOPPED;
-      }
+      if (stopRequested) return STOPPED;
     }
     parts = [];
     size = 0;
@@ -834,8 +833,11 @@ export async function findProviderHistoryStart(
       rowEnd = start;
       return null;
     }
-    if (size > SESSION_HISTORY_MAX_LINE_BYTES)
-      return recoverOversizedBoundary(start).then((message) => settle(start, message));
+    // A row turns oversized when its probe starts (add), so the probe marks it.
+    if (oversizedProbe)
+      return recoverOversizedBoundary(start, oversizedProbe).then((message) =>
+        settle(start, message)
+      );
     return settle(start, readBufferedRow());
   };
   for (let end = fileSize; end > 0; ) {
@@ -1154,10 +1156,6 @@ async function scanHistorySnapshot(
       // Monotonic: the stop stays requested across unreadable rows until a safe one.
       return matching >= stop.minMatching;
     });
-    assert(
-      stop !== undefined || location.kind !== "stopped",
-      "provider reads without a stop never stop"
-    );
     scanned.push({ file, rows, from: location.kind === "start" ? location.offset : 0 });
     // A start or a clean stop ends the read. An exhausted file keeps all its rows (no older
     // file can exclude them); continue into the archive only while the window is short.
@@ -1266,7 +1264,6 @@ export async function readProviderHistoryWindow(
   sessionFiles: SessionFiles = nodeSessionFiles
 ): Promise<HistoryWindow> {
   const tail = await readActiveEpochTail(paths, sessionFiles, caps, undefined);
-  assert(tail.kind !== "before-epoch", "a window has no cursor");
   return tail.kind === "page" ? { ...tail, kind: "window" } : { kind: "not-windowable" };
 }
 
@@ -1309,8 +1306,6 @@ function readActiveEpochTail(
   before: number | undefined,
   since?: { floor: number; anchor: number }
 ): Promise<HistoryPage> {
-  assert(Number.isSafeInteger(caps.maxRows) && caps.maxRows > 0, "window maxRows must be > 0");
-  assert(Number.isSafeInteger(caps.maxBytes) && caps.maxBytes > 0, "window maxBytes must be > 0");
   return withVerifiedHistorySnapshot(paths, sessionFiles, async (files) => {
     // Newest first, like scanHistorySnapshot: rows starting before a file's located start are
     // not part of full replay, and the archive is read only after chat.jsonl is exhausted.
