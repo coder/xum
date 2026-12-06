@@ -94,12 +94,17 @@ extension DemoServer {
         return .success([:])
     }
 
+    /// Stop. With `sendQueuedImmediately` (the queue's Send now) the queued sends run as the next
+    /// turn instead of returning to the draft, as workspaceService.interruptStream does.
     func interruptStream(_ body: JSONValue?) async -> Reply {
         guard let id = body?["workspaceId"]?.string else { return .badRequest }
-        if let task = state.turns[id]?.task {
-            task.cancel()
-            await task.value
-        }
+        guard let task = state.turns[id]?.task else { return .success() }
+        let sendNow = body?["options"]?["sendQueuedImmediately"]?.bool == true
+        let queued = sendNow ? state.queued.removeValue(forKey: id) ?? [] : []
+        if !queued.isEmpty { publish(.chat(id), state.queuedMessageChanged(id)) }
+        task.cancel()
+        await task.value
+        if !queued.isEmpty { _ = startTurn(id, queued) }
         return .success()
     }
 

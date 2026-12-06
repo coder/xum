@@ -137,6 +137,27 @@ struct DemoModeTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// The queue's Send now stops the turn and runs the queued message next, as a real server
+    /// does; a plain Stop would hand it back to the draft instead.
+    @Test func sendNowRunsTheQueuedMessageAsTheNextTurn() async throws {
+        let (app, seen, _) = try await enter()
+        let chat = try await open(app, "9d03f6a1be")
+        try await chat.send("One question, then stop", model: model, agentId: "exec", thinking: .medium)
+        await demoWait { chat.pendingQuestion != nil }
+        try await chat.send("Carry on", model: model, agentId: "exec", thinking: .medium)
+        await demoWait { chat.queued != nil }
+        await chat.sendQueuedNow()
+        await demoWait { !chat.isStreaming && chat.messages.count == 6 && chat.draft.pendingSends.isEmpty }
+        #expect(chat.queued == nil && chat.queuedActionError == nil)
+        try #require(chat.messages.count == 6)
+        #expect(chat.messages[3].isPartial == true)
+        #expect(chat.messages[4].role == .user && chat.messages[4].text == "Carry on")
+        #expect(chat.messages[5].isPartial == false && chat.messages[5].text.isEmpty == false)
+        #expect(!chat.draft.text.contains("Carry on"))
+        app.exitDemo()
+        #expect(seen.all.isEmpty)
+    }
+
     @Test func aSandboxApprovalRunsTheCallOnceAllowed() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "c7a2185e0f")
