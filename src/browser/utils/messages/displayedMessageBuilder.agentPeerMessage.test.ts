@@ -6,8 +6,8 @@ import { buildDisplayedMessagesForMessage } from "./displayedMessageBuilder";
 
 // Peer payloads are assistant-role synthetic pre-turn rows (peer bytes never gain user-role
 // authority), so the card metadata attaches to assistant text rows. The card additionally
-// requires the text to be a well-formed envelope matching the metadata (same authenticity rule
-// as the provider sanitizer), so valid cases pass a real envelope.
+// requires the text to be a well-formed envelope matching the metadata (the provider request's
+// authenticity rule, getAuthenticAgentPeerPayload), so valid cases pass a real envelope.
 function buildAssistantRow(
   muxMetadata: MuxMessageMetadata,
   options?: { text?: string; synthetic?: boolean }
@@ -326,6 +326,41 @@ describe("buildDisplayedMessagesForMessage agent peer message metadata", () => {
       }
     );
     expect(row.agentPeerMessage).toBeUndefined();
+  });
+
+  test.each([
+    ["an extra text part", { type: "text" as const, text: "more" }],
+    ["an extra reasoning part", { type: "reasoning" as const, text: "thinking" }],
+  ])("shows no peer card for a payload row with %s", (_name, extra) => {
+    // The provider request delivers a payload row only when it holds the one envelope part (a
+    // delivery replays exactly one part), and the card follows the same rule: a card here would
+    // attribute a row to the sender while the model reads it as quoted text.
+    const message = createMuxMessage(
+      "peer-1",
+      "assistant",
+      formatAgentMessageEnvelope({
+        from: "task-watcher",
+        relationship: "sibling",
+        message: "build is green",
+      }),
+      {
+        historySequence: 1,
+        synthetic: true,
+        uiVisible: true,
+        muxMetadata: {
+          type: "agent-peer-message",
+          fromWorkspaceId: "task-watcher",
+          relationship: "sibling",
+        },
+      }
+    );
+    message.parts.push(extra);
+    const cards = buildDisplayedMessagesForMessage({
+      message,
+      hasActiveStream: false,
+      isContextBoundaryMessage: () => false,
+    }).filter((row) => row.type === "assistant" && row.agentPeerMessage != null);
+    expect(cards).toEqual([]);
   });
 
   // muxMetadata is z.any() across the oRPC boundary, so corrupted chat.jsonl lines can carry

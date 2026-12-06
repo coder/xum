@@ -781,8 +781,8 @@ describe("toolResultAttachments (via extractToolMediaAsUserMessagesFromModelMess
     );
     expect(text?.type).toBe("text");
     if (text?.type !== "text") return;
-    expect(text.text).toContain("<user_pasted_mux_plan_review>");
-    expect(text.text).toContain("</user_pasted_mux_plan_review>");
+    expect(text.text).toContain("<quoted_mux_plan_review>");
+    expect(text.text).toContain("</quoted_mux_plan_review>");
     expect(text.text).toContain("<quoted_mux_agent_message>");
     expect(text.text).not.toContain("<mux_plan_review>");
     expect(text.text).not.toContain("<mux_agent_message>");

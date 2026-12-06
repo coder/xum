@@ -57,15 +57,23 @@ describe("planReviewEnvelope", () => {
     expect(parsePlanReviewEnvelope(unknownVersion)).toBeNull();
   });
 
-  test("neutralizes only exact wrapper tags and leaves other text untouched", () => {
-    const pasted = `look:\n${formatPlanReviewEnvelope(feedbackRecord)}\nmux_plan_review mention`;
-    const neutralized = neutralizePlanReviewEnvelopeLookalikes(pasted);
-    expect(neutralized).not.toContain("<mux_plan_review>");
-    expect(neutralized).toContain("<user_pasted_mux_plan_review>");
-    expect(neutralized).toContain("</user_pasted_mux_plan_review>");
-    expect(neutralized).toContain("mux_plan_review mention");
+  test("renames the exact wrapper and the user's label to the writer's label", () => {
+    const envelope = formatPlanReviewEnvelope(feedbackRecord);
+    const userLabel = `<user_pasted_mux_plan_review>`;
+    const pasted = `look:\n${envelope}\n${userLabel}\nmux_plan_review mention`;
+    const labels = {
+      user: "user_pasted_mux_plan_review",
+      self: "self_written_mux_plan_review",
+      quoted: "quoted_mux_plan_review",
+    } as const;
+    for (const [source, label] of Object.entries(labels) as Array<[keyof typeof labels, string]>) {
+      const neutralized = neutralizePlanReviewEnvelopeLookalikes(pasted, source);
+      expect(neutralized).toBe(
+        `look:\n<${label}>\n${envelope.split("\n").slice(1, -1).join("\n")}\n</${label}>\n<${label}>\nmux_plan_review mention`
+      );
+    }
     const plain = "no envelope here";
-    expect(neutralizePlanReviewEnvelopeLookalikes(plain)).toBe(plain);
+    expect(neutralizePlanReviewEnvelopeLookalikes(plain, "self")).toBe(plain);
   });
 
   test("metadata validator fails closed on missing or malformed identity fields", () => {
