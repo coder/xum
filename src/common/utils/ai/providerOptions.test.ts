@@ -176,6 +176,16 @@ describe("buildProviderOptions - Anthropic", () => {
         anthropic: { ...baseAnthropicOptions, effort: "low" },
       });
     });
+
+    // Opus 4.5 rejects effort max; the policy lists no xhigh or max for it, but a caller
+    // that bypasses the policy must still get an effort the model takes.
+    for (const thinking of ["xhigh", "max"] as const) {
+      test(`sends effort high, not max, at ${thinking} for Opus 4.5`, () => {
+        expect(
+          anthropicProviderOptions(buildProviderOptions("anthropic:claude-opus-4-5", thinking))
+        ).toMatchObject({ effort: "high", thinking: { type: "enabled" } });
+      });
+    }
   });
 
   // Non-native-xhigh adaptive models: xhigh falls back to "max" effort and
@@ -3262,6 +3272,17 @@ describe("buildProviderOptions - Google", () => {
     // Older Flash tiers keep the minimal mapping.
     expect(buildProviderOptions("google:gemini-3.6-flash", "off")).toEqual({
       google: { thinkingConfig: { thinkingLevel: "minimal" } },
+    });
+  });
+
+  test("sends Gemini 3 Pro medium as low because the model takes only low and high", () => {
+    // Policy lists only low and high and clamps medium to low; this guards callers that bypass it.
+    expect(buildProviderOptions("google:gemini-3-pro-preview", "medium")).toEqual({
+      google: { thinkingConfig: { includeThoughts: true, thinkingLevel: "low" } },
+    });
+    // Gemini 3.1 Pro documents medium, so it keeps it.
+    expect(buildProviderOptions("google:gemini-3.1-pro-preview", "medium")).toEqual({
+      google: { thinkingConfig: { includeThoughts: true, thinkingLevel: "medium" } },
     });
   });
 

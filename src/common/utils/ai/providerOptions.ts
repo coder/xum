@@ -192,7 +192,7 @@ function geminiThinkingConfig(
   capModelName: string,
   effectiveThinking: ThinkingLevel
 ): GoogleGenerativeAIProviderOptions["thinkingConfig"] {
-  const capBareModelName = capModelName.split("/").at(-1) ?? capModelName;
+  const capBareModelName = capModelName.slice(capModelName.lastIndexOf("/") + 1);
   if (isGeminiFlashThinkingLevelModelName(capBareModelName) && effectiveThinking === "off") {
     // Gemini Flash chat models default to medium and do not support true thinking-off;
     // send minimal explicitly so Xum's "off" setting means lowest-effort behavior.
@@ -206,16 +206,28 @@ function geminiThinkingConfig(
     return undefined;
   }
   if (/gemini-[34]/.test(capBareModelName)) {
-    // Policy enforcement should clamp to valid Google levels before this adapter runs.
-    // Avoid leaking xhigh/max to Google if a caller bypasses policy.
-    const thinkingLevel =
-      effectiveThinking === "xhigh" && geminiSupportsXhigh(capBareModelName)
-        ? "xhigh"
-        : GEMINI_THINKING_LEVELS[effectiveThinking];
-    return { includeThoughts: true, thinkingLevel };
+    return {
+      includeThoughts: true,
+      thinkingLevel: geminiThinkingLevel(capBareModelName, effectiveThinking),
+    };
   }
   // Gemini 2.5 uses thinkingBudget; "off" returned above, so every budget here is positive.
   return { includeThoughts: true, thinkingBudget: GEMINI_THINKING_BUDGETS[effectiveThinking] };
+}
+
+/**
+ * A Gemini 3 or 4 model's thinking level for a Xum level other than off. Policy enforcement
+ * should clamp to the model's levels before this adapter runs; a caller that bypasses it must
+ * still not send a level the model lacks: xhigh only where native, never max, and medium on
+ * Gemini 3 Pro (which takes only low and high) as low, the level the policy clamps it to.
+ */
+function geminiThinkingLevel(
+  capBareModelName: string,
+  level: Exclude<ThinkingLevel, "off">
+): "low" | "medium" | "high" | "xhigh" {
+  if (level === "xhigh" && geminiSupportsXhigh(capBareModelName)) return "xhigh";
+  if (level === "medium" && /^gemini-3-pro(?:-|$)/.test(capBareModelName)) return "low";
+  return GEMINI_THINKING_LEVELS[level];
 }
 
 /**
@@ -425,18 +437,21 @@ function anthropicAdaptiveGeneration(capabilityModel: string): boolean {
   );
 }
 
-/** Opus 4.5 and older Claude: a thinking budget; only Opus 4.5 has effort. */
+/**
+ * Opus 4.5 and older Claude: a thinking budget; only Opus 4.5 has effort, and only low, medium
+ * and high ("Requests using max on unsupported models return an error"), so the xhigh and max
+ * a caller bypassing policy can send go out as high.
+ */
 function budgetThinkingShape(
   capabilityModel: string,
   capModelName: string,
   level: ThinkingLevel
 ): AnthropicThinkingShape {
   const budgetTokens = ANTHROPIC_THINKING_BUDGETS[level];
+  const effort = getAnthropicEffort(level, capabilityModel);
   return {
     kind: "budget",
-    ...(capModelName.includes("opus-4-5") && {
-      effort: getAnthropicEffort(level, capabilityModel),
-    }),
+    ...(capModelName.includes("opus-4-5") && { effort: effort === "max" ? "high" : effort }),
     ...(budgetTokens > 0 && { thinking: { type: "enabled" as const, budgetTokens } }),
   };
 }
