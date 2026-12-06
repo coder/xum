@@ -132,16 +132,22 @@ const OPENAI_ACCESS_PROGRAM_ERROR_HINTS: Record<string, string> = {
     "The OpenAI API key's project does not have this Daybreak program enabled. Ask your OpenAI organization admin, or turn off Cyber in the thinking menu to use standard safeguards.",
 };
 
+type AccessProgramBody = { error?: { code?: unknown; message?: unknown } } | undefined;
+
+/** The code of an OpenAI access-program rejection in a failure's body, or null. */
+function openAIAccessProgramCode(failure: { data?: unknown }): string | null {
+  const code = (failure.data as AccessProgramBody)?.error?.code;
+  return Object.keys(OPENAI_ACCESS_PROGRAM_ERROR_HINTS).find((known) => known === code) ?? null;
+}
+
+/** An access-program rejection, after the SDK's retries too, with OpenAI's own explanation. */
 function getOpenAIAccessProgramError(error: unknown): { code: string; message: string } | null {
   const apiError =
     RetryError.isInstance(error) && error.lastError != null ? error.lastError : error;
   if (!APICallError.isInstance(apiError)) return null;
-  const data = apiError.data as { error?: { code?: unknown; message?: unknown } } | undefined;
-  const code = data?.error?.code;
-  if (typeof code !== "string" || !Object.hasOwn(OPENAI_ACCESS_PROGRAM_ERROR_HINTS, code)) {
-    return null;
-  }
-  const message = data?.error?.message;
+  const code = openAIAccessProgramCode(apiError);
+  if (code == null) return null;
+  const message = (apiError.data as AccessProgramBody)?.error?.message;
   return { code, message: typeof message === "string" ? message : apiError.message };
 }
 
@@ -172,8 +178,8 @@ function getProviderRetryAfterMs(headers: Readonly<Record<string, string>> = {})
     // Wall clock: the header is an HTTP date (#7282).
     ms = Number.isNaN(seconds) ? Date.parse(retryAfter) - nodeClock.nowMs() : seconds * 1000;
   }
-  // A date in the past asks for no wait.
-  return Number.isFinite(ms) ? Math.max(ms, 0) : null;
+  // A negative value (or a date in the past) is no Retry-After: the backoff decides.
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
 }
 
 type StreamErrorClass = Pick<StreamErrorPayload, "error" | "contextBudgetExceeded"> & {
@@ -380,7 +386,7 @@ function categorizeByStatus(failure: ProviderFailure): StreamErrorType | null {
   // Daybreak access-program rejections are deterministic: a retry resends
   // the same program. Like a bad key, the user must change provider config
   // or turn Cyber off, so reuse the non-retryable authentication class.
-  if (getOpenAIAccessProgramError(failure) != null) return "authentication";
+  if (openAIAccessProgramCode(failure) != null) return "authentication";
   // 402 (Payment Required) signals a billing problem on the provider account.
   // Treat as non-retryable quota. Some providers also encode quota failures as
   // 429, so classify 429 by payload intent instead of status code alone.
@@ -612,10 +618,9 @@ function hasErrorType(data: unknown): data is { error: { code?: string; type?: s
 function wrappedAnthropicErrorType(error: StreamProviderError): string | undefined {
   if (error.type !== "error" || error.statusCode !== undefined) return undefined;
   const message = error.message;
-  const start = message.indexOf("{");
-  if (start < 0) return undefined;
   try {
-    const body: unknown = JSON.parse(message.slice(start));
+    // With no "{" this parses the last character alone: a digit or a throw, never an error body.
+    const body: unknown = JSON.parse(message.slice(message.indexOf("{")));
     return hasErrorType(body) ? body.error.type : undefined;
   } catch {
     return undefined;
