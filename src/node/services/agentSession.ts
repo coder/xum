@@ -326,6 +326,7 @@ import {
   isNonRetryableSendError,
   isNonRetryableStreamError,
   isProviderConfigFixableError,
+  isStartupAbandonReason,
 } from "@/common/utils/messages/retryEligibility";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import {
@@ -3677,11 +3678,7 @@ export class AgentSession {
         this.startupAutoRetryAbandon.userMessageId === undefined ||
         this.startupAutoRetryAbandon.userMessageId === startupRetryUserMessage?.id;
 
-      if (
-        abandonMatchesCurrentTail &&
-        (isNonRetryableSendError({ type: abandonReason }) ||
-          isNonRetryableStreamError({ type: abandonReason }))
-      ) {
+      if (abandonMatchesCurrentTail && isStartupAbandonReason(abandonReason)) {
         this.emitRetryEvent({ type: "auto-retry-abandoned", reason: abandonReason });
         return "completed";
       }

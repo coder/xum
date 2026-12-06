@@ -134,6 +134,14 @@ export function isNonRetryableStreamError(error: { type: string }): boolean {
   return NON_RETRYABLE_STREAM_ERROR_SET.has(error.type);
 }
 
+/**
+ * Whether startup recovery honors a saved startup abandon marker of `type`, so a restart starts no
+ * retry of the request the marker names.
+ */
+export function isStartupAbandonReason(type: string): boolean {
+  return isNonRetryableSendError({ type }) || isNonRetryableStreamError({ type });
+}
+
 interface InterruptionContext {
   hasInterruptedStream: boolean;
   isEligibleForAutoRetry: boolean;
