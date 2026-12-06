@@ -11,6 +11,7 @@
  * send("openrouter:openai/gpt-6.2-sol", "xhigh") // → reasoning.effort "xhigh", not what "high" sends
  * send("openrouter:anthropic/claude-haiku-5-5", "off") // → reasoning {enabled: false}
  * send("google:gemini-3.7-flash", "off") // → never thinkingLevel "minimal", which Google rejects
+ * send("anthropic:claude-opus-5-5", "high") // → effort "high", not its default medium; display "summarized"
  * ```
  *
  * A custom name `team-sol` with `mappedToModel: "openai:gpt-6.2-sol"` gets the effort in its
@@ -26,41 +27,51 @@
  * are errors, which request turns thinking off, and which levels the provider runs alike. The
  * body reader finds those fields in each wire's body.
  *
- * For every model a docs row covers, every route whose upstream is documented and every listed
- * level, the body carries only thinking values the provider documents for that model and no
- * value or pairing it documents as an error ("documented values"). For every custom name with
- * `mappedToModel`, on every route that takes one, and every listed level, the thinking fields
- * equal what the target model's own id sends at that level on the same route ("mapped names").
- * For every documented model and route, two listed levels send different thinking fields unless
- * the provider documents the two as equal for that model ("distinct levels"). For every model
- * whose ladder lists "off" and every route whose upstream documents an off request for it, "off"
- * sends that request: `disabled` where Claude accepts it, `between_tools` on Sonnet 5.5, effort
- * `none`, `reasoning: {enabled: false}` for Claude on OpenRouter, `thinking: {type: "disabled"}`
- * on DeepSeek, `minimal` on the Gemini 3 Flash models that take it ("off is off"). For every model
- * and route, a higher listed level never sends less thinking: never off where a lower level
- * thinks, never a lower effort, never a smaller budget ("monotone"). Building and sending at any
- * level, listed or not, never throws, and the same inputs give the same thinking fields ("no
- * throw, same request").
+ * For every model a docs row covers, every route whose upstream is documented and every level a
+ * caller can send, listed or not, the body carries only thinking values the provider documents
+ * for that model and no value or pairing it documents as an error ("documented values"). For
+ * every custom name with `mappedToModel`, on every route that takes one, and every listed level,
+ * the thinking fields equal what the target model's own id sends at that level on the same route
+ * ("mapped names"). For every documented model and route, two listed levels send different
+ * thinking fields unless the provider documents the two as equal for that model ("distinct
+ * levels"). For every model whose ladder lists "off" and every route whose upstream documents an
+ * off request for it, "off" sends that request: `disabled` where Claude accepts it,
+ * `between_tools` on Sonnet 5.5, effort `none`, `reasoning: {enabled: false}` for Claude on
+ * OpenRouter, `thinking: {type: "disabled"}` on DeepSeek, `minimal` on the Gemini 3 Flash models
+ * that take it ("off is off"). For every model and route, a higher listed level never sends less
+ * thinking: never off where a lower level thinks, never a lower effort, never a smaller budget
+ * ("monotone"). For every documented model and route, a listed level other than off whose
+ * request thinks asks for the thinking back where the docs give a field for it:
+ * `includeThoughts` on Gemini, `display: "summarized"` on Claude 5 and later, `reasoning.summary`
+ * on Responses, never OpenRouter's `exclude` ("thinking is shown"). Where a docs row names the
+ * default a model's effort or Gemini level runs at, a listed level other than off and that
+ * default sets the field, so it does not run at the default ("the level is sent"). Building and
+ * sending at any level, listed or not, never throws, and the same inputs give the same thinking
+ * fields ("no throw, same request").
  *
  * The model is that docs table and a route table, both in `thinkingWireModel.ts`, written from the
  * providers' pages with no Xum code. The histories are every place a user sends from: each route,
  * each model id (known, retired, named by a thinking rule, or a snapshot form of one) and each raw
- * string a user picks there, after each kind of earlier turn the request depends on. The universe
- * is small enough to enumerate, so no law samples it. Mapped histories put a custom name on the
- * built-in provider, Chat Completions, a Coder instance and a custom provider. The driver sends
- * each level through the factory and `buildProviderOptions` into the real SDK against a fake
- * fetch, once per process, and records the body; the no-throw law sends one level of each
- * history a second time. The listed levels it reads are the policy's ladder, which this oracle
- * does not judge.
+ * string a user picks there (Google's `models/<id>` form too), after each kind of earlier turn
+ * the request depends on. The universe is small enough to enumerate, so no law samples it.
+ * Mapped histories put a custom name on the built-in provider, Chat Completions, a Coder instance
+ * and a custom provider. The driver sends every level through the factory and
+ * `buildProviderOptions` into the real SDK against a fake fetch, once per process, and records
+ * the body; the no-throw law sends one level of each history a second time. The listed levels the
+ * laws other than "documented values" and "no throw" read are the policy's ladder, which this
+ * oracle does not judge.
  *
  * Limits: no page documents Copilot's or a custom provider's thinking fields, so those routes (and
- * a Coder OpenAI-compatible instance) are outside the first, third and fourth laws, as are the
- * rows the docs leave open (GPT-6.2's values beyond "no `none`", Gemini 3.5 Flash, Gemini 2.5,
- * `grok-4-1-fast`, `grok-4`, `deepseek-chat`, `kimi-k2`). No level changes the request for Claude
- * 4.5 and older on Bedrock, which sends no thinking (#7180), and Luna on Chat Completions calls
- * tools only at `none`; Sonnet 5.5's "off" runs as "low" where `between_tools` cannot go
- * (OpenRouter documents none, and Bedrock's is not confirmed by a live call), so those pairs are
- * outside the third law, and Sonnet 5.5 "off" on Bedrock outside the fourth. Catalog-only ids
+ * a Coder OpenAI-compatible instance) are outside the laws that read the docs, as are the rows the
+ * docs leave open (GPT-6.2's values beyond "no `none`", Gemini 3.5 Flash, Gemini 2.5,
+ * `grok-4-1-fast`, `grok-4`, `deepseek-chat`, `kimi-k2`, `glm-4.6`). No level changes the request
+ * for Claude 4.5 and older on Bedrock, which sends no thinking (#7180), and Luna on Chat
+ * Completions calls tools only at `none`; Sonnet 5.5's "off" runs as "low" where `between_tools`
+ * cannot go (OpenRouter documents none, and Bedrock's is not confirmed by a live call), so those
+ * pairs are outside "distinct levels", and Sonnet 5.5 "off" on Bedrock outside "off is off". No
+ * page gives a field that returns the thinking on xAI, DeepSeek, Z.ai, Moonshot or Meta, or says
+ * what `display` defaults to on Opus 4.7, Opus 4.8 and Mythos Preview; none names the default of
+ * OpenRouter, GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Catalog-only ids
  * (`grok-4.3`, Azure or Fireworks names) are not generated. One turn's history holds only the
  * levels earlier turns recorded.
  */
@@ -75,10 +86,13 @@ import {
   canonical,
   documentedEqual,
   documentedErrors,
+  documentedDefault,
   documentedFor,
   familyOf,
+  hiddenThinking,
   offRule,
   priorsFor,
+  setsLevelField,
   thinkingFields,
   viewOf,
   wireOf,
@@ -93,10 +107,12 @@ import {
 import { ladderSends, sendAgain, type Sent, type Setup } from "./thinkingWireDriver";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const LEAD =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DOCS =
-  "The provider pages in thinkingWireModel.ts's source key, fetched 2026-12-05; each rule names its row (A1b, R1k ...).";
+  "The provider pages in thinkingWireModel.ts's source key, fetched 2026-12-05 (O2a, G5a and the OpenRouter defaults on 2026-12-06); each rule names its row (A1b, R1k ...).";
 const UNDOCUMENTED =
-  "Copilot (no GitHub page documents a thinking field), custom providers and a Coder OpenAI-compatible instance (the user's server), and models no docs row covers (GPT-6.2's values beyond no `none`, Gemini 3.5 Flash and 2.5, grok-4-1-fast, grok-4, deepseek-chat, kimi-k2) are outside it. Catalog-only ids such as grok-4.3 are not generated.";
+  "Copilot (no GitHub page documents a thinking field), custom providers and a Coder OpenAI-compatible instance (the user's server), and models no docs row covers (GPT-6.2's values beyond no `none`, Gemini 3.5 Flash and 2.5, grok-4-1-fast, grok-4, deepseek-chat, kimi-k2, glm-4.6) are outside it. Catalog-only ids such as grok-4.3 are not generated.";
 
 // ---------------------------------------------------------------------------------------------
 // Histories: a place to send from and the levels earlier turns recorded.
@@ -137,14 +153,18 @@ const priorAboveLow = (plan: WirePlan): boolean =>
 const docsOf = (plan: WirePlan): Documented | undefined =>
   documentedFor(plan.route.upstream(plan.cell.id, plan.cell.raw), plan.cell.id);
 
-/** Every listed level of the plan's model, sent once per process (see ladderSends). */
+/**
+ * The plan's ladder and every level's request, listed or not, each sent once per process (see
+ * ladderSends): a headless caller sends levels the picker does not list (branchSummary sends
+ * "off" without asking the policy), and the laws over listed levels read the ladder.
+ */
 async function driveWire(
   plan: WirePlan,
   observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
   const { ladder, sendAt } = await ladderSends(setupOf(plan.route), plan.cell.raw, plan.prior);
   observe("ladder", ladder);
-  for (const level of ladder) observe(`send ${level}`, await sendAt(level));
+  for (const level of LEVELS) observe(`send ${level}`, await sendAt(level));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -173,14 +193,18 @@ function readSend(observations: readonly Observation[], checkpoint: string, leve
     };
   return "refused" in sent ? { level } : { level, request: sent };
 }
-/** Each listed level's request, in ladder order, or the first throw's verdict. */
+/**
+ * Each listed level's request, in ladder order (or every level's, in level order), or the first
+ * throw's verdict.
+ */
 function requestsOf(
-  observations: readonly Observation[]
+  observations: readonly Observation[],
+  levels: readonly Level[] = ladderIn(observations)
 ):
   | { verdict: Verdict }
   | { requests: { level: Level; url: string; settings: Record<string, unknown> }[] } {
   const requests: { level: Level; url: string; settings: Record<string, unknown> }[] = [];
-  for (const level of ladderIn(observations)) {
+  for (const level of levels) {
     const read = readSend(observations, `send ${level}`, level);
     if ("verdict" in read) return read;
     if (read.request) requests.push({ level, ...read.request });
@@ -253,8 +277,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every model a docs row covers, every route whose upstream is documented and every listed level, the request carries only thinking values the provider documents for that model, and no value or pairing it documents as an error (budget below 1,024 or not below max_tokens, `disabled` where rejected or with effort above high, `between_tools` off Sonnet 5.5, outside low..high, with another field or after a turn above low, `minimal` where Google rejects it, `none` where the API rejects it).",
-    authority: `${DOCS} providerOptions.ts geminiThinkingConfig and thinking.ts getOpenAIReasoningEffort clamp so "a caller bypassing policy cannot trigger the error"; resolveAnthropicThinkingShape omits rather than "hard-erroring". ${DECISION}: a Coder instance counts as its upstream; L1 adopted as written; Claude Mythos Preview follows its docs (max, no xhigh).`,
+      "For every model a docs row covers, every route whose upstream is documented and every level a caller can send, listed or not, the request carries only thinking values the provider documents for that model, and no value or pairing it documents as an error (budget below 1,024 or not below max_tokens, `disabled` where rejected or with effort above high, `between_tools` off Sonnet 5.5, outside low..high, with another field or after a turn above low, `minimal` where Google rejects it, `none` where the API rejects it).",
+    authority: `${DOCS} providerOptions.ts geminiThinkingConfig and thinking.ts getOpenAIReasoningEffort clamp so "a caller bypassing policy cannot trigger the error"; resolveAnthropicThinkingShape omits rather than "hard-erroring"; branchSummary sends "off" without asking the policy. ${DECISION}: a Coder instance counts as its upstream; L1 adopted as written; Claude Mythos Preview follows its docs (max, no xhigh). ${LEAD}: L1 judges every level a caller can send.`,
     limits: `${UNDOCUMENTED} Gemini levels a page lists only for one API are read for both; Bedrock Claude follows the Claude API table (BA: the same per-model table).`,
   },
   histories: {
@@ -267,7 +291,7 @@ oracleProperty({
   model: (plan) => ({ docs: docsOf(plan), priorAboveLow: priorAboveLow(plan) }),
   driver: driveWire,
   check: (_plan, observations, expected) => {
-    const read = requestsOf(observations);
+    const read = requestsOf(observations, LEVELS);
     if ("verdict" in read) return read.verdict;
     if (expected.docs === undefined) return pass;
     for (const request of read.requests) {
@@ -743,6 +767,193 @@ oracleProperty({
               : observation
         );
       },
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// thinking is shown
+// ---------------------------------------------------------------------------------------------
+
+const SHOWN_STATES: StateTable = {
+  "Claude that hides thinking by default": (plan) => docsOf(plan)?.claude?.display === "omitted",
+  "Claude on Bedrock Converse": (plan) =>
+    plan.route.name.startsWith("bedrock") && docsOf(plan)?.claude?.display === "omitted",
+  "OpenAI Responses": (plan) =>
+    docsOf(plan)?.upstream === "openai" && plan.route.name !== "openai-chat",
+  "native Gemini": (plan) => docsOf(plan)?.upstream === "gemini",
+  "Gemini's OpenAI layer": (plan) => docsOf(plan)?.upstream === "gemini-openai",
+  OpenRouter: (plan) => docsOf(plan)?.upstream === "openrouter",
+};
+
+oracleProperty({
+  id: "thinking-wire-thinking-shown",
+  owns: [
+    "src/common/utils/ai/providerOptions.ts#geminiThinkingConfig",
+    "src/common/utils/ai/providerOptions.ts#resolveAnthropicThinkingShape",
+    "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
+    "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
+    "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
+    "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
+    "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
+    "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
+    "src/common/utils/ai/providerOptions.ts#anthropicBetweenToolsRouteAvailable",
+    "src/common/utils/ai/providerOptions.ts#openaiReasoningOptions",
+    "src/common/utils/ai/providerOptions.ts#openRouterReasoning",
+    "src/common/utils/ai/providerOptions.ts#xaiReasoningEffort",
+    "src/common/utils/ai/providerOptions.ts#copilotReasoningEffort",
+    "src/common/types/thinking.ts#getAnthropicEffort",
+    "src/common/types/thinking.ts#getOpenAIReasoningEffort",
+    "src/common/types/thinking.ts#ANTHROPIC_THINKING_BUDGETS",
+    "src/common/types/thinking.ts#GEMINI_THINKING_BUDGETS",
+    "src/common/types/thinking.ts#GEMINI_THINKING_LEVELS",
+    "src/common/types/thinking.ts#OPENROUTER_REASONING_EFFORT",
+    "src/common/types/thinking.ts#OPENAI_REASONING_EFFORT",
+    "src/common/utils/thinking/policy.ts#resolveBetweenToolsThinkingLevel",
+  ],
+  law: {
+    statement:
+      'For every model and route whose upstream documents how a request asks for the thinking to come back, and every listed level other than off whose request thinks, the request asks for it: `includeThoughts: true` on Gemini (G5a) and `include_thoughts: true` in its OpenAI layer (G4d), `display: "summarized"` on Claude 5 and later, where `display` defaults to `omitted` (A2b), `reasoning.summary` on OpenAI Responses at any effort but `none` (O2a), and never `reasoning.exclude: true` on OpenRouter (R1e).',
+    authority: `${DOCS} ${LEAD}: thinking is shown, as proposed: Xum shows the model's thinking, so a request that thinks asks for it back.`,
+    limits: `${UNDOCUMENTED} No page gives such a field for xAI, DeepSeek, Z.ai, Moonshot or Meta, or states the display default of Opus 4.7, Opus 4.8 and Mythos Preview; Chat Completions has no summary field. "disabled" and "between_tools" take no display (B1e, A5b), so a level that sends one is not judged.`,
+  },
+  histories: {
+    enumerated: WIRE_HISTORIES,
+    states: Object.keys(SHOWN_STATES),
+  },
+  label: labelWire,
+  resolve: resolveWire,
+  reached: reachedIn(SHOWN_STATES),
+  model: docsOf,
+  driver: driveWire,
+  check: (_plan, observations, docs) => {
+    const read = requestsOf(observations);
+    if ("verdict" in read) return read.verdict;
+    if (docs === undefined) return pass;
+    for (const request of read.requests) {
+      if (request.level === "off") continue;
+      const wire = wireOf(request.url);
+      const hidden = hiddenThinking(docs, wire, viewOf(wire, request.settings));
+      if (hidden !== undefined) {
+        return violation(`send ${request.level}`, hidden, "thinking is shown");
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "Opus 5.5 at high without display",
+      law: "thinking is shown",
+      history: { enumerated: at("direct", "anthropic:claude-opus-5-5") },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const sent = observation.value as Sent;
+          return observation.checkpoint === "send high" && "settings" in sent
+            ? {
+                ...observation,
+                value: { ...sent, settings: { ...sent.settings, thinking: { type: "adaptive" } } },
+              }
+            : observation;
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// the level is sent
+// ---------------------------------------------------------------------------------------------
+
+const SENT_STATES: StateTable = {
+  "a Claude effort default below the top": (plan) =>
+    docsOf(plan)?.claude?.defaultEffort === "medium",
+  "a budget model with an effort": is("direct", "anthropic:claude-opus-4-5"),
+  "a Gemini level default": (plan) =>
+    docsOf(plan)?.gemini !== undefined && docsOf(plan)?.upstream !== "openrouter",
+  "an OpenAI effort default": (plan) => docsOf(plan)?.openai?.defaultEffort !== undefined,
+};
+
+oracleProperty({
+  id: "thinking-wire-level-sent",
+  owns: [
+    "src/common/utils/ai/providerOptions.ts#geminiThinkingConfig",
+    "src/common/utils/ai/providerOptions.ts#resolveAnthropicThinkingShape",
+    "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
+    "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
+    "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
+    "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
+    "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
+    "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
+    "src/common/utils/ai/providerOptions.ts#anthropicBetweenToolsRouteAvailable",
+    "src/common/utils/ai/providerOptions.ts#openaiReasoningOptions",
+    "src/common/utils/ai/providerOptions.ts#openRouterReasoning",
+    "src/common/utils/ai/providerOptions.ts#xaiReasoningEffort",
+    "src/common/utils/ai/providerOptions.ts#copilotReasoningEffort",
+    "src/common/types/thinking.ts#getAnthropicEffort",
+    "src/common/types/thinking.ts#getOpenAIReasoningEffort",
+    "src/common/types/thinking.ts#ANTHROPIC_THINKING_BUDGETS",
+    "src/common/types/thinking.ts#GEMINI_THINKING_BUDGETS",
+    "src/common/types/thinking.ts#GEMINI_THINKING_LEVELS",
+    "src/common/types/thinking.ts#OPENROUTER_REASONING_EFFORT",
+    "src/common/types/thinking.ts#OPENAI_REASONING_EFFORT",
+    "src/common/utils/thinking/policy.ts#resolveBetweenToolsThinkingLevel",
+  ],
+  law: {
+    statement:
+      "For every model and route whose docs row names the default of the model's effort or Gemini thinking level, every listed level other than off and that default sets the field: Claude's effort (A1e: medium on Opus 5.5 and Haiku 5.5, high on the others), OpenAI's (medium on GPT-6 Luna, GPT-6.1 Sol, GPT-5.6 and GPT-5.5: O1d, O1e, O1g, O1h), Gemini's level (G1a, G1b, G1g), Grok's effort (high, X1d), DeepSeek's (high, D1a), Kimi K3's (max, K1a), Muse's (max on Wonder and Ember, high on Spark, M1c) and GLM 5.3's (max, Z1a).",
+    authority: `${DOCS} ${LEAD}: PL-3 adopted for the routes where a docs row names the default.`,
+    limits: `${UNDOCUMENTED} OpenRouter names no default (R1i: each model's metadata decides), and no page names one for GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Claude 4.5 and older on Bedrock Converse send no thinking at any level (#7180). Off is judged by "off is off", and the value a field takes by "documented values", "distinct levels" and "monotone".`,
+  },
+  histories: {
+    enumerated: WIRE_HISTORIES,
+    states: Object.keys(SENT_STATES),
+  },
+  label: labelWire,
+  resolve: resolveWire,
+  reached: reachedIn(SENT_STATES),
+  // The default the plan's levels must not fall back to, or undefined where no row names one.
+  model: (plan) => {
+    const docs = docsOf(plan);
+    if (docs === undefined) return undefined;
+    const noThinking = docs.claude?.adaptive === false && plan.route.name.startsWith("bedrock");
+    return noThinking ? undefined : documentedDefault(docs);
+  },
+  driver: driveWire,
+  check: (_plan, observations, fallback) => {
+    const read = requestsOf(observations);
+    if ("verdict" in read) return read.verdict;
+    if (fallback === undefined) return pass;
+    for (const request of read.requests) {
+      if (request.level === "off" || request.level === fallback) continue;
+      if (!setsLevelField(viewOf(wireOf(request.url), request.settings))) {
+        return violation(
+          `send ${request.level}`,
+          `"${request.level}" sets no effort or level, so it runs at the default "${fallback}"`,
+          "the level is sent"
+        );
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "Opus 5.5 at high without its effort",
+      law: "the level is sent",
+      history: { enumerated: at("direct", "anthropic:claude-opus-5-5") },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const sent = observation.value as Sent;
+          if (observation.checkpoint !== "send high" || !("settings" in sent)) return observation;
+          const { output_config: _effort, ...settings } = sent.settings;
+          return { ...observation, value: { ...sent, settings } };
+        }),
     },
   ],
 });

@@ -11,10 +11,11 @@
  * - AN https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5.md
  * - BA https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-adaptive-thinking.html
  * - OR https://developers.openai.com/api/docs/guides/reasoning.md and the model pages
- *   https://developers.openai.com/api/docs/models/<id>.md
+ *   https://developers.openai.com/api/docs/models/<id>.md (O2a read again on 2026-12-06)
  * - GT https://ai.google.dev/gemini-api/docs/thinking.md, GG .../generate-content/thinking.md,
  *   G37 .../models/gemini-3.7-flash.md, GO .../openai.md
- * - RT https://openrouter.ai/docs/use-cases/reasoning-tokens.md
+ * - RT https://openrouter.ai/docs/use-cases/reasoning-tokens.md, and on 2026-12-06 its new home
+ *   https://openrouter.ai/docs/guides/best-practices/reasoning-tokens.md
  * - XR https://docs.grok.com/developers/model-capabilities/text/reasoning.md
  * - DS https://api-docs.deepseek.com/guides/thinking_mode.md
  * - Z53 https://docs.z.ai/guides/llm/glm-5.3.md, Z53F .../vlm/glm-5.3-flash.md
@@ -113,6 +114,8 @@ export const MODELS: readonly string[] = [
   "moonshotai:kimi-k2",
   "zai:glm-5.3",
   "zai:glm-5.3-flash",
+  // A Z.ai model outside the GLM 5.3 rule, which no docs row covers.
+  "zai:glm-4.6",
   "meta:muse-wonder-1.0",
 ];
 
@@ -252,7 +255,8 @@ export const ROUTES: readonly Route[] = [
     name: "direct",
     providers: KEYED,
     routePriority: ["direct"],
-    raw: (id) => [id],
+    // Google names its models `models/<id>`, and the Gemini SDK takes either form.
+    raw: (id) => (isProvider("google")(id) ? [id, `google:models/${bareOf(id)}`] : [id]),
     upstream: (id) => DIRECT_UPSTREAM[providerOf(id)] ?? null,
   },
   {
@@ -323,7 +327,8 @@ export const ROUTES: readonly Route[] = [
         case "openai":
           return [`coder:prod-openai/${model}`, `coder:prod-compat/${model}`];
         case "google":
-          return [`coder:prod-google/${model}`];
+          // A Coder catalog lists Google models in their `models/<id>` form.
+          return [`coder:prod-google/${model}`, `coder:prod-google/models/${model}`];
         default:
           return [`coder:prod-compat/${model}`];
       }
@@ -578,7 +583,9 @@ export interface ThinkingView {
   /** OpenRouter's unified `reasoning`. */
   reasoning?: Fields;
   /** Gemini's thinking config, native or in the OpenAI layer's `extra_body.google`. */
-  gemini?: { level?: Json; budget?: Json };
+  gemini?: { level?: Json; budget?: Json; includeThoughts?: Json };
+  /** OpenAI Responses' `reasoning.summary`. */
+  summary?: Json;
   /** `reasoning_effort` beside the OpenAI layer's thinking config. */
   geminiOpenAIEffort?: Json;
   maxTokens?: Json;
@@ -600,8 +607,10 @@ export function viewOf(wire: Wire, settings: Fields): ThinkingView {
         maxTokens: record(settings.inferenceConfig)?.maxTokens,
       };
     }
-    case "openai-responses":
-      return { effort: record(settings.reasoning)?.effort };
+    case "openai-responses": {
+      const reasoning = record(settings.reasoning);
+      return { effort: reasoning?.effort, summary: reasoning?.summary };
+    }
     case "chat-completions": {
       const config = record(record(record(settings.extra_body)?.google)?.thinking_config);
       return {
@@ -609,7 +618,11 @@ export function viewOf(wire: Wire, settings: Fields): ThinkingView {
         effort: config ? undefined : settings.reasoning_effort,
         reasoning: record(settings.reasoning),
         ...(config && {
-          gemini: { level: config.thinking_level, budget: config.thinking_budget },
+          gemini: {
+            level: config.thinking_level,
+            budget: config.thinking_budget,
+            includeThoughts: config.include_thoughts,
+          },
           geminiOpenAIEffort: settings.reasoning_effort,
         }),
       };
@@ -617,7 +630,13 @@ export function viewOf(wire: Wire, settings: Fields): ThinkingView {
     case "gemini": {
       const config = record(record(settings.generationConfig)?.thinkingConfig);
       return config
-        ? { gemini: { level: config.thinkingLevel, budget: config.thinkingBudget } }
+        ? {
+            gemini: {
+              level: config.thinkingLevel,
+              budget: config.thinkingBudget,
+              includeThoughts: config.includeThoughts,
+            },
+          }
         : {};
     }
     case "other":
@@ -690,8 +709,14 @@ interface ClaudeRow {
   betweenTools: boolean;
   /** Whether a request without `thinking` thinks (A2c). */
   default: "always" | "on" | "off";
+  /** The `display` a thinking request gets without one (A2b); "unstated" where no page says. */
+  display: "omitted" | "summarized" | "unstated";
+  /** The effort a request without `output_config.effort` runs at (A1e). */
+  defaultEffort?: string;
 }
 
+// A2b: `display` is `omitted` by default on Claude 5 and later, `summarized` on Opus 4.6,
+// Sonnet 4.6 and earlier. A1e: "Most Claude models default to high effort".
 const ALWAYS_ON: ClaudeRow = {
   efforts: ALL_EFFORTS,
   adaptive: true,
@@ -699,6 +724,8 @@ const ALWAYS_ON: ClaudeRow = {
   disabled: "never",
   betweenTools: false,
   default: "always",
+  display: "omitted",
+  defaultEffort: "high",
 };
 const EXTENDED_ONLY: ClaudeRow = {
   efforts: [],
@@ -707,6 +734,7 @@ const EXTENDED_ONLY: ClaudeRow = {
   disabled: "unstated",
   betweenTools: false,
   default: "off",
+  display: "summarized",
 };
 const CLAUDE: Record<string, ClaudeRow> = {
   // A2c, A3c, A4c: Fable and Mythos always think, reject `enabled` and `disabled`.
@@ -722,13 +750,14 @@ const CLAUDE: Record<string, ClaudeRow> = {
     ...ALWAYS_ON,
     efforts: ["low", "medium", "high", "max"],
     enabled: true,
+    display: "unstated",
   },
-  // A4a: Opus 5.5 rejects `disabled` at every effort.
-  "claude-opus-5-5": ALWAYS_ON,
+  // A4a: Opus 5.5 rejects `disabled` at every effort. A1e: it defaults to medium.
+  "claude-opus-5-5": { ...ALWAYS_ON, defaultEffort: "medium" },
   // A4d: Opus 5 and Haiku 5.5 accept `disabled` at effort high or below.
   "claude-opus-5": { ...ALWAYS_ON, disabled: "high-or-below", default: "on" },
-  "claude-opus-4-8": { ...ALWAYS_ON, disabled: "any", default: "off" },
-  "claude-opus-4-7": { ...ALWAYS_ON, disabled: "any", default: "off" },
+  "claude-opus-4-8": { ...ALWAYS_ON, disabled: "any", default: "off", display: "unstated" },
+  "claude-opus-4-7": { ...ALWAYS_ON, disabled: "any", default: "off", display: "unstated" },
   // A1c: the 4.6 models have max, not xhigh. A3d: `enabled` still succeeds there.
   "claude-opus-4-6": {
     ...ALWAYS_ON,
@@ -736,6 +765,7 @@ const CLAUDE: Record<string, ClaudeRow> = {
     enabled: true,
     disabled: "any",
     default: "off",
+    display: "summarized",
   },
   // A4b, A5d: Sonnet 5.5 rejects `disabled` and takes `between_tools` in its place.
   "claude-sonnet-5-5": { ...ALWAYS_ON, betweenTools: true, default: "on" },
@@ -746,10 +776,20 @@ const CLAUDE: Record<string, ClaudeRow> = {
     enabled: true,
     disabled: "any",
     default: "off",
+    display: "summarized",
   },
-  "claude-haiku-5-5": { ...ALWAYS_ON, disabled: "high-or-below", default: "on" },
+  "claude-haiku-5-5": {
+    ...ALWAYS_ON,
+    disabled: "high-or-below",
+    default: "on",
+    defaultEffort: "medium",
+  },
   // A1d: Opus 4.5 has effort low, medium and high. A3e: extended thinking only.
-  "claude-opus-4-5": { ...EXTENDED_ONLY, efforts: ["low", "medium", "high"] },
+  "claude-opus-4-5": {
+    ...EXTENDED_ONLY,
+    efforts: ["low", "medium", "high"],
+    defaultEffort: "high",
+  },
   "claude-sonnet-4-5": EXTENDED_ONLY,
   "claude-haiku-4-5": EXTENDED_ONLY,
   "claude-opus-4-1": EXTENDED_ONLY,
@@ -763,16 +803,24 @@ interface OpenAIRow {
   efforts?: readonly string[];
   /** The page says the API rejects `none`. */
   rejectsNone: boolean;
+  /** The effort a request without one runs at, where the page names it. */
+  defaultEffort?: string;
 }
+const WITH_NONE = ["none", ...ALL_EFFORTS];
 const OPENAI: Record<string, OpenAIRow> = {
   "gpt-6.2-sol": { rejectsNone: true }, // O1b
   "gpt-6.2-astra": { rejectsNone: true }, // O1c
-  "gpt-6-luna": { efforts: ["none", ...ALL_EFFORTS], rejectsNone: false }, // O1d
-  "gpt-6.1-sol": { efforts: ALL_EFFORTS, rejectsNone: true }, // O1e
+  "gpt-6-luna": { efforts: WITH_NONE, rejectsNone: false, defaultEffort: "medium" }, // O1d
+  "gpt-6.1-sol": { efforts: ALL_EFFORTS, rejectsNone: true, defaultEffort: "medium" }, // O1e
   "gpt-6-astra": { efforts: ALL_EFFORTS, rejectsNone: true }, // O1f
-  "gpt-5.6": { efforts: ["none", ...ALL_EFFORTS], rejectsNone: false }, // O1g
-  "gpt-5.6-sol": { efforts: ["none", ...ALL_EFFORTS], rejectsNone: false }, // O1g: gpt-5.6 aliases it
-  "gpt-5.5": { efforts: ["none", "low", "medium", "high", "xhigh"], rejectsNone: false }, // O1h
+  "gpt-5.6": { efforts: WITH_NONE, rejectsNone: false, defaultEffort: "medium" }, // O1g
+  // O1g: gpt-5.6 aliases gpt-5.6-sol.
+  "gpt-5.6-sol": { efforts: WITH_NONE, rejectsNone: false, defaultEffort: "medium" },
+  "gpt-5.5": {
+    efforts: ["none", "low", "medium", "high", "xhigh"],
+    rejectsNone: false,
+    defaultEffort: "medium",
+  }, // O1h
 };
 
 /** Gemini `thinkingLevel` per model (G1a-G1d). Gemini 3 and 4 cannot turn thinking off (G1e, G1f). */
@@ -790,6 +838,19 @@ const GEMINI: Record<string, readonly string[]> = {
   // G1b: "gemini-3-pro-preview | On (high) | low, high".
   "gemini-3-pro-preview": ["low", "high"],
   "gemini-3-flash-preview": ["minimal", "low", "medium", "high"],
+};
+/** The level Gemini runs at when the request names none (G1g), per G1a and G1b. */
+const GEMINI_DEFAULT: Record<string, string> = {
+  "gemini-4-carbon": "medium",
+  "gemini-4-argon": "medium",
+  "gemini-4-neon": "high",
+  "gemini-4-hydrogen": "high",
+  "gemini-3.8-flash": "medium",
+  "gemini-3.6-flash": "medium",
+  "gemini-3.1-flash-lite-preview": "minimal",
+  "gemini-3.1-pro-preview": "high",
+  "gemini-3-pro-preview": "high",
+  "gemini-3-flash-preview": "high",
 };
 
 /** xAI `reasoning.effort` (X1a-X1d). */
@@ -809,8 +870,12 @@ const DEEPSEEK_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const GLM_53 = new Set(["glm-5.3", "glm-5.3-flash"]);
 /** Kimi K3 (K1a, K1b): always on, effort low, high or max, no `thinking` field. */
 const KIMI_K3 = new Set(["kimi-k3"]);
-/** Muse models with every effort but `none` (M1a, M1b). */
-const MUSE = new Set(["muse-wonder-1.0", "muse-spark-1.3", "muse-ember-1.0"]);
+/** Muse models with every effort but `none` (M1a, M1b), and the effort each defaults to (M1c). */
+const MUSE_DEFAULT: Record<string, string> = {
+  "muse-wonder-1.0": "max",
+  "muse-ember-1.0": "max",
+  "muse-spark-1.3": "high",
+};
 
 /** The documented model behind a canonical id on one upstream, or undefined where no row covers it. */
 export interface Documented {
@@ -839,7 +904,7 @@ function hasRow(provider: string, family: string): boolean {
     case "moonshotai":
       return KIMI_K3.has(family);
     case "meta":
-      return MUSE.has(family);
+      return family in MUSE_DEFAULT;
     default:
       return false;
   }
@@ -1117,4 +1182,85 @@ export function documentedEqual(
     default:
       return none;
   }
+}
+
+/**
+ * Why a request that thinks would not return its thinking (L6), or undefined where it asks for it
+ * or the upstream documents no field that does. `wire` is the API the body went to.
+ */
+export function hiddenThinking(
+  docs: Documented,
+  wire: Wire,
+  view: ThinkingView
+): string | undefined {
+  switch (docs.upstream) {
+    case "anthropic":
+    case "bedrock": {
+      // A2b: `display` defaults to `omitted` on Claude 5 and later. B1e, A5b: `disabled` and
+      // `between_tools` take no `display`; neither thinks at every step.
+      const type = view.thinking?.type;
+      if (docs.claude?.display !== "omitted" || type === "disabled" || type === "between_tools") {
+        return undefined;
+      }
+      return view.thinking?.display === "summarized"
+        ? undefined
+        : `A2b thinking ${type == null ? "by default" : text(type)} without display "summarized"`;
+    }
+    case "openai":
+      // O2a: Responses returns a summary only when `reasoning.summary` asks for one.
+      if (wire !== "openai-responses" || view.effort === "none") return undefined;
+      return ["auto", "concise", "detailed"].includes(text(view.summary))
+        ? undefined
+        : `O2a effort ${text(view.effort ?? "default")} without reasoning.summary`;
+    case "gemini":
+      // G5a: thought summaries need `includeThoughts: true`.
+      return view.gemini?.includeThoughts === true ? undefined : "G5a no includeThoughts: true";
+    case "gemini-openai":
+      // G4d: the OpenAI layer's `thinking_config` carries `include_thoughts`.
+      return view.gemini?.includeThoughts === true ? undefined : "G4d no include_thoughts: true";
+    case "openrouter":
+      // R1e, RT: reasoning tokens come back unless `exclude` drops them.
+      return view.reasoning?.exclude === true ? "R1e reasoning.exclude true" : undefined;
+    case "xai":
+    case "deepseek":
+    case "zai":
+    case "moonshot":
+    case "meta":
+      return undefined;
+  }
+}
+
+/**
+ * The value a model's thinking field runs at when the request omits it, where a docs row names
+ * it (L7): Claude's effort (A1e), OpenAI's (O1d, O1e, O1g, O1h), Gemini's level (G1a, G1b, G1g),
+ * Grok's effort (X1d), DeepSeek's (D1a), Kimi K3's (K1a), Muse's (M1c) and GLM 5.3's (Z1a).
+ * OpenRouter names none (R1i: each model's metadata decides).
+ */
+export function documentedDefault(docs: Documented): string | undefined {
+  switch (docs.upstream) {
+    case "anthropic":
+    case "bedrock":
+      return docs.claude?.defaultEffort;
+    case "openai":
+      return docs.openai?.defaultEffort;
+    case "gemini":
+    case "gemini-openai":
+      return GEMINI_DEFAULT[docs.family];
+    case "xai":
+    case "deepseek":
+      return "high";
+    case "moonshot":
+      return "max";
+    case "meta":
+      return MUSE_DEFAULT[docs.family];
+    case "zai":
+      return docs.family === "glm-5.3" ? "max" : undefined;
+    case "openrouter":
+      return undefined;
+  }
+}
+
+/** Whether a request sets the field a default names: an effort or a Gemini thinking level. */
+export function setsLevelField(view: ThinkingView): boolean {
+  return view.effort != null || view.gemini?.level != null || view.geminiOpenAIEffort != null;
 }
