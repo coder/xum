@@ -279,7 +279,8 @@ type ProviderFailure = Pick<APICallError, "statusCode" | "data" | "message"> &
  * The status Anthropic documents for each error type (https://docs.claude.com/en/api/errors). A
  * stream error event has no HTTP status of its own: the SDK infers one for some types (none for
  * timeout_error, 400 for billing_error), and none when a proxy wraps the event in a generic one,
- * so the type stands for its status. A wrapped request_too_large says so in its words.
+ * so the type stands for its status: a wrapped request_too_large whose message names an API key
+ * or tokens is still a byte limit.
  */
 const DOCUMENTED_ERROR_TYPE_STATUS: Readonly<Record<string, number>> = {
   invalid_request_error: 400,
@@ -287,6 +288,7 @@ const DOCUMENTED_ERROR_TYPE_STATUS: Readonly<Record<string, number>> = {
   billing_error: 402,
   permission_error: 403,
   not_found_error: 404,
+  request_too_large: 413,
   rate_limit_error: 429,
   api_error: 500,
   timeout_error: 504,
