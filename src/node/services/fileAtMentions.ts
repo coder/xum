@@ -161,7 +161,7 @@ type MentionRead = { content: string } | { lines: string[] } | "too big" | "noth
 
 /**
  * Lines `first`..`last` of a file fed chunk by chunk, keeping KEPT_LINE_UNITS of each. Lines
- * before `first` are only counted, so a range deep in a big file costs no memory.
+ * before `first` are counted, not kept, so a range deep in a big file costs no memory.
  */
 function lineWindow(first: number, last: number) {
   const decoder = new TextDecoder();
@@ -170,19 +170,22 @@ function lineWindow(first: number, last: number) {
   let current = "";
   return {
     lines,
-    /** Feeds one chunk; true once line `last` has ended, with `lines` complete. */
-    take(chunk: Uint8Array): boolean {
+    /** Feeds one chunk, up to the end of line `last`. */
+    take(chunk: Uint8Array): void {
       // The rest of the current line, then one piece per newline: each starts a line.
       for (const [index, piece] of decoder.decode(chunk, { stream: true }).split("\n").entries()) {
         if (index > 0) {
           if (lineNumber >= first) lines.push(current);
           current = "";
           lineNumber += 1;
-          if (lineNumber > last) return true;
         }
-        if (lineNumber >= first) current += piece.slice(0, KEPT_LINE_UNITS - current.length);
+        if (lineNumber > last) return;
+        current += piece.slice(0, KEPT_LINE_UNITS - current.length);
       }
-      return false;
+    },
+    /** True once line `last` has ended, with `lines` complete. */
+    get done(): boolean {
+      return lineNumber > last;
     },
     /** Ends the file: its last line joins the window, or null when it ended before `first`. */
     end(): string[] | null {
@@ -234,6 +237,15 @@ async function readMentionedFile(
   }
 }
 
+/** The chunks already read, then the rest of the stream. */
+async function* thenRest(
+  head: readonly Uint8Array[],
+  rest: AsyncGenerator<Uint8Array>
+): AsyncGenerator<Uint8Array> {
+  yield* head;
+  yield* rest;
+}
+
 /** The lines a range names in a file over 1 MB: from the bytes read so far, then the rest. */
 async function readRange(
   head: readonly Uint8Array[],
@@ -245,8 +257,10 @@ async function readRange(
     range.startLine,
     Math.min(range.endLine, range.startLine + MAX_LINES_PER_FILE)
   );
-  for (const chunk of head) if (window.take(chunk)) return { lines: window.lines };
-  for await (const chunk of rest) if (window.take(chunk)) return { lines: window.lines };
+  for await (const chunk of thenRest(head, rest)) {
+    window.take(chunk);
+    if (window.done) return { lines: window.lines };
+  }
   const lines = window.end();
   return lines === null ? "nothing" : { lines };
 }
