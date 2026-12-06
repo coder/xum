@@ -8,6 +8,7 @@
  * SDK wrote, not the provider options: the OpenAI SDK drops a whole `reasoning` object for a
  * model id it does not recognize, and only the body shows that.
  */
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -113,32 +114,57 @@ export interface Setup {
   mux?: Fields;
 }
 
-/** One providers setup: a temporary Xum root with its providers config and route priority. */
+/** One providers setup: a Xum root with its providers config and route priority. */
 export interface Env {
   factory: ProviderModelFactory;
   providers: () => ReturnType<ProviderService["getConfig"]>;
 }
 
 /**
- * One Env per setup and process: writing a Xum root costs more than the six sends that use it,
- * and the histories of one route share their setup. Nothing writes the providers file after
- * setup, so the service's file watcher is released at once; the roots go when the process ends.
+ * One Env per setup and process: the histories of one route share their setup. Nothing writes
+ * the providers file after setup, so the service's file watcher is released at once.
  */
 const envs = new Map<string, Promise<Env>>();
-// Every send reads providers.jsonc from the root; on a network or VM-shared /tmp that read costs
-// more than the send, so the roots live in memory where Linux offers it.
-const TMP_BASE = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-const roots: string[] = [];
-process.once("exit", () => {
-  for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
-});
+
+/**
+ * Every send reads providers.jsonc from the root, and on a network or VM-shared /tmp that read
+ * costs more than the send, so the roots live in memory where Linux offers it. The gap check
+ * kills its workers before their exit handlers run, so a root per process would pile up there:
+ * each setup has one root, named by its digest and shared by every process. A root appears
+ * whole (written aside, then renamed), and no send writes to it.
+ */
+const ROOTS = path.join(
+  fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir(),
+  `thinking-wire-${os.userInfo().uid}`
+);
+const READY = ".ready";
+async function rootOf(setup: Setup): Promise<string> {
+  const digest = createHash("sha256")
+    .update(JSON.stringify(["v1", setup.providers, setup.routePriority]))
+    .digest("hex")
+    .slice(0, 32);
+  const root = path.join(ROOTS, digest);
+  if (fs.existsSync(path.join(root, READY))) return root;
+  fs.mkdirSync(ROOTS, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(ROOTS, "staging-"));
+  new ProvidersConfigStore(staging).saveProvidersConfig(setup.providers as ProvidersConfig);
+  await new Config(staging).editConfig((current) => ({
+    ...current,
+    routePriority: [...setup.routePriority],
+  }));
+  fs.writeFileSync(path.join(staging, READY), "");
+  try {
+    fs.renameSync(staging, root);
+  } catch {
+    // Another process made this root first.
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+  return root;
+}
+
 async function createEnv(setup: Setup): Promise<Env> {
-  const root = fs.mkdtempSync(path.join(TMP_BASE, "thinking-wire-"));
-  roots.push(root);
-  const config = new Config(root);
+  const config = new Config(await rootOf(setup));
   const store = new ProvidersConfigStore(config.rootDir);
-  store.saveProvidersConfig(setup.providers as ProvidersConfig);
-  await config.editConfig((current) => ({ ...current, routePriority: [...setup.routePriority] }));
   const providerService = new ProviderService(config, store);
   providerService.dispose();
   const factory = new ProviderModelFactory(
