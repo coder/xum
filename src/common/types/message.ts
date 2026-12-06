@@ -1530,8 +1530,11 @@ export type DisplayedMessage =
         fromTitle?: string;
         relationship: AgentMessageRelationship;
       };
-      /** Present when this row is a family-message payload: another agent's bytes, not this agent's. */
-      isFamilyMessagePayload?: true;
+      /**
+       * Present when this text holds an agent-message tag that no send wrote: the agent wrote it,
+       * so it is not a delivered message.
+       */
+      isUndeliveredEnvelope?: true;
     }
   | {
       type: "tool";
