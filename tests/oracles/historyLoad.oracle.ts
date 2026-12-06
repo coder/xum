@@ -1,10 +1,16 @@
 /**
  * This oracle owns the promise of a workspace's chat history on disk: whatever chat.jsonl and
  * its archive hold, the provider, chat-open, full and tail reads return exactly the readable rows
- * they owe, an append comes back from every read, and every new row gets a sequence no row held.
- * It owns those reads and `appendToHistory` in `src/node/services/historyService.ts`, the
- * provider scanner in `historyScanner.ts`, `appendChat`'s torn-tail newline, and the two
- * boundary predicates in `compactionBoundary.ts`.
+ * they owe, an append comes back from every read as one new line, every new row gets a sequence no
+ * row held, rotation moves each sealed row into the archive once, and no call waits on a lock its
+ * caller holds or leaves a file handle open. It owns those reads, `appendToHistory`, sequence
+ * allocation and sealed-history rotation in `src/node/services/historyService.ts`, the provider
+ * scanner in `historyScanner.ts`, `lineAppendBytes`' torn-tail newline in
+ * `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
+ * scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
+ * HL-S A): the scanner's reset-evidence probes and plain-row fast path, the append receipts and
+ * their certification, truncate-transaction recovery and context-reset fencing (the last three
+ * are the HistoryServiceParts a test may replace), and the page, since and status reads.
  *
  * ```ts
  * getHistoryFromLatestBoundary(ws) // → the rows from the latest boundary on, archive first
@@ -13,6 +19,7 @@
  * getLastMessages(ws, n) // → the last n of those rows
  * appendToHistory(ws, m) // → Ok; every later read ends with m + workspaceId
  * appendToHistory(ws, m) // → m.metadata.historySequence above every safe sequence held
+ * appendToHistory(ws, boundary) // → chat.jsonl starts at boundary; the rows before it archived
  * ```
  *
  * A line `\uFEFF{"id":"s",...,"compactionBoundary":true,...}` opens chat.jsonl after rotation
@@ -40,36 +47,54 @@
  * appendToHistory returns Ok and sets m's sequence, and every later read, on the same service and
  * after a restart, returns the earlier rows then m with the workspace id, never merged with torn
  * bytes before it ("append round-trips"). Each new sequence is a safe integer above every safe
- * sequence held, no two equal, and an explicit sequence below the next one, or unsafe, is refused
- * with the files unchanged ("sequences are fresh"). No read and no append of a valid message
- * throws or returns Err ("no brick"). A row reads back as written, but for the documented
- * normalizations: `cmuxMetadata` becomes `muxMetadata`, `idleCompacted` becomes
- * `compacted: "idle"`, and a tool payload nested deeper than the bound becomes the rejection text.
+ * sequence held, no two equal; an explicit sequence below the next one, or unsafe, and an append
+ * whose next sequence would pass Number.MAX_SAFE_INTEGER are refused with the files unchanged and
+ * an Err that names the refused sequence ("sequences are fresh"). No read and no append of a
+ * valid message throws or returns Err, but for that refusal ("no brick"). After a service's first
+ * getHistoryFromLatestBoundary and after every accepted boundary append, chat.jsonl holds no row
+ * before its latest durable boundary, and the archive gains every sealed row it did not already
+ * hold, exactly once; it already holds a byte-for-byte copy of one of its lines whose sequence is
+ * at most its newest ("rotation"). An accepted append that is no boundary adds exactly one line to
+ * chat.jsonl, after a newline that ends a torn last line ("one line"). A live service never issues
+ * a sequence it issued before, even after an older build removed its newest rows without raising
+ * the floor ("live counter"). No call acquires a lock its caller holds ("no lock re-entry"), and
+ * every read and append closes every file handle it opens ("handles close"). A row reads back as
+ * written, but for the documented normalizations: `cmuxMetadata` becomes `muxMetadata`,
+ * `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested deeper than the bound
+ * becomes the rejection text.
  *
  * The model is the plan's list of lines, each tagged by the grammar with what a reader must see
  * (row, boundary, reset floor, garbage floor or no row) and, for a row, the value it reads back
- * as; the expected reads, windows and sequences follow from that list and the appends alone.
- * The histories are files of good rows, valid and malformed boundaries, torn, malformed, blank and
- * invalid UTF-8 lines, non-message JSON, rows wrapped in whitespace JSON accepts or only `trim()`
- * accepts, rows at the 1 MiB line limit, one byte over it and at 3 MiB, malformed, huge and
+ * as; the expected reads, windows, sequences and the rows of each file after rotation follow from
+ * that list and the appends alone. The histories are files of good rows, valid and malformed
+ * boundaries, torn, malformed, blank and invalid UTF-8 lines, non-message JSON, rows wrapped in
+ * whitespace JSON accepts or only `trim()` accepts, rows at the 1 MiB line limit, one byte over it
+ * and at 3 MiB, a row whose newline falls on a 64 KiB scan-chunk edge, malformed, huge and
  * out-of-order sequences, a missing final newline, an optional archive that rotation left behind
  * a boundary (with or without chat.jsonl), and a floor file (or a directory, a link or an
  * oversized file in its place); then appends (with and without an explicit sequence), appends on
- * a second live backend over the same files, and restarts. Constructed histories put the rotated
- * BOM boundary, every non-message JSON value, sequences at 2^53 - 2, 2^53 and 1e300 in a row, the
- * floor file and the input, a floor that leaves just the room the appends need, floor files no
- * build wrote, appends with no chat.jsonl or an empty one, a torn tail with two appends, a second
- * backend's append between two appends, an oversized boundary, both reset floors, a garbage-only
- * file and a boundary with malformed parts into every campaign. The driver runs a real HistoryService on a temporary root
- * and records every read and every append's result.
+ * a second live backend over the same files, and restarts. The rotation law adds crash-replay
+ * copies of the archive's last lines before the seal and an archive whose last line has no
+ * newline; the live-counter law adds an older build that removes chat.jsonl's newest row.
+ * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
+ * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
+ * room the appends need and one at Number.MAX_SAFE_INTEGER, floor files no build wrote, appends
+ * with no chat.jsonl or an empty one, a torn tail with two appends, a second backend's append
+ * between two appends, an oversized boundary and an oversized malformed one, a newline at a scan
+ * chunk's first byte, both reset floors, a garbage-only file, a boundary with malformed parts, a
+ * BOM-wrapped replay copy and an archive torn at its end into every campaign. The driver runs real
+ * HistoryServices on a temporary root, through a SessionFiles that counts open handles and
+ * SessionLocks that refuse a lock already held, and records every read, every append's result and
+ * each file's lines.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
- * and no reset row is over the line limit. No row repeats byte for byte across the archive and
- * chat.jsonl (rotation drops such a crash-replay copy). Safe sequences in the archive increase in
- * file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence
- * is read from its tail), no writer removes rows without raising the floor, and a history never
- * needs a sequence past Number.MAX_SAFE_INTEGER. The archive ends in a newline, as rotation leaves
- * it. No file is replaced while a read runs, no lock is contended and no file system call fails.
+ * and no reset row is over the line limit. Outside the rotation law no row repeats byte for byte
+ * across the archive and chat.jsonl, and the archive ends in a newline, as rotation leaves it.
+ * Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation
+ * copies them (the archive's newest sequence is read from its tail), and outside the live-counter
+ * law no writer removes rows without raising the floor. The driver runs one call at a time, so a
+ * call that acquires a held lock re-enters it. No file is replaced while a read runs, no lock is
+ * contended and no file system call fails.
  */
 
 import fc from "fast-check";
@@ -89,16 +114,20 @@ import {
   CHAT_FILE_NAME,
   HISTORY_SEQUENCE_FLOOR_FILE_NAME,
 } from "@/common/constants/paths";
-import { SESSION_HISTORY_MAX_LINE_BYTES } from "@/common/constants/contextBudget";
+import {
+  SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE,
+  SESSION_HISTORY_MAX_LINE_BYTES,
+  SESSION_HISTORY_SCAN_CHUNK_BYTES,
+} from "@/common/constants/contextBudget";
 import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
 // The rejection text is data the model must reproduce; the model calls no production code.
 import { TOOL_PAYLOAD_DEPTH_REJECTION } from "@/common/utils/tools/toolPayloadDepth";
-import type { HistoryService } from "@/node/services/historyService";
+import { HistoryService } from "@/node/services/historyService";
+import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
+import { buildSessionLocks } from "@/node/services/sessionLocks/buildSessionLocks.testHarness";
 import { SessionLocksNode } from "@/node/services/sessionLocks/nodeSessionLocks";
-import {
-  createTestHistoryService,
-  historyServiceWithLocks,
-} from "@/node/services/testHistoryService";
+import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
+import { createTestHistoryService } from "@/node/services/testHistoryService";
 
 const WS = "ws";
 const MAX = Number.MAX_SAFE_INTEGER;
@@ -112,6 +141,13 @@ const DECISION_FILTER =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05 (H-DQ2 A): the full and tail reads return only real messages, with the provider read's filter (isReadableHistoryMessage).";
 const DECISION_SAFE =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05 (H-DQ3 B): only Number.isSafeInteger non-negative sequences count for allocation, larger ones are ignored as 99.5 is, and appendToHistory refuses an explicit unsafe sequence; (H-DQ4 A) a malformed sequence in a readable row comes back unchanged.";
+
+const DECISION_EXHAUSTED =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (HL-D1): at Number.MAX_SAFE_INTEGER the no-brick law allows the one refusal the sequences law demands, an append Err that names the reason.";
+const DECISION_LAWS =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (HL-S A): new laws HL-P1 rotation leaves no rows before the latest boundary, HL-P2 an append adds exactly one line, HL-P3 a live service never reissues a sequence, HL-P4 no call waits on a lock its caller already holds.";
+const DECISION_LEAD =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 
 // ---------------------------------------------------------------------------------------------
 // What a reader must see of a line. The grammar tags each line it writes with its kind.
@@ -200,12 +236,17 @@ const SEQUENCE_VALUES: Record<
   null: null,
 };
 
-/** Line sizes in bytes, wrap included and newline excluded: the 1 MiB line limit and past it. */
+/**
+ * Line sizes in bytes, wrap included and newline excluded: the 1 MiB line limit and past it, and
+ * a line that, last in a file after another line, puts that line's newline at the first byte of
+ * the provider scan's last 64 KiB chunk.
+ */
 const SIZES = [
   { name: "normal", bytes: 0 },
   { name: "1 MiB", bytes: SESSION_HISTORY_MAX_LINE_BYTES },
   { name: "1 MiB + 1", bytes: SESSION_HISTORY_MAX_LINE_BYTES + 1 },
   { name: "3 MiB", bytes: 3 * SESSION_HISTORY_MAX_LINE_BYTES },
+  { name: "scan chunk - 2", bytes: SESSION_HISTORY_SCAN_CHUNK_BYTES - 2 },
 ] as const;
 
 const nested = (depth: number): unknown => {
@@ -403,10 +444,11 @@ const LINE_FORMS: readonly LineForm[] = [
     }),
   },
   {
+    // Sized: an oversized row that spells the boundary key is no boundary for any read.
     name: "malformed boundary",
     kind: "row",
     resetMarker: false,
-    sized: false,
+    sized: true,
     variants: MALFORMED_BOUNDARIES.length,
     build: (c) => {
       const { role, metadata } = MALFORMED_BOUNDARIES[c.variant];
@@ -629,7 +671,7 @@ const lineHistory: fc.Arbitrary<LineHistory> = fc.record({
   // into every campaign.
   size: fc.oneof(
     { arbitrary: fc.constant(0), weight: 39 },
-    { arbitrary: fc.constantFrom(1, 2, 3), weight: 1 }
+    { arbitrary: fc.constantFrom(1, 2, 3, 4), weight: 1 }
   ),
   sequence: fc.constantFrom(0, 0, 0, 0, 0, 0, ...SEQUENCES.map((_, index) => index)),
 });
@@ -641,6 +683,8 @@ const FLOORS = [
   "at the rows",
   "above the rows",
   "near the maximum",
+  // A next of Number.MAX_SAFE_INTEGER: one append takes it, the next has no safe sequence left.
+  "at the maximum",
   "2^53",
   "1e300",
   "string",
@@ -695,6 +739,8 @@ interface FilePlan {
   /** null: no chat.jsonl at all. */
   chat: PlanLine[] | null;
   tornEnd: boolean;
+  /** The archive's last line has no newline (the rotation law's grammar only). */
+  archiveTornEnd?: boolean;
   floorName: FloorForm;
   /** The floor file's text, or null for none. */
   floor: string | null;
@@ -843,6 +889,7 @@ function resolveFile(history: FileHistory, room: number): FilePlan {
     "at the rows": JSON.stringify({ next: rows + 1 }),
     "above the rows": JSON.stringify({ next: Math.min(rows + 6, ceiling) }),
     "near the maximum": JSON.stringify({ next: Math.max(rows + 1, ceiling) }),
+    "at the maximum": JSON.stringify({ next: MAX }),
     "2^53": JSON.stringify({ next: 2 ** 53 }),
     "1e300": JSON.stringify({ next: 1e300 }),
     string: JSON.stringify({ next: "7" }),
@@ -988,26 +1035,40 @@ const modelLines = (plan: FilePlan): ModelLine[] =>
 /** A call's record: what it returned, its Err, what it threw, or that it never settled. */
 type Outcome<T> = { ok: T } | { err: string } | { threw: string } | { hung: string };
 
+/** The calls that broke the lock and handle laws, each at its checkpoint, in call order. */
+interface Audits {
+  /** Calls that acquired a lock their own caller held. */
+  reentries: string[];
+  /** Calls that left a file handle they opened open. */
+  leaks: string[];
+}
+
 interface Root {
   service: HistoryService;
+  /** Another HistoryService over the same files: a restart, or a second live backend. */
   restart: () => HistoryService;
   dir: string;
   root: string;
+  /** Charge the re-entries and leaked handles since the last call to `checkpoint`. */
+  audit: (checkpoint: string) => void;
+  audits: Audits;
   cleanup: () => Promise<void>;
 }
 
 const scrub = (text: string, root: string) => text.split(root).join("<root>").slice(0, 300);
 
 /**
- * A call that has not settled by then never will: a lock the service waits on itself bricks the
- * workspace as surely as a throw. Legal calls settle in seconds, even over a 3 MiB line under the
- * gap check's instrumentation. The history stops there (every later call would wait on the same
- * lock), so its failure comes before half its test's limit and is reported in time.
+ * A call that has not settled by then never will. A lock the service acquires while its caller
+ * holds it fails at once (heldLocks), so this deadline only stops a call that loops or waits on
+ * something else; legal calls settle in seconds, even over a 3 MiB line under the gap check's
+ * instrumentation. The history stops there (every later call would wait on the same thing), so
+ * its failure comes before half its test's limit and is reported in time.
  */
 const SETTLE_MS = 30_000;
 
 async function attempt<T, R>(
-  root: string,
+  root: Root,
+  checkpoint: string,
   call: () => Promise<{ success: true; data: T } | { success: false; error: string }>,
   view: (data: T) => R
 ): Promise<Outcome<R>> {
@@ -1021,22 +1082,93 @@ async function attempt<T, R>(
   try {
     const result = await Promise.race([pending, hung]);
     if (result === "hung") return { hung: `the call did not settle in ${SETTLE_MS / 1000} s` };
-    return result.success ? { ok: view(result.data) } : { err: scrub(result.error, root) };
+    return result.success ? { ok: view(result.data) } : { err: scrub(result.error, root.root) };
   } catch (error) {
     return {
       threw: scrub(
         error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-        root
+        root.root
       ),
     };
   } finally {
     clearTimeout(timer);
+    root.audit(checkpoint);
   }
 }
 
 /** A call that hung ends the history, once its outcome is recorded. */
 function endIfHung(outcome: Outcome<unknown>): void {
   if ("hung" in outcome) throw new Error(outcome.hung);
+}
+
+/** The SessionFiles of the services, counting the handles they open and have not closed. */
+function countedFiles(files: SessionFiles): { files: SessionFiles; open: () => number } {
+  let open = 0;
+  const openHandle: SessionFiles["promises"]["open"] = async (...args) => {
+    const handle = await files.promises.open(...args);
+    open++;
+    const close = handle.close.bind(handle);
+    let closed = false;
+    // A close counts when it is called, so a close the caller does not await still counts.
+    handle.close = () => {
+      if (!closed) open--;
+      closed = true;
+      return close();
+    };
+    return handle;
+  };
+  return {
+    files: { ...files, promises: { ...files.promises, open: openHandle } },
+    open: () => open,
+  };
+}
+
+/**
+ * The SessionLocks of the services, refusing a lock that is already held. The driver runs one
+ * call at a time, so a held lock is held by the caller itself: waiting on it would never end (the
+ * in-process mutex) or end only at the lock's timeout (the lock file), so the acquisition throws
+ * at once and is charged to the call.
+ */
+function heldLocks(locks: SessionLocks, reentered: string[]): SessionLocks {
+  const held = new Set<string>();
+  const take = (key: string) => {
+    if (held.has(key)) {
+      reentered.push(key);
+      throw new Error(`acquired ${key}, which its caller holds`);
+    }
+    held.add(key);
+  };
+  return {
+    ...locks,
+    workspaceFiles: {
+      withLock: async (key, operation) => {
+        take(`the workspace mutex of ${key}`);
+        try {
+          return await locks.workspaceFiles.withLock(key, operation);
+        } finally {
+          held.delete(`the workspace mutex of ${key}`);
+        }
+      },
+    },
+    acquireProcessFileLock: async (options) => {
+      const key = `the lock file ${path.basename(options.lockPath)}`;
+      take(key);
+      let lock: Awaited<ReturnType<SessionLocks["acquireProcessFileLock"]>>;
+      try {
+        lock = await locks.acquireProcessFileLock(options);
+      } catch (error) {
+        held.delete(key);
+        throw error;
+      }
+      return {
+        assertStillOwned: () => lock.assertStillOwned(),
+        [Symbol.asyncDispose]: async () => {
+          held.delete(key);
+          await lock[Symbol.asyncDispose]();
+        },
+      };
+    },
+  };
 }
 
 async function openRoot(plan: FilePlan): Promise<Root> {
@@ -1051,7 +1183,10 @@ async function openRoot(plan: FilePlan): Promise<Root> {
       )
     );
   if (plan.archive)
-    await fs.writeFile(path.join(dir, CHAT_ARCHIVE_FILE_NAME), joined(plan.archive, true));
+    await fs.writeFile(
+      path.join(dir, CHAT_ARCHIVE_FILE_NAME),
+      joined(plan.archive, !(plan.archiveTornEnd ?? false))
+    );
   if (plan.chat)
     await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd));
   const floorPath = path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
@@ -1060,11 +1195,26 @@ async function openRoot(plan: FilePlan): Promise<Root> {
     await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor);
     await fs.symlink("floor-target.json", floorPath);
   } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor);
+  const reentered: string[] = [];
+  const counted = countedFiles(created.files);
+  const locks = heldLocks(buildSessionLocks(SessionLocksNode), reentered);
+  const audits: Audits = { reentries: [], leaks: [] };
+  let charged = 0;
+  let leaked = 0;
   return {
-    service: created.historyService,
-    restart: () => historyServiceWithLocks(created.config, SessionLocksNode),
+    service: new HistoryService(created.config, counted.files, locks),
+    restart: () => new HistoryService(created.config, counted.files, locks),
     dir,
     root: created.tempDir,
+    audit: (checkpoint) => {
+      if (reentered.length > charged)
+        audits.reentries.push(`${checkpoint}: ${reentered.slice(charged).join(", ")}`);
+      charged = reentered.length;
+      const open = counted.open();
+      if (open > leaked) audits.leaks.push(`${checkpoint}: ${open - leaked} left open`);
+      leaked = Math.max(leaked, open);
+    },
+    audits,
     cleanup: created.cleanup,
   };
 }
@@ -1086,13 +1236,14 @@ const windowView = (
 const READS = ["provider", "window", "tight window", "full", "full backward", "last"] as const;
 type Read = (typeof READS)[number];
 
-/** Every read, each recorded at `<label>: <read>`. */
+/** `reads` (default every read), each recorded at `<label>: <read>`. */
 async function observeReads(
   root: Root,
   service: HistoryService,
   label: string,
   plan: FilePlan & { ops?: readonly unknown[] },
-  observe: (checkpoint: string, value: unknown) => void
+  observe: (checkpoint: string, value: unknown) => void,
+  reads: readonly Read[] = READS
 ): Promise<void> {
   // No read owes more rows than the files have lines plus the appends; a read that goes on past
   // that (a loop that never ends) is stopped there, so its trace stays small and still differs.
@@ -1106,23 +1257,26 @@ async function observeReads(
     });
     return result.success ? { success: true as const, data: seen } : result;
   };
-  const reads: Record<Read, () => Promise<Outcome<unknown>>> = {
-    provider: () =>
+  const calls: Record<Read, (checkpoint: string) => Promise<Outcome<unknown>>> = {
+    provider: (checkpoint) =>
       attempt(
-        root.root,
+        root,
+        checkpoint,
         () => service.getHistoryFromLatestBoundary(WS),
         (data) => data.map(fingerprint)
       ),
-    window: () =>
+    window: (checkpoint) =>
       attempt(
-        root.root,
+        root,
+        checkpoint,
         () =>
           service.getHistoryWindowFromLatestBoundary(WS, { maxRows: 1000, maxBytes: MAX_BYTES }),
         windowView
       ),
-    "tight window": () =>
+    "tight window": (checkpoint) =>
       attempt(
-        root.root,
+        root,
+        checkpoint,
         () =>
           service.getHistoryWindowFromLatestBoundary(WS, {
             maxRows: plan.window,
@@ -1130,18 +1284,22 @@ async function observeReads(
           }),
         windowView
       ),
-    full: () => attempt(root.root, collect("forward"), (data) => data.map(fingerprint)),
-    "full backward": () => attempt(root.root, collect("backward"), (data) => data.map(fingerprint)),
-    last: () =>
+    full: (checkpoint) =>
+      attempt(root, checkpoint, collect("forward"), (data) => data.map(fingerprint)),
+    "full backward": (checkpoint) =>
+      attempt(root, checkpoint, collect("backward"), (data) => data.map(fingerprint)),
+    last: (checkpoint) =>
       attempt(
-        root.root,
+        root,
+        checkpoint,
         () => service.getLastMessages(WS, plan.last),
         (data) => data.map(fingerprint)
       ),
   };
-  for (const read of READS) {
-    const outcome = await reads[read]();
-    observe(`${label}: ${read}`, outcome);
+  for (const read of reads) {
+    const checkpoint = `${label}: ${read}`;
+    const outcome = await calls[read](checkpoint);
+    observe(checkpoint, outcome);
     endIfHung(outcome);
   }
 }
@@ -1236,6 +1394,17 @@ const fileReached = (plan: FilePlan): string[] => {
       .some((line) => line.kind === "row" && line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES)
       ? ["provider read crosses an oversized row"]
       : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some(
+        (line) =>
+          line.kind === "row" &&
+          line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES &&
+          line.bytes.includes(SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE)
+      )
+      ? ["oversized row spelling the boundary key"]
+      : []),
+    ...(newlineAtChunkEdge(plan) ? ["newline at a scan-chunk edge"] : []),
     ...(lines.some((line) => line.kind === "reset floor" || line.kind === "garbage floor")
       ? ["reset floor"]
       : []),
@@ -1261,6 +1430,23 @@ const fileReached = (plan: FilePlan): string[] => {
     ...(plan.archive && !plan.chat ? ["archive without chat.jsonl"] : []),
   ];
 };
+
+/** A newline at the first byte of one of the provider scan's chunks of chat.jsonl. */
+function newlineAtChunkEdge(plan: FilePlan): boolean {
+  const chat = plan.chat ?? [];
+  const bytes = Buffer.concat(
+    chat.flatMap((line, index) =>
+      index < chat.length - 1 || !plan.tornEnd ? [line.bytes, Buffer.from("\n")] : [line.bytes]
+    )
+  );
+  for (
+    let at = bytes.length - SESSION_HISTORY_SCAN_CHUNK_BYTES;
+    at >= 0;
+    at -= SESSION_HISTORY_SCAN_CHUNK_BYTES
+  )
+    if (bytes[at] === 10) return true;
+  return false;
+}
 
 const line = (form: number, overrides: Partial<LineHistory> = {}): LineHistory => ({
   form,
@@ -1303,6 +1489,8 @@ const FILE_STATES = [
   "reset floor",
   "trimmed window",
   "torn tail",
+  "oversized row spelling the boundary key",
+  "newline at a scan-chunk edge",
 ] as const;
 const FILE_MEASURED = [
   "window not windowable",
@@ -1376,6 +1564,32 @@ const FILE_CONSTRUCTED = [
         line(MESSAGE, { role: ASSISTANT })
       ),
       archive: [],
+    }),
+  },
+  {
+    // The oversized row spells the boundary key, so the scan must parse it to refuse it.
+    name: "an oversized malformed boundary",
+    enters: ["oversized row spelling the boundary key", "provider read crosses an oversized row"],
+    build: (generated: FileHistory): FileHistory => ({
+      ...withChat(
+        { ...generated, chat: withoutStarts(generated.chat) },
+        line(MESSAGE),
+        line(formNamed("malformed boundary"), { size: 2 }),
+        line(MESSAGE, { role: ASSISTANT })
+      ),
+      archive: [],
+    }),
+  },
+  {
+    // The first row's newline is the last chunk's first byte.
+    name: "a newline at the first byte of a scan chunk",
+    enters: ["newline at a scan-chunk edge"],
+    build: (generated: FileHistory): FileHistory => ({
+      ...generated,
+      archive: [],
+      noChat: false,
+      chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT, size: 4 })],
+      tornEnd: false,
     }),
   },
   {
@@ -1649,7 +1863,9 @@ const sequenceNamed = (name: AppendSequence): number => APPEND_SEQUENCES.indexOf
 interface OpHistory {
   /**
    * 0 to 3: append; 4: restart (a new HistoryService on the same root); 5: append on a second
-   * backend (another live HistoryService on the same root, which keeps its own counter).
+   * backend (another live HistoryService on the same root, which keeps its own counter); 6 (the
+   * live-counter law's grammar only): an older build removes chat.jsonl's newest row and leaves
+   * the floor as it was.
    */
   kind: number;
   form: number;
@@ -1659,32 +1875,38 @@ interface OpsHistory extends FileHistory {
   ops: OpHistory[];
 }
 const MAX_OPS = 3;
-const opHistory: fc.Arbitrary<OpHistory> = fc.record({
-  kind: fc.nat({ max: 5 }),
+const RESTART = 4;
+const SECOND_APPEND = 5;
+const REMOVE_NEWEST = 6;
+const isAppend = (kind: number): boolean => kind !== RESTART && kind !== REMOVE_NEWEST;
+const opFields = {
   form: fc.nat({ max: APPEND_FORMS.length - 1 }),
   sequence: fc.constantFrom(0, 0, 0, 1, 1, ...APPEND_SEQUENCES.map((_, index) => index)),
+};
+const opHistory: fc.Arbitrary<OpHistory> = fc.record({
+  kind: fc.nat({ max: SECOND_APPEND }),
+  ...opFields,
 });
 const opsHistory: fc.Arbitrary<OpsHistory> = fc.record({
   ...fileFields,
   ops: fc.array(opHistory, { minLength: 1, maxLength: MAX_OPS }),
 });
 
-type PlanOp =
-  | { kind: "restart" }
-  | {
-      kind: "append";
-      /** The append runs on the second backend. */
-      second: boolean;
-      form: string;
-      boundary: boolean;
-      sequence: AppendSequence;
-      /** The message without a sequence. */
-      message: Record<string, unknown>;
-      /** What a reader returns for it, without its sequence and workspace id. */
-      read: Record<string, unknown>;
-      /** Appends after this one that take a sequence. */
-      consumingAfter: number;
-    };
+interface AppendOp {
+  kind: "append";
+  /** The append runs on the second backend. */
+  second: boolean;
+  form: string;
+  boundary: boolean;
+  sequence: AppendSequence;
+  /** The message without a sequence. */
+  message: Record<string, unknown>;
+  /** What a reader returns for it, without its sequence and workspace id. */
+  read: Record<string, unknown>;
+  /** Appends after this one that take a sequence. */
+  consumingAfter: number;
+}
+type PlanOp = { kind: "restart" } | { kind: "remove newest" } | AppendOp;
 interface OpsPlan extends FilePlan {
   ops: PlanOp[];
   /** The newest sequence the files held before any append. */
@@ -1692,13 +1914,14 @@ interface OpsPlan extends FilePlan {
 }
 
 function resolveOps(history: OpsHistory): OpsPlan {
-  const appends = history.ops.filter((op) => op.kind !== 4);
+  const appends = history.ops.filter((op) => isAppend(op.kind));
   const room = appends.filter((op) => consumes(APPEND_SEQUENCES[op.sequence])).length;
   const file = resolveFile(history, room);
   const held = newestHeld(file);
   let consumingSeen = 0;
   const ops = history.ops.map((op, index): PlanOp => {
-    if (op.kind === 4) return { kind: "restart" };
+    if (op.kind === RESTART) return { kind: "restart" };
+    if (op.kind === REMOVE_NEWEST) return { kind: "remove newest" };
     const form = APPEND_FORMS[op.form];
     let sequence = APPEND_SEQUENCES[op.sequence];
     // Nothing held yet: no sequence is below the next one, so a stale append is an unsafe one.
@@ -1707,7 +1930,7 @@ function resolveOps(history: OpsHistory): OpsPlan {
     const built = form.build(`new${index}`);
     return {
       kind: "append",
-      second: op.kind === 5,
+      second: op.kind === SECOND_APPEND,
       form: form.name,
       boundary: form.boundary,
       sequence,
@@ -1719,17 +1942,99 @@ function resolveOps(history: OpsHistory): OpsPlan {
   return { ...file, ops, held };
 }
 
-const filesDigest = async (root: Root): Promise<string> => {
-  const hash = createHash("sha256");
-  for (const name of [CHAT_ARCHIVE_FILE_NAME, CHAT_FILE_NAME]) {
-    const bytes = await fs.readFile(path.join(root.dir, name)).catch(() => null);
-    hash.update(bytes === null ? "none" : `${bytes.length}:`).update(bytes ?? "");
+/** The bytes of the archive and chat.jsonl, or null for a missing file. */
+interface FileBytes {
+  archive: Buffer | null;
+  chat: Buffer | null;
+}
+async function readFiles(root: Root): Promise<FileBytes> {
+  const read = (name: string) => fs.readFile(path.join(root.dir, name)).catch(() => null);
+  return { archive: await read(CHAT_ARCHIVE_FILE_NAME), chat: await read(CHAT_FILE_NAME) };
+}
+const sameBytes = (a: Buffer | null, b: Buffer | null): boolean =>
+  a === null ? b === null : b !== null && a.equals(b);
+
+/** A file's lines without their newlines; a final newline ends the last line. */
+function fileLines(bytes: Buffer): Buffer[] {
+  const lines: Buffer[] = [];
+  let start = 0;
+  for (let newline = bytes.indexOf(10); newline !== -1; newline = bytes.indexOf(10, start)) {
+    lines.push(bytes.subarray(start, newline));
+    start = newline + 1;
   }
-  return hash.digest("hex").slice(0, 16);
-};
+  if (start < bytes.length) lines.push(bytes.subarray(start));
+  return lines;
+}
+
+/** A line's name in the traces: its string `id` when it is a JSON object, else its digest. */
+function lineToken(bytes: Buffer): string {
+  try {
+    const value: unknown = JSON.parse(bytes.toString("utf8").trim());
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      "id" in value &&
+      typeof value.id === "string"
+    )
+      return value.id;
+  } catch {
+    // Not JSON: the digest names it.
+  }
+  return `#${createHash("sha256").update(bytes).digest("hex").slice(0, 12)}`;
+}
+const fileTokens = (bytes: Buffer | null): string[] | null =>
+  bytes === null ? null : fileLines(bytes).map(lineToken);
+
+type ChatEnd = "missing" | "empty" | "ends in a newline" | "torn";
+const chatEnd = (bytes: Buffer | null): ChatEnd =>
+  bytes === null
+    ? "missing"
+    : bytes.length === 0
+      ? "empty"
+      : bytes.at(-1) === 10
+        ? "ends in a newline"
+        : "torn";
+
+/**
+ * What an append added to chat.jsonl when it kept every byte before it: each added line as R (the
+ * appended row) or X (any other line), joined by the newlines; null when it changed earlier bytes.
+ */
+function addedLines(before: Buffer | null, after: Buffer | null, id: string): string | null {
+  const kept = before ?? Buffer.alloc(0);
+  if (after === null || after.length < kept.length || !after.subarray(0, kept.length).equals(kept))
+    return null;
+  return after
+    .subarray(kept.length)
+    .toString("utf8")
+    .split("\n")
+    .map((part) => (part === "" ? "" : lineToken(Buffer.from(part)) === id ? "R" : "X"))
+    .join("\n");
+}
+
+/** An older build's rewrite of chat.jsonl without its newest row; the floor stays as it was. */
+async function removeNewestRow(root: Root): Promise<void> {
+  const chatPath = path.join(root.dir, CHAT_FILE_NAME);
+  const bytes = await fs.readFile(chatPath).catch(() => null);
+  if (bytes === null) return;
+  const lines = fileLines(bytes);
+  const newest = lines.findLastIndex((line) => !lineToken(line).startsWith("#"));
+  if (newest === -1) return;
+  const kept = lines.filter((_, index) => index !== newest);
+  const ended = bytes.at(-1) === 10;
+  await fs.writeFile(
+    chatPath,
+    Buffer.concat(
+      kept.flatMap((line, index) =>
+        index < kept.length - 1 || ended ? [line, Buffer.from("\n")] : [line]
+      )
+    )
+  );
+}
 
 interface AppendRecord {
   outcome: Outcome<null>;
+  /** The service that ran it: `service <n>` (after n restarts) or the second backend. */
+  service: string;
   /** The explicit sequence the driver sent, or null. */
   sent: number | null;
   /** The caller's message after the call. */
@@ -1737,13 +2042,14 @@ interface AppendRecord {
   /** The message's historySequence after the call, as a number or its text. */
   assigned: number | string;
   filesChanged: boolean;
+  /** How chat.jsonl ended before the call. */
+  chatBefore: ChatEnd;
+  /** What the call added to chat.jsonl (addedLines). */
+  chatAdded: string | null;
 }
 
 /** The message the driver sends: the plan's, with the explicit sequence when there is one. */
-function messageFor(
-  op: Extract<PlanOp, { kind: "append" }>,
-  sequence: number | undefined
-): Record<string, unknown> {
+function messageFor(op: AppendOp, sequence: number | undefined): Record<string, unknown> {
   const message = structuredClone(op.message);
   if (op.sequence === "no metadata" && message.metadata === undefined) return message;
   const metadata = (message.metadata ?? {}) as Record<string, unknown>;
@@ -1754,7 +2060,7 @@ function messageFor(
 }
 
 /** The caller's message after an accepted append: the plan's, with the sequence it was given. */
-function returnedFor(op: Extract<PlanOp, { kind: "append" }>, assigned: number): unknown {
+function returnedFor(op: AppendOp, assigned: number): unknown {
   const message = structuredClone(op.message);
   return {
     ...message,
@@ -1766,36 +2072,60 @@ function returnedFor(op: Extract<PlanOp, { kind: "append" }>, assigned: number):
 }
 
 /** The explicit sequence of an append, from the newest sequence held so far. */
-function explicitSequence(
-  op: Extract<PlanOp, { kind: "append" }>,
-  held: number
-): number | undefined {
+function explicitSequence(op: AppendOp, held: number): number | undefined {
   if (op.sequence === "stale") return held;
   if (op.sequence === "next") return held + 1;
   if (op.sequence === "near the maximum") return Math.max(held + 1, MAX - op.consumingAfter);
   return UNSAFE_INPUTS[op.sequence];
 }
 
-/** Each op at `op <i>`; with `reads`, every read at `load` and after each op. */
+/** What the driver records besides each append. */
+interface Drive {
+  /** The reads at load and after each op; none, no read at all. */
+  reads: readonly Read[];
+  /** Each file's line tokens at load and after each op (`<label>: files`). */
+  files?: boolean;
+  /** At the end, the calls that re-entered a lock or left a handle open. */
+  audits?: boolean;
+}
+
+/** Each op at `op <i>`, and what `drive` asks for at `load` and after each op. */
 async function driveOps(
   plan: OpsPlan,
   observe: (checkpoint: string, value: unknown) => void,
-  reads: boolean
+  drive: Drive
 ): Promise<void> {
   const root = await openRoot(plan);
+  const after = async (service: HistoryService, label: string) => {
+    if (drive.reads.length > 0)
+      await observeReads(root, service, label, plan, observe, drive.reads);
+    if (drive.files) {
+      const files = await readFiles(root);
+      observe(`${label}: files`, {
+        archive: fileTokens(files.archive),
+        chat: fileTokens(files.chat),
+      });
+    }
+  };
   try {
     let service = root.service;
+    let restarts = 0;
     let second: HistoryService | undefined;
     let held = plan.held;
-    if (reads) await observeReads(root, service, "load", plan, observe);
+    await after(service, "load");
     for (const [index, op] of plan.ops.entries()) {
-      if (op.kind === "restart") service = root.restart();
+      if (op.kind === "restart") {
+        service = root.restart();
+        restarts++;
+      } else if (op.kind === "remove newest") await removeNewestRow(root);
       else {
         const sent = explicitSequence(op, held);
         const message = messageFor(op, sent);
-        const before = await filesDigest(root);
+        const before = await readFiles(root);
+        const checkpoint = `op ${index}: append`;
         const outcome = await attempt(
-          root.root,
+          root,
+          checkpoint,
           () =>
             (op.second ? (second ??= root.restart()) : service).appendToHistory(
               WS,
@@ -1803,23 +2133,32 @@ async function driveOps(
             ),
           () => null
         );
+        const now = await readFiles(root);
         const assigned = (message.metadata as { historySequence?: unknown } | undefined)
           ?.historySequence;
         const record: AppendRecord = {
           outcome,
+          service: op.second ? "the second backend" : `service ${restarts}`,
           sent: sent ?? null,
           returned: fingerprint(message),
           assigned: typeof assigned === "number" ? assigned : String(assigned),
-          filesChanged: before !== (await filesDigest(root)),
+          filesChanged:
+            !sameBytes(before.archive, now.archive) || !sameBytes(before.chat, now.chat),
+          chatBefore: chatEnd(before.chat),
+          chatAdded: addedLines(before.chat, now.chat, String(message.id)),
         };
-        observe(`op ${index}: append`, record);
+        observe(checkpoint, record);
         endIfHung(outcome);
         if ("ok" in outcome && Number.isSafeInteger(assigned))
           held = Math.max(held, assigned as number);
       }
-      if (reads) await observeReads(root, service, `op ${index}`, plan, observe);
+      await after(service, `op ${index}`);
     }
   } finally {
+    if (drive.audits) {
+      observe("lock re-entries", root.audits.reentries);
+      observe("open handles", root.audits.leaks);
+    }
     await root.cleanup();
   }
 }
@@ -1832,7 +2171,7 @@ interface OpsModel {
 const opsModel = (plan: OpsPlan): OpsModel => ({ lines: modelLines(plan), held: plan.held });
 
 /** The appended row as a reader returns it, with the sequence the append chose. */
-const appendedLine = (op: Extract<PlanOp, { kind: "append" }>, sequence: number): ModelLine => ({
+const appendedLine = (op: AppendOp, sequence: number): ModelLine => ({
   kind: op.boundary ? "boundary" : "row",
   read: {
     ...op.read,
@@ -1848,6 +2187,63 @@ const appendedLine = (op: Extract<PlanOp, { kind: "append" }>, sequence: number)
 
 const recordAt = (observations: readonly Observation[], index: number): AppendRecord | undefined =>
   observed(observations, `op ${index}: append`) as AppendRecord | undefined;
+
+/** The refusal an append owes: the sequences its Err must name. */
+interface Refusal {
+  because: string;
+  names: number[];
+}
+
+/**
+ * The refusal an append owes when `held` is the newest sequence held (H-DQ3 B; HL-D1): a stale
+ * or unsafe explicit sequence, or any other append once Number.MAX_SAFE_INTEGER is held.
+ */
+function refusalOf(op: AppendOp, held: number): Refusal | undefined {
+  if (op.sequence === "stale") return { because: "a stale sequence", names: [held, held + 1] };
+  const unsafe = UNSAFE_INPUTS[op.sequence];
+  if (unsafe !== undefined) return { because: `the unsafe sequence ${unsafe}`, names: [unsafe] };
+  if (held >= MAX) return { because: "no safe sequence left", names: [held + 1] };
+  return undefined;
+}
+
+/** Each append's refusal and the newest sequence held before it, as the driver tracked it. */
+function appendStates(
+  plan: OpsPlan,
+  observations: readonly Observation[]
+): Map<number, { held: number; refusal: Refusal | undefined }> {
+  const states = new Map<number, { held: number; refusal: Refusal | undefined }>();
+  let held = plan.held;
+  for (const [index, op] of plan.ops.entries()) {
+    if (op.kind !== "append") continue;
+    states.set(index, { held, refusal: refusalOf(op, held) });
+    const record = recordAt(observations, index);
+    if (record && "ok" in record.outcome && Number.isSafeInteger(record.assigned))
+      held = Math.max(held, record.assigned as number);
+  }
+  return states;
+}
+
+/** A violation when a refused append was accepted, changed the files or names no reason. */
+function checkRefusal(
+  checkpoint: string,
+  record: AppendRecord,
+  refusal: Refusal,
+  law: string
+): Verdict | undefined {
+  if ("ok" in record.outcome)
+    return violation(checkpoint, `an append with ${refusal.because} was accepted`, law);
+  if (record.filesChanged)
+    return violation(checkpoint, "a refused append changed the history files", law);
+  const err = "err" in record.outcome ? record.outcome.err : "";
+  const missing = refusal.names.map(String).filter((name) => !err.includes(name));
+  if (missing.length > 0)
+    return violation(
+      checkpoint,
+      `the refusal of ${refusal.because} does not name ${missing.join(" and ")}: ${err}`,
+      law
+    );
+  return undefined;
+}
 
 /** An append on one backend between two on the other, whose counter is then stale. */
 function staleCounter(plan: OpsPlan): boolean {
@@ -1877,30 +2273,35 @@ const outOfOrder = (lines: readonly PlanLine[]): boolean => {
   return safe.some((sequence, index) => safe.slice(index + 1).some((later) => later < sequence));
 };
 
+/** chat.jsonl holds a durable boundary after its first line, so the first provider read rotates. */
+const rotatesAtLoad = (plan: FilePlan): boolean =>
+  (plan.chat ?? []).findLastIndex((line) => line.kind === "boundary") > 0;
+
 const opsReached = (plan: OpsPlan): string[] => {
   const appends = plan.ops.flatMap((op, index) => (op.kind === "append" ? [{ op, index }] : []));
+  const consuming = appends.filter(({ op }) => consumes(op.sequence));
   const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
   const restartIndex = plan.ops.findIndex((op) => op.kind === "restart");
+  const removeIndex = plan.ops.findIndex((op) => op.kind === "remove newest");
   return [
     ...(staleCounter(plan) ? ["a second backend appended between two appends"] : []),
     ...(plan.floorName === "256 bytes" ? ["floor of exactly 256 bytes"] : []),
     ...(appends.length > 0 && (plan.chat === null || plan.chat.length === 0)
       ? ["append to a missing or empty chat.jsonl"]
       : []),
-    ...(NO_FLOOR_FILE.has(plan.floorName) && appends.some(({ op }) => consumes(op.sequence))
+    ...(NO_FLOOR_FILE.has(plan.floorName) && consuming.length > 0
       ? ["append past a floor file no build wrote"]
       : []),
     ...(outOfOrder(plan.chat ?? []) ? ["out-of-order sequences in chat.jsonl"] : []),
-    ...(appends.some(({ op }) => op.boundary && consumes(op.sequence))
-      ? ["boundary appended"]
-      : []),
+    ...(consuming.some(({ op }) => op.boundary) ? ["boundary appended"] : []),
     ...(restartIndex !== -1 && appends.some(({ index }) => index > restartIndex)
       ? ["append after a restart"]
       : []),
-    ...(plan.tornEnd &&
-    plan.chat?.at(-1)?.form === "torn row" &&
-    appends.filter(({ op }) => consumes(op.sequence)).length >= 2
+    ...(plan.tornEnd && plan.chat?.at(-1)?.form === "torn row" && consuming.length >= 2
       ? ["torn tail then two appends"]
+      : []),
+    ...(plan.tornEnd && (plan.chat?.length ?? 0) > 0 && consuming.some(({ op }) => !op.boundary)
+      ? ["append after a torn last line"]
       : []),
     ...(appends.some(({ op }) => op.form === "cmuxMetadata" || op.form === "deep tool payload")
       ? ["normalized append"]
@@ -1920,9 +2321,16 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(plan.floorName === "above the rows" || plan.floorName === "near the maximum"
       ? ["floor above the rows"]
       : []),
+    ...(plan.held + consuming.length > MAX ? ["safe sequences run out"] : []),
     ...(appends.some(({ op }) => op.sequence in UNSAFE_INPUTS) ? ["unsafe explicit sequence"] : []),
     ...(appends.some(({ op }) => op.sequence === "stale") ? ["stale explicit sequence"] : []),
     ...(lines.length > 0 && !lines.some((line) => isRow(line.kind)) ? ["garbage-only file"] : []),
+    ...(rotatesAtLoad(plan) ? ["rotation at load"] : []),
+    ...(removeIndex !== -1 &&
+    appends.some(({ index }) => index < removeIndex) &&
+    appends.some(({ index }) => index > removeIndex)
+      ? ["append after an older build removed the newest row"]
+      : []),
   ];
 };
 const OPS_MEASURED = [
@@ -1934,29 +2342,38 @@ const OPS_MEASURED = [
   "boundary appended",
   "append after a restart",
   "torn tail then two appends",
+  "append after a torn last line",
   "normalized append",
   "explicit sequence accepted",
   "huge sequence in a row",
   "sequence just below the maximum",
   "huge floor",
   "floor above the rows",
+  "safe sequences run out",
   "unsafe explicit sequence",
   "stale explicit sequence",
   "garbage-only file",
+  "rotation at load",
+  "append after an older build removed the newest row",
 ];
 const op = (
-  kind: "append" | "restart" | "second append",
+  kind: "append" | "restart" | "second append" | "remove newest",
   form = 0,
   sequence: AppendSequence = "no metadata"
 ): OpHistory => ({
-  kind: { append: 0, restart: 4, "second append": 5 }[kind],
+  kind: {
+    append: 0,
+    restart: RESTART,
+    "second append": SECOND_APPEND,
+    "remove newest": REMOVE_NEWEST,
+  }[kind],
   form,
   sequence: sequenceNamed(sequence),
 });
 /** The generated file with `ops` in place of its own. */
-const withOps = (generated: OpsHistory, ...ops: OpHistory[]): OpsHistory => ({
+const withOps = <H extends OpsHistory>(generated: H, ...ops: OpHistory[]): H => ({
   ...generated,
-  ops: ops.slice(0, MAX_OPS),
+  ops,
 });
 // ---------------------------------------------------------------------------------------------
 // "append round-trips"
@@ -1979,7 +2396,7 @@ oracleProperty({
     "src/node/services/historyService.ts#HistoryService.appendToHistory",
     "src/node/services/historyService.ts#HistoryService.appendToHistoryUnderWriteLock",
     "src/node/services/historyService.ts#HistoryService._appendToHistoryUnlocked",
-    "src/node/services/historyAppendProvenance.ts#HistoryAppendProvenance.appendChat",
+    "src/node/services/historyAppendProvenance.ts#lineAppendBytes",
     "src/node/services/historyService.ts#HistoryService.getHistoryFromLatestBoundary",
     "src/node/services/historyService.ts#HistoryService.getHistoryWindowFromLatestBoundary",
     "src/node/services/historyService.ts#HistoryService.iterateFullHistory",
@@ -1987,11 +2404,11 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file of the grammar and valid message m (no sequence, or an explicit one at or above the next), appendToHistory returns Ok and sets m.metadata.historySequence, leaving m otherwise as sent, and every read afterwards, on the same service and after a restart, returns the earlier rows then m with workspaceId (read back with the documented normalizations); bytes torn before it never merge with m.",
+      "For every file of the grammar and valid message m (no sequence, or an explicit one at or above the next) while a safe sequence is left, appendToHistory returns Ok and sets m.metadata.historySequence, leaving m otherwise as sent, and every read afterwards, on the same service and after a restart, returns the earlier rows then m with workspaceId (read back with the documented normalizations); bytes torn before it never merge with m.",
     authority:
       'historyService.tornWrite.test.ts:25 ("a torn append gets a newline first, never a rewrite"); historyService.test.ts:424 (the torn crash tail); workspaceService.ts:14865 (the caller reads its message\'s assigned sequence back); normalizePersistedMessage.ts (cmuxMetadata migration and the tool payload depth bound apply at every read).',
     limits:
-      "No lock contention and no file system failure. Appends are of user, assistant and system text, tool calls, legacy metadata and the two durable boundaries, never a reset floor. A history never needs a sequence past Number.MAX_SAFE_INTEGER.",
+      "No lock contention and no file system failure. Appends are of user, assistant and system text, tool calls, legacy metadata and the two durable boundaries, never a reset floor. An append the sequences law refuses (no safe sequence left) is judged there.",
   },
   histories: {
     arbitrary: opsHistory,
@@ -2085,11 +2502,12 @@ oracleProperty({
   resolve: resolveOps,
   reached: opsReached,
   model: opsModel,
-  driver: (plan, observe) => driveOps(plan, observe, true),
+  driver: (plan, observe) => driveOps(plan, observe, { reads: READS }),
   check: (plan, observations, model) => {
     const lines = [...model.lines];
     const load = checkReads(observations, "load", expectedReads(lines, plan), "append round-trips");
     if (load) return load;
+    const states = appendStates(plan, observations);
     for (const [index, op] of plan.ops.entries()) {
       if (op.kind === "append") {
         const checkpoint = `op ${index}: append`;
@@ -2099,11 +2517,12 @@ oracleProperty({
         if ("threw" in record.outcome)
           return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
         if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
-        if (refused(op.sequence)) {
+        const refusal = states.get(index)?.refusal;
+        if (refusal) {
           if ("ok" in record.outcome)
             return violation(
               checkpoint,
-              `an append with a ${op.sequence} sequence was accepted`,
+              `an append with ${refusal.because} was accepted`,
               "sequences are fresh"
             );
         } else {
@@ -2175,6 +2594,30 @@ const FRESH_STATES = [
   "floor above the rows",
   "unsafe explicit sequence",
   "stale explicit sequence",
+  "safe sequences run out",
+];
+
+/** HL-D1: the floor leaves Number.MAX_SAFE_INTEGER, then appends run past it. */
+const EXHAUSTED = [
+  {
+    name: "a floor at the maximum, then appends past it",
+    enters: ["safe sequences run out"],
+    build: (generated: OpsHistory): OpsHistory => ({
+      ...withOps(generated, op("append"), op("append", 1), op("append", 0, "next")),
+      floor: floorNamed("at the maximum"),
+      base: 0,
+    }),
+  },
+  {
+    // After the restart the row at the maximum, not the counter, leaves no safe sequence.
+    name: "a row at the maximum, then a restart and an append",
+    enters: ["safe sequences run out"],
+    build: (generated: OpsHistory): OpsHistory => ({
+      ...withOps(generated, op("append"), op("restart"), op("append", 1)),
+      floor: floorNamed("at the maximum"),
+      base: 0,
+    }),
+  },
 ];
 
 oracleProperty({
@@ -2184,7 +2627,6 @@ oracleProperty({
     "src/node/services/historyService.ts#HistoryService.appendToHistoryUnderWriteLock",
     "src/node/services/historyService.ts#HistoryService._appendToHistoryUnlocked",
     "src/node/services/historyService.ts#HistoryService.refreshSequenceCounterUnderWriteLock",
-    "src/node/services/historyService.ts#HistoryService.getNextHistorySequence",
     "src/node/services/historyService.ts#HistoryService.getMaxHistorySequence",
     "src/node/services/historyService.ts#HistoryService.getMaxRowHistorySequence",
     "src/node/services/historyService.ts#HistoryService.getNewestHistorySequence",
@@ -2193,10 +2635,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file of the grammar and every sequence of appends and restarts, each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), or one that is no safe non-negative integer, is refused with chat.jsonl and the archive unchanged.",
-    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE}`,
+      "For every file of the grammar and every sequence of appends and restarts, each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next).",
+    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED}`,
     limits:
-      "Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence is read from its tail). A history never needs a sequence past Number.MAX_SAFE_INTEGER, so exhausting the safe range is not judged. No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc).",
+      "Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence is read from its tail). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case).",
   },
   histories: {
     arbitrary: opsHistory,
@@ -2305,14 +2747,15 @@ oracleProperty({
           floor: floorNamed("absent"),
         }),
       },
+      ...EXHAUSTED,
     ],
   },
   resolve: resolveOps,
   reached: opsReached,
   model: opsModel,
-  driver: (plan, observe) => driveOps(plan, observe, false),
+  driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
   check: (plan, observations, model) => {
-    let held = model.held;
+    const states = appendStates(plan, observations);
     for (const [index, op] of plan.ops.entries()) {
       if (op.kind !== "append") continue;
       const checkpoint = `op ${index}: append`;
@@ -2322,19 +2765,12 @@ oracleProperty({
       if ("threw" in record.outcome)
         return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
       if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
-      if (refused(op.sequence)) {
-        if ("ok" in record.outcome)
-          return violation(
-            checkpoint,
-            `an append with a ${op.sequence} sequence (${record.sent}) was accepted`,
-            "sequences are fresh"
-          );
-        if (record.filesChanged)
-          return violation(
-            checkpoint,
-            "a refused append changed the history files",
-            "sequences are fresh"
-          );
+      const state = states.get(index);
+      const held = state?.held ?? model.held;
+      const refusal = state?.refusal;
+      if (refusal) {
+        const refused = checkRefusal(checkpoint, record, refusal, "sequences are fresh");
+        if (refused) return refused;
         continue;
       }
       // An append the round trip owes but production refused judges no sequence here.
@@ -2346,7 +2782,6 @@ oracleProperty({
           "sequences are fresh",
           { actual: record.assigned, expected: `a safe integer above ${held}` }
         );
-      held = record.assigned;
     }
     return pass;
   },
@@ -2399,8 +2834,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file content of the grammar and every sequence of appends and restarts, none of the reads (getHistoryFromLatestBoundary, getHistoryWindowFromLatestBoundary, iterateFullHistory, getLastMessages) throws or returns Err, no append throws, and no append of a valid message returns Err.",
-    authority: `${AGENTS} The only Err an append may return is the refusal of a sequence below the next one or an unsafe one (the "sequences are fresh" law).`,
+      "For every file content of the grammar and every sequence of appends and restarts, none of the reads (getHistoryFromLatestBoundary, getHistoryWindowFromLatestBoundary, iterateFullHistory, getLastMessages) throws or returns Err, no append throws, and no append returns Err but the refusals the sequences law demands (a sequence below the next one, an unsafe one, or none left below Number.MAX_SAFE_INTEGER).",
+    authority: `${AGENTS} ${DECISION_EXHAUSTED}`,
     limits: "No lock contention and no file system failure.",
   },
   histories: {
@@ -2408,9 +2843,12 @@ oracleProperty({
     runs: 10,
     fixedSeeds: [1],
     bases: 1,
-    states: ["garbage-only file"],
-    measured: OPS_MEASURED.filter((state) => state !== "garbage-only file"),
+    states: ["garbage-only file", "safe sequences run out"],
+    measured: OPS_MEASURED.filter(
+      (state) => state !== "garbage-only file" && state !== "safe sequences run out"
+    ),
     constructed: [
+      ...EXHAUSTED,
       {
         name: "a garbage-only file, then appends",
         enters: ["garbage-only file"],
@@ -2438,8 +2876,9 @@ oracleProperty({
   resolve: resolveOps,
   reached: opsReached,
   model: () => null,
-  driver: (plan, observe) => driveOps(plan, observe, true),
+  driver: (plan, observe) => driveOps(plan, observe, { reads: READS }),
   check: (plan, observations) => {
+    const states = appendStates(plan, observations);
     for (const observation of observations) {
       const outcome =
         (observation.value as { outcome?: Outcome<null> }).outcome ??
@@ -2448,8 +2887,7 @@ oracleProperty({
         return violation(observation.checkpoint, `the call threw ${outcome.threw}`, "no brick");
       if ("hung" in outcome) return violation(observation.checkpoint, outcome.hung, "no brick");
       const index = /^op (\d+): append$/.exec(observation.checkpoint)?.[1];
-      const op = index === undefined ? undefined : plan.ops[Number(index)];
-      const mayRefuse = op?.kind === "append" && refused(op.sequence);
+      const mayRefuse = index !== undefined && states.get(Number(index))?.refusal !== undefined;
       if ("err" in outcome && !mayRefuse)
         return violation(
           observation.checkpoint,
@@ -2468,6 +2906,713 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "op 0: full"
             ? { ...observation, value: { err: "Failed to iterate history" } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "rotation"
+// ---------------------------------------------------------------------------------------------
+
+interface RotationHistory extends OpsHistory {
+  /** Copies of the archive's newest lines before the seal: a crash between rotation's writes. */
+  replay: number;
+  /** A failed archive write left a torn row, without a newline, at the archive's end. */
+  archiveTornEnd: boolean;
+}
+const rotationHistory: fc.Arbitrary<RotationHistory> = fc.record({
+  ...fileFields,
+  ops: fc.array(opHistory, { minLength: 1, maxLength: MAX_OPS }),
+  replay: fc.constantFrom(0, 0, 1, 2, 3),
+  archiveTornEnd: fc.constantFrom(false, false, false, true),
+});
+
+interface RotationPlan extends OpsPlan {
+  /** How many of chat.jsonl's first lines replay the archive's newest lines. */
+  replayed: number;
+}
+
+function resolveRotation(history: RotationHistory): RotationPlan {
+  const plan = resolveOps(history);
+  if (!plan.archive || !plan.chat) return { ...plan, replayed: 0 };
+  const replayed = Math.min(history.replay, plan.archive.length);
+  const torn = history.archiveTornEnd
+    ? [planLine(line(formNamed("torn row"), { variant: 1 }), "torn", undefined, false)]
+    : [];
+  return {
+    ...plan,
+    archive: [...plan.archive, ...torn],
+    archiveTornEnd: history.archiveTornEnd,
+    chat: [...plan.archive.slice(plan.archive.length - replayed), ...plan.chat],
+    replayed,
+  };
+}
+
+/** A line of a file as the rotation law sees it. */
+interface FileLine {
+  token: string;
+  row: boolean;
+  boundary: boolean;
+  /** A row's safe non-negative sequence. */
+  sequence?: number;
+  /** The line's bytes without its newline; an appended row's are not known. */
+  bytes?: Buffer;
+  /** A newline ends it. */
+  ended: boolean;
+}
+interface RotationModel {
+  archive: FileLine[];
+  chat: FileLine[];
+  /** The tokens of the planned lines that are no row: the law judges rows only. */
+  noRows: ReadonlySet<string>;
+}
+const safeSequence = (sequence: unknown): number | undefined =>
+  Number.isSafeInteger(sequence) && (sequence as number) >= 0 ? (sequence as number) : undefined;
+
+function rotationModel(plan: RotationPlan): RotationModel {
+  const fileOf = (lines: readonly PlanLine[] | null, tornEnd: boolean): FileLine[] =>
+    (lines ?? []).map((line, index, all) => ({
+      token: lineToken(line.bytes),
+      row: isRow(line.kind),
+      boundary: line.kind === "boundary",
+      sequence: isRow(line.kind) ? safeSequence(line.sequence) : undefined,
+      bytes: line.bytes,
+      ended: !tornEnd || index < all.length - 1,
+    }));
+  const planned = [...(plan.archive ?? []), ...(plan.chat ?? [])];
+  return {
+    archive: fileOf(plan.archive, plan.archiveTornEnd ?? false),
+    chat: fileOf(plan.chat, plan.tornEnd),
+    noRows: new Set(
+      planned.filter((line) => !isRow(line.kind)).map((line) => lineToken(line.bytes))
+    ),
+  };
+}
+
+/**
+ * Rotation as the law states it: the lines before chat.jsonl's latest durable boundary leave it,
+ * and the archive gains each but the rows it already holds (a byte-for-byte copy of one of its
+ * ended lines, with a sequence at most its newest), after a newline that ends a torn last line.
+ */
+function rotate(model: RotationModel): void {
+  const at = model.chat.findLastIndex((line) => line.boundary);
+  if (at <= 0) return;
+  const sealed = model.chat.slice(0, at);
+  model.chat = model.chat.slice(at);
+  const newest = Math.max(
+    -1,
+    ...model.archive.flatMap((line) => (line.sequence === undefined ? [] : [line.sequence]))
+  );
+  const holds = (line: FileLine) =>
+    line.sequence !== undefined &&
+    line.sequence <= newest &&
+    model.archive.some(
+      (kept) => kept.ended && kept.bytes !== undefined && line.bytes?.equals(kept.bytes) === true
+    );
+  const gained = sealed.filter((line) => !holds(line));
+  if (gained.length === 0) return;
+  const last = model.archive.at(-1);
+  if (last) last.ended = true;
+  model.archive.push(...gained);
+}
+
+interface FileTokens {
+  archive: string[] | null;
+  chat: string[] | null;
+}
+
+function checkRotation(
+  plan: RotationPlan,
+  observations: readonly Observation[],
+  model: RotationModel
+): Verdict {
+  const state: RotationModel = {
+    archive: model.archive.map((line) => ({ ...line })),
+    chat: model.chat.map((line) => ({ ...line })),
+    noRows: model.noRows,
+  };
+  // After every provider read the files must be rotated; a service's later reads find nothing
+  // to rotate, as every boundary append rotates at once.
+  const judge = (label: string): Verdict | undefined => {
+    const read = outcomeAt<unknown>(observations, `${label}: provider`, "rotation");
+    if ("verdict" in read) return read.verdict;
+    rotate(state);
+    const checkpoint = `${label}: files`;
+    const files = observed(observations, checkpoint) as FileTokens | undefined;
+    if (!files) return violation(checkpoint, "the driver recorded no files", "rotation");
+    const rows = (tokens: string[] | null) =>
+      (tokens ?? []).filter((token) => !state.noRows.has(token));
+    const tokens = (lines: readonly FileLine[]) =>
+      lines.filter((line) => line.row).map((line) => line.token);
+    return (
+      differs(`${checkpoint} (chat.jsonl)`, "rotation", rows(files.chat), tokens(state.chat)) ??
+      differs(
+        `${checkpoint} (the archive's rows, sorted)`,
+        "rotation",
+        rows(files.archive).sort(),
+        tokens(state.archive).sort()
+      )
+    );
+  };
+  const loaded = judge("load");
+  if (loaded) return loaded;
+  for (const [index, op] of plan.ops.entries()) {
+    if (op.kind === "append") {
+      const checkpoint = `op ${index}: append`;
+      const record = recordAt(observations, index);
+      if (!record) return violation(checkpoint, "the driver recorded no append", "rotation");
+      if ("threw" in record.outcome)
+        return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
+      if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
+      if ("ok" in record.outcome) {
+        const last = state.chat.at(-1);
+        if (last) last.ended = true;
+        state.chat.push({
+          token: `new${index}`,
+          row: true,
+          boundary: op.boundary,
+          sequence: safeSequence(record.assigned),
+          ended: true,
+        });
+        if (op.boundary) rotate(state);
+      }
+    }
+    const judged = judge(`op ${index}`);
+    if (judged) return judged;
+  }
+  return pass;
+}
+
+const rotationReached = (plan: RotationPlan): string[] => {
+  const chat = plan.chat ?? [];
+  const boundaryAt = chat.findLastIndex((line) => line.kind === "boundary");
+  const replayedRows =
+    boundaryAt >= plan.replayed
+      ? chat
+          .slice(0, plan.replayed)
+          .filter((line) => isRow(line.kind) && safeSequence(line.sequence) !== undefined)
+      : [];
+  const boundaryAppend = plan.ops.some(
+    (op) => op.kind === "append" && op.boundary && consumes(op.sequence)
+  );
+  return [
+    ...(boundaryAt > 0 ? ["rotation at load"] : []),
+    ...(boundaryAt > 0 && !plan.archive ? ["rotation creates the archive"] : []),
+    ...(replayedRows.length > 0 ? ["replay copy dropped"] : []),
+    ...(replayedRows.some((line) => line.wrap === "BOM before") ? ["BOM-wrapped replay copy"] : []),
+    ...(boundaryAt > 0 && chat.slice(0, boundaryAt).some((line) => !isRow(line.kind))
+      ? ["sealed line that is no row"]
+      : []),
+    ...(plan.archiveTornEnd && (boundaryAt > 0 || boundaryAppend)
+      ? ["archive torn at its end"]
+      : []),
+    ...(boundaryAppend ? ["boundary appended"] : []),
+  ];
+};
+const ROTATION_STATES = [
+  "rotation at load",
+  "rotation creates the archive",
+  "replay copy dropped",
+  "BOM-wrapped replay copy",
+  "sealed line that is no row",
+  "archive torn at its end",
+  "boundary appended",
+];
+
+oracleProperty({
+  id: "history-load-rotation",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.getHistoryFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.ensureSealedHistoryRotatedUnlocked",
+    "src/node/services/historyService.ts#HistoryService.rotateSealedHistoryUnlocked",
+    "src/node/services/historyService.ts#HistoryService.rotateAfterBoundaryWriteUnlocked",
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.appendToHistoryUnderWriteLock",
+  ],
+  law: {
+    statement:
+      "For every chat.jsonl and archive of the grammar, crash-replay copies of the archive's newest lines before the seal and an archive torn at its end included, and every sequence of appends and restarts: after a service's first getHistoryFromLatestBoundary and after every accepted durable-boundary append, chat.jsonl holds no row before its latest durable boundary and every row from it on, and the archive gains every sealed row it did not already hold, exactly once. The archive already holds a row it has a byte-for-byte copy of (newline included), with a safe sequence at most its newest.",
+    authority: `${DECISION_LAWS} ${DECISION_LEAD} (A2): "rotation leaves no row before the latest boundary in chat.jsonl, and the archive gains every sealed row it did not already hold, exactly once" (covers crash-replay dedupe and torn-tail delimiting). historyService.ts, the docs of rotateSealedHistoryUnlocked ("a crash must never lose sealed rows, only (at worst) duplicate them, which the dedupe above heals"; "Delimit that evidence before replaying those rows") and ensureSealedHistoryRotatedUnlocked ("seals any pre-boundary prefix left in chat.jsonl"). ${DECISION_TRIM}`,
+    limits:
+      "Rows only: lines that are no row move byte for byte and are not judged. Rows in the archive are compared as a multiset (the rows law judges their order through the reads). Safe sequences in the archive increase in file order. No file is replaced while a call runs, no lock is contended and no file system call fails.",
+  },
+  histories: {
+    arbitrary: rotationHistory,
+    runs: 20,
+    fixedSeeds: [1],
+    bases: 1,
+    states: ROTATION_STATES,
+    measured: [],
+    constructed: [
+      {
+        name: "the archive's newest rows replayed before the seal",
+        enters: ["rotation at load", "replay copy dropped"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+          seal: line(0),
+          noChat: false,
+          replay: 2,
+        }),
+      },
+      {
+        // The copy's byte order mark hides its sequence from a dedupe that does not trim.
+        name: "a BOM-wrapped replay copy",
+        enters: ["rotation at load", "replay copy dropped", "BOM-wrapped replay copy"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [
+            line(MESSAGE, { role: USER }),
+            line(MESSAGE, { role: ASSISTANT, wrap: BOM_WRAP }),
+          ],
+          seal: line(0),
+          noChat: false,
+          replay: 1,
+        }),
+      },
+      {
+        name: "rows and a malformed line before a boundary, with no archive",
+        enters: ["rotation at load", "rotation creates the archive", "sealed line that is no row"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [],
+          noChat: false,
+          chat: [
+            line(MESSAGE),
+            line(formNamed("malformed JSON")),
+            line(MESSAGE, { role: ASSISTANT }),
+            line(COMPACTION_BOUNDARY),
+            line(MESSAGE),
+          ],
+          tornEnd: false,
+          replay: 0,
+        }),
+      },
+      {
+        name: "an archive torn at its end, then a boundary appended",
+        enters: ["archive torn at its end", "boundary appended"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append"), op("append", appendNamed("compaction boundary"))),
+          archive: [line(MESSAGE)],
+          noChat: false,
+          chat: withoutStarts(generated.chat),
+          archiveTornEnd: true,
+          replay: 0,
+        }),
+      },
+    ],
+  },
+  resolve: resolveRotation,
+  reached: rotationReached,
+  model: rotationModel,
+  driver: (plan, observe) => driveOps(plan, observe, { reads: ["provider"], files: true }),
+  check: checkRotation,
+  calibrations: [
+    {
+      name: "the replay copy lands in the archive twice",
+      law: "rotation",
+      history: { constructed: "the archive's newest rows replayed before the seal" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "load: files") return observation;
+          const files = observation.value as FileTokens;
+          const archive = files.archive ?? [];
+          const row = archive.find((token) => !token.startsWith("#"));
+          return { ...observation, value: { ...files, archive: [...archive, row] } };
+        }),
+    },
+    {
+      name: "a sealed row stays in chat.jsonl",
+      law: "rotation",
+      history: { constructed: "rows and a malformed line before a boundary, with no archive" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "load: files") return observation;
+          const files = observation.value as FileTokens;
+          return { ...observation, value: { ...files, chat: ["c0", ...(files.chat ?? [])] } };
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "one line"
+// ---------------------------------------------------------------------------------------------
+
+const ONE_LINE_STATES = [
+  "append after a torn last line",
+  "append to a missing or empty chat.jsonl",
+];
+
+oracleProperty({
+  id: "history-load-one-line",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.appendToHistoryUnderWriteLock",
+    "src/node/services/historyService.ts#HistoryService._appendToHistoryUnlocked",
+    "src/node/services/historyAppendProvenance.ts#lineAppendBytes",
+  ],
+  law: {
+    statement:
+      "For every file of the grammar and every sequence of appends and restarts, an accepted append of a message that is no durable boundary keeps every byte of chat.jsonl before it and adds exactly one line, the row and its newline, after one newline when chat.jsonl ended in a torn line.",
+    authority: `${DECISION_LAWS} historyService.tornWrite.test.ts:25 ("a torn append gets a newline first, never a rewrite"); historyAppendProvenance.ts lineAppendBytes ("the newline that ends a torn last line, then the row").`,
+    limits:
+      "A boundary append rewrites chat.jsonl through rotation, which the rotation law judges. No lock contention and no file system failure.",
+  },
+  histories: {
+    arbitrary: opsHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: ONE_LINE_STATES,
+    measured: OPS_MEASURED.filter((state) => !ONE_LINE_STATES.includes(state)),
+    constructed: [
+      {
+        name: "a torn last line, then two appends",
+        enters: ["append after a torn last line"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+          noChat: false,
+          chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(formNamed("torn row"))],
+          tornEnd: true,
+        }),
+      },
+      {
+        name: "appends with no history files, then after a restart",
+        enters: ["append to a missing or empty chat.jsonl"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append"), op("restart"), op("second append", 1)),
+          archive: [],
+          chat: [],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+        }),
+      },
+    ],
+  },
+  resolve: resolveOps,
+  reached: opsReached,
+  model: () => null,
+  driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
+  check: (plan, observations) => {
+    for (const [index, op] of plan.ops.entries()) {
+      if (op.kind !== "append" || op.boundary) continue;
+      const checkpoint = `op ${index}: append`;
+      const record = recordAt(observations, index);
+      if (!record) return violation(checkpoint, "the driver recorded no append", "one line");
+      if ("threw" in record.outcome)
+        return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
+      if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
+      if (!("ok" in record.outcome)) continue;
+      const expected = record.chatBefore === "torn" ? "\nR\n" : "R\n";
+      if (record.chatAdded !== expected)
+        return violation(
+          checkpoint,
+          `the append to a chat.jsonl that was ${record.chatBefore} added ${JSON.stringify(record.chatAdded)}`,
+          "one line",
+          { actual: record.chatAdded, expected }
+        );
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the append adds a blank line",
+      law: "one line",
+      history: { constructed: "appends with no history files, then after a restart" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: append"
+            ? {
+                ...observation,
+                value: { ...(observation.value as AppendRecord), chatAdded: "R\n\n" },
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "live counter"
+// ---------------------------------------------------------------------------------------------
+
+const MAX_LIVE_OPS = 4;
+const liveOpsHistory: fc.Arbitrary<OpsHistory> = fc.record({
+  ...fileFields,
+  ops: fc.array(fc.record({ kind: fc.nat({ max: REMOVE_NEWEST }), ...opFields }), {
+    minLength: 1,
+    maxLength: MAX_LIVE_OPS,
+  }),
+});
+const LIVE_STATES = ["append after an older build removed the newest row"];
+
+oracleProperty({
+  id: "history-load-live-counter",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.appendToHistoryUnderWriteLock",
+    "src/node/services/historyService.ts#HistoryService.refreshSequenceCounterUnderWriteLock",
+    "src/node/services/historyService.ts#HistoryService._appendToHistoryUnlocked",
+  ],
+  law: {
+    statement:
+      "For every file of the grammar and every sequence of appends, restarts, a second backend's appends and an older build's removal of chat.jsonl's newest row (the floor left as it was), no live HistoryService accepts an append at a sequence it accepted before.",
+    authority: `${DECISION_LAWS} historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace"; an older build may remove rows without raising the floor) and of refreshSequenceCounterUnderWriteLock ("Advance-only").`,
+    limits:
+      "Per service: after a restart, or on another backend, a sequence an older build removed may be issued again (the sequences law's limit). No lock contention and no file system failure.",
+  },
+  histories: {
+    arbitrary: liveOpsHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: LIVE_STATES,
+    measured: OPS_MEASURED.filter((state) => !LIVE_STATES.includes(state)),
+    constructed: [
+      {
+        name: "an older build removes the newest row between two appends",
+        enters: ["append after an older build removed the newest row"],
+        build: (generated: OpsHistory): OpsHistory =>
+          withOps(generated, op("append"), op("remove newest"), op("append", 1)),
+      },
+      {
+        // The stale sequence is the removed row's: only the live counter refuses it.
+        name: "a stale sequence after an older build removed the newest row",
+        enters: ["append after an older build removed the newest row"],
+        build: (generated: OpsHistory): OpsHistory =>
+          withOps(
+            generated,
+            op("append"),
+            op("remove newest"),
+            op("append", 1, "stale"),
+            op("append")
+          ),
+      },
+      {
+        // The older build removes the second backend's row, which only its counter remembers.
+        name: "the second backend appends around an older build's removal",
+        enters: ["append after an older build removed the newest row"],
+        build: (generated: OpsHistory): OpsHistory =>
+          withOps(
+            generated,
+            op("append"),
+            op("second append", 1),
+            op("remove newest"),
+            op("second append", 2)
+          ),
+      },
+    ],
+  },
+  resolve: resolveOps,
+  reached: opsReached,
+  model: () => null,
+  driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
+  check: (plan, observations) => {
+    const issued = new Map<string, Map<number, number>>();
+    for (const [index, op] of plan.ops.entries()) {
+      if (op.kind !== "append") continue;
+      const checkpoint = `op ${index}: append`;
+      const record = recordAt(observations, index);
+      if (!record) return violation(checkpoint, "the driver recorded no append", "live counter");
+      if ("threw" in record.outcome)
+        return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
+      if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
+      if (!("ok" in record.outcome) || typeof record.assigned !== "number") continue;
+      const mine = issued.get(record.service) ?? new Map<number, number>();
+      const earlier = mine.get(record.assigned);
+      if (earlier !== undefined)
+        return violation(
+          checkpoint,
+          `${record.service} accepted sequence ${record.assigned} again; it accepted it at op ${earlier}`,
+          "live counter"
+        );
+      mine.set(record.assigned, index);
+      issued.set(record.service, mine);
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the live service takes the removed sequence again",
+      law: "live counter",
+      history: { constructed: "an older build removes the newest row between two appends" },
+      corrupt: (trace) => {
+        const first = observed(trace, "op 0: append") as AppendRecord;
+        return trace.map((observation) =>
+          observation.checkpoint === "op 2: append"
+            ? {
+                ...observation,
+                value: { ...(observation.value as AppendRecord), assigned: first.assigned },
+              }
+            : observation
+        );
+      },
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "no lock re-entry" and "handles close"
+// ---------------------------------------------------------------------------------------------
+
+const AUDITED_STATES = [
+  "rotation at load",
+  "boundary appended",
+  "append after a restart",
+  "append after a torn last line",
+];
+const AUDITED_PATHS = [
+  {
+    name: "rows before a boundary, a boundary append, a restart and an append",
+    enters: ["rotation at load", "boundary appended", "append after a restart"],
+    build: (generated: OpsHistory): OpsHistory => ({
+      ...withOps(
+        generated,
+        op("append", appendNamed("compaction boundary")),
+        op("restart"),
+        op("append")
+      ),
+      archive: [],
+      noChat: false,
+      chat: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
+      tornEnd: false,
+    }),
+  },
+  {
+    name: "a torn last line, then appends",
+    enters: ["append after a torn last line"],
+    build: (generated: OpsHistory): OpsHistory => ({
+      ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+      noChat: false,
+      chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(formNamed("torn row"))],
+      tornEnd: true,
+    }),
+  },
+];
+
+/** The audit at `checkpoint` must be empty; a call that threw or hung ended it early. */
+function checkAudit(
+  observations: readonly Observation[],
+  checkpoint: "lock re-entries" | "open handles",
+  law: string,
+  broke: string
+): Verdict {
+  const audit = observed(observations, checkpoint) as string[] | undefined;
+  if (audit === undefined) return violation(checkpoint, "the driver recorded no audit", law);
+  if (audit.length > 0) return violation(checkpoint, `${broke}: ${audit.join("; ")}`, law);
+  for (const observation of observations) {
+    const outcome =
+      (observation.value as { outcome?: Outcome<unknown> } | null)?.outcome ??
+      (observation.value as Outcome<unknown>);
+    if (typeof outcome !== "object" || outcome === null) continue;
+    if ("threw" in outcome)
+      return violation(observation.checkpoint, `the call threw ${outcome.threw}`, "no brick");
+    if ("hung" in outcome) return violation(observation.checkpoint, outcome.hung, "no brick");
+  }
+  return pass;
+}
+
+oracleProperty({
+  id: "history-load-no-lock-reentry",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.getHistoryFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.getHistoryWindowFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.iterateFullHistory",
+    "src/node/services/historyService.ts#HistoryService.getLastMessages",
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.ensureSealedHistoryRotatedUnlocked",
+  ],
+  law: {
+    statement:
+      "For every file of the grammar and every sequence of appends and restarts, no read (getHistoryFromLatestBoundary, getHistoryWindowFromLatestBoundary, iterateFullHistory, getLastMessages) and no append acquires the workspace's in-process mutex or its history write lock file while the same call holds it.",
+    authority: `${DECISION_LAWS} historyService.ts, withCrossProcessWriteLock ("Always nested INSIDE the in-process history mutex, so lock order is fixed and re-entry is impossible") and ensureSealedHistoryRotatedUnlocked (it takes the write lock only outside a receipts transaction). The maintainer asked for a judgment in time; the oracle's SessionLocks refuse a held lock at once, so a re-entry fails in milliseconds instead of at a deadline.`,
+    limits:
+      "The driver runs one call at a time, so an acquisition of a held lock is the caller's own. No other process holds the locks, and no file system call fails.",
+  },
+  histories: {
+    arbitrary: opsHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: AUDITED_STATES,
+    measured: OPS_MEASURED.filter((state) => !AUDITED_STATES.includes(state)),
+    constructed: AUDITED_PATHS,
+  },
+  resolve: resolveOps,
+  reached: opsReached,
+  model: () => null,
+  driver: (plan, observe) => driveOps(plan, observe, { reads: READS, audits: true }),
+  check: (_plan, observations) =>
+    checkAudit(
+      observations,
+      "lock re-entries",
+      "no lock re-entry",
+      "a call acquired a lock it held"
+    ),
+  calibrations: [
+    {
+      name: "a read re-enters the history write lock",
+      law: "no lock re-entry",
+      history: {
+        constructed: "rows before a boundary, a boundary append, a restart and an append",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "lock re-entries"
+            ? { ...observation, value: ["load: provider: the lock file of the history"] }
+            : observation
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "history-load-handles-close",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.getHistoryFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.getHistoryWindowFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.iterateFullHistory",
+    "src/node/services/historyService.ts#HistoryService.getLastMessages",
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.rotateSealedHistoryUnlocked",
+    "src/node/services/historyScanner.ts#readProviderHistory",
+    "src/node/services/historyScanner.ts#readProviderHistoryWindow",
+    "src/node/services/historyAppendProvenance.ts#lineAppendBytes",
+  ],
+  law: {
+    statement:
+      "For every file of the grammar and every sequence of appends and restarts, every read (getHistoryFromLatestBoundary, getHistoryWindowFromLatestBoundary, iterateFullHistory, getLastMessages) and every append closes, before it settles, every file handle it opened through the service's SessionFiles.",
+    authority: `${DECISION_LEAD} (A4): "every read closes every handle it opens", counted through the injected SessionFiles; the oracle holds appends to it too.`,
+    limits:
+      "Handles count from SessionFiles.promises.open; readFile, appendFile and writeFileAtomic close their own. No file system call fails.",
+  },
+  histories: {
+    arbitrary: opsHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: AUDITED_STATES,
+    measured: OPS_MEASURED.filter((state) => !AUDITED_STATES.includes(state)),
+    constructed: AUDITED_PATHS,
+  },
+  resolve: resolveOps,
+  reached: opsReached,
+  model: () => null,
+  driver: (plan, observe) => driveOps(plan, observe, { reads: READS, audits: true }),
+  check: (_plan, observations) =>
+    checkAudit(observations, "open handles", "handles close", "a call left a handle open"),
+  calibrations: [
+    {
+      name: "a read leaves a handle open",
+      law: "handles close",
+      history: { constructed: "a torn last line, then appends" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "open handles"
+            ? { ...observation, value: ["load: full: 1 left open"] }
             : observation
         ),
     },
