@@ -23,7 +23,7 @@ struct OfflineCard: View {
             if let plainHTTPOnly { PlainHTTPOnlyRow(url: plainHTTPOnly, serverID: server.id) }
             HStack(spacing: 10) {
                 Button("Try Now") { model.probeCurrentNow() }
-                    .buttonStyle(.borderedProminent)
+                    .primaryActionStyle(controlSize: .small)
                 Button("Switch Server") { model.openServers() }
                     .buttonStyle(.bordered)
             }

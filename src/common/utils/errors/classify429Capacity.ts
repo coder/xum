@@ -10,17 +10,23 @@ const BILLING_429_MARKERS = [
   "add credits",
   "credit balance",
   "hard limit",
+  // Spend caps and usage limits keep failing until the user raises them: Anthropic's
+  // error.details.error_code and OpenAI's billing error codes (credit_balance_exhausted,
+  // {organization,project,api_key}_spend_limit_exceeded, organization_usage_limit_exceeded).
+  "enforced_spend_limit_reached",
+  "credit_balance_exhausted",
+  "spend_limit_exceeded",
+  "usage_limit_exceeded",
 ] as const;
 
-function stringifyData(data: unknown): string {
-  if (data == null) {
-    return "";
-  }
-
+/** The data as JSON, or nothing when there is none (JSON.stringify(undefined)) or it cannot be. */
+function stringifyData(data: unknown): string | undefined {
+  // dry-duplicate-ok: the match (WorkflowRunToolCall's stringifyWorkflowArgs) only shares the
+  // shape "JSON.stringify that cannot throw"; it compares workflow args, this feeds a corpus.
   try {
     return JSON.stringify(data);
   } catch {
-    return "";
+    return undefined;
   }
 }
 
@@ -33,7 +39,8 @@ export function classify429Capacity(input: {
   data?: unknown;
   responseBody?: string | null;
 }): Capacity429Kind {
-  const corpus = [input.message ?? "", input.responseBody ?? "", stringifyData(input.data)]
+  // join() reads a missing part (null or undefined) as empty.
+  const corpus = [input.message, input.responseBody, stringifyData(input.data)]
     .join("\n")
     .toLowerCase();
 

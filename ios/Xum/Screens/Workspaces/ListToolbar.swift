@@ -7,7 +7,7 @@ struct ListToolbar: ToolbarContent {
     var newChat = true
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) { ServerMenuButton() }
+        ToolbarItem(placement: .topBarLeading) { ServerMenuButton(sharesBar: newChat) }
         if newChat {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
