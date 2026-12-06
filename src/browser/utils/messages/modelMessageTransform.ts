@@ -3,7 +3,14 @@
  * This operates on already-converted ModelMessages from Vercel AI SDK.
  */
 
-import type { ModelMessage, AssistantModelMessage, ToolModelMessage, UserModelMessage } from "ai";
+import type {
+  ModelMessage,
+  AssistantModelMessage,
+  ToolCallPart,
+  ToolModelMessage,
+  ToolResultPart,
+  UserModelMessage,
+} from "ai";
 import {
   isContextBudgetWarningMessage,
   type MuxMessage,
@@ -396,42 +403,40 @@ const WAITING_TASK_STATUSES: ReadonlySet<unknown> = new Set([
   "awaiting_report",
 ]);
 
-type ToolResultOutput = Extract<
-  ToolModelMessage["content"][number],
-  { type: "tool-result" }
->["output"];
+type ToolResultOutput = ToolResultPart["output"];
 
-/** Whether a `task_await` result shows no progress: every task still waits, with no output or report. */
+/**
+ * Whether a `task_await` result shows no progress: every task still waits, with no output. A
+ * waiting task carries no report (TaskAwaitToolActiveResultSchema has none). Anything else, an
+ * error result or JSON without a list of tasks, is progress.
+ */
 function isNoProgressTaskAwaitOutput(output: ToolResultOutput): boolean {
-  if (output.type !== "json") return false;
-  const results = (output.value as { results?: unknown } | null)?.results;
-  return (
-    Array.isArray(results) &&
-    results.every((entry: unknown) => {
-      const task = entry as { status?: unknown; output?: unknown; reportMarkdown?: unknown } | null;
-      return WAITING_TASK_STATUSES.has(task?.status) && !task?.output && !task?.reportMarkdown;
-    })
-  );
+  const results =
+    output.type === "json" ? (output.value as { results?: unknown } | null)?.results : undefined;
+  return Array.isArray(results) && results.every(isWaitingTask);
+}
+
+/** A `task_await` result entry of a task that still waits, with no output yet. */
+function isWaitingTask(entry: unknown): boolean {
+  const { status, output } = (entry ?? {}) as { status?: unknown; output?: unknown };
+  return WAITING_TASK_STATUSES.has(status) && !output;
 }
 
 /**
  * The input fingerprint of the no-progress `task_await` poll at `index`: a message holding only
- * the call, answered alone by the tool message right after it. Undefined for anything else.
+ * the call, answered by the tool message right after it. Undefined for anything else.
+ *
+ * After keepSendableParts a tool message answers the message right before it, one result per call
+ * (convertToModelMessages), and Xum sends no tool approvals. So a one-part message followed by a
+ * tool message is that call, and the tool message holds its result alone.
  */
 function noProgressPollAt(messages: readonly ModelMessage[], index: number): string | undefined {
   const call = messages[index];
   const answer = messages[index + 1];
-  if (call?.role !== "assistant" || answer?.role !== "tool" || typeof call.content === "string") {
-    return undefined;
-  }
-  const [callPart, ...otherParts] = call.content;
-  const [resultPart, ...otherResults] = answer.content;
-  if (otherParts.length > 0 || otherResults.length > 0) return undefined;
-  if (callPart?.type !== "tool-call" || callPart.toolName !== "task_await") return undefined;
-  if (resultPart?.type !== "tool-result" || resultPart.toolCallId !== callPart.toolCallId) {
-    return undefined;
-  }
-  return isNoProgressTaskAwaitOutput(resultPart.output)
+  if (answer?.role !== "tool" || call.content.length !== 1) return undefined;
+  const [callPart] = call.content as ToolCallPart[];
+  const [result] = answer.content as ToolResultPart[];
+  return callPart.toolName === "task_await" && isNoProgressTaskAwaitOutput(result.output)
     ? JSON.stringify(callPart.input)
     : undefined;
 }
@@ -445,7 +450,8 @@ function noProgressPollAt(messages: readonly ModelMessage[], index: number): str
  *
  * A poll pair leaves when the next pair is the same no-progress poll (same input), so each
  * run keeps only its last pair. Pairs leave whole, which keeps every call answered right
- * after it (Anthropic tool_use/tool_result adjacency).
+ * after it (Anthropic tool_use/tool_result adjacency). It runs once the request holds only
+ * what it sends, so polls that meet there form one run.
  */
 function coalesceConsecutiveNoProgressTaskAwaitPairs(messages: ModelMessage[]): ModelMessage[] {
   const leaving = new Set<number>();
@@ -455,7 +461,7 @@ function coalesceConsecutiveNoProgressTaskAwaitPairs(messages: ModelMessage[]): 
       leaving.add(index).add(index + 1);
     }
   });
-  return leaving.size === 0 ? messages : messages.filter((_, index) => !leaving.has(index));
+  return messages.filter((_, index) => !leaving.has(index));
 }
 
 /**
@@ -611,40 +617,25 @@ function mergeConsecutiveUserMessages(messages: ModelMessage[]): ModelMessage[] 
   return merged;
 }
 
-/** True when the content is plain text: a string, or an array of only text parts. */
-function isTextOnlyAssistantContent(content: AssistantModelMessage["content"]): boolean {
-  if (typeof content === "string") return true;
-  return content.every((part) => part.type === "text");
-}
-
 /**
- * Merge a text-only assistant message into a directly preceding assistant
- * message. Synthetic assistant rows (branch summaries; potentially other
- * generated notices) can land right after a streamed assistant turn. Anthropic
- * combines consecutive assistant turns into one (Messages API), and the SDK
- * sends them as one wire message. Deliberately narrow: the INCOMING message
- * must be text-only, and the previous message must not end in tool calls
- * (their tool-result adjacency must stay intact — a tool-call assistant
- * message is followed by a tool message, so those pairs never reach this
- * merge anyway). Reasoning parts already in the previous message are
- * preserved ahead of the appended text. Empty and whitespace-only text, which
- * Anthropic rejects, is already gone (sanitizeAssistantModelMessages).
+ * Merge each assistant message into an assistant message directly before it (Anthropic).
+ * Synthetic assistant rows (branch summaries; potentially other generated notices) can land
+ * right after a streamed assistant turn, and a row the request drops can leave two steps next to
+ * each other. Anthropic combines consecutive assistant turns into one (Messages API), and the SDK
+ * sends consecutive assistant messages as one wire message, so the merge changes no request byte:
+ * it gives the stage's output the message boundaries the request has. A merge never parts a call
+ * from its result: a call in the message before is answered by the tool message right after it
+ * (keepSendableParts) or inside its own message (a provider-executed tool). Reasoning parts
+ * already in the previous message are preserved ahead of the appended parts.
  */
-function mergeConsecutiveAssistantTextMessages(messages: ModelMessage[]): ModelMessage[] {
+function mergeConsecutiveAssistantMessages(messages: ModelMessage[]): ModelMessage[] {
   const merged: ModelMessage[] = [];
 
   for (const msg of messages) {
-    const prev = merged[merged.length - 1];
-    if (
-      msg.role === "assistant" &&
-      prev?.role === "assistant" &&
-      isTextOnlyAssistantContent(msg.content) &&
-      (typeof prev.content === "string" || !prev.content.some((part) => part.type === "tool-call"))
-    ) {
-      // Preserve the original text parts verbatim instead of re-joining them
-      // into one string: rebuilding parts as plain {type,text} would discard
-      // part-level providerOptions (e.g. cacheControl) carried by the folded
-      // row. Only the message envelope of the merged-away row is dropped.
+    const prev = merged.at(-1);
+    if (msg.role === "assistant" && prev?.role === "assistant") {
+      // Keep the parts verbatim: rebuilding them would discard part-level providerOptions (e.g.
+      // cacheControl). Only the message envelope of the merged-away row is dropped.
       merged[merged.length - 1] = {
         ...prev,
         content: [...assistantPartsOf(prev.content), ...assistantPartsOf(msg.content)],
@@ -706,7 +697,7 @@ function startOpenTurnWithThinking(messages: ModelMessage[]): ModelMessage[] {
  * level and the model.
  */
 export type AnthropicThinkingReplay =
-  /** Thinking off: reasoning-only messages leave, the SDK sends or drops the other parts. */
+  /** Thinking off: reasoning the SDK cannot replay leaves, then every reasoning-only message. */
   | "off"
   /** Thinking off on a model that binds thinking to its prefix: every reasoning part leaves. */
   | "strip"
@@ -725,8 +716,10 @@ const everyReasoning: KeepReasoning = () => true;
 const unchanged = (messages: ModelMessage[]): ModelMessage[] => messages;
 
 const ANTHROPIC_REASONING_REPLAY: Record<AnthropicThinkingReplay, ReasoningReplay> = {
-  // The SDK sends signed and redacted blocks and drops the rest.
-  off: { keep: everyReasoning, then: filterReasoningOnlyMessages },
+  // The SDK sends signed and redacted blocks and would drop the rest: drop it here, so the
+  // passes after this one see the request the SDK sends (a poll whose message held an unsigned
+  // run is a lone call there).
+  off: { keep: isReplayableAnthropicReasoning, then: filterReasoningOnlyMessages },
   // #5086: at "off", neither `between_tools` (Sonnet 5.5) nor `disabled` (Haiku 5.5) carries
   // blockBinding, so a history block whose prefix changed would 400.
   strip: { keep: () => false, then: unchanged },
@@ -753,11 +746,11 @@ const OTHER_REASONING_REPLAY: ReasoningReplay = { keep: everyReasoning, then: un
  * 1. Keep the parts the request can carry, and drop the messages left empty (keepSendableParts):
  *    tool calls and results answered in place (self-healing), and the reasoning the provider
  *    replays (OpenAI: all of it; Anthropic: per AnthropicThinkingReplay)
- * 2. Coalesce consecutive no-progress `task_await` polls - all providers
- * 3. Reasoning-only messages leave (OpenAI, Anthropic at "off"); manual thinking starts the open
+ * 2. Reasoning-only messages leave (OpenAI, Anthropic at "off"); manual thinking starts the open
  *    turn with thinking
+ * 3. Coalesce consecutive no-progress `task_await` polls - all providers
  * 4. Merge consecutive user messages - all providers
- * 5. Merge text-only assistant rows into the assistant message before them - Anthropic
+ * 5. Merge consecutive assistant messages - Anthropic
  *
  * Note: encryptedContent stripping happens earlier in streamManager when tool results
  * are first stored, not during message transformation.
@@ -779,14 +772,15 @@ export function transformModelMessages(
       : provider === "anthropic"
         ? ANTHROPIC_REASONING_REPLAY[options?.anthropicThinking ?? "off"]
         : OTHER_REASONING_REPLAY;
-  const sendable = keepSendableParts(messages, replay.keep);
-  const reasoningHandled = replay.then(coalesceConsecutiveNoProgressTaskAwaitPairs(sendable));
-  const merged = mergeConsecutiveUserMessages(reasoningHandled);
+  const sendable = replay.then(keepSendableParts(messages, replay.keep));
+  const merged = mergeConsecutiveUserMessages(
+    coalesceConsecutiveNoProgressTaskAwaitPairs(sendable)
+  );
 
   // Anthropic-only: other providers accept adjacent assistant rows, and an unconditional merge
   // would change provider-request bytes for histories that contain them outside this path
   // (recovery, imported history).
-  return provider === "anthropic" ? mergeConsecutiveAssistantTextMessages(merged) : merged;
+  return provider === "anthropic" ? mergeConsecutiveAssistantMessages(merged) : merged;
 }
 
 /**

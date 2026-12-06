@@ -1052,33 +1052,36 @@ describe("modelMessageTransform", () => {
       ]);
     });
 
-    it("should preserve reasoning parts for Anthropic provider", () => {
+    it("keeps signed reasoning for Anthropic and drops the unsigned run the SDK cannot replay", () => {
+      const signed = {
+        type: "reasoning" as const,
+        text: "Let me think about this...",
+        providerOptions: { anthropic: { signature: "sig" } },
+      };
       const messages: ModelMessage[] = [
+        { role: "user", content: [{ type: "text", text: "Solve this problem" }] },
         {
-          role: "user",
-          content: [{ type: "text", text: "Solve this problem" }],
+          role: "assistant",
+          content: [signed, { type: "text", text: "Here's the solution" }],
         },
+        { role: "user", content: [{ type: "text", text: "And this one?" }] },
         {
           role: "assistant",
           content: [
-            { type: "reasoning", text: "Let me think about this..." },
-            { type: "text", text: "Here's the solution" },
+            { type: "reasoning", text: "Stopped before its signature" },
+            { type: "text", text: "Here's the second" },
           ],
         },
       ];
 
       const result = transformModelMessages(messages, "anthropic");
 
-      // Should have 2 messages, assistant message should have both reasoning and text
-      expect(result).toHaveLength(2);
-      expect(result[1].role).toBe("assistant");
-      const content = (result[1] as AssistantModelMessage).content;
-      expect(Array.isArray(content)).toBe(true);
-      if (Array.isArray(content)) {
-        expect(content).toHaveLength(2);
-        expect(content[0]).toEqual({ type: "reasoning", text: "Let me think about this..." });
-        expect(content[1]).toEqual({ type: "text", text: "Here's the solution" });
-      }
+      expect(result.map((message) => message.content)).toEqual([
+        messages[0].content,
+        [signed, { type: "text", text: "Here's the solution" }],
+        messages[2].content,
+        [{ type: "text", text: "Here's the second" }],
+      ]);
     });
 
     it("should filter out reasoning-only messages for OpenAI", () => {

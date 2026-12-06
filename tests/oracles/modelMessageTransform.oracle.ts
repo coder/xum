@@ -12,6 +12,8 @@
  * stage([user("a"), user("b")]) // → user text "a\nb"
  * stage([user, step(text, P1, A), results(A)], "manual") // → assistant[P1, text, A]
  * stage([user, step(text, P1, A), results(A)], "adaptive") // → assistant[text, P1, A]
+ * stage([poll(t1), waiting(t1), poll(t1), waiting(t1)]) // → the last poll(t1) and its result only
+ * stage([user, step(text), summary(text)], "anthropic") // → one assistant message, both texts
  * transformModelMessages(input, provider) // → input as it was
  * ```
  *
@@ -23,12 +25,13 @@
  * models that bind thinking to its prefix the second block's prefix is not the one it was signed
  * against.
  *
- * Three parts make the behavior. The step: one model message per response, which the history
+ * Four parts make the behavior. The step: one model message per response, which the history
  * rebuild produces by restoring each row's step boundaries before conversion, with its tool
  * message right after it. Answered in place: a call is answered only by a result in the tool
  * message right after its step. The open turn: the assistant messages after the last user message
  * that no tool result joins, which is the turn a request continues ("A tool-use loop is one
- * assistant turn").
+ * assistant turn"). The poll run: `task_await` polls of one input whose results show no progress,
+ * next to each other in the request once the stage removed what lay between them.
  *
  * For every history, well-formed or corrupt, and every config: the stage returns and the SDK builds
  * the request ("no throw"); every tool_use is answered in the next message, every tool_result
@@ -41,11 +44,15 @@
  * history's replayable blocks, with their text, signature and order ("thinking goes back
  * unchanged"); each step reaches the wire as the SDK sent it within its turn, minus what the stage
  * removes, with its tool results first in the next message, and only manual thinking moves the
- * thinking of the open turn's first message to its front ("one response, one message"); and the
- * stage leaves its input as it was ("input stays as given"). What the stage removes: whitespace-only
- * text, reasoning the provider cannot replay, calls and results not answered in place, every
- * reasoning part when stripping, and reasoning-only messages for OpenAI and for Anthropic without
- * thinking.
+ * thinking of the open turn's first message to its front ("one response, one message"); each poll
+ * run keeps only its last poll and that poll's result, a poll being a message of only the call
+ * whose result shows every task still waiting with no output ("a poll run keeps its last poll");
+ * with Anthropic, the stage's output has no text-only assistant message right after an assistant
+ * message without a tool call ("assistant text merges"); and the stage leaves its input as it was
+ * ("input stays as given"). What the stage removes: whitespace-only text, reasoning the provider
+ * cannot replay, calls and results not answered in place, every reasoning part when stripping,
+ * reasoning-only messages for OpenAI and for Anthropic without thinking, and every poll of a run but
+ * its last.
  *
  * The model reads the generated history as the wire rules state it: a thinking block is a run of
  * reasoning parts closed by a signed part, a redacted part is a block of its own, and a run that no
@@ -53,16 +60,20 @@
  * the rows the stage must send and renders them as the SDK sends them: consecutive messages of one
  * wire role grouped, a tool message as tool_result blocks, the final assistant text trimmed. The
  * driver builds each history's model messages, runs the stage, and records the input after the
- * call and the request body the SDK builds through a fake fetch. Constructed histories put each
- * documented response shape, thinking between calls, a text-first step in an open turn, a streamed
- * signed run, a redacted block, an interrupted step before `[CONTINUE]`, a `task_await` poll run,
- * three user messages next to a file, and each corruption into every campaign.
+ * call, each output message's role and part types (the SDK sends consecutive assistant messages as
+ * one, so only the stage's output shows where one ends), and the request body the SDK builds
+ * through a fake fetch. Constructed histories put each documented response shape, thinking between
+ * calls, a text-first step in an open turn, a streamed signed run, a redacted block, an interrupted
+ * step before `[CONTINUE]`, poll runs (whole, across a row or part the stage removes, and next to a
+ * pair shaped like a poll that is none), every result form, a summary row before the first prompt,
+ * synthetic rows after a step, three user messages next to a file, and each corruption into every
+ * campaign.
  *
  * Limits: a row persisted without step boundaries (`stepStartPartIndices`) is split before
- * conversion, outside this stage. No-progress `task_await` polls of one run may leave, whole pairs
- * only, except the run's last. Whitespace-only user text is kept as written. A call ID is used once.
- * Reasoning-only messages are judged for OpenAI and Anthropic, not for other providers.
- * Provider-executed tool calls and results inside an assistant message are not generated.
+ * conversion, outside this stage. Whitespace-only user text is kept as written. A call ID is used
+ * once. Reasoning-only messages are judged for OpenAI and Anthropic, not for other providers.
+ * Provider-executed tool calls and results inside an assistant message are not generated, nor is a
+ * `backgrounded` task in a poll's result.
  */
 
 import fc from "fast-check";
@@ -84,6 +95,7 @@ import { sanitizeAssistantModelMessages } from "@/node/services/messagePipeline"
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
+const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const MESSAGES_DOC = "https://platform.claude.com/docs/en/api/messages";
 const TOOL_CALLS_DOC =
   "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls";
@@ -248,16 +260,17 @@ type Block =
   | { type: "thinking"; kind: ThinkingKind; n: number; deltas: readonly string[] }
   | { type: "call"; id: string; tool: ToolName; task: number };
 type ThinkingBlock = Extract<Block, { type: "thinking" }>;
+type CallBlock = Extract<Block, { type: "call" }>;
 
 /**
- * A tool result. A `task_await` result reports progress or none, in one of its forms (`form`
- * picks one of PROGRESS_OUTPUTS or NO_PROGRESS_OUTPUTS).
+ * A tool result: a step's text output, or a poll's result that reports progress or none, in one
+ * of its forms (`form` picks one of PROGRESS_OUTPUTS or NO_PROGRESS_OUTPUTS).
  */
 interface ToolResult {
   id: string;
   tool: ToolName;
   task: number;
-  progress: boolean;
+  output: "text" | "progress" | "no progress";
   form: number;
 }
 type UserPart = { type: "text"; text: string } | { type: "file" };
@@ -304,13 +317,13 @@ const MEDIA_TEXT = "[1 image from the tool result]";
 const CONTINUE_TEXT = "[CONTINUE]";
 // The text a model may write before a poll's call (so that message is not a lone poll).
 const OPENER = "Waiting for the task.";
-const awaitResults = (results: Record<string, string | number>[]) => ({
+const awaitResults = (results: (Record<string, string | number> | null)[]) => ({
   type: "json" as const,
   value: { results },
 });
 // `task_await` results without progress: every task still queued, starting, running or awaiting
-// its report, with no output (the task_await result schema's active statuses; the coalescing
-// pass drops polls "When there's no new output").
+// its report, with no output (the statuses of TaskAwaitToolActiveResultSchema, toolDefinitions.ts,
+// of a task that has not reported; the coalescing pass drops polls "When there's no new output").
 const NO_PROGRESS_OUTPUTS = [
   (taskId: string) => awaitResults([{ taskId, status: "running" }]),
   (taskId: string) => awaitResults([{ taskId, status: "queued" }]),
@@ -319,7 +332,8 @@ const NO_PROGRESS_OUTPUTS = [
   (taskId: string) => awaitResults([{ taskId, status: "running", output: "" }]),
 ];
 // Results with progress, or that the pass cannot read as none: a finished or interrupted task,
-// new output, one of two tasks done, a text result.
+// new output, one of two tasks done, a text result, and corrupt or error results that carry no
+// task status to read (JSON null, a null entry, an error result holding a waiting task).
 const PROGRESS_OUTPUTS = [
   (taskId: string) => awaitResults([{ taskId, status: "completed", reportMarkdown: "done" }]),
   (taskId: string) => awaitResults([{ taskId, status: "running", output: "line 1" }]),
@@ -330,6 +344,12 @@ const PROGRESS_OUTPUTS = [
       { taskId: "t9", status: "completed", reportMarkdown: "done" },
     ]),
   (taskId: string) => ({ type: "text" as const, value: `${taskId} is still running.` }),
+  () => ({ type: "json" as const, value: null }),
+  (taskId: string) => awaitResults([{ taskId, status: "running" }, null]),
+  (taskId: string) => ({
+    type: "error-json" as const,
+    value: { results: [{ taskId, status: "running" }] },
+  }),
 ];
 const PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -356,16 +376,19 @@ interface ResponseGen {
   media: boolean;
 }
 /**
- * `count` identical `task_await` polls, the one at `progressAt` reporting progress; `forms` picks
- * each result's form, and `opener` puts a text before the first call.
+ * `count` identical polls, the one at `progressAt` reporting progress; `forms` picks each result's
+ * form. `tool` is `task_await`, or `bash` for the same shape from a tool that does not poll tasks.
+ * `first`: what the first poll's message holds besides its call, a text before it, an unsigned
+ * thinking run before it (the stream stopped before the signature), or a second call after it.
  */
 interface PollsGen {
   kind: "polls";
+  tool: ToolName;
   task: number;
   count: number;
   progressAt: number | null;
   forms: readonly number[];
-  opener: boolean;
+  first: "alone" | "after a text" | "after unsigned thinking" | "with a second call";
 }
 interface SyntheticGen {
   kind: "synthetic";
@@ -395,13 +418,14 @@ interface TurnGen {
 }
 /**
  * `ending`: a new prompt (the next turn's request) or none (the request continues the turn).
- * `opening`: what comes before the first prompt, a corrupt tool message or nothing.
+ * `opening`: what comes before the first prompt: nothing, a corrupt tool message, or an assistant
+ * text row (a compaction summary is one, compactionHandler.ts).
  */
 interface History {
   config: Config;
   turns: TurnGen[];
   ending: "new prompt" | "in turn";
-  opening: "nothing" | "an orphan tool message";
+  opening: "nothing" | "an orphan tool message" | "a summary row";
 }
 
 const thinkingArb: fc.Arbitrary<ThinkingGen> = fc.record({
@@ -431,11 +455,20 @@ const responseArb: fc.Arbitrary<ResponseGen> = fc.record({
 });
 const pollsArb: fc.Arbitrary<PollsGen> = fc.record({
   kind: fc.constant("polls" as const),
+  tool: fc.oneof(
+    { arbitrary: fc.constant("task_await" as const), weight: 4 },
+    { arbitrary: fc.constant("bash" as const), weight: 1 }
+  ),
   task: fc.nat({ max: 1 }),
   count: fc.integer({ min: 1, max: 3 }),
   progressAt: fc.option(fc.nat({ max: 2 }), { nil: null }),
-  forms: fc.array(fc.nat({ max: 9 }), { minLength: 3, maxLength: 3 }),
-  opener: fc.boolean(),
+  forms: fc.array(fc.nat({ max: 39 }), { minLength: 3, maxLength: 3 }),
+  first: fc.oneof(
+    { arbitrary: fc.constant("alone" as const), weight: 4 },
+    { arbitrary: fc.constant("after a text" as const), weight: 1 },
+    { arbitrary: fc.constant("after unsigned thinking" as const), weight: 1 },
+    { arbitrary: fc.constant("with a second call" as const), weight: 1 }
+  ),
 });
 const syntheticArb: fc.Arbitrary<SyntheticGen> = fc.record({
   kind: fc.constant("synthetic" as const),
@@ -472,7 +505,8 @@ const historyArb: fc.Arbitrary<History> = fc.record({
   ending: fc.constantFrom("new prompt" as const, "in turn" as const),
   opening: fc.oneof(
     { arbitrary: fc.constant("nothing" as const), weight: 12 },
-    { arbitrary: fc.constant("an orphan tool message" as const), weight: 1 }
+    { arbitrary: fc.constant("an orphan tool message" as const), weight: 1 },
+    { arbitrary: fc.constant("a summary row" as const), weight: 1 }
   ),
 });
 
@@ -545,7 +579,7 @@ function resolve(history: History): Plan {
     return { type: "thinking", kind, n, deltas };
   };
   const text = (index: number): Block => ({ type: "text", deltas: STEP_TEXTS[index] });
-  const call = (tool: ToolName, task: number): Extract<Block, { type: "call" }> => ({
+  const call = (tool: ToolName, task: number): CallBlock => ({
     type: "call",
     id: `c${next++}`,
     tool,
@@ -561,7 +595,7 @@ function resolve(history: History): Plan {
   });
 
   const response = (gen: ResponseGen) => {
-    const calls: Extract<Block, { type: "call" }>[] = [];
+    const calls: CallBlock[] = [];
     const blocks: Block[] = [
       ...gen.lead.map(thinking),
       ...(gen.text === null ? [] : [text(gen.text)]),
@@ -578,7 +612,7 @@ function resolve(history: History): Plan {
       id: c.id,
       tool: "bash",
       task: 0,
-      progress: false,
+      output: "text",
       form: 0,
     }));
     const incoming = carried;
@@ -596,7 +630,7 @@ function resolve(history: History): Plan {
         break;
       case "orphan result":
         marks.add("an orphan result");
-        own = [...own, { id: `ghost${next++}`, tool: "bash", task: 0, progress: false, form: 0 }];
+        own = [...own, { id: `ghost${next++}`, tool: "bash", task: 0, output: "text", form: 0 }];
         break;
       case "misplaced result":
         carried = [{ result: own[0], mark: "a result in a later tool message" }];
@@ -619,20 +653,30 @@ function resolve(history: History): Plan {
         return response(gen);
       case "polls":
         for (let index = 0; index < gen.count; index++) {
-          const c = call("task_await", gen.task);
-          const opener: Block[] =
-            gen.opener && index === 0 ? [{ type: "text", deltas: [OPENER] }] : [];
-          rows.push({ role: "assistant", blocks: [...opener, c], asString: false });
+          const first = index === 0 ? gen.first : "alone";
+          const before: Block[] =
+            first === "after a text"
+              ? [{ type: "text", deltas: [OPENER] }]
+              : first === "after unsigned thinking"
+                ? [thinking({ kind: "unsigned", deltas: 1 })]
+                : [];
+          const c = call(gen.tool, gen.task);
+          const second = first === "with a second call" ? [call("bash", 0)] : [];
+          rows.push({ role: "assistant", blocks: [...before, c, ...second], asString: false });
+          const output = index === gen.progressAt ? "progress" : "no progress";
           rows.push({
             role: "tool",
             results: [
-              {
-                id: c.id,
-                tool: "task_await",
-                task: gen.task,
-                progress: index === gen.progressAt,
-                form: gen.forms[index],
-              },
+              { id: c.id, tool: gen.tool, task: gen.task, output, form: gen.forms[index] },
+              ...second.map(
+                (s): ToolResult => ({
+                  id: s.id,
+                  tool: "bash",
+                  task: 0,
+                  output: "text",
+                  form: 0,
+                })
+              ),
             ],
           });
         }
@@ -678,7 +722,14 @@ function resolve(history: History): Plan {
     marks.add("an orphan result");
     rows.push({
       role: "tool",
-      results: [{ id: `ghost${next++}`, tool: "bash", task: 0, progress: false, form: 0 }],
+      results: [{ id: `ghost${next++}`, tool: "bash", task: 0, output: "text", form: 0 }],
+    });
+  }
+  if (history.opening === "a summary row") {
+    rows.push({
+      role: "assistant",
+      blocks: [{ type: "text", deltas: [SYNTHETIC_TEXTS[1]] }],
+      asString: false,
     });
   }
   for (const turn of history.turns) {
@@ -755,15 +806,19 @@ function partsOf(block: Block): AssistantPart[] {
           type: "tool-call",
           toolCallId: block.id,
           toolName: block.tool,
-          input: block.tool === "bash" ? { cmd: block.id } : { task_ids: [`t${block.task}`] },
+          // A poll's input names its task, so the polls of one run are identical calls.
+          input:
+            block.tool === "bash"
+              ? { cmd: `check t${block.task}` }
+              : { task_ids: [`t${block.task}`] },
         },
       ];
   }
 }
 
 function resultOutput(result: ToolResult) {
-  if (result.tool === "bash") return { type: "text" as const, value: `out-${result.id}` };
-  const outputs = result.progress ? PROGRESS_OUTPUTS : NO_PROGRESS_OUTPUTS;
+  if (result.output === "text") return { type: "text" as const, value: `out-${result.id}` };
+  const outputs = result.output === "progress" ? PROGRESS_OUTPUTS : NO_PROGRESS_OUTPUTS;
   return outputs[result.form % outputs.length](`t${result.task}`);
 }
 
@@ -819,10 +874,10 @@ type KeptRow =
   | { role: "tool"; results: readonly string[] };
 
 interface Expected {
-  /** The rows the stage must send, with every poll pair present. */
+  /** The rows the stage must send, with every poll of a run still in them. */
   rows: readonly KeptRow[];
-  /** The calls of poll pairs that may leave the request, each as a whole pair. */
-  optionalPolls: readonly string[];
+  /** The calls of the polls that leave the request, each with its result: every poll of a run but its last. */
+  leaving: readonly string[];
   /** The history's replayable thinking blocks, in order, as the wire carries them. */
   thinking: readonly WireBlock[];
   /** The stage's input, as the driver built it. */
@@ -965,37 +1020,53 @@ function startOpenTurnWithThinking(rows: readonly KeptRow[]): readonly KeptRow[]
   );
 }
 
-/** Whether row `index` is a `task_await` poll answered by the tool row after it without progress. */
-function noProgressPoll(rows: readonly Row[], index: number): ToolResult | undefined {
-  const row = rows[index];
-  const results = rows[index + 1];
-  if (row?.role !== "assistant" || row.blocks.length !== 1 || results?.role !== "tool")
-    return undefined;
-  const block = row.blocks[0];
-  const result = results.results[0];
-  return block.type === "call" &&
-    block.tool === "task_await" &&
-    results.results.length === 1 &&
-    result.id === block.id &&
-    !result.progress
-    ? result
-    : undefined;
+/**
+ * The history's no-progress `task_await` calls, each with the task its input names: the calls
+ * answered by a result that shows no progress.
+ */
+function noProgressCalls(plan: Plan): ReadonlyMap<string, number> {
+  return new Map(
+    plan.rows.flatMap((row) =>
+      row.role === "tool"
+        ? row.results.flatMap((result): [string, number][] =>
+            result.tool === "task_await" && result.output === "no progress"
+              ? [[result.id, result.task]]
+              : []
+          )
+        : []
+    )
+  );
 }
 
 /**
- * The polls that may leave: a no-progress poll whose next kept row is an identical no-progress poll
- * (the coalescing pass, modelMessageTransform.ts: "keeping only the last pair in each run").
+ * The poll runs: a poll is an assistant row of the request that holds only a no-progress
+ * `task_await` call, with its tool row right after it, and a run is polls of one task next to each
+ * other in the request, whatever the stage removed between them in the history. Each run keeps only
+ * its last poll and its result (decision PT-L7). Returns the calls of the polls that leave.
  */
-function optionalPolls(plan: Plan, kept: readonly (KeptRow | undefined)[]): string[] {
-  return plan.rows.flatMap((_, index) => {
-    const poll = noProgressPoll(plan.rows, index);
-    if (poll === undefined) return [];
-    let after = index + 2;
-    while (after < plan.rows.length && kept[after] === undefined) after++;
-    const following = noProgressPoll(plan.rows, after);
-    return following !== undefined && following.task === poll.task ? [poll.id] : [];
+function leavingPolls(rows: readonly KeptRow[], calls: ReadonlyMap<string, number>): string[] {
+  const pollAt = (index: number) => {
+    const row = rows[index];
+    if (row?.role !== "assistant" || row.blocks.length !== 1) return undefined;
+    const [block] = row.blocks;
+    return block.type === "call" && calls.has(block.id)
+      ? { id: block.id, task: calls.get(block.id) }
+      : undefined;
+  };
+  return rows.flatMap((_, index) => {
+    const poll = pollAt(index);
+    return poll !== undefined && pollAt(index + 2)?.task === poll.task ? [poll.id] : [];
   });
 }
+
+/** `rows` without the poll pairs whose call is in `leaving`. */
+const withoutPolls = (rows: readonly KeptRow[], leaving: ReadonlySet<string>): KeptRow[] =>
+  rows.filter(
+    (row) =>
+      !(
+        row.role === "assistant" && row.blocks.some((b) => b.type === "call" && leaving.has(b.id))
+      ) && !(row.role === "tool" && row.results.some((id) => leaving.has(id)))
+  );
 
 function wireThinking(block: ThinkingBlock): WireBlock {
   return block.kind === "redacted"
@@ -1009,13 +1080,15 @@ function keptRows(plan: Plan): (KeptRow | undefined)[] {
   return plan.rows.map((row, index) => keptRow(row, index, plan, answered));
 }
 
-/** The rows the stage sends, user rows merged, before manual thinking moves a block. */
-const sentRows = (plan: Plan): KeptRow[] =>
-  mergeUserRows(keptRows(plan).filter((row): row is KeptRow => row !== undefined));
+/** The rows the stage sends, user rows merged, before poll runs lose their polls and manual thinking moves a block. */
+function sentRows(plan: Plan): { rows: KeptRow[]; leaving: string[] } {
+  const kept = keptRows(plan).filter((row): row is KeptRow => row !== undefined);
+  // Polls leave in pairs and each run keeps its last, so no user rows meet where polls left.
+  return { rows: mergeUserRows(kept), leaving: leavingPolls(kept, noProgressCalls(plan)) };
+}
 
 function model(plan: Plan): Expected {
-  const kept = keptRows(plan);
-  const merged = mergeUserRows(kept.filter((row): row is KeptRow => row !== undefined));
+  const { rows: merged, leaving } = sentRows(plan);
   const thinking = plan.rows.flatMap((row) =>
     row.role === "assistant"
       ? row.blocks.flatMap((block) =>
@@ -1025,7 +1098,7 @@ function model(plan: Plan): Expected {
   );
   return {
     rows: plan.config === "anthropic manual" ? startOpenTurnWithThinking(merged) : merged,
-    optionalPolls: optionalPolls(plan, kept),
+    leaving,
     thinking,
     input: JSON.stringify(inputOf(plan)),
   };
@@ -1243,8 +1316,32 @@ async function drive(
     observe(STAGE, thrown(new TypeError(`the stage returned ${typeof output}, not messages`)));
     return;
   }
-  observe(STAGE, { returned: output.length });
+  // Array.from reads a hole as undefined: a sparse list is no observation data.
+  observe(STAGE, { returned: Array.from(output, shapeOf) });
   observe(WIRE, await wireOf(output as ModelMessage[], plan.config));
+}
+
+/**
+ * A message of the stage's output as "assistant text merges" reads it: its role and its parts'
+ * types, or "string" for string content. The SDK sends consecutive assistant messages as one
+ * (convert-to-anthropic-prompt.ts: it "combines multiple assistant messages in this block into a
+ * single message"), so only the stage's output shows where one message ends.
+ */
+interface StageMessage {
+  role: string;
+  parts: "string" | readonly string[];
+}
+function shapeOf(message: unknown): StageMessage {
+  const content = field(message, "content");
+  return {
+    role: String(field(message, "role")),
+    parts:
+      typeof content === "string"
+        ? "string"
+        : Array.isArray(content)
+          ? Array.from(content, (part) => String(field(part, "type")))
+          : [`${typeof content} content`],
+  };
 }
 
 const observed = (observations: readonly Observation[], checkpoint: string): unknown =>
@@ -1254,7 +1351,7 @@ const observed = (observations: readonly Observation[], checkpoint: string): unk
 function wireOrThrew(
   observations: readonly Observation[]
 ): { wire: unknown } | { verdict: Verdict } {
-  const staged = observed(observations, STAGE) as Outcome<number> | undefined;
+  const staged = observed(observations, STAGE) as Outcome<StageMessage[]> | undefined;
   if (staged === undefined)
     return { verdict: violation(STAGE, "the driver recorded no stage call", "no throw") };
   if ("threw" in staged)
@@ -1270,6 +1367,15 @@ function wireOrThrew(
   return { wire: wire.returned };
 }
 
+/**
+ * The model's rows minus the leaving polls the wire left out: which polls of a run leave is the
+ * poll law's to judge, so the other laws accept each of them sent or left out, whole.
+ */
+function rowsFor(plan: Plan, expected: Expected, wire: unknown): readonly KeptRow[] {
+  const sent = new Set(wireCalls(plan, wire));
+  return withoutPolls(expected.rows, new Set(expected.leaving.filter((poll) => !sent.has(poll))));
+}
+
 /** The wire's calls, in order: tool_use blocks (Anthropic) or function_call items (OpenAI). */
 function wireCalls(plan: Plan, wire: unknown): string[] {
   return isOpenAI(plan.config)
@@ -1277,25 +1383,6 @@ function wireCalls(plan: Plan, wire: unknown): string[] {
     : anthropicMessages(wire).flatMap((message) =>
         message.content.flatMap((block) => (block.type === "tool_use" ? [block.id] : []))
       );
-}
-
-/**
- * The model's rows with the poll pairs the wire left out removed: the allowed member the request
- * chose. A poll that leaves goes whole, its call row and its result row together.
- */
-function rowsFor(plan: Plan, expected: Expected, wire: unknown): readonly KeptRow[] {
-  const sent = new Set(wireCalls(plan, wire));
-  const left = new Set(expected.optionalPolls.filter((poll) => !sent.has(poll)));
-  if (left.size === 0) return expected.rows;
-  return expected.rows.filter(
-    (row) =>
-      !(
-        row.role === "assistant" &&
-        row.blocks.length === 1 &&
-        row.blocks[0].type === "call" &&
-        left.has(row.blocks[0].id)
-      ) && !(row.role === "tool" && row.results.length === 1 && left.has(row.results[0]))
-  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1535,6 +1622,93 @@ function checkOneMessage(
   );
 }
 
+/** A `task_await` call or result of the wire, by its call ID. */
+interface PollEntry {
+  kind: "call" | "result";
+  id: string;
+}
+
+/** The wire's entries of the calls in `polls`, in order: tool_use and tool_result blocks, or call and output items. */
+function wirePolls(plan: Plan, wire: unknown, polls: ReadonlySet<string>): PollEntry[] {
+  const entries: PollEntry[] = isOpenAI(plan.config)
+    ? openaiItems(wire).flatMap((item) =>
+        item.type === "call" || item.type === "output"
+          ? [{ kind: item.type === "call" ? "call" : "result", id: item.id }]
+          : []
+      )
+    : anthropicMessages(wire).flatMap((message) =>
+        message.content.flatMap((block) =>
+          block.type === "tool_use" || block.type === "tool_result"
+            ? [{ kind: block.type === "tool_use" ? "call" : "result", id: block.id }]
+            : []
+        )
+      );
+  return entries.filter((entry) => polls.has(entry.id));
+}
+
+/** "a poll run keeps its last poll": the wire's `task_await` calls and results are the model's. */
+function checkPolls(plan: Plan, observations: readonly Observation[], expected: Expected): Verdict {
+  const result = wireOrThrew(observations);
+  if ("verdict" in result) return result.verdict;
+  const polls = new Set(
+    plan.rows.flatMap((row) =>
+      row.role === "assistant"
+        ? row.blocks.flatMap((block) =>
+            block.type === "call" && block.tool === "task_await" ? [block.id] : []
+          )
+        : []
+    )
+  );
+  const owed = withoutPolls(expected.rows, new Set(expected.leaving)).flatMap((row): PollEntry[] =>
+    row.role === "assistant"
+      ? row.blocks.flatMap((block): PollEntry[] =>
+          block.type === "call" && polls.has(block.id) ? [{ kind: "call", id: block.id }] : []
+        )
+      : row.role === "tool"
+        ? row.results.flatMap((id): PollEntry[] => (polls.has(id) ? [{ kind: "result", id }] : []))
+        : []
+  );
+  return (
+    differs(
+      WIRE,
+      "a poll run keeps its last poll",
+      wirePolls(plan, result.wire, polls),
+      owed,
+      "the task_await calls and results on the wire differ"
+    ) ?? pass
+  );
+}
+
+/**
+ * "assistant text merges": with Anthropic, no text-only assistant message (string content, or
+ * only text parts) comes right after an assistant message without a tool call, in the stage's
+ * output.
+ */
+function checkAssistantText(plan: Plan, observations: readonly Observation[]): Verdict {
+  const result = wireOrThrew(observations);
+  if ("verdict" in result) return result.verdict;
+  if (isOpenAI(plan.config)) return pass;
+  const staged = observed(observations, STAGE) as { returned: StageMessage[] };
+  const textOnly = (message: StageMessage) =>
+    message.parts === "string" || message.parts.every((part) => part === "text");
+  const index = staged.returned.findIndex((message, at) => {
+    const before = staged.returned[at - 1];
+    return (
+      message.role === "assistant" &&
+      before?.role === "assistant" &&
+      !before.parts.includes("tool-call") &&
+      textOnly(message)
+    );
+  });
+  return index < 0
+    ? pass
+    : violation(
+        STAGE,
+        `message ${index}: a text-only assistant message after an assistant message without a tool call`,
+        "assistant text merges"
+      );
+}
+
 /** "input stays as given": the stage's input after the call is the input the driver built. */
 function checkInput(observations: readonly Observation[], expected: Expected): Verdict {
   return (
@@ -1561,6 +1735,10 @@ const ALL_STATES = [
   "a redacted thinking block",
   "an interrupted step before [CONTINUE]",
   "a run of no-progress task_await polls",
+  "a poll run across a removed row or part",
+  "a pair shaped like a poll before a poll",
+  "an assistant row right after one without a call",
+  "a request that opens with an assistant row",
   "three user messages next to a file",
   "a lost tool message",
   "a lost result",
@@ -1600,8 +1778,8 @@ function reached(plan: Plan, expected: Expected): State[] {
       if (block.kind === "redacted") states.add("a redacted thinking block");
     }
   });
-  if (expected.optionalPolls.length > 0) states.add("a run of no-progress task_await polls");
-  const sent = sentRows(plan);
+  for (const state of pollStates(plan, expected)) states.add(state);
+  const sent = sentRows(plan).rows;
   const first = sent[openTurnStart(sent)];
   if (
     THINKING_ON.has(plan.config) &&
@@ -1611,6 +1789,65 @@ function reached(plan: Plan, expected: Expected): State[] {
   ) {
     states.add("an open turn that starts with text");
   }
+  if (!isOpenAI(plan.config)) {
+    if (sent[0]?.role === "assistant") states.add("a request that opens with an assistant row");
+    const afterStep = sent.some((row, index) => {
+      const before = sent[index - 1];
+      return (
+        row.role === "assistant" &&
+        before?.role === "assistant" &&
+        !before.blocks.some((block) => block.type === "call")
+      );
+    });
+    if (afterStep) states.add("an assistant row right after one without a call");
+  }
+  return [...states];
+}
+
+/**
+ * The poll states: a run that loses a poll, one whose polls meet only once the stage removed a
+ * row or a part, and a pair shaped like a poll that is none (it reports progress, holds more than
+ * its call, or calls another tool) right before a poll of its task.
+ */
+function pollStates(plan: Plan, expected: Expected): State[] {
+  const polled = new Map(
+    plan.rows.flatMap((row) =>
+      row.role === "tool"
+        ? row.results.flatMap((result) =>
+            result.output === "text" ? [] : [[result.id, result] as const]
+          )
+        : []
+    )
+  );
+  const pollCall = (row: Row | undefined) =>
+    row?.role === "assistant"
+      ? row.blocks.find(
+          (block): block is CallBlock => block.type === "call" && polled.has(block.id)
+        )
+      : undefined;
+  const leaving = new Set(expected.leaving);
+  const states = new Set<State>();
+  if (leaving.size > 0) states.add("a run of no-progress task_await polls");
+  plan.rows.forEach((row, index) => {
+    const call = pollCall(row);
+    if (row.role !== "assistant" || call === undefined) return;
+    const result = polled.get(call.id);
+    const next = pollCall(plan.rows[index + 2]);
+    if (leaving.has(call.id) && (row.blocks.length > 1 || next === undefined)) {
+      states.add("a poll run across a removed row or part");
+    }
+    const lone =
+      row.blocks.length === 1 && result?.tool === "task_await" && result.output === "no progress";
+    const twin = next === undefined ? undefined : polled.get(next.id);
+    if (
+      !lone &&
+      !leaving.has(call.id) &&
+      twin?.tool === result?.tool &&
+      twin?.task === result?.task
+    ) {
+      states.add("a pair shaped like a poll before a poll");
+    }
+  });
   return [...states];
 }
 
@@ -1626,6 +1863,17 @@ const step = (shape: Partial<ResponseGen>): ResponseGen => ({
   calls: [],
   results: "answered",
   media: false,
+  ...shape,
+});
+/** A run of three identical no-progress `task_await` polls, unless `shape` says otherwise. */
+const polls = (shape: Partial<PollsGen>): PollsGen => ({
+  kind: "polls",
+  tool: "task_await",
+  task: 0,
+  count: 3,
+  progressAt: null,
+  forms: [0, 1, 2],
+  first: "alone",
   ...shape,
 });
 /** One turn of `rows` after the generated history's first prompt, then a new prompt. */
@@ -1746,11 +1994,123 @@ const CONSTRUCTED: readonly Construction[] = [
   {
     name: "a run of three no-progress task_await polls",
     enters: ["a step with calls", "a run of no-progress task_await polls"],
+    build: (generated) => oneTurn(generated, [step({ text: 0, calls: [null] }), polls({})]),
+  },
+  {
+    name: "a run of three no-progress task_await polls, forms 3, 4 and 0",
+    enters: ["a run of no-progress task_await polls"],
+    build: (generated) => oneTurn(generated, [polls({ forms: [3, 4, 0] })]),
+  },
+  ...PROGRESS_OUTPUTS.map(
+    (_, form): Construction => ({
+      name: `a poll that reports progress (form ${form}) before the same poll`,
+      enters: ["a pair shaped like a poll before a poll"],
+      build: (generated) =>
+        oneTurn(generated, [polls({ count: 2, progressAt: 0, forms: [form, 0, 0] })]),
+    })
+  ),
+  ...(["after a text", "with a second call"] as const).map(
+    (first): Construction => ({
+      name: `a poll ${first === "after a text" ? "after a text" : "that makes a second call"}, before the same poll`,
+      enters: ["a step with calls", "a pair shaped like a poll before a poll"],
+      build: (generated) => oneTurn(generated, [polls({ count: 2, first })]),
+    })
+  ),
+  {
+    name: "a bash run shaped like a poll run",
+    enters: ["a pair shaped like a poll before a poll"],
+    build: (generated) => oneTurn(generated, [polls({ tool: "bash" })]),
+  },
+  ...CONFIGS.map(
+    (config): Construction => ({
+      // The stage drops the thinking unless OpenAI replays it; then the message holds the call alone.
+      name: `unsigned thinking before a poll's call, before the same poll (${config})`,
+      enters: isOpenAI(config)
+        ? ["a pair shaped like a poll before a poll"]
+        : ["a run of no-progress task_await polls", "a poll run across a removed row or part"],
+      build: (generated) =>
+        oneTurn(generated, [polls({ count: 2, first: "after unsigned thinking" })], { config }),
+    })
+  ),
+  ...(["openai", "anthropic off"] as const).map(
+    (config): Construction => ({
+      // A reasoning-only step leaves the request (decision P-DQ4 A), so the two polls meet there.
+      name: `a reasoning-only step between two polls of one task (${config})`,
+      enters: ["a run of no-progress task_await polls", "a poll run across a removed row or part"],
+      build: (generated) =>
+        oneTurn(generated, [polls({ count: 1 }), step({ lead: [SIGNED] }), polls({ count: 1 })], {
+          config,
+        }),
+    })
+  ),
+  {
+    name: "an empty user row between two polls of one task",
+    enters: ["a run of no-progress task_await polls", "a poll run across a removed row or part"],
     build: (generated) =>
       oneTurn(generated, [
-        step({ text: 0, calls: [null] }),
-        { kind: "polls", task: 0, count: 3, progressAt: null, forms: [0, 1, 2], opener: false },
+        polls({ count: 1 }),
+        { kind: "empty row", form: EMPTY_USER_ROW },
+        polls({ count: 1 }),
       ]),
+  },
+  {
+    name: "a summary row before the first prompt (anthropic adaptive)",
+    enters: ["a request that opens with an assistant row"],
+    build: (generated) =>
+      oneTurn(generated, [step({ text: 0 })], {
+        config: "anthropic adaptive",
+        opening: "a summary row",
+      }),
+  },
+  ...(
+    [
+      ["anthropic off", false],
+      ["anthropic strip", true],
+      ["anthropic manual", false],
+      ["anthropic adaptive", true],
+    ] as const
+  ).map(
+    ([config, asString]): Construction => ({
+      name: `a synthetic row${asString ? " of string content" : ""} after a step without calls (${config})`,
+      enters: ["an assistant row right after one without a call"],
+      build: (generated) =>
+        oneTurn(generated, [step({ text: 0 }), { kind: "synthetic", text: 0, asString }], {
+          config,
+        }),
+    })
+  ),
+  {
+    name: "two synthetic rows of string content (anthropic off)",
+    enters: ["an assistant row right after one without a call"],
+    build: (generated) =>
+      oneTurn(
+        generated,
+        [
+          { kind: "synthetic", text: 0, asString: true },
+          { kind: "synthetic", text: 1, asString: true },
+        ],
+        { config: "anthropic off" }
+      ),
+  },
+  {
+    name: "a synthetic row after a reasoning-only step (anthropic adaptive)",
+    enters: ["an assistant row right after one without a call"],
+    build: (generated) =>
+      oneTurn(
+        generated,
+        [step({ lead: [SIGNED] }), { kind: "synthetic", text: 1, asString: false }],
+        {
+          config: "anthropic adaptive",
+        }
+      ),
+  },
+  {
+    name: "a tool step right after a step without calls (anthropic off)",
+    enters: ["a step with calls", "an assistant row right after one without a call"],
+    build: (generated) =>
+      oneTurn(generated, [step({ text: 0 }), step({ text: 1, calls: [null] })], {
+        config: "anthropic off",
+      }),
   },
   {
     name: "three user messages next to a file",
@@ -2009,6 +2369,8 @@ const lastUserText = (messages: RawMessage[]): RawBlock | undefined =>
 // The laws.
 // ---------------------------------------------------------------------------------------------
 
+const POLL_LIMIT =
+  'Every poll of a run but its last leaves the request with its result: this law accepts each of them sent or left out, whole, and "a poll run keeps its last poll" judges which.';
 const CORRUPT_STATES: readonly State[] = [
   "a lost tool message",
   "a lost result",
@@ -2017,8 +2379,6 @@ const CORRUPT_STATES: readonly State[] = [
   "a repeated result",
   "an empty row",
 ];
-const POLL_LIMIT =
-  'No-progress task_await polls of one run may leave the request, each as a whole pair, except the run\'s last (modelMessageTransform.ts, coalesceConsecutiveNoProgressTaskAwaitPairs: "keeping only the last pair in each run").';
 
 oracleProperty({
   id: "provider-request-no-throw",
@@ -2031,7 +2391,7 @@ oracleProperty({
     statement:
       "For every history of model messages, well-formed or corrupt (a lost tool message, a lost, orphan, misplaced or repeated result, an empty row), and every config (Anthropic with thinking off, off with every reasoning part stripped, manual and adaptive thinking; OpenAI, with server-side storage or without it (ZDR)), the stage returns, and the AI SDK builds the request from its output without throwing.",
     authority:
-      'AGENTS.md: invalid persisted state is sanitized at request time and never reaches a provider request. modelMessageTransform.ts, stripOrphanedToolCalls: orphaned parts are dropped "to keep the request valid and self-healing". The AI SDK refuses a call without its result before sending (ai convert-to-language-model-prompt.ts, MissingToolResultsError; observed).',
+      'AGENTS.md: invalid persisted state is sanitized at request time and never reaches a provider request. modelMessageTransform.ts, keepSendableParts: calls and results not answered in place are dropped "to keep the request valid and self-healing". The AI SDK refuses a call without its result before sending (ai convert-to-language-model-prompt.ts, MissingToolResultsError; observed).',
     limits:
       "A call ID is used once. Provider-executed tool calls and results inside an assistant message are not generated.",
   },
@@ -2263,6 +2623,73 @@ oracleProperty({
       law: "one response, one message",
       history: { constructed: "parallel calls with a thinking block before each" },
       corrupt: (trace) => withWire(trace, splitAfterFirstCall),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "provider-request-poll-run-keeps-its-last-poll",
+  owns: [
+    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
+    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
+    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
+  ],
+  law: {
+    statement:
+      "For every history and config, each run of identical no-progress task_await polls keeps exactly its last poll and that poll's result in the request. A poll is an assistant message that holds only a task_await call, answered by a result in which every task still waits (queued, starting, running or awaiting its report) with no output; a run is polls of one input next to each other in the request, including polls that meet only once the stage removed what lay between them. Every other task_await call and result stays.",
+    authority: `${DECISION_2} (PT-L7). modelMessageTransform.ts, coalesceConsecutiveNoProgressTaskAwaitPairs: "A poll pair leaves when the next pair is the same no-progress poll (same input), so each run keeps only its last pair", because such polls "add near-duplicate tool messages to provider context". toolDefinitions.ts, TaskAwaitToolActiveResultSchema: the statuses of a task that has not reported, and its optional output.`,
+    limits:
+      "A call ID is used once. The active status `backgrounded` (TaskAwaitToolActiveResultSchema) is not generated.",
+  },
+  histories: histories([
+    "a run of no-progress task_await polls",
+    "a poll run across a removed row or part",
+    "a pair shaped like a poll before a poll",
+  ]),
+  resolve,
+  model,
+  reached: (plan, _trace, expected) => reached(plan, expected),
+  driver: (plan, observe) => drive(plan, observe),
+  check: checkPolls,
+  calibrations: [
+    {
+      name: "the request keeps every poll of the run",
+      law: "a poll run keeps its last poll",
+      history: { constructed: "a run of three no-progress task_await polls" },
+      driver: (plan, observe) => drive(plan, observe, sanitizeAssistantModelMessages),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "provider-request-assistant-text-merges",
+  owns: [
+    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
+    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
+    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
+  ],
+  law: {
+    statement:
+      "For every history and an Anthropic config, the stage's output has no text-only assistant message (string content, or text parts only) right after an assistant message without a tool call.",
+    authority: `${DECISION_2} (PT-L8, from P-DQ6 B: the consecutive-role merges stay). ${MESSAGES_DOC}: "Consecutive user or assistant turns in your request will be combined into a single turn".`,
+    limits:
+      "Judged on the stage's output, not the request: the SDK sends consecutive assistant messages as one, so the request shows no boundary between them. OpenAI is not judged.",
+  },
+  histories: histories([
+    "an assistant row right after one without a call",
+    "a request that opens with an assistant row",
+  ]),
+  resolve,
+  model,
+  reached: (plan, _trace, expected) => reached(plan, expected),
+  driver: (plan, observe) => drive(plan, observe),
+  check: (plan, observations) => checkAssistantText(plan, observations),
+  calibrations: [
+    {
+      name: "the stage leaves a synthetic row apart from the step before it",
+      law: "assistant text merges",
+      history: { constructed: "a synthetic row after a step without calls (anthropic off)" },
+      driver: (plan, observe) => drive(plan, observe, sanitizeAssistantModelMessages),
     },
   ],
 });
