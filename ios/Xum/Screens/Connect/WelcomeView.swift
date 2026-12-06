@@ -100,6 +100,10 @@ private struct WelcomeContent: View {
                     }
                     .secondaryActionStyle()
                 }
+                Button { model.enterDemo() } label: {
+                    Text("Try the demo").frame(maxWidth: .infinity)
+                }
+                .secondaryActionStyle()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

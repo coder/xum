@@ -29,7 +29,8 @@ struct WorkspaceActions {
     private static func unwrappedCall(_ client: APIClient, _ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await resultSession.data(for: client.request(procedure, body: body))
+            let send = client.transport?.send ?? { try await resultSession.data(for: $0) }
+            (data, response) = try await send(client.request(procedure, body: body))
         } catch {
             throw APIError.transport(error.localizedDescription)
         }

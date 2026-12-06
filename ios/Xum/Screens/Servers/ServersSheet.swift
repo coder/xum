@@ -26,10 +26,10 @@ struct ServersList: View {
                 ForEach(model.servers.servers) { server in
                     row(server)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            ServerActions.buttons(server, rename: { renaming = server }, forget: { forgetting = server })
+                            ServerActions.buttons(server, rename: { renaming = server }, forget: { forget(server) })
                         }
                         .contextMenu {
-                            ServerActions.buttons(server, rename: { renaming = server }, forget: { forgetting = server })
+                            ServerActions.buttons(server, rename: { renaming = server }, forget: { forget(server) })
                         }
                 }
             } footer: {
@@ -86,11 +86,12 @@ struct ServersList: View {
                         .accessibilityLabel("Current server")
                     VStack(alignment: .leading, spacing: 3) {
                         Text(server.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                        Text(ServerAddress.label(model.servers.url(for: server)))
+                        Text(server.isDemo ? DemoServer.summary : ServerAddress.label(model.servers.url(for: server)))
                             .font(.geistMono(12)).foregroundStyle(XumColor.contentSecondary)
                             .lineLimit(1).truncationMode(.middle)
                         HStack(spacing: 6) {
                             StatusMark(status: status, size: 7)
+                            if server.isDemo { DemoChip() }
                             Text(model.statusLine(for: server.id))
                         }
                         .textStyle(.caption)
@@ -109,6 +110,10 @@ struct ServersList: View {
             .buttonStyle(.borderless)
             .accessibilityLabel("Details for \(server.name)")
         }
+    }
+
+    private func forget(_ server: ServerRecord) {
+        if server.isDemo { model.exitDemo() } else { forgetting = server }
     }
 
     private func checkedText(now: Date) -> String {

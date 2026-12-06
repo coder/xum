@@ -16,11 +16,32 @@ struct ServerDetailView: View {
 
     var body: some View {
         if let server = model.servers.server(serverID) {
-            content(server)
+            if server.isDemo { demoContent(server) } else { content(server) }
         } else {
             // Forgotten while on screen.
             Color.clear.onAppear { dismiss() }
         }
+    }
+
+    /// The demo has no address, sign-in or sessions to manage: what it is, and the way out.
+    private func demoContent(_ server: ServerRecord) -> some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    DemoChip()
+                    Text("Sample projects, chats and settings that come with the app. Nothing is sent over the network, and what you change here lasts until you exit.")
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentSecondary)
+                }
+                .padding(.vertical, 4)
+            }
+            Section {
+                Button("Exit demo") { model.exitDemo() }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(server.name)
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func content(_ server: ServerRecord) -> some View {
@@ -208,7 +229,7 @@ struct ServerDetailView: View {
             model.servers.addReported(reported, to: serverID)
         }
         if server.credentialKind == .token {
-            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: APIClient.liveTransport) == true
+            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: APIClient.probeTransport) == true
         }
         // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
         if server.credentialKind == .githubSession, let sessions = try? await client.call("serverAuth/listSessions").array {

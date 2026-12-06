@@ -30,6 +30,25 @@ describe("classify429Capacity", () => {
     expect(classify429Capacity({ message: "Billing hard limit reached" })).toBe("quota");
   });
 
+  // A spend cap "keeps failing until access resumes", whatever the message says.
+  test("classifies documented spend-cap and usage-limit codes as quota", () => {
+    for (const data of [
+      {
+        error: {
+          type: "rate_limit_error",
+          details: { error_code: "enforced_spend_limit_reached" },
+        },
+      },
+      { error: { code: "credit_balance_exhausted" } },
+      { error: { code: "organization_spend_limit_exceeded" } },
+      { error: { code: "project_spend_limit_exceeded" } },
+      { error: { code: "api_key_spend_limit_exceeded" } },
+      { error: { code: "organization_usage_limit_exceeded" } },
+    ]) {
+      expect(classify429Capacity({ message: "Limit reached", data })).toBe("quota");
+    }
+  });
+
   test("classifies throttling mentioning quota limits as rate_limit", () => {
     expect(classify429Capacity({ message: "Per-minute quota limit reached. Retry in 10s." })).toBe(
       "rate_limit"

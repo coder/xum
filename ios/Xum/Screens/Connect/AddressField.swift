@@ -25,7 +25,7 @@ final class AddressChecker {
     private var task: Task<Void, Never>?
     private let transport: HTTPTransport
 
-    init(text: String = "", transport: HTTPTransport = APIClient.liveTransport) {
+    init(text: String = "", transport: HTTPTransport = APIClient.probeTransport) {
         self.transport = transport
         self.text = text
         changed()
