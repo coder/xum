@@ -371,7 +371,8 @@ function hasProviderErrorType(data: unknown): boolean {
   return typeof error?.type === "string" || typeof error?.status === "string";
 }
 
-export function categorizeProviderFailure(failure: ProviderFailure): StreamErrorType {
+/** The class a failure's status alone decides, or null when the status leaves it open. */
+function categorizeByStatus(failure: ProviderFailure): StreamErrorType | null {
   const { statusCode } = failure;
   if (statusCode === 401) return "authentication";
   // Daybreak access-program rejections are deterministic: a retry resends
@@ -389,12 +390,18 @@ export function categorizeProviderFailure(failure: ProviderFailure): StreamError
       responseBody: failure.responseBody,
     });
   }
-  if (statusCode !== undefined && statusCode >= 500) {
-    // Anthropic: a 5xx is retried unless the response says x-should-retry: false.
-    return failure.responseHeaders?.["x-should-retry"] === "false"
-      ? "request_rejected"
-      : "server_error";
-  }
+  return (statusCode ?? 0) >= 500 ? categorizeServerFailure(failure) : null;
+}
+
+/** Anthropic: a 5xx is retried unless the response says x-should-retry: false. */
+function categorizeServerFailure(failure: ProviderFailure): StreamErrorType {
+  return failure.responseHeaders?.["x-should-retry"] === "false"
+    ? "request_rejected"
+    : "server_error";
+}
+
+/** The class of a failure the provider rejected (a 4xx, or no status at all). */
+function categorizeRejection(failure: ProviderFailure): StreamErrorType {
   if (isRequestTooLargeFailure(failure)) return "request_too_large";
   // Check for model_not_found errors (OpenAI and Anthropic)
   if (isModelNotFoundFailure(failure)) return "model_not_found";
@@ -404,6 +411,10 @@ export function categorizeProviderFailure(failure: ProviderFailure): StreamError
   // retries (Decision by Thomas Kosiewski, 2026-12-06).
   const rejected = hasProviderErrorType(failure.data) ? "request_rejected" : "api";
   return coerceStreamErrorTypeForMessage(rejected, failure.message);
+}
+
+export function categorizeProviderFailure(failure: ProviderFailure): StreamErrorType {
+  return categorizeByStatus(failure) ?? categorizeRejection(failure);
 }
 
 /** A failure's stream error type and, for a rate limit, the provider's Retry-After in ms. */
@@ -436,6 +447,13 @@ export function classifyDocumentedFailure(error: unknown): FailureRetryClass | n
   const retryAfterMs =
     errorType === "rate_limit" ? getProviderRetryAfterMs(failure.responseHeaders) : null;
   return { errorType, retryAfterMs };
+}
+
+/** The retry class of any failure: its documented signals first, else its words. */
+function failureRetryClass(error: unknown): FailureRetryClass {
+  return (
+    classifyDocumentedFailure(error) ?? { errorType: categorizeError(error), retryAfterMs: null }
+  );
 }
 
 function categorizeRetryError(error: RetryError): StreamErrorType {
@@ -720,8 +738,8 @@ export function buildStreamErrorPayload(
     return { messageId, ...contextBudget, acpPromptId };
   }
 
-  const documented = classifyDocumentedFailure(actualError);
-  let errorType = documented?.errorType ?? categorizeError(actualError);
+  const retryClass = failureRetryClass(actualError);
+  let errorType = retryClass.errorType;
 
   // A matching rejection that reaches failure handling is final: the one-shot
   // repair (retryStreamWithoutReasoningReplay) already ran, or was
@@ -745,7 +763,7 @@ export function buildStreamErrorPayload(
     routeProvider: streamInfo.initialMetadata?.routeProvider ?? "",
   });
 
-  const retryAfterMs = errorType === "rate_limit" ? (documented?.retryAfterMs ?? null) : null;
+  const retryAfterMs = errorType === "rate_limit" ? retryClass.retryAfterMs : null;
 
   return {
     messageId,
