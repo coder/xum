@@ -15,7 +15,6 @@ import {
 import {
   SESSION_HISTORY_MAX_SCAN_BYTES,
   SESSION_HISTORY_MAX_LINE_BYTES,
-  SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE,
 } from "@/common/constants/contextBudget";
 import {
   hasRawResetMarker,
@@ -222,15 +221,28 @@ function replacementIdKey(
     : `${id.length}:${id.sha256}`;
 }
 
-function splitHistoryLines(raw: Buffer): Buffer[] {
-  const lines: Buffer[] = [];
-  for (let start = 0; start < raw.length; ) {
-    const newline = raw.indexOf(10, start);
-    const end = newline < 0 ? raw.length : newline + 1;
-    lines.push(raw.subarray(start, end));
-    start = end;
+/**
+ * The historySequence a JSON line holds, of any JSON value, trimmed as the row rule trims
+ * (parseHistoryRow), so a copy wrapped in a BOM or NBSP holds its sequence too. Malformed lines
+ * (reset fragments among them) hold none, and rotation moves them byte for byte.
+ */
+function lineHistorySequence(line: Buffer): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line.toString("utf8").trim());
+  } catch {
+    return undefined;
   }
-  return lines;
+  const metadata = isPlainObject(parsed) ? parsed.metadata : undefined;
+  return isPlainObject(metadata) ? metadata.historySequence : undefined;
+}
+
+/** The lines of `raw`, each with its newline; a torn last line has none. */
+function splitHistoryLines(raw: Buffer): Buffer[] {
+  // latin1 decodes one character per byte, so each match's offsets are byte offsets.
+  return Array.from(raw.toString("latin1").matchAll(/[^\n]*\n|[^\n]+$/gu), (match) =>
+    raw.subarray(match.index, match.index + match[0].length)
+  );
 }
 
 function hasDurableCompactionBoundary(metadata: MuxMetadata | undefined): boolean {
@@ -689,13 +701,6 @@ async function* historyLinesBackward(
   // The file's first line, which no chunk ended.
   yield [{ offset: 0, bytes: carryover }];
 }
-
-/** String-search needles for context boundary lines. */
-const BOUNDARY_NEEDLES = [
-  // Shared with the provider scanner so rotation and provider reads recognize the same rows.
-  SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE,
-  `"contextBoundaryKind":"${CONTEXT_BOUNDARY_KINDS.RESET}"`,
-] as const;
 
 /**
  * The parts of history storage that keep a protocol of their own; each replaces whole. Defaults:
@@ -1829,42 +1834,39 @@ export class HistoryService {
   // chat-archive.jsonl.
 
   /**
-   * Scan a history file in reverse to find the byte offset of a durable compaction boundary.
-   * Returns `null` when no (matching) boundary exists.
-   *
-   * @param skip How many boundaries to skip before returning. 0 = last boundary,
-   *             1 = second-to-last (penultimate), etc.
+   * The byte offsets of a history file's durable context boundaries, newest first; none for a
+   * missing file. Every line goes through the provider read's row rule (no literal-needle
+   * prefilter: JSON spells a key many ways, and the provider read takes each spelling for the
+   * boundary), so rotation seals only behind a boundary every read sees, and behind every one.
    *
    * Byte offsets are computed from raw \n positions in the buffer (not from decoded string
    * lengths) so that chunk boundaries splitting multi-byte UTF-8 sequences don't corrupt
    * the returned offset.
    */
-  private async findLastBoundaryByteOffset(filePath: string, skip = 0): Promise<number | null> {
+  private async *boundaryByteOffsetsBackward(filePath: string): AsyncGenerator<number> {
     let fileSize: number;
     try {
-      const stat = await this.files.promises.stat(filePath);
-      fileSize = stat.size;
+      fileSize = (await this.files.promises.stat(filePath)).size;
     } catch {
-      return null;
+      return;
     }
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let skipped = 0;
       for await (const lines of historyLinesBackward(fh, fileSize)) {
         for (const line of lines) {
-          const text = line.bytes.toString("utf-8");
-          if (!BOUNDARY_NEEDLES.some((needle) => text.includes(needle))) continue;
-          // The provider read's row rule: rotation seals only behind a boundary it can see.
-          const msg = parseHistoryRow(text);
-          if (!msg || !isDurableContextBoundaryMarker(msg)) continue;
-          if (skipped >= skip) return line.offset;
-          skipped++;
+          const msg = parseHistoryRow(line.bytes.toString("utf-8"));
+          if (msg && isDurableContextBoundaryMarker(msg)) yield line.offset;
         }
       }
-      return null;
     } finally {
       await fh.close();
     }
+  }
+
+  /** The byte offset of a history file's latest durable context boundary, or null for none. */
+  private async findLastBoundaryByteOffset(filePath: string): Promise<number | null> {
+    for await (const offset of this.boundaryByteOffsetsBackward(filePath)) return offset;
+    return null;
   }
 
   /**
@@ -1895,7 +1897,7 @@ export class HistoryService {
    * Read the last N messages from a history file by scanning it in reverse.
    * Much cheaper than a full read when only the tail is needed.
    *
-   * Reads the lines of historyLinesBackward, as findLastBoundaryByteOffset does, so chunk
+   * Reads the lines of historyLinesBackward, as boundaryByteOffsetsBackward does, so chunk
    * boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
    */
   private async readLastMessagesFromFile(filePath: string, n: number): Promise<MuxMessage[]> {
@@ -2480,12 +2482,7 @@ export class HistoryService {
         this.getChatHistoryPath(workspaceId),
         this.getChatArchivePath(workspaceId),
       ]) {
-        for (let skip = 0; ; skip++) {
-          const boundaryOffset = await this.findLastBoundaryByteOffset(filePath, skip);
-          if (boundaryOffset === null) {
-            break;
-          }
-
+        for await (const boundaryOffset of this.boundaryByteOffsetsBackward(filePath)) {
           const tailMessages = await this.readHistoryFromOffset(filePath, boundaryOffset);
           const windowMessages = tailMessages.filter((message) => {
             const sequence = message.metadata?.historySequence;
@@ -2900,23 +2897,16 @@ export class HistoryService {
     try {
       const provenance = this.getAppendProvenance(workspaceId);
       if (!provenance.inTransaction()) {
+        // The appends' lock prologue (removal gate, private directory, receipts transaction).
         // Pass the lock's ownership check through, like the eager path after a boundary
         // write: a reclaimed stale lock must stop rotation before its destructive steps.
-        await this.withHistoryWriteFileLock(workspaceId, async (assertLockOwned) => {
-          if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files))
-            return;
-          await this.files.ensurePrivateDir(this.getSessionDir(workspaceId));
-          await provenance.runMutation(
-            () => this.ensureSealedHistoryRotatedUnlocked(workspaceId, assertLockOwned),
-            assertLockOwned
-          );
-        });
+        await this.withCrossProcessWriteLock(workspaceId, (assertLockOwned) =>
+          this.ensureSealedHistoryRotatedUnlocked(workspaceId, assertLockOwned)
+        );
         return;
       }
-      const offset = await this.findLastBoundaryByteOffset(this.getChatHistoryPath(workspaceId));
-      if (offset !== null && offset !== 0) {
-        await this.rotateSealedHistoryUnlocked(workspaceId, assertStillOwned);
-      }
+      // Rotation finds the latest boundary itself and returns when nothing precedes it.
+      await this.rotateSealedHistoryUnlocked(workspaceId, assertStillOwned);
       this.sealedRotationChecked.add(workspaceId);
     } catch (error) {
       this.sealedRotationChecked.delete(workspaceId);
@@ -2956,12 +2946,7 @@ export class HistoryService {
     // recovery cannot match to the marker, so recovery deletes it with the rotated rows.
     // Rolling back first restores the tombstoned archive, and rotation appends to it. Two
     // stats when there is nothing to do.
-    // The artifact probe is part of recovery: a failed stat must not pass as a rotation error.
-    try {
-      await this.truncateRecovery.recoverBeforeWrite(workspaceId, assertStillOwned);
-    } catch (error) {
-      throw new TruncateRecoveryError(getErrorMessage(error), { cause: error });
-    }
+    await this.recoverTruncateBeforeWrite(workspaceId, assertStillOwned);
 
     const boundaryOffset = await this.findLastBoundaryByteOffset(chatPath);
     if (boundaryOffset === null || boundaryOffset === 0) {
@@ -2980,22 +2965,15 @@ export class HistoryService {
     // Parsed equality loses duplicate-key reset markers. Compare exact bytes,
     // including whitespace and invalid UTF-8, before discarding a replayed row.
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
-    const prefixRows = splitHistoryLines(sealedPrefix).map((line) => {
-      try {
-        // Trimmed as the row rule trims (parseHistoryRow), so a copy wrapped in a BOM or NBSP is
-        // a candidate too.
-        const message = JSON.parse(line.toString("utf8").trim()) as MuxMessage;
-        const sequence = message.metadata?.historySequence;
-        if (isNonNegativeInteger(sequence) && sequence <= archivedMaxSequence) {
-          const key = fingerprint(line);
-          candidates.add(key);
-          return { line, fingerprint: key };
-        }
-      } catch {
-        // Malformed reset fragments must survive rotation byte-for-byte.
+    const prefixRows = splitHistoryLines(sealedPrefix).map(
+      (line): { line: Buffer; fingerprint?: string } => {
+        const sequence = lineHistorySequence(line);
+        if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
+        const key = fingerprint(line);
+        candidates.add(key);
+        return { line, fingerprint: key };
       }
-      return { line, fingerprint: undefined };
-    });
+    );
     const verifiedCopies = new Set<string>();
     if (candidates.size > 0) {
       await this.iterateForward(archivePath, (_messages, rawBytes) => {
@@ -3035,16 +3013,14 @@ export class HistoryService {
       }
     }
 
-    if (assertStillOwned)
-      await publishCompactionFile(
-        chatPath,
-        activeTail,
-        () => true,
-        this.files,
-        undefined,
-        assertStillOwned
-      );
-    else await this.files.writeFileAtomic(chatPath, activeTail);
+    await publishCompactionFile(
+      chatPath,
+      activeTail,
+      () => true,
+      this.files,
+      undefined,
+      assertStillOwned
+    );
 
     log.debug("Rotated sealed chat history into archive", {
       workspaceId,
@@ -3592,9 +3568,7 @@ export class HistoryService {
     next: number
   ): Promise<Result<void>> {
     try {
-      const workspaceDir = this.getSessionDir(workspaceId);
-      await this.files.ensurePrivateDir(workspaceDir);
-
+      // withCrossProcessWriteLock, which every caller holds, made the session directory.
       // A message without a sequence takes the next one; one that brings its own keeps it. The
       // next comes from the persisted max, so a stale recovered row cannot regress the counter and
       // make the next live append look like a user edit/truncation in the renderer.
@@ -3612,7 +3586,7 @@ export class HistoryService {
         );
       }
       message.metadata = { ...message.metadata, historySequence: sequence };
-      this.sequenceCounters.set(workspaceId, sequence + 1);
+      this.advanceSequenceCounter(workspaceId, sequence + 1);
 
       // Store the message with workspace context
       const historyEntry = {
@@ -3813,10 +3787,25 @@ export class HistoryService {
       // mismatched archive/chat state.
       // Receipt finalization must also leave a successor's provenance untouched after reclamation.
       return this.getAppendProvenance(workspaceId).runMutation(async () => {
-        await this.truncateRecovery.recoverBeforeWrite(workspaceId, assertStillOwned);
+        await this.recoverTruncateBeforeWrite(workspaceId, assertStillOwned);
         return operation(assertStillOwned);
       }, assertStillOwned);
     });
+  }
+
+  /**
+   * Truncate recovery for a writer under the history write lock. The artifact probe is part of
+   * recovery: a failed stat must not pass as a rotation error (TruncateRecoveryError).
+   */
+  private async recoverTruncateBeforeWrite(
+    workspaceId: string,
+    assertStillOwned: (() => Promise<void>) | undefined
+  ): Promise<void> {
+    try {
+      await this.truncateRecovery.recoverBeforeWrite(workspaceId, assertStillOwned);
+    } catch (error) {
+      throw new TruncateRecoveryError(getErrorMessage(error), { cause: error });
+    }
   }
 
   /** Bare cross-process history file lock; see withCrossProcessWriteLock. */
@@ -3852,10 +3841,20 @@ export class HistoryService {
    * live message look like an edit/truncation to the renderer, so scan for max.
    */
   private async refreshSequenceCounterUnderWriteLock(workspaceId: string): Promise<number> {
-    const persistedNext = (await this.getMaxHistorySequence(workspaceId)) + 1;
-    const next = Math.max(persistedNext, this.sequenceCounters.get(workspaceId) ?? persistedNext);
-    this.sequenceCounters.set(workspaceId, next);
-    return next;
+    return this.advanceSequenceCounter(
+      workspaceId,
+      (await this.getMaxHistorySequence(workspaceId)) + 1
+    );
+  }
+
+  /**
+   * Advance-only: the counter moves up to `next` (a sequence the files showed, or one past an
+   * issued one) and never down, and returns where it stands.
+   */
+  private advanceSequenceCounter(workspaceId: string, next: number): number {
+    const advanced = Math.max(next, this.sequenceCounters.get(workspaceId) ?? next);
+    this.sequenceCounters.set(workspaceId, advanced);
+    return advanced;
   }
 
   /**

@@ -4138,7 +4138,7 @@ describe("HistoryService", () => {
       await writeHistoryLines(config, wsId, lines);
       const legacyBytes = await fs.readFile(chatPath(wsId), "utf8");
       const internals = service as unknown as {
-        findLastBoundaryByteOffset(filePath: string, skip?: number): Promise<number | null>;
+        findLastBoundaryByteOffset(filePath: string): Promise<number | null>;
       };
       const scan = spyOn(internals, "findLastBoundaryByteOffset");
       const caps = { maxRows: 100, maxBytes: 1_000_000 };
@@ -4274,6 +4274,39 @@ describe("HistoryService", () => {
       expect((await restarted.getHistoryFromLatestBoundary(wsId)).success).toBe(true);
       const full = await collectFullHistory(restarted, wsId);
       expect(full.map((m) => m.id)).toEqual(["msg-0", "msg-1", "msg-2", "boundary-1", "post-0"]);
+    });
+
+    it("seals the rows before a boundary whose key JSON spells with an escape", async () => {
+      await appendNumberedMessages(service, wsId, 3); // seq 0..2
+      // JSON.parse reads "\u0063ompactionBoundary" as compactionBoundary, so every read takes this
+      // row for the boundary; rotation must seal the rows before it too.
+      const boundary = JSON.stringify({
+        ...boundaryMessage("boundary-1", 1),
+        metadata: {
+          historySequence: 3,
+          compactionBoundary: true,
+          compacted: "user",
+          compactionEpoch: 1,
+        },
+        workspaceId: wsId,
+      }).replace('"compactionBoundary"', '"\\u0063ompactionBoundary"');
+      expect(boundary).toContain('"\\u0063ompactionBoundary":true');
+      await fs.appendFile(chatPath(wsId), `${boundary}\n`);
+      await service.appendToHistory(wsId, createMuxMessage("post-0", "user", "after")); // seq 4
+
+      const restarted = new HistoryService(config);
+      const provider = await restarted.getHistoryFromLatestBoundary(wsId);
+      assert(provider.success);
+      expect(provider.data.map((m) => m.id)).toEqual(["boundary-1", "post-0"]);
+      expect((await readJsonlFile(chatPath(wsId))).map((m) => m.id)).toEqual([
+        "boundary-1",
+        "post-0",
+      ]);
+      expect((await readJsonlFile(archivePath(wsId))).map((m) => m.id)).toEqual([
+        "msg-0",
+        "msg-1",
+        "msg-2",
+      ]);
     });
 
     it("pages older epochs once when a crash replayed the sealed prefix (#5300)", async () => {

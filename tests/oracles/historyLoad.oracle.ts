@@ -262,6 +262,8 @@ interface Built {
   raw?: false;
   /** What a reader returns for the row (workspaceId included). */
   read: unknown;
+  /** Rewrites JSON.stringify's text of `written` into another spelling JSON.parse reads alike. */
+  respell?: (json: string) => string;
 }
 interface BuiltRaw {
   raw: true;
@@ -376,6 +378,23 @@ const MALFORMED_BOUNDARIES: readonly { role: Role; metadata: Record<string, unkn
   },
 ];
 const COMPACTED = [true, "user", "idle", "heartbeat"] as const;
+
+/** `json` with its one `from` spelled `to`. */
+const respellOnce = (from: string, to: string) => (json: string) => {
+  const [head, ...rest] = json.split(from);
+  if (rest.length !== 1) throw new Error(`expected one ${from} in ${json}`);
+  return `${head}${to}${rest[0]}`;
+};
+// Spellings of a boundary's key and value that JSON.stringify never writes and JSON.parse reads as
+// the ones it writes: a spaced colon, an escaped key letter.
+const RESPELLED_COMPACTION = [
+  respellOnce('"compactionBoundary":true', '"compactionBoundary" : true'),
+  respellOnce('"compactionBoundary"', '"\\u0063ompactionBoundary"'),
+];
+const RESPELLED_RESET = respellOnce(
+  '"contextBoundaryKind":"reset"',
+  '"contextBoundaryKind": "reset"'
+);
 
 const NON_MESSAGES = (id: string): string[] => [
   "123",
@@ -617,6 +636,42 @@ const LINE_FORMS: readonly LineForm[] = [
       };
     },
   },
+  // Appended last: constructed histories name earlier forms by index.
+  {
+    // Every read takes a row for the boundary its parsed metadata makes it, however it is spelled.
+    name: "respelled compaction boundary",
+    kind: "boundary",
+    resetMarker: false,
+    sized: false,
+    variants: RESPELLED_COMPACTION.length,
+    build: (c) => {
+      const metadata = withSequence(c.sequence, {
+        compactionBoundary: true,
+        compacted: "user",
+        compactionEpoch: 1,
+      });
+      return {
+        written: entry(c.id, "assistant", textParts(c.text), metadata),
+        read: entry(c.id, "assistant", textParts(c.readText), metadata),
+        respell: RESPELLED_COMPACTION[c.variant],
+      };
+    },
+  },
+  {
+    name: "respelled reset boundary",
+    kind: "boundary",
+    resetMarker: true,
+    sized: false,
+    variants: 1,
+    build: (c) => {
+      const metadata = withSequence(c.sequence, { contextBoundaryKind: "reset" });
+      return {
+        written: entry(c.id, "assistant", textParts(c.text), metadata),
+        read: entry(c.id, "assistant", textParts(c.readText), metadata),
+        respell: RESPELLED_RESET,
+      };
+    },
+  },
 ];
 const formNamed = (name: string): number => LINE_FORMS.findIndex((form) => form.name === name);
 const MESSAGE = formNamed("message");
@@ -696,7 +751,7 @@ const FLOORS = [
   "256 bytes",
   // No floor file this build wrote: over 256 bytes (its first 256 bytes a floor), a directory, or
   // a symbolic link to a floor (readHistorySequenceFloor opens with O_NOFOLLOW). Each holds a next
-  // past the room the appends need, so a read that took it would run the sequences out.
+  // above the rows, so a read that took it would refuse an append at the rows' next sequence.
   "oversized",
   "a directory",
   "a symlink",
@@ -704,6 +759,14 @@ const FLOORS = [
 type FloorForm = (typeof FLOORS)[number];
 /** Floor forms that hold no floor whatever their text says. */
 const NO_FLOOR_FILE: ReadonlySet<FloorForm> = new Set(["oversized", "a directory", "a symlink"]);
+/** Floor files whose text holds no safe next. */
+const MALFORMED_FLOORS: ReadonlySet<FloorForm> = new Set([
+  "string",
+  "negative",
+  "fraction",
+  "not JSON",
+  "not an object",
+]);
 const floorNamed = (name: FloorForm): number => FLOORS.indexOf(name);
 
 const MAX_ARCHIVE = 3;
@@ -788,6 +851,12 @@ const fitted = (form: LineForm, line: LineHistory) => ({
   size: form.sized ? line.size : 0,
 });
 
+/** The JSON text of a built row, in its respelling if it has one. */
+function spelled(built: Built): string {
+  const json = JSON.stringify(built.written);
+  return built.respell?.(json) ?? json;
+}
+
 /** Serialize one line; pad a sized line's text so the line has exactly the size's bytes. */
 function planLine(line: LineHistory, id: string, sequence: unknown, big: boolean): PlanLine {
   const form = LINE_FORMS[line.form];
@@ -804,7 +873,7 @@ function planLine(line: LineHistory, id: string, sequence: unknown, big: boolean
       sequence,
       variant,
     });
-    const body = built.raw === true ? built.text : JSON.stringify(built.written);
+    const body = built.raw === true ? built.text : spelled(built);
     let bytes = Buffer.concat([
       Buffer.from(wrap.before),
       Buffer.from(body),
@@ -1201,9 +1270,15 @@ async function openRoot(plan: FilePlan): Promise<Root> {
   const audits: Audits = { reentries: [], leaks: [] };
   let charged = 0;
   let leaked = 0;
+  // The first service joins the workspace id to sessionsDir; every later one asks a locator for
+  // the session directory (HistorySessionLocation takes either), so both lead to the same files.
+  const located = {
+    rootDir: created.config.rootDir,
+    getSessionDir: (workspaceId: string) => path.join(created.config.sessionsDir, workspaceId),
+  };
   return {
     service: new HistoryService(created.config, counted.files, locks),
-    restart: () => new HistoryService(created.config, counted.files, locks),
+    restart: () => new HistoryService(located, counted.files, locks),
     dir,
     root: created.tempDir,
     audit: (checkpoint) => {
@@ -1462,16 +1537,13 @@ const USER = 0;
 const ASSISTANT = 1;
 /** Generated chat.jsonl lines without the boundaries and floors a provider read starts at. */
 const withoutStarts = (chat: readonly LineHistory[]): LineHistory[] =>
-  chat.filter(
-    (entry) =>
-      ![
-        "compaction boundary",
-        "legacy idle boundary",
-        "reset boundary",
-        "reset floor row",
-        "garbage holding the reset marker",
-      ].includes(LINE_FORMS[entry.form].name)
-  );
+  chat.filter((entry) => {
+    const form = LINE_FORMS[entry.form];
+    return form.kind !== "boundary" && !form.resetMarker;
+  });
+/** `entry` with an in-order sequence in place of an out-of-order one. */
+const inOrder = (entry: LineHistory): LineHistory =>
+  SEQUENCES[entry.sequence] === "out of order" ? { ...entry, sequence: 0 } : entry;
 /** Put `lines` first in chat.jsonl (which exists), keeping the file within the grammar's bounds. */
 const withChat = (generated: FileHistory, ...lines: LineHistory[]): FileHistory => ({
   ...generated,
@@ -2292,6 +2364,9 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(NO_FLOOR_FILE.has(plan.floorName) && consuming.length > 0
       ? ["append past a floor file no build wrote"]
       : []),
+    ...(MALFORMED_FLOORS.has(plan.floorName) && consuming.length > 0
+      ? ["append past a malformed floor"]
+      : []),
     ...(outOfOrder(plan.chat ?? []) ? ["out-of-order sequences in chat.jsonl"] : []),
     ...(consuming.some(({ op }) => op.boundary) ? ["boundary appended"] : []),
     ...(restartIndex !== -1 && appends.some(({ index }) => index > restartIndex)
@@ -2338,6 +2413,7 @@ const OPS_MEASURED = [
   "floor of exactly 256 bytes",
   "append to a missing or empty chat.jsonl",
   "append past a floor file no build wrote",
+  "append past a malformed floor",
   "out-of-order sequences in chat.jsonl",
   "boundary appended",
   "append after a restart",
@@ -2388,6 +2464,7 @@ const ROUND_TRIP_STATES = [
   "append to a missing or empty chat.jsonl",
   "floor above the rows",
   "append past a floor file no build wrote",
+  "append past a malformed floor",
 ];
 
 oracleProperty({
@@ -2488,11 +2565,23 @@ oracleProperty({
           base: 0,
         }),
       },
-      ...(["oversized", "a symlink"] as const).map((floor) => ({
-        name: `${floor === "a symlink" ? "a linked" : "an oversized"} floor file, then two appends`,
-        enters: ["append past a floor file no build wrote"],
+      // The first append names the rows' next sequence, which a floor read from the file would put
+      // below the next one; the second takes the counter, which a malformed floor would break.
+      ...(
+        [
+          ["oversized", "an oversized floor file", "append past a floor file no build wrote"],
+          ["a symlink", "a linked floor file", "append past a floor file no build wrote"],
+          ["not JSON", "a floor file that is not JSON", "append past a malformed floor"],
+        ] as const
+      ).map(([floor, named, state]) => ({
+        name: `${named}, then two appends`,
+        enters: [state],
         build: (generated: OpsHistory): OpsHistory => ({
-          ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+          ...withOps(
+            generated,
+            op("append", appendNamed("user text"), "next"),
+            op("append", appendNamed("assistant text"))
+          ),
           floor: floorNamed(floor),
           base: 0,
         }),
@@ -2671,7 +2760,9 @@ oracleProperty({
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
           noChat: false,
-          chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(MESSAGE)],
+          // All in order, so the last row takes the range's top: Number.MAX_SAFE_INTEGER - 1.
+          seal: inOrder(generated.seal),
+          chat: [...generated.chat.slice(0, MAX_CHAT - 1).map(inOrder), line(MESSAGE)],
           base: 2,
         }),
       },
@@ -2703,7 +2794,9 @@ oracleProperty({
             op("append", 0, "1e300")
           ),
           noChat: false,
-          chat: [...generated.chat.slice(0, MAX_CHAT - 1), line(MESSAGE)],
+          // All in order, so the last row takes the range's top: Number.MAX_SAFE_INTEGER - 1.
+          seal: inOrder(generated.seal),
+          chat: [...generated.chat.slice(0, MAX_CHAT - 1).map(inOrder), line(MESSAGE)],
           base: 2,
         }),
       },
@@ -2919,6 +3012,11 @@ oracleProperty({
 interface RotationHistory extends OpsHistory {
   /** Copies of the archive's newest lines before the seal: a crash between rotation's writes. */
   replay: number;
+  /**
+   * Each copy starts with a space: a repaired row that keeps an archived sequence in other bytes
+   * (rotateSealedHistoryUnlocked's doc), which the archive does not hold.
+   */
+  replayEdited: boolean;
   /** A failed archive write left a torn row, without a newline, at the archive's end. */
   archiveTornEnd: boolean;
 }
@@ -2926,17 +3024,20 @@ const rotationHistory: fc.Arbitrary<RotationHistory> = fc.record({
   ...fileFields,
   ops: fc.array(opHistory, { minLength: 1, maxLength: MAX_OPS }),
   replay: fc.constantFrom(0, 0, 1, 2, 3),
+  replayEdited: fc.constantFrom(false, false, true),
   archiveTornEnd: fc.constantFrom(false, false, false, true),
 });
 
 interface RotationPlan extends OpsPlan {
   /** How many of chat.jsonl's first lines replay the archive's newest lines. */
   replayed: number;
+  /** The replayed lines start with a space the archive's lines do not have. */
+  replayEdited: boolean;
 }
 
 function resolveRotation(history: RotationHistory): RotationPlan {
   const plan = resolveOps(history);
-  if (!plan.archive || !plan.chat) return { ...plan, replayed: 0 };
+  if (!plan.archive || !plan.chat) return { ...plan, replayed: 0, replayEdited: false };
   const replayed = Math.min(history.replay, plan.archive.length);
   const torn = history.archiveTornEnd
     ? [planLine(line(formNamed("torn row"), { variant: 1 }), "torn", undefined, false)]
@@ -2945,8 +3046,18 @@ function resolveRotation(history: RotationHistory): RotationPlan {
     ...plan,
     archive: [...plan.archive, ...torn],
     archiveTornEnd: history.archiveTornEnd,
-    chat: [...plan.archive.slice(plan.archive.length - replayed), ...plan.chat],
+    chat: [
+      ...plan.archive
+        .slice(plan.archive.length - replayed)
+        .map((line) =>
+          history.replayEdited
+            ? { ...line, bytes: Buffer.concat([Buffer.from(" "), line.bytes]) }
+            : line
+        ),
+      ...plan.chat,
+    ],
     replayed,
+    replayEdited: history.replayEdited,
   };
 }
 
@@ -3100,10 +3211,16 @@ const rotationReached = (plan: RotationPlan): string[] => {
   return [
     ...(boundaryAt > 0 ? ["rotation at load"] : []),
     ...(boundaryAt > 0 && !plan.archive ? ["rotation creates the archive"] : []),
-    ...(replayedRows.length > 0 ? ["replay copy dropped"] : []),
-    ...(replayedRows.some((line) => line.wrap === "BOM before") ? ["BOM-wrapped replay copy"] : []),
+    ...(replayedRows.length > 0 && !plan.replayEdited ? ["replay copy dropped"] : []),
+    ...(replayedRows.length > 0 && plan.replayEdited ? ["edited copy archived"] : []),
+    ...(replayedRows.some((line) => line.wrap === "BOM before") && !plan.replayEdited
+      ? ["BOM-wrapped replay copy"]
+      : []),
     ...(boundaryAt > 0 && chat.slice(0, boundaryAt).some((line) => !isRow(line.kind))
       ? ["sealed line that is no row"]
+      : []),
+    ...(boundaryAt > 0 && chat[boundaryAt].form.startsWith("respelled")
+      ? ["rotation at a respelled boundary"]
       : []),
     ...(plan.archiveTornEnd && (boundaryAt > 0 || boundaryAppend)
       ? ["archive torn at its end"]
@@ -3115,8 +3232,10 @@ const ROTATION_STATES = [
   "rotation at load",
   "rotation creates the archive",
   "replay copy dropped",
+  "edited copy archived",
   "BOM-wrapped replay copy",
   "sealed line that is no row",
+  "rotation at a respelled boundary",
   "archive torn at its end",
   "boundary appended",
 ];
@@ -3155,6 +3274,19 @@ oracleProperty({
           seal: line(0),
           noChat: false,
           replay: 2,
+          replayEdited: false,
+        }),
+      },
+      {
+        name: "an edited copy of the archive's newest row before the seal",
+        enters: ["rotation at load", "edited copy archived"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+          seal: line(0),
+          noChat: false,
+          replay: 1,
+          replayEdited: true,
         }),
       },
       {
@@ -3170,6 +3302,7 @@ oracleProperty({
           seal: line(0),
           noChat: false,
           replay: 1,
+          replayEdited: false,
         }),
       },
       {
@@ -3190,6 +3323,25 @@ oracleProperty({
           replay: 0,
         }),
       },
+      ...(["respelled compaction boundary", "respelled reset boundary"] as const).map((form) => ({
+        // The key letter escaped (or the colon spaced): the provider read takes the row for the
+        // boundary, so rotation must seal what precedes it.
+        name: `rows before a ${form}`,
+        enters: ["rotation at load", "rotation at a respelled boundary"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [],
+          noChat: false,
+          chat: [
+            line(MESSAGE),
+            line(MESSAGE, { role: ASSISTANT }),
+            line(formNamed(form), { variant: 1 }),
+            line(MESSAGE),
+          ],
+          tornEnd: false,
+          replay: 0,
+        }),
+      })),
       {
         name: "an archive torn at its end, then a boundary appended",
         enters: ["archive torn at its end", "boundary appended"],
