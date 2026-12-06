@@ -745,6 +745,137 @@ function anthropicTypedCoderRoute(
 }
 
 /**
+ * Whether a Coder request reaches Bedrock Mantle's OpenAI Responses wire.
+ *
+ * Bedrock Mantle keeps openai.<model> on the wire, which @ai-sdk/openai
+ * does not classify as a reasoning model (it anchors on gpt-* and o* IDs) and
+ * would drop the ENTIRE reasoning object (effort, summary, and pro mode).
+ * Force the classification; Mantle rejects every reasoning.summary value
+ * except "auto" with HTTP 400. Mantle is reachable through two Coder
+ * instance types: bedrock (whose OpenAI-namespaced IDs already select the
+ * Responses wire) and openai (Mantle speaks OpenAI Responses natively).
+ * Key on the wire model ID's namespace, not the instance type alone, so
+ * the real OpenAI upstream on an openai-typed instance keeps the SDK's
+ * own detection and "detailed" summaries.
+ */
+function coderBedrockOpenAIWire(
+  modelString: string,
+  routeProvider: ProviderName | undefined,
+  providersConfig: ProvidersConfigMap | null | undefined
+): boolean {
+  const coderWire =
+    routeProvider === "coder" && modelString.startsWith("coder:")
+      ? resolveCoderWireCanonicalModel(modelString.slice("coder:".length), providersConfig?.coder)
+      : null;
+  return (
+    coderWire != null &&
+    (coderWire.providerType === "bedrock" || coderWire.providerType === "openai") &&
+    bedrockOpenAIModelId(coderWire.modelId) != null
+  );
+}
+
+/**
+ * The thinking fields of an OpenAI-wire request for one level.
+ *
+ * Model-aware: native-max models (the GPT-6 tiers and the GPT-5.6 family, see
+ * openaiSupportsNativeMaxEffort) map ThinkingLevel "max" to the native "max"
+ * effort; other OpenAI models keep the max -> "xhigh" downgrade. Use
+ * capabilityModel so mapped aliases (mappedToModel) inherit their target's
+ * native effort. GPT-6 Luna and GPT-5.6 "off" must be explicit "none" because
+ * omission defaults to medium; the other GPT-6 tiers instead clamp "off" to "low".
+ */
+function openaiReasoningOptions(
+  capabilityModel: string,
+  thinking: ThinkingLevel,
+  isResponses: boolean,
+  bedrockOpenAIWire: boolean
+): Pick<
+  OpenAIResponsesProviderOptions,
+  "forceReasoning" | "reasoningEffort" | "reasoningSummary" | "include"
+> {
+  // Luna only supports Chat Completions function calls at effort none.
+  // Xum turns are tool-driven, so keep tools working on this opt-in route;
+  // Responses (the default) preserves the selected reasoning effort.
+  const reasoningEffort =
+    !isResponses && isGpt6LunaModel(capabilityModel)
+      ? "none"
+      : getOpenAIReasoningEffort(thinking, capabilityModel);
+  return {
+    ...(bedrockOpenAIWire && { forceReasoning: true }),
+    ...(reasoningEffort && {
+      reasoningEffort,
+      ...(isResponses && {
+        reasoningSummary: bedrockOpenAIWire ? ("auto" as const) : ("detailed" as const),
+        // Include reasoning encrypted content to preserve reasoning context across conversation steps
+        // Required when using reasoning models (gpt-5, o3, o4-mini) with tool calls
+        // See: https://sdk.vercel.ai/providers/ai-sdk-providers/openai#responses-models
+        include: ["reasoning.encrypted_content"],
+      }),
+    }),
+  };
+}
+
+/**
+ * OpenRouter's unified `reasoning` field for one level, or undefined to omit it.
+ * @see https://openrouter.ai/docs/use-cases/reasoning-tokens
+ */
+function openRouterReasoning(
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): OpenRouterReasoningOptions["reasoning"] {
+  // Kimi K3 always reasons and supports only the max reasoning effort. Send it
+  // explicitly: `enabled: true` alone falls back to OpenRouter's default (medium)
+  // effort, which the model does not support.
+  const effort = isKimiK3Model(capabilityModel) ? "max" : OPENROUTER_REASONING_EFFORT[thinking];
+  if (effort) {
+    // Don't exclude reasoning content - we want to display it in the UI
+    return { enabled: true, effort, exclude: false };
+  }
+  // Haiku 5.5 reasons adaptively when `reasoning` is omitted, so "off" must
+  // disable it explicitly, as on the direct and Bedrock routes. OpenRouter
+  // documents effort "none" as disabling reasoning entirely.
+  return thinking === "off" && anthropicThinksUnlessDisabled(capabilityModel)
+    ? { effort: "none" }
+    : undefined;
+}
+
+/** A frontier Grok's reasoning effort for one level; undefined for other xAI models. */
+function xaiReasoningEffort(
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): XaiProviderOptions["reasoningEffort"] {
+  if (!isGrokFrontierModel(capabilityModel)) return undefined;
+  // Grok 4.6/4.7 support native xhigh effort; Grok 4.5 tops out at high.
+  if (thinking === "xhigh" || thinking === "max") {
+    return grokSupportsNativeXhigh(capabilityModel) ? "xhigh" : "high";
+  }
+  return thinking === "off" ? "low" : thinking;
+}
+
+/**
+ * The reasoning effort an OpenAI model takes through an OpenAI-compatible gateway
+ * (Copilot). capabilityModel keeps mapped aliases consistent with raw ids on the
+ * same route. Copilot's Chat Completions upstream has not published native-max or
+ * explicit-none support, so degrade native-max models' (the GPT-6 tiers and
+ * GPT-5.6) "max" to xhigh (the older top effort) and "none" back to omission
+ * instead of risking a rejection. Explicit Copilot IDs (another origin) gain the
+ * tier only; don't reinterpret their reasoning capabilities.
+ */
+function copilotReasoningEffort(
+  origin: string,
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): string | undefined {
+  if (origin !== "openai") return undefined;
+  const nativeReasoningEffort = getOpenAIReasoningEffort(thinking, capabilityModel);
+  return nativeReasoningEffort === "max"
+    ? "xhigh"
+    : nativeReasoningEffort === "none"
+      ? undefined
+      : nativeReasoningEffort;
+}
+
+/**
  * Build provider-specific options for AI SDK based on thinking level
  *
  * This function configures provider-specific options for supported providers:
@@ -939,13 +1070,6 @@ export function buildProviderOptions(
 
   // Build OpenAI-specific options
   if (formatProvider === "openai") {
-    // Model-aware: native-max models (the GPT-6 tiers and the GPT-5.6 family, see
-    // openaiSupportsNativeMaxEffort) map ThinkingLevel "max" to the native "max"
-    // effort; other OpenAI models keep the max -> "xhigh" downgrade. Use
-    // capabilityModel so mapped aliases (mappedToModel) inherit their target's
-    // native effort. GPT-6 Luna and GPT-5.6 "off" must be explicit "none" because
-    // omission defaults to medium; the other GPT-6 tiers instead clamp "off" to "low".
-
     // Xum always sends the latest conversation history explicitly. OpenAI's
     // previous_response_id is an alternative state-management path, not an additive one.
     // Chaining it on top of explicit history double-counts prior turns and caused GPT-5.4
@@ -961,13 +1085,6 @@ export function buildProviderOptions(
     const wireFormat = muxProviderOptions?.openai?.wireFormat ?? "responses";
     const store = muxProviderOptions?.openai?.store;
     const isResponses = wireFormat === "responses";
-    // Luna only supports Chat Completions function calls at effort none.
-    // Xum turns are tool-driven, so keep tools working on this opt-in route;
-    // Responses (the default) preserves the selected reasoning effort.
-    const reasoningEffort =
-      !isResponses && isGpt6LunaModel(capabilityModel)
-        ? "none"
-        : getOpenAIReasoningEffort(effectiveThinking, capabilityModel);
     const routeIsDirect = routeProvider == null || routeProvider === origin;
     const shouldUseProMode =
       isResponses &&
@@ -990,27 +1107,15 @@ export function buildProviderOptions(
           })
         : undefined;
     const truncationMode = openaiTruncationMode ?? "disabled";
-    // Bedrock Mantle keeps openai.<model> on the wire, which @ai-sdk/openai
-    // does not classify as a reasoning model (it anchors on gpt-*/o* IDs) and
-    // would drop the ENTIRE reasoning object (effort, summary, and pro mode).
-    // Force the classification; Mantle rejects every reasoning.summary value
-    // except "auto" with HTTP 400. Mantle is reachable through two Coder
-    // instance types: bedrock (whose OpenAI-namespaced IDs already select the
-    // Responses wire) and openai (Mantle speaks OpenAI Responses natively).
-    // Key on the wire model ID's namespace, not the instance type alone, so
-    // the real OpenAI upstream on an openai-typed instance keeps the SDK's
-    // own detection and "detailed" summaries.
-    const coderWire =
-      routeProvider === "coder" && modelString.startsWith("coder:")
-        ? resolveCoderWireCanonicalModel(modelString.slice("coder:".length), providersConfig?.coder)
-        : null;
-    const bedrockOpenAIWire =
-      coderWire != null &&
-      (coderWire.providerType === "bedrock" || coderWire.providerType === "openai") &&
-      bedrockOpenAIModelId(coderWire.modelId) != null;
+    const reasoning = openaiReasoningOptions(
+      capabilityModel,
+      effectiveThinking,
+      isResponses,
+      coderBedrockOpenAIWire(modelString, routeProvider, providersConfig)
+    );
 
     log.debug("buildProviderOptions: OpenAI config", {
-      reasoningEffort,
+      reasoning,
       thinkingLevel: effectiveThinking,
       historyMessages: messages?.length ?? 0,
       promptCacheKey,
@@ -1023,7 +1128,6 @@ export function buildProviderOptions(
     const options = {
       openai: {
         parallelToolCalls: true, // Always enable concurrent tool execution
-        ...(bedrockOpenAIWire && { forceReasoning: true }),
         ...(serviceTier != null && { serviceTier }),
         ...(store != null && { store }), // ZDR: pass store flag through to OpenAI SDK
         ...(isResponses && {
@@ -1052,19 +1156,7 @@ export function buildProviderOptions(
               openaiWireFormat: wireFormat,
             }
           ) && { promptCacheKey }),
-        // Conditionally add reasoning configuration
-        ...(reasoningEffort && {
-          reasoningEffort,
-          ...(isResponses && {
-            reasoningSummary: bedrockOpenAIWire ? ("auto" as const) : ("detailed" as const),
-          }),
-          ...(isResponses && {
-            // Include reasoning encrypted content to preserve reasoning context across conversation steps
-            // Required when using reasoning models (gpt-5, o3, o4-mini) with tool calls
-            // See: https://sdk.vercel.ai/providers/ai-sdk-providers/openai#responses-models
-            include: ["reasoning.encrypted_content"],
-          }),
-        }),
+        ...reasoning,
       },
     } satisfies { openai: OpenAIResponsesProviderOptions };
     log.info("buildProviderOptions: Returning OpenAI options", options);
@@ -1095,40 +1187,18 @@ export function buildProviderOptions(
 
   // Build OpenRouter-specific options
   if (formatProvider === "openrouter") {
-    // Kimi K3 always reasons and supports only the max reasoning effort. Send it
-    // explicitly: `enabled: true` alone falls back to OpenRouter's default (medium)
-    // effort, which the model does not support.
-    const reasoningEffort = isKimiK3Model(capabilityModel)
-      ? "max"
-      : OPENROUTER_REASONING_EFFORT[effectiveThinking];
-    // Haiku 5.5 reasons adaptively when `reasoning` is omitted, so "off" must
-    // disable it explicitly, as on the direct and Bedrock routes. OpenRouter
-    // documents effort "none" as disabling reasoning entirely.
-    const disableReasoning =
-      !reasoningEffort &&
-      effectiveThinking === "off" &&
-      anthropicThinksUnlessDisabled(capabilityModel);
-
+    const reasoning = openRouterReasoning(capabilityModel, effectiveThinking);
     log.debug("buildProviderOptions: OpenRouter config", {
-      reasoningEffort,
-      disableReasoning,
+      reasoning,
       thinkingLevel: effectiveThinking,
     });
 
     // OpenRouter spreads this namespace directly into the HTTP body.
-    if (reasoningEffort || disableReasoning || serviceTier != null) {
+    if (reasoning || serviceTier != null) {
       const options = {
         openrouter: {
           ...(serviceTier != null && { service_tier: serviceTier }),
-          ...(reasoningEffort && {
-            reasoning: {
-              enabled: true,
-              effort: reasoningEffort,
-              // Don't exclude reasoning content - we want to display it in the UI
-              exclude: false,
-            },
-          }),
-          ...(disableReasoning && { reasoning: { effort: "none" } }),
+          ...(reasoning && { reasoning }),
         },
       } satisfies { openrouter: OpenRouterReasoningOptions };
       log.debug("buildProviderOptions: Returning OpenRouter options", options);
@@ -1151,15 +1221,7 @@ export function buildProviderOptions(
       ...overrides
     } = muxProviderOptions?.xai ?? {};
     const isGrokFrontier = isGrokFrontierModel(capabilityModel);
-    // Grok 4.6/4.7 support native xhigh effort; Grok 4.5 tops out at high.
-    const topEffort = grokSupportsNativeXhigh(capabilityModel) ? "xhigh" : "high";
-    const reasoningEffort: XaiProviderOptions["reasoningEffort"] = isGrokFrontier
-      ? effectiveThinking === "xhigh" || effectiveThinking === "max"
-        ? topEffort
-        : effectiveThinking === "off"
-          ? "low"
-          : effectiveThinking
-      : undefined;
+    const reasoningEffort = xaiReasoningEffort(capabilityModel, effectiveThinking);
 
     const defaultSearchParameters: XaiProviderOptions["searchParameters"] = {
       mode: "auto",
@@ -1193,22 +1255,7 @@ export function buildProviderOptions(
     (origin === "openai" && formatProvider !== origin) ||
     (providerOptionsNamespaceKey === "github-copilot" && serviceTier != null)
   ) {
-    // capabilityModel keeps mapped aliases consistent with raw ids on the same route.
-    // Copilot's Chat Completions upstream has not published native-max or
-    // explicit-none support, so degrade native-max models' (the GPT-6 tiers and
-    // GPT-5.6) "max" to xhigh (the older top effort) and "none" back to omission
-    // instead of risking a rejection.
-    // Explicit Copilot IDs gain the tier only; don't reinterpret their reasoning capabilities.
-    const nativeReasoningEffort =
-      origin === "openai"
-        ? getOpenAIReasoningEffort(effectiveThinking, capabilityModel)
-        : undefined;
-    const reasoningEffort =
-      nativeReasoningEffort === "max"
-        ? "xhigh"
-        : nativeReasoningEffort === "none"
-          ? undefined
-          : nativeReasoningEffort;
+    const reasoningEffort = copilotReasoningEffort(origin, capabilityModel, effectiveThinking);
     if (!reasoningEffort && serviceTier == null) {
       log.debug(
         "buildProviderOptions: OpenAI-compatible gateway (thinking off, no provider options)",
