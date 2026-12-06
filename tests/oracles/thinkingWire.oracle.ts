@@ -38,16 +38,19 @@
  * `none`, `reasoning: {enabled: false}` for Claude on OpenRouter, `thinking: {type: "disabled"}`
  * on DeepSeek, `minimal` on the Gemini 3 Flash models that take it ("off is off"). For every model
  * and route, a higher listed level never sends less thinking: never off where a lower level
- * thinks, never a lower effort, never a smaller budget ("monotone"). Building and sending never
- * throws, and the same inputs give the same thinking fields ("no throw, same request").
+ * thinks, never a lower effort, never a smaller budget ("monotone"). Building and sending at any
+ * level, listed or not, never throws, and the same inputs give the same thinking fields ("no
+ * throw, same request").
  *
  * The model is that docs table and a route table, both in `thinkingWireModel.ts`, written from the
- * providers' pages with no Xum code. A history picks a route, a model id (known, retired, named by
- * a thinking rule, or a snapshot form of one) and the raw string a user picks there, and the
- * levels earlier turns recorded. Mapped histories put a custom name on the built-in provider,
- * Chat Completions, a Coder instance and a custom provider. The driver sends every listed level
- * through the factory and `buildProviderOptions` into the real SDK against a fake fetch, and
- * records the body; the ladder it reads is the policy's (the thinking-policy oracle judges it).
+ * providers' pages with no Xum code. The histories are every place a user sends from: each route,
+ * each model id (known, retired, named by a thinking rule, or a snapshot form of one) and each raw
+ * string a user picks there, after each kind of earlier turn the request depends on. The universe
+ * is small enough to enumerate, so no law samples it. Mapped histories put a custom name on the
+ * built-in provider, Chat Completions, a Coder instance and a custom provider. The driver sends
+ * every level through the factory and `buildProviderOptions` into the real SDK against a fake
+ * fetch, and records the body. The listed levels it reads are the policy's ladder, which this
+ * oracle does not judge.
  *
  * Limits: no page documents Copilot's or a custom provider's thinking fields, so those routes (and
  * a Coder OpenAI-compatible instance) are outside the first, third and fourth laws, as are the
@@ -61,7 +64,6 @@
  * levels earlier turns recorded.
  */
 
-import fc from "fast-check";
 import { oracleProperty, pass, violation, type Observation, type Verdict } from "@tanstack/oracles";
 import {
   CELLS,
@@ -70,13 +72,12 @@ import {
   ROUTES,
   amountOf,
   canonical,
-  cellIndex,
   documentedEqual,
   documentedErrors,
   documentedFor,
   familyOf,
-  mappingIndex,
   offRule,
+  priorsFor,
   thinkingFields,
   viewOf,
   wireOf,
@@ -84,10 +85,11 @@ import {
   type Documented,
   type Level,
   type Mapping,
+  type Prior,
   type Route,
   type RouteName,
 } from "./thinkingWireModel";
-import { ladderOf, send, withEnv, type Sent } from "./thinkingWireDriver";
+import { ladderSends, send, withEnv, type Sent, type Setup } from "./thinkingWireDriver";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DOCS =
@@ -99,59 +101,47 @@ const UNDOCUMENTED =
 // Histories: a place to send from and the levels earlier turns recorded.
 // ---------------------------------------------------------------------------------------------
 
-interface WireHistory {
-  cell: number;
-  prior: Level[];
-}
+/** One place to send from and the turns before it. A history is its index in WIRE_PLANS. */
 interface WirePlan {
   cell: Cell;
   route: Route;
-  prior: readonly Level[];
+  prior: Prior;
 }
-const wireHistory: fc.Arbitrary<WireHistory> = fc.record({
-  cell: fc.nat({ max: CELLS.length - 1 }),
-  prior: fc.array(fc.constantFrom(...LEVELS), { maxLength: 2 }),
+const WIRE_PLANS: readonly WirePlan[] = CELLS.flatMap((cell) =>
+  priorsFor(cell.id).map((prior) => ({ cell, route: ROUTES[cell.route], prior }))
+);
+const priorText = (prior: Prior) =>
+  prior.length === 0 ? "" : ` after ${prior.map((level) => level ?? "an unrecorded turn").join(", ")}`;
+const wireLabel = (plan: WirePlan) => `${plan.route.name} ${plan.cell.raw}${priorText(plan.prior)}`;
+const WIRE_LABELS = WIRE_PLANS.map(wireLabel);
+if (new Set(WIRE_LABELS).size !== WIRE_LABELS.length) throw new Error("duplicate wire history");
+const WIRE_HISTORIES = WIRE_PLANS.map((_, index) => index);
+const resolveWire = (index: number): WirePlan => WIRE_PLANS[index];
+const labelWire = (index: number): string => WIRE_LABELS[index];
+/** The label of the history that sends `raw` on `route` after `prior`, for a calibration. */
+const at = (route: RouteName, raw: string, prior: Prior = []): string =>
+  `${route} ${raw}${priorText(prior)}`;
+const setupOf = (route: Route): Setup => ({
+  providers: route.providers,
+  routePriority: route.routePriority,
+  ...(route.mux && { mux: route.mux }),
 });
-const resolveWire = (history: WireHistory): WirePlan => ({
-  cell: CELLS[history.cell],
-  route: ROUTES[CELLS[history.cell].route],
-  prior: history.prior,
-});
-/** A history that sends `raw` on `route` after turns at `prior`. */
-const at =
-  (route: RouteName, raw: string, prior: Level[] = []) =>
-  (): WireHistory => ({
-    cell: cellIndex(route, raw),
-    prior,
-  });
 
 /** Whether an earlier turn ran above effort low (#5086: then the effort changed). */
 const priorAboveLow = (plan: WirePlan): boolean =>
-  plan.prior.some((level) => level !== "off" && level !== "low");
+  plan.prior.some((level) => level !== null && level !== "off" && level !== "low");
 const docsOf = (plan: WirePlan): Documented | undefined =>
   documentedFor(plan.route.upstream(plan.cell.id, plan.cell.raw), plan.cell.id);
 
-/** Every listed level of the plan's model, sent once (twice with `again`). */
-async function driveLadder(
+/** Every listed level of the plan's model, sent once per process (see ladderSends). */
+async function driveWire(
   plan: WirePlan,
-  observe: (checkpoint: string, value: unknown) => void,
-  again = false
+  observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
-  await withEnv(plan.route, async (env) => {
-    const ladder = ladderOf(env, plan.cell.raw);
-    observe("ladder", ladder);
-    for (const level of ladder) {
-      observe(`send ${level}`, await send(env, plan.cell.raw, level, plan.route.mux, plan.prior));
-      if (again)
-        observe(
-          `again ${level}`,
-          await send(env, plan.cell.raw, level, plan.route.mux, plan.prior)
-        );
-    }
-  });
+  const { ladder, sends } = await ladderSends(setupOf(plan.route), plan.cell.raw, plan.prior);
+  observe("ladder", ladder);
+  for (const level of ladder) observe(`send ${level}`, sends[level]);
 }
-const driveWire = (plan: WirePlan, observe: (checkpoint: string, value: unknown) => void) =>
-  driveLadder(plan, observe);
 
 // ---------------------------------------------------------------------------------------------
 // Reading the trace.
@@ -236,6 +226,10 @@ oracleProperty({
     "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
     "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
     "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
     "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
     "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
     "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
@@ -260,59 +254,10 @@ oracleProperty({
     limits: `${UNDOCUMENTED} Gemini levels a page lists only for one API are read for both; Bedrock Claude follows the Claude API table (BA: the same per-model table).`,
   },
   histories: {
-    arbitrary: wireHistory,
-    runs: 25,
-    fixedSeeds: [1],
-    bases: 1,
+    enumerated: WIRE_HISTORIES,
     states: Object.keys(DOCUMENTED_STATES),
-    constructed: [
-      {
-        name: "Gemini 3.7 Flash on the Gemini API",
-        enters: ["Gemini 3.7 Flash"],
-        build: at("direct", "google:gemini-3.7-flash"),
-      },
-      {
-        name: "Gemini 3.7 Flash on Vertex",
-        enters: ["Gemini 3.7 Flash"],
-        build: at("vertex", "google-vertex:gemini-3.7-flash"),
-      },
-      {
-        name: "Gemini 3.7 Flash through a Coder instance",
-        enters: ["Gemini 3.7 Flash", "Gemini's OpenAI layer"],
-        build: at("coder", "coder:prod-google/gemini-3.7-flash"),
-      },
-      {
-        name: "a Claude Opus 4 snapshot",
-        enters: ["a Claude Opus 4 snapshot"],
-        build: at("direct", "anthropic:claude-opus-4-20250514"),
-      },
-      {
-        name: "Claude Mythos Preview",
-        enters: ["Claude Mythos Preview"],
-        build: at("direct", "anthropic:claude-mythos-preview"),
-      },
-      {
-        name: "Haiku 5.5 on OpenRouter",
-        enters: ["Claude on OpenRouter"],
-        build: at("openrouter", "openrouter:anthropic/claude-haiku-5-5"),
-      },
-      {
-        name: "Sonnet 5.5 after a medium turn",
-        enters: ["Sonnet 5.5 after a turn above low"],
-        build: at("direct", "anthropic:claude-sonnet-5-5", ["medium"]),
-      },
-      {
-        name: "Sonnet 5.5 on Bedrock",
-        enters: ["Claude on Bedrock Converse"],
-        build: at("bedrock", "bedrock:us.anthropic.claude-sonnet-5-5"),
-      },
-      {
-        name: "Gemini 4 Neon on the Gemini API",
-        enters: ["Gemini thinking level"],
-        build: at("direct", "google:gemini-4-neon"),
-      },
-    ],
   },
+  label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(DOCUMENTED_STATES),
   model: (plan) => ({ docs: docsOf(plan), priorAboveLow: priorAboveLow(plan) }),
@@ -337,7 +282,7 @@ oracleProperty({
     {
       name: "a planted minimal on Gemini 4 Neon",
       law: "documented values",
-      history: { constructed: "Gemini 4 Neon on the Gemini API" },
+      history: { enumerated: at("direct", "google:gemini-4-neon") },
       corrupt: (trace) =>
         trace.map((observation) =>
           observation.checkpoint === "send low"
@@ -366,15 +311,16 @@ function plantedGemini(sent: Sent, level: string): Sent {
 // mapped names
 // ---------------------------------------------------------------------------------------------
 
-interface MappedHistory {
-  mapping: number;
-}
-const mappedHistory: fc.Arbitrary<MappedHistory> = fc.record({
-  mapping: fc.nat({ max: MAPPINGS.length - 1 }),
-});
-const mappedTo = (kind: Mapping["kind"], id: string) => (): MappedHistory => ({
-  mapping: mappingIndex(kind, id),
-});
+/** A mapped history is the mapping's index in MAPPINGS. */
+const MAPPED_HISTORIES = MAPPINGS.map((_, index) => index);
+const labelMapped = (index: number): string =>
+  `${MAPPINGS[index].kind} ${MAPPINGS[index].alias}`;
+/** The label of the history that maps a custom name of `kind` to `id`, for a calibration. */
+const mappedLabel = (kind: Mapping["kind"], id: string): string => {
+  const mapping = MAPPINGS.find((entry) => entry.kind === kind && entry.id === id);
+  if (mapping === undefined) throw new Error(`no mapping ${kind} ${id}`);
+  return `${kind} ${mapping.alias}`;
+};
 
 const MAPPED_STATES: Record<string, (mapping: Mapping) => boolean> = {
   "a mapped GPT on Responses": (mapping) =>
@@ -392,6 +338,10 @@ oracleProperty({
     "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
     "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
     "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
     "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
     "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
     "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
@@ -417,50 +367,29 @@ oracleProperty({
       "A level only one of the two ladders lists is not compared (the policy decides ladders). One mapped name per history, mapped to a model of the same provider.",
   },
   histories: {
-    arbitrary: mappedHistory,
-    runs: 25,
-    fixedSeeds: [1],
-    bases: 1,
+    enumerated: MAPPED_HISTORIES,
     states: Object.keys(MAPPED_STATES),
-    constructed: [
-      {
-        name: "a mapped GPT-6.2 Sol",
-        enters: ["a mapped GPT on Responses"],
-        build: mappedTo("built-in", "openai:gpt-6.2-sol"),
-      },
-      {
-        name: "a mapped GPT-6 Luna on Coder",
-        enters: ["a mapped name on a Coder instance"],
-        build: mappedTo("coder", "openai:gpt-6-luna"),
-      },
-      {
-        name: "a mapped GPT-6.2 Sol on a custom Responses provider",
-        enters: ["a mapped name on a custom provider"],
-        build: mappedTo("custom", "openai:gpt-6.2-sol"),
-      },
-      {
-        name: "a mapped GPT-5.5 on Chat Completions",
-        enters: ["a mapped name on Chat Completions"],
-        build: mappedTo("openai-chat", "openai:gpt-5.5"),
-      },
-    ],
   },
-  resolve: (history) => MAPPINGS[history.mapping],
+  label: labelMapped,
+  resolve: (index: number) => MAPPINGS[index],
   reached: (mapping) =>
     Object.entries(MAPPED_STATES).flatMap(([name, entered]) => (entered(mapping) ? [name] : [])),
   // The target's own request is the expected one: the model only pairs each level with it.
   model: () => undefined,
   driver: async (mapping, observe) => {
-    await withEnv({ providers: mapping.providers, routePriority: ["direct"] }, async (env) => {
-      const aliasLadder = ladderOf(env, mapping.alias);
-      const targetLadder = ladderOf(env, mapping.target);
-      const levels = aliasLadder.filter((level) => targetLadder.includes(level));
-      observe("ladder", levels);
-      for (const level of levels) {
-        observe(`send ${level}`, await send(env, mapping.alias, level, mapping.mux, []));
-        observe(`target ${level}`, await send(env, mapping.target, level, mapping.mux, []));
-      }
-    });
+    const setup: Setup = {
+      providers: mapping.providers,
+      routePriority: ["direct"],
+      ...(mapping.mux && { mux: mapping.mux }),
+    };
+    const alias = await ladderSends(setup, mapping.alias, []);
+    const target = await ladderSends(setup, mapping.target, []);
+    const levels = alias.ladder.filter((level) => target.ladder.includes(level));
+    observe("ladder", levels);
+    for (const level of levels) {
+      observe(`send ${level}`, alias.sends[level]);
+      observe(`target ${level}`, target.sends[level]);
+    }
   },
   check: (_mapping, observations) => {
     for (const level of ladderIn(observations)) {
@@ -484,7 +413,7 @@ oracleProperty({
     {
       name: "the mapped name sends the next lower effort",
       law: "mapped names",
-      history: { constructed: "a mapped GPT-6.2 Sol" },
+      history: { enumerated: mappedLabel("built-in", "openai:gpt-6.2-sol") },
       corrupt: (trace) =>
         trace.map((observation) => {
           const sent = observation.value as Sent;
@@ -542,6 +471,10 @@ oracleProperty({
     "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
     "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
     "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
     "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
     "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
     "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
@@ -566,34 +499,10 @@ oracleProperty({
     limits: `${UNDOCUMENTED} Claude 4.5 and older on Bedrock Converse (no thinking at any level, #7180), Luna on Chat Completions (O1d), and Sonnet 5.5's off and low where between_tools cannot go (OpenRouter, Bedrock, a Coder Bedrock instance) are outside it.`,
   },
   histories: {
-    arbitrary: wireHistory,
-    runs: 25,
-    fixedSeeds: [1],
-    bases: 1,
+    enumerated: WIRE_HISTORIES,
     states: Object.keys(DISTINCT_STATES),
-    constructed: [
-      {
-        name: "GPT-6.2 Sol on OpenRouter",
-        enters: ["OpenRouter's top levels"],
-        build: at("openrouter", "openrouter:openai/gpt-6.2-sol"),
-      },
-      {
-        name: "DeepSeek V4 Pro on its API",
-        enters: ["DeepSeek V4 on its API"],
-        build: at("direct", "deepseek:deepseek-v4-pro"),
-      },
-      {
-        name: "Sonnet 5.5 off after a high turn",
-        enters: ["levels the docs call equal"],
-        build: at("direct", "anthropic:claude-sonnet-5-5", ["high"]),
-      },
-      {
-        name: "Opus 4.6 on OpenRouter",
-        enters: ["Claude 4.6 top levels on OpenRouter"],
-        build: at("openrouter", "openrouter:anthropic/claude-opus-4-6"),
-      },
-    ],
   },
+  label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(DISTINCT_STATES),
   model: (plan) => {
@@ -626,7 +535,7 @@ oracleProperty({
     {
       name: "OpenRouter xhigh sends what high sends",
       law: "distinct levels",
-      history: { constructed: "GPT-6.2 Sol on OpenRouter" },
+      history: { enumerated: at("openrouter", "openrouter:openai/gpt-6.2-sol") },
       corrupt: (trace) => {
         const high = trace.find((observation) => observation.checkpoint === "send high");
         return trace.map((observation) =>
@@ -662,6 +571,10 @@ oracleProperty({
     "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
     "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
     "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
     "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
     "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
     "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
@@ -686,49 +599,10 @@ oracleProperty({
     limits: `${UNDOCUMENTED} Models that cannot turn thinking off list "off" only by the policy's decision. Sonnet 5.5 off on Bedrock (between_tools there is not confirmed by a live call), on OpenRouter (no documented between_tools) and after a turn above low (A5c: between_tools cannot follow an effort change) is outside it.`,
   },
   histories: {
-    arbitrary: wireHistory,
-    runs: 25,
-    fixedSeeds: [1],
-    bases: 1,
+    enumerated: WIRE_HISTORIES,
     states: Object.keys(OFF_STATES),
-    constructed: [
-      {
-        name: "GPT-5.5 off",
-        enters: ["effort none on the API"],
-        build: at("direct", "openai:gpt-5.5"),
-      },
-      {
-        name: "Luna off through OpenRouter",
-        enters: ["effort none through OpenRouter"],
-        build: at("openrouter", "openrouter:openai/gpt-6-luna"),
-      },
-      {
-        name: "DeepSeek V4 Pro off",
-        enters: ["DeepSeek off"],
-        build: at("direct", "deepseek:deepseek-v4-pro"),
-      },
-      {
-        name: "Opus 5 off through OpenRouter",
-        enters: ["Claude off through OpenRouter"],
-        build: at("openrouter", "openrouter:anthropic/claude-opus-5"),
-      },
-      {
-        name: "Sonnet 5.5 off",
-        enters: ["Sonnet 5.5 off on its API"],
-        build: at("direct", "anthropic:claude-sonnet-5-5"),
-      },
-      {
-        name: "Gemini 3.6 Flash off",
-        enters: ["Gemini Flash minimal"],
-        build: at("direct", "google:gemini-3.6-flash"),
-      },
-      {
-        name: "Haiku 5.5 off",
-        enters: ["Haiku 5.5 off on its API"],
-        build: at("direct", "anthropic:claude-haiku-5-5"),
-      },
-    ],
   },
+  label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(OFF_STATES),
   model: (plan) => {
@@ -751,7 +625,7 @@ oracleProperty({
     {
       name: "Haiku 5.5 off sends adaptive low",
       law: "off is off",
-      history: { constructed: "Haiku 5.5 off" },
+      history: { enumerated: at("direct", "anthropic:claude-haiku-5-5") },
       corrupt: (trace) => {
         const low = trace.find((observation) => observation.checkpoint === "send low");
         return trace.map((observation) =>
@@ -781,6 +655,10 @@ oracleProperty({
     "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
     "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
     "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
     "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
     "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
     "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
@@ -806,24 +684,10 @@ oracleProperty({
       "A level that sets no thinking field (the provider's default) is not compared. Efforts compare on the one order every documented ladder shares (none, minimal, low, medium, high, xhigh, max).",
   },
   histories: {
-    arbitrary: wireHistory,
-    runs: 25,
-    fixedSeeds: [1],
-    bases: 1,
+    enumerated: WIRE_HISTORIES,
     states: Object.keys(MONOTONE_STATES),
-    constructed: [
-      {
-        name: "Opus 4.5's budgets",
-        enters: ["a budget ladder"],
-        build: at("direct", "anthropic:claude-opus-4-5"),
-      },
-      {
-        name: "Opus 5.5's efforts",
-        enters: ["an effort ladder"],
-        build: at("direct", "anthropic:claude-opus-5-5"),
-      },
-    ],
   },
+  label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(MONOTONE_STATES),
   // The law compares a plan's requests with each other; the level order is the whole model.
@@ -864,7 +728,7 @@ oracleProperty({
     {
       name: "medium and high swapped on Opus 5.5",
       law: "monotone",
-      history: { constructed: "Opus 5.5's efforts" },
+      history: { enumerated: at("direct", "anthropic:claude-opus-5-5") },
       corrupt: (trace) => {
         const medium = trace.find((observation) => observation.checkpoint === "send medium");
         const high = trace.find((observation) => observation.checkpoint === "send high");
@@ -897,6 +761,10 @@ oracleProperty({
     "src/common/utils/ai/providerOptions.ts#bedrockClaudeCapabilityModel",
     "src/common/utils/ai/providerOptions.ts#buildBedrockClaudeOptions",
     "src/common/utils/ai/providerOptions.ts#DIRECT_REASONING_BUILDERS",
+    "src/common/utils/ai/providerOptions.ts#meta",
+    "src/common/utils/ai/providerOptions.ts#deepseek",
+    "src/common/utils/ai/providerOptions.ts#moonshotai",
+    "src/common/utils/ai/providerOptions.ts#zai",
     "src/common/utils/ai/providerOptions.ts#deepseekV4Thinking",
     "src/common/utils/ai/providerOptions.ts#glm53ReasoningEffort",
     "src/common/utils/ai/providerOptions.ts#openaiCompatibleGlm53Options",
@@ -916,37 +784,32 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every model id, route and listed level, building and sending the request never throws, and sending the same inputs again gives the same thinking fields.",
+      "For every model id, route and level, listed or not, building and sending the request never throws, and sending the same inputs again gives the same thinking fields.",
     authority: `${DECISION}: L6 adopted as written.`,
     limits:
-      "A route that refuses to build a model (a missing key, an unknown Coder model) is not a throw. Two sends in one providers setup are compared, not two processes.",
+      "A route that refuses to build a model (a missing key, an unknown Coder model) is not a throw. Two sends in one process, each in a fresh providers setup, are compared, not two processes.",
   },
   histories: {
-    arbitrary: wireHistory,
-    runs: 25,
-    fixedSeeds: [1],
-    bases: 1,
+    enumerated: WIRE_HISTORIES,
     states: Object.keys(SAME_STATES),
-    constructed: [
-      {
-        name: "Opus 5.5 through a Coder Bedrock instance",
-        enters: ["a Coder instance"],
-        build: at("coder", "coder:prod-bedrock/claude-opus-5-5"),
-      },
-      {
-        name: "Haiku 5.5 on Bedrock with a version suffix",
-        enters: ["Bedrock Converse"],
-        build: at("bedrock", "bedrock:us.anthropic.claude-haiku-5-5-v1:0"),
-      },
-    ],
   },
+  label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(SAME_STATES),
   // Each level's second send is owed the first one's fields.
   model: () => undefined,
-  driver: (plan, observe) => driveLadder(plan, observe, true),
+  driver: async (plan, observe) => {
+    const setup = setupOf(plan.route);
+    const first = await ladderSends(setup, plan.cell.raw, plan.prior);
+    await withEnv(setup, async (env) => {
+      for (const level of LEVELS) {
+        observe(`send ${level}`, first.sends[level]);
+        observe(`again ${level}`, await send(env, plan.cell.raw, level, setup.mux, plan.prior));
+      }
+    });
+  },
   check: (_plan, observations) => {
-    for (const level of ladderIn(observations)) {
+    for (const level of LEVELS) {
       const first = readSend(observations, `send ${level}`, level);
       if ("verdict" in first) return first.verdict;
       const second = readSend(observations, `again ${level}`, level);
@@ -967,7 +830,7 @@ oracleProperty({
     {
       name: "a planted field that changes between sends",
       law: "no throw, same request",
-      history: { constructed: "Opus 5.5 through a Coder Bedrock instance" },
+      history: { enumerated: at("coder", "coder:prod-bedrock/claude-opus-5-5") },
       corrupt: (trace) =>
         trace.map((observation) => {
           const sent = observation.value as Sent;

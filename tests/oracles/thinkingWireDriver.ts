@@ -23,7 +23,7 @@ import { getModelStats, getModelStatsResolved } from "@/common/utils/tokens/mode
 import type { MuxMessage } from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
 import { Ok } from "@/common/types/result";
-import { CODER_URL, record, type Fields, type Level } from "./thinkingWireModel";
+import { CODER_URL, LEVELS, record, type Fields, type Level, type Prior } from "./thinkingWireModel";
 
 // A base URL from the host moves a route, and a host key must never reach a recorded request.
 for (const name of [
@@ -106,15 +106,19 @@ const coderOauthService = {
     ),
 } as unknown as CoderOauthService;
 
+/** A providers config, the route priority and the request options a send runs under. */
+export interface Setup {
+  providers: Fields;
+  routePriority: readonly string[];
+  mux?: Fields;
+}
+
 /** One providers setup: a temporary Xum root with its providers config and route priority. */
 export interface Env {
   factory: ProviderModelFactory;
   providers: () => ReturnType<ProviderService["getConfig"]>;
 }
-export async function withEnv<T>(
-  setup: { providers: Fields; routePriority: readonly string[] },
-  run: (env: Env) => Promise<T>
-): Promise<T> {
+export async function withEnv<T>(setup: Setup, run: (env: Env) => Promise<T>): Promise<T> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "thinking-wire-"));
   const config = new Config(root);
   const store = new ProvidersConfigStore(config.rootDir);
@@ -175,12 +179,12 @@ function settingsOf(body: unknown): Fields {
 const PROMPT: ModelMessage[] = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
 
 /** Earlier assistant turns of the conversation, as message preparation records their levels. */
-function historyOf(priorLevels: readonly Level[]): MuxMessage[] {
-  return priorLevels.map((level, index) => ({
+function historyOf(prior: Prior): MuxMessage[] {
+  return prior.map((level, index) => ({
     id: `assistant-${index}`,
     role: "assistant",
     parts: [{ type: "text", text: "ok" }],
-    metadata: { thinkingLevel: level },
+    metadata: level === null ? {} : { thinkingLevel: level },
   }));
 }
 
@@ -190,7 +194,7 @@ export async function send(
   raw: string,
   level: Level,
   mux: Fields | undefined,
-  priorLevels: readonly Level[]
+  prior: Prior
 ): Promise<Sent> {
   try {
     const pinned = await env.factory.createModelWithPinnedOptions(raw, {
@@ -203,7 +207,7 @@ export async function send(
     const providerOptions = buildProviderOptions(
       pinnedOptions.optionsModelString,
       level,
-      historyOf(priorLevels),
+      historyOf(prior),
       undefined,
       pinnedOptions.optionsMuxProviderOptions,
       "oracle-workspace",
@@ -252,4 +256,32 @@ export async function send(
   } catch (error) {
     return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
   }
+}
+
+/** The levels the picker lists for one model and every level's request. */
+export interface Ladder {
+  ladder: Level[];
+  sends: Record<Level, Sent>;
+}
+
+/**
+ * Every level's request of `raw` in one setup after `prior`, sent once per process and read by
+ * every law that judges it. A user picks only the listed levels, but a headless caller can send
+ * one the picker does not list (branchSummary sends "off" without asking the policy), so the
+ * no-throw law reads every level. Sending is deterministic, and the no-throw law sends each level
+ * again itself to show it.
+ */
+const ladders = new Map<string, Promise<Ladder>>();
+export function ladderSends(setup: Setup, raw: string, prior: Prior): Promise<Ladder> {
+  const key = JSON.stringify([setup, raw, prior]);
+  let ladder = ladders.get(key);
+  if (ladder === undefined) {
+    ladder = withEnv(setup, async (env) => {
+      const sends: Partial<Record<Level, Sent>> = {};
+      for (const level of LEVELS) sends[level] = await send(env, raw, level, setup.mux, prior);
+      return { ladder: ladderOf(env, raw), sends: sends as Record<Level, Sent> };
+    });
+    ladders.set(key, ladder);
+  }
+  return ladder;
 }

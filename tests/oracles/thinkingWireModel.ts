@@ -82,6 +82,10 @@ export const MODELS: readonly string[] = [
   "openai:gpt-5.5",
   "openai:gpt-5.5-2026-04-23",
   "openai:gpt-5.6-cyber",
+  // The ids the OpenAI SDK's reasoning rule names: an o-series id, a bare GPT-5 and a chat variant.
+  "openai:gpt-5",
+  "openai:gpt-5-chat-latest",
+  "openai:o3",
   "openai:gpt-4o",
   "google:gemini-4-carbon",
   "google:gemini-4-argon",
@@ -381,6 +385,18 @@ export const ROUTES: readonly Route[] = [
     upstream: () => null,
   },
 ];
+
+/** The levels an earlier turn recorded; null is a turn that recorded none. */
+export type Prior = readonly (Level | null)[];
+/**
+ * The earlier turns a history sends after. Only Claude Sonnet 5.5's request depends on them
+ * (A5c: between_tools only while the effort stayed pinned), so its cells take each kind of
+ * earlier turn and the others take none.
+ */
+const SONNET_PRIORS: readonly Prior[] = [[], ["off"], ["low"], [null], ["high"], ["low", "medium"]];
+export function priorsFor(id: string): readonly Prior[] {
+  return familyOf(id) === "claude-sonnet-5-5" ? SONNET_PRIORS : [[]];
+}
 
 /** One place a history can send from: a route, a canonical model id and the raw string. */
 export interface Cell {
