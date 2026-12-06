@@ -45,6 +45,9 @@ const PEER_PATH_RELATIONSHIPS: Record<PeerPathRelation, AgentMessageRelationship
   target_tagged: "tagged",
 };
 
+const isHighSurrogate = (unit: number): boolean => unit >= 0xd800 && unit <= 0xdbff;
+const isLowSurrogate = (unit: number): boolean => unit >= 0xdc00 && unit <= 0xdfff;
+
 /**
  * The sender of a family-message payload, read from the header that prepareFamilyMessage writes
  * before the sender's own bytes (so they cannot change it); null for any other text.
@@ -53,11 +56,12 @@ export function parseFamilyMessageSender(
   payload: string
 ): { senderWorkspaceId: string; relationship: AgentMessageRelationship } | null {
   const header = /^\[Untrusted family message from (child|sibling) task (\S+) \(/.exec(payload);
-  if (header == null) return null;
-  return {
-    senderWorkspaceId: header[2],
-    relationship: header[1] === "child" ? "descendant" : "sibling",
-  };
+  return header == null
+    ? null
+    : {
+        senderWorkspaceId: header[2],
+        relationship: header[1] === "child" ? "descendant" : "sibling",
+      };
 }
 
 export class AgentPeerMessageBroker {
@@ -196,9 +200,13 @@ export class AgentPeerMessageBroker {
 
   capTitle(title: string): string {
     // Titles are attacker-influenced and otherwise unbounded; keep them inside the untrusted row.
-    return title.length > TASK_FAMILY_MESSAGE_MAX_TITLE_CHARS
-      ? `${title.slice(0, TASK_FAMILY_MESSAGE_MAX_TITLE_CHARS)}…`
-      : title;
+    const max = TASK_FAMILY_MESSAGE_MAX_TITLE_CHARS;
+    if (title.length <= max) return title;
+    // Keep whole characters: half of a surrogate pair is invalid text in the request. A lone
+    // surrogate is a character of its own and stays.
+    const splitsPair =
+      isHighSurrogate(title.charCodeAt(max - 1)) && isLowSurrogate(title.charCodeAt(max));
+    return `${title.slice(0, splitsPair ? max - 1 : max)}…`;
   }
 
   withDeliveryLock<T>(targetId: string, fn: () => Promise<T>): Promise<T> {

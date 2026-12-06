@@ -379,6 +379,12 @@ function resolveAnthropicThinkingShape(
   };
 }
 
+/** Whether a Claude capability model thinks adaptively; the others take a manual budget. */
+export function anthropicModelUsesAdaptiveThinking(capabilityModel: string): boolean {
+  const [, capModelName = capabilityModel] = capabilityModel.split(":", 2);
+  return anthropicUsesAdaptiveThinking(capabilityModel, capModelName);
+}
+
 function anthropicUsesAdaptiveThinking(capabilityModel: string, capModelName: string): boolean {
   return (
     capModelName.includes("opus-4-6") ||

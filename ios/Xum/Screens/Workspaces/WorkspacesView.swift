@@ -294,15 +294,26 @@ struct SidebarAwareListStyle: ViewModifier {
 }
 
 extension StatusAppearance {
+    static let running = StatusAppearance(label: "Running", glyph: .spinner, color: XumColor.contentLink)
+    static let watching = StatusAppearance(label: "Watching", glyph: .pulse, color: XumColor.backgrounded)
+    static let heartbeat = StatusAppearance(label: "Heartbeat on", glyph: .symbol("waveform.path.ecg"),
+                                            color: XumColor.contentSecondary)
+
     /// The list's status marks (docs/03 §1): spinner running, question mark waiting on you,
-    /// triangle stopped with an error, check done, hollow circle idle, speech bubble for chats.
-    static func listMark(streaming: Bool, attention: Attention?, done: Bool, scratch: Bool) -> StatusAppearance {
-        if streaming { return StatusAppearance(label: "Running", glyph: .spinner, color: XumColor.contentLink) }
+    /// triangle stopped with an error, blue pulse watching (an armed bash monitor will wake it),
+    /// pulse line for a heartbeat, check done, hollow circle idle, speech bubble for chats.
+    static func listMark(streaming: Bool, attention: Attention?, watching: Bool = false, heartbeat: Bool = false,
+                         done: Bool, scratch: Bool) -> StatusAppearance {
+        if streaming { return .running }
         if let attention {
             return attention.isWaiting
                 ? StatusAppearance(label: "Waiting on you", glyph: .symbol("questionmark.circle"), color: XumColor.warning)
                 : StatusAppearance(label: "Error", glyph: .symbol("exclamationmark.triangle"), color: XumColor.destructive)
         }
+        // AgentListItem getVisualState: live but parked, so it reads apart from both.
+        if watching { return .watching }
+        // The web shows its heartbeat icon only on a row with no other state.
+        if heartbeat { return .heartbeat }
         if done { return StatusAppearance(label: "Done", glyph: .symbol("checkmark"), color: XumColor.contentSecondary) }
         return scratch
             ? StatusAppearance(label: "Chat", glyph: .symbol("bubble.left"), color: XumColor.contentSecondary)
@@ -335,6 +346,8 @@ struct WorkspaceRow: View {
         StatusAppearance.listMark(
             streaming: WorkspaceActivity.isRowActive(activity, delegated: delegated),
             attention: attention,
+            watching: (activity?.activeBashMonitorCount ?? 0) > 0,
+            heartbeat: workspace.heartbeatEnabled,
             done: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
             scratch: workspace.isScratch
         )
