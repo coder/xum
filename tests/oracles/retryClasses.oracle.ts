@@ -264,6 +264,14 @@ const TRANSIENT_SHAPES: readonly FailureShape[] = [
     TRANSIENT
   ),
   http("gateway 502", 502, undefined, "Bad Gateway", TRANSIENT),
+  // AWS API Gateway's own body: a message and no `error` object.
+  http(
+    "AWS API Gateway 504",
+    504,
+    (message) => ({ message }),
+    "Endpoint request timed out",
+    TRANSIENT
+  ),
   http("gateway 504", 504, gatewayBody(504), "Gateway Timeout", TRANSIENT),
   event("Anthropic overloaded_error event", "overloaded_error", 529, "Overloaded", TRANSIENT),
   event("Anthropic api_error event", "api_error", 500, "Internal server error", TRANSIENT),
@@ -365,6 +373,21 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
     NEVER
   ),
   http(
+    "Anthropic 400 input is too long",
+    400,
+    anthropicBody("invalid_request_error"),
+    "input is too long for requested model",
+    NEVER
+  ),
+  // Copilot and other OpenAI-compatible APIs count the prompt's tokens against the limit.
+  http(
+    "OpenAI-compatible 400 prompt token count",
+    400,
+    openAIBody("invalid_request_error", null),
+    "prompt token count of 210000 exceeds the limit of 200000",
+    NEVER
+  ),
+  http(
     "Anthropic 403 permission_error",
     403,
     anthropicBody("permission_error"),
@@ -409,6 +432,23 @@ const PERMANENT_SHAPES: readonly FailureShape[] = [
     openAIBody("invalid_request_error", "model_not_found"),
     "The model `gpt-nope` does not exist or you do not have access to it.",
     NEVER
+  ),
+  // OpenAI's Daybreak access programs (docs/config/providers.mdx, "Cyber mode"). Never retried;
+  // config-fixability is not judged here.
+  ...(
+    [
+      ["invalid_access_program", 400],
+      ["unsupported_access_program", 400],
+      ["access_program_not_enabled", 403],
+    ] as const
+  ).map(([code, status]) =>
+    http(
+      `OpenAI ${status} ${code}`,
+      status,
+      openAIBody("invalid_request_error", code),
+      `Program rejected (${code}).`,
+      NEVER
+    )
   ),
   http(
     "OpenAI 403 unsupported country",
@@ -1183,9 +1223,14 @@ oracleProperty({
         [
           "Anthropic 400 invalid_request_error",
           "Anthropic 400 prompt is too long",
+          "Anthropic 400 input is too long",
+          "OpenAI-compatible 400 prompt token count",
           "Gemini 403 PERMISSION_DENIED",
           "OpenAI 403 unsupported country",
           "OpenAI 404 model_not_found",
+          "OpenAI 400 invalid_access_program",
+          "OpenAI 400 unsupported_access_program",
+          "OpenAI 403 access_program_not_enabled",
         ] as const
       ).map((name) => ({
         name: `a typed 4xx: ${name}`,
