@@ -438,9 +438,9 @@ function dropDefaultToolCaller(block: unknown): unknown {
 
 /**
  * The AI SDK Anthropic converter sends a prompt-form `reasoning` part only as a signed
- * `thinking` block or a `redacted_thinking` block. A part with neither (the `"..."`
- * placeholder ensureAnthropicThinkingBeforeToolCalls adds before tool calls on rebuild) is
- * dropped with a warning, so it never reaches Anthropic and must not count as a block.
+ * `thinking` block or a `redacted_thinking` block. A part with neither (reasoning persisted
+ * without a signature, e.g. by an interrupted stream) is dropped with a warning, so it never
+ * reaches Anthropic and must not count as a block.
  */
 function isUnsentReasoning(part: unknown): boolean {
   if (!isRecord(part) || part.type !== "reasoning") return false;
