@@ -1079,6 +1079,10 @@ function openrouterErrors(docs: Documented, reasoning: Fields | undefined): stri
   // R1j: "Claude accepts `low`, `medium`, `high`, `xhigh`, and `max` (... `none` is rejected)".
   if (docs.claude && reasoning.effort === "none")
     errors.push("R1j effort none on Claude (rejected)");
+  // R1k: `enabled: false` is Claude's `thinking: {type: "disabled"}`, which A4 says some reject.
+  if (docs.claude?.disabled === "never" && reasoning.enabled === false) {
+    errors.push("R1k reasoning disabled on a Claude model that rejects disabled thinking (A4)");
+  }
   return errors;
 }
 
