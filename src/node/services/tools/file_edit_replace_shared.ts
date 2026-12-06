@@ -12,7 +12,7 @@ import {
 } from "@/common/types/tools";
 import { occurrenceOffsets } from "@/common/utils/occurrenceOffsets";
 
-import { convertNewlines, detectFileEol, normalizeNewlinesToLF } from "./eol";
+import { convertNewlines, detectFileEol, type FileEol } from "./eol";
 
 interface OperationMetadata {
   edits_applied: number;
@@ -131,40 +131,63 @@ function editFailed(error: string, next: string): OperationError {
 }
 
 /**
- * A file's text with each line break (`\r\n`, or a `\r` or `\n` alone) read as one `\n` (#1580),
- * so a needle's LF text found in it matches any break of the file and never starts or ends
- * inside a `\r\n`. A needle is searched for as text, never compiled into a pattern: its size is
- * the model's to choose.
+ * A file's text with every line break spelled the file's way (`eol`: CRLF when it has one, else
+ * LF), so a needle spelled that way, found in it, matches any break of the file (#1580) and never
+ * starts or ends inside a `\r\n`. A needle is searched for as text, never compiled into a
+ * pattern: its size is the model's to choose.
  */
 export interface LineBreakView {
+  eol: FileEol;
   text: string;
-  /** The file's index for an index of `text`; ask in increasing order, it walks the file once. */
-  at: (index: number) => number;
+  /**
+   * Turns `parts` (the text before, between and after copies `gap` characters long, in order) into
+   * the file's own text, in place: each break the file spells otherwise is spelled back, and one
+   * inside a copy goes with the copy.
+   */
+  restore: (parts: string[], gap: number) => void;
 }
 
-// Where `lineBreakView` puts the pair after the last one: beyond any string's length, and a small
-// integer, which keeps `at` on integer arithmetic (Infinity made it about twice as slow).
-const NO_MORE_PAIRS = 1_073_741_823;
+// The breaks a file of each style spells otherwise, one character each: a lone `\r` or `\n` in a
+// CRLF file, and a `\r` in an LF file (which has no `\r\n`).
+const OTHER_BREAKS: Record<FileEol, RegExp> = { "\r\n": /\r(?!\n)|(?<!\r)\n/, "\n": /\r/ };
 
 export function lineBreakView(content: string): LineBreakView {
-  // Neither the text nor `at` keeps anything per pair, and no regex replaces a million of them
-  // (Codex security review: an array of every `\r\n` and two replaces took 43 MiB on a 1 MiB
-  // file of CRLF). `at` reads the pairs one at a time from a global regex's `lastIndex`, so a
-  // file without one costs a single native scan.
-  const pairs = /\r\n/g;
-  // Past the last pair the regex would start over, so it is never tested again.
-  const nextPairEnd = () => (pairs.test(content) ? pairs.lastIndex : NO_MORE_PAIRS);
-  let passed = 0;
-  let pairEnd = nextPairEnd();
+  const eol = detectFileEol(content);
+  // The file between the breaks it spells otherwise. A file that spells every break one way is
+  // one run, its own text, and `restore` has nothing to do (Codex security review: a view that
+  // spelled every break as LF cost a 1 MiB CRLF file 2 to 4 times what main's search took).
+  const runs = content.split(OTHER_BREAKS[eol]);
   return {
-    text: content.split("\r\n").join("\n").split("\r").join("\n"),
-    at: (index) => {
-      // A pair is two characters of the file and one of `text`, `passed` characters to the left.
-      while (pairEnd - 2 - passed < index) {
-        passed++;
-        pairEnd = nextPairEnd();
+    eol,
+    text: runs.join(eol),
+    restore: (parts, gap) => {
+      let k = 0;
+      // Where parts[k] starts in `text`, and parts[k] up to `from` as the file spells it.
+      let start = 0;
+      let done = "";
+      let from = 0;
+      // Where the next other break is in `text`, and in the file.
+      let at = 0;
+      let atFile = 0;
+      for (let i = 0; i !== runs.length - 1; i++) {
+        at += runs[i].length;
+        atFile += runs[i].length;
+        // Finish the parts, and pass the copies, that end before it.
+        while (start + parts[k].length + gap <= at) {
+          start += parts[k].length + gap;
+          parts[k] = done + parts[k].slice(from);
+          k++;
+          done = "";
+          from = 0;
+        }
+        if (at < start + parts[k].length) {
+          done += parts[k].slice(from, at - start) + content[atFile];
+          from = at - start + eol.length;
+        }
+        at += eol.length;
+        atFile++;
       }
-      return index + passed;
+      parts[k] = done + parts[k].slice(from);
     },
   };
 }
@@ -178,8 +201,8 @@ export function handleStringReplace(
 ): OperationOutcome {
   const replaceCount = args.replace_count ?? 1;
   const file = lineBreakView(originalContent);
-  const needle = normalizeNewlinesToLF(args.old_string);
-  const replacement = convertNewlines(args.new_string, detectFileEol(originalContent));
+  const needle = convertNewlines(args.old_string, file.eol);
+  const replacement = convertNewlines(args.new_string, file.eol);
 
   // The text around the copies replace_count counts, left to right without overlap.
   const parts = file.text.split(needle);
@@ -207,20 +230,15 @@ export function handleStringReplace(
     );
   }
 
-  // Each part before a replaced copy becomes the file's own text it covers, the rest of the file
-  // follows the last one, and one join puts the replacement between them, as main's split and
-  // join does (Codex security review: a `+=` per copy took 98 MiB on a megabyte of copies). The
-  // copies are found in the original text, so none is found inside a replacement that holds
+  // The copies past replace_count stay, with the text between them, in the last part. Then each
+  // part reads as the file does, and one join puts the replacement between them, as main's split
+  // and join does (Codex security review: a `+=` per copy took 98 MiB on a megabyte of copies).
+  // The copies are found in the original text, so none is found inside a replacement that holds
   // old_string.
   const replaced = replaceCount === -1 ? copies : replaceCount;
-  let at = 0;
-  for (let k = 0; k < replaced; k++) {
-    const length = parts[k].length;
-    parts[k] = originalContent.slice(file.at(at), file.at(at + length));
-    at += length + needle.length;
-  }
-  parts[replaced] = originalContent.slice(file.at(at));
+  parts[replaced] = parts.slice(replaced).join(needle);
   parts.length = replaced + 1;
+  file.restore(parts, needle.length);
 
   return {
     success: true,

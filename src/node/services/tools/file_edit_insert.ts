@@ -11,7 +11,7 @@ import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { generateDiff, resolvePathWithinCwd, validatePlanModeAccess } from "./fileCommon";
 import { executeFileEditOperation } from "./file_edit_operation";
 import { lineBreakView, whitespaceMismatchHint } from "./file_edit_replace_shared";
-import { convertNewlines, detectFileEol, normalizeNewlinesToLF } from "./eol";
+import { convertNewlines } from "./eol";
 import { fileExists } from "@/node/utils/runtime/fileExists";
 import { writeFileString } from "@/node/utils/runtime/helpers";
 import { RuntimeError } from "@/node/runtime/Runtime";
@@ -215,7 +215,7 @@ function insertContent(
   const label = after ? "insert_after" : "insert_before";
 
   const file = lineBreakView(originalContent);
-  const needle = normalizeNewlinesToLF(anchor);
+  const needle = convertNewlines(anchor, file.eol);
   const first = file.text.indexOf(needle);
   if (first === -1) {
     return guardFailure(
@@ -229,10 +229,9 @@ function insertContent(
     );
   }
 
-  const at = file.at(after ? first + needle.length : first);
-  const insertion = convertNewlines(contentToInsert, detectFileEol(originalContent));
-  return {
-    success: true,
-    newContent: originalContent.slice(0, at) + insertion + originalContent.slice(at),
-  };
+  // The text before and after the insertion point, read back as the file spells it.
+  const at = after ? first + needle.length : first;
+  const parts = [file.text.slice(0, at), file.text.slice(at)];
+  file.restore(parts, 0);
+  return { success: true, newContent: parts.join(convertNewlines(contentToInsert, file.eol)) };
 }

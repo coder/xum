@@ -27,17 +27,20 @@
  * spelling is a second; counts of 2 and more and -1 take copies left to right without overlap.
  * The byte round trip: only UTF-8 text reads and writes back byte for byte.
  *
- * For every file whose breaks are all LF or all CRLF and every accepted replace, only the matched
- * text changes: the first replace_count copies ("default 1; -1 = all") become new_string in the
- * file's style, and edits_applied counts them. For every edit the input schema or execute refuses,
+ * For every text file, whatever its breaks, and every accepted replace, only the matched text
+ * changes: the first replace_count copies ("default 1; -1 = all") become new_string in the file's
+ * style, every other byte keeps its spelling, and edits_applied counts the copies (for a file that
+ * mixes breaks or holds a lone CR, Decision by the oracle program lead under delegation from Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-06). For every edit the input schema or execute refuses,
  * the path keeps its bytes, its absence or its directory ("EDIT FAILED - file was NOT modified.").
  * For every replace with k copies, replace_count decides acceptance: absent or 1 needs one place,
  * -1 needs k >= 1, a count from 2 needs count <= k. Decision by Thomas Kosiewski (GitHub ThomasK33),
  * 2026-12-05: replace_count 0 or below -1 and an empty old_string are refused, overlapping copies
  * and both spellings of a mixed file count toward the one place, and a lone `\r` is a break. For
  * every insert into an existing file, the content lands immediately before or after its anchor's
- * one place, in the file's style. For every insert into a missing or empty file, no anchor writes
- * exactly the content and an anchor is refused, the path left missing or empty (the same Decision).
+ * one place, in the file's style, every other byte kept. For every insert into a missing or empty
+ * file, no anchor writes exactly the content and an anchor is refused, the path left missing or
+ * empty (the same Decision).
  * For every all-CRLF (or all-LF) file and every accepted edit, written with any breaks, the line
  * ending style survives: no bare CR, no bare LF (PR #1580). For every accepted edit a leading BOM
  * stays, and every file that is not valid UTF-8 is refused untouched, its refusal advising bash
@@ -54,19 +57,20 @@
  * The model reads the history's lines, break style, BOM flag and edit text, never production. The
  * driver writes the bytes to a temp file, parses the arguments with the tool's own input schema
  * (the way a model's call arrives), runs execute on a local runtime, and observes the schema's
- * answer and issues, the result and the file read back from disk. Needles are slices of the
- * file's LF text in every break spelling, slices of its stored text (`\r` included, as file_read
- * shows it), vocabulary, or a huge needle (a call's size is the model's: 200 000 line breaks, or a
+ * answer and issues, the result and the file read back from disk. A file's breaks are all LF, all
+ * CRLF, all lone CR, or a mix of CRLF, LF and lone CR. Needles are slices of the file's LF
+ * text in every break spelling, slices of its stored text (`\r` included, as file_read shows it),
+ * vocabulary, or a huge needle (a call's size is the model's: 200 000 line breaks, or a
  * 50 000-character word), with their whitespace reshaped for the hint. Constructed histories reach
  * the edges: the line-delete idiom, a line copied with its `\r`, an anchor once in each spelling
- * of a mixed file, `aa` in `aaa`, a BOM, a Latin-1 byte on another line, counts 0 and -2, an empty
+ * of a mixed file, copies and an anchor in a mixed file that start at a lone LF, a needle across a
+ * lone CR, `aa` in `aaa`, a BOM, a Latin-1 byte on another line, counts 0 and -2, an empty
  * old_string over an emoji, a near match that starts with an emoji or whose first word also
  * starts an earlier line, a needle word that the file splits with a space, files of 1 MiB and
  * 1 MiB + 1, a file of one-letter words whose one near match the search reaches at its last step,
  * one copy past it, or a megabyte past it, a new_string holding old_string (#3763), and `$&`.
  *
- * Limits. A mixed file's new text takes CRLF, and no rule says which style each region should
- * keep, so such files are judged only by the acceptance laws; lone-CR files are not generated.
+ * Limits. The hint's histories hold no lone CR, so the line it names is counted by LF alone.
  * Only the local runtime is driven: SSH and Docker stream the same stored bytes into the same
  * decode. The search's time is not measured: its budget shows in the note. Error and advice text,
  * except the rule and field a schema issue names, and UTF-16 files, are not judged.
@@ -86,6 +90,8 @@ import { createFileEditReplaceStringTool } from "@/node/services/tools/file_edit
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const HINT_DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const LONE_CR_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 
 // ---------------------------------------------------------------------------------------------
 // Vocabulary. Files are lines from LINES; edit text (new_string, content, and needles that are
@@ -172,7 +178,8 @@ const utf8Bytes = (text: string): string => Buffer.from(text, "utf8").toString("
 // Histories
 // ---------------------------------------------------------------------------------------------
 
-type Style = "lf" | "crlf" | "mixed";
+/** "mixed": each break CRLF or LF; "cr": every break a lone CR; "mixed-cr": CRLF, LF or a lone CR. */
+type Style = "lf" | "crlf" | "mixed" | "cr" | "mixed-cr";
 type Spelling = "lf" | "crlf" | "cr" | "mix";
 type Whitespace = "kept" | "tabs" | "spaces" | "joined" | "trailing";
 type Count = "absent" | null | number;
@@ -193,6 +200,8 @@ interface FileHistory {
   style: Style;
   /** In a mixed file, whether the break after each line is CRLF. */
   crlfAt: boolean[];
+  /** In a mixed-cr file, whether the break after each line, when it is not CRLF, is a lone CR. */
+  crAt: boolean[];
   finalBreak: boolean;
   bom: boolean;
 }
@@ -297,6 +306,7 @@ const fileArb = (styles: readonly Style[]): fc.Arbitrary<FileHistory> =>
     lines: fc.array(fc.nat({ max: LINES.length - 1 }), { maxLength: MAX_LINES }),
     style: fc.constantFrom(...styles),
     crlfAt: fc.array(fc.boolean(), { minLength: MAX_LINES, maxLength: MAX_LINES }),
+    crAt: fc.array(fc.boolean(), { minLength: MAX_LINES, maxLength: MAX_LINES }),
     finalBreak: fc.boolean(),
     bom: fc.boolean(),
   });
@@ -323,6 +333,8 @@ const historyArb = (
 
 const SINGLE: readonly Style[] = ["lf", "crlf"];
 const ANY_STYLE: readonly Style[] = ["lf", "crlf", "mixed"];
+// With the files that hold a lone CR (LONE_CR_DECISION), for the laws that judge them.
+const EVERY_STYLE: readonly Style[] = [...ANY_STYLE, "cr", "mixed-cr"];
 const textKind = fc.constant<FileKind>("text");
 const anyEdit = (changed: number) => fc.oneof(replaceArb(changed), insertArb(changed));
 
@@ -332,7 +344,7 @@ const anyEdit = (changed: number) => fc.oneof(replaceArb(changed), insertArb(cha
 
 interface Segment {
   text: string;
-  brk: "" | "\n" | "\r\n";
+  brk: "" | "\n" | "\r\n" | "\r";
 }
 type PlanFile =
   | { kind: "missing" }
@@ -374,12 +386,29 @@ const RESHAPED: Record<Whitespace, (text: string) => string> = {
   trailing: (text) => text.replace(/\r\n|\r|\n/g, " $&"),
 };
 
+function breakAfter(file: FileHistory, index: number): Segment["brk"] {
+  const notCrlf = file.crAt[index] ? "\r" : "\n";
+  const breaks: Record<Style, Segment["brk"]> = {
+    lf: "\n",
+    crlf: "\r\n",
+    cr: "\r",
+    mixed: file.crlfAt[index] ? "\r\n" : "\n",
+    "mixed-cr": file.crlfAt[index] ? "\r\n" : notCrlf,
+  };
+  return breaks[file.style];
+}
+
 function segmentsOf(file: FileHistory): Segment[] {
-  return file.lines.map((line, index) => {
-    const crlf = file.style === "crlf" || (file.style === "mixed" && file.crlfAt[index]);
+  const segments = file.lines.map((line, index): Segment => {
     const last = index === file.lines.length - 1;
-    return { text: LINES[line], brk: last && !file.finalBreak ? "" : crlf ? "\r\n" : "\n" };
+    return { text: LINES[line], brk: last && !file.finalBreak ? "" : breakAfter(file, index) };
   });
+  // A lone CR, then an empty line's LF, would be stored as one CRLF pair: that CR is written as LF.
+  segments.forEach((segment, index) => {
+    const next = segments[index + 1];
+    if (segment.brk === "\r" && next?.text === "" && next.brk === "\n") segment.brk = "\n";
+  });
+  return segments;
 }
 const storedText = (segments: readonly Segment[]): string =>
   segments.map((segment) => segment.text + segment.brk).join("");
@@ -848,6 +877,7 @@ const TAGS = [
   "LF file",
   "CRLF file",
   "mixed file",
+  "file with a lone CR",
   "BOM file",
   "empty file",
   "missing file",
@@ -903,9 +933,10 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
   if (file.kind === "text") {
     const brks = file.segments.map((segment) => segment.brk).filter((brk) => brk !== "");
     const crlf = brks.filter((brk) => brk === "\r\n").length;
-    tag("LF file", brks.length > 0 && crlf === 0);
+    tag("LF file", brks.length > 0 && brks.every((brk) => brk === "\n"));
     tag("CRLF file", crlf > 0 && crlf === brks.length);
-    tag("mixed file", crlf > 0 && crlf < brks.length);
+    tag("mixed file", new Set(brks).size > 1);
+    tag("file with a lone CR", brks.includes("\r"));
     tag("BOM file", file.bom);
     tag("empty file", file.bytes === "");
     tag("too large", file.bytes.length > MAX_FILE_BYTES);
@@ -1007,17 +1038,23 @@ const reached = (plan: Plan, _trace: unknown, expected: Expected) => tagsOf(plan
 // ---------------------------------------------------------------------------------------------
 
 const lineList = (names: readonly string[]) => names.map((name) => named(LINES, name));
-const crlfAtOf = (crlf: readonly boolean[] = []): boolean[] =>
+const flagsOf = (crlf: readonly boolean[] = []): boolean[] =>
   Array.from({ length: MAX_LINES }, (_, index) => crlf[index] ?? false);
 function fileOf(
   style: Style,
   names: readonly string[],
-  options: { finalBreak?: boolean; bom?: boolean; crlfAt?: readonly boolean[] } = {}
+  options: {
+    finalBreak?: boolean;
+    bom?: boolean;
+    crlfAt?: readonly boolean[];
+    crAt?: readonly boolean[];
+  } = {}
 ): FileHistory {
   return {
     lines: lineList(names),
     style,
-    crlfAt: crlfAtOf(options.crlfAt),
+    crlfAt: flagsOf(options.crlfAt),
+    crAt: flagsOf(options.crAt),
     finalBreak: options.finalBreak ?? true,
     bom: options.bom ?? false,
   };
@@ -1141,18 +1178,21 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file whose breaks are all LF or all CRLF and every replace the tool accepts, the file afterwards is the model's: the first replace_count copies of old_string's LF text in the file's LF text, read left to right without overlap (all of them for -1), replaced by new_string's LF text, every break written in the file's style; and edits_applied is the number of copies replaced.",
+      "For every text file, its breaks all LF, all CRLF, a mix of CRLF, LF and lone CR, or all lone CR, and every replace the tool accepts, the file afterwards is the model's: the first replace_count copies of old_string's LF text in the file's LF text, read left to right without overlap (all of them for -1), replaced by new_string's LF text with every break in the file's style (CRLF when it holds any, else LF), and every other byte the file's own, each break in its own spelling; and edits_applied is the number of copies replaced.",
     authority:
       'toolDefinitions.ts file_edit_replace_string: "Replace exact text in a file", replace_count "Occurrences to replace (default 1; -1 = all)"; file_edit_replace_shared.ts handleStringReplace ("CRLF files can be edited using model-generated LF strings", rebuilding from the pre-split parts so matching cannot resume inside just-inserted text, #3763); file_edit_replace_shared.test.ts replace_count tests; file_edit_replace.test.ts "matches LF args against a CRLF file and preserves CRLF". ' +
-      `${DECISION}: every \\r\\n, \\r and \\n of file and edit text is one line break (F-DQ7 A).`,
+      `${DECISION}: every \\r\\n, \\r and \\n of file and edit text is one line break (F-DQ7 A). ` +
+      `${LONE_CR_DECISION}: a file that mixes break styles or holds a lone CR keeps every byte outside the replaced copies, and its new text takes the file's style.`,
     limits:
-      "Files with both break styles are judged only by the acceptance laws: which style new text takes in such a file's regions is not established. Files with a lone CR break are not generated.",
+      "A replace the tool refuses is the refusal and acceptance laws'. Which spelling new text in a mixed file should take, other than the file's style, is not asked.",
   },
   histories: {
-    arbitrary: historyArb(textKind, SINGLE, replaceArb(1)),
+    arbitrary: historyArb(textKind, EVERY_STYLE, replaceArb(1)),
     ...RUNS,
     ...reach([
       "CRLF file",
+      "mixed file",
+      "file with a lone CR",
       "BOM file",
       "needle cuts a CRLF pair",
       "old_string across a line break",
@@ -1218,6 +1258,29 @@ oracleProperty({
           replaceOf(lfSlice(6, 4), editText("X"))
         ),
       },
+      {
+        // `v\nk\rv\r\nk\r\n`: each copy of `\nk` starts with its break, the first a lone LF, and a
+        // lone CR follows it. Both lone breaks are the CRLF file's other spelling.
+        name: "copies in a mixed file that start at a lone LF, one before a lone CR",
+        enters: ["mixed file", "file with a lone CR", "old_string across a line break"],
+        build: built(
+          "text",
+          fileOf("mixed-cr", ["v", "k", "v", "k"], {
+            crlfAt: [false, false, true, true],
+            crAt: [false, true],
+          }),
+          replaceOf(lfSlice(1, 2), editText("X"), -1)
+        ),
+      },
+      {
+        name: "old_string across a lone CR in a file without CRLF",
+        enters: ["file with a lone CR", "old_string across a line break"],
+        build: built(
+          "text",
+          fileOf("cr", ["alpha", "beta", "gamma"]),
+          replaceOf(lfSlice(0, 10), editText("X"))
+        ),
+      },
     ],
   },
   ...COMMON,
@@ -1249,6 +1312,14 @@ oracleProperty({
       law: ONLY_THE_MATCH,
       history: { constructed: "a CRLF line deleted with its leading break" },
       corrupt: (trace) => withFile(trace, "alpha\r\r\nbeta\r\n"),
+    },
+    {
+      name: "the lone CR after a copy written as CRLF",
+      law: ONLY_THE_MATCH,
+      history: {
+        constructed: "copies in a mixed file that start at a lone LF, one before a lone CR",
+      },
+      corrupt: (trace) => withFile(trace, "vX\r\nvX\r\n"),
     },
     {
       name: "edits_applied counts one copy too many",
@@ -1309,7 +1380,7 @@ oracleProperty({
     limits: "An edit that execute accepts is judged by the other laws.",
   },
   histories: {
-    arbitrary: historyArb(anyKind, ANY_STYLE, anyEdit(2)),
+    arbitrary: historyArb(anyKind, EVERY_STYLE, anyEdit(2)),
     ...RUNS,
     ...reach(["too large", "not UTF-8", "directory", "missing file", "not unique"]),
     constructed: [
@@ -1385,14 +1456,14 @@ oracleProperty({
       "For every replace, with k the copies of old_string's LF text in the file's LF text, the tool accepts exactly when replace_count is absent or 1 and k is 1 counting overlapping copies (`aa` is twice in `aaa`), replace_count is -1 and k >= 1, or 2 <= replace_count <= k counting left to right without overlap; replace_count 0 or below -1 and an empty old_string are refused, and copies count in both break spellings of a file that mixes them.",
     authority:
       'toolDefinitions.ts file_edit_replace_string: "Fails if old_string is missing, or not unique while replace_count is 1", replace_count "Occurrences to replace (default 1; -1 = all)"; file_edit_replace_shared.ts handleStringReplace. ' +
-      `${DECISION}: replace_count 0 or below -1 is refused by the schema (F-DQ1 A); an empty old_string is refused by the schema (F-DQ2 A); a match must be unique across both spellings of the line ending (F-DQ5 A); for a count of 1 overlapping copies count toward uniqueness, counts of 2 and more and -1 stay left to right without overlap (F-DQ6 A).`,
-    limits:
-      "Files with a lone CR break are not generated. Files over the size limit are judged by the refusal law.",
+      `${DECISION}: replace_count 0 or below -1 is refused by the schema (F-DQ1 A); an empty old_string is refused by the schema (F-DQ2 A); a match must be unique across both spellings of the line ending (F-DQ5 A); for a count of 1 overlapping copies count toward uniqueness, counts of 2 and more and -1 stay left to right without overlap (F-DQ6 A); every \\r\\n, \\r and \\n of file and edit text is one line break (F-DQ7 A). ` +
+      `${LONE_CR_DECISION}: files that hold a lone CR are generated.`,
+    limits: "Files over the size limit are judged by the refusal law.",
   },
   histories: {
     arbitrary: historyArb(
       fc.constantFrom<FileKind>("text", "text", "text", "empty", "missing"),
-      ANY_STYLE,
+      EVERY_STYLE,
       replaceArb(1)
     ),
     ...RUNS,
@@ -1405,6 +1476,7 @@ oracleProperty({
       "replace_count 1",
       "replace_count above 1",
       "replace_count -1",
+      "file with a lone CR",
     ]),
     constructed: [
       {
@@ -1469,6 +1541,15 @@ oracleProperty({
           replaceOf(lfSlice(0, 1), editText("X"), -1)
         ),
       },
+      {
+        name: "old_string across a lone CR in a file without CRLF",
+        enters: ["file with a lone CR"],
+        build: built(
+          "text",
+          fileOf("cr", ["alpha", "beta", "gamma"]),
+          replaceOf(lfSlice(0, 10), editText("X"))
+        ),
+      },
     ],
   },
   ...COMMON,
@@ -1497,6 +1578,13 @@ oracleProperty({
       corrupt: (trace) =>
         withResult(trace, { returned: { success: true, edits_applied: 1 }, valid: true }),
     },
+    {
+      name: "old_string across a lone CR not found",
+      law: COUNT_DECIDES,
+      history: { constructed: "old_string across a lone CR in a file without CRLF" },
+      corrupt: (trace) =>
+        withResult(trace, { returned: { success: false, error: "not found" }, valid: true }),
+    },
   ],
 });
 
@@ -1514,12 +1602,12 @@ oracleProperty({
       "For every insert into an existing file, the tool accepts exactly when it names one anchor whose LF text occurs once in the file's LF text, counting overlapping copies and both break spellings of a file that mixes them; the content, its breaks in the file's style (CRLF when the file holds any), then lands immediately before (insert_before) or after (insert_after) that copy, every other byte as it was. A non-empty file without an anchor refuses the insert.",
     authority:
       'toolDefinitions.ts file_edit_insert: "In a non-empty file, anchor with exactly one of insert_before or insert_after", "Anchors must match once", insert_before "content goes immediately before it", insert_after "content goes immediately after it"; file_edit_insert.test.ts "inserts content using insert_after guard when file uses CRLF" and "fails when guard matches multiple times". ' +
-      `${DECISION}: a match must be unique across both spellings of the line ending (F-DQ5 A); overlapping copies count toward an anchor's uniqueness (F-DQ6 A); a lone \\r in edit text is a line break (F-DQ7 A).`,
-    limits:
-      "Files with a lone CR break are not generated. Missing and empty files are the missing-or-empty law's.",
+      `${DECISION}: a match must be unique across both spellings of the line ending (F-DQ5 A); overlapping copies count toward an anchor's uniqueness (F-DQ6 A); a lone \\r in edit text is a line break (F-DQ7 A). ` +
+      `${LONE_CR_DECISION}: files that hold a lone CR are generated, and every byte outside the content stays.`,
+    limits: "Missing and empty files are the missing-or-empty law's.",
   },
   histories: {
-    arbitrary: historyArb(textKind, ANY_STYLE, insertArb(1)),
+    arbitrary: historyArb(textKind, EVERY_STYLE, insertArb(1)),
     ...RUNS,
     ...reach([
       "insert_after",
@@ -1530,6 +1618,7 @@ oracleProperty({
       "needle in both spellings",
       "needle cuts a CRLF pair",
       "mixed file",
+      "file with a lone CR",
     ]),
     constructed: [
       {
@@ -1579,6 +1668,25 @@ oracleProperty({
           "text",
           fileOf("crlf", ["alpha", "beta", "gamma"]),
           insertOf("after", storedSlice(7, 5), editText("\nfoo"))
+        ),
+      },
+      {
+        // `v\nk\r\nv\r\n`: the content goes before the lone LF, which stays.
+        name: "insert_before an anchor that starts at a lone LF of a CRLF file",
+        enters: ["mixed file", "insert_before"],
+        build: built(
+          "text",
+          fileOf("mixed", ["v", "k", "v"], { crlfAt: [false, true, true] }),
+          insertOf("before", lfSlice(1, 2), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor across a lone CR in a file without CRLF",
+        enters: ["file with a lone CR", "insert_after"],
+        build: built(
+          "text",
+          fileOf("cr", ["alpha", "beta", "gamma"]),
+          insertOf("after", lfSlice(0, 10), editText("X"))
         ),
       },
       {
@@ -1753,7 +1861,7 @@ oracleProperty({
       'PR #1580 (ecd05e4c3, CRLF files edited with LF strings keep CRLF); file_edit_replace.test.ts "matches LF args against a CRLF file and preserves CRLF"; file_edit_insert.test.ts "inserts content using insert_after guard when file uses CRLF". ' +
       `${DECISION}: a lone \\r in edit text is a line break (F-DQ7 A).`,
     limits:
-      "Files that mix break styles, or hold a lone CR, are not judged by this law. A file without a line break has no style to keep: the missing-or-empty law owns the empty file, and the matched-text law a one-line one.",
+      "Files that mix break styles, or hold a lone CR, have no one style to keep: the matched-text and insert laws judge their bytes. A file without a line break has no style to keep: the missing-or-empty law owns the empty file, and the matched-text law a one-line one.",
   },
   histories: {
     arbitrary: historyArb(textKind, SINGLE, anyEdit(1)),
@@ -1985,7 +2093,7 @@ oracleProperty({
     authority:
       'file_edit_replace_shared.ts whitespaceMismatchHint (#2732): "It names the 1-based line where the whitespace-insensitive match starts", "Two near matches: naming the first could send the retry to the wrong block"; file_edit_replace_shared.test.ts "names the line of a whitespace-only mismatch" and "names no line when nothing matches even ignoring whitespace"; file_edit_insert.test.ts "names the line of a guard that differs only in whitespace".',
     limits:
-      "A needle of more than 200 tokens, and a search that needs a step past its budget, get the generic note, which their own laws judge. A needle of whitespace only has no place. Lines are counted by LF, as no generated file holds a lone CR.",
+      "A needle of more than 200 tokens, and a search that needs a step past its budget, get the generic note, which their own laws judge. A needle of whitespace only has no place. Lines are counted by LF: the hint's histories hold no lone CR.",
   },
   histories: {
     arbitrary: hintHistories,
@@ -2381,7 +2489,7 @@ oracleProperty({
     limits: "Runtimes other than the local one are not driven.",
   },
   histories: {
-    arbitrary: historyArb(anyKind, ANY_STYLE, anyEdit(2)),
+    arbitrary: historyArb(anyKind, EVERY_STYLE, anyEdit(2)),
     ...RUNS,
     ...reach([
       "random bytes",
