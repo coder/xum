@@ -6,6 +6,8 @@ import SwiftUI
 struct StatusAppearance: Equatable {
     enum Glyph: Equatable {
         case spinner
+        /// The web sidebar's live dot, pulsing (`PulseDot`).
+        case pulse
         case symbol(String)
     }
 
@@ -48,6 +50,7 @@ struct StatusGlyph: View {
         Group {
             switch appearance.glyph {
             case .spinner: WorkingSpinner(color: appearance.color, size: size)
+            case .pulse: PulseDot(color: appearance.color, size: size / 2)
             case .symbol(let name):
                 Image(systemName: name)
                     .font(.system(size: size * 0.8, weight: .regular))
@@ -153,12 +156,113 @@ final class SpinnerArcView: UIView {
         turn.fromValue = 0
         turn.toValue = 2 * Double.pi
         turn.duration = 1
-        turn.repeatCount = .infinity
-        turn.isRemovedOnCompletion = false
-        // Whole seconds of the media clock start each turn, so a re-added animation is in phase.
-        let now = arc.convertTime(CACurrentMediaTime(), from: nil)
-        turn.beginTime = now - now.truncatingRemainder(dividingBy: 1)
-        arc.add(turn, forKey: Self.turnKey)
+        arc.addInClockPhase(turn, forKey: Self.turnKey)
+    }
+}
+
+extension CALayer {
+    /// Repeats `animation` forever with each cycle starting on a whole multiple of its duration
+    /// on the media clock, so a re-added animation continues in phase and every copy on screen
+    /// moves together.
+    func addInClockPhase(_ animation: CAAnimation, forKey key: String) {
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        let now = convertTime(CACurrentMediaTime(), from: nil)
+        animation.beginTime = now - now.truncatingRemainder(dividingBy: animation.duration)
+        add(animation, forKey: key)
+    }
+}
+
+/// The web sidebar's live dot (`workspace-status-dot-active`): its opacity eases from 1 to 0.35
+/// and back every 1.8 s. `glow` is the active avatar dot's halo (AVATAR_ACTIVE_GLOW). With
+/// Reduce Motion it stays still.
+struct PulseDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let color: Color
+    var size: CGFloat = XumMetrics.statusDot
+    var glow = false
+
+    var body: some View {
+        PulseDotLayer(color: color, glow: glow, pulsing: !reduceMotion)
+            .frame(width: size, height: size)
+    }
+}
+
+/// A layer animation for the same reason as `SpinnerArc`: list reloads must not restart it.
+private struct PulseDotLayer: UIViewRepresentable {
+    let color: Color
+    let glow: Bool
+    let pulsing: Bool
+
+    func makeUIView(context: Context) -> PulseDotView { PulseDotView() }
+
+    func updateUIView(_ view: PulseDotView, context: Context) {
+        view.configure(color: UIColor(color), glow: glow, pulsing: pulsing)
+    }
+}
+
+final class PulseDotView: UIView {
+    let dot = CALayer()
+    private var color = UIColor.clear
+    private var pulsing = false
+    private static let pulseKey = "pulse"
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        dot.shadowOffset = .zero
+        dot.shadowRadius = 4
+        layer.addSublayer(dot)
+        registerForTraitChanges(UITraitCollection.systemTraitsAffectingColorAppearance + [XumPaletteTrait.self]) { (view: PulseDotView, _: UITraitCollection) in
+            view.applyColor()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(resume), name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func configure(color: UIColor, glow: Bool, pulsing: Bool) {
+        self.color = color
+        dot.shadowOpacity = glow ? 0.8 : 0
+        applyColor()
+        if pulsing != self.pulsing { self.pulsing = pulsing; resume() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.frame = bounds
+        dot.cornerRadius = bounds.width / 2
+        dot.shadowPath = UIBezierPath(ovalIn: bounds).cgPath
+        CATransaction.commit()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        resume()
+    }
+
+    private func applyColor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let resolved = color.resolvedColor(with: traitCollection).cgColor
+        dot.backgroundColor = resolved
+        dot.shadowColor = resolved
+        CATransaction.commit()
+    }
+
+    @objc private func resume() {
+        dot.removeAnimation(forKey: Self.pulseKey)
+        guard pulsing, window != nil else { return }
+        let pulse = CAKeyframeAnimation(keyPath: "opacity")
+        pulse.values = [1.0, 0.35, 1.0]
+        pulse.keyTimes = [0, 0.5, 1]
+        // The web keyframes' cubic-bezier(0.5, 0, 0.6, 1), per half.
+        let ease = CAMediaTimingFunction(controlPoints: 0.5, 0, 0.6, 1)
+        pulse.timingFunctions = [ease, ease]
+        pulse.duration = 1.8
+        dot.addInClockPhase(pulse, forKey: Self.pulseKey)
     }
 }
 

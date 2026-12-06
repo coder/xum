@@ -70,6 +70,9 @@ struct Workspace: Identifiable, Hashable, Sendable {
     var isPinnable: Bool { parentWorkspaceId == nil && !isArchived }
     var isPinned: Bool { !(pinnedAt ?? "").isEmpty && isPinnable }
 
+    /// The workspace has its own scheduled heartbeat (`heartbeat.enabled` in its metadata).
+    var heartbeatEnabled: Bool { raw["heartbeat"]?["enabled"]?.bool == true }
+
     /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
     static func ms(_ iso: String?) -> Double {
         guard let iso else { return 0 }

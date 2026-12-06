@@ -36,7 +36,6 @@ struct ActivityLine: View {
                     line(c.shown, hidden: c.hidden)
                 }
             }
-            .frame(height: XumMetrics.touchTarget)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

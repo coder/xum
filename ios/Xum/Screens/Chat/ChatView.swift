@@ -29,8 +29,11 @@ struct ChatView: View {
         for m in store?.structuralMessages.reversed() ?? [] { if let t = m.tools.first(where: { $0.id == id }) { return t } }
         return nil
     }
-    private var selectedToolBinding: Binding<ToolCall?> {
-        Binding(get: { selectedTool }, set: { selectedToolId = $0?.id })
+    /// The sheet stays up while previous / next swap its step: an item binding would present
+    /// every step as a new sheet (Mike).
+    private var toolSheetShown: Binding<Bool> {
+        // Unfolding to regular width ends the sheet, not the selection: the side panel shows it.
+        Binding(get: { sizeClass != .regular && selectedTool != nil }, set: { if !$0, sizeClass != .regular { selectedToolId = nil } })
     }
     @State private var seeded = false
     @State private var transcript = TranscriptController()
@@ -142,8 +145,12 @@ struct ChatView: View {
         }
         // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
         // beside the chat instead of a modal sheet; tapping another row swaps its content.
-        .sheet(item: sizeClass == .regular ? .constant(nil) : selectedToolBinding) { tool in
-            ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
+        .sheet(isPresented: toolSheetShown) {
+            if let tool = selectedTool {
+                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
+                    // Each step opens at its top with its own tab, as in a new sheet.
+                    .id(tool.id)
+            }
         }
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
             if let info {
@@ -778,7 +785,7 @@ struct ChatView: View {
     @ViewBuilder private func bottomArea(_ store: ChatStore) -> some View {
         let short = keyboardUp || ChatDock.isShort(transcript: transcriptHeight, docks: docksHeight, expandedDocks: expandedDocksHeight)
         let docks = ChatDock.visible(presentDocks(store), short: short)
-        VStack(spacing: 10) {
+        VStack(spacing: ComposerBottomPadding.gap) {
             // Shown with the transcript, not before: chips mounting after it would move it.
             if store.hasLoaded {
                 ObservationScope { ActivityLine(state: activityState(store), open: activityBinding) }

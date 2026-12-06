@@ -1,5 +1,7 @@
 import Foundation
+import SwiftUI
 import Testing
+import UIKit
 @testable import Xum
 
 private func ws(_ id: String, parent: String?, _ extra: [String: JSONValue] = [:]) -> Workspace {
@@ -274,5 +276,19 @@ struct ActivityLineStoreTests {
         let v = try await s.readOutput("p1", after: BashOutputBuffer())
         #expect(v["output"]?.string == "hi")
         #expect(calls.made.first?.1?["tailBytes"]?.double == Double(BashOutputBuffer.firstTailBytes))
+    }
+}
+
+@MainActor
+struct ActivityLineLayoutTests {
+    /// The stack's spacing is then the whole gap between the chips and the composer, the same
+    /// gap the composer keeps above the keyboard (#8249).
+    @Test func theLineIsAsTallAsItsChips() {
+        let state = ActivityLineState(todos: [TodoItem(content: "Run the drift report", status: "in_progress")],
+                                      tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
+                                      bashes: [proc("p1")], instructions: nil)
+        let line = ActivityLine(state: state, open: .constant(nil)).environment(\.dynamicTypeSize, .large)
+        let size = UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: 390, height: CGFloat.infinity))
+        #expect(size.height == ComposerMetrics.chipHeight)
     }
 }
