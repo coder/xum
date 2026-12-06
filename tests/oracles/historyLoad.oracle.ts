@@ -1200,12 +1200,17 @@ function checkReads(
 
 const resolveRows = (history: FileHistory): FilePlan => resolveFile(history, 0);
 
+/** Line kinds where the provider read's backward scan of chat.jsonl stops. */
+const STARTS: ReadonlySet<string> = new Set(["boundary", "reset floor", "garbage floor"]);
+
 const fileReached = (plan: FilePlan): string[] => {
   const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
   const model = modelLines(plan);
   const chatModel = (plan.chat ?? []).map((line) => line.kind);
   const tight = windowOf(model, plan.window);
   const lastChat = plan.chat?.at(-1);
+  const newestStartIndex = (plan.chat ?? []).findLastIndex((line) => STARTS.has(line.kind));
+  const newestStart = plan.chat?.[newestStartIndex];
   return [
     ...(lines.some((line) => isRow(line.kind) && NON_JSON_WRAPS.has(line.wrap))
       ? ["row in non-JSON whitespace"]
@@ -1220,15 +1225,16 @@ const fileReached = (plan: FilePlan): string[] => {
     )
       ? ["provider read from the archive"]
       : []),
-    ...(lines.some(
-      (line) => line.kind === "boundary" && line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES
-    )
-      ? ["oversized boundary"]
+    // The provider read scans chat.jsonl backward and stops at the newest boundary or floor, so
+    // an oversized line counts only where that scan reaches it.
+    ...(newestStart?.kind === "boundary" &&
+    newestStart.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES
+      ? ["provider read starts at an oversized boundary"]
       : []),
-    ...(lines.some(
-      (line) => line.kind === "row" && line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES
-    )
-      ? ["oversized row"]
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some((line) => line.kind === "row" && line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["provider read crosses an oversized row"]
       : []),
     ...(lines.some((line) => line.kind === "reset floor" || line.kind === "garbage floor")
       ? ["reset floor"]
@@ -1268,6 +1274,18 @@ const line = (form: number, overrides: Partial<LineHistory> = {}): LineHistory =
 });
 const USER = 0;
 const ASSISTANT = 1;
+/** Generated chat.jsonl lines without the boundaries and floors a provider read starts at. */
+const withoutStarts = (chat: readonly LineHistory[]): LineHistory[] =>
+  chat.filter(
+    (entry) =>
+      ![
+        "compaction boundary",
+        "legacy idle boundary",
+        "reset boundary",
+        "reset floor row",
+        "garbage holding the reset marker",
+      ].includes(LINE_FORMS[entry.form].name)
+  );
 /** Put `lines` first in chat.jsonl (which exists), keeping the file within the grammar's bounds. */
 const withChat = (generated: FileHistory, ...lines: LineHistory[]): FileHistory => ({
   ...generated,
@@ -1280,8 +1298,8 @@ const FILE_STATES = [
   "BOM before a rotated boundary",
   "non-message JSON",
   "provider read from the archive",
-  "oversized boundary",
-  "oversized row",
+  "provider read starts at an oversized boundary",
+  "provider read crosses an oversized row",
   "reset floor",
   "trimmed window",
   "torn tail",
@@ -1344,24 +1362,15 @@ const FILE_CONSTRUCTED = [
       archive: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
       seal: line(2),
       noChat: false,
-      chat: generated.chat.filter(
-        (entry) =>
-          ![
-            "compaction boundary",
-            "legacy idle boundary",
-            "reset boundary",
-            "reset floor row",
-            "garbage holding the reset marker",
-          ].includes(LINE_FORMS[entry.form].name)
-      ),
+      chat: withoutStarts(generated.chat),
     }),
   },
   {
     name: "an oversized boundary",
-    enters: ["oversized boundary"],
+    enters: ["provider read starts at an oversized boundary"],
     build: (generated: FileHistory): FileHistory => ({
       ...withChat(
-        generated,
+        { ...generated, chat: withoutStarts(generated.chat) },
         line(MESSAGE),
         line(COMPACTION_BOUNDARY, { size: 2 }),
         line(MESSAGE, { role: ASSISTANT })
@@ -1371,10 +1380,10 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "a row one byte over the line limit",
-    enters: ["oversized row"],
+    enters: ["provider read crosses an oversized row"],
     build: (generated: FileHistory): FileHistory => ({
       ...withChat(
-        generated,
+        { ...generated, chat: withoutStarts(generated.chat) },
         line(formNamed("tool message"), { size: 2 }),
         line(MESSAGE, { role: ASSISTANT })
       ),
