@@ -5878,9 +5878,14 @@ export class AgentSession {
     // This ensures prompt-cache stability: we read files once and persist the content,
     // so subsequent turns don't re-read (which would change the prompt prefix if files changed).
     // File changes after this point are surfaced via <system-file-update> notices instead.
-    const snapshotResult = isPlanReviewFeedbackSend
-      ? null
-      : await this.materializeFileAtMentionsSnapshot(trimmedMessage);
+    // Only text the user typed reads files: a model-written send (a task prompt, guidance to a
+    // sub-agent, an automatic turn) is agentInitiated, and an `@path` in it is the model's
+    // words, not the user's request for that file. A compaction follow-up keeps the
+    // agentInitiated of the send it continues, so a user's mentions still read after compaction.
+    const snapshotResult =
+      isPlanReviewFeedbackSend || agentInitiated
+        ? null
+        : await this.materializeFileAtMentionsSnapshot(trimmedMessage);
 
     if (await cancelBeforeAcceptance()) {
       return Ok(undefined);

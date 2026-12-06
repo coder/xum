@@ -1,11 +1,11 @@
+import * as fs from "fs/promises";
 import * as path from "path";
 
-import assert from "@/common/utils/assert";
-import { extractAtMentions } from "@/common/utils/atMentions";
+import { extractAtMentions, type AtMention } from "@/common/utils/atMentions";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { SSHRuntime } from "@/node/runtime/SSHRuntime";
-import { readFileString } from "@/node/utils/runtime/helpers";
 import { MAX_FILE_SIZE } from "@/node/services/tools/fileCommon";
+import { inspectContainmentOnRuntime } from "@/node/services/tools/runtimeSkillPathUtils";
 
 const MAX_MENTION_FILES = 10;
 
@@ -14,6 +14,26 @@ const MAX_TOTAL_BYTES = 64 * 1024; // 64KB across all injected files
 const MAX_BYTES_PER_FILE = 32 * 1024; // 32KB per file
 const MAX_LINES_PER_FILE = 500;
 const MAX_LINE_BYTES = 4 * 1024;
+// A streamed line keeps this many UTF-16 units: more than MAX_LINE_BYTES bytes, so a kept line
+// still shows whether its full text needs a cut.
+const KEPT_LINE_UNITS = MAX_LINE_BYTES + 4;
+
+const FENCE_LANGUAGES: Record<string, string> = {
+  ".ts": "ts",
+  ".tsx": "tsx",
+  ".js": "js",
+  ".jsx": "jsx",
+  ".json": "json",
+  ".md": "md",
+  ".yml": "yaml",
+  ".yaml": "yaml",
+  ".sh": "sh",
+  ".py": "py",
+  ".go": "go",
+  ".rs": "rs",
+  ".css": "css",
+  ".html": "html",
+};
 
 function isAbsolutePathAny(filePath: string): boolean {
   if (filePath.startsWith("/") || filePath.startsWith("\\")) return true;
@@ -21,17 +41,23 @@ function isAbsolutePathAny(filePath: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(filePath);
 }
 
+/** True when a path relative to the root leaves it. `..notes.md` is a name inside the root. */
+function leavesRoot(relative: string, pathModule: typeof path.posix): boolean {
+  return (
+    relative === ".." || relative.startsWith(`..${pathModule.sep}`) || pathModule.isAbsolute(relative)
+  );
+}
+
+/**
+ * The mention's path resolved against the workspace root, or null when it is absolute,
+ * home-relative, the root itself, or outside the root as spelled. Links are checked later.
+ */
 function resolveWorkspaceFilePath(
   runtime: Runtime,
   workspacePath: string,
   filePath: string
-): string {
-  assert(filePath, "filePath is required");
-
-  // Disallow absolute and home-relative paths.
-  if (isAbsolutePathAny(filePath) || filePath.startsWith("~")) {
-    throw new Error(`Invalid file path in @mention (must be workspace-relative): ${filePath}`);
-  }
+): string | null {
+  if (isAbsolutePathAny(filePath) || filePath.startsWith("~")) return null;
 
   // SSH uses POSIX paths; local runtime can use the platform resolver.
   const pathModule = runtime instanceof SSHRuntime ? path.posix : path;
@@ -39,129 +65,205 @@ function resolveWorkspaceFilePath(
 
   const resolved = pathModule.resolve(workspacePath, cleaned);
   const relative = pathModule.relative(workspacePath, resolved);
-
-  // Note: relative === "" means "same directory" (the workspace root itself).
-  if (relative === "" || relative === ".") {
-    throw new Error(`Invalid file path in @mention (expected a file, got directory): ${filePath}`);
-  }
-
-  if (relative.startsWith("..") || pathModule.isAbsolute(relative)) {
-    throw new Error(`Invalid file path in @mention (path traversal): ${filePath}`);
-  }
-
-  return resolved;
+  return relative === "" || leavesRoot(relative, pathModule) ? null : resolved;
 }
 
-function guessCodeFenceLanguage(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case ".ts":
-      return "ts";
-    case ".tsx":
-      return "tsx";
-    case ".js":
-      return "js";
-    case ".jsx":
-      return "jsx";
-    case ".json":
-      return "json";
-    case ".md":
-      return "md";
-    case ".yml":
-    case ".yaml":
-      return "yaml";
-    case ".sh":
-      return "sh";
-    case ".py":
-      return "py";
-    case ".go":
-      return "go";
-    case ".rs":
-      return "rs";
-    case ".css":
-      return "css";
-    case ".html":
-      return "html";
-    default:
-      return "";
+/**
+ * True when the file lies inside the workspace once links are followed, so a link out of the
+ * root injects nothing. A host-local runtime asks the host's realpath, which needs no command;
+ * any other runtime runs the containment probe. A path that resolves to nothing, and a probe
+ * that fails, read as outside.
+ */
+async function isInsideWorkspaceOnceLinksAreFollowed(
+  runtime: Runtime,
+  workspacePath: string,
+  filePath: string
+): Promise<boolean> {
+  try {
+    if (runtime.location !== "local") {
+      return (await inspectContainmentOnRuntime(runtime, workspacePath, filePath)).withinRoot;
+    }
+    const [root, real] = await Promise.all([fs.realpath(workspacePath), fs.realpath(filePath)]);
+    return !leavesRoot(path.relative(root, real), path);
+  } catch {
+    return false;
   }
 }
 
-function truncateLine(line: string): { line: string; truncated: boolean } {
-  const bytes = Buffer.byteLength(line, "utf8");
-  if (bytes <= MAX_LINE_BYTES) {
-    return { line, truncated: false };
-  }
-
-  const truncated = Buffer.from(line, "utf8").subarray(0, MAX_LINE_BYTES).toString("utf8");
-  return { line: truncated, truncated: true };
+function escapeAttribute(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
-function takeLinesWithinByteLimit(
-  lines: string[],
-  maxBytes: number
-): { lines: string[]; truncated: boolean } {
-  const taken: string[] = [];
+/** The longest prefix of whole characters within MAX_LINE_BYTES, so no cut adds U+FFFD. */
+function truncateLine(line: string): string {
+  if (Buffer.byteLength(line, "utf8") <= MAX_LINE_BYTES) return line;
   let bytes = 0;
-
-  for (const line of lines) {
-    // +1 for newline
-    const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-    if (taken.length > 0 && bytes + lineBytes > maxBytes) {
-      return { lines: taken, truncated: true };
-    }
-
-    if (taken.length === 0 && lineBytes > maxBytes) {
-      // Nothing fits; return empty rather than producing a partial multi-byte string.
-      return { lines: [], truncated: true };
-    }
-
-    taken.push(line);
-    bytes += lineBytes;
+  let end = 0;
+  for (const character of line) {
+    bytes += Buffer.byteLength(character, "utf8");
+    if (bytes > MAX_LINE_BYTES) break;
+    end += character.length;
   }
-
-  return { lines: taken, truncated: false };
-}
-
-function formatRange(startLine: number, endLine: number, lineCount: number): string {
-  if (lineCount === 0) {
-    return "empty";
-  }
-  return `L${startLine}-L${endLine}`;
+  return line.slice(0, end);
 }
 
 function renderMuxFileBlock(options: {
   filePath: string;
   rangeLabel: string;
-  content: string;
+  fence: string;
+  lines: readonly string[];
   truncated: boolean;
 }): string {
-  const lang = guessCodeFenceLanguage(options.filePath);
-  const fence = lang ? `\`\`\`${lang}` : "```";
+  const lang = FENCE_LANGUAGES[path.extname(options.filePath).toLowerCase()] ?? "";
   const truncatedAttr = options.truncated ? ' truncated="true"' : "";
-
   return (
-    `<mux-file path="${options.filePath}" range="${options.rangeLabel}"${truncatedAttr}>\n` +
-    `${fence}\n` +
-    `${options.content}\n` +
-    `\`\`\`\n` +
+    `<mux-file path="${escapeAttribute(options.filePath)}" range="${options.rangeLabel}"${truncatedAttr}>\n` +
+    `${options.fence}${lang}\n` +
+    `${options.lines.join("\n")}\n` +
+    `${options.fence}\n` +
     `</mux-file>`
   );
+}
+
+/**
+ * The block for the requested lines (from `startLine`) that fits `room` bytes: as many lines as
+ * fit the line, per-file and room budgets, with its truncated note counted, or null when not one
+ * line fits. Cutting to fit, rather than dropping the block, keeps the user's mention visible.
+ */
+function fitMuxFileBlock(
+  filePath: string,
+  requested: readonly string[],
+  startLine: number,
+  room: number
+): string | null {
+  const capped = requested.slice(0, MAX_LINES_PER_FILE);
+  const lines = capped.map(truncateLine);
+  const longestBacktickRun = Math.max(
+    0,
+    ...lines.flatMap((line) => (line.match(/`+/g) ?? []).map((run) => run.length))
+  );
+  // A fence longer than any backtick run in the content, so the file cannot close it.
+  const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
+  const prefixBytes = [0];
+  for (const line of lines) {
+    prefixBytes.push(prefixBytes[prefixBytes.length - 1] + Buffer.byteLength(line, "utf8"));
+  }
+
+  for (let shown = lines.length; shown >= Math.min(1, lines.length); shown--) {
+    const contentBytes = prefixBytes[shown] + Math.max(0, shown - 1);
+    if (contentBytes > MAX_BYTES_PER_FILE) continue;
+    const truncated =
+      requested.length > capped.length ||
+      shown < lines.length ||
+      lines.slice(0, shown).some((line, index) => line !== capped[index]);
+    const rangeLabel = shown === 0 ? "empty" : `L${startLine}-L${startLine + shown - 1}`;
+    const frame = renderMuxFileBlock({ filePath, rangeLabel, fence, lines: [], truncated });
+    if (Buffer.byteLength(frame, "utf8") + contentBytes > room) continue;
+    return renderMuxFileBlock({ filePath, rangeLabel, fence, lines: lines.slice(0, shown), truncated });
+  }
+  return null;
+}
+
+type MentionRead =
+  | { kind: "whole"; content: string }
+  | { kind: "window"; lines: string[]; pastEnd: boolean }
+  | { kind: "too-big" };
+
+/**
+ * Stream lines `first`..`last` of a file, keeping KEPT_LINE_UNITS of each, after the bytes
+ * already read. Lines before `first` are only counted, so a range deep in a big file costs no
+ * memory, and the read stops once it has passed `last`.
+ */
+async function readLineWindow(
+  head: readonly Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  first: number,
+  last: number
+): Promise<{ lines: string[]; pastEnd: boolean }> {
+  const decoder = new TextDecoder();
+  const lines: string[] = [];
+  let lineNumber = 1;
+  let current = "";
+  const take = (text: string): boolean => {
+    let from = 0;
+    for (;;) {
+      const newline = text.indexOf("\n", from);
+      const inWindow = lineNumber >= first;
+      if (inWindow && current.length < KEPT_LINE_UNITS) {
+        const piece = newline === -1 ? text.slice(from) : text.slice(from, newline);
+        current += piece.slice(0, KEPT_LINE_UNITS - current.length);
+      }
+      if (newline === -1) return false;
+      if (inWindow) lines.push(current);
+      current = "";
+      lineNumber += 1;
+      from = newline + 1;
+      if (lineNumber > last) return true;
+    }
+  };
+  for (const chunk of head) {
+    if (take(decoder.decode(chunk, { stream: true }))) return { lines, pastEnd: false };
+  }
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (take(decoder.decode(value, { stream: true }))) return { lines, pastEnd: false };
+  }
+  take(decoder.decode());
+  if (lineNumber >= first) lines.push(current);
+  return { lines, pastEnd: lineNumber < first };
+}
+
+/**
+ * Read a mentioned file. Only a regular file is read (a FIFO's open would block forever, a
+ * device never ends), at most MAX_FILE_SIZE bytes of it whole; past that, a mention with a
+ * range streams just its lines. Returns null when the file cannot be read.
+ */
+async function readMentionedFile(
+  runtime: Runtime,
+  filePath: string,
+  mention: AtMention
+): Promise<MentionRead | null> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    reader = runtime.readFile(filePath, undefined, { requireRegularFile: true }).getReader();
+    const head: Uint8Array[] = [];
+    let size = 0;
+    while (size <= MAX_FILE_SIZE) {
+      const { done, value } = await reader.read();
+      if (done) return { kind: "whole", content: new TextDecoder().decode(Buffer.concat(head)) };
+      head.push(value);
+      size += value.byteLength;
+    }
+    if (!mention.range) return { kind: "too-big" };
+    const { startLine, endLine } = mention.range;
+    // One line past the 500 kept, so a longer range reads as truncated.
+    const last = Math.min(endLine, startLine + MAX_LINES_PER_FILE);
+    return { kind: "window", ...(await readLineWindow(head, reader, startLine, last)) };
+  } catch {
+    return null;
+  } finally {
+    await reader?.cancel().catch(() => undefined);
+  }
 }
 
 /**
  * Result of materializing a single @file mention.
  */
 export interface MaterializedFileMention {
-  /** The @mention token (e.g., "src/foo.ts#L1-20"). */
+  /** The @mention token (e.g., "src/foo.ts#L1-20"); "" for the note on mentions past the cap. */
   token: string;
-  /** Resolved absolute path (for recordFileState). */
+  /** Resolved absolute path (for recordFileState); "" for the note on mentions past the cap. */
   resolvedPath: string;
-  /** The rendered <mux-file> block. */
+  /** The rendered <mux-file> block, or a one-line note where content is left out. */
   block: string;
-  /** File content (for recordFileState). Only set for successful reads. */
+  /** File content (for recordFileState). Only set when the whole file was read. */
   content?: string;
-  /** File modification time in ms (for recordFileState). Only set for successful reads. */
+  /** File modification time in ms (for recordFileState). Only set when content is. */
   modifiedTimeMs?: number;
 }
 
@@ -178,6 +280,10 @@ export interface MaterializedFileMention {
  * Old histories that predate send-time materialization keep their @mentions as plain
  * text; they still build valid requests, just without injected file content.
  *
+ * A mention that resolves to no readable file inside the workspace stays plain text (the
+ * pasted text stays verbatim). A file over 1 MB without a range, and mentions past the cap,
+ * get a one-line note instead, so the model learns what was left out.
+ *
  * @returns Array of materialized mentions (may be empty if no valid @file mentions found)
  */
 export async function materializeFileAtMentions(
@@ -185,159 +291,103 @@ export async function materializeFileAtMentions(
   options: {
     runtime: Runtime;
     workspacePath: string;
-    abortSignal?: AbortSignal;
   }
 ): Promise<MaterializedFileMention[]> {
-  const mentions = extractAtMentions(messageText);
-  if (mentions.length === 0) {
-    return [];
-  }
-
   const results: MaterializedFileMention[] = [];
-  const seenTokens = new Set<string>();
+  const seen = new Set<string>();
   let totalBytes = 0;
-  let totalMentions = 0;
+  let attempted = 0;
+  let pastCap = 0;
+  const push = (result: MaterializedFileMention): void => {
+    const bytes = Buffer.byteLength(result.block, "utf8");
+    if (bytes > MAX_TOTAL_BYTES - totalBytes) return;
+    results.push(result);
+    totalBytes += bytes;
+  };
 
-  for (const mention of mentions) {
-    if (totalMentions >= MAX_MENTION_FILES || totalBytes >= MAX_TOTAL_BYTES) {
-      break;
+  for (const mention of extractAtMentions(messageText)) {
+    const resolvedPath = mention.rangeError
+      ? null
+      : resolveWorkspaceFilePath(options.runtime, options.workspacePath, mention.path);
+    // One file under several spellings (`a.ts`, `./a.ts`, `src/../a.ts`) is one mention.
+    const lines = mention.range ? `${mention.range.startLine}-${mention.range.endLine}` : "";
+    const key = resolvedPath === null ? `token:${mention.token}` : `${resolvedPath}#${lines}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    // The cap counts attempts, valid or not, so a message of many @words reads few paths.
+    if (attempted === MAX_MENTION_FILES) {
+      pastCap += 1;
+      continue;
     }
+    attempted += 1;
 
-    if (seenTokens.has(mention.token)) {
+    if (resolvedPath === null) continue;
+    if (
+      !(await isInsideWorkspaceOnceLinksAreFollowed(
+        options.runtime,
+        options.workspacePath,
+        resolvedPath
+      ))
+    ) {
       continue;
     }
 
-    totalMentions += 1;
-
-    const displayPath = mention.path;
-
-    if (mention.rangeError) {
-      seenTokens.add(mention.token);
-      continue;
-    }
-
-    let resolvedPath: string;
-    try {
-      resolvedPath = resolveWorkspaceFilePath(options.runtime, options.workspacePath, mention.path);
-    } catch {
-      seenTokens.add(mention.token);
-      continue;
-    }
-
-    // Stat the file
     let stat;
     try {
-      stat = await options.runtime.stat(resolvedPath, options.abortSignal);
+      stat = await options.runtime.stat(resolvedPath);
     } catch {
-      seenTokens.add(mention.token);
       continue;
     }
 
-    if (stat.isDirectory) {
-      seenTokens.add(mention.token);
+    const read = await readMentionedFile(options.runtime, resolvedPath, mention);
+    if (read === null) continue;
+    if (read.kind === "too-big") {
+      push({
+        token: mention.token,
+        resolvedPath,
+        block: `<mux-file path="${escapeAttribute(mention.path)}" omitted="larger than 1 MB; mention a line range" />`,
+      });
       continue;
     }
-
-    if (stat.size > MAX_FILE_SIZE) {
-      seenTokens.add(mention.token);
-      continue;
-    }
-
-    // Read the file
-    let content: string;
-    try {
-      content = await readFileString(options.runtime, resolvedPath, options.abortSignal);
-    } catch {
-      seenTokens.add(mention.token);
-      continue;
-    }
-
-    if (content.includes("\u0000")) {
-      seenTokens.add(mention.token);
-      continue;
-    }
-
-    // Process lines
-    const rawLines = content === "" ? [] : content.split("\n");
-    const lines = rawLines.map((line) => line.replace(/\r$/, ""));
 
     const requestedStart = mention.range?.startLine ?? 1;
-    const requestedEnd = mention.range?.endLine ?? Math.max(1, lines.length);
-
-    if (lines.length > 0 && requestedStart > lines.length) {
-      seenTokens.add(mention.token);
-      continue;
+    let requested: string[];
+    if (read.kind === "whole") {
+      const all = read.content === "" ? [] : read.content.split("\n");
+      if (all.length > 0 && requestedStart > all.length) continue;
+      requested = all.slice(requestedStart - 1, mention.range?.endLine ?? all.length);
+    } else {
+      if (read.pastEnd) continue;
+      requested = read.lines;
     }
+    requested = requested.map((line) => line.replace(/\r$/, ""));
+    // A NUL byte marks a binary file: injecting it would only feed the model noise.
+    if ((read.kind === "whole" ? read.content : requested.join("\n")).includes("\u0000")) continue;
 
-    const unclampedEnd = requestedEnd;
-    const end = Math.min(unclampedEnd, Math.max(0, lines.length));
-
-    const startIndex = Math.max(0, requestedStart - 1);
-    const endIndex = Math.max(startIndex, end);
-
-    let snippetLines = lines.slice(startIndex, endIndex);
-
-    let truncated = false;
-    if (snippetLines.length > MAX_LINES_PER_FILE) {
-      snippetLines = snippetLines.slice(0, MAX_LINES_PER_FILE);
-      truncated = true;
-    }
-
-    const processedLines: string[] = [];
-    for (const line of snippetLines) {
-      const res = truncateLine(line);
-      processedLines.push(res.line);
-      if (res.truncated) truncated = true;
-    }
-
-    // Apply byte limits
-    const remainingTotalBytes = MAX_TOTAL_BYTES - totalBytes;
-    const rangeStart = requestedStart;
-    const rangeEnd = processedLines.length > 0 ? requestedStart + processedLines.length - 1 : 0;
-    const rangeLabel = formatRange(rangeStart, rangeEnd, processedLines.length);
-    const header = renderMuxFileBlock({
-      filePath: displayPath,
-      rangeLabel,
-      content: "",
-      truncated,
-    });
-    const overheadBytes = Buffer.byteLength(header, "utf8");
-
-    if (overheadBytes > remainingTotalBytes) {
-      break;
-    }
-
-    const contentBudget = Math.min(MAX_BYTES_PER_FILE, remainingTotalBytes - overheadBytes);
-    const limited = takeLinesWithinByteLimit(processedLines, contentBudget);
-
-    const finalLines = limited.lines;
-    if (limited.truncated) truncated = true;
-
-    const finalRangeEnd = finalLines.length > 0 ? requestedStart + finalLines.length - 1 : 0;
-    const finalRangeLabel = formatRange(requestedStart, finalRangeEnd, finalLines.length);
-
-    const block = renderMuxFileBlock({
-      filePath: displayPath,
-      rangeLabel: finalRangeLabel,
-      content: finalLines.join("\n"),
-      truncated,
-    });
-    const blockBytes = Buffer.byteLength(block, "utf8");
-
-    if (blockBytes > remainingTotalBytes) {
-      break;
-    }
-
-    results.push({
+    const block = fitMuxFileBlock(
+      mention.path,
+      requested,
+      requestedStart,
+      MAX_TOTAL_BYTES - totalBytes
+    );
+    if (block === null) continue;
+    push({
       token: mention.token,
       resolvedPath,
       block,
-      content,
-      modifiedTimeMs: stat.modifiedTime.getTime(),
+      ...(read.kind === "whole"
+        ? { content: read.content, modifiedTimeMs: stat.modifiedTime.getTime() }
+        : {}),
     });
-    seenTokens.add(mention.token);
-    totalBytes += blockBytes;
   }
 
+  if (pastCap > 0) {
+    push({
+      token: "",
+      resolvedPath: "",
+      block: `<mux-file omitted="${pastCap} more @mentions; at most ${MAX_MENTION_FILES} are read" />`,
+    });
+  }
   return results;
 }
