@@ -38,14 +38,18 @@
  * out on a file the panel could save.
  *
  * The model reads only the plan: the file's bytes for "exact bytes", Unicode's table of
- * well-formed UTF-8 sequences (Table 3-7, written out here) and the NUL byte and the cap for
+ * well-formed UTF-8 sequences (Table 3-7, written out here), the NUL byte and the cap for
  * "faithful files are offered", and a table of paths with each one's kind and download type. The
  * histories build a file from pieces (text of any code point, a literal U+FFFD, a BOM, NUL, each
  * ill-formed sequence the table rejects, and raw bytes) under every kind and kind override, with
- * a cap above, at or below the file's size. The driver hands `buildArtifactReadResult` what the
- * reader does (at most maxBytes + 1 bytes), sends the result through JSON and
- * `ArtifactReadResultSchema` as the read route does, and records whether `downloadableArtifact`
- * offers it and the bytes and type of the Blob that `artifactToBlob` makes from it.
+ * a cap above, at or below the file's size. The driver hands `toArtifactReadOutcome` what the
+ * reader returns: the bytes of a file that fits the cap, `too_large` for one the reader's stat saw
+ * past it, and for one that grew while read the maxBytes + 1 bytes that `buildArtifactReadResult`
+ * takes as its overflow probe. It sends the outcome through JSON and `ArtifactReadOutcomeSchema`
+ * as the read route does, and records whether `downloadableArtifact` offers the read, the bytes
+ * of the Blob that `artifactToBlob` makes, and its type. The type is read without awaiting the
+ * bytes, so the work bound judges `artifactToBlob` there: a test that awaits a Blob's bytes is not
+ * judged for work.
  *
  * Limits: text whose bytes are not valid UTF-8 is not downloadable, because its bytes never reach
  * the browser. The driver stops at the Blob, since the anchor click that saves it is the
@@ -66,9 +70,9 @@ import {
   artifactToBlob,
   downloadableArtifact,
 } from "@/browser/features/RightSidebar/ArtifactsTab/artifactDownload";
-import { ArtifactReadResultSchema } from "@/common/orpc/schemas/artifacts";
+import { ArtifactReadOutcomeSchema } from "@/common/orpc/schemas/artifacts";
 import type { ArtifactKind } from "@/common/utils/artifactKind";
-import { buildArtifactReadResult } from "@/node/services/artifactStore";
+import { toArtifactReadOutcome } from "@/node/services/artifactStore";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 // The panel's rule for lossy text, in artifactDownload.ts downloadableArtifact.
@@ -254,6 +258,8 @@ interface ReadHistory {
   pieces: readonly Piece[];
   /** maxBytes minus the file's size: under the cap at 1 or more, at it at 0, past it below. */
   capSlack: number;
+  /** For a file past the cap: it grew while read, so the reader's stat saw it under the cap. */
+  grew: boolean;
 }
 
 const PIECE_FORMS: readonly { name: string; bytes: (piece: Piece) => readonly number[] }[] = [
@@ -297,6 +303,7 @@ const readHistory: fc.Arbitrary<ReadHistory> = fc.record({
     { maxLength: 6 }
   ),
   capSlack: fc.integer({ min: -2, max: 2 }),
+  grew: fc.boolean(),
 });
 
 interface ReadPlan {
@@ -304,19 +311,22 @@ interface ReadPlan {
   /** The file's bytes. */
   bytes: readonly number[];
   maxBytes: number;
-  /**
-   * What the reader hands `buildArtifactReadResult`: readArtifactBytesFromDir reads "at most
-   * maxBytes + 1 so a file that grew after fstat is still caught", so a file past the cap arrives
-   * as its first maxBytes + 1 bytes.
-   */
-  read: readonly number[];
+  /** What the reader returns (ArtifactBytesOutcome), which toArtifactReadOutcome shapes. */
+  reader: { status: "ok"; bytes: readonly number[] } | { status: "too_large"; size: number };
 }
 
 function resolveRead(history: ReadHistory): ReadPlan {
   const bytes = history.pieces.flatMap((part) => [...PIECE_FORMS[part.form].bytes(part)]);
   // The cap is a positive integer (readArtifactBytesFromDir asserts it).
   const maxBytes = Math.max(1, bytes.length + history.capSlack);
-  return { file: FILES[history.file], bytes, maxBytes, read: bytes.slice(0, maxBytes + 1) };
+  // A file the reader's stat saw past the cap is `too_large` before any byte is read. One that
+  // grew while read arrives as the overflow probe buildArtifactReadResult documents: "`bytes`
+  // may hold up to maxBytes + 1 bytes", the reader having read at most that many.
+  const reader: ReadPlan["reader"] =
+    bytes.length <= maxBytes || history.grew
+      ? { status: "ok", bytes: bytes.slice(0, maxBytes + 1) }
+      : { status: "too_large", size: bytes.length };
+  return { file: FILES[history.file], bytes, maxBytes, reader };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -339,6 +349,7 @@ const READ_STATES = [
   "a kind override",
   "an empty file",
   "a file exactly at the cap",
+  "a file over the cap",
   "a file that grew past the cap while read",
 ] as const;
 type ReadState = (typeof READ_STATES)[number];
@@ -377,7 +388,12 @@ function readReached(plan: ReadPlan): ReadState[] {
   if (plan.file.override !== null) states.push("a kind override");
   if (plan.bytes.length === 0) states.push("an empty file");
   if (plan.bytes.length === plan.maxBytes) states.push("a file exactly at the cap");
-  if (!fits) states.push("a file that grew past the cap while read");
+  if (!fits)
+    states.push(
+      plan.reader.status === "too_large"
+        ? "a file over the cap"
+        : "a file that grew past the cap while read"
+    );
   return states;
 }
 
@@ -411,6 +427,7 @@ const CONSTRUCTED: readonly {
         piece("U+FFFD"),
       ],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -420,6 +437,7 @@ const CONSTRUCTED: readonly {
       file: pick(TEXT_FILES, base),
       pieces: [piece("text", { text: "caf" }), piece("U+FFFD")],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -429,6 +447,7 @@ const CONSTRUCTED: readonly {
       file: pick(TEXT_FILES, base),
       pieces: [piece("BOM"), piece("text", { text: "id,name\n" })],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   ...(
@@ -447,6 +466,7 @@ const CONSTRUCTED: readonly {
       file: pick(TEXT_FILES, base),
       pieces: [piece("text", { text: "caf" }), piece(form), piece("text", { text: "!" })],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   })),
   {
@@ -457,6 +477,7 @@ const CONSTRUCTED: readonly {
       file: pick(TEXT_FILES, base),
       pieces: [piece("text", { text: "price: 5" }), piece("truncated")],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -467,6 +488,7 @@ const CONSTRUCTED: readonly {
       file: pick(TEXT_FILES, base),
       pieces: [piece("text", { text: "caf" }), piece("raw", { raw: [0xe9] })],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -476,6 +498,7 @@ const CONSTRUCTED: readonly {
       file: pick(TEXT_FILES, base),
       pieces: [piece("text", { text: "a" }), piece("NUL"), piece("text", { text: "b" })],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -490,6 +513,7 @@ const CONSTRUCTED: readonly {
         piece("raw", { raw: [0x0d, 0x49, 0x48, 0x44, 0x52] }),
       ],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -504,6 +528,7 @@ const CONSTRUCTED: readonly {
         piece("NUL"),
       ],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -513,6 +538,7 @@ const CONSTRUCTED: readonly {
       file: fileOf("frame.bin"),
       pieces: [piece("raw", { raw: [0xff, 0xd8, 0xff, 0xe0] })],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -525,6 +551,7 @@ const CONSTRUCTED: readonly {
       ),
       pieces: [piece("text", { text: "<p>ok</p>" })],
       capSlack: underCap(base),
+      grew: base.grew,
     }),
   },
   {
@@ -538,10 +565,30 @@ const CONSTRUCTED: readonly {
     build: (base) => ({ ...base, pieces: [piece("text", { text: "ok\n" })], capSlack: 0 }),
   },
   {
+    // The reader's stat saw the file past the cap; toArtifactReadOutcome shapes `too_large`
+    // without a kind override, so the extension decides the kind.
+    name: "a file over the cap",
+    enters: ["a file over the cap"],
+    build: (base) => ({
+      file: pick(
+        filesWhere((file) => file.override === null),
+        base
+      ),
+      pieces: [piece("text", { text: "too big\n" })],
+      capSlack: Math.min(-1, base.capSlack),
+      grew: false,
+    }),
+  },
+  {
     // The reader hands over maxBytes + 1 of the file's 2 + maxBytes bytes.
     name: "a file that grew past the cap while read",
     enters: ["a file that grew past the cap while read"],
-    build: (base) => ({ ...base, pieces: [piece("text", { text: "grown\n" })], capSlack: -2 }),
+    build: (base) => ({
+      ...base,
+      pieces: [piece("text", { text: "grown\n" })],
+      capSlack: -2,
+      grew: true,
+    }),
   },
 ];
 
@@ -573,41 +620,74 @@ const thrown = (error: unknown): { threw: string } => ({
   threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
 });
 
-interface Download {
-  /** The Blob's bytes, in hex. */
-  bytes: string;
-  type: string;
+/**
+ * The read as the panel holds it, and whether the panel offers it: toArtifactReadOutcome shapes
+ * the reader's outcome as host and runtime reads do, oRPC sends it as JSON, the client parses the
+ * route's output schema, and the panel asks downloadableArtifact. Records `offered`.
+ */
+function offer(
+  plan: ReadPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): ReturnType<typeof downloadableArtifact> {
+  try {
+    const reader =
+      plan.reader.status === "ok"
+        ? { status: "ok" as const, bytes: Buffer.from(plan.reader.bytes), modifiedMs: MODIFIED_MS }
+        : { status: "too_large" as const, size: plan.reader.size, modifiedMs: MODIFIED_MS };
+    const outcome = ArtifactReadOutcomeSchema.parse(
+      JSON.parse(
+        JSON.stringify(
+          toArtifactReadOutcome(
+            plan.file.path,
+            reader,
+            plan.maxBytes,
+            plan.file.override ?? undefined
+          )
+        )
+      )
+    );
+    if (!outcome.success) throw new Error(`the read failed: ${outcome.error}`);
+    const offered = downloadableArtifact(outcome.data);
+    observe("offered", { returned: offered !== null });
+    return offered;
+  } catch (error) {
+    observe("offered", thrown(error));
+    return null;
+  }
 }
 
-async function driveRead(
+/** "faithful files are offered": whether the panel offers the read. */
+function driveOffer(plan: ReadPlan, observe: (checkpoint: string, value: unknown) => void): void {
+  offer(plan, observe);
+}
+
+/** "exact bytes": the bytes of the Blob the panel saves, in hex. */
+async function driveBytes(
   plan: ReadPlan,
   observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
-  let offered: ReturnType<typeof downloadableArtifact>;
-  try {
-    const result = buildArtifactReadResult(
-      plan.file.path,
-      Buffer.from(plan.read),
-      MODIFIED_MS,
-      plan.maxBytes,
-      plan.file.override ?? undefined
-    );
-    // The read route's wire: oRPC sends the result as JSON and the client parses its schema.
-    offered = downloadableArtifact(
-      ArtifactReadResultSchema.parse(JSON.parse(JSON.stringify(result)))
-    );
-  } catch (error) {
-    observe("offered", thrown(error));
-    return;
-  }
-  observe("offered", { returned: offered !== null });
+  const offered = offer(plan, observe);
   if (offered === null) return;
   try {
-    const blob = artifactToBlob(offered);
-    const bytes = Buffer.from(await blob.arrayBuffer()).toString("hex");
-    observe("download", { returned: { bytes, type: blob.type } });
+    const bytes = await artifactToBlob(offered).arrayBuffer();
+    observe("download", { returned: Buffer.from(bytes).toString("hex") });
   } catch (error) {
     observe("download", thrown(error));
+  }
+}
+
+/**
+ * "download type": the Blob's type. It awaits nothing, so the work bound judges artifactToBlob in
+ * these tests (it judges no test that awaits a Blob's bytes), and a loop that does more work than
+ * it needs fails there.
+ */
+function driveType(plan: ReadPlan, observe: (checkpoint: string, value: unknown) => void): void {
+  const offered = offer(plan, observe);
+  if (offered === null) return;
+  try {
+    observe("type", { returned: artifactToBlob(offered).type });
+  } catch (error) {
+    observe("type", thrown(error));
   }
 }
 
@@ -616,11 +696,11 @@ function observed(observations: readonly Observation[], checkpoint: string): unk
   return observations.find((observation) => observation.checkpoint === checkpoint)?.value;
 }
 
-/** Whether the panel offered the read and what it saved, or the verdict for a failed call. */
-function downloadOf(
+/** Whether the panel offered the read, or the verdict for a call that threw. */
+function offeredOf(
   observations: readonly Observation[],
   law: string
-): { offered: boolean; download: Download | null } | { failed: Verdict } {
+): { offered: boolean } | { failed: Verdict } {
   const offered = observed(observations, "offered") as Outcome<boolean> | undefined;
   if (offered === undefined)
     return { failed: violation("offered", "the driver recorded no read", law) };
@@ -628,13 +708,24 @@ function downloadOf(
     return {
       failed: violation("offered", `the read or downloadableArtifact threw ${offered.threw}`, law),
     };
-  if (!offered.returned) return { offered: false, download: null };
-  const download = observed(observations, "download") as Outcome<Download> | undefined;
-  if (download === undefined)
-    return { failed: violation("download", "an offered read recorded no download", law) };
-  if ("threw" in download)
-    return { failed: violation("download", `artifactToBlob threw ${download.threw}`, law) };
-  return { offered: true, download: download.returned };
+  return { offered: offered.returned };
+}
+
+/** What the driver recorded at `checkpoint` for an offered read, null when none was offered. */
+function savedOf(
+  observations: readonly Observation[],
+  checkpoint: string,
+  law: string
+): { saved: string | null } | { failed: Verdict } {
+  const offer = offeredOf(observations, law);
+  if ("failed" in offer) return offer;
+  if (!offer.offered) return { saved: null };
+  const saved = observed(observations, checkpoint) as Outcome<string> | undefined;
+  if (saved === undefined)
+    return { failed: violation(checkpoint, "an offered read recorded no download", law) };
+  if ("threw" in saved)
+    return { failed: violation(checkpoint, `artifactToBlob threw ${saved.threw}`, law) };
+  return { saved: saved.returned };
 }
 
 const hexOf = (bytes: readonly number[]): string =>
@@ -674,20 +765,15 @@ oracleProperty({
   reached: readReached,
   // The model: the file's bytes, whatever the read did with them.
   model: (plan) => hexOf(plan.bytes),
-  driver: driveRead,
+  driver: driveBytes,
   check: (_plan, observations, fileBytes) => {
     const law = "exact bytes";
-    const seen = downloadOf(observations, law);
+    const seen = savedOf(observations, "download", law);
     if ("failed" in seen) return seen.failed;
-    if (seen.download === null) return pass;
+    if (seen.saved === null) return pass;
     return (
-      differs(
-        "download",
-        law,
-        seen.download.bytes,
-        fileBytes,
-        "the download's bytes are not the file's"
-      ) ?? pass
+      differs("download", law, seen.saved, fileBytes, "the download's bytes are not the file's") ??
+      pass
     );
   },
   calibrations: [
@@ -697,9 +783,7 @@ oracleProperty({
       law: "exact bytes",
       history: { constructed: "a leading BOM" },
       corrupt: (trace, plan) =>
-        withObservation(trace, "download", {
-          returned: { bytes: hexOf(plan.bytes.slice(3)), type: TEXT_TYPE },
-        }),
+        withObservation(trace, "download", { returned: hexOf(plan.bytes.slice(3)) }),
     },
     {
       // The defect the panel guards against: a lossy decode, encoded again and saved.
@@ -709,7 +793,7 @@ oracleProperty({
       corrupt: (trace, plan) => {
         const decoded = new TextDecoder().decode(Uint8Array.from(plan.bytes));
         return withObservation(withObservation(trace, "offered", { returned: true }), "download", {
-          returned: { bytes: hexOf([...new TextEncoder().encode(decoded)]), type: TEXT_TYPE },
+          returned: hexOf([...new TextEncoder().encode(decoded)]),
         });
       },
     },
@@ -743,10 +827,10 @@ oracleProperty({
     plan.bytes.length <= plan.maxBytes &&
     (BASE64_KINDS.has(plan.file.kind) ||
       (!plan.bytes.includes(0) && utf8Faults(plan.bytes).size === 0)),
-  driver: driveRead,
+  driver: driveOffer,
   check: (_plan, observations, offered) => {
     const law = "faithful files are offered";
-    const seen = downloadOf(observations, law);
+    const seen = offeredOf(observations, law);
     if ("failed" in seen) return seen.failed;
     return (
       differs(
@@ -810,32 +894,26 @@ oracleProperty({
   reached: readReached,
   // The model: the type the path's table row owes.
   model: (plan) => plan.file.type,
-  driver: driveRead,
+  driver: driveType,
   check: (_plan, observations, type) => {
     const law = "download type";
-    const seen = downloadOf(observations, law);
+    const seen = savedOf(observations, "type", law);
     if ("failed" in seen) return seen.failed;
-    if (seen.download === null) return pass;
-    return (
-      differs("download", law, seen.download.type, type, "the download has the wrong type") ?? pass
-    );
+    if (seen.saved === null) return pass;
+    return differs("type", law, seen.saved, type, "the download has the wrong type") ?? pass;
   },
   calibrations: [
     {
       name: "text downloaded as HTML",
       law: "download type",
       history: { constructed: "a leading BOM" },
-      corrupt: (trace, plan) =>
-        withObservation(trace, "download", {
-          returned: { bytes: hexOf(plan.bytes), type: "text/html" },
-        }),
+      corrupt: (trace) => withObservation(trace, "type", { returned: "text/html" }),
     },
     {
       name: "a PDF downloaded untyped",
       law: "download type",
       history: { constructed: "a PDF's bytes" },
-      corrupt: (trace, plan) =>
-        withObservation(trace, "download", { returned: { bytes: hexOf(plan.bytes), type: "" } }),
+      corrupt: (trace) => withObservation(trace, "type", { returned: "" }),
     },
   ],
 });
