@@ -24,7 +24,7 @@ import { getModelStats, getModelStatsResolved } from "@/common/utils/tokens/mode
 import type { MuxMessage } from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
 import { Ok } from "@/common/types/result";
-import { CODER_URL, record, type Fields, type Level, type Prior } from "./thinkingWireModel";
+import { CODER_URL, LEVELS, record, type Fields, type Level, type Prior } from "./thinkingWireModel";
 
 // A base URL from the host moves a route, and a host key must never reach a recorded request.
 for (const name of [
@@ -195,6 +195,19 @@ export function ladderOf(env: Env, raw: string): Level[] {
 }
 
 /**
+ * The listed levels, or every level where listing them throws. The policy's throw is the policy
+ * oracle's to judge (probe 14); a caller that skips the policy still sends each level, so the
+ * laws judge those requests instead of the history failing with no verdict.
+ */
+function listedOrEvery(env: Env, raw: string): Level[] {
+  try {
+    return ladderOf(env, raw);
+  } catch {
+    return [...LEVELS];
+  }
+}
+
+/**
  * What one send recorded: the request's URL and settings (the body without the conversation,
  * tools and identity); or the route's refusal to build a model, which is not a send; or what
  * threw before a request went out.
@@ -339,7 +352,7 @@ export function ladderSends(setup: Setup, raw: string, prior: Prior): Promise<La
         }
         return sent;
       };
-      return Promise.resolve({ ladder: ladderOf(env, raw), sendAt });
+      return Promise.resolve({ ladder: listedOrEvery(env, raw), sendAt });
     });
     ladders.set(key, ladder);
   }
