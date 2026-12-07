@@ -47,10 +47,14 @@ struct StatusMark: View {
                 ProgressView().controlSize(.mini).frame(width: size + 4, height: size + 4)
             case .connected(_, _, let degraded):
                 Circle().fill(degraded ? XumColor.warning : XumColor.success).frame(width: size, height: size)
-            case .signInNeeded:
+            case .signInNeeded, .coderSignInNeeded:
                 Image(systemName: "key.fill").font(.system(size: size + 3, weight: .semibold)).foregroundStyle(XumColor.warning)
             case .offline:
                 Circle().strokeBorder(XumColor.destructive, lineWidth: 1.5).frame(width: size + 1, height: size + 1)
+            case .workspaceStopped:
+                Image(systemName: "stop.circle").font(.system(size: size + 3, weight: .semibold)).foregroundStyle(XumColor.warning)
+            case .workspaceStarting:
+                ProgressView().controlSize(.mini).frame(width: size + 4, height: size + 4)
             }
         }
         .accessibilityElement()
@@ -66,6 +70,9 @@ extension ServerStatus {
         case .connected(_, _, let degraded): degraded ? "Connected, degraded" : "Connected"
         case .signInNeeded: "Sign-in needed"
         case .offline: "Offline"
+        case .coderSignInNeeded: "Coder sign-in needed"
+        case .workspaceStopped: "Workspace stopped"
+        case .workspaceStarting: "Workspace starting"
         }
     }
 }
@@ -127,6 +134,7 @@ struct ServersDestinations: ViewModifier {
             case .signIn(let target): SignInChoiceView(target: target, stack: stack)
             case .github(let target): GitHubCodeView(target: target, stack: stack)
             case .token(let target): TokenSignInView(target: target, stack: stack)
+            case .coder(let start): ConnectCoderView(stack: stack, start: start)
             }
         }
     }
