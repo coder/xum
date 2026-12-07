@@ -124,6 +124,12 @@ async function readEditableFile(
     }
     throw err;
   }
+  // The file can grow between its stat and this read, and an edit's line-break view takes memory
+  // for each lone break, so the size cap holds for the bytes read too.
+  const sizeValidation = validateFileSize({ size: bytes.length });
+  if (sizeValidation) {
+    return { success: false, error: sizeValidation.error };
+  }
   return decodeEditableText(bytes);
 }
 
