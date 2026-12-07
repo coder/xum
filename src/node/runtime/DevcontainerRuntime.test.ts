@@ -138,6 +138,12 @@ describe("DevcontainerRuntime.normalizePath", () => {
     expect(runtime.normalizePath("~/notes/../x.md", "/host/ws")).toBe("/home/node/x.md");
   });
 
+  it("drops the trailing slashes of a ~ path, as of any other", () => {
+    const runtime = createRuntime({ remoteUser: "node", currentWorkspacePath: "/host/ws" });
+    expect(runtime.normalizePath("~/x.md//", "/host/ws")).toBe("/home/node/x.md");
+    expect(runtime.normalizePath("~//", "/host/ws")).toBe("/home/node");
+  });
+
   it("resolves other paths against the workspace", () => {
     const runtime = createRuntime({
       remoteHomeDir: "/home/vscode",

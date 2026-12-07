@@ -284,13 +284,17 @@ function killInitHook(proc: ChildProcess): void {
 
 /**
  * The folders a write must create to hold a file in `folder`, deepest first: `folder` and each
- * missing folder above it, up to the first entry that exists.
+ * missing folder above it, up to the first entry that exists (the root always does).
  */
 async function foldersToCreate(folder: string): Promise<string[]> {
+  const { root } = path.parse(folder);
+  const names = path.relative(root, folder).split(path.sep);
+  // `/a/b` holds the folders `/a` and `/a/b`.
+  const chain = names.map((_, depth) => path.join(root, ...names.slice(0, depth + 1)));
   const missing: string[] = [];
-  // The file system's root always exists, so the walk ends.
-  for (let current = folder; !(await entryExists(current)); current = path.dirname(current)) {
-    missing.push(current);
+  for (const each of chain.reverse()) {
+    if (await entryExists(each)) break;
+    missing.push(each);
   }
   return missing;
 }
@@ -704,22 +708,22 @@ export abstract class LocalBaseRuntime implements Runtime {
           originalMode = undefined;
         }
 
-        // Create parent directories if they don't exist
+        // Create parent directories if they don't exist, then open the temp file. Node refuses
+        // a NUL in the file's name only here, after the folders exist, so a failure removes them.
         const parentDir = path.dirname(resolvedPath);
         createdFolders = await foldersToCreate(parentDir);
         try {
           await fsPromises.mkdir(parentDir, { recursive: true });
+          // Use a unique temp path so parallel writers never race on the same
+          // intermediate file before the final atomic rename.
+          tempPath = getAtomicWriteTempPath(resolvedPath);
+          const nodeStream = fs.createWriteStream(tempPath);
+          const webStream = Writable.toWeb(nodeStream) as WritableStream<Uint8Array>;
+          writer = webStream.getWriter();
         } catch (error) {
           await removeCreatedFolders(createdFolders);
           throw error;
         }
-
-        // Use a unique temp path so parallel writers never race on the same
-        // intermediate file before the final atomic rename.
-        tempPath = getAtomicWriteTempPath(resolvedPath);
-        const nodeStream = fs.createWriteStream(tempPath);
-        const webStream = Writable.toWeb(nodeStream) as WritableStream<Uint8Array>;
-        writer = webStream.getWriter();
       },
       async write(chunk: Uint8Array) {
         await writer.write(chunk).catch(failWrite);

@@ -822,9 +822,10 @@ export class DevcontainerRuntime extends LocalBaseRuntime {
     const target = targetPath.trim();
     // expandTildeForContainer changes only a `~` path whose container home it knows.
     const containerPath = this.expandTildeForContainer(target);
+    // resolve, not normalize: trailing slashes drop, as they do for every other path.
     return containerPath === target
       ? super.normalizePath(target, basePath)
-      : path.posix.normalize(containerPath);
+      : path.posix.resolve(containerPath);
   }
 
   override async resolvePath(filePath: string): Promise<string> {

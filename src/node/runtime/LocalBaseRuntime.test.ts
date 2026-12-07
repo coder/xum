@@ -551,10 +551,14 @@ describe("LocalBaseRuntime.writeFile when the write fails", () => {
     try {
       await fs.mkdir(path.join(root, "kept"));
       const runtime = new LocalRuntime(root);
-      // The first fails while creating its folders, the second when it opens its temp file.
+      // The first fails while creating its folders, the second when it opens its temp file, the
+      // third when Node refuses the NUL in its name, and the fourth creates no folder: the empty
+      // folder it writes into stays.
       for (const target of [
         path.join(root, "kept", "a", tooLong, "file.txt"),
         path.join(root, "kept", "a", "b", tooLong),
+        path.join(root, "kept", "a", "b", "file.txt\u0000"),
+        path.join(root, "kept", tooLong),
       ]) {
         const failed = await writeFileString(runtime, target, "x").then(
           () => false,

@@ -466,6 +466,23 @@ class RootShellRemoteRuntime extends ShellRemoteRuntime {
   }
 }
 
+describe("RemoteRuntime.normalizePath", () => {
+  const runtime = new ShellRemoteRuntime("/w");
+
+  it("drops every trailing slash, as path.resolve does locally", () => {
+    expect(runtime.normalizePath("x.txt//", "/w/")).toBe("/w/x.txt");
+    expect(runtime.normalizePath("/w/x.txt//", "/w")).toBe("/w/x.txt");
+    expect(runtime.normalizePath("~/x.txt//", "/w")).toBe("~/x.txt");
+    expect(runtime.normalizePath("~//", "/w")).toBe("~");
+  });
+
+  it("keeps the root", () => {
+    expect(runtime.normalizePath("//", "/w")).toBe("/");
+    expect(runtime.normalizePath(".", "//")).toBe("/");
+    expect(runtime.normalizePath("x.txt", "/")).toBe("/x.txt");
+  });
+});
+
 describe("RemoteRuntime.writeFile when the write fails", () => {
   // Longer than a name may be (255 bytes on Linux).
   const tooLong = "n".repeat(300);

@@ -30,26 +30,27 @@
  * runtime, though bash would go to the link target's parent).
  *
  * The laws, one property each. The file read is the file named (toolDefinitions.ts: "File path
- * (absolute or workspace-relative)"; fileCommon.ts: file tools "resolve the exact path asked for").
+ * (absolute or workspace-relative)"; fileCommon.ts: file tools "resolve the exact path asked for");
+ * SSH and Docker used to keep one of two trailing slashes, so `x.txt//` named no file there.
  * An edit changes only the file named, plus the folders created on its way, and a failed edit
  * changes nothing (runtimeContract.test.ts: "the write creates its parent folders"); a blank in a
- * folder name used to split SSH's and Docker's mkdir into other folders, and a NUL is now refused
- * before any I/O, where a local write used to create the folders first. A rewrite says so: a
+ * folder name used to split SSH's and Docker's mkdir into other folders. A rewrite says so: a
  * successful result warns exactly when the tool used another spelling (the trimmed one, or the
  * shorter one inside W), and the first spelling it quotes names the same file. A reported path (the
  * diff's `Index:` line, "Path is a directory") names the same file when sent back, so a name ending
  * in a blank is reported with a trailing `/`. The sandbox decides about the file named. No call
- * throws. Every runtime names the same file. A failed write leaves no folder of its own: a write
- * that failed on a name longer than the file system allows used to leave the missing folders it had
- * created (decision by the oracle program lead under delegation from Thomas Kosiewski, 2026-12-06).
+ * throws. Every runtime names the same file. A failed write leaves no folder of its own: a local
+ * write that failed on a name longer than the file system allows, or on a NUL in the file's name,
+ * used to leave the missing folders it had created (decision by the oracle program lead under
+ * delegation from Thomas Kosiewski, 2026-12-06).
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06, settles the correction, the trim,
  * `..`, the backslash, the reported path and the Xum home behind an empty name.
  *
  * The model, `named`, computes the file from the request text and the world's folders alone. The
  * world plants a file holding its own name wherever a misreading would land (W/~/h.txt and
  * ~/h.txt, `src/main.ts` and `src/main.ts `, `~/a\b.txt` and `~/a/b.txt`, the Xum home and
- * ~/.xum, both ends of a folder link), so a read shows which file came back and an lstat walk
- * shows every entry an op changed. SSH and Docker run production's command strings in a local
+ * ~/.xum, both ends of a folder link) and an empty folder a failed write must leave, so a read
+ * shows which file came back and an lstat walk shows every entry an op changed. SSH and Docker run production's command strings in a local
  * bash whose HOME is the world's home, so only the transport is the oracle's.
  *
  * Limits: Linux file systems only (case-sensitive, no Unicode normalization). Windows is not
@@ -137,6 +138,9 @@ const FILES: readonly string[] = [
   "outside/deep/f.txt",
 ];
 
+/** Planted folders that hold nothing, relative to R: a failed write must never remove one. */
+const EMPTY_FOLDERS: readonly string[] = ["ws/empty"];
+
 /** Folder links, relative to R: `link/..` lexically is the link's folder, physically `outside`. */
 const LINKS: Readonly<Record<string, string>> = {
   "ws/link": "outside/deep",
@@ -161,7 +165,7 @@ function plantedEntries(w: World): Map<string, Entry> {
     }
   };
   const fromTop = (relative: string) => path.posix.relative(w.top, `${w.root}/${relative}`);
-  for (const folder of ["ws", "home", "xumhome", "outside"]) {
+  for (const folder of ["ws", "home", "xumhome", "outside", ...EMPTY_FOLDERS]) {
     addFolders(`${fromTop(folder)}/`);
     entries.set(fromTop(folder), DIR);
   }
@@ -211,7 +215,13 @@ function plantWorld(w: World): void {
   fs.rmSync(w.top, { recursive: true, force: true });
   fs.rmSync(`${w.top}.tmp`, { recursive: true, force: true });
   fs.mkdirSync(`${w.top}.tmp`, { recursive: true });
-  for (const folder of [w.ws, w.home, w.xumHome, w.outside])
+  for (const folder of [
+    w.ws,
+    w.home,
+    w.xumHome,
+    w.outside,
+    ...EMPTY_FOLDERS.map((f) => `${w.root}/${f}`),
+  ])
     fs.mkdirSync(folder, { recursive: true });
   for (const file of FILES) {
     const absolute = `${w.root}/${file}`;
@@ -319,6 +329,7 @@ const ROUTES: readonly (readonly string[])[] = [
   ["src", "new.txt"],
   ["my docs", "new.txt"],
   ["n1", "n2", "n.txt"],
+  ["empty"],
 ];
 
 /** The route of these names, by its index. */
@@ -543,8 +554,10 @@ function sandboxPolicy(w: World): AgentSandboxPolicy {
 }
 
 function runtimeFor(kind: RuntimeKind, w: World, sandboxed: boolean): Runtime {
+  // SSH's base folder is R, as in production, where srcBaseDir holds every workspace and the
+  // tools' cwd is one of them: a relative path that reached the I/O would name a file in R.
   if (kind === "ssh")
-    return new SSHRuntime({ host: "oracle", srcBaseDir: w.ws }, localTransport(w));
+    return new SSHRuntime({ host: "oracle", srcBaseDir: w.root }, localTransport(w));
   if (kind === "docker") return new LocalShellDockerRuntime(w);
   const runtime = new LocalRuntime(w.ws);
   if (sandboxed) runtime.agentSandboxPolicy = () => sandboxPolicy(w);
@@ -586,8 +599,13 @@ function summarize(result: unknown): ToolSummary {
   };
   const text = (value: unknown) => (typeof value === "string" ? value : null);
   // An error can name the atomic write's temp file, whose name is random (the atomic-write
-  // oracle's); the same history must give the same trace.
-  const error = text(r.error)?.replace(/\.mux-tmp\.[0-9a-z.]+/g, ".mux-tmp.*") ?? null;
+  // oracle's), and Node's invalid-argument errors (a NUL) echo the value cut at 128 characters, so
+  // where the cut falls depends on the world folder's name (the process ID). The same history
+  // must give the same trace.
+  const error =
+    text(r.error)
+      ?.replace(/\.mux-tmp\.[0-9a-z.]+/g, ".mux-tmp.*")
+      .replace(/\. Received .*$/s, ". Received (the value)") ?? null;
   const diff = text(r.ui_only?.file_edit?.diff);
   const content = text(r.content);
   return {
@@ -866,6 +884,20 @@ const STATES = {
         .some((folder) => !planted.has(folder))
     );
   },
+  "a write of an over-long name into an empty folder": (s) => {
+    const key = s.op.tool === "read" ? null : keyOf(s.naming.file, s.w);
+    const names = key?.split("/") ?? [];
+    const longAt = names.findIndex((name) => name.length > 255);
+    const emptyKeys = EMPTY_FOLDERS.map((folder) => keyOf(`${s.w.root}/${folder}`, s.w));
+    return longAt > 0 && emptyKeys.includes(names.slice(0, longAt).join("/"));
+  },
+  "a write with a NUL below a missing folder": (s) => {
+    const key =
+      s.op.tool === "read" || !s.text.includes("\u0000") ? null : keyOf(s.naming.file, s.w);
+    const planted = plantedEntries(s.w);
+    return key !== null && ancestorsOf(key).some((folder) => !planted.has(folder));
+  },
+  "a request that ends in two slashes": (s) => s.asked.endsWith("//"),
   "a write outside W": (s) => s.op.tool !== "read" && !s.naming.file.startsWith(`${s.w.ws}/`),
   "a read in the home folder": (s) =>
     s.op.tool === "read" && s.naming.file.startsWith(`${s.w.home}/`),
@@ -970,6 +1002,7 @@ const READ_STATES = [
   "an SSH op",
   "a Docker op",
   "a remote ~/.xum request",
+  "a request that ends in two slashes",
 ] as const satisfies readonly StateName[];
 const READ_MEASURED = [
   "a request with a NUL",
@@ -1096,6 +1129,14 @@ oracleProperty({
         build: (): PathHistory => ({
           runtime: "docker",
           ops: [op("read", req("~/", [".xum", "x.md"]))],
+        }),
+      },
+      {
+        name: "a read of x.txt// on SSH",
+        enters: ["a request that ends in two slashes", "an SSH op"],
+        build: (): PathHistory => ({
+          runtime: "ssh",
+          ops: [op("read", req("", ["x.txt"], { extras: [{ at: 1, extra: "" }], tail: "/" }))],
         }),
       },
     ],
@@ -1382,6 +1423,8 @@ oracleProperty({
 const FAILED_WRITE_STATES = [
   "a name longer than a file system allows",
   "a write of an over-long name below a missing folder",
+  "a write of an over-long name into an empty folder",
+  "a write with a NUL below a missing folder",
   "an SSH op",
   "a Docker op",
 ] as const satisfies readonly StateName[];
@@ -1453,6 +1496,25 @@ oracleProperty({
         ],
         build: () => overLongInsert("docker", "last"),
       },
+      {
+        name: "an insert of empty/<a name too long>",
+        enters: [
+          "a name longer than a file system allows",
+          "a write of an over-long name into an empty folder",
+        ],
+        build: (): PathHistory => ({
+          runtime: "local",
+          ops: [op("insert", req("", ["empty"], { extras: [{ at: 1, extra: "long" }] }))],
+        }),
+      },
+      {
+        name: "an insert of n1/n2/n.txt with a NUL",
+        enters: ["a write with a NUL below a missing folder"],
+        build: (): PathHistory => ({
+          runtime: "local",
+          ops: [op("insert", req("", ["n1", "n2", "n.txt"], { nul: true }))],
+        }),
+      },
     ],
   },
   reached: reachedOf(onPlanRuntime, FAILED_WRITE_STATES),
@@ -1494,6 +1556,27 @@ oracleProperty({
                   changes: [
                     ...record.changes,
                     { key: "r1/r2/r3/r4/ws/a", before: null, after: DIR },
+                  ],
+                },
+              }
+            : observation;
+        }),
+    },
+    {
+      name: "the failed insert into empty/<a name too long> removes W/empty",
+      law: FAILED_WRITE_LAW,
+      history: { constructed: "an insert of empty/<a name too long>" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const record = observation.value as OpRecord;
+          return observation.checkpoint === "local 0"
+            ? {
+                ...observation,
+                value: {
+                  ...record,
+                  changes: [
+                    ...record.changes,
+                    { key: "r1/r2/r3/r4/ws/empty", before: DIR, after: null },
                   ],
                 },
               }
@@ -1599,11 +1682,14 @@ oracleProperty({
         }),
       },
       {
-        name: "a read of a padded W/src/main.ts on Docker",
+        name: "reads of a padded W/src/main.ts and of W/x.txt on Docker",
         enters: ["a Docker op", "a request with blanks at an end"],
         build: (): PathHistory => ({
           runtime: "docker",
-          ops: [op("read", req("W/", ["src", "main.ts"], { tail: " " }))],
+          ops: [
+            op("read", req("W/", ["src", "main.ts"], { tail: " " })),
+            op("read", req("W/", ["x.txt"])),
+          ],
         }),
       },
     ],

@@ -152,7 +152,7 @@ export function resolveFileToolPath(
   return {
     resolvedPath,
     reportedPath: spellForFileTools(resolvedPath),
-    warning: notes.length > 0 ? notes.join(" ") : undefined,
+    warning: notes.join(" ") || undefined,
   };
 }
 
@@ -162,9 +162,6 @@ export function resolveFileToolPath(
  * Despite the historical name, this helper does not enforce a cwd boundary: bash reaches the
  * same files, so file tools resolve the exact path asked for. When the macOS agent sandbox
  * applies, it throws AgentSandboxPathError for a path the sandbox closes to bash for `access`.
- *
- * A NUL names no file on any system. It is refused here, before any I/O: a local write would
- * otherwise create the missing parent folders before Node rejects the NUL.
  */
 export async function resolvePathWithinCwd(
   filePath: string,
@@ -173,9 +170,6 @@ export async function resolvePathWithinCwd(
   access: "read" | "write",
   sandbox?: FileToolSandboxContext
 ): Promise<{ resolvedPath: string; reportedPath: string; warning?: string }> {
-  if (filePath.includes("\u0000")) {
-    throw new Error("A file path cannot contain a NUL character");
-  }
   const resolved = resolveFileToolPath(filePath, cwd, runtime);
   await assertFileToolSandboxAllows(runtime, cwd, resolved.resolvedPath, access, sandbox);
   return resolved;

@@ -443,11 +443,12 @@ export abstract class RemoteRuntime implements Runtime {
     if (path.posix.isAbsolute(filePath)) {
       return path.posix.normalize(filePath);
     }
+    // A relative path names a file in the base folder, normalized as the other arms are.
     const basePath = await this.resolveWithAbort(
       this.resolvePathOnce(this.getBasePath()),
       abortSignal
     );
-    return path.posix.resolve(basePath, filePath);
+    return path.posix.normalize(`${basePath}/${filePath}`);
   }
 
   /**
@@ -601,37 +602,19 @@ export abstract class RemoteRuntime implements Runtime {
    */
   normalizePath(targetPath: string, basePath: string): string {
     const target = targetPath.trim();
-    let base = basePath.trim();
-
-    // Normalize base path - remove trailing slash (except for root "/")
-    if (base.length > 1 && base.endsWith("/")) {
-      base = base.slice(0, -1);
-    }
+    // The base without its trailing slashes: "" for the root.
+    const base = basePath.trim().replace(/\/+$/, "");
 
     // Handle special case: current directory
     if (target === ".") {
-      return base;
+      return base || "/";
     }
 
-    // Handle absolute paths and tilde
-    if (target.startsWith("/") || target === "~" || target.startsWith("~/")) {
-      let normalizedTarget = target;
-      // Remove trailing slash for comparison (except for root "/")
-      if (normalizedTarget.length > 1 && normalizedTarget.endsWith("/")) {
-        normalizedTarget = normalizedTarget.slice(0, -1);
-      }
-      return normalizedTarget;
-    }
-
-    // Relative path - resolve against base
-    const normalizedTarget = base.endsWith("/") ? base + target : base + "/" + target;
-
-    // Remove trailing slash
-    if (normalizedTarget.length > 1 && normalizedTarget.endsWith("/")) {
-      return normalizedTarget.slice(0, -1);
-    }
-
-    return normalizedTarget;
+    // An absolute path and a `~` path stand alone; any other is relative to the base.
+    const standsAlone = target.startsWith("/") || target === "~" || target.startsWith("~/");
+    // Every trailing slash drops (the root stays `/`), as path.resolve drops them locally, so
+    // `x.txt//` names the file x.txt on every runtime.
+    return (standsAlone ? target : `${base}/${target}`).replace(/(?<=.)\/+$/, "");
   }
 
   /**
