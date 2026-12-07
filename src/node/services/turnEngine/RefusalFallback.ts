@@ -12,7 +12,7 @@ import { hasTokenUsage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { CompletedMessagePart } from "@/common/types/stream";
 import { coerceThinkingLevel, type ThinkingLevel } from "@/common/types/thinking";
-import { applyCacheControl, getRequestAnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
+import { applyCacheControl } from "@/common/utils/ai/cacheStrategy";
 import { normalizeToCanonical } from "@/common/utils/ai/models";
 import { getErrorMessage } from "@/common/utils/errors";
 import { readNoFallbackRefusalCategory } from "@/common/utils/messages/refusalFinishReason";
@@ -21,6 +21,7 @@ import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { rebaseAutoThinkingEscalation } from "@/node/services/autoThinkingEscalation";
 import { ContextBudgetExceededError } from "@/node/services/contextBudgetError";
 import {
+  requestSystemPrefix,
   stripMessageCacheControl,
   type ContinuousPrefixSwap,
 } from "@/node/services/continuousCompactionJournal";
@@ -154,22 +155,15 @@ export function canReuseFallbackPrefix(
 /** The fallback request's system messages plus the swap's conversation prefix. */
 export function buildFallbackPrefix(
   consumedSwap: ContinuousPrefixSwap,
-  nextRequest: Pick<
-    StreamRequestConfig,
-    "messages" | "cacheEnabled" | "providerOptions" | "anthropicCacheTtl"
-  >
+  nextRequest: Pick<StreamRequestConfig, "messages" | "cacheEnabled" | "anthropicCacheTtl">
 ): ModelMessage[] {
   const conversation = stripMessageCacheControl(
     consumedSwap.prefix.filter((message) => message.role !== "system")
   );
   return [
-    ...nextRequest.messages.filter((message) => message.role === "system"),
+    ...requestSystemPrefix(nextRequest.messages),
     ...(nextRequest.cacheEnabled
-      ? applyCacheControl(
-          conversation,
-          "anthropic:prefix",
-          getRequestAnthropicCacheTtl(nextRequest)
-        )
+      ? applyCacheControl(conversation, "anthropic:prefix", nextRequest.anthropicCacheTtl)
       : conversation),
   ];
 }
