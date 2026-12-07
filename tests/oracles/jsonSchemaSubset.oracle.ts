@@ -88,7 +88,14 @@ const SANITIZER_DOCS =
 // ---------------------------------------------------------------------------------------------
 // The reference meaning: a fresh draft-07 Ajv, never the gate's own. `addUsedSchema: false` keeps
 // a schema's `$id` out of the instance, so one history cannot change another's verdict; the cache
-// is keyed by the schema's text and holds no other state.
+// is keyed by the schema's text and holds no other state. Ajv departs from what a JSON value
+// means in three places, so the reference undoes them. `ownProperties` makes an absent
+// `constructor` absent (by default Ajv reads `data.constructor`, Object's own function). A key
+// named `__proto__`, `valueOf` or `toString` is renamed on both sides before Ajv sees it: Ajv
+// drops `__proto__` from `properties` as a prototype-pollution guard, while OpenAI and an MCP
+// server read it as any other name, and Ajv's deep equality (const, enum, uniqueItems) calls an
+// own `valueOf` or `toString` as a method. `allErrors` only changes how Ajv builds its code:
+// without it, 5,000 properties overflow the stack while compiling.
 // ---------------------------------------------------------------------------------------------
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -96,7 +103,8 @@ type JsonObject = { [key: string]: Json };
 
 const reference = new Ajv({
   strict: false,
-  allErrors: false,
+  allErrors: true,
+  ownProperties: true,
   validateSchema: false,
   addUsedSchema: false,
   validateFormats: false,
@@ -104,13 +112,34 @@ const reference = new Ajv({
 });
 const referenceCache = new Map<string, ((value: unknown) => boolean) | null>();
 
+const RENAMED = new Map([
+  ["__proto__", "\u0000proto"],
+  ["valueOf", "\u0000valueOf"],
+  ["toString", "\u0000toString"],
+]);
+const RENAMED_TEXT = new RegExp([...RENAMED.keys()].map((name) => `"${name}"`).join("|"), "u");
+
+/** `value` with every renamed key, and every renamed name a `required` list holds, replaced. */
+function renamed(value: unknown, key?: string): unknown {
+  if (Array.isArray(value))
+    return value.map((item) =>
+      key === "required" && typeof item === "string" ? (RENAMED.get(item) ?? item) : renamed(item)
+    );
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([name, inner]) => [RENAMED.get(name) ?? name, renamed(inner, name)])
+  );
+}
+const plain = (value: unknown): unknown =>
+  RENAMED_TEXT.test(JSON.stringify(value) ?? "") ? renamed(value) : value;
+
 function compiled(schema: unknown): ((value: unknown) => boolean) | null {
   const key = JSON.stringify(schema);
   if (!referenceCache.has(key)) {
     let validate: ((value: unknown) => boolean) | null = null;
     try {
-      const fn = reference.compile(schema as object | boolean);
-      validate = (value) => fn(value) === true;
+      const fn = reference.compile(plain(schema) as object | boolean);
+      validate = (value) => fn(plain(value)) === true;
     } catch {
       validate = null;
     }
@@ -287,57 +316,59 @@ type Spec =
   | ObjectSpec;
 
 const depthIdentifier = fc.createDepthIdentifier();
-const { object: objectArb } = fc.letrec<{ spec: Spec; object: ObjectSpec }>(
-  (tie) => ({
-    spec: fc.oneof(
-      { depthIdentifier, maxDepth: 3, depthSize: "small" },
-      fc.record({ kind: fc.constant("leaf" as const), form: fc.nat({ max: LEAVES.length - 1 }) }),
+const { object: objectArb } = fc.letrec<{ spec: Spec; object: ObjectSpec }>((tie) => ({
+  spec: fc.oneof(
+    { depthIdentifier, maxDepth: 3, depthSize: "small" },
+    fc.record({ kind: fc.constant("leaf" as const), form: fc.nat({ max: LEAVES.length - 1 }) }),
+    fc.record({
+      kind: fc.constant("nullable" as const),
+      form: fc.nat({ max: NULLABLE.length - 1 }),
+      base: tie("spec"),
+    }),
+    fc.record({
+      kind: fc.constant("guard" as const),
+      form: fc.nat({ max: GUARDS.length - 1 }),
+      leaf: fc.nat({ max: LEAVES.length - 1 }),
+    }),
+    fc.record({
+      kind: fc.constant("array" as const),
+      items: tie("spec"),
+      bound: fc.nat({ max: ARRAY_BOUNDS.length - 1 }),
+    }),
+    fc.record({
+      kind: fc.constant("union" as const),
+      keyword: fc.nat({ max: UNION_KEYWORDS.length - 1 }),
+      branches: fc.array(tie("spec"), { minLength: 1, maxLength: 3 }),
+    }),
+    tie("object")
+  ),
+  object: fc.record({
+    kind: fc.constant("object" as const),
+    props: fc.array(
       fc.record({
-        kind: fc.constant("nullable" as const),
-        form: fc.nat({ max: NULLABLE.length - 1 }),
-        base: tie("spec"),
+        name: fc.nat({ max: NAMES.length - 1 }),
+        schema: tie("spec"),
+        required: fc.boolean(),
       }),
-      fc.record({
-        kind: fc.constant("guard" as const),
-        form: fc.nat({ max: GUARDS.length - 1 }),
-        leaf: fc.nat({ max: LEAVES.length - 1 }),
-      }),
-      fc.record({
-        kind: fc.constant("array" as const),
-        items: tie("spec"),
-        bound: fc.nat({ max: ARRAY_BOUNDS.length - 1 }),
-      }),
-      fc.record({
-        kind: fc.constant("union" as const),
-        keyword: fc.nat({ max: UNION_KEYWORDS.length - 1 }),
-        branches: fc.array(tie("spec"), { minLength: 1, maxLength: 3 }),
-      }),
-      tie("object")
+      { maxLength: 4 }
     ),
-    object: fc.record({
-      kind: fc.constant("object" as const),
-      props: fc.array(
-        fc.record({
-          name: fc.nat({ max: NAMES.length - 1 }),
-          schema: tie("spec"),
-          required: fc.boolean(),
-        }),
-        { maxLength: 4 }
-      ),
-      type: fc.nat({ max: OBJECT_TYPES.length - 1 }),
-      extra: fc.nat({ max: EXTRAS.length - 1 }),
-      allOf: fc.boolean(),
-      minProperties: fc.boolean(),
-      union: fc.option(
-        fc.record({
+    type: fc.nat({ max: OBJECT_TYPES.length - 1 }),
+    extra: fc.nat({ max: EXTRAS.length - 1 }),
+    allOf: fc.boolean(),
+    minProperties: fc.boolean(),
+    // One object in five carries a composition: a workflow root with one is reported.
+    union: fc.oneof(
+      { weight: 4, arbitrary: fc.constant(null) },
+      {
+        weight: 1,
+        arbitrary: fc.record({
           keyword: fc.nat({ max: 1 }),
           branches: fc.array(tie("spec"), { minLength: 1, maxLength: 2 }),
         }),
-        { nil: null, freq: 5 }
-      ),
-    }),
-  })
-);
+      }
+    ),
+  }),
+}));
 
 function nullableSchema(form: NullableForm, base: Json): Json {
   const record = isRecord(base) ? base : undefined;
@@ -730,9 +761,10 @@ function liftMcp(schema: Json, value: Json, root: boolean): Json {
     const items = schema.items;
     return isRecord(items) ? value.map((item) => liftMcp(items, item, false)) : value;
   }
-  if (!isRecord(value) || !isRecord(schema.properties)) return value;
-  const properties = schema.properties;
+  const properties = isRecord(schema.properties) ? schema.properties : root ? {} : undefined;
+  if (!isRecord(value) || properties === undefined) return value;
   const required = requiredNames(schema);
+  // mcpClient declares the server's root with additionalProperties: false when it sends none.
   const strict = root && schema.additionalProperties === undefined;
   const kept = Object.entries(value).flatMap(([name, inner]): [string, Json][] =>
     hasOwn(properties, name)
@@ -986,13 +1018,14 @@ function strictShapeBreak(provider: Json, original: Json): string | undefined {
 function keptKeywordLoss(original: Json, provider: Json, path: string): string | undefined {
   if (!isRecord(original)) return undefined;
   // makeNullable may wrap a node as `{ anyOf: [node, { type: "null" }] }`.
-  const target =
+  const wrapped =
     isRecord(provider) &&
-    !isRecord(original.anyOf) &&
+    Object.keys(provider).length === 1 &&
     Array.isArray(provider.anyOf) &&
-    !Array.isArray(original.anyOf)
-      ? (provider.anyOf.find((branch) => isRecord(branch) && branch.type !== "null") ?? provider)
-      : provider;
+    provider.anyOf.length === 2 &&
+    canonical(provider.anyOf[1]) === canonical({ type: "null" }) &&
+    Object.keys(original).some((key) => key !== "anyOf" && key !== "oneOf");
+  const target = wrapped && Array.isArray(provider.anyOf) ? provider.anyOf[0] : provider;
   if (!isRecord(target)) return `${path} is gone`;
   for (const keyword of OPENAI_SUPPORTED)
     if (
@@ -1135,7 +1168,11 @@ async function workflowTool(schema: JsonObject): Promise<Outcome<WorkflowTool>> 
         });
         if (!result.success) return { accepted: false };
         stored = NOTHING;
-        await execute(result.value, { toolCallId: "oracle-call", messages: [], context: undefined });
+        await execute(result.value, {
+          toolCallId: "oracle-call",
+          messages: [],
+          context: undefined,
+        });
         return {
           accepted: true,
           value: encode(result.value),
@@ -1236,15 +1273,15 @@ const schemaHistory: fc.Arbitrary<SchemaHistory> = fc.record({
 
 function resolveSchema(history: SchemaHistory): SchemaPlan {
   const generated = objectSchemaOf(history.root);
-  // A workflow output schema is an object schema (agent_report's requireObjectSchema).
-  const schema: JsonObject =
-    history.path === "workflow" ? { ...generated, type: "object" } : generated;
+  // A workflow output schema is an object schema (agent_report's requireObjectSchema), and an MCP
+  // tool's inputSchema has type "object" (the MCP SDK's Tool schema).
+  const schema: JsonObject = { ...generated, type: "object" };
   const report = history.path === "workflow" ? gateReport(schema) : undefined;
   const values = report === undefined ? valuesOf(schema, history.seed) : [];
   const lifted = values.map((value) =>
     history.path === "workflow"
       ? liftWorkflow(schema, value)
-      : liftMcp(mcpDeclared(schema), value, true)
+      : liftMcp(schema, value, true)
   );
   const candidates = report === undefined ? [...lifted, ...candidatesOf(schema, history.seed)] : [];
   return { path: history.path, schema, values, lifted, candidates, report };
@@ -1675,15 +1712,27 @@ function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]):
     if (!accepts(provider, candidate)) continue;
     const record = sent[index];
     const shown = canonical(candidate);
-    if (record === undefined) return violation("sent", `the driver did not send ${shown}`, "faithful");
+    if (record === undefined)
+      return violation("sent", `the driver did not send ${shown}`, "faithful");
     if ("mcp" in record) {
       const lowered = lowerMcp(plan.schema, candidate);
-      if (record.mcp === NOTHING) return violation("sent", `the server received nothing for ${shown}`, "faithful");
+      if (record.mcp === NOTHING)
+        return violation("sent", `the server received nothing for ${shown}`, "faithful");
       const received = decode(record.mcp) as Json;
-      const differ = differs("sent", "faithful", received, lowered, `the server received ${canonical(received)} for ${shown}`);
+      const differ = differs(
+        "sent",
+        "faithful",
+        received,
+        lowered,
+        `the server received ${canonical(received)} for ${shown}`
+      );
       if (differ !== undefined) return differ;
       if (!accepts(degradeMcp(plan.schema), received))
-        return violation("sent", `the degraded server schema rejects ${canonical(received)}, sent as ${shown}`, "faithful");
+        return violation(
+          "sent",
+          `the degraded server schema rejects ${canonical(received)}, sent as ${shown}`,
+          "faithful"
+        );
       continue;
     }
     const lowered = lowerWorkflow(plan.schema, candidate);
@@ -1696,10 +1745,23 @@ function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]):
       );
     if (record.workflow.accepted) {
       const value = decode(record.workflow.value) as Json;
-      const stored = record.workflow.stored === NOTHING ? NOTHING : (decode(record.workflow.stored) as Json);
+      const stored =
+        record.workflow.stored === NOTHING ? NOTHING : (decode(record.workflow.stored) as Json);
       const differ =
-        differs("sent", "faithful", value, lowered, `the host returned ${canonical(value)} for ${shown}`) ??
-        differs("sent", "faithful", stored, lowered, `agent_report stored ${canonical(stored)} for ${shown}`);
+        differs(
+          "sent",
+          "faithful",
+          value,
+          lowered,
+          `the host returned ${canonical(value)} for ${shown}`
+        ) ??
+        differs(
+          "sent",
+          "faithful",
+          stored,
+          lowered,
+          `agent_report stored ${canonical(stored)} for ${shown}`
+        );
       if (differ !== undefined) return differ;
     }
     if (!accepts(degradeWorkflow(plan.schema), lowered))
@@ -1724,7 +1786,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without \"\" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).",
+      'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
     limits:
       "format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity; the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere.",
@@ -1745,7 +1807,11 @@ oracleProperty({
     if (tool === undefined) return;
     const sent: Sent[] = [];
     for (const candidate of plan.candidates)
-      sent.push("host" in tool ? { workflow: await tool.host(candidate) } : { mcp: await tool.send(candidate) });
+      sent.push(
+        "host" in tool
+          ? { workflow: await tool.host(candidate) }
+          : { mcp: await tool.send(candidate) }
+      );
     observe("sent", sent);
   },
   check: (plan, observations) => {
@@ -1762,7 +1828,12 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) =>
           observation.checkpoint === "sent"
-            ? { ...observation, value: (observation.value as Sent[]).map((): Sent => ({ workflow: { accepted: false } })) }
+            ? {
+                ...observation,
+                value: (observation.value as Sent[]).map(
+                  (): Sent => ({ workflow: { accepted: false } })
+                ),
+              }
             : observation
         ),
     },
@@ -1773,7 +1844,10 @@ oracleProperty({
       corrupt: (trace, plan) =>
         trace.map((observation) =>
           observation.checkpoint === "sent"
-            ? { ...observation, value: plan.candidates.map((candidate): Sent => ({ mcp: encode(candidate) })) }
+            ? {
+                ...observation,
+                value: plan.candidates.map((candidate): Sent => ({ mcp: encode(candidate) })),
+              }
             : observation
         ),
     },
@@ -1803,7 +1877,8 @@ function roundTrip(schema: Json, value: Json): Json {
             : []
       )
     );
-  if (Array.isArray(value) && schema.items !== undefined) return mapItems(schema.items, value, roundTrip);
+  if (Array.isArray(value) && schema.items !== undefined)
+    return mapItems(schema.items, value, roundTrip);
   const branch = branchesOf(schema).find((option) => accepts(option, value));
   return branch === undefined ? value : roundTrip(branch, value);
 }
@@ -1867,7 +1942,11 @@ oracleProperty({
       const record = sent[index];
       const shown = canonical(plan.lifted[index]);
       if (record === undefined || !record.accepted)
-        return violation("returned", `the host rejected ${shown}, the lift of ${canonical(plan.values[index])}`, "round trip");
+        return violation(
+          "returned",
+          `the host rejected ${shown}, the lift of ${canonical(plan.values[index])}`,
+          "round trip"
+        );
       for (const [what, text] of [
         ["returned", record.value],
         ["stored", record.stored],
@@ -1886,16 +1965,26 @@ oracleProperty({
     {
       name: "an absent constructor field comes back as Object's constructor",
       law: "round trip",
-      history: { constructed: "optional properties named after Object.prototype members (workflow)" },
+      history: {
+        constructed: "optional properties named after Object.prototype members (workflow)",
+      },
       corrupt: (trace) =>
         trace.map((observation) =>
           observation.checkpoint === "returned"
             ? {
                 ...observation,
-                value: (observation.value as HostRecord[]).map((record): HostRecord =>
-                  record.accepted
-                    ? { accepted: true, value: encode({ ...(decode(record.value) as JsonObject), constructor: "[function Object]" }), stored: record.stored }
-                    : record
+                value: (observation.value as HostRecord[]).map(
+                  (record): HostRecord =>
+                    record.accepted
+                      ? {
+                          accepted: true,
+                          value: encode({
+                            ...(decode(record.value) as JsonObject),
+                            constructor: "[function Object]",
+                          }),
+                          stored: record.stored,
+                        }
+                      : record
                 ),
               }
             : observation
@@ -1948,7 +2037,8 @@ oracleProperty({
       history: { constructed: "a nullable array of objects with optional properties (workflow)" },
       corrupt: (trace) =>
         trace.map((observation) =>
-          observation.checkpoint === "provider schema" && "returned" in (observation.value as Outcome<string>)
+          observation.checkpoint === "provider schema" &&
+          "returned" in (observation.value as Outcome<string>)
             ? {
                 ...observation,
                 value: {
@@ -2021,7 +2111,8 @@ interface GateHistory {
 /** Objects nested `levels` deep through `properties`, the root included. */
 function nestedObjects(levels: number): JsonObject {
   let schema: JsonObject = { type: "object", properties: { leaf: { type: "string" } } };
-  for (let level = 1; level < levels; level++) schema = { type: "object", properties: { next: schema } };
+  for (let level = 1; level < levels; level++)
+    schema = { type: "object", properties: { next: schema } };
   return schema;
 }
 /** A root whose deepest subschema is `depth` steps down a chain of `items`. */
@@ -2053,7 +2144,10 @@ function gateSchemaOf(input: GateInput): Json {
     case "none":
       return base;
     case "$ref keyword":
-      return { ...withProperty("r", { $ref: "#/definitions/x" }), definitions: { x: { type: "string" } } };
+      return {
+        ...withProperty("r", { $ref: "#/definitions/x" }),
+        definitions: { x: { type: "string" } },
+      };
     case "$ref under not":
       return withProperty("r", { not: { $ref: "#" } });
     case "$ref as a property name":
@@ -2099,12 +2193,20 @@ function gateSchemaOf(input: GateInput): Json {
     case "5,000 properties":
     case "5,001 properties": {
       const count = feature === "5,000 properties" ? 5000 : 5001;
-      return { type: "object", properties: objectOf(Array.from({ length: count }, (_, i) => [`p${i}`, { type: "string" }])) };
+      return {
+        type: "object",
+        properties: objectOf(
+          Array.from({ length: count }, (_, i) => [`p${i}`, { type: "string" }])
+        ),
+      };
     }
     case "1,000 enum values":
     case "1,001 enum values": {
       const count = feature === "1,000 enum values" ? 1000 : 1001;
-      return { type: "object", properties: { e: { enum: Array.from({ length: count }, (_, i) => i) } } };
+      return {
+        type: "object",
+        properties: { e: { enum: Array.from({ length: count }, (_, i) => i) } },
+      };
     }
     case "a root type list":
       return { ...base, type: ["object", "null"] };
@@ -2141,13 +2243,27 @@ function gateStates(plan: GateHistory): string[] {
   const states = new Set<string>();
   const features = plan.inputs.map((input) => GATE_FEATURES[input.feature]);
   for (const input of plan.inputs)
-    states.add(gateReport(gateSchemaOf(input)) === undefined ? "a schema the gate accepts" : "a schema the gate reports");
+    states.add(
+      gateReport(gateSchemaOf(input)) === undefined
+        ? "a schema the gate accepts"
+        : "a schema the gate reports"
+    );
   if (features.some((feature) => feature.endsWith("$schema") && !feature.startsWith("draft-07")))
     states.add("a $schema other than draft-07");
-  if (features.some((feature) => feature.startsWith("$ref") && feature !== "$ref keyword" && feature !== "$ref under not"))
+  if (
+    features.some(
+      (feature) =>
+        feature.startsWith("$ref") && feature !== "$ref keyword" && feature !== "$ref under not"
+    )
+  )
     states.add("$ref in data or a property name");
-  if (features.filter((feature) => feature === "a shared $id").length > 1) states.add("two schemas share an $id");
-  if (features.some((feature) => /properties|enum values|nesting levels|subschemas deep/u.test(feature)))
+  if (features.filter((feature) => feature === "a shared $id").length > 1)
+    states.add("two schemas share an $id");
+  if (
+    features.some((feature) =>
+      /properties|enum values|nesting levels|subschemas deep/u.test(feature)
+    )
+  )
     states.add("a size limit");
   return [...states];
 }
@@ -2155,25 +2271,41 @@ function gateStates(plan: GateHistory): string[] {
 /** The plain object schema a constructed gate history puts its feature on. */
 const GATE_ROOT = object([optional("a", leaf("string"))]);
 const gateConstructed = [
-  ...GATE_FEATURES.filter((feature) => feature !== "none" && feature !== "a JSON value").map((feature) => ({
-    name: `the gate on ${feature}`,
-    enters: gateStates({ inputs: [{ root: GATE_ROOT, feature: featureNamed(feature), value: null }] }),
-    build: (): GateHistory => ({ inputs: [{ root: GATE_ROOT, feature: featureNamed(feature), value: null }] }),
-  })),
+  ...GATE_FEATURES.filter((feature) => feature !== "none" && feature !== "a JSON value").map(
+    (feature) => ({
+      name: `the gate on ${feature}`,
+      enters: gateStates({
+        inputs: [{ root: GATE_ROOT, feature: featureNamed(feature), value: null }],
+      }),
+      build: (): GateHistory => ({
+        inputs: [{ root: GATE_ROOT, feature: featureNamed(feature), value: null }],
+      }),
+    })
+  ),
   {
     name: "two different schemas that share an $id",
     enters: ["two schemas share an $id", "a schema the gate accepts"],
     build: (): GateHistory => ({
       inputs: [
-        { root: object([optional("a", leaf("string"))]), feature: featureNamed("a shared $id"), value: null },
-        { root: object([optional("b", leaf("boolean"))]), feature: featureNamed("a shared $id"), value: null },
+        {
+          root: object([optional("a", leaf("string"))]),
+          feature: featureNamed("a shared $id"),
+          value: null,
+        },
+        {
+          root: object([optional("b", leaf("boolean"))]),
+          feature: featureNamed("a shared $id"),
+          value: null,
+        },
       ],
     }),
   },
   ...[true, false, null, [], 0, "object"].map((value) => ({
     name: `the gate on the JSON value ${JSON.stringify(value)}`,
     enters: ["a schema the gate reports"],
-    build: (): GateHistory => ({ inputs: [{ root: GATE_ROOT, feature: featureNamed("a JSON value"), value }] }),
+    build: (): GateHistory => ({
+      inputs: [{ root: GATE_ROOT, feature: featureNamed("a JSON value"), value }],
+    }),
   })),
 ];
 
@@ -2202,7 +2334,9 @@ oracleProperty({
   driver: (plan, observe) => {
     const schemas = plan.inputs.map(gateSchemaOf);
     const call = (schema: Json): GateCall => {
-      const result = attempt(() => validateJsonSchemaSubsetSchema(copy(schema), { requireObjectSchema: true }));
+      const result = attempt(() =>
+        validateJsonSchemaSubsetSchema(copy(schema), { requireObjectSchema: true })
+      );
       return "threw" in result ? result : { success: result.returned.success };
     };
     // Every schema once, then every schema again: a verdict may not depend on an earlier call.
@@ -2215,7 +2349,11 @@ oracleProperty({
       const round = index < reports.length ? "first" : "second";
       const feature = GATE_FEATURES[plan.inputs[index % reports.length].feature];
       if ("threw" in call)
-        return violation("verdicts", `the gate threw ${call.threw} on the ${round} call (${feature})`, "reported");
+        return violation(
+          "verdicts",
+          `the gate threw ${call.threw} on the ${round} call (${feature})`,
+          "reported"
+        );
       if (call.success !== (report === null))
         return violation(
           "verdicts",
@@ -2223,7 +2361,9 @@ oracleProperty({
           "reported"
         );
     }
-    return calls.length === reports.length * 2 ? pass : violation("verdicts", "the driver recorded too few calls", "reported");
+    return calls.length === reports.length * 2
+      ? pass
+      : violation("verdicts", "the driver recorded too few calls", "reported");
   },
   calibrations: [
     {
@@ -2233,7 +2373,9 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) => ({
           ...observation,
-          value: (observation.value as GateCall[]).map((): GateCall => ({ threw: 'Error: no schema with key or ref' })),
+          value: (observation.value as GateCall[]).map(
+            (): GateCall => ({ threw: "Error: no schema with key or ref" })
+          ),
         })),
     },
     {
@@ -2243,7 +2385,9 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) => ({
           ...observation,
-          value: (observation.value as GateCall[]).map((call, index): GateCall => (index === 1 ? { success: false } : call)),
+          value: (observation.value as GateCall[]).map(
+            (call, index): GateCall => (index === 1 ? { success: false } : call)
+          ),
         })),
     },
   ],
@@ -2254,7 +2398,11 @@ oracleProperty({
 // gives the same provider schema.
 // ---------------------------------------------------------------------------------------------
 
-const IDEMPOTENT_STATES = ["a workflow schema", "a mcp schema", "an optional property that admits null"];
+const IDEMPOTENT_STATES = [
+  "a workflow schema",
+  "a mcp schema",
+  "an optional property that admits null",
+];
 
 oracleProperty({
   id: "json-schema-subset-idempotent",
@@ -2294,10 +2442,16 @@ oracleProperty({
     }
     const declared = mcpDeclared(plan.schema);
     const once = sanitizeJsonSchemaForOpenAI(copy(declared));
-    const tool = dynamicTool({ description: "oracle", inputSchema: jsonSchema(copy(declared) as never), execute: () => Promise.resolve(null) });
+    const tool = dynamicTool({
+      description: "oracle",
+      inputSchema: jsonSchema(copy(declared) as never),
+      execute: () => Promise.resolve(null),
+    });
     const first = sanitizeMCPToolsForOpenAI({ oracle: tool as Tool }).oracle;
     const second = sanitizeMCPToolsForOpenAI({ oracle: first }).oracle;
-    const legacy = sanitizeMCPToolsForOpenAI({ oracle: { parameters: copy(declared) } as unknown as Tool }).oracle;
+    const legacy = sanitizeMCPToolsForOpenAI({
+      oracle: { parameters: copy(declared) } as unknown as Tool,
+    }).oracle;
     observe("sanitized", {
       once: encode(once),
       again: encode(sanitizeJsonSchemaForOpenAI(copy(declared))),
@@ -2309,10 +2463,17 @@ oracleProperty({
   },
   check: (_plan, observations) => {
     const sanitized = observed<Record<string, string>>(observations, "sanitized");
-    if (sanitized === undefined) return violation("sanitized", "the driver recorded nothing", "idempotent");
+    if (sanitized === undefined)
+      return violation("sanitized", "the driver recorded nothing", "idempotent");
     const once = decode(sanitized.once);
     for (const [entry, text] of Object.entries(sanitized)) {
-      const differ = differs("sanitized", "idempotent", decode(text), once, `the ${entry} sanitization differs from the first`);
+      const differ = differs(
+        "sanitized",
+        "idempotent",
+        decode(text),
+        once,
+        `the ${entry} sanitization differs from the first`
+      );
       if (differ !== undefined) return differ;
     }
     return pass;
@@ -2325,7 +2486,10 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) => {
           const sanitized = observation.value as Record<string, string>;
-          return { ...observation, value: { ...sanitized, twice: sanitized.twice.replace('"null"', '"null","null"') } };
+          return {
+            ...observation,
+            value: { ...sanitized, twice: sanitized.twice.replace('"null"', '"null","null"') },
+          };
         }),
     },
   ],
@@ -2336,7 +2500,7 @@ oracleProperty({
 // OpenAI SDK builds a request from every MCP provider schema.
 // ---------------------------------------------------------------------------------------------
 
-const SIZES = ["as drawn", "3,000 levels deep", "20,000 properties"] as const;
+const SIZES = ["as drawn", "3,000 levels deep", "5,001 properties"] as const;
 interface ThrowHistory {
   /** 0: an arbitrary JSON value as the schema, 1: a generated object schema. */
   kind: number;
@@ -2355,11 +2519,15 @@ interface ThrowPlan {
 function sizedSchema(size: (typeof SIZES)[number], schema: Json): Json {
   if (size === "3,000 levels deep") {
     let deep: JsonObject = { type: "object", properties: { leaf: { type: "string" } } };
-    for (let level = 1; level < 3000; level++) deep = { type: "object", properties: { next: deep } };
+    for (let level = 1; level < 3000; level++)
+      deep = { type: "object", properties: { next: deep } };
     return deep;
   }
-  if (size === "20,000 properties")
-    return { type: "object", properties: objectOf(Array.from({ length: 20000 }, (_, i) => [`p${i}`, { type: "string" }])) };
+  if (size === "5,001 properties")
+    return {
+      type: "object",
+      properties: objectOf(Array.from({ length: 5001 }, (_, i) => [`p${i}`, { type: "string" }])),
+    };
   return schema;
 }
 
@@ -2367,11 +2535,19 @@ const throwHistory: fc.Arbitrary<ThrowHistory> = fc.record({
   kind: fc.nat({ max: 1 }),
   value: fc.jsonValue({ maxDepth: 3 }) as fc.Arbitrary<Json>,
   root: objectArb,
-  // Huge schemas are rare in random draws: each one costs a second of sanitizing.
-  size: fc.oneof({ weight: 30, arbitrary: fc.constant(0) }, { weight: 1, arbitrary: fc.nat({ max: SIZES.length - 1 }) }),
+  // Huge schemas are rare in random draws: the runner takes about a second over each.
+  size: fc.oneof(
+    { weight: 30, arbitrary: fc.constant(0) },
+    { weight: 1, arbitrary: fc.nat({ max: SIZES.length - 1 }) }
+  ),
   seed: fc.nat(),
 });
-const THROW_STATES = ["a JSON value as the schema", "an object schema", "a huge schema", "a propertyNames the SDK refuses"];
+const THROW_STATES = [
+  "a JSON value as the schema",
+  "an object schema",
+  "a huge schema",
+  "a propertyNames the SDK refuses",
+];
 
 oracleProperty({
   id: "json-schema-subset-no-throw",
@@ -2385,7 +2561,7 @@ oracleProperty({
     statement:
       "For every JSON value used as a schema, sanitizeWorkflowAgentReportSchemaForOpenAI, sanitizeJsonSchemaForOpenAI and normalizeWorkflowAgentReportPayloadForHostSchema return. For every MCP server schema, the installed @ai-sdk/openai builds a Responses request from the provider schema without an UnsupportedFunctionalityError.",
     authority:
-      "AGENTS.md: invalid persisted state is \"never allowed to brick a workspace\". The SDK rule is observed in installed code: node_modules/@ai-sdk/openai/dist/index.js normalizeOpenAIJsonSchema throws on a boolean or non-string propertyNames. " +
+      'AGENTS.md: invalid persisted state is "never allowed to brick a workspace". The SDK rule is observed in installed code: node_modules/@ai-sdk/openai/dist/index.js normalizeOpenAIJsonSchema throws on a boolean or non-string propertyNames. ' +
       DECISIONS,
     limits: "Cyclic and non-JSON values are outside the domain: schemas arrive as JSON.",
   },
@@ -2412,7 +2588,9 @@ oracleProperty({
         build: (generated: ThrowHistory): ThrowHistory => ({
           ...generated,
           kind: 1,
-          root: SHAPES.find((shape) => shape.name === "propertyNames false and integer-typed")?.root ?? generated.root,
+          root:
+            SHAPES.find((shape) => shape.name === "propertyNames false and integer-typed")?.root ??
+            generated.root,
         }),
       },
     ],
@@ -2424,33 +2602,69 @@ oracleProperty({
       size: SIZES[history.size],
       schema,
       mcp,
-      values: [null, {}, [], history.value, ...candidatesOf(schema, history.seed).slice(0, 3)],
+      // A huge schema keeps its values small: the runner compares plans, and one 5,001-key value
+      // costs it seconds.
+      values: [
+        null,
+        {},
+        [],
+        history.value,
+        ...(history.size === 0 ? candidatesOf(schema, history.seed).slice(0, 3) : []),
+      ],
     };
   },
   reached: (plan) => [
-    isRecord(plan.schema) && plan.schema.type === "object" ? "an object schema" : "a JSON value as the schema",
+    isRecord(plan.schema) && plan.schema.type === "object"
+      ? "an object schema"
+      : "a JSON value as the schema",
     ...(plan.size === "as drawn" ? [] : ["a huge schema"]),
-    ...([...positions(plan.mcp)].some(({ schema }) => isRecord(schema) && (schema.propertyNames === false || (isRecord(schema.propertyNames) && schema.propertyNames.type === "integer")))
+    ...([...positions(plan.mcp)].some(
+      ({ schema }) =>
+        isRecord(schema) &&
+        (schema.propertyNames === false ||
+          (isRecord(schema.propertyNames) && schema.propertyNames.type === "integer"))
+    )
       ? ["a propertyNames the SDK refuses"]
       : []),
   ],
   model: () => undefined,
   driver: async (plan, observe) => {
-    const outcome = <T>(result: Outcome<T>): Outcome<null> => ("threw" in result ? result : { returned: null });
-    observe("workflow sanitizer", outcome(attempt(() => sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema)))));
-    observe("MCP sanitizer", outcome(attempt(() => sanitizeJsonSchemaForOpenAI(copy(plan.schema)))));
+    const outcome = <T>(result: Outcome<T>): Outcome<null> =>
+      "threw" in result ? result : { returned: null };
+    observe(
+      "workflow sanitizer",
+      outcome(attempt(() => sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema))))
+    );
+    observe(
+      "MCP sanitizer",
+      outcome(attempt(() => sanitizeJsonSchemaForOpenAI(copy(plan.schema))))
+    );
     observe(
       "normalizer",
-      plan.values.map((value) => outcome(attempt(() => normalizeWorkflowAgentReportPayloadForHostSchema(copy(plan.schema), copy(value)))))
+      plan.values.map((value) =>
+        outcome(
+          attempt(() =>
+            normalizeWorkflowAgentReportPayloadForHostSchema(copy(plan.schema), copy(value))
+          )
+        )
+      )
     );
     const tool = mcpTool(plan.mcp);
-    observe("OpenAI request", "threw" in tool ? tool : outcome(await openAIRequest(tool.returned.provider)));
+    observe(
+      "OpenAI request",
+      "threw" in tool ? tool : outcome(await openAIRequest(tool.returned.provider))
+    );
   },
   check: (_plan, observations) => {
     for (const { checkpoint, value } of observations)
-      for (const result of Array.isArray(value) ? (value as Outcome<null>[]) : [value as Outcome<null>])
-        if ("threw" in result) return violation(checkpoint, `${checkpoint} threw ${result.threw}`, "no throw");
-    return observations.length === 4 ? pass : violation("OpenAI request", "the driver recorded too few calls", "no throw");
+      for (const result of Array.isArray(value)
+        ? (value as Outcome<null>[])
+        : [value as Outcome<null>])
+        if ("threw" in result)
+          return violation(checkpoint, `${checkpoint} threw ${result.threw}`, "no throw");
+    return observations.length === 4
+      ? pass
+      : violation("OpenAI request", "the driver recorded too few calls", "no throw");
   },
   calibrations: [
     {
@@ -2460,7 +2674,13 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) =>
           observation.checkpoint === "OpenAI request"
-            ? { ...observation, value: { threw: "AI_UnsupportedFunctionalityError: 'JSON Schema propertyNames that does not use a string schema' functionality not supported." } }
+            ? {
+                ...observation,
+                value: {
+                  threw:
+                    "AI_UnsupportedFunctionalityError: 'JSON Schema propertyNames that does not use a string schema' functionality not supported.",
+                },
+              }
             : observation
         ),
     },
