@@ -362,10 +362,9 @@ function sanitizeWorkflowAgentReportSchemaNode(schema: unknown, strict = true): 
     }
   }
 
+  // Strict mode has no oneOf; the gate reports a node that also holds an anyOf.
   if (Array.isArray(obj.oneOf)) {
-    if (!Array.isArray(obj.anyOf)) {
-      obj.anyOf = obj.oneOf;
-    }
+    obj.anyOf = obj.oneOf;
     delete obj.oneOf;
   }
 

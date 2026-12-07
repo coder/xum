@@ -77,8 +77,9 @@ function rootRuleError(
 /**
  * Validate a JSON Schema for the supported subset: draft-07, no `$ref`, no later-draft keywords.
  * `requireObjectSchema` (workflow agent output schemas) also requires an object root without a
- * root anyOf/oneOf, rejects what strict mode cannot send (a composition beside properties whose
- * branches declare properties, an object that requires a property it does not declare), and
+ * root anyOf/oneOf, rejects what strict mode cannot send (a node holding both anyOf and oneOf,
+ * a composition beside properties whose branches declare properties, an object that requires a
+ * property it does not declare), and
  * applies OpenAI's size limits. Returns a result for any value; it never throws.
  */
 export function validateJsonSchemaSubsetSchema(
@@ -283,15 +284,16 @@ const SUBSCHEMA_READERS: Record<string, SubschemaReader> = {
 type Reach = "strict" | "open" | "merged" | "outside";
 const branchReach = (parent: Reach, node: Record<string, unknown>): Reach =>
   parent === "strict" && !declaresProperties(node) ? "strict" : "open";
+// The sanitizer sends a oneOf as an anyOf (the rules report a node that holds both).
+const unionReach = (parent: Reach, node: Record<string, unknown>): Reach =>
+  parent === "merged" ? "outside" : branchReach(parent, node);
 /** The reach of a child under each keyword the sanitizer recurses through; any other is not sent. */
 const CHILD_REACH: Record<string, (parent: Reach, node: Record<string, unknown>) => Reach> = {
   properties: () => "strict",
   allOf: () => "merged",
   items: (parent) => (parent === "merged" ? "outside" : "strict"),
-  anyOf: (parent, node) => (parent === "merged" ? "outside" : branchReach(parent, node)),
-  // The sanitizer keeps oneOf as anyOf only where the node has no anyOf of its own.
-  oneOf: (parent, node) =>
-    parent === "merged" || Array.isArray(node.anyOf) ? "outside" : branchReach(parent, node),
+  anyOf: unionReach,
+  oneOf: unionReach,
 };
 
 function childReach(parent: Reach, keyword: string, node: Record<string, unknown>): Reach {
@@ -392,9 +394,10 @@ function nodeError(node: Record<string, unknown>, path: string): JsonSchemaValid
 }
 
 /**
- * The first workflow rule a node breaks: properties nested too deep, a composition beside
- * properties whose branch declares properties, a strict object requiring an undeclared name.
- * Counts the node's properties and enum values into the walk.
+ * The first workflow rule a node breaks: properties nested too deep, an anyOf beside a oneOf
+ * (strict mode has no oneOf, and one anyOf cannot carry both), a composition beside properties
+ * whose branch declares properties, a strict object requiring an undeclared name. Counts the
+ * node's properties and enum values into the walk.
  */
 function workflowNodeError(
   walk: StructureWalk,
@@ -409,6 +412,9 @@ function workflowNodeError(
   }
   if (Array.isArray(node.enum)) {
     walk.enumValues += node.enum.length;
+  }
+  if (Array.isArray(node.anyOf) && Array.isArray(node.oneOf)) {
+    return { path: at.path, message: "A schema must not hold both anyOf and oneOf" };
   }
   if (declaresProperties(node) && unionBranches(node).some(branchDeclaresProperties)) {
     return {
