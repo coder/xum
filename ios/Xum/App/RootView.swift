@@ -106,6 +106,10 @@ struct RegularRootView: View {
                     .measuresTopBarRoom()
                     .safeAreaInset(edge: .bottom) { SidebarTabs().padding(.horizontal, 12).padding(.bottom, 8) }
             }
+            // The tabs stay at the bottom, under the keyboard, as a tab bar does: riding the chat
+            // composer's keyboard, they were left mid-screen when it hid with no frame update
+            // reaching this column (after a screenshot, #8280). Search keeps the room for its field.
+            .ignoresSafeArea(.keyboard, edges: model.tab == .search ? [] : .bottom)
             .navigationSplitViewColumnWidth(min: 290, ideal: 320, max: 360)
         } detail: {
             detail

@@ -2429,6 +2429,42 @@ const BASH_ACCEPTED_KEYS: ReadonlySet<string> = new Set([
   "description",
 ]);
 
+// The edit tools' arguments, apart from their preprocess (path and alias spellings), so the
+// file edit oracle (tests/oracles/fileEditTools.oracle.ts) owns what they accept.
+const FileEditReplaceStringArgsObjectSchema = z.object({
+  path: FILE_TOOL_PATH,
+  // An empty old_string matches between every two characters, so there is nothing to replace.
+  old_string: z
+    .string()
+    .min(1)
+    .describe("Exact text to replace; include surrounding lines to make it unique"),
+  new_string: z.string().describe("Replacement text"),
+  // 0 and counts below -1 replace nothing; refused, not reported as a successful edit.
+  replace_count: z
+    .number()
+    .int()
+    .refine((count) => count === -1 || count >= 1, {
+      message: "replace_count is -1 (every copy) or at least 1",
+    })
+    .nullish()
+    .describe("Occurrences to replace (default 1; -1 = all)"),
+});
+const FileEditInsertArgsObjectSchema = z
+  .object({
+    path: FILE_TOOL_PATH,
+    insert_before: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Anchor; content goes immediately before it"),
+    insert_after: z.string().min(1).nullish().describe("Anchor; content goes immediately after it"),
+    content: z.string().describe("Text to insert"),
+  })
+  .refine((data) => !(data.insert_before != null && data.insert_after != null), {
+    message: "Provide only one of insert_before or insert_after (not both).",
+    path: ["insert_before"],
+  });
+
 export const TOOL_DEFINITIONS = {
   bash: {
     resultSchema: BashToolResultSchema,
@@ -3018,33 +3054,19 @@ export const TOOL_DEFINITIONS = {
     resultSchema: FileEditReplaceStringToolResultSchema,
     description:
       "Replace exact text in a file. Fails if old_string is missing, or not unique while replace_count is 1; check the result before dependent steps such as commits, pushes, or builds.",
-    schema: z.preprocess(
-      (value) => {
-        // Compatibility shim (mirrors memory's reverse shim): models trained on
-        // Anthropic's text editor and memory tools, and on our own memory tool,
-        // emit old_str/new_str.
-        const normalized = normalizeFilePath(value);
-        if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) {
-          return normalized;
-        }
-        let obj = normalized as Record<string, unknown>;
-        obj = renameAliasField(obj, "old_str", "old_string");
-        obj = renameAliasField(obj, "new_str", "new_string");
-        return obj;
-      },
-      z.object({
-        path: FILE_TOOL_PATH,
-        old_string: z
-          .string()
-          .describe("Exact text to replace; include surrounding lines to make it unique"),
-        new_string: z.string().describe("Replacement text"),
-        replace_count: z
-          .number()
-          .int()
-          .nullish()
-          .describe("Occurrences to replace (default 1; -1 = all)"),
-      })
-    ),
+    schema: z.preprocess((value) => {
+      // Compatibility shim (mirrors memory's reverse shim): models trained on
+      // Anthropic's text editor and memory tools, and on our own memory tool,
+      // emit old_str/new_str.
+      const normalized = normalizeFilePath(value);
+      if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) {
+        return normalized;
+      }
+      let obj = normalized as Record<string, unknown>;
+      obj = renameAliasField(obj, "old_str", "old_string");
+      obj = renameAliasField(obj, "new_str", "new_string");
+      return obj;
+    }, FileEditReplaceStringArgsObjectSchema),
   },
   file_edit_replace_lines: {
     description:
@@ -3069,28 +3091,7 @@ export const TOOL_DEFINITIONS = {
     description:
       "Insert content into a file. In a non-empty file, anchor with exactly one of insert_before or insert_after; a missing or empty file is written without one. " +
       `Anchors must match once, so use a full signature or unique comment, not \`}\`. ${TOOL_EDIT_WARNING}`,
-    schema: z.preprocess(
-      normalizeFilePath,
-      z
-        .object({
-          path: FILE_TOOL_PATH,
-          insert_before: z
-            .string()
-            .min(1)
-            .nullish()
-            .describe("Anchor; content goes immediately before it"),
-          insert_after: z
-            .string()
-            .min(1)
-            .nullish()
-            .describe("Anchor; content goes immediately after it"),
-          content: z.string().describe("Text to insert"),
-        })
-        .refine((data) => !(data.insert_before != null && data.insert_after != null), {
-          message: "Provide only one of insert_before or insert_after (not both).",
-          path: ["insert_before"],
-        })
-    ),
+    schema: z.preprocess(normalizeFilePath, FileEditInsertArgsObjectSchema),
   },
   ask_user_question: {
     ptcExcluded: "Requires UI interaction",

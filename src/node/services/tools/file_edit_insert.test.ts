@@ -6,7 +6,7 @@ import { createFileEditInsertTool } from "./file_edit_insert";
 import type { FileEditInsertToolArgs, FileEditInsertToolResult } from "@/common/types/tools";
 import type { ToolExecutionOptions } from "ai";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
-import { getTestDeps } from "./testHelpers";
+import { getTestDeps, zodInputSchemaOf } from "./testHelpers";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 
 const mockToolCallOptions: ToolExecutionOptions<unknown> = {
@@ -132,20 +132,71 @@ describe("file_edit_insert tool", () => {
     expect(await fs.readFile(testFilePath, "utf-8")).toBe("Line 1\nLine 3");
   });
 
-  it("fails when both insert_before and insert_after are provided", async () => {
+  it("refuses both insert_before and insert_after in its input schema", () => {
     const tool = createTestTool(testDir);
-    const args: FileEditInsertToolArgs = {
+    const parsed = zodInputSchemaOf(tool).safeParse({
       path: path.relative(testDir, testFilePath),
       content: "oops",
       insert_after: "Line 1",
       insert_before: "Line 3",
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("refuses an anchor that overlaps a second copy of itself", async () => {
+    await fs.writeFile(testFilePath, "aaa\n");
+    const tool = createTestTool(testDir);
+    const args: FileEditInsertToolArgs = {
+      path: path.relative(testDir, testFilePath),
+      content: "X",
+      insert_after: "aa",
     };
 
     const result = (await tool.execute!(args, mockToolCallOptions)) as FileEditInsertToolResult;
     expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error).toContain("only one of insert_before or insert_after");
-    }
+    expect(await fs.readFile(testFilePath, "utf-8")).toBe("aaa\n");
+  });
+
+  it("refuses an anchor found once with each line ending in a mixed file", async () => {
+    await fs.writeFile(testFilePath, "a\r\nb\na\nb\r\n");
+    const tool = createTestTool(testDir);
+    const args: FileEditInsertToolArgs = {
+      path: path.relative(testDir, testFilePath),
+      content: "X",
+      insert_after: "a\nb",
+    };
+
+    const result = (await tool.execute!(args, mockToolCallOptions)) as FileEditInsertToolResult;
+    expect(result.success).toBe(false);
+    expect(await fs.readFile(testFilePath, "utf-8")).toBe("a\r\nb\na\nb\r\n");
+  });
+
+  it("inserts after the whole CRLF of an anchor copied with its \\r", async () => {
+    await fs.writeFile(testFilePath, "Line 1\r\nLine 3\r\n");
+    const tool = createTestTool(testDir);
+    const args: FileEditInsertToolArgs = {
+      path: path.relative(testDir, testFilePath),
+      content: "Line 2\n",
+      insert_after: "Line 1\r",
+    };
+
+    const result = (await tool.execute!(args, mockToolCallOptions)) as FileEditInsertToolResult;
+    expect(result.success).toBe(true);
+    expect(await fs.readFile(testFilePath, "utf-8")).toBe("Line 1\r\nLine 2\r\nLine 3\r\n");
+  });
+
+  it("refuses an anchor on a missing file and leaves it missing", async () => {
+    const newFile = path.join(testDir, "new.txt");
+    const tool = createTestTool(testDir);
+    const args: FileEditInsertToolArgs = {
+      path: path.relative(testDir, newFile),
+      content: "Hello world!\n",
+      insert_after: "Hello",
+    };
+
+    const result = (await tool.execute!(args, mockToolCallOptions)) as FileEditInsertToolResult;
+    expect(result.success).toBe(false);
+    expect(await fs.stat(newFile).catch(() => null)).toBeNull();
   });
 
   it("creates a new file without requiring create flag or guards", async () => {

@@ -52,6 +52,12 @@ export const ArtifactReadResultSchema = z.discriminatedUnion("status", [
     /** utf8 for text kinds, base64 for images. */
     encoding: z.enum(["utf8", "base64"]),
     content: z.string(),
+    /**
+     * `content` reproduces the file's bytes exactly: always for base64, and for utf8 exactly when
+     * the bytes are valid UTF-8. Invalid bytes arrive as U+FFFD, and a valid file can hold U+FFFD
+     * itself, so only the backend, which has the bytes, can tell.
+     */
+    lossless: z.boolean(),
   }),
   /** The file is larger than the read cap; the tab shows the path instead. */
   z.object({ status: z.literal("too_large"), ...ArtifactFileMetaSchema, maxBytes: z.number() }),

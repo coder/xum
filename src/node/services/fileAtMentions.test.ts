@@ -86,6 +86,92 @@ describe("materializeFileAtMentions", () => {
     }
   });
 
+  /** Runs `check` on a fresh workspace (`ws`) with a sibling folder outside it (`outside`). */
+  async function inWorkspace(
+    check: (dirs: { ws: string; outside: string }) => Promise<void>
+  ): Promise<void> {
+    const tmpDir = await fsPromises.realpath(
+      await fsPromises.mkdtemp(path.join(os.tmpdir(), "mux-materialize-"))
+    );
+    const ws = path.join(tmpDir, "ws");
+    const outside = path.join(tmpDir, "outside");
+    await fsPromises.mkdir(ws);
+    await fsPromises.mkdir(outside);
+    try {
+      await check({ ws, outside });
+    } finally {
+      await fsPromises.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+  const materialize = (text: string, ws: string) =>
+    materializeFileAtMentions(text, {
+      runtime: createRuntime({ type: "local" }, { projectPath: ws }),
+      workspacePath: ws,
+    });
+
+  it("injects nothing for a link that points out of the workspace", async () => {
+    await inWorkspace(async ({ ws, outside }) => {
+      await fsPromises.writeFile(path.join(outside, "secret.txt"), "SECRET");
+      await fsPromises.symlink(path.join(outside, "secret.txt"), path.join(ws, "link.md"));
+      await fsPromises.symlink(outside, path.join(ws, "linkdir"));
+      const result = await materialize("see @link.md and @linkdir/secret.txt", ws);
+      expect(result).toEqual([]);
+    });
+  });
+
+  it("injects one file once, however it is spelled", async () => {
+    await inWorkspace(async ({ ws }) => {
+      await fsPromises.mkdir(path.join(ws, "src"));
+      await fsPromises.writeFile(path.join(ws, "src", "a.ts"), "a");
+      const result = await materialize("@src/a.ts @./src/a.ts @src/../src/a.ts", ws);
+      expect(result.map((mention) => mention.token)).toEqual(["src/a.ts"]);
+    });
+  });
+
+  it("gives a note for a file over 1 MB, and shows the lines a range names", async () => {
+    await inWorkspace(async ({ ws }) => {
+      const lines = Array.from(
+        { length: 40_000 },
+        (_, index) => `line ${index + 1} ${"x".repeat(30)}`
+      );
+      await fsPromises.writeFile(path.join(ws, "big.log"), lines.join("\n"));
+      const [whole] = await materialize("@big.log", ws);
+      expect(whole?.block).toContain('omitted="');
+      expect(whole?.block).not.toContain("line 1 ");
+      const [ranged] = await materialize("@big.log#L30000-30001", ws);
+      expect(ranged?.block.split("\n").slice(2, 4)).toEqual([lines[29_999], lines[30_000]]);
+    });
+  });
+
+  it("notes the mentions past the cap instead of dropping them silently", async () => {
+    await inWorkspace(async ({ ws }) => {
+      const names = Array.from({ length: 12 }, (_, index) => `f${index}.md`);
+      for (const name of names) await fsPromises.writeFile(path.join(ws, name), name);
+      const result = await materialize(names.map((name) => `@${name}`).join(" "), ws);
+      expect(result).toHaveLength(11);
+      expect(result.at(-1)?.block).toContain('omitted="2 ');
+    });
+  });
+
+  it("frames a file that holds a fence so the file cannot close the block", async () => {
+    await inWorkspace(async ({ ws }) => {
+      await fsPromises.writeFile(path.join(ws, "README.md"), "```sh\nmake\n```\n````");
+      const [result] = await materialize("@README.md", ws);
+      const fence = result?.block.split("\n")[1] ?? "";
+      expect(fence).toBe("`````md");
+    });
+  });
+
+  it("cuts a long line on a whole character", async () => {
+    await inWorkspace(async ({ ws }) => {
+      await fsPromises.writeFile(path.join(ws, "a.ts"), "\u20AC".repeat(2000));
+      const [result] = await materialize("@a.ts", ws);
+      const line = result?.block.split("\n")[2] ?? "";
+      expect(line).toBe("\u20AC".repeat(1365));
+      expect(result?.block).toContain('truncated="true"');
+    });
+  });
+
   it("ignores non-existent files", async () => {
     const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), "mux-materialize-"));
 

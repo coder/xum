@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import Xum
 
@@ -23,6 +24,16 @@ struct MarkdownTableTests {
         #expect(t.alignments == [.leading, .center, .trailing])
         // GFM keeps a pipe-less line under a table as a row, not as a paragraph.
         #expect(t.rows == [["#12", "**Fix**", "`open`"], ["#13", "[link](https://x.dev)", "merged"], ["After.", "", ""]])
+    }
+
+    @Test func rowsAreSizedForTheirColumnWidth() {
+        // A cell wraps its text into 10pt lines; a wider column gives it fewer lines.
+        let natural: [CGFloat] = [100, 40, 60, 80]
+        let length: [CGFloat] = [100, 200, 60, 300]
+        let m = MarkdownTableMetrics(cells: 4, columns: 2, width: { natural[$0] }, height: { (length[$0] / $1).rounded(.up) * 10 })
+        #expect(m.columnWidths == [100, 80])
+        #expect(m.rowHeights == [30, 40])
+        #expect(m.size(spacing: 1) == CGSize(width: 181, height: 71))
     }
 
     @Test func aBlockStartEndsTheTable() {

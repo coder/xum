@@ -49,6 +49,7 @@ function ok(path: string, content: string): ArtifactReadResult {
     modifiedMs: 1,
     encoding: "utf8",
     content,
+    lossless: true,
   };
 }
 

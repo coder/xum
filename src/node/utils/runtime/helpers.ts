@@ -122,6 +122,16 @@ export async function readFileString(
   return streamToString(stream);
 }
 
+/** A file's bytes as stored, for a caller that must decode them itself. */
+export async function readFileBytes(
+  runtime: Runtime,
+  path: string,
+  abortSignal?: AbortSignal
+): Promise<Uint8Array> {
+  // Response reads the stream to its end and rejects with the stream's own error.
+  return new Uint8Array(await new Response(runtime.readFile(path, abortSignal)).arrayBuffer());
+}
+
 /**
  * Write string contents to a file atomically
  */
