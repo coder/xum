@@ -5,9 +5,13 @@ import * as os from "os";
 import * as path from "path";
 import * as devcontainerCli from "./devcontainerCli";
 import { DevcontainerRuntime } from "./DevcontainerRuntime";
+import type { ToolExecutionOptions } from "ai";
 import type { ExecOptions, ExecStream } from "./Runtime";
 import { MISSING_CWD_COMMANDS, MULTI_LINE_COMMAND_CASES } from "./testRemoteRuntime";
 import { execBuffered } from "@/node/utils/runtime/helpers";
+import { createFileEditInsertTool } from "@/node/services/tools/file_edit_insert";
+import { createFileReadTool } from "@/node/services/tools/file_read";
+import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
 interface RuntimeState {
@@ -57,6 +61,39 @@ class RecordingDevcontainerRuntime extends DevcontainerRuntime {
     });
   }
 }
+
+describe("DevcontainerRuntime file tools with a NUL in the path", () => {
+  // A container command could cut the path at the NUL and touch another file, so the file tools
+  // refuse it before any command, as on every runtime (fileCommon.ts resolvePathWithinCwd).
+  it("refuse it before any container command", async () => {
+    const runtime = new RecordingDevcontainerRuntime({
+      srcBaseDir: "/tmp/mux",
+      configPath: ".devcontainer/devcontainer.json",
+    });
+    Object.assign(runtime as unknown as RuntimeState, {
+      remoteHomeDir: "/home/vscode",
+      remoteWorkspaceFolder: "/workspaces/ws",
+      currentWorkspacePath: "/host/ws",
+    });
+    const config = createTestToolConfig("/host/ws", { runtime });
+    const options: ToolExecutionOptions<unknown> = {
+      toolCallId: "nul",
+      messages: [],
+      context: undefined,
+    };
+    const results = [
+      await createFileReadTool(config).execute!({ path: "~/notes.md\u0000" }, options),
+      await createFileEditInsertTool(config).execute!(
+        { path: "~/notes.md\u0000", content: "x" },
+        options
+      ),
+    ] as Array<{ success: boolean }>;
+    expect({ failed: results.map((r) => !r.success), exec: runtime.execOptions }).toEqual({
+      failed: [true, true],
+      exec: undefined,
+    });
+  });
+});
 
 describe("DevcontainerRuntime.stat", () => {
   it("forwards abort signals to exec-backed container stats", async () => {

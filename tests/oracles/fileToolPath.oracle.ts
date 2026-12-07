@@ -39,10 +39,12 @@
  * shorter one inside W), and the first spelling it quotes names the same file. A reported path (the
  * diff's `Index:` line, "Path is a directory") names the same file when sent back, so a name ending
  * in a blank is reported with a trailing `/`. The sandbox decides about the file named. No call
- * throws. Every runtime names the same file. A failed write leaves no folder of its own: a local
- * write that failed on a name longer than the file system allows, or on a NUL in the file's name,
- * used to leave the missing folders it had created (decision by the oracle program lead under
- * delegation from Thomas Kosiewski, 2026-12-06).
+ * throws. A NUL is refused before any command: the SSH2 transport sends a command's bytes, NUL
+ * included, to the host (decision by the oracle program lead under delegation from Thomas
+ * Kosiewski, 2026-12-07). Every runtime names the same file. A failed write leaves no folder of
+ * its own: a local write that failed on a name longer than the file system allows, or on a NUL in
+ * the file's name, used to leave the missing folders it had created (decision by the oracle
+ * program lead under delegation from Thomas Kosiewski, 2026-12-06).
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06, settles the correction, the trim,
  * `..`, the backslash, the reported path and the Xum home behind an empty name.
  *
@@ -500,7 +502,12 @@ function rewriteOwed(text: string, naming: Naming, w: World): boolean {
 // string are production's; only the transport is the oracle's.
 // ---------------------------------------------------------------------------------------------
 
+/** How many remote commands each world's runtime has started, by the world's top folder. */
+const commandsStarted = new Map<string, number>();
+
+/** The remote host of SSH and Docker: a local bash. It counts each command it is asked to start. */
 function localShell(command: string, w: World): Promise<SpawnResult> {
+  commandsStarted.set(w.top, (commandsStarted.get(w.top) ?? 0) + 1);
   const child = spawn("bash", ["-c", command], {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: w.home },
     stdio: ["pipe", "pipe", "pipe"],
@@ -643,11 +650,14 @@ interface OpRecord {
   changes: Change[];
   /** A file_read of the path the result reported, when it reported one (law L4 only). */
   fedBack: Outcome | null;
+  /** The remote commands the op started (the NUL law only). */
+  commands?: number;
 }
 
 interface DriveOptions {
   sandboxed?: boolean;
   feedBack?: boolean;
+  countCommands?: boolean;
 }
 
 /** HOME and the Xum home point into the world while its ops run, so no real file is touched. */
@@ -693,6 +703,8 @@ async function driveOne(
   };
   const records: OpRecord[] = [];
   let before = snapshot(w);
+  const started = () => commandsStarted.get(w.top) ?? 0;
+  let startedBefore = started();
   for (const [index, op] of plan.ops.entries()) {
     const request = requestText(op.request, w);
     const input: Record<ToolName, Record<string, unknown>> = {
@@ -707,8 +719,16 @@ async function driveOne(
       options.feedBack === true && reported !== null
         ? await attempt(() => call(tools.read, { path: reported }))
         : null;
-    records.push({ request, outcome, changes: changesBetween(before, after), fedBack });
+    const commands = started() - startedBefore;
+    records.push({
+      request,
+      outcome,
+      changes: changesBetween(before, after),
+      fedBack,
+      ...(options.countCommands === true && { commands }),
+    });
     before = after;
+    startedBefore = started();
   }
   return records;
 }
@@ -2147,6 +2167,101 @@ oracleProperty({
             ? { ...observation, value: { ...record, outcome: { threw: "TypeError: boom" } } }
             : observation;
         }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// A NUL is refused before any command.
+// ---------------------------------------------------------------------------------------------
+
+const NUL_LAW = "a NUL is refused before any command";
+const NUL_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
+const NUL_STATES = [
+  "a request with a NUL",
+  "an SSH op",
+  "a Docker op",
+] as const satisfies readonly StateName[];
+
+/** A read, a create below a missing folder and a replace, each with a NUL, on one runtime. */
+const nulOps = (runtime: RuntimeKind): PathHistory => ({
+  runtime,
+  ops: [
+    op("read", req("~/", ["h.txt"], { nul: true })),
+    op("insert", req("", ["new dir", "x.txt"], { nul: true })),
+    op("replace", req("W/", ["src", "main.ts"], { nul: true })),
+  ],
+});
+
+oracleProperty({
+  id: "file-tool-path-nul",
+  owns: ["src/node/services/tools/fileCommon.ts#resolvePathWithinCwd"],
+  law: {
+    statement:
+      "For every request whose path holds a NUL, on SSH and Docker, each file tool (file_read, file_edit_insert, file_edit_replace_string) fails without starting any remote command, and no entry changes.",
+    authority: `${NUL_DECISION}: a path that holds a NUL is refused on SSH, Docker and devcontainer before any command runs. The SSH2 transport sends a command's bytes to the host as they are, NUL included (ssh2 Protocol.exec writes the command unchecked).`,
+    limits: `${LINUX_LIMITS} The oracle's SSH host and Docker shell are a local bash, which Node would refuse to start for a NUL, so the law counts the commands the runtime asks to start. Devcontainer is DevcontainerRuntime.test.ts's ("refuse it before any container command"); the local runtime starts no remote command, and Node refuses a NUL in a local path.`,
+  },
+  histories: {
+    arbitrary: historyArb(ALL_TOOLS, fc.constantFrom<RuntimeKind>("ssh", "docker"), {
+      nul: fc.constant(true),
+    }),
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: NUL_STATES,
+    constructed: [
+      {
+        name: "a read, a create and a replace with a NUL on SSH",
+        enters: ["a request with a NUL", "an SSH op"],
+        build: () => nulOps("ssh"),
+      },
+      {
+        name: "a read, a create and a replace with a NUL on Docker",
+        enters: ["a request with a NUL", "a Docker op"],
+        build: () => nulOps("docker"),
+      },
+    ],
+  },
+  reached: reachedOf(onPlanRuntime, NUL_STATES),
+  model: (plan) => expectations(plan, plan.runtime),
+  driver: driveOn(onPlanRuntime, { countCommands: true }),
+  check: (_plan, trace, expected) => {
+    for (const owed of expected) {
+      const result = returned(trace, owed.checkpoint, NUL_LAW);
+      if ("verdict" in result) return result.verdict;
+      const { record, summary } = result;
+      if (summary.success) {
+        return violation(owed.checkpoint, `the tool answered ${quote(owed.text)}`, NUL_LAW);
+      }
+      if (record.commands !== 0) {
+        return violation(owed.checkpoint, `${quote(owed.text)} started remote commands`, NUL_LAW, {
+          actual: record.commands,
+          expected: 0,
+        });
+      }
+      if (record.changes.length > 0) {
+        return violation(
+          owed.checkpoint,
+          `${quote(owed.text)} changed ${record.changes[0].key}`,
+          NUL_LAW
+        );
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the replace with a NUL on SSH starts a command",
+      law: NUL_LAW,
+      history: { constructed: "a read, a create and a replace with a NUL on SSH" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "ssh 2"
+            ? { ...observation, value: { ...(observation.value as OpRecord), commands: 1 } }
+            : observation
+        ),
     },
   ],
 });
