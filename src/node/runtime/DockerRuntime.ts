@@ -386,14 +386,10 @@ export class DockerRuntime extends RemoteRuntime {
   }
 
   protected quoteForRemote(filePath: string): string {
-    // Expand ~ to container user's home (detected at runtime, defaults to /root)
-    const home = this.containerHome ?? "/root";
-    const expanded = filePath.startsWith("~/")
-      ? `${home}/${filePath.slice(2)}`
-      : filePath === "~"
-        ? home
-        : filePath;
-    return shescape.quote(expanded);
+    // Every caller passes a path with `~` already expanded: the file members quote
+    // resolveFilePath's result, whose `~` resolvePath expands to the container user's home, and the
+    // git bundle sync quotes /tmp and /src. So the path is quoted as it is.
+    return shescape.quote(filePath);
   }
 
   protected cdCommand(cwd: string): string {
