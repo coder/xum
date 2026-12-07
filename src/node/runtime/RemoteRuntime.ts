@@ -71,12 +71,13 @@ const STDERR_ERROR_REPORTING_CAP_BYTES = 16 * 1024;
 const REMOTE_PATH_MAX = 4096;
 
 /**
- * A shell loop body that moves the folder in variable `name` up one level with parameter
- * expansion (a builtin, no fork) and leaves the loop at the root or at a name with no slash, so
- * each pass shortens the string and the loop always ends.
+ * A shell condition that sets UP to the folder above the one in variable `name`, with parameter
+ * expansion (a builtin, no fork), and fails at the root or at a name with no slash. A walk takes
+ * its step in its condition, so each pass shortens the string, and a step that fails ends the walk
+ * instead of repeating forever.
  */
-function shellStepUp(name: string): string {
-  return `UP=\${${name}%/*}; UP=\${UP:-/}; [ "$UP" != "$${name}" ] || break; ${name}=$UP`;
+function shellFolderAbove(name: string): string {
+  return `UP=\${${name}%/*} && UP=\${UP:-/} && [ "$UP" != "$${name}" ]`;
 }
 
 /**
@@ -568,7 +569,7 @@ export abstract class RemoteRuntime implements Runtime {
     const write = `mkdir -p "$DIR" && cat > "$TEMP" && chmod "$PERMS" "$TEMP" && mv "$TEMP" "$RESOLVED"`;
     const undo = [
       `STATUS=$?; rm -f "$TEMP" 2>/dev/null`,
-      `P=$DIR; while [ "$P" != "$KEEP" ] && [ ! -d "$P" ]; do ${shellStepUp("P")}; done`,
+      `P=$DIR; while [ "$P" != "$KEEP" ] && [ ! -d "$P" ] && ${shellFolderAbove("P")}; do P=$UP; done`,
       `REL=\${P#"$KEEP"}; REL=\${REL#/}`,
       `[ -z "$REL" ] || { cd -- "$KEEP" && rmdir -p -- "$REL"; } 2>/dev/null`,
       `(exit $STATUS)`,
@@ -576,12 +577,12 @@ export abstract class RemoteRuntime implements Runtime {
     return [
       `FILE=${quotedPath}`,
       `TEMP=${quotedTempPath}`,
-      `{ [ \${#FILE} -lt ${REMOTE_PATH_MAX} ] || { echo "File path is longer than ${REMOTE_PATH_MAX - 1} characters" >&2; false; }; }`,
+      `{ [ \${#FILE} -lt ${REMOTE_PATH_MAX} ] || { echo "File path has ${REMOTE_PATH_MAX} characters or more" >&2; false; }; }`,
       `RESOLVED=$(readlink -f "$FILE" 2>/dev/null || echo "$FILE")`,
       `PERMS=$(stat -c '%a' "$RESOLVED" 2>/dev/null || echo ${this.newFileMode()})`,
       `DIR=$(dirname "$RESOLVED")`,
       `KEEP=$DIR`,
-      `while [ ! -e "$KEEP" ] && [ ! -L "$KEEP" ]; do ${shellStepUp("KEEP")}; done`,
+      `while [ ! -e "$KEEP" ] && [ ! -L "$KEEP" ] && ${shellFolderAbove("KEEP")}; do KEEP=$UP; done`,
       `{ { ${write}; } || { ${undo}; }; }`,
     ].join(" && ");
   }
