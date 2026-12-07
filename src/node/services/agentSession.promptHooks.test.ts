@@ -284,28 +284,30 @@ describe("message.send outcomes", () => {
     expect(calls).toEqual([]);
   });
 
-  test("user text queued behind a /compact still reaches the hooks", async () => {
-    // Codex P1 (PRRT_kwDOPxxmWM6rNISe): the queue joins later texts into the open compaction
-    // entry and keeps its compaction metadata, so skipping compaction requests skipped them too.
+  test("user text queued behind a /compact runs the hooks as its own send", async () => {
+    // Codex P1 (PRRT_kwDOPxxmWM6rNISe): text batched into the compaction entry kept the
+    // compaction metadata, so skipping compaction requests skipped it too. It is now its own
+    // queued turn after the compaction, so it reaches the hooks like any send.
     const { h, calls, streamed } = await setup(blockAll);
     const compaction = { type: "compaction-request", rawCommand: "/compact", parsed: {} };
     h.session.queueMessage("Summarize this conversation.", { ...options, muxMetadata: compaction });
     h.session.queueMessage("deploy to prod", options);
 
     h.session.drainQueuedMessagesIfIdle();
-    await waitForCondition(
-      () => streamed.length > 0 || h.events.some((event) => event.type === "restore-to-input")
-    );
+    await waitForCondition(() => streamed.length > 0);
+    // The compaction runs alone, and its prompt never reaches the hooks.
+    expect(calls).toEqual([]);
+    expect((await userRows(h)).map(textOf)).toEqual(["Summarize this conversation."]);
 
-    // Only the separately sent text reaches the hook: the compaction prompt never does.
+    await h.session.waitForIdle();
+    h.session.drainQueuedMessagesIfIdle();
+    await waitForCondition(() => h.events.some((event) => event.type === "restore-to-input"));
+
     expect(calls).toEqual([{ text: "deploy to prod", origin: "user" }]);
-    expect(await userRows(h)).toEqual([]);
-    expect(streamed).toEqual([]);
-    // Codex P2 (PRRT_kwDOPxxmWM6rN7od): the composer gets the command and the draft back, never
-    // the model-facing summarization prompt.
+    expect(streamed).toHaveLength(1);
     const restored = h.events.find((event) => event.type === "restore-to-input");
     expect(restored?.type === "restore-to-input" ? restored.text : undefined).toBe(
-      "/compact\ndeploy to prod"
+      "deploy to prod"
     );
   });
 
@@ -369,8 +371,8 @@ describe("message.send outcomes", () => {
 
   test("attachment-only content reaches the hooks on direct and /compact sends alike", async () => {
     // Codex P1 (PRRT_kwDOPxxmWM6rZqyv): a direct attachment-only send runs the hooks with empty
-    // text, so an attachment-only /compact follow-up and an attachment-only send queued behind a
-    // /compact must too: both later dispatch as automatic sends, which no plugin may block.
+    // text, so an attachment-only /compact follow-up must too: it later dispatches as an
+    // automatic send, which no plugin may block.
     const fileParts = [{ url: "data:image/png;base64,iVBORw0KGgo=", mediaType: "image/png" }];
     const { h, calls, streamed } = await setup(blockAll);
 
@@ -388,16 +390,7 @@ describe("message.send outcomes", () => {
     });
     expect(compact.success).toBe(false);
 
-    const queued = { type: "compaction-request", rawCommand: "/compact", parsed: {} };
-    h.session.queueMessage("Summarize this conversation.", { ...options, muxMetadata: queued });
-    h.session.queueMessage("", { ...options, fileParts });
-    h.session.drainQueuedMessagesIfIdle();
-    await waitForCondition(
-      () => streamed.length > 0 || h.events.some((event) => event.type === "restore-to-input")
-    );
-
     expect(calls).toEqual([
-      { text: "", origin: "user" },
       { text: "", origin: "user" },
       { text: "", origin: "user" },
     ]);
@@ -624,8 +617,8 @@ describe("on-send compaction follow-up", () => {
   );
 
   test("a queued /compact keeps each text's context with the row that carries that text", async () => {
-    // Codex P2 (PRRT_kwDOPxxmWM6rOwGx): text batched behind the request is part of this row, and
-    // the follow-up is sent later as its own row, so each gets its own hook run and context.
+    // Codex P2 (PRRT_kwDOPxxmWM6rOwGx): the follow-up is sent later as its own row, and text typed
+    // behind the request is its own queued turn, so each gets its own hook run and context.
     const { h, calls, streamed } = await setup((ctx) => {
       ctx.additionalContext.push({ pluginId: "fake", text: `about ${ctx.text}` });
     });
@@ -643,18 +636,24 @@ describe("on-send compaction follow-up", () => {
     h.session.drainQueuedMessagesIfIdle();
     await waitForCondition(() => streamed.length > 0);
 
-    expect(calls).toEqual([
-      { text: "then fix the bug", origin: "user" },
-      { text: "also keep the logs", origin: "user" },
-    ]);
+    expect(calls).toEqual([{ text: "then fix the bug", origin: "user" }]);
     const [request] = await userRows(h);
-    expect(request?.metadata?.pluginHookContext).toEqual([
-      { pluginId: "fake", text: "about also keep the logs" },
-    ]);
+    expect(request?.metadata?.pluginHookContext).toBeUndefined();
     expect(getCompactionFollowUpContent(request?.metadata?.muxMetadata)).toMatchObject({
       pluginSendHooksApplied: true,
       pluginHookContext: [{ pluginId: "fake", text: "about then fix the bug" }],
     });
+
+    await h.session.waitForIdle();
+    h.session.drainQueuedMessagesIfIdle();
+    await waitForCondition(() => streamed.length > 1);
+
+    expect(calls.at(-1)).toEqual({ text: "also keep the logs", origin: "user" });
+    const typed = (await userRows(h)).at(-1);
+    expect(textOf(typed)).toBe("also keep the logs");
+    expect(typed?.metadata?.pluginHookContext).toEqual([
+      { pluginId: "fake", text: "about also keep the logs" },
+    ]);
   });
 
   test("a follow-up the hooks never saw (manual /compact) runs them as a system send", async () => {

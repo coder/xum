@@ -65,3 +65,20 @@ footer [data-testid="footer-powered-by"] + *,
 footer a[href*="mintlify.com"] + * {
   margin-left: 0 !important;
 }
+
+/*
+ * The MCP sign-in relay page (docs/oauth/relay.mdx) shows only its "Continue to <origin>?"
+ * prompt. Docs navigation next to it made the page look like a docs page, and the maple theme
+ * keeps the sidebar in "custom" mode. Page <style> blocks reach only the content area, so the
+ * rule lives here, scoped to that page by its path.
+ */
+html[data-current-path="/oauth/relay"] {
+  --sidebar-width: 0px;
+}
+
+html[data-current-path="/oauth/relay"] [data-layout-item="sidebar"],
+html[data-current-path="/oauth/relay"] [data-layout-item="topbar"],
+html[data-current-path="/oauth/relay"] [data-layout-item="mobile-nav"],
+html[data-current-path="/oauth/relay"] div:has(> .nav-tabs) {
+  display: none !important;
+}

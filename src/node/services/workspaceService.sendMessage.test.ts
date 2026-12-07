@@ -1167,7 +1167,6 @@ describe("WorkspaceService sendMessage status clearing", () => {
         cancelState,
         onCanceled,
         queueDedupeKey: "bash-monitor-wake:test-workspace:1",
-        removableQueueDedupeKey: true,
       }
     );
 
@@ -1232,7 +1231,6 @@ describe("WorkspaceService sendMessage status clearing", () => {
         agentInitiated: true,
         workspaceTurnContinuation: true,
         queueDedupeKey: "agent-report:child:call-1",
-        removableQueueDedupeKey: true,
         promoteAheadOfHiddenTurnEnd: true,
         onCanceled,
       }
