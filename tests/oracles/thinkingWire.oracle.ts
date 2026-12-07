@@ -558,14 +558,20 @@ oracleProperty({
   },
   calibrations: [
     {
-      name: "OpenRouter xhigh sends what high sends",
+      // The bug this law found: OpenRouter sent xhigh and max as high. The top listed level
+      // takes the request of the level below it, so the wrong answer stays wrong whichever
+      // levels the ladder lists.
+      name: "OpenRouter's top level sends what the level below it sends",
       law: "distinct levels",
       history: { enumerated: at("openrouter", "openrouter:openai/gpt-6.2-sol") },
       corrupt: (trace) => {
-        const high = trace.find((observation) => observation.checkpoint === "send high");
+        const ladder = ladderIn(trace);
+        const below = trace.find(
+          (observation) => observation.checkpoint === `send ${ladder.at(-2)}`
+        );
         return trace.map((observation) =>
-          observation.checkpoint === "send xhigh" && high
-            ? { ...observation, value: high.value }
+          observation.checkpoint === `send ${ladder.at(-1)}` && below
+            ? { ...observation, value: below.value }
             : observation
         );
       },
