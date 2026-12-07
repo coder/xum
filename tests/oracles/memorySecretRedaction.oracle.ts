@@ -2280,8 +2280,9 @@ function resolveCap(history: CapHistory): CapPlan {
   const head = history.head.map((piece) => PIECES[piece]).join("");
   const tail = history.tail.map((piece) => PIECES[piece]).join("");
   if (history.credential !== null) {
-    // The credential stands on a line of its own, so the pieces around it cannot extend it, and
-    // the cap falls inside it: it starts inside the cap and ends inside the window.
+    // The credential stands on a line of its own, and the cap falls inside it: it starts inside
+    // the cap and ends inside the window. A quote that the head leaves open can still read on into
+    // its line (a key's quoted value), and the credential's text must go all the same.
     const secret = secretFor(history.credential.shape, history.credential.body, 0);
     const credential = SHAPES[history.credential.shape].render(secret);
     const start = head.length + 1 + LEADS[history.credential.lead].length;
