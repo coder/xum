@@ -44,10 +44,14 @@
  * whose ids are all queued under the same digests returns false; any other add sharing an id
  * dispatches alone. "Removal takes only its own": what remains dispatches as the model predicts for
  * the remaining sends. "No throw": no call throws, and an empty dequeue returns `{ message: "" }`.
+ * "An entry keeps its identity": a dispatch carries the id its entry had while queued, and no two
+ * dispatches share one. "A partial correlation is no turn": workspace-turn metadata without all
+ * three string ids batches as plain metadata, and removeWorkspaceTurn never takes it.
  * The authorities are the class docblock, the seal list and decisions by Thomas Kosiewski (GitHub
  * ThomasK33), 2026-12-06: a send behind a queued /compact is its follow-up and runs as its own
  * turn; one-shots, workflow results and question answers seal like agent skills; Stop gives back a
  * one-shot as its typed command; and a dedupe key seals its send, so prefix removal takes entries.
+ * The oracle program lead decided the last two laws under delegation from him, 2026-12-07.
  *
  * The model is the list of accepted sends, grouped into entries by the docblock's rule, reading
  * only a table of send kinds (author, turn-bound, restores its command, what its bubble must show)
@@ -55,9 +59,10 @@
  * result from the groups. Histories hold up to eight adds, dequeues, restores, reorders and
  * removals; constructed histories put each turn-bound kind between plain sends, each send kind
  * behind a /compact, both one-shot orders, re-sent ids, promotions past every predecessor kind
- * and continuations overtaken by each reorder. The driver tags every callback with its send's
- * token, so a dispatch records which send's hooks it carries, and builds each bubble with the
- * transcript renderer.
+ * and continuations overtaken by each reorder, and each partial correlation. The driver tags
+ * every callback with its send's token, so a dispatch records which send's hooks it carries,
+ * passes no internal options for a send that has none, and builds each bubble with the transcript
+ * renderer.
  *
  * Limits: withdrawn entries, task-attempt tokens and compaction admission captures are not
  * generated, so their dispatch-time folding is not judged here; goal timing (`enqueuedAtMs`),
@@ -83,6 +88,8 @@ const D1 = `${DECIDED}: a send typed behind a queued /compact is the compaction'
 const D2 = `${DECIDED}: a send with display metadata (a model one-shot, a browser workflow result, a question answer) starts and seals its own entry, like an agent skill.`;
 const D3 = `${DECIDED}: Stop gives back a queued one-shot as its typed command ("/opus+high <t0>"), as it gives back an agent skill's rawCommand.`;
 const D4 = `${DECIDED}: a dedupe key that prefix removal could match is sealed, so no entry mixes keyed and unkeyed sends.`;
+const DELEGATED =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
 const DOCBLOCK =
   'messageQueue.ts MessageQueue docblock: "FIFO queue of messages sent during active streaming"; plain messages "batch into the newest open entry (texts joined, file parts accumulated, first muxMetadata preserved, latest options win)"; special sends "each start their own entry"; "User-authored and background/agent-initiated messages never share an entry".';
 const SEAL_LIST =
@@ -217,14 +224,32 @@ const backend = (
   internal: { ...HIDDEN, ...internal },
   hooks,
 });
-/** The correlation of a workspace turn launched through task(kind="workspace") (WorkspaceTurnMetadata). */
+/**
+ * The correlation of a workspace turn launched through task(kind="workspace") (WorkspaceTurnMetadata).
+ * The slot varies each id on its own, so two correlations can differ in exactly one of them, and
+ * slot 2 has an empty handle.
+ */
 const turnMeta = (slot: number, extra: Meta = {}): Meta => ({
   type: "workspace-turn-task",
-  taskHandleId: `h${slot % 2}`,
-  ownerWorkspaceId: "owner",
-  turnId: `turn-${slot % 2}`,
+  taskHandleId: ["h0", "h1", ""][slot % 3],
+  ownerWorkspaceId: `owner${Math.floor(slot / 4) % 2}`,
+  turnId: `turn-${Math.floor(slot / 2) % 2}`,
   ...extra,
 });
+const CORRELATION_IDS = ["taskHandleId", "ownerWorkspaceId", "turnId"] as const;
+/**
+ * Workspace-turn metadata that is no correlation (L11), as persisted state can bring it back:
+ * slots 0-2 lack one id, slots 3-5 hold one as a number, slot 6 is the type tag alone.
+ */
+function partialTurnMeta(slot: number): Meta {
+  const variant = slot % 7;
+  if (variant === 6) return { type: "workspace-turn-task" };
+  const field = CORRELATION_IDS[variant % 3];
+  const ids: Meta = { taskHandleId: "h0", ownerWorkspaceId: "owner0", turnId: "turn-0" };
+  if (variant < 3) delete ids[field];
+  else ids[field] = 7;
+  return { type: "workspace-turn-task", ...ids };
+}
 /** A valid peer attribution (agentMessageEnvelope.ts getValidAgentPeerTriggerMeta). */
 const PEER_TRIGGER = { fromWorkspaceId: "peer-workspace", relationship: "sibling" } as const;
 /** compactionOptions.ts and chatCommands.ts prepareCompactionMessage: a /compact's own send. */
@@ -691,6 +716,98 @@ const KINDS: readonly Kind[] = [
     ownIds: 0,
     build: (i) => backend(tokenOf(i), {}, { skipPromptHooks: true }),
   },
+  // prepareUserMessageForSend with review notes and no typed text: the message is the notes alone.
+  {
+    name: "review only",
+    author: "user",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 1,
+    build: (i) =>
+      composer(`<review ${tokenOf(i)}>`, normalMeta({ reviews: [reviewOf(`r${i}`)] }), {
+        authoredText: "",
+      }),
+  },
+  {
+    name: "blank with an empty file list",
+    author: "user",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 1,
+    build: () => composer("  ", normalMeta(), { fileParts: [] }),
+  },
+  {
+    name: "empty refs",
+    author: "user",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedToken,
+    ownIds: 1,
+    build: (i) => composer(tokenOf(i), normalMeta({ mcpPromptRefs: [], agentSkillRefs: [] })),
+  },
+  {
+    name: "synthetic only",
+    author: "backend",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 0,
+    build: (i) => ({
+      ...backend(tokenOf(i), {}),
+      internal: { acceptanceOrigin: "automatic", synthetic: true },
+    }),
+  },
+  {
+    name: "agent-initiated only",
+    author: "backend",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 0,
+    build: (i) => ({
+      ...backend(tokenOf(i), {}),
+      internal: { acceptanceOrigin: "automatic", agentInitiated: true },
+    }),
+  },
+  // sendQueuedMessages shares a dispatch outcome; it does not seal (the latest add's wins).
+  {
+    name: "cancel state only",
+    author: "backend",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 0,
+    build: (i) => backend(tokenOf(i), {}, {}, ["cancelState"]),
+  },
+  {
+    name: "workspace turn without callbacks",
+    author: "backend",
+    turnBound: true,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 0,
+    build: (i, slot) => backend(tokenOf(i), { muxMetadata: turnMeta(slot) }),
+  },
+  {
+    name: "empty pre-turn rows",
+    author: "backend",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 0,
+    build: (i) => backend(tokenOf(i), {}, { preTurnMessages: [] }),
+  },
+  {
+    name: "a partial correlation",
+    author: "backend",
+    turnBound: false,
+    restoresCommand: false,
+    typed: typedNothing,
+    ownIds: 0,
+    build: (i, slot) => backend(tokenOf(i), { muxMetadata: partialTurnMeta(slot) }),
+  },
 ];
 const kindNamed = (name: string): number => {
   const index = KINDS.findIndex((kind) => kind.name === name);
@@ -736,9 +853,8 @@ interface History {
 const MAX_OPS = 8;
 const MAX_REF = 7;
 /** The plain composer and backend kinds, drawn more often so batches form. */
-const BATCHING_KINDS = KINDS.flatMap((kind, index) =>
-  kind.turnBound || kind.name === "blank" ? [] : [index]
-);
+const isBlank = (kind: Kind): boolean => kind.name.startsWith("blank");
+const BATCHING_KINDS = KINDS.flatMap((kind, index) => (kind.turnBound || isBlank(kind) ? [] : [index]));
 const addOp: fc.Arbitrary<AddOp> = fc.record({
   op: fc.constant("add" as const),
   kind: fc.oneof(
@@ -930,13 +1046,21 @@ function refusal(groups: readonly Group[], send: Send): "empty" | "ids" | "key" 
   return undefined;
 }
 
+/** The ids of a workspace turn's correlation, when the metadata names all three as strings (L11). */
+function correlationIdsOf(meta: Meta | undefined): string[] | undefined {
+  if (meta?.type !== "workspace-turn-task") return undefined;
+  const ids = CORRELATION_IDS.map((field) => meta[field]);
+  return ids.every((id) => typeof id === "string") ? (ids as string[]) : undefined;
+}
+/** Workspace-turn metadata that names no full correlation (L11). */
+function isPartial(send: Send): boolean {
+  const meta = send.options?.muxMetadata;
+  return meta?.type === "workspace-turn-task" && correlationIdsOf(meta) === undefined;
+}
 /** A workspace turn's correlation, while the group still carries it. */
 function correlationOf(group: Group): string | undefined {
   if (group.stripped) return undefined;
-  const meta = group.sends[0].options?.muxMetadata;
-  return meta?.type === "workspace-turn-task"
-    ? `${String(meta.taskHandleId)}|${String(meta.ownerWorkspaceId)}|${String(meta.turnId)}`
-    : undefined;
+  return correlationIdsOf(group.sends[0].options?.muxMetadata)?.join("|");
 }
 
 /**
@@ -972,8 +1096,10 @@ function promotedIndex(groups: readonly Group[]): number {
   return blocking === -1 ? groups.length : blocking;
 }
 
-/** Queue the send; true when promotion put it ahead of a queued group. */
-function enqueue(groups: Group[], send: Send): boolean {
+/** Where an add went: into the newest group, into a new last group, or promoted ahead of queued groups. */
+type Placement = "joined" | "last" | "promoted";
+/** Queue the send. */
+function enqueue(groups: Group[], send: Send): Placement {
   const tail = groups.at(-1);
   const mode = send.options?.queueDispatchMode ?? "tool-end";
   const seals =
@@ -982,7 +1108,7 @@ function enqueue(groups: Group[], send: Send): boolean {
     tail.sends.push(send);
     // "tool-end is sticky within an entry".
     if (mode === "tool-end") tail.mode = "tool-end";
-    return false;
+    return "joined";
   }
   const group: Group = {
     sends: [send],
@@ -994,12 +1120,12 @@ function enqueue(groups: Group[], send: Send): boolean {
   if (send.internal.promoteAheadOfHiddenTurnEnd === true && mode === "tool-end") {
     const index = promotedIndex(groups);
     groups.splice(index, 0, group);
-    if (index === groups.length - 1) return false;
+    if (index === groups.length - 1) return "last";
     revalidate(groups);
-    return true;
+    return "promoted";
   }
   groups.push(group);
-  return false;
+  return "last";
 }
 
 /** The group's metadata: its first send's ("first muxMetadata preserved"), with every later send's reviews. */
@@ -1071,19 +1197,7 @@ function internalOf(group: Group): Record<string, unknown> | undefined {
   const preTurn = sends.flatMap((send) => send.internal.preTurnMessages ?? []);
   const skipCompaction = sends.some((send) => send.internal.skipOnSendCompaction === true);
   const skipHooks = sends.some((send) => send.internal.skipPromptHooks === true);
-  const carriesAny =
-    automatic ||
-    synthetic ||
-    agentInitiated ||
-    creator.goalKind !== undefined ||
-    creator.taskTurnKind !== undefined ||
-    [...SEALING_HOOKS].some((hook) => hooks[hook] !== undefined) ||
-    ids.length > 0 ||
-    preTurn.length > 0 ||
-    skipCompaction ||
-    skipHooks;
-  if (!carriesAny) return undefined;
-  return {
+  const internal = {
     ...(ids.length > 0 ? { sendIdentities: ids } : {}),
     ...(automatic ? { acceptanceOrigin: "automatic" } : {}),
     ...(synthetic ? { synthetic: true } : {}),
@@ -1097,6 +1211,8 @@ function internalOf(group: Group): Record<string, unknown> | undefined {
     ...(skipCompaction ? { skipOnSendCompaction: true } : {}),
     ...(skipHooks ? { skipPromptHooks: true } : {}),
   };
+  // A plain user send dispatches with no internal options.
+  return Object.keys(internal).length > 0 ? internal : undefined;
 }
 
 /** What dequeueNext hands the session for the group: joined texts, every file, first metadata, latest options. */
@@ -1237,20 +1353,30 @@ type Expectation =
       ids: IdOutcome;
       /** The newest group when the send arrived. */
       tail?: { first: Send; sealed: boolean; author: Author };
-      promoted: boolean;
+      /** Where the send went; undefined when the add was refused. */
+      placed?: Placement;
+      /** The send that holds the add's dedupe key after the add (L10), when it has a key. */
+      keyHolder?: Send;
     }
   | { op: "dequeue"; predicted?: Predicted }
-  | { op: "restore"; restore: RestoreData; afterRemoval: boolean }
+  | { op: "restore"; restore: RestoreData; afterRemoval: boolean; restored: Send[][] }
   | { op: "send now" | "card"; returned: boolean; moved: boolean }
   | {
       op: "remove turn" | "remove head" | "remove dispatched";
       returned: Record<string, string> | null;
       removed: Send[];
+      /** remove turn: the handle and the handles of the correlations queued then. */
+      handle?: string;
+      handles?: string[];
+      /** remove turn: the string handles of queued metadata that is no correlation (L11). */
+      partialHandles?: unknown[];
     }
   | {
       op: "remove prefix";
       returned: { removedCount: number; callbacks: Record<string, string>[] };
       removed: Send[];
+      prefix: string;
+      keyed: number;
     }
   | { op: "clear"; removed: Send[] };
 interface Expected {
@@ -1266,6 +1392,8 @@ const predictedDispatches = (expected: Expected): Predicted[] => [
 ];
 
 const stepCheckpoint = (index: number, step: Step): string => `step ${index} ${step.op}`;
+const entryCheckpoint = (index: number, step: Step): string =>
+  `${stepCheckpoint(index, step)} entry`;
 const drainCheckpoint = (index: number): string => `drain ${index}`;
 
 /** The model, one step at a time over the groups. */
@@ -1293,13 +1421,31 @@ function predict(plan: Plan): Expected {
         const ids = idOutcome(groups, step.send);
         const last = groups.at(-1);
         const tail = last && { first: last.sends[0], sealed: last.sealed, author: last.author };
-        const promoted = refused === undefined && enqueue(groups, step.send);
-        return { op: "add", send: step.send, refused, ids, ...(tail ? { tail } : {}), promoted };
+        const placed = refused === undefined ? enqueue(groups, step.send) : undefined;
+        const key = step.send.dedupeKey;
+        const keyHolder =
+          key === undefined
+            ? undefined
+            : groups.flatMap((group) => group.sends).find((send) => send.dedupeKey === key);
+        return {
+          op: "add",
+          send: step.send,
+          refused,
+          ids,
+          ...(tail ? { tail } : {}),
+          ...(placed ? { placed } : {}),
+          ...(keyHolder ? { keyHolder } : {}),
+        };
       }
       case "dequeue":
         return { op: "dequeue", predicted: dispatch(stepCheckpoint(index, step)) };
       case "restore":
-        return { op: "restore", restore: restoreOf(groups), afterRemoval };
+        return {
+          op: "restore",
+          restore: restoreOf(groups),
+          afterRemoval,
+          restored: restorable(groups).map((group) => group.sends),
+        };
       case "send now": {
         // "Move the oldest user-authored entry to the head".
         const at = groups.findIndex((group) => group.author === "user");
@@ -1323,6 +1469,11 @@ function predict(plan: Plan): Expected {
       }
       case "remove turn": {
         afterRemoval = true;
+        const handles = groups.flatMap((group) => correlationOf(group)?.split("|", 1) ?? []);
+        const partialHandles = groups
+          .flatMap((group) => group.sends)
+          .filter(isPartial)
+          .map((send) => metaIn(send)?.taskHandleId);
         const at =
           step.handle.length === 0
             ? -1
@@ -1334,6 +1485,9 @@ function predict(plan: Plan): Expected {
           op: step.op,
           returned: removed ? clearCallbacksOf(removed) : null,
           removed: removed?.sends ?? [],
+          handle: step.handle,
+          handles,
+          partialHandles,
         };
       }
       case "remove head": {
@@ -1355,9 +1509,12 @@ function predict(plan: Plan): Expected {
           step.prefix.length > 0 &&
           group.sends.some((send) => send.dedupeKey?.startsWith(step.prefix) === true);
         const removed = groups.filter(matches);
+        const keyed = groups.filter((group) => group.sends[0].dedupeKey !== undefined).length;
         groups.splice(0, groups.length, ...groups.filter((group) => !matches(group)));
         return {
           op: step.op,
+          prefix: step.prefix,
+          keyed,
           returned: {
             removedCount: removed.length,
             callbacks: removed
@@ -1445,6 +1602,13 @@ const DRAIN_BOUND = 64;
 function drive(plan: Plan, observe: (checkpoint: string, value: unknown) => void): void {
   const queue = new MessageQueue();
   const tags = new Map<unknown, string>();
+  // Entry ids are random: name each by its first appearance, so a trace is deterministic.
+  const entryNames = new Map<string, string>();
+  const entryNameOf = (id: unknown): unknown => {
+    if (typeof id !== "string" || id.length === 0) return id;
+    if (!entryNames.has(id)) entryNames.set(id, `entry ${entryNames.size}`);
+    return entryNames.get(id);
+  };
   let dispatched: unknown = {};
   const hooksFor = (send: Send) => {
     const made: Record<string, unknown> = {};
@@ -1463,13 +1627,22 @@ function drive(plan: Plan, observe: (checkpoint: string, value: unknown) => void
     return made;
   };
   const dequeue = () => {
-    const mode = queue.getNextQueueCutCandidate()?.dispatchMode;
+    // The head as the session reads it before a dispatch (read, not owned).
+    const candidate = queue.getNextQueueCutCandidate();
     dispatched = queue.peekNext()?.identity ?? dispatched;
     const next = queue.dequeueNext();
-    const { entryId: _entry, enqueuedAtMs: _at, ...rest } = next;
+    const { entryId, enqueuedAtMs: _at, ...rest } = next;
     return {
-      dispatch: dataOf({ ...rest, mode }, tags),
-      ...(mode !== undefined ? { bubble: bubbleOf(next.message, next.options) } : {}),
+      dispatch: dataOf({ ...rest, mode: candidate?.dispatchMode }, tags),
+      ...(candidate !== undefined
+        ? {
+            bubble: bubbleOf(next.message, next.options),
+            identity: dataOf(
+              { entryId: entryNameOf(entryId), queued: entryNameOf(candidate.entryId) },
+              tags
+            ),
+          }
+        : {}),
     };
   };
   plan.steps.forEach((step, index) => {
@@ -1494,17 +1667,26 @@ function drive(plan: Plan, observe: (checkpoint: string, value: unknown) => void
         const { preTurnMessages: _ids, ...flags } = structuredClone(send.internal);
         const internal = {
           ...flags,
-          ...(preTurnMessages.length > 0 ? { preTurnMessages } : {}),
+          ...(send.internal.preTurnMessages !== undefined ? { preTurnMessages } : {}),
           ...hooksFor(send),
         };
+        // A caller with nothing to say passes no internal options at all (the queue API allows it).
+        const passed = Object.keys(internal).length > 0 ? internal : undefined;
+        const key = send.dedupeKey;
         observe(
           checkpoint,
           attempt(() =>
-            send.dedupeKey === undefined
-              ? queue.add(send.message, options, internal)
-              : queue.addOnce(send.message, options, send.dedupeKey, internal)
+            key === undefined
+              ? queue.add(send.message, options, passed)
+              : queue.addOnce(send.message, options, key, passed)
           )
         );
+        // The enqueuer's own bookkeeping reads the keyed entry's id while it is queued (L10).
+        if (key !== undefined)
+          observe(
+            entryCheckpoint(index, step),
+            attempt(() => entryNameOf(queue.getEntryIdByDedupeKey(key)))
+          );
         return;
       }
       case "dequeue":
@@ -1590,6 +1772,8 @@ interface Seen {
   checkpoint: string;
   dispatch: DispatchData;
   bubble?: { hidden: boolean; content?: string };
+  /** dequeueNext's entryId, and the id the head had just before (getNextQueueCutCandidate). */
+  identity?: { entryId?: unknown; queued?: unknown };
 }
 
 /** A call that threw breaks "no throw" before any other law can judge it. */
@@ -1615,10 +1799,10 @@ function seenDispatches(plan: Plan, observations: Observations): Seen[] {
   const seen: Seen[] = [];
   const keep = (checkpoint: string) => {
     const value = returnedAt(observations, checkpoint) as
-      | { dispatch: DispatchData; bubble?: Seen["bubble"] }
+      | Omit<Seen, "checkpoint">
       | undefined;
     if (value !== undefined && value.dispatch.mode !== undefined)
-      seen.push({ checkpoint, dispatch: value.dispatch, bubble: value.bubble });
+      seen.push({ checkpoint, ...value });
   };
   plan.steps.forEach((step, index) => {
     if (step.op === "dequeue") keep(stepCheckpoint(index, step));
@@ -1676,6 +1860,8 @@ const L6 = "Stop gives back what dispatch would send";
 const L7 = "a send id queues once";
 const L8 = "removal takes only its own";
 const L9 = "no throw";
+const L10 = "an entry keeps its identity";
+const L11 = "a partial correlation is no turn";
 
 const isCompaction = (send: Send): boolean =>
   send.options?.muxMetadata?.type === "compaction-request";
@@ -1951,6 +2137,82 @@ function checkNoThrow(plan: Plan, observations: Observations, expected: Expected
   );
 }
 
+function checkIdentity(plan: Plan, observations: Observations, expected: Expected): Verdict {
+  const seen = seenDispatches(plan, observations);
+  return firstOf(
+    (function* () {
+      yield thrown(observations);
+      const firstWith = new Map<string, string>();
+      for (const { checkpoint, identity } of seen) {
+        const id = identity?.entryId;
+        if (typeof id !== "string" || id.length === 0) {
+          yield violation(checkpoint, `the dispatch carries entry id ${JSON.stringify(id)}`, L10);
+          continue;
+        }
+        yield differs(
+          checkpoint,
+          L10,
+          id,
+          identity?.queued,
+          "the dispatch's entry id is not the id its entry had while queued"
+        );
+        const earlier = firstWith.get(id);
+        if (earlier !== undefined)
+          yield violation(checkpoint, `the dispatch reuses the entry id of ${earlier}`, L10);
+        firstWith.set(id, checkpoint);
+      }
+      // getEntryIdByDedupeKey names the entry that later dispatches under that id.
+      for (const [index, step] of expected.steps.entries()) {
+        if (step.op !== "add" || step.send.dedupeKey === undefined) continue;
+        const checkpoint = entryCheckpoint(index, plan.steps[index]);
+        const read = returnedAt(observations, checkpoint);
+        const holder = step.keyHolder;
+        if (holder === undefined) {
+          yield differs(checkpoint, L10, read, undefined, "no entry holds the key, yet one is named");
+          continue;
+        }
+        const observed = holding(seen, holder);
+        if (observed !== undefined)
+          yield differs(
+            checkpoint,
+            L10,
+            read,
+            observed.identity?.entryId,
+            `the id read for ${holder.token}'s key is not the id its dispatch carries`
+          );
+        else if (typeof read !== "string")
+          yield violation(checkpoint, `no entry id is read for ${holder.token}'s key`, L10);
+      }
+    })()
+  );
+}
+
+function checkPartialCorrelation(
+  plan: Plan,
+  observations: Observations,
+  expected: Expected
+): Verdict {
+  const seen = seenDispatches(plan, observations);
+  return firstOf(
+    (function* () {
+      yield thrown(observations);
+      for (const predicted of predictedDispatches(expected))
+        if (predicted.sends.some(isPartial)) yield sameDispatch(seen, predicted, L11);
+      for (const [index, step] of expected.steps.entries())
+        if (step.op === "remove turn" && step.partialHandles?.includes(step.handle) === true) {
+          const checkpoint = stepCheckpoint(index, plan.steps[index]);
+          yield differs(
+            checkpoint,
+            L11,
+            returnedAt(observations, checkpoint),
+            step.returned,
+            "removeWorkspaceTurn took metadata that names no correlation"
+          );
+        }
+    })()
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reach: the states each law needs, read off the plan and the model.
 // ---------------------------------------------------------------------------------------------
@@ -1982,7 +2244,27 @@ function statesOf(expected: Expected): Set<string> {
       step.ids === "overlap" && idsOf(send).some((x) => x.id.endsWith(".new"))
     );
     if (step.refused !== undefined) continue;
-    enter("a promoted send passes queued work", step.promoted);
+    enter("a promoted send passes queued work", step.placed === "promoted");
+    enter(
+      "a promoted send stays last",
+      step.placed === "last" &&
+        send.internal.promoteAheadOfHiddenTurnEnd === true &&
+        (send.options?.queueDispatchMode ?? "tool-end") === "tool-end"
+    );
+    enter(
+      "a send with no internal options",
+      Object.keys(send.internal).length === 0 && send.hooks.length === 0
+    );
+    enter("a keyed send's entry read while queued", step.keyHolder !== undefined);
+    const meta = metaIn(send);
+    if (meta?.type === "workspace-turn-task" && correlationIdsOf(meta) === undefined) {
+      const present = CORRELATION_IDS.filter((field) => field in meta);
+      enter("a correlation with only its type tag", present.length === 0);
+      for (const field of CORRELATION_IDS) {
+        enter(`a correlation without ${field}`, present.length > 0 && !present.includes(field));
+        enter(`a correlation with a non-string ${field}`, present.includes(field) && typeof meta[field] !== "string");
+      }
+    }
     // F7: a keyed send next to an unkeyed one of its author, later taken by prefix removal.
     const next = adds[at + 1];
     const besideUnkeyed =
@@ -2024,6 +2306,22 @@ function statesOf(expected: Expected): Set<string> {
   }
   for (const step of expected.steps) {
     if (step.op === "send now") enter("send now moves a user entry", step.moved);
+    if (step.op === "send now")
+      enter("send now with a user entry at the head", step.returned && !step.moved);
+    if (step.op === "remove prefix") {
+      enter("a prefix removal hands back callbacks", step.returned.callbacks.length > 0);
+      enter("an empty prefix with keyed sends queued", step.prefix === "" && step.keyed > 0);
+    }
+    if (step.op === "remove turn") {
+      enter(
+        "an empty handle with a turn queued under it",
+        step.handle === "" && step.handles?.includes("") === true
+      );
+      enter(
+        "a remove turn whose handle a partial correlation names",
+        step.partialHandles?.includes(step.handle ?? "") === true
+      );
+    }
     if (step.op === "card") enter("the card toggle moves a user entry", step.moved);
     if (step.op === "dequeue")
       enter(step.predicted ? "a dispatch mid-history" : "a dequeue of the empty queue", true);
@@ -2043,12 +2341,51 @@ function statesOf(expected: Expected): Set<string> {
         "a Stop restore of a /compact with a follow-up",
         step.restore.inputs.some((input) => String(input.text).startsWith("/compact\n"))
       );
+      enter(
+        "a Stop restore of a workflow result",
+        step.restored.flat().some((send) => metaIn(send)?.type === "workflow-result")
+      );
+      enter(
+        "a Stop restore of an entry without text",
+        step.restored.length > 1 &&
+          step.restored.some((sends) => sends.every((send) => textOf(send).length === 0))
+      );
+      enter(
+        "a Stop restore of a review without text",
+        step.restored.some(
+          (sends) =>
+            sends.length > 1 &&
+            sends.some((send) => textOf(send).length > 0 && authoredOf(send).length === 0)
+        )
+      );
     }
   }
+  enter("two entries dispatched", predictedDispatches(expected).length > 1);
   for (const predicted of predictedDispatches(expected)) {
     const { sends } = predicted;
     enter("a continuation stripped by a reorder", predicted.stripped);
     if (sends.length < 2) continue;
+    enter("a partial correlation in a batch", sends.some(isPartial));
+    enter(
+      "a batch with empty prompt refs",
+      sends.some((send) => (metaIn(send)?.mcpPromptRefs as unknown[] | undefined)?.length === 0)
+    );
+    enter(
+      "a batch with one send's cancel state",
+      sends.some((send) => send.hooks.includes("cancelState")) &&
+        !sends.every((send) => send.hooks.includes("cancelState"))
+    );
+    enter(
+      "a batch with empty pre-turn rows",
+      sends.some((send) => send.internal.preTurnMessages?.length === 0)
+    );
+    const flags = (pick: (send: Send) => boolean) => new Set(sends.map(pick)).size;
+    enter(
+      "a backend batch of mixed provenance",
+      authorOf(sends[0]) === "backend" &&
+        (flags((send) => send.internal.synthetic === true) > 1 ||
+          flags((send) => send.internal.agentInitiated === true) > 1)
+    );
     enter(
       "a batch with a later send's reviews",
       sends.slice(1).some((send) => reviewsOf(metaIn(send)).length > 0)
@@ -2103,7 +2440,7 @@ const DEQUEUE: Op = { op: "dequeue" };
 const RESTORE: Op = { op: "restore" };
 
 const TURN_BOUND = KINDS.filter((kind) => kind.turnBound);
-const USER_SENDS = KINDS.filter((kind) => kind.author === "user" && kind.name !== "blank");
+const USER_SENDS = KINDS.filter((kind) => kind.author === "user" && !isBlank(kind));
 const plainOf = (kind: Kind): string => (kind.author === "user" ? "plain" : "hidden");
 
 /** Replace one observation's recorded result. */
@@ -2215,6 +2552,13 @@ oracleProperty({
         addOf("plain")
       ),
       constructedOf(
+        "a blank send with an empty file list",
+        ["a blank send"],
+        addOf("plain"),
+        addOf("blank with an empty file list"),
+        addOf("plain")
+      ),
+      constructedOf(
         "a key refused while queued and taken after its dispatch",
         ["a queued key refused"],
         addOf("hidden", { key: 1 }),
@@ -2274,6 +2618,9 @@ oracleProperty({
       "a plain send behind a turn-bound send",
       "a turn-bound send behind a plain send",
       "a continuation stripped by a reorder",
+      "send now with a user entry at the head",
+      "a promoted send stays last",
+      "a promoted send passes queued work",
     ],
     [
       ...TURN_BOUND.map((kind) =>
@@ -2327,6 +2674,69 @@ oracleProperty({
         DEQUEUE,
         DEQUEUE
       ),
+      constructedOf(
+        "send now with the user entry already at the head",
+        ["send now with a user entry at the head"],
+        addOf("plain"),
+        addOf("workspace turn continuation"),
+        { op: "send now" },
+        DEQUEUE,
+        DEQUEUE
+      ),
+      constructedOf(
+        "a promoted continuation stays last behind a user send",
+        ["a promoted send stays last"],
+        addOf("plain"),
+        addOf("workspace turn continuation", { mode: 1, promote: true }),
+        DEQUEUE,
+        DEQUEUE
+      ),
+      constructedOf(
+        "a promoted report overtakes a turn-end continuation",
+        ["a continuation stripped by a reorder"],
+        addOf("workspace turn continuation", { mode: 2 }),
+        addOf("acceptance callback", { mode: 1, promote: true }),
+        DEQUEUE,
+        DEQUEUE
+      ),
+      constructedOf(
+        "a stripped continuation reordered again",
+        ["a continuation stripped by a reorder"],
+        addOf("workspace turn continuation"),
+        addOf("plain"),
+        { op: "send now" },
+        { op: "card", mode: 0 },
+        DEQUEUE,
+        DEQUEUE
+      ),
+      // A promoted continuation of the head's turn passes a continuation whose correlation differs
+      // from it in one id (slot 1: the handle, slot 3: the turn, slot 4 against slot 1: the owner).
+      ...[
+        ["the handle", 0, 1],
+        ["the turn", 0, 3],
+        ["the owner", 1, 4],
+      ].map(([id, own, other]) =>
+        constructedOf(
+          `a promoted continuation passes one whose ${String(id)} differs`,
+          ["a continuation stripped by a reorder"],
+          addOf("workspace turn", { mode: 1, slot: Number(own) }),
+          addOf("workspace turn continuation", { mode: 2, slot: Number(other) }),
+          addOf("workspace turn continuation", { mode: 1, slot: Number(own), promote: true }),
+          DEQUEUE,
+          DEQUEUE,
+          DEQUEUE
+        )
+      ),
+      constructedOf(
+        "a promoted continuation passes one of the same turn",
+        ["a promoted send passes queued work"],
+        addOf("workspace turn without callbacks", { mode: 1 }),
+        addOf("workspace turn continuation", { mode: 2 }),
+        addOf("peer continuation", { mode: 1, promote: true }),
+        DEQUEUE,
+        DEQUEUE,
+        DEQUEUE
+      ),
     ]
   ),
   resolve,
@@ -2334,6 +2744,9 @@ oracleProperty({
     "a plain send behind a turn-bound send",
     "a turn-bound send behind a plain send",
     "a continuation stripped by a reorder",
+    "send now with a user entry at the head",
+    "a promoted send stays last",
+    "a promoted send passes queued work",
   ]),
   model: predict,
   driver: drive,
@@ -2371,6 +2784,10 @@ oracleProperty({
       "a batch of both boundaries",
       "a batch whose first send has no metadata",
       "a pause then a steer",
+      "a batch with empty prompt refs",
+      "a batch with one send's cancel state",
+      "a batch with empty pre-turn rows",
+      "a backend batch of mixed provenance",
     ],
     [
       constructedOf(
@@ -2428,6 +2845,46 @@ oracleProperty({
         addOf("plain"),
         addOf("hidden")
       ),
+      constructedOf(
+        "two reviewed sends",
+        ["a batch with a later send's reviews"],
+        addOf("with a review"),
+        addOf("with a review"),
+        DEQUEUE
+      ),
+      constructedOf(
+        "a send with empty refs between plain sends",
+        ["a batch with empty prompt refs"],
+        addOf("plain"),
+        addOf("empty refs"),
+        addOf("plain"),
+        DEQUEUE
+      ),
+      constructedOf(
+        "a cancel state then a hidden send",
+        ["a batch with one send's cancel state"],
+        addOf("cancel state only"),
+        addOf("hidden"),
+        DEQUEUE
+      ),
+      constructedOf(
+        "empty pre-turn rows around a hidden send",
+        ["a batch with empty pre-turn rows"],
+        addOf("empty pre-turn rows"),
+        addOf("hidden"),
+        addOf("empty pre-turn rows"),
+        DEQUEUE
+      ),
+      constructedOf(
+        "synthetic and agent-initiated sends behind a user send",
+        ["a backend batch of mixed provenance"],
+        addOf("plain"),
+        addOf("synthetic only"),
+        addOf("agent-initiated only"),
+        addOf("hidden"),
+        DEQUEUE,
+        DEQUEUE
+      ),
     ]
   ),
   resolve,
@@ -2436,6 +2893,10 @@ oracleProperty({
     "a batch of both boundaries",
     "a batch whose first send has no metadata",
     "a pause then a steer",
+    "a batch with empty prompt refs",
+    "a batch with one send's cancel state",
+    "a batch with empty pre-turn rows",
+    "a backend batch of mixed provenance",
   ]),
   model: predict,
   driver: drive,
@@ -2632,6 +3093,9 @@ oracleProperty({
       "a Stop restore of a batch",
       "a Stop restore of a one-shot",
       "a Stop restore of a /compact with a follow-up",
+      "a Stop restore of a workflow result",
+      "a Stop restore of an entry without text",
+      "a Stop restore of a review without text",
     ],
     [
       constructedOf(
@@ -2666,6 +3130,26 @@ oracleProperty({
         addOf("automatic user"),
         RESTORE
       ),
+      constructedOf(
+        "Stop with a workflow result",
+        ["a Stop restore of a workflow result"],
+        addOf("workflow result"),
+        RESTORE
+      ),
+      constructedOf(
+        "Stop with a file only and an agent skill",
+        ["a Stop restore of an entry without text"],
+        addOf("file only"),
+        addOf("agent skill"),
+        RESTORE
+      ),
+      constructedOf(
+        "Stop with a plain send and a review only",
+        ["a Stop restore of a review without text"],
+        addOf("plain"),
+        addOf("review only"),
+        RESTORE
+      ),
     ]
   ),
   resolve,
@@ -2673,6 +3157,9 @@ oracleProperty({
     "a Stop restore of a batch",
     "a Stop restore of a one-shot",
     "a Stop restore of a /compact with a follow-up",
+    "a Stop restore of a workflow result",
+    "a Stop restore of an entry without text",
+    "a Stop restore of a review without text",
   ]),
   model: predict,
   driver: drive,
@@ -2784,6 +3271,9 @@ oracleProperty({
       "a workspace turn removed",
       "the head removed",
       "a queue cleared",
+      "a prefix removal hands back callbacks",
+      "an empty prefix with keyed sends queued",
+      "an empty handle with a turn queued under it",
     ],
     [
       constructedOf(
@@ -2828,6 +3318,37 @@ oracleProperty({
         { op: "clear" },
         addOf("plain", { ids: 2 })
       ),
+      constructedOf(
+        "keyed callbacks taken by prefix",
+        ["a prefix removal hands back callbacks"],
+        addOf("cancel callback", { key: 1 }),
+        addOf("pre-stream failure callback", { key: 1, slot: 1 }),
+        { op: "remove prefix", prefix: 0 },
+        RESTORE
+      ),
+      constructedOf(
+        "an empty prefix keeps keyed sends",
+        ["an empty prefix with keyed sends queued"],
+        addOf("hidden", { key: 1 }),
+        addOf("plain", { key: 2 }),
+        { op: "remove prefix", prefix: 3 },
+        DEQUEUE
+      ),
+      constructedOf(
+        "an empty handle keeps its turn",
+        ["an empty handle with a turn queued under it"],
+        addOf("workspace turn", { slot: 2 }),
+        { op: "remove turn", ref: 3 },
+        DEQUEUE
+      ),
+      constructedOf(
+        "a pre-stream failure callback removed at the head",
+        ["the head removed"],
+        addOf("pre-stream failure callback"),
+        addOf("plain"),
+        { op: "remove head" },
+        DEQUEUE
+      ),
     ]
   ),
   resolve,
@@ -2836,6 +3357,9 @@ oracleProperty({
     "a workspace turn removed",
     "the head removed",
     "a queue cleared",
+    "a prefix removal hands back callbacks",
+    "an empty prefix with keyed sends queued",
+    "an empty handle with a turn queued under it",
   ]),
   model: predict,
   driver: drive,
@@ -2881,8 +3405,18 @@ oracleProperty({
       "The grammar generates no task-attempt tokens, so refusedManualSend's asserts are out of reach.",
   },
   histories: histories(
-    ["a dequeue of the empty queue"],
+    ["a dequeue of the empty queue", "a send with no internal options"],
     [
+      constructedOf(
+        "sends with no internal options, alone and in a batch",
+        ["a send with no internal options"],
+        addOf("bare"),
+        DEQUEUE,
+        addOf("bare"),
+        addOf("bare"),
+        addOf("plain"),
+        DEQUEUE
+      ),
       constructedOf(
         "every read of the empty queue",
         ["a dequeue of the empty queue"],
@@ -2898,7 +3432,7 @@ oracleProperty({
     ]
   ),
   resolve,
-  reached: reachedOf(["a dequeue of the empty queue"]),
+  reached: reachedOf(["a dequeue of the empty queue", "a send with no internal options"]),
   model: predict,
   driver: drive,
   check: checkNoThrow,
@@ -2911,6 +3445,157 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "step 0 dequeue"
             ? { ...observation, value: { threw: "Error: planted" } }
+            : observation
+        ),
+    },
+  ],
+});
+
+const PARTIAL_STATES = [
+  "a correlation with only its type tag",
+  ...CORRELATION_IDS.flatMap((field) => [
+    `a correlation without ${field}`,
+    `a correlation with a non-string ${field}`,
+  ]),
+];
+
+oracleProperty({
+  id: "message-queue-an-entry-keeps-its-identity",
+  owns: [
+    "src/node/services/messageQueue.ts#MessageQueue.add",
+    "src/node/services/messageQueue.ts#MessageQueue.addOnce",
+    "src/node/services/messageQueue.ts#MessageQueue.dequeueNext",
+  ],
+  law: {
+    statement:
+      "For every dispatch of a queued entry, dequeueNext's entryId is the id the entry had while it was queued (the id the head showed just before the dispatch, and the id getEntryIdByDedupeKey named for a keyed send's entry), and no two dispatches carry the same id.",
+    authority: `${DELEGATED}: dequeueNext's entryId is the id the entry had while queued, distinct per entry. dequeueNext: "Identity of the dispatched entry (matches the queue-cut receipt keyed at cut time)"; getEntryIdByDedupeKey: "Identity of the queued entry holding this addOnce key, for the enqueuer's own bookkeeping".`,
+    limits:
+      "getNextQueueCutCandidate and getEntryIdByDedupeKey are read, not owned. The id's format is not judged.",
+  },
+  histories: histories(
+    ["a keyed send's entry read while queued", "two entries dispatched"],
+    [
+      constructedOf(
+        "a keyed send dispatched after a batch",
+        ["a keyed send's entry read while queued", "two entries dispatched"],
+        addOf("plain"),
+        addOf("plain"),
+        addOf("hidden", { key: 1 }),
+        addOf("hidden", { key: 1 }),
+        DEQUEUE,
+        DEQUEUE
+      ),
+    ]
+  ),
+  resolve,
+  reached: reachedOf(["a keyed send's entry read while queued", "two entries dispatched"]),
+  model: predict,
+  driver: drive,
+  check: checkIdentity,
+  calibrations: [
+    {
+      name: "two dispatches carry the same entry id",
+      law: L10,
+      history: { constructed: "a keyed send dispatched after a batch" },
+      corrupt: (trace) => {
+        const first = (
+          trace.find((observation) => observation.checkpoint === "step 4 dequeue")?.value as {
+            returned: Meta;
+          }
+        ).returned.identity;
+        return corruptAt(trace, "step 5 dequeue", (returned) => ({
+          ...returned,
+          identity: first,
+        }));
+      },
+    },
+    {
+      name: "the dequeued id differs from the id read by key",
+      law: L10,
+      history: { constructed: "a keyed send dispatched after a batch" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "step 2 add entry"
+            ? { ...observation, value: { returned: "another-entry" } }
+            : observation
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "message-queue-a-partial-correlation-is-no-turn",
+  owns: [
+    "src/node/services/messageQueue.ts#MessageQueue.add",
+    "src/node/services/messageQueue.ts#MessageQueue.addOnce",
+    "src/node/services/messageQueue.ts#MessageQueue.dequeueNext",
+    "src/node/services/messageQueue.ts#MessageQueue.removeWorkspaceTurn",
+  ],
+  law: {
+    statement:
+      "For every send whose metadata has type workspace-turn-task but lacks a string taskHandleId, ownerWorkspaceId or turnId, the send carries no workspace-turn correlation: it batches as a plain send of its author, and removeWorkspaceTurn never takes it.",
+    authority: `${DELEGATED}: workspace-turn-task metadata without string taskHandleId, ownerWorkspaceId and turnId is no correlation, and the defensive check stays because metadata can come back from persisted state. isWorkspaceTurnMetadata; AGENTS.md: "invalid persisted state ... is sanitized or filtered at load/request time".`,
+    limits: "Only the three ids are judged; other fields of the metadata are passed through.",
+  },
+  histories: histories(
+    [
+      ...PARTIAL_STATES,
+      "a partial correlation in a batch",
+      "a remove turn whose handle a partial correlation names",
+    ],
+    Array.from({ length: 7 }, (_, slot) => {
+      const meta = partialTurnMeta(slot);
+      const enters = [
+        ...PARTIAL_STATES.filter((state) =>
+          statesOf(predict(resolve({ ops: [addOf("a partial correlation", { slot })] }))).has(
+            state
+          )
+        ),
+        "a partial correlation in a batch",
+        ...(meta.taskHandleId === "h0"
+          ? ["a remove turn whose handle a partial correlation names"]
+          : []),
+      ];
+      return constructedOf(
+        `a partial correlation (variant ${slot}) between hidden sends, then remove turn`,
+        enters,
+        addOf("hidden"),
+        addOf("a partial correlation", { slot }),
+        addOf("hidden"),
+        { op: "remove turn", ref: 0 },
+        DEQUEUE
+      );
+    })
+  ),
+  resolve,
+  reached: reachedOf([
+    ...PARTIAL_STATES,
+    "a partial correlation in a batch",
+    "a remove turn whose handle a partial correlation names",
+  ]),
+  model: predict,
+  driver: drive,
+  check: checkPartialCorrelation,
+  calibrations: [
+    {
+      name: "a partial correlation dispatches alone",
+      law: L11,
+      history: { constructed: "a partial correlation (variant 1) between hidden sends, then remove turn" },
+      corrupt: (trace) =>
+        corruptDispatch(trace, "step 4 dequeue", (dispatch) => ({
+          ...dispatch,
+          message: dispatch.message.replace("\n<t2>", ""),
+        })),
+    },
+    {
+      name: "removeWorkspaceTurn takes the partial correlation",
+      law: L11,
+      history: { constructed: "a partial correlation (variant 1) between hidden sends, then remove turn" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "step 3 remove turn"
+            ? { ...observation, value: { returned: {} } }
             : observation
         ),
     },
