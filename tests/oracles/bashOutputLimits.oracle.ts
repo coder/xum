@@ -107,6 +107,16 @@ import {
   WHILE_RUNNING,
   WITHIN,
   WITHIN_HISTORIES,
+  checkStopped,
+  driveStopped,
+  resolveStopped,
+  STOPPED,
+  STOPPED_STATES,
+  stoppedArb,
+  stoppedBuilt,
+  stoppedModel,
+  stoppedReached,
+  withReports,
   withResult,
   type WriterRecord,
 } from "./bashOutputLimitsModel";
@@ -358,8 +368,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every background output and read timing (after exit, or while the process runs and then after exit), each unfiltered page holds at most 16384 bytes; each capped page\'s note names the call that reads the next part and says whether that part starts a new line or continues this one; joining the pages that way gives the output decoded as UTF-8 with its last "\\n" dropped, blank lines kept; and the task report of each page after exit reads back as its process id, status, exit code and output with trailing whitespace trimmed, inside a fence that no backtick run of the output closes.',
-    authority: `backgroundProcessManager.ts takeBackgroundOutputPage ("Nothing is dropped: the raw rest stays unread for the next read") and formatCappedReadNote ("so line-oriented output (JSONL) can be rebuilt exactly"); bashTaskReport.ts ("so literal \`\`\` lines can't terminate the block early"). ${DECISION}: reads after exit keep blank lines, as reads while running do (DQ6 A); the report's trim of trailing whitespace stays (DQ7 B); the background pages at 16384 bytes (DQ8 A).`,
+      'For every background output and read timing (after exit, or while the process runs and then after exit), each unfiltered page holds at most 16384 bytes; each capped page\'s note names the call that reads the next part and says whether that part starts a new line or continues this one; joining the pages that way gives the output decoded as UTF-8 with its last "\\n" dropped, blank lines kept; and the task report of each page after exit reads back as its process id, status, exit code and output with trailing whitespace trimmed, inside a fence that no backtick run of the output closes, the report having a fence exactly when that trimmed output is not blank.',
+    authority: `backgroundProcessManager.ts takeBackgroundOutputPage ("Nothing is dropped: the raw rest stays unread for the next read") and formatCappedReadNote ("so line-oriented output (JSONL) can be rebuilt exactly"); bashTaskReport.ts ("so literal \`\`\` lines can't terminate the block early"). ${DECISION}: reads after exit keep blank lines, as reads while running do (DQ6 A); the report's trim of trailing whitespace stays (DQ7 B); the background pages at 16384 bytes (DQ8 A). ${leadDecision("2026-12-07")}: a report has a fence exactly when the trimmed output is not blank (bashTaskReport.ts \`args.output.trim().length > 0\`).`,
     limits:
       'Filtered reads and monitors are not checked. A page that is not capped and returns "" may hold no line or one empty line, so both joins are accepted. Pages are decoded text: the safe text of the foreground is not promised here.',
   },
@@ -517,17 +527,23 @@ oracleProperty({
       name: "a report whose ``` line closes the fence",
       law: PAGES,
       history: { constructed: "a fence and backtick runs after exit" },
-      corrupt: (trace) =>
-        trace.map((observation) =>
-          observation.checkpoint === "reports"
-            ? {
-                ...observation,
-                value: (observation.value as string[]).map((report) =>
-                  report.replace(/^`{4,}text$/m, "```text").replace(/^`{4,}$/m, "```")
-                ),
-              }
-            : observation
-        ),
+      corrupt: withReports((report) =>
+        report.replace(/^`{4,}text$/m, "```text").replace(/^`{4,}$/m, "```")
+      ),
+    },
+    {
+      name: "a report whose fence is not closed",
+      law: PAGES,
+      history: { constructed: "a fence and backtick runs after exit" },
+      corrupt: withReports((report) => report.replace(/\n`{3,}$/, "")),
+    },
+    {
+      name: "an empty fence on a blank output",
+      law: PAGES,
+      history: { constructed: "600 lines of 80 bytes while running, read with bash_output" },
+      corrupt: withReports((report) =>
+        report.includes("```") ? report : `${report}\n\n\`\`\`text\n\n\`\`\``
+      ),
     },
   ],
 });
@@ -663,6 +679,75 @@ oracleProperty({
             },
           };
         }),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "bash-output-background-stopped",
+  owns: ["src/node/services/tools/bashTaskReport.ts#formatBashOutputReport"],
+  law: {
+    statement:
+      "For every background process stopped before exit, its report names the status, and shows an exit code only when the process has one, and then the one its read returned.",
+    authority: `bashTaskReport.ts formatBashOutputReport and the status and exitCode fields of the read it reports (backgroundProcessManager.ts getOutput). ${leadDecision("2026-12-07")}: a stopped process's report (the stopped-before-exit law).`,
+    limits:
+      "The output and pages of a stopped process are not judged (its shell may add a job-control line). A process has no exit code only when the kill command fails, which the histories do with a runtime whose kill command throws, as a lost remote transport does.",
+  },
+  timeout: 300_000,
+  histories: {
+    arbitrary: stoppedArb,
+    runs: 2,
+    fixedSeeds: [1],
+    bases: 1,
+    states: STOPPED_STATES,
+    measured: ["read with bash_output"],
+    constructed: [
+      {
+        name: "two lines and a blank line, killed",
+        enters: ["stopped by a kill"],
+        build: stoppedBuilt(
+          [bgSegment([PIECE.word], 0, END.lf, 2), bgSegment([], 0, END.lf, 1)],
+          0,
+          0,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "a TERM trap that exits 3, read with bash_output",
+        enters: ["stopped by its own TERM trap", "read with bash_output"],
+        build: stoppedBuilt([bgSegment([PIECE.word], 0, END.lf, 1)], 1, 0, BASH_OUTPUT),
+      },
+      {
+        name: "no output, killed",
+        enters: ["stopped by a kill", "no output"],
+        build: stoppedBuilt([], 0, 0, TASK_AWAIT),
+      },
+      {
+        name: "a kill that fails",
+        enters: ["a kill that fails"],
+        build: stoppedBuilt([bgSegment([PIECE.word], 0, END.lf, 1)], 0, 1, TASK_AWAIT),
+      },
+    ],
+  },
+  resolve: resolveStopped,
+  reached: (plan) => stoppedReached(plan),
+  model: stoppedModel,
+  driver: driveStopped,
+  check: checkStopped,
+  calibrations: [
+    {
+      name: "a report that shows exit code 0 for a killed process",
+      law: STOPPED,
+      history: { constructed: "two lines and a blank line, killed" },
+      corrupt: withReports((report) => report.replace(/^exitCode: .*$/m, "exitCode: 0")),
+    },
+    {
+      name: "a report that shows an exit code the process does not have",
+      law: STOPPED,
+      history: { constructed: "a kill that fails" },
+      corrupt: withReports((report) =>
+        report.replace(/^(status: .*)$/m, "$1\nexitCode: undefined")
+      ),
     },
   ],
 });

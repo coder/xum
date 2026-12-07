@@ -1,25 +1,11 @@
-function getMarkdownCodeFenceDelimiter(args: { output: string }): string {
+function getMarkdownCodeFenceDelimiter(output: string): string {
   // Pick a fence longer than any run of backticks in the output so literal ``` lines
   // can't terminate the block early (and lose the remaining output when re-parsing).
-  let longestBacktickRun = 0;
-  let currentRun = 0;
-  for (const char of args.output) {
-    if (char === "`") {
-      currentRun += 1;
-      continue;
-    }
-
-    if (currentRun > longestBacktickRun) {
-      longestBacktickRun = currentRun;
-    }
-    currentRun = 0;
-  }
-  if (currentRun > longestBacktickRun) {
-    longestBacktickRun = currentRun;
-  }
-
-  const fenceLength = Math.max(3, longestBacktickRun + 1);
-  return "`".repeat(fenceLength);
+  const longestBacktickRun = (output.match(/`+/g) ?? []).reduce(
+    (longest, run) => Math.max(longest, run.length),
+    0
+  );
+  return "`".repeat(Math.max(3, longestBacktickRun + 1));
 }
 export function formatBashOutputReport(args: {
   processId: string;
@@ -39,7 +25,7 @@ export function formatBashOutputReport(args: {
 
   if (args.output.trim().length > 0) {
     const trimmedOutput = args.output.trimEnd();
-    const fence = getMarkdownCodeFenceDelimiter({ output: trimmedOutput });
+    const fence = getMarkdownCodeFenceDelimiter(trimmedOutput);
 
     lines.push("");
     lines.push(`${fence}text`);

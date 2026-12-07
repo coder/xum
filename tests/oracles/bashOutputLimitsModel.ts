@@ -1208,6 +1208,19 @@ export const withResult =
         : observation
     );
 
+/** A calibration's corruption of each task report the driver recorded. */
+export const withReports =
+  (change: (report: string) => string) =>
+  (trace: readonly { checkpoint: string; value: unknown }[]) =>
+    trace.map((observation) =>
+      observation.checkpoint === "reports" && "returned" in (observation.value as object)
+        ? {
+            ...observation,
+            value: { returned: (observation.value as { returned: string[] }).returned.map(change) },
+          }
+        : observation
+    );
+
 // ---------------------------------------------------------------------------------------------
 // Background histories: one stdout payload, read after exit or while the process still runs.
 // ---------------------------------------------------------------------------------------------
@@ -1341,6 +1354,26 @@ export async function readPages(
   }
 }
 
+/** task_await reports each read of a finished process with formatBashOutputReport. */
+function reportsOf(processId: string, pages: Page[]): Outcome<string[]> {
+  try {
+    return {
+      returned: pages
+        .filter((page) => page.phase === "exited")
+        .map((page) =>
+          formatBashOutputReport({
+            processId,
+            status: page.status,
+            exitCode: page.exitCode ?? undefined,
+            output: page.output,
+          }).replaceAll(processId, "<id>")
+        ),
+    };
+  } catch (error) {
+    return { threw: describeError(error) };
+  }
+}
+
 export async function driveBackground(
   plan: BackgroundPlan,
   observe: (checkpoint: string, value: unknown) => void
@@ -1386,26 +1419,164 @@ export async function driveBackground(
     await waitForFile(path.join(proc.outputDir, "exit_code"), true);
     pages.push(...(await readPages(manager, processId, workspaceId, plan.reader, "exited")));
     observe("pages", { returned: pages });
-    // task_await reports each read of a finished process with formatBashOutputReport.
-    observe(
-      "reports",
-      pages
-        .filter((page) => page.phase === "exited")
-        .map((page) =>
-          formatBashOutputReport({
-            processId,
-            status: page.status,
-            exitCode: page.exitCode ?? undefined,
-            output: page.output,
-          }).replaceAll(processId, "<id>")
-        )
-    );
+    observe("reports", reportsOf(processId, pages));
   } catch (error) {
     observe("pages", { threw: describeError(error) });
   } finally {
     await manager.cleanup(workspaceId);
     await fsPromises.rm(root, { recursive: true, force: true });
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stopped before exit: task_stop kills a background process that waits on a gate file.
+// ---------------------------------------------------------------------------------------------
+
+export const STOPPED = "a stopped process's report gives its status and exit code";
+
+export interface StoppedHistory {
+  segments: BackgroundSegment[];
+  /** 1: the script traps SIGTERM and exits 3. */
+  trap: number;
+  /** 1: the kill command fails, as a lost transport fails it on a remote runtime. */
+  killFails: number;
+  tool: number;
+}
+export interface StoppedPlan {
+  bytes: Bytes;
+  trap: boolean;
+  killFails: boolean;
+  reader: (typeof READERS)[number];
+}
+export const stoppedArb: fc.Arbitrary<StoppedHistory> = fc.record({
+  segments: fc.array(backgroundSegmentArb, { maxLength: 2 }),
+  trap: fc.nat({ max: 1 }),
+  killFails: fc.nat({ max: 1 }),
+  tool: fc.nat({ max: READERS.length - 1 }),
+});
+export const stoppedBuilt =
+  (segments: BackgroundSegment[], trap: number, killFails: number, tool: number) =>
+  (): StoppedHistory => ({ segments, trap, killFails, tool });
+
+export function resolveStopped(history: StoppedHistory): StoppedPlan {
+  const { bytes, reader } = resolveBackground({ ...history, timing: 0 });
+  return { bytes, trap: history.trap === 1, killFails: history.killFails === 1, reader };
+}
+
+export const STOPPED_STATES = [
+  "stopped by a kill",
+  "stopped by its own TERM trap",
+  "a kill that fails",
+  "no output",
+];
+export function stoppedReached(plan: StoppedPlan): string[] {
+  const states = [
+    plan.killFails
+      ? "a kill that fails"
+      : plan.trap
+        ? "stopped by its own TERM trap"
+        : "stopped by a kill",
+  ];
+  if (plan.bytes.length === 0) states.push("no output");
+  if (plan.reader === "bash_output") states.push("read with bash_output");
+  return states;
+}
+
+/** The law compares each report with the read it reports, so the model has no value of its own. */
+export const stoppedModel = (_plan: StoppedPlan): null => null;
+
+/** The local runtime, except that the kill command fails, as a lost remote transport fails it. */
+class KillFailsRuntime extends LocalRuntime {
+  override exec(command: string, options: ExecOptions): Promise<ExecStream> {
+    if (command.startsWith("kill -15 ")) return Promise.reject(new Error("the transport is gone"));
+    return super.exec(command, options);
+  }
+}
+
+export async function driveStopped(
+  plan: StoppedPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), "oracle-bash-stop-"));
+  const workspaceId = `oracle-stop-${path.basename(root)}`;
+  const manager = new BackgroundProcessManager(path.join(root, "bg"));
+  const gate = path.join(root, "gate");
+  let exitCodeFile: string | undefined;
+  try {
+    const payload = path.join(root, "payload");
+    const written = path.join(root, "written");
+    await fsPromises.writeFile(payload, Uint8Array.from(plan.bytes));
+    const trap = plan.trap ? "trap 'exit 3' TERM; " : "";
+    const script = `${trap}dd if='${payload}' status=none; : > '${written}'; while [ ! -e '${gate}' ]; do sleep 0.01; done`;
+    const tool = createBashTool({
+      cwd: root,
+      runtime: plan.killFails ? new KillFailsRuntime(root) : new LocalRuntime(root),
+      runtimeTempDir: root,
+      sessionLocks: nodeSessionLocks,
+      workspaceId,
+      workspaceSessionDir: root,
+      backgroundProcessManager: manager,
+      trusted: true,
+    });
+    const started = (await tool.execute?.(
+      { script, run_in_background: true, display_name: "payload", timeout_secs: 60 },
+      { toolCallId: "oracle-stop-call", messages: [], context: undefined }
+    )) as ResultView | undefined;
+    observe("start", started);
+    const processId = started?.backgroundProcessId;
+    if (typeof processId !== "string")
+      throw new Error(`no background process: ${JSON.stringify(started)}`);
+    const proc = await manager.getProcess(processId);
+    if (proc === null) throw new Error(`process ${processId} is not registered`);
+    exitCodeFile = path.join(proc.outputDir, "exit_code");
+    await waitForFile(written, false);
+    const stopped = await manager.terminate(processId, { monitorDisposition: "discard" });
+    if (!stopped.success) throw new Error(`terminate failed: ${stopped.error}`);
+    const pages = await readPages(manager, processId, workspaceId, plan.reader, "exited");
+    observe("pages", { returned: pages });
+    observe("reports", reportsOf(processId, pages));
+  } catch (error) {
+    observe("pages", { threw: describeError(error) });
+  } finally {
+    // A process whose kill failed still runs: the gate ends it before its directory goes.
+    await fsPromises.writeFile(gate, "");
+    if (exitCodeFile !== undefined) await waitForFile(exitCodeFile, true).catch(() => undefined);
+    await manager.cleanup(workspaceId);
+    await fsPromises.rm(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * "a stopped process's report gives its status and exit code": each report after the stop names
+ * the status its read returned and shows the read's exit code, or none when the process has none.
+ * The start result must be one the bash tool's schema accepts ("no throw, a valid result").
+ */
+export function checkStopped(_plan: StoppedPlan, observations: Observations): Verdict {
+  const started = BashToolResultSchema.safeParse(observedAt(observations, "start"));
+  if (!started.success) return violation("start", "the schema refuses the start result", NO_THROW);
+  const outcome = observedAt(observations, "pages") as Outcome<Page[]> | undefined;
+  if (outcome === undefined) return violation("pages", "the driver recorded no pages", STOPPED);
+  if ("threw" in outcome) return violation("pages", `the stop failed: ${outcome.threw}`, STOPPED);
+  const reports = observedAt(observations, "reports") as Outcome<string[]>;
+  if ("threw" in reports)
+    return violation("reports", `the report failed: ${reports.threw}`, STOPPED);
+  for (const [index, report] of reports.returned.entries()) {
+    const page = outcome.returned[index];
+    const read = readReport(report);
+    const verdict =
+      differs("reports", STOPPED, read.status, page.status, "the report gives another status") ??
+      differs(
+        "reports",
+        STOPPED,
+        read.exitCode,
+        shownExitCode(page),
+        page.exitCode === null
+          ? "the report shows an exit code the process does not have"
+          : "the report gives another exit code"
+      );
+    if (verdict !== undefined) return verdict;
+  }
+  return pass;
 }
 
 /** The call a capped page's note must name for its reader, with the process id as `<id>`. */
@@ -1446,41 +1617,46 @@ export function joinPages(pages: readonly Page[]): Set<string> {
 }
 
 /**
- * A task report read back: its header fields, and the text inside its fence, which ends at the
- * first line CommonMark reads as a closing fence (up to three spaces, then at least as many
- * backticks as the opening fence, then only spaces or tabs).
+ * A task report read back: its header fields (the exit code as the text its line shows), and the
+ * text inside its fence, if it has one, which ends at the first line CommonMark reads as a closing
+ * fence (up to three spaces, then at least as many backticks as the opening fence, then only
+ * spaces or tabs).
  */
 export function readReport(report: string): {
   processId: string | undefined;
   status: string | undefined;
-  exitCode: number | undefined;
-  fenced: string;
+  exitCode: string | undefined;
+  fenced: string | undefined;
+  closed: boolean;
   afterFence: string;
 } {
   const lines = report.split("\n");
   const processId = /^### Bash task: (.*)$/.exec(lines[0] ?? "")?.[1];
   const status = /^status: (.*)$/.exec(lines[2] ?? "")?.[1];
-  const exitMatch = /^exitCode: (-?\d+)$/.exec(lines[3] ?? "");
-  const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+  const exitCode = /^exitCode: (.*)$/.exec(lines[3] ?? "")?.[1];
   const open = lines.findIndex((line) => /^`{3,}text$/.test(line));
-  if (open < 0) return { processId, status, exitCode, fenced: "", afterFence: "" };
-  const fence = (/^(`+)/.exec(lines[open]) ?? ["", ""])[1].length;
-  let close = lines.length;
-  for (let index = open + 1; index < lines.length; index++) {
-    const closing = /^ {0,3}(`+)[ \t]*$/.exec(lines[index]);
-    if (closing !== null && closing[1].length >= fence) {
-      close = index;
-      break;
-    }
+  if (open < 0) {
+    return { processId, status, exitCode, fenced: undefined, closed: false, afterFence: "" };
   }
+  const fence = (/^(`+)/.exec(lines[open]) ?? ["", ""])[1].length;
+  const close = lines.findIndex((line, index) => {
+    const closing = index > open ? /^ {0,3}(`+)[ \t]*$/.exec(line) : null;
+    return closing !== null && closing[1].length >= fence;
+  });
+  const end = close < 0 ? lines.length : close;
   return {
     processId,
     status,
     exitCode,
-    fenced: lines.slice(open + 1, close).join("\n"),
-    afterFence: lines.slice(close + 1).join("\n"),
+    fenced: lines.slice(open + 1, end).join("\n"),
+    closed: close >= 0,
+    afterFence: lines.slice(end + 1).join("\n"),
   };
 }
+
+/** The exit code a report must show: the read's, or none when the process has none. */
+const shownExitCode = (page: Page): string | undefined =>
+  page.exitCode === null ? undefined : String(page.exitCode);
 
 export const utf8Length = (text: string): number => new TextEncoder().encode(text).length;
 
@@ -1845,10 +2021,12 @@ export function checkPages(
     });
   }
   const exited = pages.filter((page) => page.phase === "exited");
-  const reports = observedAt(observations, "reports") as string[];
-  for (const [index, report] of reports.entries()) {
+  const reports = observedAt(observations, "reports") as Outcome<string[]>;
+  if ("threw" in reports) return violation("reports", `the report failed: ${reports.threw}`, PAGES);
+  for (const [index, report] of reports.returned.entries()) {
     const page = exited[index];
     const read = readReport(report);
+    const blank = page.output.trim() === "";
     const verdict =
       differs("reports", PAGES, read.processId, "<id>", "the report names another process") ??
       differs("reports", PAGES, read.status, page.status, "the report gives another status") ??
@@ -1856,13 +2034,21 @@ export function checkPages(
         "reports",
         PAGES,
         read.exitCode,
-        page.exitCode ?? undefined,
+        shownExitCode(page),
         "the report gives another exit code"
       ) ??
       differs(
         "reports",
         PAGES,
-        read.fenced,
+        read.fenced === undefined,
+        blank,
+        blank ? "the report has a fence for a blank output" : "the report has no fence"
+      ) ??
+      differs("reports", PAGES, read.closed || blank, true, "the report's fence is not closed") ??
+      differs(
+        "reports",
+        PAGES,
+        read.fenced ?? "",
         page.output.trimEnd(),
         "the report's fence holds other text"
       ) ??
