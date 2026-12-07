@@ -280,7 +280,6 @@ oracleProperty({
   owns: [
     "src/node/services/tools/bash.ts#consumeOutputStream",
     "src/node/services/tools/bash.ts#formatResult",
-    "src/node/services/tools/bash.ts#AT_FILE_LIMIT",
     "src/node/services/tools/bash.ts#overflowToTempFile",
   ],
   law: {
