@@ -375,6 +375,14 @@ export class WorkflowService {
   }
 
   async interruptRun(input: { workspaceId: string; runId: string }): Promise<WorkflowRunRecord> {
+    const run = await this.requireRunForWorkspace(input);
+    if (run.status === "failed") {
+      // A failed run keeps its running children for a resume (workflowRunKeepsChildTasks) and has
+      // no runner to abort, so the Stop is the end of those children. Its status stays failed:
+      // workflow_resume can still continue it from its finished steps.
+      await (this.taskAdapterFactory?.(input.runId) ?? this.requireTaskAdapter()).interruptRun?.();
+      return run;
+    }
     return await this.interruptRunTree(input, new Set(), false);
   }
 
