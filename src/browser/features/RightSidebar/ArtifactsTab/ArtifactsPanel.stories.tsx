@@ -182,6 +182,7 @@ function ok(
     modifiedMs: 1,
     encoding,
     content,
+    lossless: true,
   };
 }
 

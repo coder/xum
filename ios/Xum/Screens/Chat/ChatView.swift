@@ -76,6 +76,9 @@ struct ChatView: View {
     /// The window's bottom inset without the keyboard: the home indicator's room.
     @State private var homeIndicatorInset: CGFloat = 0
     @State private var windowHeight: CGFloat = 1000
+    /// The composer's top below the bars: the slash and skill menus' room.
+    @State private var composerTop: CGFloat = 260
+    private static let chatSpace = "chat"
     /// A send typed while the server is away: it goes once the chat is back.
     /// "X is not available on <server>. Using <default>." once per missing pick.
     @State private var modelNotice: String?
@@ -392,6 +395,8 @@ struct ChatView: View {
             ObservationScope { messages(store) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { ObservationScope { bottomArea(store) } }
+        // Its top is the bars' bottom edge, the ceiling for the slash and skill menus.
+        .coordinateSpace(.named(Self.chatSpace))
         .task { await store.loadSlashSources() }
         .alert("Clear Chat History?", isPresented: Binding(get: { confirmingClear != nil }, set: { if !$0 { confirmingClear = nil } })) {
             Button("Clear", role: .destructive) {
@@ -825,19 +830,6 @@ struct ChatView: View {
                 let text = store.draft.text
                 let inlineToken = slash.isEmpty && pickedInline != text ? cursorOffset(in: text).flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
                 let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
-                if !slash.isEmpty {
-                    SlashMenu(suggestions: slash) { s in
-                        pickedSlash = s.replacement
-                        store.draft.setText(s.replacement)
-                    }
-                } else if let inlineToken, !inlineRows.isEmpty {
-                    SlashMenu(suggestions: inlineRows) { s in
-                        let picked = InlineSkills.apply(s, token: inlineToken, to: text)
-                        pickedInline = picked.text
-                        store.draft.setText(picked.text)
-                        composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
-                    }
-                }
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     selection: $composerSelection,
@@ -864,6 +856,25 @@ struct ChatView: View {
                     covered: sizeClass != .regular && (showInfo || selectedTool != nil || openActivity != nil),
                     onContext: { openInfo() }
                 )
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
+                // The menu covers the docks and scrolls in the room left above the composer: a
+                // menu in the stack pushed the composer behind the keyboard on the open Duo.
+                .menuAbove {
+                    let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
+                    if !slash.isEmpty {
+                        SlashMenu(suggestions: slash, maxHeight: room) { s in
+                            pickedSlash = s.replacement
+                            store.draft.setText(s.replacement)
+                        }
+                    } else if let inlineToken, !inlineRows.isEmpty {
+                        SlashMenu(suggestions: inlineRows, maxHeight: room) { s in
+                            let picked = InlineSkills.apply(s, token: inlineToken, to: text)
+                            pickedInline = picked.text
+                            store.draft.setText(picked.text)
+                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                        }
+                    }
+                }
             }
         }
         .animation(.easeInOut(duration: 0.2), value: docks.shown)

@@ -137,7 +137,16 @@ function textFile(
   content: string,
   modifiedMs = 1
 ): ArtifactReadResult {
-  return { status: "ok", path, kind, size: content.length, modifiedMs, encoding: "utf8", content };
+  return {
+    status: "ok",
+    path,
+    kind,
+    size: content.length,
+    modifiedMs,
+    encoding: "utf8",
+    content,
+    lossless: true,
+  };
 }
 
 let fake: ReturnType<typeof createFakeArtifactsApi> | null = null;

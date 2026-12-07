@@ -36,6 +36,7 @@ const HTML: ArtifactReadResult = {
   modifiedMs: 1,
   encoding: "utf8",
   content: "<button>Ship</button>",
+  lossless: true,
 };
 
 /** A pinned checkout file (read-only: no send, setState or openWorkspace). */
