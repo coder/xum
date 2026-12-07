@@ -62,3 +62,5 @@ With **Agent Memory** on (Token Budget is not required), `session_history` also 
 Each workspace's privacy floor still applies: nothing before its latest manual reset (`/clear --soft`) is searchable. Secret-like values are redacted before they reach the index, and results carry no instructions.
 
 Xum keeps a derived full-text index of the transcripts at `~/.xum/index/history.sqlite`. Searches bring it up to date first, so results include the latest turns. When a search could not index every workspace in time, it leaves those workspaces out of its results and says how many are still pending. Deleting the file is safe: Xum rebuilds it from the transcripts.
+
+The index holds at most 2 GiB. Past that, Xum drops the oldest indexed history first, and searches can no longer find anything before that point. Project results then report how far back history is indexed (`indexed_since`).

@@ -11321,6 +11321,8 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "Xum keeps a derived full-text index of the transcripts at `~/.xum/index/history.sqlite`. Searches bring it up to date first, so results include the latest turns. When a search could not index every workspace in time, it leaves those workspaces out of its results and says how many are still pending. Deleting the file is safe: Xum rebuilds it from the transcripts.",
       "",
+      "The index holds at most 2 GiB. Past that, Xum drops the oldest indexed history first, and searches can no longer find anything before that point. Project results then report how far back history is indexed (`indexed_since`).",
+      "",
     ].join("\n"),
     "references/docs/workspaces/fork.mdx": [
       "---",
