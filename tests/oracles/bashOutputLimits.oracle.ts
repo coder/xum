@@ -691,7 +691,7 @@ oracleProperty({
       "For every background process stopped before exit, its report names the status, and shows an exit code only when the process has one, and then the one its read returned.",
     authority: `bashTaskReport.ts formatBashOutputReport and the status and exitCode fields of the read it reports (backgroundProcessManager.ts getOutput). ${leadDecision("2026-12-07")}: a stopped process's report (the stopped-before-exit law).`,
     limits:
-      "The output and pages of a stopped process are not judged (its shell may add a job-control line). A process has no exit code only when the kill command fails, which the histories do with a runtime whose kill command throws, as a lost remote transport does.",
+      "The output and pages of a stopped process are not judged (its shell may add a job-control line), and its output stays within one page. A process has no exit code only when the kill command fails, which the histories do with a runtime whose kill command throws, as a lost remote transport does.",
   },
   timeout: 300_000,
   histories: {

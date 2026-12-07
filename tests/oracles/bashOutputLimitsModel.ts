@@ -1448,8 +1448,19 @@ export interface StoppedPlan {
   killFails: boolean;
   reader: (typeof READERS)[number];
 }
+/**
+ * Short lines only: a stopped process's output stays within one page, so the number of reads
+ * does not depend on whether the killed shell's job-control line came before the read.
+ */
+const stoppedSegmentArb: fc.Arbitrary<BackgroundSegment> = fc.record({
+  pieces: fc.array(pieceArb, { maxLength: 6 }),
+  size: fc.integer({ min: 0, max: 80 }),
+  end: fc.nat({ max: END_BYTES.length - 1 }),
+  repeat: fc.integer({ min: 1, max: 4 }),
+  pad: fc.nat({ max: 1 }),
+});
 export const stoppedArb: fc.Arbitrary<StoppedHistory> = fc.record({
-  segments: fc.array(backgroundSegmentArb, { maxLength: 2 }),
+  segments: fc.array(stoppedSegmentArb, { maxLength: 2 }),
   trap: fc.nat({ max: 1 }),
   killFails: fc.nat({ max: 1 }),
   tool: fc.nat({ max: READERS.length - 1 }),
