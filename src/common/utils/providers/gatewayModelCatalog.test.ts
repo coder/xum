@@ -2,8 +2,10 @@ import type { ProviderModelEntry } from "@/common/orpc/types";
 import { describe, expect, test } from "bun:test";
 
 import {
+  createGatewayRouting,
   isGatewayModelAccessibleFromAuthoritativeCatalog,
   isProviderModelAccessibleFromAuthoritativeCatalog,
+  readCoderCatalogState,
 } from "./gatewayModelCatalog";
 
 describe("gatewayModelCatalog", () => {
@@ -232,6 +234,54 @@ describe("gatewayModelCatalog", () => {
         ["anthropic/claude-sonnet-4-5"]
       )
     ).toBe(false);
+  });
+
+  test("fails open for a Coder instance with no listed model while the catalog is partial", () => {
+    // #5659: a refresh loaded anthropic's catalog while openai's kept failing.
+    const partial = (modelId: string, removedModels?: string[]) =>
+      isProviderModelAccessibleFromAuthoritativeCatalog(
+        "coder",
+        modelId,
+        undefined,
+        ["anthropic/claude-sonnet-4-5"],
+        removedModels,
+        true
+      );
+    expect(partial("anthropic/claude-sonnet-4-5")).toBe(true);
+    // A loaded instance stays gated by its own list.
+    expect(partial("anthropic/claude-opus-4-6")).toBe(false);
+    expect(partial("openai/gpt-5")).toBe(true);
+    expect(partial("openai/gpt-5", ["openai/gpt-5"])).toBe(false);
+    // A fully loaded catalog still reads no listed model as no models.
+    expect(
+      isProviderModelAccessibleFromAuthoritativeCatalog("coder", "openai/gpt-5", undefined, [
+        "anthropic/claude-sonnet-4-5",
+      ])
+    ).toBe(false);
+  });
+
+  test("reads the entries a partly failed refresh kept as a partial Coder catalog", () => {
+    // Raw providers.jsonc after such a refresh, and what ProviderService sends
+    // the frontend for it: both must gate the same way.
+    const raw = { coder: { staleDiscoveredModels: ["anthropic/claude-sonnet-4-5"] } };
+    const sent = {
+      coder: { discoveredModels: ["anthropic/claude-sonnet-4-5"], catalogPartial: true },
+    };
+    for (const config of [raw, sent]) {
+      const routing = createGatewayRouting(config);
+      expect(routing.isGatewayModelAccessible("coder", "anthropic/claude-sonnet-4-5")).toBe(true);
+      expect(routing.isGatewayModelAccessible("coder", "anthropic/claude-opus-4-6")).toBe(false);
+      expect(routing.isGatewayModelAccessible("coder", "openai/gpt-5")).toBe(true);
+    }
+    // No kept entry: the catalog is unknown, not partial and empty.
+    expect(readCoderCatalogState({ staleDiscoveredModels: [] })).toEqual({
+      models: undefined,
+      partial: false,
+    });
+    // A loaded catalog wins over a leftover marker.
+    expect(
+      readCoderCatalogState({ discoveredModels: [], staleDiscoveredModels: ["openai/gpt-5"] })
+    ).toEqual({ models: [], partial: false });
   });
 
   test("accepts bare Gemini ids listed as models/<id> in a Coder catalog; removals stay exact", () => {

@@ -19,7 +19,11 @@ export function isProviderModelAccessibleFromAuthoritativeCatalog(
   // because an explicit removal must hold even while discovery is pending
   // or failed, or routePriority could route the removed model through Coder
   // instead of the user's configured fallback.
-  removedModels?: string[]
+  removedModels?: string[],
+  // Coder-only: the catalog loaded for some gateway instances only
+  // (readCoderCatalogState). An instance with no listed model is then
+  // unknown and fails open, so a failing instance cannot block its models (#5659).
+  catalogPartial?: boolean
 ): boolean {
   // Coder routing is gated on the discovered AI Bridge catalog: the bridge
   // only serves models its upstreams expose, so routing any other model
@@ -38,7 +42,7 @@ export function isProviderModelAccessibleFromAuthoritativeCatalog(
     if (!Array.isArray(discoveredModels)) {
       return true;
     }
-    if (coderCatalogListsModel(discoveredModels, modelId)) {
+    if (coderCatalogAdmitsModel(discoveredModels, catalogPartial === true, modelId)) {
       return true;
     }
     // providers.jsonc is hand-editable JSON: a non-array `models` must not throw here.
@@ -81,20 +85,49 @@ export function isGatewayModelAccessibleFromAuthoritativeCatalog(
   modelId: string,
   models: ProviderModelEntry[] | undefined,
   discoveredModels: string[] | undefined,
-  removedModels?: string[]
+  removedModels?: string[],
+  catalogPartial?: boolean
 ): boolean {
   return isProviderModelAccessibleFromAuthoritativeCatalog(
     gateway,
     modelId,
     models,
     discoveredModels,
-    removedModels
+    removedModels,
+    catalogPartial
   );
 }
 
-interface GatewayRoutingProviderEntry {
-  models?: unknown;
+/** The Coder catalog markers, as the frontend's ProviderConfigInfo or raw providers.jsonc. */
+export interface CoderCatalogSection {
   discoveredModels?: unknown;
+  catalogPartial?: unknown;
+  staleDiscoveredModels?: unknown;
+}
+
+/**
+ * Reads the Coder catalog that gates routing through Coder. `models` is undefined while the
+ * catalog is unknown. When a refresh loads some instances only (#5659), providers.jsonc has no
+ * `discoveredModels` and keeps the loaded and carried-forward IDs in `staleDiscoveredModels`:
+ * that list is then the catalog, and it is `partial`.
+ */
+export function readCoderCatalogState(section: CoderCatalogSection | null | undefined): {
+  models: string[] | undefined;
+  partial: boolean;
+} {
+  const config = section ?? {};
+  const models = toStringArray(config.discoveredModels);
+  if (models !== undefined) {
+    return { models, partial: config.catalogPartial === true };
+  }
+  const carried = toStringArray(config.staleDiscoveredModels) ?? [];
+  return carried.length > 0
+    ? { models: carried, partial: true }
+    : { models: undefined, partial: false };
+}
+
+interface GatewayRoutingProviderEntry extends CoderCatalogSection {
+  models?: unknown;
   removedModels?: unknown;
   canonicalRoutes?: unknown;
   discoveredProviders?: unknown;
@@ -138,7 +171,7 @@ export function createGatewayRouting(providersConfig: GatewayRoutingConfig): Gat
   const coderConfig = providersConfig?.coder;
   // Coder-only keys: validated once because hand-edited providers.jsonc can
   // hold any shape.
-  const coderDiscoveredModels = toStringArray(coderConfig?.discoveredModels);
+  const coderCatalog = readCoderCatalogState(coderConfig);
   const coderRemovedModels = toStringArray(coderConfig?.removedModels);
   return {
     isGatewayModelAccessible: (gateway, gatewayModelId) => {
@@ -147,8 +180,9 @@ export function createGatewayRouting(providersConfig: GatewayRoutingConfig): Gat
         gateway,
         gatewayModelId,
         Array.isArray(models) ? models : undefined,
-        gateway === "coder" ? coderDiscoveredModels : undefined,
-        gateway === "coder" ? coderRemovedModels : undefined
+        gateway === "coder" ? coderCatalog.models : undefined,
+        gateway === "coder" ? coderRemovedModels : undefined,
+        gateway === "coder" && coderCatalog.partial
       );
     },
     resolveGatewayModelId: (gateway, origin, originModelId) => {
@@ -192,6 +226,22 @@ export function resolveCoderRouteGatewayModelId(
     canonical.slice(0, colonIndex),
     canonical.slice(colonIndex + 1)
   );
+}
+
+/**
+ * Whether a loaded Coder catalog lets the model through: the catalog lists it, or the catalog is
+ * partial and lists no model of the model's gateway instance, whose own catalog is then unknown.
+ */
+function coderCatalogAdmitsModel(
+  discoveredModels: string[],
+  partial: boolean,
+  modelId: string
+): boolean {
+  if (coderCatalogListsModel(discoveredModels, modelId)) {
+    return true;
+  }
+  const instancePrefix = `${modelId.split("/", 1)[0]}/`;
+  return partial && !discoveredModels.some((id) => id.startsWith(instancePrefix));
 }
 
 /**

@@ -14,7 +14,7 @@ import {
   collectCodeRanges,
   isCursorInsideCodeRange,
   isPositionInRange,
-} from "@/browser/utils/markdown/codeRanges";
+} from "@/common/utils/markdown/codeRanges";
 
 /** Parser-only candidate. The startIndex/endIndex are autocomplete-replacement aids
  *  and MUST NOT be persisted in metadata (they become ambiguous after edits/reviews/etc.). */
