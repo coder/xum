@@ -78,6 +78,9 @@ struct ChatView: View {
     @State private var windowHeight: CGFloat = 1000
     /// The composer's top below the bars: the slash and skill menus' room.
     @State private var composerTop: CGFloat = 260
+    /// The bottom stack's top and the docked question card's height, in the same space.
+    @State private var bottomStackTop: CGFloat = 0
+    @State private var questionCardHeight: CGFloat = 0
     private static let chatSpace = "chat"
     /// A send typed while the server is away: it goes once the chat is back.
     /// "X is not available on <server>. Using <default>." once per missing pick.
@@ -818,13 +821,17 @@ struct ChatView: View {
             } else {
                 let question = sizeClass == .regular ? nil : store.pendingQuestion
                 if let question {
+                    // The stack's top stays below the bars: with the keyboard up, 55% of the window
+                    // put the card's header under them.
                     QuestionCard(question: question, form: formBinding(store, question.toolCallId),
-                                 busy: store.answersInFlight.contains(question.toolCallId)) { answers in
+                                 busy: store.answersInFlight.contains(question.toolCallId),
+                                 maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil) { answers in
                         guard modelReady(store) else { return }
                         Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                     }
                     // A new call gets fresh state: the old page index could be out of its range.
                     .id(question.toolCallId)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { questionCardHeight = $0 }
                 }
                 let slash = pickedSlash == store.draft.text ? [] : SlashCommands.suggestions(store.draft.text, skills: store.skills, plugins: store.pluginCommands)
                 let text = store.draft.text
@@ -884,6 +891,7 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, composerBottomPadding)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { bottomStackTop = $0 }
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
 

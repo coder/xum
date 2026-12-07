@@ -10,6 +10,37 @@ struct MarkdownTable: Equatable, Sendable {
     var rows: [[String]]
 }
 
+/// Column widths and row heights for a table of wrapping cells: a column is as wide as its
+/// widest cell, and a row as tall as its tallest cell once wrapped to its column's width, not to
+/// the cell's own width, which a wider column makes taller than needed.
+nonisolated struct MarkdownTableMetrics: Equatable, Sendable {
+    var columnWidths: [CGFloat]
+    var rowHeights: [CGFloat]
+
+    /// `width(i)` is cell `i`'s natural width and `height(i, w)` its height at width `w`; cells
+    /// come in row order, `columns` to a row.
+    init(cells: Int, columns: Int, width: (Int) -> CGFloat, height: (Int, CGFloat) -> CGFloat) {
+        let columns = max(columns, 1)
+        let rows = (cells + columns - 1) / columns
+        var widths = [CGFloat](repeating: 0, count: columns)
+        for i in 0..<cells { widths[i % columns] = max(widths[i % columns], width(i)) }
+        columnWidths = widths
+        rowHeights = (0..<rows).map { r in
+            (0..<columns).reduce(0) { tallest, c in
+                let i = r * columns + c
+                return i < cells ? max(tallest, height(i, widths[c])) : tallest
+            }
+        }
+    }
+
+    func size(spacing: CGFloat) -> CGSize {
+        CGSize(
+            width: columnWidths.reduce(0, +) + spacing * CGFloat(max(columnWidths.count - 1, 0)),
+            height: rowHeights.reduce(0, +) + spacing * CGFloat(max(rowHeights.count - 1, 0))
+        )
+    }
+}
+
 /// A prose block cut around its tables. The splitter ends a prose block only at a blank line, and
 /// a GFM table can start right after a paragraph line, so tables are found inside prose blocks.
 enum MarkdownProseSegment: Equatable, Sendable {

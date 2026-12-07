@@ -95,10 +95,10 @@ export async function isPlanFilePath(
  * Validates that a file size is within the allowed limit.
  * Returns an error object if the file is too large, null if valid.
  *
- * @param stats - File stats from fs.stat()
+ * @param stats - File stats from fs.stat(), or the byte size of text read another way
  * @returns Error object if file is too large, null if valid
  */
-export function validateFileSize(stats: FileStat): { error: string } | null {
+export function validateFileSize(stats: Pick<FileStat, "size">): { error: string } | null {
   if (stats.size > MAX_FILE_SIZE) {
     const sizeMB = (stats.size / (1024 * 1024)).toFixed(2);
     const maxMB = (MAX_FILE_SIZE / (1024 * 1024)).toFixed(2);
