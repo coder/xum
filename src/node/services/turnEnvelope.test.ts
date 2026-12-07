@@ -171,18 +171,19 @@ describe("buildToolsetManifest", () => {
   });
 
   test("fingerprints OpenAI-sanitized tools by their sanitized (model-visible) schema", () => {
-    // `minimum` is stripped by sanitizeToolSchemaForOpenAI; the fingerprint
-    // must track the sanitized schema the provider actually receives.
+    // `minLength` is stripped by sanitizeToolSchemaForOpenAI (OpenAI documents `minimum` as
+    // supported, so that one stays); the fingerprint must track the sanitized schema the provider
+    // actually receives.
     const unsanitized: JSONSchema7 = {
       type: "object",
-      properties: { count: { type: "number", minimum: 1 } },
-      required: ["count"],
+      properties: { name: { type: "string", minLength: 1 } },
+      required: ["name"],
       additionalProperties: false,
     };
     const stripped: JSONSchema7 = {
       type: "object",
-      properties: { count: { type: "number" } },
-      required: ["count"],
+      properties: { name: { type: "string" } },
+      required: ["name"],
       additionalProperties: false,
     };
 
