@@ -715,6 +715,47 @@ async function signOutPluginServersOrThrow(api: BuildSourcesParams["api"]): Prom
   showCommandFeedbackToast({ type: "success", message: "Signed out of the plugin MCP servers." });
 }
 
+// Coder commands call their RPCs directly (no settings UI needed), so they
+// are not gated on onOpenSettings like the section-opening commands.
+function coderCommand<T>(
+  p: Pick<BuildSourcesParams, "api">,
+  failureTitle: string,
+  successMessage: string,
+  operation: (api: APIClient) => Promise<Result<T, string>>,
+  // An operation that applied but must still report what failed.
+  partial?: { title: string; warningOf: (data: T) => string | undefined }
+): () => Promise<void> {
+  return async () => {
+    if (!p.api) {
+      showCommandFeedbackToast({
+        type: "error",
+        title: failureTitle,
+        message: "Xum API not connected.",
+      });
+      return;
+    }
+    try {
+      const result = await operation(p.api);
+      if (!result.success) {
+        showCommandFeedbackToast({ type: "error", title: failureTitle, message: result.error });
+        return;
+      }
+      const warning = partial?.warningOf(result.data);
+      if (partial && warning !== undefined) {
+        showCommandFeedbackToast({ type: "error", title: partial.title, message: warning });
+        return;
+      }
+      showCommandFeedbackToast({ type: "success", message: successMessage });
+    } catch (error) {
+      showCommandFeedbackToast({
+        type: "error",
+        title: failureTitle,
+        message: getErrorMessage(error),
+      });
+    }
+  };
+}
+
 export function buildCoreSources(p: BuildSourcesParams): Array<() => CommandAction[]> {
   const actions: Array<() => CommandAction[]> = [];
 
@@ -2734,38 +2775,6 @@ export function buildCoreSources(p: BuildSourcesParams): Array<() => CommandActi
     ]);
   }
 
-  // Coder commands call their RPCs directly (no settings UI needed), so they
-  // are not gated on onOpenSettings like the section-opening commands above.
-  const coderCommand =
-    (
-      failureTitle: string,
-      successMessage: string,
-      operation: (api: APIClient) => Promise<Result<void, string>>
-    ) =>
-    async () => {
-      if (!p.api) {
-        showCommandFeedbackToast({
-          type: "error",
-          title: failureTitle,
-          message: "Xum API not connected.",
-        });
-        return;
-      }
-      try {
-        const result = await operation(p.api);
-        if (!result.success) {
-          showCommandFeedbackToast({ type: "error", title: failureTitle, message: result.error });
-          return;
-        }
-        showCommandFeedbackToast({ type: "success", message: successMessage });
-      } catch (error) {
-        showCommandFeedbackToast({
-          type: "error",
-          title: failureTitle,
-          message: getErrorMessage(error),
-        });
-      }
-    };
   actions.push(() => [
     {
       id: CommandIds.coderDisconnect(),
@@ -2777,7 +2786,7 @@ export function buildCoreSources(p: BuildSourcesParams): Array<() => CommandActi
       // previously configured deployment URL must stay revocable — the
       // backend revokes against the blob's own issuer.
       visible: () => p.providersConfig?.coder?.coderOauthCredentialStored === true,
-      run: coderCommand("Coder Disconnect Failed", "Coder account disconnected.", (api) =>
+      run: coderCommand(p, "Coder Disconnect Failed", "Coder account disconnected.", (api) =>
         api.coderOauth.disconnect()
       ),
     },
@@ -2791,9 +2800,11 @@ export function buildCoreSources(p: BuildSourcesParams): Array<() => CommandActi
       // credential that is valid for the currently effective deployment.
       visible: () => p.providersConfig?.coder?.coderOauthSet === true,
       run: coderCommand(
+        p,
         "Coder Model Catalog Refresh Failed",
         "Coder model catalog refreshed.",
-        (api) => api.coderOauth.refreshModels()
+        (api) => api.coderOauth.refreshModels(),
+        { title: "Coder Model Catalog Partly Loaded", warningOf: (data) => data.warning }
       ),
     },
     {
@@ -2803,7 +2814,7 @@ export function buildCoreSources(p: BuildSourcesParams): Array<() => CommandActi
       section: section.settings,
       keywords: ["coder", "providers", "instances", "refresh", "gateway", "routing"],
       visible: () => p.providersConfig?.coder?.coderOauthSet === true,
-      run: coderCommand("Coder Provider Refresh Failed", "Coder providers refreshed.", (api) =>
+      run: coderCommand(p, "Coder Provider Refresh Failed", "Coder providers refreshed.", (api) =>
         api.coderOauth.refreshProviders()
       ),
     },

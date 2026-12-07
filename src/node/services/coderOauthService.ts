@@ -40,10 +40,12 @@ import type { WindowService } from "@/node/services/windowService";
 import { log } from "@/node/services/log";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import {
+  catalogPartialRefreshWarning,
   catalogRefreshFailureMessage,
   probeCoderGatewayProviders,
   readPriorCoderCatalog,
   reconcileProviderCatalog,
+  type CoderCatalogRefreshOutcome,
   type CoderProviderCatalogResult,
 } from "@/node/services/coderGatewayCatalogMerge";
 import {
@@ -306,6 +308,23 @@ function separateDiscoveredModels(section: Record<string, unknown>): Record<stri
   }
   next.discoveredModelsUnlisted = true;
   return next;
+}
+
+/**
+ * Whether a provider listing still names a catalog model's instance under the
+ * type the model was fetched with.
+ */
+function listedUnderFetchedType(
+  modelId: unknown,
+  previousProviders: CoderGatewayProvider[],
+  listed: CoderGatewayProvider[]
+): boolean {
+  if (typeof modelId !== "string") {
+    return false;
+  }
+  const name = modelId.split("/", 1)[0];
+  const previousType = previousProviders.find((provider) => provider.name === name)?.type ?? name;
+  return listed.some((provider) => provider.name === name && provider.type === previousType);
 }
 
 /**
@@ -2288,13 +2307,13 @@ export class CoderOauthService {
    * stored credential. User-triggered only (Settings "Load model catalog" and
    * the command palette); login discovers provider instances only.
    */
-  async refreshModels(): Promise<Result<void, string>> {
+  async refreshModels(): Promise<Result<CoderCatalogRefreshOutcome, string>> {
     return Effect.runPromise(this.refreshModelsEffect());
   }
 
   /** Wire-shaped Effect surface for handlerGen router handlers; never fails
    * (defects fold into Err). */
-  refreshModelsEffect(): Effect.Effect<Result<void, string>> {
+  refreshModelsEffect(): Effect.Effect<Result<CoderCatalogRefreshOutcome, string>> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- Effect.gen generator bodies do not inherit `this`
     const self = this;
     return Effect.gen(function* () {
@@ -2308,7 +2327,10 @@ export class CoderOauthService {
       // a defect; fold it into the wire error so the facade never rejects.
       Effect.catchDefect((defect) =>
         Effect.succeed(
-          Err(`Failed to refresh Coder models: ${getErrorMessage(defect)}`) as Result<void, string>
+          Err(`Failed to refresh Coder models: ${getErrorMessage(defect)}`) as Result<
+            CoderCatalogRefreshOutcome,
+            string
+          >
         )
       )
     );
@@ -2382,7 +2404,9 @@ export class CoderOauthService {
     }
   }
 
-  private refreshBridgeModelsEffect(auth: CoderOauthAuth): Effect.Effect<void, CoderOauthError> {
+  private refreshBridgeModelsEffect(
+    auth: CoderOauthAuth
+  ): Effect.Effect<CoderCatalogRefreshOutcome, CoderOauthError> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- Effect.gen generator bodies do not inherit `this`
     const self = this;
     // acquireUseRelease guarantees the mutex is released only after the
@@ -2451,21 +2475,18 @@ export class CoderOauthService {
               // type their models were fetched with (the catalog refresh's
               // carry-forward rule): removed instances' models must stop
               // passing the catalog gate, and a retyped instance's must not go
-              // out over its new wire.
+              // out over its new wire. The stale marker gets the same filter,
+              // because it is read as a partial catalog (readCoderCatalogState):
+              // Settings must stop offering those models.
               const previousProviders = parseCoderGatewayProviders(section?.discoveredProviders);
               const next = separateDiscoveredModels(section ?? {});
-              if (Array.isArray(next.discoveredModels)) {
-                next.discoveredModels = next.discoveredModels.filter((id) => {
-                  if (typeof id !== "string") {
-                    return false;
-                  }
-                  const name = id.split("/", 1)[0];
-                  const previousType =
-                    previousProviders.find((provider) => provider.name === name)?.type ?? name;
-                  return listing.providers.some(
-                    (provider) => provider.name === name && provider.type === previousType
+              for (const marker of ["discoveredModels", "staleDiscoveredModels"]) {
+                const ids = next[marker];
+                if (Array.isArray(ids)) {
+                  next[marker] = ids.filter((id) =>
+                    listedUnderFetchedType(id, previousProviders, listing.providers)
                   );
-                });
+                }
               }
               next.discoveredProviders = listing.providers;
               next.coderCatalogGeneration = currentCatalogGeneration + 1;
@@ -2491,7 +2512,7 @@ export class CoderOauthService {
 
   private refreshBridgeModelsSerializedEffect(
     auth: CoderOauthAuth
-  ): Effect.Effect<void, CoderOauthError> {
+  ): Effect.Effect<CoderCatalogRefreshOutcome, CoderOauthError> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- Effect.gen generator bodies do not inherit `this`
     const self = this;
     return Effect.gen(function* () {
@@ -2564,7 +2585,7 @@ export class CoderOauthService {
       // (Settings offers the catalog in an "add model" dropdown) and is not
       // read or written here — except to finish a legacy migration that did
       // not land at startup (see separateDiscoveredModels).
-      let catalogInconclusive = false;
+      let catalogUnknown = false;
       let supersededByConcurrentRefresh = false;
       const setResult = yield* Effect.promise(() =>
         self.providerService.updateProviderSection("coder", (section) => {
@@ -2603,16 +2624,17 @@ export class CoderOauthService {
           );
           const modelIds = contributions.flatMap((contribution) => contribution.ids);
           const nextProviders = contributions.flatMap((contribution) => contribution.providers);
-          catalogInconclusive = contributions.some((contribution) => contribution.inconclusive);
 
-          if (catalogInconclusive) {
-            // The catalog cannot be written as authoritative. Keep/flip it to
-            // UNKNOWN so routing fails open (the failed provider's models stay
-            // reachable), losing at worst one refresh's worth of catalog data —
-            // the next successful refresh rebuilds it. The healthy providers'
-            // fetched and carried-forward entries are kept in the stale marker
-            // (only the authoritative `discoveredModels` marker is dropped) so
-            // the next inconclusive refresh can carry them forward again. The
+          if (contributions.some((contribution) => contribution.inconclusive)) {
+            // The catalog cannot be written as authoritative: `discoveredModels`
+            // would block every model of the failed provider. The healthy
+            // providers' fetched and carried-forward entries go to the stale
+            // marker instead (only the authoritative `discoveredModels` marker is
+            // dropped). readCoderCatalogState reads that marker as a partial
+            // catalog, so they do not wait for a provider that fails on every
+            // refresh (#5659), while a provider with no entry there fails open
+            // (the failed provider's models stay reachable). The next
+            // inconclusive refresh can carry the entries forward again. The
             // authoritative admin listing is conclusive independently of the
             // catalog fetches, so it is still persisted: custom-named instances
             // must stay resolvable (e.g. for manually added models).
@@ -2629,6 +2651,7 @@ export class CoderOauthService {
               next.staleDiscoveredModels = modelIds;
             } else {
               delete next.staleDiscoveredModels;
+              catalogUnknown = true;
             }
             if (authoritative) {
               next.discoveredProviders = providers;
@@ -2662,8 +2685,8 @@ export class CoderOauthService {
         log.debug(`[Coder OAuth] Failed to persist bridge models: ${setResult.error}`);
         return yield* Effect.fail(new CoderOauthError({ reason: setResult.error }));
       }
-      if (catalogInconclusive || everyFetchFailed) {
-        // The catalog itself was not conclusively refreshed (at most provider
+      if (catalogUnknown || everyFetchFailed) {
+        // No provider's catalog was fetched and kept (at most provider
         // metadata and carried-forward entries were persisted): surface the
         // failure so the user knows to refresh again.
         log.debug(
@@ -2693,6 +2716,7 @@ export class CoderOauthService {
           })
         );
       }
+      return { warning: catalogPartialRefreshWarning(results) };
     });
   }
 
