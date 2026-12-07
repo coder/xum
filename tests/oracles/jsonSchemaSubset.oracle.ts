@@ -108,7 +108,7 @@ const SANITIZER_DOCS =
 // ---------------------------------------------------------------------------------------------
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-type JsonObject = { [key: string]: Json };
+type JsonObject = Record<string, Json>;
 
 const reference = new Ajv({
   strict: false,
@@ -1343,8 +1343,8 @@ interface SchemaHistory {
   path: SchemaPath;
   root: ObjectSpec;
   seed: number;
-  /** A constructed schema the grammar cannot write, used instead of `root`. */
-  raw?: JsonObject;
+  /** An index into RAW_SCHEMAS, used instead of `root`, or null. */
+  raw: number | null;
 }
 interface SchemaPlan {
   path: SchemaPath;
@@ -1359,14 +1359,33 @@ interface SchemaPlan {
   report: string | undefined;
 }
 
+/** Schemas the grammar cannot write. A constructed history names one; so does one history in 50. */
+const RAW_SCHEMAS: readonly { name: string; schema: JsonObject }[] = [
+  {
+    // MCP only in effect: the gate reports $ref on the workflow path.
+    name: "an optional $ref to a definition",
+    schema: {
+      type: "object",
+      properties: { r: { $ref: "#/definitions/s" }, a: { type: "string" } },
+      definitions: { s: { type: "string", minLength: 1 } },
+    },
+  },
+];
+const rawSchemaArb = fc.oneof(
+  { weight: 49, arbitrary: fc.constant(null) },
+  { weight: 1, arbitrary: fc.nat({ max: RAW_SCHEMAS.length - 1 }) }
+);
+
 const schemaHistory: fc.Arbitrary<SchemaHistory> = fc.record({
   path: fc.constantFrom(...PATHS),
   root: objectArb,
   seed: fc.nat(),
+  raw: rawSchemaArb,
 });
 
 function resolveSchema(history: SchemaHistory): SchemaPlan {
-  const generated = history.raw === undefined ? objectSchemaOf(history.root) : copy(history.raw);
+  const generated =
+    history.raw === null ? objectSchemaOf(history.root) : copy(RAW_SCHEMAS[history.raw].schema);
   // A workflow output schema is an object schema (agent_report's requireObjectSchema), and an MCP
   // tool's inputSchema has type "object" (the MCP SDK's Tool schema).
   const schema: JsonObject = { ...generated, type: "object" };
@@ -1521,8 +1540,8 @@ interface Shape {
   name: string;
   enters: string[];
   root: ObjectSpec;
-  /** A schema the grammar cannot write, used instead of `root`. */
-  raw?: JsonObject;
+  /** An index into RAW_SCHEMAS, used instead of `root`. */
+  raw?: number;
 }
 
 const SHAPES: readonly Shape[] = [
@@ -1568,8 +1587,12 @@ const SHAPES: readonly Shape[] = [
       optional("b", guard("oneOf with a not branch")),
       optional("c", guard("oneOf of bounds that stripping empties")),
       optional("id", leaf("any")),
-      optional("kind", guard("if string, else number or null")),
     ]),
+  },
+  {
+    name: "an if/then/else that admits null through else",
+    enters: ["an optional property that admits null"],
+    root: object([optional("kind", guard("if string, else number or null"))]),
   },
   {
     name: "optional properties named after Object.prototype members",
@@ -1679,17 +1702,12 @@ const SHAPES: readonly Shape[] = [
       { allOf: true }
     ),
   },
-  {
-    // MCP only in effect: the gate reports $ref on the workflow path.
-    name: "an optional $ref to a definition",
+  ...RAW_SCHEMAS.map((raw, index) => ({
+    name: raw.name,
     enters: ["an optional property that rejects null"],
     root: object([]),
-    raw: {
-      type: "object",
-      properties: { r: { $ref: "#/definitions/s" }, a: { type: "string" } },
-      definitions: { s: { type: "string", minLength: 1 } },
-    },
-  },
+    raw: index,
+  })),
   {
     name: "a nullable array of objects with optional properties",
     enters: ["an optional property that admits null"],
@@ -1720,7 +1738,7 @@ function constructedSchemas(
         path,
         root: shape.root,
         seed: generated.seed,
-        ...(shape.raw === undefined ? {} : { raw: shape.raw }),
+        raw: shape.raw ?? null,
       }),
     }))
   );
@@ -2043,6 +2061,7 @@ const workflowHistory: fc.Arbitrary<SchemaHistory> = fc.record({
   path: fc.constant("workflow" as const),
   root: objectArb,
   seed: fc.nat(),
+  raw: rawSchemaArb,
 });
 const ROUND_TRIP_STATES = [
   "a workflow schema",
