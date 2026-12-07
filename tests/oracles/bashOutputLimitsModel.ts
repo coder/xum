@@ -1,0 +1,1616 @@
+/**
+ * The grammars, plans, model, drivers and checks of `bashOutputLimits.oracle.ts`: everything but
+ * its `oracleProperty` calls, so a probe can sample histories and judge them without registering
+ * tests. The oracle file states the laws; the prose here says why each part predicts them.
+ */
+
+import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import fc from "fast-check";
+import { differs, pass, violation, type Verdict } from "@tanstack/oracles";
+import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import type { ExecOptions, ExecStream } from "@/node/runtime/Runtime";
+import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { createBashTool } from "@/node/services/tools/bash";
+import { formatBashOutputReport } from "@/node/services/tools/bashTaskReport";
+import { sanitizeUnknownForProviderOutput } from "@/common/utils/providerOutputSanitization";
+import { BashToolResultSchema } from "@/common/utils/tools/toolDefinitions";
+import type { ToolConfiguration } from "@/common/utils/tools/tools";
+
+export const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+export const DESCRIPTION =
+  'toolDefinitions.ts, the bash description ("Output over 300 lines, 1024 bytes per line, or 16384 bytes total FAILS with no partial output")';
+
+// The documented limits (toolLimits.ts), restated: the model shares no constant with production.
+export const MAX_LINES = 300;
+export const MAX_LINE_BYTES = 1024;
+export const MAX_DISPLAY_BYTES = 16384;
+export const MAX_FILE_BYTES = 102400;
+export const PAGE_BYTES = 16384;
+/** The status a shell gets from SIGPIPE: 128 + 13. */
+export const SIGPIPE_STATUS = 141;
+
+/** The trace a check reads. */
+export type Observations = readonly { checkpoint: string; value: unknown }[];
+
+// ---------------------------------------------------------------------------------------------
+// Bytes: the pieces lines are built from, and what the model makes of them.
+// ---------------------------------------------------------------------------------------------
+
+export type Bytes = readonly number[];
+export const ascii = (text: string): Bytes => Array.from(text, (char) => char.charCodeAt(0));
+
+/**
+ * The byte pieces a line is built from. Each one is a case the safe text must get right: plain
+ * and multi-byte text, a tab, SGR color (which goes), a CSI that is not SGR and an SGR cut short
+ * (whose ESC shows as an escape), NUL and other controls, U+FFFD written as UTF-8, bytes outside
+ * UTF-8 (a lone 0xFF, a Latin-1 é, a truncated emoji), a C1 control (which the sanitizer allows),
+ * backticks and a space (for the task report's fence and trim).
+ */
+export const PIECES: readonly Bytes[] = [
+  ascii("word "),
+  ascii("x".repeat(60)),
+  [0xc3, 0xa9], // é
+  [0xf0, 0x9f, 0x98, 0x80], // 😀
+  [0xe4, 0xb8, 0xad], // 中
+  ascii("\t"),
+  ascii("\x1b[1;32m"),
+  ascii("\x1b[0m"),
+  ascii("\x1b[K"),
+  ascii("\x1b[31"),
+  [0x00],
+  [0x07],
+  [0x7f],
+  [0xef, 0xbf, 0xbd], // U+FFFD
+  [0xff],
+  [0xe9],
+  [0xf0, 0x9f],
+  [0xc2, 0x85], // U+0085, a C1 control
+  ascii("```"),
+  ascii("`"),
+  ascii(" "),
+];
+export const PIECE = {
+  word: 0,
+  run: 1,
+  eAcute: 2,
+  emoji: 3,
+  cjk: 4,
+  tab: 5,
+  sgr: 6,
+  sgrReset: 7,
+  csi: 8,
+  cutSgr: 9,
+  nul: 10,
+  bel: 11,
+  del: 12,
+  replacement: 13,
+  ff: 14,
+  latin1: 15,
+  cutEmoji: 16,
+  c1: 17,
+  fence: 18,
+  backtick: 19,
+  space: 20,
+} as const;
+
+/** How a written line ends: LF, CRLF, a lone CR, or not at all (the next line continues it). */
+export const END_BYTES: readonly Bytes[] = [[0x0a], [0x0d, 0x0a], [0x0d], []];
+export const END = { lf: 0, crlf: 1, cr: 2, none: 3 } as const;
+
+/**
+ * Unicode 15 Table 3-7, the well-formed UTF-8 byte sequences: a lead byte range, then the range of
+ * each continuation byte. A byte that starts none of them, or a sequence cut short, is a byte
+ * outside UTF-8.
+ */
+export const WELL_FORMED: readonly (readonly (readonly [number, number])[])[] = [
+  [[0x00, 0x7f]],
+  [
+    [0xc2, 0xdf],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xe0, 0xe0],
+    [0xa0, 0xbf],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xe1, 0xec],
+    [0x80, 0xbf],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xed, 0xed],
+    [0x80, 0x9f],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xee, 0xef],
+    [0x80, 0xbf],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xf0, 0xf0],
+    [0x90, 0xbf],
+    [0x80, 0xbf],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xf1, 0xf3],
+    [0x80, 0xbf],
+    [0x80, 0xbf],
+    [0x80, 0xbf],
+  ],
+  [
+    [0xf4, 0xf4],
+    [0x80, 0x8f],
+    [0x80, 0xbf],
+    [0x80, 0xbf],
+  ],
+];
+
+/** One unit of a line: a well-formed character with its bytes, or one byte outside UTF-8. */
+export type Unit = { char: string; bytes: Bytes } | { invalid: number };
+
+/** The length of the well-formed sequence at `at`, or 0 when its first byte starts none. */
+export function wellFormedLength(bytes: Bytes, at: number): number {
+  const form = WELL_FORMED.find((ranges) =>
+    ranges.every(([low, high], offset) => {
+      const byte = bytes[at + offset];
+      return byte !== undefined && byte >= low && byte <= high;
+    })
+  );
+  return form?.length ?? 0;
+}
+
+export function unitsOf(bytes: Bytes): Unit[] {
+  const units: Unit[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    const length = wellFormedLength(bytes, at);
+    if (length === 0) {
+      units.push({ invalid: bytes[at] });
+      at += 1;
+      continue;
+    }
+    const sequence = bytes.slice(at, at + length);
+    // The code point: the lead byte's payload bits, then six bits from each continuation byte.
+    const leadBits = [0x7f, 0x1f, 0x0f, 0x07][length - 1];
+    const codePoint = sequence
+      .slice(1)
+      .reduce((value, byte) => value * 64 + (byte & 0x3f), sequence[0] & leadBits);
+    units.push({ char: String.fromCodePoint(codePoint), bytes: sequence });
+    at += length;
+  }
+  return units;
+}
+
+/** Characters the provider sanitizer counts against a string: C0 but tab, LF and CR, DEL, U+FFFD. */
+export function isUnsafe(char: string): boolean {
+  const code = char.codePointAt(0) ?? 0;
+  return (
+    (code < 0x20 && char !== "\t" && char !== "\n" && char !== "\r") ||
+    code === 0x7f ||
+    code === 0xfffd
+  );
+}
+
+export const escapeBytes = (bytes: Bytes): string =>
+  bytes.map((byte) => `\\x${byte.toString(16).padStart(2, "0")}`).join("");
+
+/** Where the ANSI SGR sequence (ESC [ digits, ";" and ":" ... m) that starts at `at` ends, or -1. */
+export function sgrEnd(units: readonly Unit[], at: number): number {
+  const charAt = (index: number) => {
+    const unit = units[index];
+    return unit !== undefined && "char" in unit ? unit.char : undefined;
+  };
+  if (charAt(at) !== "\x1b" || charAt(at + 1) !== "[") return -1;
+  for (let index = at + 2; index < units.length; index++) {
+    const char = charAt(index);
+    if (char === "m") return index;
+    if (char === undefined || !/^[0-9;:]$/.test(char)) return -1;
+  }
+  return -1;
+}
+
+/**
+ * A line's safe text (decision DQ4 B): character by character, an SGR sequence goes, and every
+ * unsafe character and byte outside UTF-8 shows as the `\xHH` escapes of its bytes.
+ */
+export function safeText(bytes: Bytes): string {
+  const units = unitsOf(bytes);
+  let text = "";
+  for (let index = 0; index < units.length; index++) {
+    const end = sgrEnd(units, index);
+    if (end >= 0) {
+      index = end;
+      continue;
+    }
+    const unit = units[index];
+    if ("invalid" in unit) text += escapeBytes([unit.invalid]);
+    else text += isUnsafe(unit.char) ? escapeBytes(unit.bytes) : unit.char;
+  }
+  return text;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Foreground histories: writes of repeated lines on stdout or stderr, in chunks.
+// ---------------------------------------------------------------------------------------------
+
+export type Stream = 0 | 1;
+
+/** A write: one line (pieces after "x" padding up to `size` bytes), `repeat` times. */
+export interface Segment {
+  pieces: number[];
+  size: number;
+  end: number;
+  repeat: number;
+  stream: number;
+}
+export interface ForegroundHistory {
+  segments: Segment[];
+  status: number;
+  chunk: number;
+}
+
+/** The chunk sizes the scripted runtime hands writes over in, a pipe's 64 KiB included. */
+export const CHUNK_SIZES = [1, 2, 3, 7, 64, 1000, 4096, 65536];
+/** Chunks per write at most, so a small chunk size over a large write stays fast. */
+export const MAX_CHUNKS_PER_WRITE = 400;
+export const STATUSES = [0, 1, 7];
+/** The most bytes a plan writes: twice the file limit. */
+export const MAX_PLAN_BYTES = 2 * MAX_FILE_BYTES;
+
+export const pieceArb = fc.nat({ max: PIECES.length - 1 });
+export const segmentArb: fc.Arbitrary<Segment> = fc.record({
+  pieces: fc.array(pieceArb, { maxLength: 6 }),
+  // A line's padded size: often the per-line edges, else a short line.
+  size: fc.oneof(
+    { weight: 3, arbitrary: fc.integer({ min: 0, max: 80 }) },
+    { weight: 1, arbitrary: fc.constantFrom(1023, 1024, 1025, 5000) }
+  ),
+  end: fc.nat({ max: END_BYTES.length - 1 }),
+  // A write's line count: often a few lines, else the line-count edges and the file limit's reach.
+  repeat: fc.oneof(
+    { weight: 5, arbitrary: fc.integer({ min: 1, max: 4 }) },
+    { weight: 2, arbitrary: fc.constantFrom(150, 299, 300, 301, 600) },
+    { weight: 1, arbitrary: fc.integer({ min: 1, max: 2400 }) }
+  ),
+  stream: fc.nat({ max: 1 }),
+});
+export const MAX_SEGMENTS = 4;
+export const foregroundArb: fc.Arbitrary<ForegroundHistory> = fc.record({
+  segments: fc.array(segmentArb, { minLength: 1, maxLength: MAX_SEGMENTS }),
+  status: fc.constantFrom(...STATUSES),
+  chunk: fc.nat({ max: CHUNK_SIZES.length - 1 }),
+});
+
+/** A write as the command makes it: its stream and its bytes. */
+export interface Write {
+  stream: Stream;
+  bytes: Bytes;
+}
+export interface ForegroundPlan {
+  writes: Write[];
+  status: number;
+  chunk: number;
+}
+
+/** A line's bytes: "x" padding up to `size` bytes, then the pieces, then the line end. */
+export function lineBytes(segment: Segment, end: number): number[] {
+  const body = segment.pieces.flatMap((piece) => [...PIECES[piece]]);
+  const pad = Math.max(0, segment.size - body.length);
+  return [...ascii("x".repeat(pad)), ...body, ...END_BYTES[end]];
+}
+
+/**
+ * The writes of a history. Legality: a line left open when the other stream writes and this
+ * stream writes again later (no line end, or a CR that a later LF could join) has no promised
+ * order against the other stream's lines, so such a write's last line ends with LF instead.
+ */
+export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
+  let planned = 0;
+  const writes = history.segments.map((segment, index): Write => {
+    const stream = segment.stream as Stream;
+    const next = history.segments[index + 1];
+    const resumesLater =
+      next !== undefined &&
+      next.stream !== stream &&
+      history.segments.slice(index + 2).some((later) => later.stream === stream);
+    const closedEnd = resumesLater && (segment.end === END.cr || segment.end === END.none);
+    const line = lineBytes(segment, segment.end);
+    // Past twice the file limit nothing more is read, so a write stops there.
+    const copies = Math.max(
+      1,
+      Math.min(segment.repeat, Math.floor((MAX_PLAN_BYTES - planned) / Math.max(line.length, 1)))
+    );
+    const bytes: number[] = [];
+    for (let copy = 0; copy < copies; copy++) {
+      bytes.push(...(closedEnd && copy === copies - 1 ? lineBytes(segment, END.lf) : line));
+    }
+    planned += bytes.length;
+    return { stream, bytes };
+  });
+  return { writes, status: history.status, chunk: history.chunk };
+}
+
+/** One line of the output: its content bytes, the bytes of its line end, and its stream. */
+export interface OutputLine {
+  bytes: Bytes;
+  ending: number;
+  stream: Stream;
+  /** The write that holds the line's last byte, which orders it against the other stream. */
+  write: number;
+}
+
+/**
+ * Each stream's lines in the order the tool reads them (decision DQ2 A: LF, CRLF and a lone CR
+ * each end a line), merged in write order: streams switch only after the tool read the previous
+ * write, so a line comes before every line of a later write.
+ */
+export function outputLines(plan: ForegroundPlan): OutputLine[] {
+  const lines: OutputLine[] = [];
+  for (const stream of [0, 1] as const) {
+    const bytes: number[] = [];
+    const writeOf: number[] = [];
+    plan.writes.forEach((write, index) => {
+      if (write.stream !== stream) return;
+      for (const byte of write.bytes) {
+        bytes.push(byte);
+        writeOf.push(index);
+      }
+    });
+    let start = 0;
+    for (let at = 0; at < bytes.length; at++) {
+      if (bytes[at] !== 0x0a && bytes[at] !== 0x0d) continue;
+      const ending = bytes[at] === 0x0d && bytes[at + 1] === 0x0a ? 2 : 1;
+      const last = at + ending - 1;
+      lines.push({ bytes: bytes.slice(start, at), ending, stream, write: writeOf[last] });
+      at = last;
+      start = at + 1;
+    }
+    if (start < bytes.length) {
+      lines.push({
+        bytes: bytes.slice(start),
+        ending: 0,
+        stream,
+        write: writeOf[bytes.length - 1],
+      });
+    }
+  }
+  // Stable: lines of one write keep their stream's order.
+  return lines.sort((a, b) => a.write - b.write);
+}
+
+/** A limit the output passed, at the line where it passed, with the numbers its note may give. */
+export interface LimitPassed {
+  limit: "line count" | "display bytes" | "per-line" | "file";
+  line: number;
+  /** The bytes (or lines, for the line count) the note may give, inclusive. */
+  low: number;
+  high: number;
+}
+export interface Expected {
+  /** Every line's safe text, in the order the tool reads them. */
+  texts: string[];
+  /** The plan's exit status, which the command keeps unless the tool cut it short. */
+  status: number;
+  /** Undefined when the output is within the limits. */
+  over:
+    | {
+        /** The limits the note may name first: two when both pass at one line. */
+        first: LimitPassed[];
+        /** The hard limits reading may stop at, when one is passed. */
+        stop: LimitPassed[];
+        /** The lines the file holds: all of them, or those before the stop. */
+        fileLines: number;
+      }
+    | undefined;
+}
+
+/**
+ * The limits verdict (decision DQ1 A: exactly 300 lines and exactly 16384 bytes pass, bytes are
+ * counted as written). A line over 1024 bytes, or one that takes the total past 102400 bytes,
+ * stops reading before it is kept; the tool may stop inside such a line, so the note may give any
+ * count past the limit up to the whole line's. A display limit only sends the output to the file.
+ */
+export function foregroundModel(plan: ForegroundPlan): Expected {
+  const lines = outputLines(plan);
+  const texts = lines.map((line) => safeText(line.bytes));
+  const display: LimitPassed[] = [];
+  let total = 0;
+  for (const [index, line] of lines.entries()) {
+    const number = index + 1;
+    const afterLine = total + line.bytes.length + line.ending;
+    const stop: LimitPassed[] = [];
+    if (line.bytes.length > MAX_LINE_BYTES) {
+      stop.push({
+        limit: "per-line",
+        line: number,
+        low: MAX_LINE_BYTES + 1,
+        high: line.bytes.length,
+      });
+    }
+    if (afterLine > MAX_FILE_BYTES) {
+      stop.push({ limit: "file", line: number, low: MAX_FILE_BYTES + 1, high: afterLine });
+    }
+    if (stop.length > 0) {
+      return {
+        texts,
+        status: plan.status,
+        over: { first: display.length > 0 ? display : stop, stop, fileLines: index },
+      };
+    }
+    total = afterLine;
+    if (display.length === 0) {
+      if (total > MAX_DISPLAY_BYTES) {
+        display.push({ limit: "display bytes", line: number, low: total, high: total });
+      }
+      if (number > MAX_LINES) {
+        display.push({ limit: "line count", line: number, low: number, high: number });
+      }
+    }
+  }
+  return {
+    texts,
+    status: plan.status,
+    over: display.length > 0 ? { first: display, stop: [], fileLines: lines.length } : undefined,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scripted runtime: a LocalRuntime whose exec plays the plan's writes as a command would.
+// ---------------------------------------------------------------------------------------------
+
+export interface Chunk {
+  stream: Stream;
+  bytes: Uint8Array;
+}
+
+export function chunksOf(plan: ForegroundPlan): Chunk[] {
+  return plan.writes.flatMap((write) => {
+    const size = Math.max(
+      CHUNK_SIZES[plan.chunk],
+      Math.ceil(write.bytes.length / MAX_CHUNKS_PER_WRITE)
+    );
+    const chunks: Chunk[] = [];
+    for (let at = 0; at < write.bytes.length; at += size) {
+      chunks.push({
+        stream: write.stream,
+        bytes: Uint8Array.from(write.bytes.slice(at, at + size)),
+      });
+    }
+    return chunks;
+  });
+}
+
+/**
+ * The command, played over two pull streams. A stream takes the next chunk only when it is that
+ * stream's turn. The turn passes to the other stream a macrotask after the current stream asked
+ * for more or closed, by which time the tool has handled every chunk it read; a stream closes as
+ * soon as the command has nothing more to write to it. When the tool cancels the streams before
+ * the command wrote everything, the command dies as a shell builtin does when its write hits a
+ * closed pipe: status 141, nothing more written. Otherwise it exits with the plan's status once it
+ * has written everything.
+ */
+export class ScriptedCommand {
+  status: number | undefined;
+  readonly exit: Promise<number>;
+  private resolveExit!: (code: number) => void;
+  private readonly queue: Chunk[];
+  private turn: Stream;
+  private switching = false;
+  private readonly controllers: (ReadableStreamDefaultController<Uint8Array> | undefined)[] = [
+    undefined,
+    undefined,
+  ];
+  private readonly waiting = [false, false];
+  private readonly closed = [false, false];
+
+  constructor(
+    chunks: readonly Chunk[],
+    private readonly planned: number
+  ) {
+    this.queue = [...chunks];
+    this.turn = chunks[0]?.stream ?? 0;
+    this.exit = new Promise((resolve) => (this.resolveExit = resolve));
+  }
+
+  streams(): ExecStream {
+    const stdout = this.readable(0);
+    const stderr = this.readable(1);
+    if (this.queue.length === 0) this.finish(this.planned);
+    return {
+      stdout,
+      stderr,
+      stdin: new WritableStream<Uint8Array>(),
+      exitCode: this.exit,
+      duration: this.exit.then(() => 0),
+    };
+  }
+
+  private readable(stream: Stream): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          this.controllers[stream] = controller;
+          if (!this.queue.some((chunk) => chunk.stream === stream)) this.close(stream);
+        },
+        pull: () => {
+          this.waiting[stream] = true;
+          this.pump();
+        },
+        cancel: () => {
+          if (this.queue.length > 0) this.finish(SIGPIPE_STATUS);
+        },
+      },
+      { highWaterMark: 0 }
+    );
+  }
+
+  private pump(): void {
+    const head = this.queue[0];
+    if (head === undefined) return;
+    if (head.stream === this.turn) {
+      if (this.waiting[head.stream]) this.take();
+      return;
+    }
+    if (this.switching || !(this.waiting[this.turn] || this.closed[this.turn])) return;
+    this.switching = true;
+    setImmediate(() => {
+      this.switching = false;
+      this.turn = head.stream;
+      this.pump();
+    });
+  }
+
+  private take(): void {
+    const chunk = this.queue.shift();
+    if (chunk === undefined) return;
+    this.waiting[chunk.stream] = false;
+    this.controllers[chunk.stream]?.enqueue(chunk.bytes);
+    if (!this.queue.some((next) => next.stream === chunk.stream)) this.close(chunk.stream);
+    if (this.queue.length === 0) this.finish(this.planned);
+    else this.pump();
+  }
+
+  private close(stream: Stream): void {
+    if (this.closed[stream]) return;
+    this.closed[stream] = true;
+    try {
+      this.controllers[stream]?.close();
+    } catch {
+      // The tool cancelled this stream already.
+    }
+  }
+
+  private finish(code: number): void {
+    if (this.status !== undefined) return;
+    this.status = code;
+    this.queue.length = 0;
+    this.close(0);
+    this.close(1);
+    this.resolveExit(code);
+  }
+}
+
+/** A LocalRuntime whose exec of the tool's script plays a ScriptedCommand; files stay in memory. */
+export class ScriptedRuntime extends LocalRuntime {
+  command: ScriptedCommand | undefined;
+  readonly files = new Map<string, Uint8Array>();
+  next: { chunks: Chunk[]; status: number } = { chunks: [], status: 0 };
+
+  override exec(command: string, options: ExecOptions): Promise<ExecStream> {
+    // The tool runs every script as `exec </dev/null` and the script; anything else is not ours.
+    if (!command.startsWith("exec </dev/null")) return super.exec(command, options);
+    this.command = new ScriptedCommand(this.next.chunks, this.next.status);
+    return Promise.resolve(this.command.streams());
+  }
+
+  override writeFile(filePath: string): WritableStream<Uint8Array> {
+    const parts: Uint8Array[] = [];
+    return new WritableStream<Uint8Array>({
+      write: (part) => {
+        parts.push(part);
+      },
+      close: () => {
+        this.files.set(filePath, Buffer.concat(parts));
+      },
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The foreground driver: the real tool on the scripted runtime.
+// ---------------------------------------------------------------------------------------------
+
+/** Where the tool writes overflow files; the scripted runtime keeps them in memory. */
+export const OVERFLOW_DIR = "/oracle-bash-overflow";
+export const decoder = new TextDecoder();
+
+/** The driver's record of one call: its result, or the error it threw. */
+export type Outcome<T> = { returned: T } | { threw: string };
+export const describeError = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
+export type ResultView = Record<string, unknown>;
+
+/**
+ * The result as data that two runs share: the wall time becomes 0 (the schema still sees a
+ * number), and the overflow file's path, whose name is random, becomes `<file>` where the note
+ * names it.
+ */
+export function stableResult(
+  result: ResultView,
+  files: ReadonlyMap<string, Uint8Array>
+): {
+  result: ResultView;
+  file: string | null;
+} {
+  const stable: ResultView = { ...result };
+  if (typeof stable.wall_duration_ms === "number") stable.wall_duration_ms = 0;
+  const note = stable.note;
+  if (typeof note !== "string") return { result: stable, file: null };
+  const named = [...files.keys()].find((filePath) => note.includes(filePath));
+  if (named === undefined) return { result: stable, file: null };
+  stable.note = note.replaceAll(named, "<file>");
+  return { result: stable, file: decoder.decode(files.get(named)) };
+}
+
+export async function driveForeground(
+  plan: ForegroundPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const runtime = new ScriptedRuntime(os.tmpdir());
+  runtime.next = { chunks: chunksOf(plan), status: plan.status };
+  const config: ToolConfiguration = {
+    cwd: os.tmpdir(),
+    runtime,
+    runtimeTempDir: OVERFLOW_DIR,
+    sessionLocks: nodeSessionLocks,
+    workspaceId: "oracle-bash-output-limits",
+    // Trusted: no git automation probe, which a scripted command has no use for.
+    trusted: true,
+  };
+  const tool = createBashTool(config);
+  let result: unknown;
+  try {
+    result = await tool.execute?.(
+      { script: "emit", run_in_background: false, display_name: "emit", timeout_secs: 60 },
+      { toolCallId: "oracle-call", messages: [], context: undefined }
+    );
+  } catch (error) {
+    observe("result", { threw: describeError(error) });
+    return;
+  }
+  if (typeof result !== "object" || result === null) {
+    observe("result", { threw: `execute resolved to ${String(result)}` });
+    return;
+  }
+  const stable = stableResult(result as ResultView, runtime.files);
+  observe("result", { returned: stable.result });
+  observe("file", stable.file);
+  observe("command", runtime.command?.status ?? null);
+  // What the provider gets: the sanitizer runs on every tool result before a request.
+  observe("provider", (sanitizeUnknownForProviderOutput(result) as ResultView).output);
+}
+
+export function observedAt(
+  observations: readonly { checkpoint: string; value: unknown }[],
+  checkpoint: string
+): unknown {
+  return observations.find((observation) => observation.checkpoint === checkpoint)?.value;
+}
+
+/** The result, or the verdict when the call threw ("no throw, a valid result" decides that). */
+export function resultOf(
+  observations: readonly { checkpoint: string; value: unknown }[],
+  law: string
+): { result: ResultView } | { verdict: Verdict } {
+  const outcome = observedAt(observations, "result") as Outcome<ResultView> | undefined;
+  if (outcome === undefined)
+    return { verdict: violation("result", "the driver recorded no result", law) };
+  if ("threw" in outcome) {
+    return { verdict: violation("result", `execute threw ${outcome.threw}`, NO_THROW) };
+  }
+  return { result: outcome.returned };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading the overflow note: the claims it makes, by the limit names the tool uses.
+// ---------------------------------------------------------------------------------------------
+
+export interface NamedLimit {
+  limit: LimitPassed["limit"];
+  line: number;
+  value: number;
+}
+
+/** The limit a reason names, with its line and its count. */
+export function readReason(reason: string): NamedLimit | undefined {
+  const perLine = /Line (\d+) exceeded per-line limit: (\d+) bytes > 1024 bytes/.exec(reason);
+  if (perLine) return { limit: "per-line", line: Number(perLine[1]), value: Number(perLine[2]) };
+  const file = /exceed file preservation limit: (\d+) bytes > 102400 bytes \(at line (\d+)\)/.exec(
+    reason
+  );
+  if (file) return { limit: "file", line: Number(file[2]), value: Number(file[1]) };
+  const bytes = /exceeded display limit: (\d+) bytes > 16384 bytes \(at line (\d+)\)/.exec(reason);
+  if (bytes) return { limit: "display bytes", line: Number(bytes[2]), value: Number(bytes[1]) };
+  const lines = /Line count exceeded display limit: (\d+) lines/.exec(reason);
+  if (lines) return { limit: "line count", line: Number(lines[1]), value: Number(lines[1]) };
+  return undefined;
+}
+
+export const allows = (allowed: readonly LimitPassed[], named: NamedLimit | undefined): boolean =>
+  named !== undefined &&
+  allowed.some(
+    (limit) =>
+      limit.limit === named.limit &&
+      limit.line === named.line &&
+      named.value >= limit.low &&
+      named.value <= limit.high
+  );
+
+export interface NoteClaims {
+  reason: string | undefined;
+  full: { lines: number; file: string } | undefined;
+  stopped: { line: number; reason: string } | undefined;
+  firstLines: { lines: number; file: string } | undefined;
+}
+
+export function readNote(note: string): NoteClaims {
+  const lines = note.split("\n");
+  const find = (pattern: RegExp) =>
+    lines.map((line) => pattern.exec(line)).find((match) => match !== null) ?? undefined;
+  const full = find(/^Full output \((\d+) lines\) saved to (.+)$/);
+  const stopped = find(/^Output stopped at line (\d+) \((.+)\)/);
+  const firstLines = find(/^The first (\d+) lines are saved to (.+)$/);
+  return {
+    reason: /^\[OUTPUT OVERFLOW - (.+)\]$/.exec(lines[0] ?? "")?.[1],
+    full: full ? { lines: Number(full[1]), file: full[2] } : undefined,
+    stopped: stopped ? { line: Number(stopped[1]), reason: stopped[2] } : undefined,
+    firstLines: firstLines ? { lines: Number(firstLines[1]), file: firstLines[2] } : undefined,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Foreground reach: the states the laws need, read off the plan.
+// ---------------------------------------------------------------------------------------------
+
+/** True when some chunk ends with a CR whose LF opens the next chunk of the same write. */
+export function splitsCrlf(plan: ForegroundPlan): boolean {
+  return plan.writes.some((write) => {
+    const size = Math.max(
+      CHUNK_SIZES[plan.chunk],
+      Math.ceil(write.bytes.length / MAX_CHUNKS_PER_WRITE)
+    );
+    for (let at = size; at < write.bytes.length; at += size) {
+      if (write.bytes[at - 1] === 0x0d && write.bytes[at] === 0x0a) return true;
+    }
+    return false;
+  });
+}
+
+export function foregroundReached(plan: ForegroundPlan, expected: Expected): string[] {
+  const lines = outputLines(plan);
+  const total = lines.reduce((sum, line) => sum + line.bytes.length + line.ending, 0);
+  const states: string[] = [];
+  const bytes = plan.writes.flatMap((write) => write.bytes);
+  if (expected.over === undefined) {
+    states.push("within the limits");
+    if (lines.length === MAX_LINES) states.push("exactly 300 lines");
+    if (total === MAX_DISPLAY_BYTES) states.push("exactly 16384 bytes");
+  } else if (expected.over.stop.length === 0) {
+    states.push("over a display limit");
+  } else {
+    if (expected.over.stop.some((limit) => limit.limit === "per-line"))
+      states.push("a hard stop at a long line");
+    if (expected.over.stop.some((limit) => limit.limit === "file"))
+      states.push("a hard stop at the file limit");
+    if (
+      expected.over.first[0].limit !== expected.over.stop[0].limit ||
+      expected.over.first[0].line !== expected.over.stop[0].line
+    ) {
+      states.push("a display limit before a hard stop");
+    }
+  }
+  if (lines.some((line) => line.ending === 2)) states.push("a CRLF line end");
+  if (splitsCrlf(plan)) states.push("a CRLF across chunks");
+  if (bytes.some((byte, at) => byte === 0x0d && bytes[at + 1] !== 0x0a)) states.push("a lone CR");
+  if (
+    lines.some((line) =>
+      unitsOf(line.bytes).some(
+        (unit) => "invalid" in unit || isUnsafe(unit.char) || unit.char === "\x1b"
+      )
+    )
+  ) {
+    states.push("unsafe text");
+  }
+  if (plan.status !== 0)
+    states.push(
+      expected.over === undefined ? "a failing command" : "a failing command over a limit"
+    );
+  const streams = new Set(
+    plan.writes.filter((write) => write.bytes.length > 0).map((write) => write.stream)
+  );
+  if (streams.size === 2) states.push("both streams");
+  else if (streams.has(1)) states.push("stderr only");
+  return states;
+}
+
+export const FOREGROUND_STATES = [
+  "within the limits",
+  "exactly 300 lines",
+  "exactly 16384 bytes",
+  "over a display limit",
+  "a hard stop at a long line",
+  "a hard stop at the file limit",
+  "a display limit before a hard stop",
+  "a CRLF line end",
+  "a CRLF across chunks",
+  "a lone CR",
+  "unsafe text",
+  "a failing command",
+  "a failing command over a limit",
+  "both streams",
+  "stderr only",
+];
+
+// ---------------------------------------------------------------------------------------------
+// Foreground laws: one grammar, plan, model and driver; each law its own check.
+// ---------------------------------------------------------------------------------------------
+
+export const WITHIN = "within the limits, the model sees all of it";
+export const OVER = "over a limit, no partial output, and the note tells the truth";
+export const STATUS = "the status is the command's";
+export const NO_THROW = "no throw, a valid result";
+
+export const segment = (
+  pieces: number[],
+  size: number,
+  end: number,
+  repeat: number,
+  stream = 0
+): Segment => ({ pieces, size, end, repeat, stream });
+export const CHUNK_OF_64 = CHUNK_SIZES.indexOf(64);
+
+/** A constructed foreground history: the base's status and chunk size, unless it names its own. */
+export const built =
+  (
+    segments: Segment[],
+    overrides: Partial<Omit<ForegroundHistory, "segments">> = {}
+  ): ((base: ForegroundHistory) => ForegroundHistory) =>
+  (base) => ({
+    segments,
+    status: overrides.status ?? base.status,
+    chunk: overrides.chunk ?? base.chunk,
+  });
+
+export const WITHIN_HISTORIES = [
+  {
+    name: "exactly 300 lines",
+    enters: ["within the limits", "exactly 300 lines"],
+    build: built([segment([PIECE.word], 0, END.lf, 300)]),
+  },
+  {
+    name: "16384 bytes with no final LF",
+    enters: ["within the limits", "exactly 16384 bytes"],
+    build: built([segment([], 63, END.lf, 255), segment([], 64, END.none, 1)]),
+  },
+  {
+    name: "150 CRLF lines in 1-byte chunks",
+    enters: ["within the limits", "a CRLF line end", "a CRLF across chunks"],
+    build: built([segment([PIECE.word], 0, END.crlf, 150)], { chunk: 0 }),
+  },
+  {
+    name: "300 CR progress frames",
+    enters: ["within the limits", "exactly 300 lines", "a lone CR"],
+    build: built([segment([PIECE.word, PIECE.emoji], 0, END.cr, 300)]),
+  },
+  {
+    name: "every unsafe piece",
+    enters: ["within the limits", "unsafe text"],
+    build: built([
+      segment(
+        [PIECE.nul, PIECE.bel, PIECE.del, PIECE.ff, PIECE.latin1, PIECE.cutEmoji],
+        0,
+        END.lf,
+        1
+      ),
+      segment(
+        [PIECE.sgr, PIECE.word, PIECE.sgrReset, PIECE.csi, PIECE.cutSgr, PIECE.replacement],
+        0,
+        END.lf,
+        1
+      ),
+      segment(
+        [PIECE.c1, PIECE.tab, PIECE.emoji, PIECE.cjk, PIECE.eAcute, PIECE.word],
+        0,
+        END.none,
+        1
+      ),
+    ]),
+  },
+  {
+    name: "colored test output with one Latin-1 byte",
+    enters: ["within the limits", "unsafe text"],
+    build: built([
+      segment([PIECE.sgr, PIECE.word, PIECE.sgrReset], 0, END.lf, 99),
+      segment([PIECE.word, PIECE.latin1], 0, END.lf, 1),
+    ]),
+  },
+  {
+    name: "both streams in turns",
+    enters: ["within the limits", "both streams"],
+    build: built([
+      segment([PIECE.word], 0, END.lf, 2, 0),
+      segment([PIECE.cjk], 0, END.cr, 2, 1),
+      segment([PIECE.eAcute], 0, END.crlf, 2, 0),
+      segment([PIECE.word], 0, END.none, 1, 1),
+    ]),
+  },
+  {
+    name: "a 1024-byte line that ends in an emoji, on stderr",
+    enters: ["within the limits", "stderr only"],
+    build: built([segment([PIECE.emoji], 1024, END.lf, 1, 1)]),
+  },
+];
+
+export const OVER_HISTORIES = [
+  {
+    name: "16385 bytes",
+    enters: ["over a display limit"],
+    build: built([segment([], 63, END.lf, 255), segment([], 65, END.none, 1)]),
+  },
+  {
+    name: "301 lines on stderr",
+    enters: ["over a display limit", "stderr only"],
+    build: built([segment([PIECE.word], 0, END.lf, 301, 1)]),
+  },
+  {
+    name: "400 lines and exit 7",
+    enters: ["over a display limit", "a failing command over a limit"],
+    build: built([segment([PIECE.word], 0, END.lf, 400)], { status: 7 }),
+  },
+  {
+    name: "exactly 102400 bytes",
+    enters: ["over a display limit"],
+    build: built([segment([], 63, END.lf, 1600)]),
+  },
+  {
+    name: "a 1025-byte line at line 6",
+    enters: ["a hard stop at a long line"],
+    build: built([
+      segment([PIECE.word], 0, END.lf, 5),
+      segment([], 1025, END.lf, 1),
+      segment([PIECE.word], 0, END.lf, 5),
+    ]),
+  },
+  {
+    name: "a 1025-byte first line with no line end",
+    enters: ["a hard stop at a long line"],
+    build: built([segment([], 1025, END.none, 1)]),
+  },
+  {
+    name: "1023 bytes and an é",
+    enters: ["a hard stop at a long line"],
+    build: built([segment([PIECE.eAcute], 1025, END.lf, 1)]),
+  },
+  {
+    name: "a long line and more writes, exit 7",
+    enters: ["a hard stop at a long line", "a failing command over a limit"],
+    build: built([segment([], 5000, END.lf, 1), segment([PIECE.word], 0, END.lf, 4)], {
+      status: 7,
+      chunk: CHUNK_OF_64,
+    }),
+  },
+  {
+    name: "a long line after the line count",
+    enters: ["a hard stop at a long line", "a display limit before a hard stop"],
+    build: built([segment([PIECE.word], 0, END.lf, 301), segment([], 5000, END.lf, 1)]),
+  },
+  {
+    name: "150 KB of short lines",
+    enters: ["a hard stop at the file limit", "a display limit before a hard stop"],
+    build: built([segment([], 63, END.lf, 2400)]),
+  },
+];
+
+export const STATUS_HISTORIES = [
+  {
+    name: "exit 1 within the limits",
+    enters: ["a failing command"],
+    build: built([segment([PIECE.word], 0, END.lf, 3)], { status: 1 }),
+  },
+  ...OVER_HISTORIES.filter((history) => history.enters.includes("a failing command over a limit")),
+];
+
+export const measuredBesides = (states: readonly string[]) =>
+  FOREGROUND_STATES.filter((state) => !states.includes(state));
+
+/** A property's constructed histories: each enters the states that property declares. */
+export const declaring = (
+  histories: readonly {
+    name: string;
+    enters: string[];
+    build: (base: ForegroundHistory) => ForegroundHistory;
+  }[],
+  states: readonly string[]
+) =>
+  histories.map((history) => ({
+    ...history,
+    enters: history.enters.filter((state) => states.includes(state)),
+  }));
+
+/** Replaces the result in a trace, for a calibration's wrong answer. */
+export const withResult =
+  (change: (result: ResultView) => ResultView) =>
+  (trace: readonly { checkpoint: string; value: unknown }[]) =>
+    trace.map((observation) =>
+      observation.checkpoint === "result" && "returned" in (observation.value as object)
+        ? {
+            ...observation,
+            value: { returned: change((observation.value as { returned: ResultView }).returned) },
+          }
+        : observation
+    );
+
+// ---------------------------------------------------------------------------------------------
+// Background histories: one stdout payload, read after exit or while the process still runs.
+// ---------------------------------------------------------------------------------------------
+
+export const PAGES = "background pages rebuild the output";
+
+/** A background write: like a foreground one, padded with "x" or with "é". */
+export interface BackgroundSegment {
+  pieces: number[];
+  size: number;
+  end: number;
+  repeat: number;
+  pad: number;
+}
+export interface BackgroundHistory {
+  segments: BackgroundSegment[];
+  timing: number;
+  tool: number;
+}
+export const TIMINGS = ["after exit", "while running"] as const;
+export const READERS = ["task_await", "bash_output"] as const;
+export interface BackgroundPlan {
+  bytes: Bytes;
+  timing: (typeof TIMINGS)[number];
+  reader: (typeof READERS)[number];
+}
+/** The most bytes a background payload holds, so a history reads a bounded number of pages. */
+export const MAX_BACKGROUND_BYTES = 300_000;
+/** The read window (MAX_RETAINED_UNREAD_BYTES): a longer line is decided on its head. */
+export const READ_WINDOW = 4 * PAGE_BYTES;
+
+export const backgroundSegmentArb: fc.Arbitrary<BackgroundSegment> = fc.record({
+  pieces: fc.array(pieceArb, { maxLength: 6 }),
+  // Short lines, or lines at a page's edges, past a page with "é" across the cut, past the window.
+  size: fc.oneof(
+    { weight: 3, arbitrary: fc.integer({ min: 0, max: 80 }) },
+    { weight: 1, arbitrary: fc.constantFrom(16383, 16384, 16385, 20001, 40000, 70000) }
+  ),
+  end: fc.nat({ max: END_BYTES.length - 1 }),
+  repeat: fc.oneof(
+    { weight: 4, arbitrary: fc.integer({ min: 1, max: 4 }) },
+    { weight: 1, arbitrary: fc.constantFrom(150, 300, 600) }
+  ),
+  pad: fc.nat({ max: 1 }),
+});
+export const backgroundArb: fc.Arbitrary<BackgroundHistory> = fc.record({
+  segments: fc.array(backgroundSegmentArb, { minLength: 1, maxLength: MAX_SEGMENTS }),
+  timing: fc.nat({ max: TIMINGS.length - 1 }),
+  tool: fc.nat({ max: READERS.length - 1 }),
+});
+
+export function backgroundLine(segment: BackgroundSegment): number[] {
+  const body = segment.pieces.flatMap((piece) => [...PIECES[piece]]);
+  const pad = Math.max(0, segment.size - body.length);
+  const padding =
+    segment.pad === 1
+      ? [
+          ...Array.from({ length: Math.floor(pad / 2) }, () => [...PIECES[PIECE.eAcute]]).flat(),
+          ...ascii("x".repeat(pad % 2)),
+        ]
+      : ascii("x".repeat(pad));
+  return [...padding, ...body, ...END_BYTES[segment.end]];
+}
+
+export function resolveBackground(history: BackgroundHistory): BackgroundPlan {
+  const bytes: number[] = [];
+  for (const segment of history.segments) {
+    const line = backgroundLine(segment);
+    const room = Math.floor((MAX_BACKGROUND_BYTES - bytes.length) / Math.max(line.length, 1));
+    for (let copy = 0; copy < Math.min(segment.repeat, room); copy++) bytes.push(...line);
+  }
+  return { bytes, timing: TIMINGS[history.timing], reader: READERS[history.tool] };
+}
+
+/** The decoded output with its last "\n" dropped: background reads end lines at LF only. */
+export function backgroundModel(plan: BackgroundPlan): string {
+  return decoder.decode(Uint8Array.from(plan.bytes)).replace(/\n$/, "");
+}
+
+export interface Page {
+  phase: "running" | "exited";
+  output: string;
+  status: string;
+  exitCode: number | null;
+  note: string | null;
+}
+
+export async function waitForFile(filePath: string, nonEmpty: boolean): Promise<void> {
+  // A bound on the driver's own wait, so a process that never gets there fails the history.
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const content = await fsPromises.readFile(filePath, "utf8").catch(() => undefined);
+    if (content !== undefined && (!nonEmpty || content.trim() !== "")) return;
+    if (Date.now() > deadline) throw new Error(`${filePath} did not appear within 30 s`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+export const MAX_PAGES = 100;
+
+/** Reads pages the way the model is told to: the next one while a page's note says to. */
+export async function readPages(
+  manager: BackgroundProcessManager,
+  processId: string,
+  workspaceId: string,
+  reader: BackgroundPlan["reader"],
+  phase: Page["phase"]
+): Promise<Page[]> {
+  const pages: Page[] = [];
+  for (;;) {
+    const read = await manager.getOutput(
+      processId,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      workspaceId,
+      reader
+    );
+    if (!read.success) throw new Error(`getOutput failed: ${read.error}`);
+    const note = read.note === undefined ? null : read.note.replaceAll(processId, "<id>");
+    pages.push({
+      phase,
+      output: read.output,
+      status: read.status,
+      exitCode: read.exitCode ?? null,
+      note,
+    });
+    if (note === null || !/Read the next part with/.test(note)) return pages;
+    if (pages.length >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES} pages`);
+  }
+}
+
+export async function driveBackground(
+  plan: BackgroundPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), "oracle-bash-bg-"));
+  const workspaceId = `oracle-bg-${path.basename(root)}`;
+  const manager = new BackgroundProcessManager(path.join(root, "bg"));
+  try {
+    const payload = path.join(root, "payload");
+    const written = path.join(root, "written");
+    const gate = path.join(root, "gate");
+    await fsPromises.writeFile(payload, Uint8Array.from(plan.bytes));
+    // dd copies the bytes exactly; the running process then waits on the gate file.
+    const script =
+      plan.timing === "after exit"
+        ? `dd if='${payload}' status=none`
+        : `dd if='${payload}' status=none; : > '${written}'; while [ ! -e '${gate}' ]; do sleep 0.01; done`;
+    const tool = createBashTool({
+      cwd: root,
+      runtime: new LocalRuntime(root),
+      runtimeTempDir: root,
+      sessionLocks: nodeSessionLocks,
+      workspaceId,
+      workspaceSessionDir: root,
+      backgroundProcessManager: manager,
+      trusted: true,
+    });
+    const started = (await tool.execute?.(
+      { script, run_in_background: true, display_name: "payload", timeout_secs: 60 },
+      { toolCallId: "oracle-bg-call", messages: [], context: undefined }
+    )) as ResultView | undefined;
+    const processId = started?.backgroundProcessId;
+    if (typeof processId !== "string")
+      throw new Error(`no background process: ${JSON.stringify(started)}`);
+    const proc = await manager.getProcess(processId);
+    if (proc === null) throw new Error(`process ${processId} is not registered`);
+    const pages: Page[] = [];
+    if (plan.timing === "while running") {
+      await waitForFile(written, false);
+      pages.push(...(await readPages(manager, processId, workspaceId, plan.reader, "running")));
+      await fsPromises.writeFile(gate, "");
+    }
+    await waitForFile(path.join(proc.outputDir, "exit_code"), true);
+    pages.push(...(await readPages(manager, processId, workspaceId, plan.reader, "exited")));
+    observe("pages", { returned: pages });
+    // task_await reports each read of a finished process with formatBashOutputReport.
+    observe(
+      "reports",
+      pages
+        .filter((page) => page.phase === "exited")
+        .map((page) =>
+          formatBashOutputReport({
+            processId,
+            status: page.status,
+            exitCode: page.exitCode ?? undefined,
+            output: page.output,
+          }).replaceAll(processId, "<id>")
+        )
+    );
+  } catch (error) {
+    observe("pages", { threw: describeError(error) });
+  } finally {
+    await manager.cleanup(workspaceId);
+    await fsPromises.rm(root, { recursive: true, force: true });
+  }
+}
+
+/** The call a capped page's note must name for its reader, with the process id as `<id>`. */
+export const NEXT_CALL: Record<BackgroundPlan["reader"], string> = {
+  task_await: 'task_await(task_ids: ["bash:<id>"], timeout_secs: 0)',
+  bash_output: 'bash_output(process_id: "<id>", timeout_secs: 0)',
+};
+
+/** A capped page's note: the call it names, and how the next part joins this one. */
+export function readNextPart(note: string | null): { call: string; join: string } | undefined {
+  const match =
+    /Read the next part with (.+)\. The next part (starts a new line|continues the current line)\./.exec(
+      note ?? ""
+    );
+  if (match === null) return undefined;
+  return { call: match[1], join: match[2] === "starts a new line" ? "\n" : "" };
+}
+
+/**
+ * Every text the pages can join to. A capped page's note says how the next part joins. A page
+ * that is not capped ends at a line end, so the next part starts a new line; but one that
+ * returns "" may hold no line or one empty line, and its note does not say which, so both
+ * readings stay.
+ */
+export function joinPages(pages: readonly Page[]): Set<string> {
+  // Each reading: the text so far and what joins the next part to it (null before any line).
+  let readings: { text: string; join: string | null }[] = [{ text: "", join: null }];
+  for (const page of pages) {
+    const next = readNextPart(page.note);
+    const after = next?.join ?? "\n";
+    const took = readings.map((reading) => ({
+      text: reading.text + (reading.join ?? "") + page.output,
+      join: after,
+    }));
+    readings = page.output === "" && next === undefined ? [...readings, ...took] : took;
+  }
+  return new Set(readings.map((reading) => reading.text));
+}
+
+/**
+ * A task report read back: its header fields, and the text inside its fence, which ends at the
+ * first line CommonMark reads as a closing fence (up to three spaces, then at least as many
+ * backticks as the opening fence, then only spaces or tabs).
+ */
+export function readReport(report: string): {
+  processId: string | undefined;
+  status: string | undefined;
+  exitCode: number | undefined;
+  fenced: string;
+  afterFence: string;
+} {
+  const lines = report.split("\n");
+  const processId = /^### Bash task: (.*)$/.exec(lines[0] ?? "")?.[1];
+  const status = /^status: (.*)$/.exec(lines[2] ?? "")?.[1];
+  const exitMatch = /^exitCode: (-?\d+)$/.exec(lines[3] ?? "");
+  const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+  const open = lines.findIndex((line) => /^`{3,}text$/.test(line));
+  if (open < 0) return { processId, status, exitCode, fenced: "", afterFence: "" };
+  const fence = (/^(`+)/.exec(lines[open]) ?? ["", ""])[1].length;
+  let close = lines.length;
+  for (let index = open + 1; index < lines.length; index++) {
+    const closing = /^ {0,3}(`+)[ \t]*$/.exec(lines[index]);
+    if (closing !== null && closing[1].length >= fence) {
+      close = index;
+      break;
+    }
+  }
+  return {
+    processId,
+    status,
+    exitCode,
+    fenced: lines.slice(open + 1, close).join("\n"),
+    afterFence: lines.slice(close + 1).join("\n"),
+  };
+}
+
+export const utf8Length = (text: string): number => new TextEncoder().encode(text).length;
+
+export function backgroundReached(plan: BackgroundPlan): string[] {
+  const states: string[] = [
+    plan.timing === "after exit" ? "read after exit" : "read while running",
+  ];
+  if (plan.reader === "bash_output") states.push("read with bash_output");
+  const text = decoder.decode(Uint8Array.from(plan.bytes));
+  const lines = text.split("\n");
+  if (utf8Length(text) > PAGE_BYTES) states.push("more than a page");
+  if (lines.some((line) => utf8Length(line) > PAGE_BYTES)) states.push("a line longer than a page");
+  if (lines.some((line) => utf8Length(line) > READ_WINDOW))
+    states.push("a line longer than the read window");
+  if (lines.some((line) => utf8Length(line) > PAGE_BYTES && line.includes("é")))
+    states.push("a long line of é");
+  if (/\n\n/.test(text.replace(/\n$/, ""))) states.push("blank lines");
+  if (text.includes("```")) states.push("a fence in the output");
+  if (!text.endsWith("\n") && text !== "") states.push("no final line end");
+  return states;
+}
+
+export const BACKGROUND_STATES = [
+  "read after exit",
+  "read while running",
+  "read with bash_output",
+  "more than a page",
+  "a line longer than a page",
+  "a line longer than the read window",
+  "a long line of é",
+  "blank lines",
+  "a fence in the output",
+  "no final line end",
+];
+
+export const bgSegment = (
+  pieces: number[],
+  size: number,
+  end: number,
+  repeat: number,
+  pad = 0
+): BackgroundSegment => ({
+  pieces,
+  size,
+  end,
+  repeat,
+  pad,
+});
+export const AFTER_EXIT = 0;
+export const WHILE_RUNNING = 1;
+export const TASK_AWAIT = 0;
+export const BASH_OUTPUT = 1;
+export const backgroundBuilt =
+  (segments: BackgroundSegment[], timing: number, tool: number) => (): BackgroundHistory => ({
+    segments,
+    timing,
+    tool,
+  });
+
+// ---------------------------------------------------------------------------------------------
+// The checks, one per law.
+// ---------------------------------------------------------------------------------------------
+
+/** "within the limits, the model sees all of it": the output is the safe text, whole, and the provider gets it. */
+export function checkWithin(
+  _plan: ForegroundPlan,
+  observations: Observations,
+  expected: Expected
+): Verdict {
+  const outcome = resultOf(observations, WITHIN);
+  if ("verdict" in outcome) return outcome.verdict;
+  if (expected.over !== undefined) return pass;
+  const output = expected.texts.join("\n");
+  return (
+    differs(
+      "result",
+      WITHIN,
+      outcome.result.output,
+      output,
+      "the output is not the output's safe text"
+    ) ??
+    differs(
+      "result",
+      WITHIN,
+      outcome.result.note,
+      undefined,
+      "an output within the limits has a note"
+    ) ??
+    differs(
+      "result",
+      WITHIN,
+      outcome.result.truncated,
+      undefined,
+      "an output within the limits is marked truncated"
+    ) ??
+    differs(
+      "provider",
+      WITHIN,
+      observedAt(observations, "provider"),
+      output,
+      "the provider gets another output"
+    ) ??
+    pass
+  );
+}
+
+/** "over a limit, no partial output, and the note tells the truth": the note's claims against the model and the file. */
+export function checkOver(
+  _plan: ForegroundPlan,
+  observations: Observations,
+  expected: Expected
+): Verdict {
+  const outcome = resultOf(observations, OVER);
+  if ("verdict" in outcome) return outcome.verdict;
+  const over = expected.over;
+  if (over === undefined) return pass;
+  const { result } = outcome;
+  if (result.output !== "")
+    return violation("result", "an output over a limit shows part of it", OVER);
+  if (typeof result.note !== "string")
+    return violation("result", "an output over a limit has no note", OVER);
+  const claims = readNote(result.note);
+  if (!allows(over.first, readReason(claims.reason ?? ""))) {
+    return violation(
+      "result",
+      `the note names ${JSON.stringify(claims.reason)}, not the first limit passed`,
+      OVER,
+      {
+        actual: claims.reason,
+        expected: over.first,
+      }
+    );
+  }
+  const fileClaim = over.stop.length > 0 ? claims.firstLines : claims.full;
+  if (over.stop.length > 0) {
+    if (claims.stopped === undefined || claims.full !== undefined) {
+      return violation("result", "the note does not say where reading stopped", OVER);
+    }
+    if (
+      claims.stopped.line !== over.fileLines + 1 ||
+      !allows(over.stop, readReason(claims.stopped.reason))
+    ) {
+      return violation(
+        "result",
+        `the note says reading stopped at line ${claims.stopped.line} (${claims.stopped.reason})`,
+        OVER,
+        {
+          actual: claims.stopped,
+          expected: over.stop,
+        }
+      );
+    }
+  } else if (claims.stopped !== undefined) {
+    return violation(
+      "result",
+      "the note says reading stopped, but the file holds every line",
+      OVER
+    );
+  }
+  if (fileClaim === undefined || fileClaim.file !== "<file>") {
+    return violation("result", "the note names no file the tool wrote", OVER);
+  }
+  return (
+    differs("result", OVER, fileClaim.lines, over.fileLines, "the note gives another line count") ??
+    differs(
+      "file",
+      OVER,
+      observedAt(observations, "file"),
+      expected.texts.slice(0, over.fileLines).join("\n"),
+      "the file holds other text"
+    ) ??
+    pass
+  );
+}
+
+/** "the status is the command's": the result's status against the scripted command's. */
+export function checkStatus(
+  _plan: ForegroundPlan,
+  observations: Observations,
+  expected: Expected
+): Verdict {
+  const outcome = resultOf(observations, STATUS);
+  if ("verdict" in outcome) return outcome.verdict;
+  const { result } = outcome;
+  const stopped = (expected.over?.stop.length ?? 0) > 0;
+  // The command keeps its status unless the tool closed its streams while it still wrote.
+  const command = observedAt(observations, "command");
+  const statuses = stopped ? [expected.status, SIGPIPE_STATUS] : [expected.status];
+  if (typeof command !== "number" || !statuses.includes(command)) {
+    return violation(
+      "command",
+      `the command exited ${String(command)}, not ${statuses.join(" or ")}`,
+      STATUS
+    );
+  }
+  const said = typeof result.note === "string" && /may have been cut short/.test(result.note);
+  return (
+    differs("result", STATUS, result.exitCode, command, "the result gives another status") ??
+    differs("result", STATUS, result.success, command === 0, "success disagrees with the status") ??
+    (command !== 0 && !new RegExp(`\\b${command}\\b`).test(String(result.error))
+      ? violation("result", "the error does not name the status", STATUS)
+      : undefined) ??
+    differs(
+      "result",
+      STATUS,
+      said,
+      stopped,
+      stopped
+        ? "the note does not say the command may have been cut"
+        : "the note says the command may have been cut"
+    ) ??
+    pass
+  );
+}
+
+/** "no throw, a valid result": the schema the tool declares accepts the result. */
+export function checkValidResult(_plan: ForegroundPlan, observations: Observations): Verdict {
+  const outcome = resultOf(observations, NO_THROW);
+  if ("verdict" in outcome) return outcome.verdict;
+  const parsed = BashToolResultSchema.safeParse(outcome.result);
+  return parsed.success
+    ? pass
+    : violation(
+        "result",
+        `the schema refuses the result: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
+        NO_THROW
+      );
+}
+
+/** "background pages rebuild the output": page sizes, next calls, the join and each report. */
+export function checkPages(
+  plan: BackgroundPlan,
+  observations: Observations,
+  expected: string
+): Verdict {
+  const outcome = observedAt(observations, "pages") as Outcome<Page[]> | undefined;
+  if (outcome === undefined) return violation("pages", "the driver recorded no pages", PAGES);
+  if ("threw" in outcome) return violation("pages", `the read failed: ${outcome.threw}`, PAGES);
+  const pages = outcome.returned;
+  for (const [index, page] of pages.entries()) {
+    const bytes = utf8Length(page.output);
+    if (bytes > PAGE_BYTES)
+      return violation("pages", `page ${index + 1} holds ${bytes} bytes`, PAGES);
+    const next = readNextPart(page.note);
+    if (next !== undefined && next.call !== NEXT_CALL[plan.reader]) {
+      return violation("pages", `page ${index + 1} names ${next.call}`, PAGES, {
+        actual: next.call,
+        expected: NEXT_CALL[plan.reader],
+      });
+    }
+  }
+  const joins = joinPages(pages);
+  if (!joins.has(expected)) {
+    return violation("pages", "the pages do not join to the output", PAGES, {
+      actual: [...joins],
+      expected,
+    });
+  }
+  const exited = pages.filter((page) => page.phase === "exited");
+  const reports = observedAt(observations, "reports") as string[];
+  for (const [index, report] of reports.entries()) {
+    const page = exited[index];
+    const read = readReport(report);
+    const verdict =
+      differs("reports", PAGES, read.processId, "<id>", "the report names another process") ??
+      differs("reports", PAGES, read.status, page.status, "the report gives another status") ??
+      differs(
+        "reports",
+        PAGES,
+        read.exitCode,
+        page.exitCode ?? undefined,
+        "the report gives another exit code"
+      ) ??
+      differs(
+        "reports",
+        PAGES,
+        read.fenced,
+        page.output.trimEnd(),
+        "the report's fence holds other text"
+      ) ??
+      differs("reports", PAGES, read.afterFence, "", "the report's fence closes before its end");
+    if (verdict !== undefined) return verdict;
+  }
+  return pass;
+}

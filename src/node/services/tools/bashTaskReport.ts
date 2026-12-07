@@ -1,8 +1,4 @@
-import assert from "@/common/utils/assert";
-
 function getMarkdownCodeFenceDelimiter(args: { output: string }): string {
-  assert(typeof args.output === "string", "output must be a string");
-
   // Pick a fence longer than any run of backticks in the output so literal ``` lines
   // can't terminate the block early (and lose the remaining output when re-parsing).
   let longestBacktickRun = 0;
@@ -31,10 +27,6 @@ export function formatBashOutputReport(args: {
   exitCode?: number;
   output: string;
 }): string {
-  assert(typeof args.processId === "string" && args.processId.length > 0, "processId required");
-  assert(typeof args.status === "string" && args.status.length > 0, "status required");
-  assert(typeof args.output === "string", "output must be a string");
-
   const lines: string[] = [];
 
   lines.push(`### Bash task: ${args.processId}`);

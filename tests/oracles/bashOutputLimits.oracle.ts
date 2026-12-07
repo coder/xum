@@ -1,0 +1,493 @@
+/**
+ * This oracle owns the bash tool's output contract as the model sees it: a foreground result
+ * holds the whole output, or an empty output with an overflow note and file that tell the truth,
+ * and its status is the command's; a background command's pages rebuild its output. It owns the
+ * stream reader, the limit handler, the safe text and the result builders of `bash.ts`,
+ * the page cutter of `backgroundProcessManager.ts`, and `bashTaskReport.ts`.
+ *
+ * ```ts
+ * bash({ script: "printf 'a\\r\\nb\\r\\n'" }) // → output "a\nb"
+ * bash({ script: "seq 300" }) // → all 300 lines, no note
+ * bash({ script: "seq 400; exit 7" })
+ *   // → success false, exitCode 7, output "", note "Full output (400 lines) saved to <file>"
+ * bash({ script: "<5 lines>; <a 1025-byte line>; <5 lines>" })
+ *   // → note "Output stopped at line 6 (…per-line limit…)", the file holds the first 5 lines
+ * join(the pages of a background read, as each page's note says) // → the output, its last "\n" dropped
+ * ```
+ *
+ * `printf 'a\r\nb\r\n'` prints two lines, so why would a model see four? A lone CR ends a line
+ * (a progress bar redraws with it) and so does LF, but a CRLF is one line end, and the splitter
+ * reads the bytes in chunks: a CR at a chunk's end may be the first half of a CRLF.
+ *
+ * Three parts make the behavior. The splitter cuts each stream's bytes into lines at LF, CRLF or
+ * a lone CR, and shows each line as safe text: ANSI SGR sequences go, and every other C0 control
+ * but tab, DEL, U+FFFD and every byte outside UTF-8 shows as `\xHH` escapes of its bytes. The
+ * limit handler counts raw bytes as written: past 300 lines or 16384 bytes (the display limits)
+ * the output goes to a file instead; past 1024 bytes on one line or 102400 bytes in all (the hard
+ * limits) it stops reading. The page cutter cuts a background read at 16384 bytes and says how the
+ * next part joins.
+ *
+ * For every output within the limits, `output` is its safe text with LF line ends and one final
+ * line end dropped, the result has no overflow note, and the provider sanitizer passes `output`
+ * unchanged ("within the limits, the model sees all of it"). For every output over a limit,
+ * `output` is "", the note names the first limit passed with its numbers, and the file at the
+ * note's path holds the output's first N lines, LF-joined, N being the count the note gives: every
+ * line, unless the note says where reading stopped, at which line and which hard limit ("over a
+ * limit, no partial output, and the note tells the truth"). For every command, `exitCode` is the
+ * status it exited with and `success` is true only for 0, overflow or not, and a hard stop says
+ * the command may have been cut short ("the status is the command's"). For every background output
+ * and read timing, each page is at most 16384 bytes, each capped page names the next call and says
+ * whether the next part starts a new line or continues this one, joining the pages that way gives
+ * the decoded output with its last "\n" dropped, and the task report of a page reads back as its
+ * fields, its fence closing only at its own end ("background pages rebuild the output"). For every
+ * script, `execute` resolves to a value that `BashToolResultSchema` accepts ("no throw, a valid
+ * result").
+ *
+ * The model is the generated output itself: writes of lines built from a table of byte pieces
+ * (words, multi-byte characters, tabs, SGR and other escapes, NUL, controls, invalid bytes) with
+ * their line ends, each on stdout or stderr, and the status the command exits with. From it alone
+ * the model computes each line's safe text (with its own UTF-8 table, Unicode 15 Table 3-7), the
+ * raw byte counts, the first limit passed and where a hard limit stops reading. Foreground
+ * histories run the real `createBashTool` on a scripted runtime that hands the writes over in
+ * chunks of a chosen size, switches streams only after the tool read the previous write, and dies
+ * with status 141 (SIGPIPE) when the tool closes its streams before it wrote everything, as a
+ * shell builtin does. Background histories run real processes under a real
+ * `BackgroundProcessManager`, read after exit or while the process waits on a gate file.
+ *
+ * Limits: the time order of lines across stdout and stderr is not promised, so a line left open
+ * (no line end, or a CR that may start a CRLF) when the other stream writes is not generated. A
+ * command that ignores SIGPIPE is not modeled. Background pages are decoded text, not safe text,
+ * and filtered reads, monitors and the truncate policy (IPC) are not checked. The report trims
+ * trailing whitespace from the output it fences.
+ */
+
+import { oracleProperty } from "@tanstack/oracles";
+import {
+  AFTER_EXIT,
+  BACKGROUND_STATES,
+  backgroundArb,
+  backgroundBuilt,
+  backgroundModel,
+  backgroundReached,
+  BASH_OUTPUT,
+  bgSegment,
+  checkOver,
+  checkPages,
+  checkStatus,
+  checkValidResult,
+  checkWithin,
+  DECISION,
+  declaring,
+  DESCRIPTION,
+  driveBackground,
+  driveForeground,
+  END,
+  foregroundArb,
+  foregroundModel,
+  foregroundReached,
+  measuredBesides,
+  NO_THROW,
+  OVER,
+  OVER_HISTORIES,
+  type Page,
+  PAGES,
+  PIECE,
+  resolveBackground,
+  resolveForeground,
+  STATUS,
+  STATUS_HISTORIES,
+  TASK_AWAIT,
+  WHILE_RUNNING,
+  WITHIN,
+  WITHIN_HISTORIES,
+  withResult,
+} from "./bashOutputLimitsModel";
+
+const withinStates = [
+  "within the limits",
+  "exactly 300 lines",
+  "exactly 16384 bytes",
+  "a CRLF line end",
+  "a CRLF across chunks",
+  "a lone CR",
+  "unsafe text",
+  "both streams",
+  "stderr only",
+];
+oracleProperty({
+  id: "bash-output-within-the-limits",
+  owns: [
+    "src/node/services/tools/bash.ts#consumeOutputStream",
+    "src/node/services/tools/bash.ts#createLineHandler",
+    "src/node/services/tools/bash.ts#safeOutputText",
+    "src/node/services/tools/bash.ts#formatResult",
+  ],
+  law: {
+    statement:
+      "For every foreground output within the limits (at most 300 lines, each at most 1024 bytes, at most 16384 bytes in all, counted as written, a CRLF being one line end), the result's output is the output's safe text (ANSI SGR stripped, every C0 control but tab, DEL, U+FFFD and byte outside UTF-8 shown as \\xHH escapes of its bytes) with LF line ends and one final line end dropped, the result has no overflow note, and sanitizeUnknownForProviderOutput leaves that output unchanged.",
+    authority: `${DESCRIPTION}, read for its converse; bash.ts's splitter comment ("support both \\n and \\r\\n"); providerOutputSanitization.ts ("any other string keeps its full length"). ${DECISION}: exactly 300 lines and exactly 16384 bytes pass, bytes counted as written (DQ1 A); a CRLF is one line end shown as LF, a lone CR stays a line end (DQ2 A); bash makes its text safe character by character and counts the limits on raw bytes (DQ4 B).`,
+    limits:
+      "The time order of lines across stdout and stderr is not checked: streams switch only after the tool read the previous write, and a line left open at a switch is not generated.",
+  },
+  timeout: 300_000,
+  histories: {
+    arbitrary: foregroundArb,
+    runs: 100,
+    fixedSeeds: [1],
+    states: withinStates,
+    measured: measuredBesides(withinStates),
+    constructed: declaring(WITHIN_HISTORIES, withinStates),
+  },
+  resolve: resolveForeground,
+  reached: (plan, _trace, expected) => foregroundReached(plan, expected),
+  model: foregroundModel,
+  driver: driveForeground,
+  check: checkWithin,
+  calibrations: [
+    {
+      name: "a blank line after every CRLF line",
+      law: WITHIN,
+      history: { constructed: "150 CRLF lines in 1-byte chunks" },
+      corrupt: withResult((result) => ({
+        ...result,
+        output: `${String(result.output).replaceAll("\n", "\n\n")}\n`,
+      })),
+    },
+    {
+      name: "the last line missing",
+      law: WITHIN,
+      history: { constructed: "exactly 300 lines" },
+      corrupt: withResult((result) => {
+        const output = String(result.output);
+        return { ...result, output: output.slice(0, output.lastIndexOf("\n")) };
+      }),
+    },
+  ],
+});
+
+const overStates = [
+  "over a display limit",
+  "a hard stop at a long line",
+  "a hard stop at the file limit",
+  "a display limit before a hard stop",
+];
+oracleProperty({
+  id: "bash-output-over-a-limit",
+  owns: [
+    "src/node/services/tools/bash.ts#consumeOutputStream",
+    "src/node/services/tools/bash.ts#createLineHandler",
+    "src/node/services/tools/bash.ts#safeOutputText",
+    "src/node/services/tools/bash.ts#overflowToTempFile",
+  ],
+  law: {
+    statement:
+      "For every foreground output over a limit, the result's output is \"\", the note's [OUTPUT OVERFLOW - ...] line names the first limit passed with its line and numbers, and the file at the note's path holds the safe text of the output's first N lines, LF-joined, N being the count the note gives: every line (\"Full output (N lines)\"), unless the note says that reading stopped at line N + 1 and names the hard limit it passed there (a line over 1024 bytes, or a total over 102400 bytes).",
+    authority: `${DESCRIPTION} ("FAILS with no partial output"), and its note sentence ("the result's note then names the limit and the file that holds the output"). ${DECISION}: when the file is not the full output, the note says where it stopped (line K, which limit) and that the file holds the first N lines (DQ3 A); the limits count raw bytes as written (DQ1 A, DQ4 B).`,
+    limits:
+      "The tool may stop reading inside a line that passes a hard limit, so a hard limit's count is any count past the limit up to the whole line's; when two limits pass at one line, the note may name either.",
+  },
+  timeout: 300_000,
+  histories: {
+    arbitrary: foregroundArb,
+    runs: 100,
+    fixedSeeds: [1],
+    states: overStates,
+    measured: measuredBesides(overStates),
+    constructed: declaring(OVER_HISTORIES, overStates),
+  },
+  resolve: resolveForeground,
+  reached: (plan, _trace, expected) => foregroundReached(plan, expected),
+  model: foregroundModel,
+  driver: driveForeground,
+  check: checkOver,
+  calibrations: [
+    {
+      name: "shows the first 300 lines",
+      law: OVER,
+      history: { constructed: "400 lines and exit 7" },
+      corrupt: withResult((result) => ({
+        ...result,
+        output: Array.from({ length: 300 }, () => "word ").join("\n"),
+      })),
+    },
+    {
+      name: "the note claims every line when the file holds the first 5",
+      law: OVER,
+      history: { constructed: "a 1025-byte line at line 6" },
+      corrupt: withResult((result) => ({
+        ...result,
+        note: `${String(result.note).split("\n")[0]}\n\nFull output (11 lines) saved to <file>`,
+      })),
+    },
+  ],
+});
+
+const statusStates = [
+  "a failing command",
+  "a failing command over a limit",
+  "a hard stop at a long line",
+];
+oracleProperty({
+  id: "bash-output-status-is-the-commands",
+  owns: [
+    "src/node/services/tools/bash.ts#consumeOutputStream",
+    "src/node/services/tools/bash.ts#formatResult",
+    "src/node/services/tools/bash.ts#AT_FILE_LIMIT",
+    "src/node/services/tools/bash.ts#overflowToTempFile",
+  ],
+  law: {
+    statement:
+      "For every foreground command, overflow or not, the result's exitCode is the status the command exited with, success is true exactly when that status is 0, a failure's error names the status, and when the tool stopped reading at a hard limit the note says the command may have been cut short.",
+    authority: `${DESCRIPTION} ("FAILS"); toolDefinitions.ts BashToolSuccessSchema (success has exitCode 0); bash.ts formatResult ("Command exited with code N"). ${DECISION}: after an overflow the result keeps the command's status, and a hard-limit stop says the command may have been cut (DQ5 A).`,
+    limits:
+      "A command that ignores SIGPIPE is not modeled: the scripted command dies at its next write once the tool closed its streams. Timeouts and aborts are not generated.",
+  },
+  timeout: 300_000,
+  histories: {
+    arbitrary: foregroundArb,
+    runs: 100,
+    fixedSeeds: [1],
+    states: statusStates,
+    measured: measuredBesides(statusStates),
+    constructed: declaring(STATUS_HISTORIES, statusStates),
+  },
+  resolve: resolveForeground,
+  reached: (plan, _trace, expected) => foregroundReached(plan, expected),
+  model: foregroundModel,
+  driver: driveForeground,
+  check: checkStatus,
+  calibrations: [
+    {
+      name: "exit 7 reported as a success",
+      law: STATUS,
+      history: { constructed: "400 lines and exit 7" },
+      corrupt: withResult((result) => {
+        const { error: _error, ...rest } = result;
+        return { ...rest, success: true, exitCode: 0 };
+      }),
+    },
+  ],
+});
+
+const noThrowStates = ["within the limits", "over a display limit", "a hard stop at a long line"];
+oracleProperty({
+  id: "bash-output-valid-result",
+  owns: ["src/node/services/tools/bash.ts#formatResult", "src/node/services/tools/bash.ts#overflowToTempFile"],
+  law: {
+    statement:
+      "For every foreground script, execute resolves to a value that BashToolResultSchema accepts.",
+    authority: "toolDefinitions.ts: the bash tool's resultSchema, BashToolResultSchema.",
+    limits: "The wall time is not judged: the driver records it as 0 once it is a number.",
+  },
+  timeout: 300_000,
+  histories: {
+    arbitrary: foregroundArb,
+    runs: 100,
+    fixedSeeds: [1],
+    states: noThrowStates,
+    measured: measuredBesides(noThrowStates),
+    constructed: declaring(
+      [WITHIN_HISTORIES[0], OVER_HISTORIES[2], OVER_HISTORIES[7]],
+      noThrowStates
+    ),
+  },
+  resolve: resolveForeground,
+  reached: (plan, _trace, expected) => foregroundReached(plan, expected),
+  model: foregroundModel,
+  driver: driveForeground,
+  check: checkValidResult,
+  calibrations: [
+    {
+      name: "a success with exit code 7",
+      law: NO_THROW,
+      history: { constructed: "400 lines and exit 7" },
+      corrupt: withResult((result) => ({ ...result, success: true, exitCode: 7 })),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "bash-output-background-pages",
+  owns: [
+    "src/node/services/backgroundProcessManager.ts#takeBackgroundOutputPage",
+    "src/node/services/backgroundProcessManager.ts#takeLinesWithinByteCap",
+    "src/node/services/backgroundProcessManager.ts#takeLinePastWindow",
+    "src/node/services/backgroundProcessManager.ts#pageLineFilter",
+    "src/node/services/backgroundProcessManager.ts#nextLineDecision",
+    "src/node/services/backgroundProcessManager.ts#formatCappedReadNote",
+    "src/node/services/tools/bashTaskReport.ts#formatBashOutputReport",
+  ],
+  law: {
+    statement:
+      'For every background output and read timing (after exit, or while the process runs and then after exit), each unfiltered page holds at most 16384 bytes; each capped page\'s note names the call that reads the next part and says whether that part starts a new line or continues this one; joining the pages that way gives the output decoded as UTF-8 with its last "\\n" dropped, blank lines kept; and the task report of each page after exit reads back as its process id, status, exit code and output with trailing whitespace trimmed, inside a fence that no backtick run of the output closes.',
+    authority: `backgroundProcessManager.ts takeBackgroundOutputPage ("Nothing is dropped: the raw rest stays unread for the next read") and formatCappedReadNote ("so line-oriented output (JSONL) can be rebuilt exactly"); bashTaskReport.ts ("so literal \`\`\` lines can't terminate the block early"). ${DECISION}: reads after exit keep blank lines, as reads while running do (DQ6 A); the report's trim of trailing whitespace stays (DQ7 B); the background pages at 16384 bytes (DQ8 A).`,
+    limits:
+      'Filtered reads and monitors are not checked. A page that is not capped and returns "" may hold no line or one empty line, so both joins are accepted. Pages are decoded text: the safe text of the foreground is not promised here.',
+  },
+  timeout: 600_000,
+  histories: {
+    arbitrary: backgroundArb,
+    runs: 6,
+    fixedSeeds: [1],
+    bases: 1,
+    states: BACKGROUND_STATES,
+    constructed: [
+      {
+        name: "600 lines of 80 bytes after exit",
+        enters: ["read after exit", "more than a page"],
+        build: backgroundBuilt([bgSegment([PIECE.word], 80, END.lf, 600)], AFTER_EXIT, TASK_AWAIT),
+      },
+      {
+        name: "600 lines of 80 bytes while running, read with bash_output",
+        enters: ["read while running", "read with bash_output", "more than a page"],
+        build: backgroundBuilt(
+          [bgSegment([PIECE.cjk], 80, END.lf, 600)],
+          WHILE_RUNNING,
+          BASH_OUTPUT
+        ),
+      },
+      {
+        name: "a 40000-byte line after exit",
+        enters: ["read after exit", "a line longer than a page", "more than a page"],
+        build: backgroundBuilt([bgSegment([], 40000, END.lf, 1)], AFTER_EXIT, TASK_AWAIT),
+      },
+      {
+        name: "a 20001-byte line of é while running",
+        enters: [
+          "read while running",
+          "a long line of é",
+          "a line longer than a page",
+          "more than a page",
+        ],
+        build: backgroundBuilt(
+          [bgSegment([PIECE.word], 20001, END.lf, 1, 1)],
+          WHILE_RUNNING,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "a 70000-byte line after exit",
+        enters: [
+          "read after exit",
+          "a line longer than the read window",
+          "a line longer than a page",
+          "more than a page",
+        ],
+        build: backgroundBuilt(
+          [bgSegment([PIECE.word], 70000, END.lf, 1)],
+          AFTER_EXIT,
+          BASH_OUTPUT
+        ),
+      },
+      {
+        name: "blank lines after exit",
+        enters: ["read after exit", "blank lines", "no final line end"],
+        build: backgroundBuilt(
+          [
+            bgSegment([PIECE.word], 0, END.lf, 1),
+            bgSegment([], 0, END.lf, 3),
+            bgSegment([PIECE.word], 0, END.none, 1),
+          ],
+          AFTER_EXIT,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "a fence and backtick runs after exit",
+        enters: ["read after exit", "a fence in the output"],
+        build: backgroundBuilt(
+          [
+            bgSegment([PIECE.fence], 0, END.lf, 1),
+            bgSegment(
+              [PIECE.word, PIECE.backtick, PIECE.fence, PIECE.space, PIECE.space],
+              0,
+              END.lf,
+              2
+            ),
+            bgSegment([PIECE.space, PIECE.fence], 0, END.crlf, 1),
+          ],
+          AFTER_EXIT,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "no final line end while running",
+        enters: ["read while running", "no final line end"],
+        build: backgroundBuilt(
+          [
+            bgSegment([PIECE.word], 0, END.lf, 2),
+            bgSegment([PIECE.word, PIECE.space], 0, END.none, 1),
+          ],
+          WHILE_RUNNING,
+          BASH_OUTPUT
+        ),
+      },
+      {
+        name: "a page-long line and blank lines while running",
+        enters: ["read while running", "blank lines", "more than a page"],
+        build: backgroundBuilt(
+          [
+            bgSegment([], 16384, END.lf, 1),
+            bgSegment([], 0, END.lf, 2),
+            bgSegment([PIECE.word], 0, END.lf, 1),
+          ],
+          WHILE_RUNNING,
+          TASK_AWAIT
+        ),
+      },
+    ],
+  },
+  resolve: resolveBackground,
+  reached: (plan) => backgroundReached(plan),
+  model: backgroundModel,
+  driver: driveBackground,
+  check: checkPages,
+  calibrations: [
+    {
+      name: "a join that loses a split line's tail",
+      law: PAGES,
+      history: { constructed: "a 40000-byte line after exit" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "pages") return observation;
+          const pages = (observation.value as { returned: Page[] }).returned;
+          return { ...observation, value: { returned: pages.slice(0, -1) } };
+        }),
+    },
+    {
+      name: "a page of 16385 bytes",
+      law: PAGES,
+      difference: "holds 16385 bytes",
+      history: { constructed: "a 40000-byte line after exit" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "pages") return observation;
+          const pages = (observation.value as { returned: Page[] }).returned;
+          return {
+            ...observation,
+            value: {
+              returned: pages.map((page, index) =>
+                index === 0 ? { ...page, output: `${page.output}x` } : page
+              ),
+            },
+          };
+        }),
+    },
+    {
+      name: "a report whose ``` line closes the fence",
+      law: PAGES,
+      history: { constructed: "a fence and backtick runs after exit" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "reports"
+            ? {
+                ...observation,
+                value: (observation.value as string[]).map((report) =>
+                  report.replace(/^`{4,}text$/m, "```text").replace(/^`{4,}$/m, "```")
+                ),
+              }
+            : observation
+        ),
+    },
+  ],
+});
