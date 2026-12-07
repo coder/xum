@@ -44,6 +44,7 @@ function page(content: string): ArtifactReadResult {
     modifiedMs: 1_000,
     encoding: "utf8",
     content,
+    lossless: true,
   };
 }
 

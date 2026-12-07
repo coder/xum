@@ -37,7 +37,7 @@ function ok(
   path: string,
   content: string,
   encoding: "utf8" | "base64" = "utf8"
-): ArtifactReadResult {
+): Extract<ArtifactReadResult, { status: "ok" }> {
   return {
     status: "ok",
     path,
@@ -46,6 +46,7 @@ function ok(
     modifiedMs: 1,
     encoding,
     content,
+    lossless: true,
   };
 }
 
@@ -925,10 +926,26 @@ describe("ArtifactViewer renderers", () => {
   test("does not download text whose bytes were not valid UTF-8", async () => {
     // The backend decodes text with replacement characters (U+FFFD); re-encoding that string
     // would save different bytes than the file on disk, silently.
-    const view = renderArtifact("legacy.csv", { "legacy.csv": ok("legacy.csv", "caf\uFFFD,1") });
+    const view = renderArtifact("legacy.csv", {
+      "legacy.csv": { ...ok("legacy.csv", "caf\uFFFD,1"), lossless: false },
+    });
     expect(await view.findByText(/caf/)).toBeTruthy();
     expect(view.getByRole("button", { name: "Download artifact" }).hasAttribute("disabled")).toBe(
       true
+    );
+  });
+
+  test("downloads valid UTF-8 text that holds U+FFFD itself", async () => {
+    // A bundled HTML entity decoder writes U+FFFD literally: the file is valid UTF-8, and its
+    // content gives its bytes back exactly.
+    const view = renderArtifact("decoder.txt", {
+      "decoder.txt": ok("decoder.txt", 'const bad = "\uFFFD";'),
+    });
+    expect(await view.findByText(/const bad/)).toBeTruthy();
+    await waitFor(() =>
+      expect(view.getByRole("button", { name: "Download artifact" }).hasAttribute("disabled")).toBe(
+        false
+      )
     );
   });
 });
