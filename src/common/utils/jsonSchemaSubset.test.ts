@@ -230,4 +230,91 @@ describe("validateJsonSchemaSubset", () => {
       ],
     });
   });
+
+  const workflow = { requireObjectSchema: true };
+  const verdict = (schema: unknown) => validateJsonSchemaSubsetSchema(schema, workflow).success;
+
+  test("returns a verdict instead of throwing for a $schema it cannot load", () => {
+    for (const $schema of [
+      "https://json-schema.org/draft/2020-12/schema",
+      "http://json-schema.org/draft-04/schema#",
+      "not a schema",
+    ]) {
+      expect(verdict({ $schema, type: "object" })).toBe(false);
+    }
+    expect(verdict({ $schema: "http://json-schema.org/draft-07/schema#", type: "object" })).toBe(
+      true
+    );
+  });
+
+  test("gives the same verdict for a schema whose $id an earlier schema used", () => {
+    const first = { $id: "result", type: "object", properties: { a: { type: "string" } } };
+    const second = { $id: "result", type: "object", properties: { b: { type: "boolean" } } };
+    expect([verdict(first), verdict(second), verdict(second)]).toEqual([true, true, true]);
+  });
+
+  test("rejects $ref only in schema positions", () => {
+    expect(verdict({ type: "object", properties: { r: { not: { $ref: "#" } } } })).toBe(false);
+    expect(verdict({ type: "object", properties: { $ref: { type: "string" } } })).toBe(true);
+    expect(verdict({ type: "object", properties: { r: { const: { $ref: "x" } } } })).toBe(true);
+  });
+
+  test("reports what a strict workflow tool cannot send", () => {
+    const branch = { properties: { c: { type: "string" } } };
+    expect(verdict({ type: "object", anyOf: [{ type: "object" }] })).toBe(false);
+    expect(
+      verdict({ type: "object", properties: { b: { type: "string" } }, anyOf: [branch] })
+    ).toBe(false);
+    expect(verdict({ type: "object", dependentRequired: { a: ["b"] } })).toBe(false);
+    // An object that requires a name it does not declare: strict mode forbids that key.
+    const items = { allOf: [{ required: ["a"] }, { type: "object" }] };
+    expect(verdict({ type: "object", properties: { r: { type: "array", items } } })).toBe(false);
+  });
+
+  test("accepts required names declared through allOf or meant for the parent", () => {
+    expect(
+      verdict({
+        type: "object",
+        required: ["m"],
+        allOf: [{ properties: { m: { type: "string" } } }],
+      })
+    ).toBe(true);
+    // A property-less branch beside properties constrains the parent's own properties.
+    expect(
+      verdict({
+        type: "object",
+        properties: {
+          r: {
+            type: "object",
+            properties: { b: { type: "string" } },
+            anyOf: [{ type: "object", required: ["b"] }],
+          },
+        },
+      })
+    ).toBe(true);
+    // `not` is not sent to the provider, so its required names constrain nothing there.
+    expect(
+      verdict({
+        type: "object",
+        properties: { r: { type: "string", not: { type: "object", required: ["x"] } } },
+      })
+    ).toBe(true);
+  });
+
+  test("applies OpenAI's size limits to workflow schemas", () => {
+    let nested: Record<string, unknown> = {
+      type: "object",
+      properties: { leaf: { type: "string" } },
+    };
+    for (let level = 1; level < 11; level++) {
+      nested = { type: "object", properties: { next: nested } };
+    }
+    expect(verdict(nested)).toBe(false);
+    const enumValues = (count: number) => ({
+      type: "object",
+      properties: { e: { enum: Array.from({ length: count }, (_, i) => i) } },
+    });
+    expect(verdict(enumValues(1000))).toBe(true);
+    expect(verdict(enumValues(1001))).toBe(false);
+  });
 });

@@ -1,10 +1,17 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access */
+import Ajv from "ajv";
 import {
+  makeNullable,
+  sanitizeJsonSchemaForOpenAI,
   sanitizeToolSchemaForOpenAI,
   sanitizeMCPToolsForOpenAI,
   sanitizeWorkflowAgentReportSchemaForOpenAI,
+  schemaAcceptsNull,
 } from "./schemaSanitizer";
 import type { Tool } from "ai";
+
+const ajv = new Ajv({ strict: false });
+const accepts = (schema: unknown, value: unknown): boolean => ajv.validate(schema as object, value);
 
 // Test helper to access tool parameters
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -43,7 +50,7 @@ describe("schemaSanitizer", () => {
       expect(params.properties.content.minLength).toBeUndefined();
     });
 
-    it("should strip multiple unsupported properties", () => {
+    it("strips unsupported keywords and keeps the ones OpenAI supports", () => {
       const tool = {
         description: "Test tool",
         parameters: {
@@ -59,8 +66,8 @@ describe("schemaSanitizer", () => {
       const sanitized = sanitizeToolSchemaForOpenAI(tool);
       const params = getParams(sanitized);
 
-      expect(params.properties.name).toEqual({ type: "string" });
-      expect(params.properties.age).toEqual({ type: "number" });
+      expect(params.properties.name).toEqual({ type: "string", pattern: "^[a-z]+$" });
+      expect(params.properties.age).toEqual({ type: "number", minimum: 0, maximum: 150 });
     });
 
     it("should handle nested objects", () => {
@@ -84,7 +91,7 @@ describe("schemaSanitizer", () => {
       const sanitized = sanitizeToolSchemaForOpenAI(tool);
       const params = getParams(sanitized);
 
-      expect(params.properties.user.properties.email).toEqual({ type: "string" });
+      expect(params.properties.user.properties.email).toEqual({ type: "string", format: "email" });
     });
 
     it("should handle array items", () => {
@@ -107,31 +114,46 @@ describe("schemaSanitizer", () => {
       const params = getParams(sanitized);
 
       expect(params.properties.tags.items).toEqual({ type: "string" });
-      expect(params.properties.tags.minItems).toBeUndefined();
-      expect(params.properties.tags.maxItems).toBeUndefined();
+      expect(params.properties.tags.minItems).toBe(1);
+      expect(params.properties.tags.maxItems).toBe(10);
     });
 
-    it("should handle anyOf/oneOf schemas", () => {
+    it("strips inside anyOf branches but leaves oneOf branches as written", () => {
+      // Stripping inside oneOf can narrow it: branches that differ only by a dropped bound
+      // become equal, and a oneOf of equal branches accepts nothing.
       const tool = {
         description: "Test tool",
         parameters: {
           type: "object",
           properties: {
-            value: {
-              oneOf: [
+            either: {
+              anyOf: [
                 { type: "string", minLength: 1 },
                 { type: "number", minimum: 0 },
               ],
             },
+            exactlyOne: {
+              oneOf: [
+                { type: "string", maxLength: 3 },
+                { type: "string", minLength: 4 },
+              ],
+            },
           },
+          required: ["either", "exactlyOne"],
         },
       } as unknown as Tool;
 
       const sanitized = sanitizeToolSchemaForOpenAI(tool);
       const params = getParams(sanitized);
 
-      expect(params.properties.value.oneOf[0]).toEqual({ type: "string" });
-      expect(params.properties.value.oneOf[1]).toEqual({ type: "number" });
+      expect(params.properties.either.anyOf).toEqual([
+        { type: "string" },
+        { type: "number", minimum: 0 },
+      ]);
+      expect(params.properties.exactlyOne.oneOf).toEqual([
+        { type: "string", maxLength: 3 },
+        { type: "string", minLength: 4 },
+      ]);
     });
 
     it("should preserve required and type properties", () => {
@@ -290,9 +312,9 @@ describe("schemaSanitizer", () => {
       const sanitized = sanitizeToolSchemaForOpenAI(mcpTool);
       const schema = getInputSchema(sanitized);
 
-      // Unsupported properties should be stripped
+      // Unsupported keywords are stripped; OpenAI's supported bounds stay
       expect(schema.properties.content).toEqual({ type: "string" });
-      expect(schema.properties.count).toEqual({ type: "number" });
+      expect(schema.properties.count).toEqual({ type: "number", minimum: 0, maximum: 10 });
       // Supported properties should be preserved
       expect(schema.type).toBe("object");
       expect(schema.required).toEqual(["content", "count"]);
@@ -412,7 +434,109 @@ describe("schemaSanitizer", () => {
       });
       expect(getParams(sanitized.tool2).properties.count).toEqual({
         type: "number",
+        minimum: 0,
       });
     });
+  });
+
+  describe("schemaAcceptsNull and makeNullable", () => {
+    const forms: unknown[] = [
+      {},
+      true,
+      false,
+      { type: "string" },
+      { type: ["string", "null"], enum: ["a", "b"] },
+      { type: "string", const: "a" },
+      { const: null },
+      { enum: [null] },
+      { not: { type: "string" } },
+      { allOf: [{ type: "string" }, { minLength: 1 }] },
+      { anyOf: [{ type: "string" }, { type: "null" }] },
+      { oneOf: [{}, { type: "null" }] },
+      { oneOf: [{ type: "string" }, { type: "null" }] },
+      { if: { type: "null" }, then: false },
+      { if: { type: "string" }, else: { type: "number" } },
+    ];
+
+    it("reads null the way draft-07 validation does", () => {
+      for (const schema of forms) {
+        expect({ schema, acceptsNull: schemaAcceptsNull(schema) }).toEqual({
+          schema,
+          acceptsNull: accepts(schema, null),
+        });
+      }
+    });
+
+    it("widens every form to admit null and keeps the values it accepted", () => {
+      for (const schema of forms) {
+        const widened = makeNullable(schema);
+        expect({ schema, acceptsNull: accepts(widened, null) }).toEqual({
+          schema,
+          acceptsNull: true,
+        });
+        for (const value of ["a", "", 1, true, {}, []]) {
+          if (accepts(schema, value)) {
+            expect({ schema, value, accepted: accepts(widened, value) }).toEqual({
+              schema,
+              value,
+              accepted: true,
+            });
+          }
+        }
+      }
+    });
+  });
+
+  describe("workflow strict schema", () => {
+    it("leaves a property-less branch beside properties as written", () => {
+      const sanitized = sanitizeWorkflowAgentReportSchemaForOpenAI({
+        type: "object",
+        properties: { a: { type: "string" }, b: { type: "string" } },
+        anyOf: [{ required: ["a"] }, { type: "object", required: ["b"] }],
+      });
+
+      // Strict branches would forbid the parent's own properties a and b.
+      expect(sanitized.anyOf).toEqual([{ required: ["a"] }, { type: "object", required: ["b"] }]);
+      expect(accepts(sanitized, { a: "x", b: null })).toBe(true);
+    });
+
+    it("makes type-list objects strict and drops object size bounds", () => {
+      const sanitized = sanitizeWorkflowAgentReportSchemaForOpenAI({
+        type: "object",
+        properties: { meta: { type: ["object", "null"] } },
+        required: ["meta"],
+        minProperties: 1,
+      });
+
+      expect(sanitized).toEqual({
+        type: "object",
+        properties: {
+          meta: { type: ["object", "null"], additionalProperties: false, required: [] },
+        },
+        required: ["meta"],
+        additionalProperties: false,
+      });
+    });
+
+    it("merges an allOf property named __proto__ as an own key", () => {
+      const schema = JSON.parse(
+        '{"type":"object","allOf":[{"properties":{"__proto__":{"type":"string"}}}]}'
+      ) as Record<string, unknown>;
+
+      const properties = sanitizeWorkflowAgentReportSchemaForOpenAI(schema).properties as object;
+
+      expect(Object.hasOwn(properties, "__proto__")).toBe(true);
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+    });
+  });
+
+  it("drops propertyNames, which @ai-sdk/openai refuses unless it is a string schema", () => {
+    const sanitized = sanitizeJsonSchemaForOpenAI({
+      type: "object",
+      properties: { labels: { type: "object", propertyNames: false } },
+      propertyNames: { type: "integer" },
+    });
+
+    expect(JSON.stringify(sanitized)).not.toContain("propertyNames");
   });
 });

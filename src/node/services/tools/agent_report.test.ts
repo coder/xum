@@ -209,6 +209,53 @@ describe("agent_report tool", () => {
     });
   });
 
+  it("treats the strict null of an optional enum as omitted when the enum rejects null", async () => {
+    using tempDir = new TestTempDir("test-agent-report-tool-optional-enum-null");
+    const tool = createAgentReportTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
+      taskService: {
+        reportAgentProgress: mock(() => Promise.resolve()),
+      } as unknown as TaskService,
+      workflowAgentOutputSchema: {
+        type: "object",
+        required: ["code"],
+        properties: {
+          code: { type: "string" },
+          // OpenAI's nullable example, yet the enum still rejects null.
+          status: { type: ["string", "null"], enum: ["open", "done"] },
+        },
+        additionalProperties: false,
+      },
+    });
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!({ code: "ABC", status: null }, mockToolCallOptions)
+    );
+
+    expect(result).toEqual({ success: true, message: "Update sent to the parent workspace." });
+  });
+
+  it("keeps an omitted field named after an Object.prototype member absent", async () => {
+    using tempDir = new TestTempDir("test-agent-report-tool-prototype-named-field");
+    const tool = createAgentReportTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
+      taskService: {
+        reportAgentProgress: mock(() => Promise.resolve()),
+      } as unknown as TaskService,
+      workflowAgentOutputSchema: {
+        type: "object",
+        required: ["code"],
+        properties: { code: { type: "string" }, constructor: { type: "string" } },
+      },
+    });
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!({ code: "ABC" }, mockToolCallOptions)
+    );
+
+    expect(result).toEqual({ success: true, message: "Update sent to the parent workspace." });
+  });
+
   it("treats strict-provider nulls inside union branch fields as omitted", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-union-optional-null-fields");
     const tool = createAgentReportTool({
