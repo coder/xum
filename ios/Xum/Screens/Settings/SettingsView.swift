@@ -188,8 +188,11 @@ struct SettingsView: View {
             pageLink(.sandbox) { Self.rowLabel(icon: "shield.lefthalf.filled", title: "Sandbox & limits") }
             pageLink(.projectTrust) { Self.rowLabel(icon: "checkmark.shield", title: "Project trust") }
             pageLink(.secrets) { Self.rowLabel(icon: "lock", title: "Secrets") }
-            pageLink(.serverAccess) {
-                Self.rowLabel(icon: "shield", title: "Server access", value: stats.sessionCount.map { "\($0) sessions" })
+            // The demo has no sessions or network address to manage.
+            if !model.inDemo {
+                pageLink(.serverAccess) {
+                    Self.rowLabel(icon: "shield", title: "Server access", value: stats.sessionCount.map { "\($0) sessions" })
+                }
             }
         } header: {
             SectionLabel("Workspaces & security").textCase(nil).padding(.horizontal, -16)

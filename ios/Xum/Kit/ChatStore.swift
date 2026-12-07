@@ -1209,7 +1209,7 @@ final class ChatStore {
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
-                 fromComposer: Bool = true) async {
+                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = []) async {
         // One at a time: a second Send while this one starts would compact twice.
         guard !compacting else { return }
         compacting = true
@@ -1227,7 +1227,7 @@ final class ChatStore {
         }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
-                                                   compactDefaults: config?["agentAiDefaults"]?["compact"])
+                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs)
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }

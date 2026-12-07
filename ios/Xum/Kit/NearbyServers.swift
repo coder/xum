@@ -25,9 +25,26 @@ final class NearbyServers {
     private var browser: NWBrowser?
     private var resolvers: [String: NWConnection] = [:]
     private var users = 0
+    /// No browse runs while this is set (the demo is current), so the demo never causes the
+    /// local-network prompt. Screens still count: the browse starts once it clears.
+    var suspended = false { didSet { sync() } }
+    var isBrowsing: Bool { browser != nil }
 
     func start() {
         users += 1
+        sync()
+    }
+
+    func stop() {
+        users = max(users - 1, 0)
+        sync()
+    }
+
+    private func sync() {
+        if users > 0, !suspended { browse() } else { end() }
+    }
+
+    private func browse() {
         guard browser == nil else { return }
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil), using: .tcp)
         b.stateUpdateHandler = { [weak self] state in
@@ -40,9 +57,8 @@ final class NearbyServers {
         b.start(queue: .main)
     }
 
-    func stop() {
-        users = max(users - 1, 0)
-        guard users == 0 else { return }
+    private func end() {
+        guard browser != nil else { return }
         browser?.cancel()
         browser = nil
         resolvers.values.forEach { $0.cancel() }

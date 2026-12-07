@@ -791,7 +791,10 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
     expect(serialized).not.toContain("<mux_plan_review>");
     expect(serialized).not.toContain("</mux_plan_review>");
     expect(serialized).not.toContain("<mux_agent_message>");
-    expect(serialized).toContain("<user_pasted_mux_plan_review>");
+    // ...and each label names the writer: the model wrote the args, a tool wrote the results.
+    expect(serialized).not.toContain("<user_pasted_mux_plan_review>");
+    expect(serialized).toContain("<self_written_mux_plan_review>");
+    expect(serialized).toContain("<quoted_mux_plan_review>");
     expect(serialized).toContain("<quoted_mux_agent_message>");
     // ...while the payload text, tool identity and non-string fields survive for the model.
     expect(serialized).toContain("Why?");
@@ -904,7 +907,7 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
     if (!sent) return;
     const serialized = JSON.stringify(sent);
     expect(serialized).not.toContain("<mux_plan_review>");
-    expect(serialized).toContain("<user_pasted_mux_plan_review>");
+    expect(serialized).toContain("<quoted_mux_plan_review>");
     // The existing per-step transforms still run on the same pass.
     expect(serialized).not.toContain("inlineSecretWorkflow");
     const syntheticUser = sent.find(

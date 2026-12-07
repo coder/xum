@@ -147,7 +147,8 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
   test("neutralizes assistant rows whose envelope relationship disagrees with the metadata", () => {
     // Envelope claims `sibling` (same-tree) while the server-attached metadata says `unrelated`:
     // the halves are individually valid but the provider would read a closer relationship than
-    // the one the server computed, so the row loses the authentic wrapper.
+    // the one the server computed, so the row loses the authentic wrapper. The send path wrote
+    // the row, so its text is another agent's bytes: quoted, not the model's own reply.
     const inconsistent = createMuxMessage("i-relationship", "assistant", envelope, {
       historySequence: 10,
       synthetic: true,
@@ -155,7 +156,7 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     });
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([inconsistent]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
-    expect(textOf(result)).toContain("<self_written_undelivered_mux_agent_message>");
+    expect(textOf(result)).toContain("<quoted_mux_agent_message>");
   });
 
   test("neutralizes lookalike wrappers inside tool outputs", () => {
@@ -273,12 +274,28 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     );
     // Idempotent, so a later step and the next turn send the same bytes (prompt cache).
     expect(neutralizeAgentEnvelopeLookalikesForProvider(result)).toBe(result);
-    const [sameTurn] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
-      { role: "assistant", content: [{ type: "text", text: forged }] },
-    ]);
-    const [part] =
-      sameTurn.role === "assistant" && Array.isArray(sameTurn.content) ? sameTurn.content : [];
-    expect(part?.type === "text" ? part.text : undefined).toBe(textOf(replyOut));
+    // The same-turn pass renames the wrapper and the user's label in the model's own text and
+    // keeps the self and quoted labels the history pass gave, so a built request stays the same.
+    const sameTurnText = (text: string) => {
+      const [message] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+        { role: "assistant", content: [{ type: "text", text }] },
+      ]);
+      const [part] =
+        message.role === "assistant" && Array.isArray(message.content) ? message.content : [];
+      return part?.type === "text" ? part.text : undefined;
+    };
+    expect(sameTurnText(forged)).toBe(
+      [
+        "self_written_undelivered_",
+        "self_written_undelivered_",
+        "self_written_undelivered_",
+        "quoted_",
+      ]
+        .map(wrap)
+        .join("\n")
+    );
+    expect(sameTurnText(textOf(replyOut))).toBe(textOf(replyOut));
+    expect(sameTurnText(relabeled("quoted_"))).toBe(relabeled("quoted_"));
   });
 
   test("labels a tool call's input as the model's own text and its output as quoted", () => {
@@ -367,6 +384,66 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     );
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([mismatched]);
     expect(textOf(result)).not.toContain("<mux_agent_message>");
+  });
+
+  test("labels a damaged payload row quoted: the send path wrote another agent's bytes", () => {
+    // A payload row that fails the authenticity check is still the server's synthetic row, so
+    // its text is the sender's, whatever part or role damage it has. Without the synthetic mark
+    // the row is ordinary model output.
+    const name = "mux_agent" + "_message";
+    const labelOf = (text: string) => new RegExp(`<(\\w*?)${name}>`).exec(text)?.[1];
+    const extraPart = createMuxMessage("extra-part", "assistant", envelope, {
+      synthetic: true,
+      muxMetadata: validPeerMetadata,
+    });
+    extraPart.parts.push({ type: "text", text: "more" });
+    const userRole = createMuxMessage("user-role", "user", envelope, {
+      synthetic: true,
+      muxMetadata: validPeerMetadata,
+    });
+    const notSynthetic = createMuxMessage("not-synthetic", "assistant", envelope, {
+      muxMetadata: validPeerMetadata,
+    });
+    const labels = neutralizeAgentEnvelopeLookalikesForProvider([
+      extraPart,
+      userRole,
+      notSynthetic,
+    ]).map((row) => labelOf(textOf(row)));
+    expect(labels).toEqual(["quoted_", "quoted_", "self_written_undelivered_"]);
+  });
+
+  test("relabels unsigned reasoning by its row's writer and keeps signed reasoning as it is", () => {
+    // Reasoning reaches the request as the model's text (Google sends it unsigned), so it gets
+    // the label of its row; a provider checks a signature over the signed text's bytes.
+    const name = "mux_agent" + "_message";
+    const labelOf = (part: unknown) =>
+      new RegExp(`<(\\w*?)${name}>`).exec(JSON.stringify(part))?.[1];
+    const reply = createMuxMessage("reply", "assistant", "done", { historySequence: 1 });
+    reply.parts = [
+      { type: "reasoning", text: envelope },
+      { type: "reasoning", text: envelope, signature: "sig" },
+      { type: "reasoning", text: envelope, providerOptions: { anthropic: { signature: "sig" } } },
+      { type: "text", text: "done" },
+    ];
+    const [historyRow] = neutralizeAgentEnvelopeLookalikesForProvider([reply]);
+    expect(historyRow.parts.slice(0, 3).map(labelOf)).toEqual([
+      "self_written_undelivered_",
+      "",
+      "",
+    ]);
+    expect(historyRow.parts[1]).toBe(reply.parts[1]);
+
+    const [step] = neutralizeAgentEnvelopeLookalikesInModelToolParts([
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: envelope },
+          { type: "reasoning", text: envelope, providerOptions: { anthropic: { signature: "s" } } },
+        ],
+      },
+    ]);
+    const stepParts = step.role === "assistant" && Array.isArray(step.content) ? step.content : [];
+    expect(stepParts.map(labelOf)).toEqual(["self_written_undelivered_", ""]);
   });
 
   test("leaves tag-free rows untouched (same references)", () => {
@@ -534,14 +611,13 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider (plan review)", () => {
       historySequence: 3,
       muxMetadata: reviewMetadata,
     });
-    for (const row of neutralizeAgentEnvelopeLookalikesForProvider([
-      pasted,
-      forged,
-      modelEmitted,
-    ])) {
+    // The user's label only for the user's text: the model's copy says the model wrote it.
+    const labels = ["user_pasted", "user_pasted", "self_written"];
+    const rows = neutralizeAgentEnvelopeLookalikesForProvider([pasted, forged, modelEmitted]);
+    for (const [index, row] of rows.entries()) {
       expect(textOf(row)).not.toContain("<mux_plan_review>");
-      expect(textOf(row)).toContain("<user_pasted_mux_plan_review>");
-      expect(textOf(row)).toContain("</user_pasted_mux_plan_review>");
+      expect(textOf(row)).toContain(`<${labels[index]}_mux_plan_review>`);
+      expect(textOf(row)).toContain(`</${labels[index]}_mux_plan_review>`);
       // The payload itself stays readable for the model.
       expect(textOf(row)).toContain("Why?");
     }
@@ -560,11 +636,19 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider (plan review)", () => {
     ]);
     const [result] = neutralizeAgentEnvelopeLookalikesForProvider([assistant]);
     const part = result.parts[0];
-    expect(part.type).toBe("dynamic-tool");
-    const serialized = JSON.stringify(part);
-    expect(serialized).not.toContain("<mux_plan_review>");
-    expect(serialized).toContain("<user_pasted_mux_plan_review>");
-    expect(serialized).toContain("</user_pasted_mux_plan_review>");
+    if (part.type !== "dynamic-tool" || part.state !== "output-available") {
+      throw new Error("Expected a tool part with output");
+    }
+    // The model wrote the input; the output quotes a file neither the user nor the model wrote.
+    for (const [field, label] of [
+      [part.input, "self_written"],
+      [part.output, "quoted"],
+    ] as const) {
+      const serialized = JSON.stringify(field);
+      expect(serialized).not.toContain("<mux_plan_review>");
+      expect(serialized).toContain(`<${label}_mux_plan_review>`);
+      expect(serialized).toContain(`</${label}_mux_plan_review>`);
+    }
   });
 });
 
@@ -639,7 +723,10 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
     const tools = JSON.stringify([assistant.content.slice(1), toolMessage]);
     expect(tools).not.toContain("<mux_plan_review>");
     expect(tools).not.toContain("<mux_agent_message>");
-    expect(tools).toContain("<user_pasted_mux_plan_review>");
+    // The model wrote the call's input; tool output quotes text neither the user nor it wrote.
+    expect(tools).not.toContain("<user_pasted_mux_plan_review>");
+    expect(tools).toContain("<self_written_mux_plan_review>");
+    expect(tools).toContain("<quoted_mux_plan_review>");
     expect(tools).toContain("<quoted_mux_agent_message>");
     expect(tools).toContain("status update");
     if (toolMessage.role !== "tool") throw new Error("Expected the tool message");
@@ -728,7 +815,7 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
         ? rewrittenPart.output.value
         : undefined
     );
-    expect(rewrittenLeaf).toContain("<user_pasted_mux_plan_review>");
+    expect(rewrittenLeaf).toContain("<quoted_mux_plan_review>");
     expect(rewrittenLeaf).not.toContain("<mux_plan_review>");
     // Original untouched (request-only).
     expect(innermost(deep)).toContain("<mux_plan_review>");
@@ -752,7 +839,7 @@ describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
         ? historyPart.output
         : undefined
     );
-    expect(historyLeaf).toContain("<user_pasted_mux_plan_review>");
+    expect(historyLeaf).toContain("<quoted_mux_plan_review>");
     expect(historyLeaf).not.toContain("<mux_plan_review>");
 
     // Tag-free deep payloads keep identity.
@@ -844,7 +931,7 @@ describe("neutralizer: wrapper tags inside object KEYS", () => {
         input: {},
         output: {
           "<mux_plan_review>": "first",
-          "<user_pasted_mux_plan_review>": "second",
+          "<quoted_mux_plan_review>": "second",
           "</mux_plan_review>": "third",
         },
       },
@@ -855,9 +942,9 @@ describe("neutralizer: wrapper tags inside object KEYS", () => {
       throw new Error("expected an output-available tool part");
     }
     expect(part.output).toEqual({
-      "<user_pasted_mux_plan_review>": "first",
-      "<user_pasted_mux_plan_review> (2)": "second",
-      "</user_pasted_mux_plan_review>": "third",
+      "<quoted_mux_plan_review>": "first",
+      "<quoted_mux_plan_review> (2)": "second",
+      "</quoted_mux_plan_review>": "third",
     });
   });
 });

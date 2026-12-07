@@ -713,8 +713,8 @@ describeIntegration("workspace.planReview", () => {
     expect(toolResults).toHaveLength(1);
     const toolText = contentText(toolResults[0]);
     expect(toolText).toContain("SENTINEL-FILE-BODY");
-    expect(toolText).toContain("<user_pasted_mux_plan_review>");
-    expect(toolText).toContain("</user_pasted_mux_plan_review>");
+    expect(toolText).toContain("<quoted_mux_plan_review>");
+    expect(toolText).toContain("</quoted_mux_plan_review>");
     expect(toolText).not.toContain("<mux_plan_review>");
     expect(toolText).not.toContain("</mux_plan_review>");
 
@@ -757,8 +757,8 @@ describeIntegration("workspace.planReview", () => {
 
     /** Neutralized wrapper and an intact fence on an inlined SVG text part. */
     const expectNeutralizedSvg = (text: string) => {
-      expect(text).toContain("<user_pasted_mux_plan_review>");
-      expect(text).toContain("</user_pasted_mux_plan_review>");
+      expect(text).toContain("<quoted_mux_plan_review>");
+      expect(text).toContain("</quoted_mux_plan_review>");
       // Opening fence longer than every backtick run in the body, closed exactly once, at the end.
       const opening = /^(`{3,})svg$/m.exec(text);
       expect(opening).not.toBeNull();

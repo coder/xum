@@ -127,6 +127,21 @@ describe("AgentPeerMessageBroker", () => {
     expect(sibling.triggerLabel).toBe("Family message notification from sibling task sender");
   });
 
+  test("caps a title on whole characters", () => {
+    const { broker } = createHarness();
+    const max = TASK_FAMILY_MESSAGE_MAX_TITLE_CHARS;
+    // An emoji whose two UTF-16 units straddle the cap is dropped whole, never halved: a lone
+    // half is invalid text in the provider request.
+    const straddling = `${"a".repeat(max - 1)}😀tail`;
+    expect(broker.capTitle(straddling)).toBe(`${"a".repeat(max - 1)}…`);
+    // An emoji that ends right at the cap fits.
+    const fitting = `${"a".repeat(max - 2)}😀tail`;
+    expect(broker.capTitle(fitting)).toBe(`${"a".repeat(max - 2)}😀…`);
+    // A lone surrogate already in the title is a character of its own and stays.
+    const lone = `${"a".repeat(max - 1)}\ud83dbc`;
+    expect(broker.capTitle(lone)).toBe(`${"a".repeat(max - 1)}\ud83d…`);
+  });
+
   test.each([
     { relation: "target_ancestor", relationship: "descendant" },
     { relation: "peer", relationship: "sibling" },

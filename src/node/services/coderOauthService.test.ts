@@ -9,6 +9,7 @@ import type { WindowService } from "@/node/services/windowService";
 import type { ProviderModelEntry } from "@/common/orpc/types";
 import type { CoderOauthAuth } from "@/node/utils/coderOauthAuth";
 import { CODER_GATEWAY_DEFAULT_PROVIDER_NAMES } from "@/common/constants/coderOAuth";
+import { createGatewayRouting } from "@/common/utils/providers/gatewayModelCatalog";
 import { CoderOauthService } from "./coderOauthService";
 
 // ---------------------------------------------------------------------------
@@ -3064,7 +3065,7 @@ describe("CoderOauthService", () => {
       expect(waitResult.success).toBe(true);
 
       // Login discovers provider instances only; the catalog loads on demand.
-      expect(await service.refreshModels()).toEqual(Ok(undefined));
+      expect(await service.refreshModels()).toEqual(Ok({}));
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
       // The list is byte-for-byte what the user had; the catalog is complete;
       // the legacy tombstone is untouched; both writes flag the new contract.
@@ -3147,7 +3148,7 @@ describe("CoderOauthService", () => {
       expect(waitResult.success).toBe(true);
 
       // Login discovers provider instances only; the catalog loads on demand.
-      expect(await service.refreshModels()).toEqual(Ok(undefined));
+      expect(await service.refreshModels()).toEqual(Ok({}));
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
       // `models` untouched (no write at all); only the catalog was refreshed.
       expect(coderSection.models).toEqual([
@@ -3403,7 +3404,7 @@ describe("CoderOauthService", () => {
       // The login's discovery holds the catalog refresh mutex while it lists, so the explicit
       // load below queues behind it. Wait for that listing itself, not a wall-clock poll.
       await loginDiscoveryListing;
-      expect(await service.refreshModels()).toEqual(Ok(undefined));
+      expect(await service.refreshModels()).toEqual(Ok({}));
 
       expect(afterLoginDiscovery?.probes).toEqual([]);
       expect(afterLoginDiscovery?.coder.discoveredModels).toBeUndefined();
@@ -3535,7 +3536,7 @@ describe("CoderOauthService", () => {
       expect(waitResult.success).toBe(true);
 
       // Login discovers provider instances only; the catalog loads on demand.
-      expect(await service.refreshModels()).toEqual(Ok(undefined));
+      expect(await service.refreshModels()).toEqual(Ok({}));
       return deps.providersConfig.coder as Record<string, unknown>;
     }
 
@@ -3677,7 +3678,7 @@ describe("CoderOauthService", () => {
       expect(waitResult.success).toBe(true);
 
       // Both catalogs land, in deterministic origin order, despite the stall.
-      expect(await service.refreshModels()).toEqual(Ok(undefined));
+      expect(await service.refreshModels()).toEqual(Ok({}));
       const currentCoderSection = () => deps.providersConfig.coder as Record<string, unknown>;
       expect(currentCoderSection().discoveredModels).toEqual([
         "anthropic/claude-sonnet-4-5",
@@ -4185,11 +4186,33 @@ describe("CoderOauthService", () => {
       });
 
       const result = await service.refreshModels();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain("anthropic (HTTP 502)");
-        expect(result.error).not.toContain("openai");
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.warning).toContain("anthropic (HTTP 502)");
+        expect(result.data.warning).not.toContain("openai");
       }
+    });
+
+    it("fails the load when a provider fails and no other provider returns a model", async () => {
+      deps.providersConfig = {
+        coder: { deploymentUrl: DEPLOYMENT_URL, coderOauth: validAuth() },
+      };
+      mockFetch((input) => {
+        const url = fetchUrl(input);
+        if (url === `${DEPLOYMENT_URL}/api/v2/ai/providers`) {
+          return Promise.resolve(aiProvidersResponse());
+        }
+        if (url === `${DEPLOYMENT_URL}/api/v2/aibridge/anthropic/v1/models`) {
+          return Promise.resolve(new Response("bad gateway", { status: 502 }));
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      });
+
+      // Nothing to read back as a catalog: the catalog stays unknown.
+      expect((await service.refreshModels()).success).toBe(false);
+      const coderSection = deps.providersConfig.coder as Record<string, unknown>;
+      expect(coderSection.discoveredModels).toBeUndefined();
+      expect(coderSection.staleDiscoveredModels).toBeUndefined();
     });
 
     it("serializes concurrent refresh runs so a slower run cannot commit stale results", async () => {
@@ -4470,6 +4493,35 @@ describe("CoderOauthService", () => {
       expect(coderSection.coderCatalogGeneration).toBe(1);
     });
 
+    it("refreshProviders prunes a partly loaded catalog too", async () => {
+      deps.providersConfig = {
+        coder: {
+          deploymentUrl: DEPLOYMENT_URL,
+          coderOauth: validAuth(),
+          staleDiscoveredModels: ["anthropic/claude-sonnet-4-5", "removed/gpt-5"],
+          discoveredProviders: [
+            { name: "anthropic", type: "anthropic" },
+            { name: "removed", type: "openai" },
+          ],
+        },
+      };
+      mockFetch((input) => {
+        const url = fetchUrl(input);
+        if (url === `${DEPLOYMENT_URL}/api/v2/ai/providers`) {
+          return Promise.resolve(
+            jsonResponse([{ name: "anthropic", type: "anthropic", enabled: true }])
+          );
+        }
+        return Promise.resolve(new Response(`unexpected url: ${url}`, { status: 500 }));
+      });
+
+      expect(await service.refreshProviders()).toEqual(Ok(undefined));
+
+      const coderSection = deps.providersConfig.coder as Record<string, unknown>;
+      expect(coderSection.staleDiscoveredModels).toEqual(["anthropic/claude-sonnet-4-5"]);
+      expect(coderSection.discoveredModels).toBeUndefined();
+    });
+
     it("refreshProviders refuses to commit when another process committed mid-flight", async () => {
       deps.providersConfig = {
         coder: { deploymentUrl: DEPLOYMENT_URL, coderOauth: validAuth() },
@@ -4520,15 +4572,16 @@ describe("CoderOauthService", () => {
       ]);
     });
 
-    it("keeps a fresh catalog unknown when any provider fails transiently", async () => {
-      // Fresh login state: discoveredModels absent (catalog unknown, routing
-      // fails open). One provider succeeds, the other errors after retries.
-      // Persisting the partial list as discoveredModels would read as an
-      // authoritative catalog and block every model of the failed provider
-      // until the next refresh; the authoritative marker must stay absent so
-      // routing stays fail-open. The healthy provider's fetched entries are
-      // carried in staleDiscoveredModels (never in the user-managed models
-      // list) so a later inconclusive refresh can carry them forward. The
+    it("loads the other providers' catalogs when one provider fails transiently", async () => {
+      // #5659. Fresh login state: discoveredModels absent (catalog unknown,
+      // routing fails open). One provider succeeds, the other errors after
+      // retries. Persisting the partial list as discoveredModels would read
+      // as an authoritative catalog and block every model of the failed
+      // provider until the next refresh; the authoritative marker must stay
+      // absent. The healthy provider's fetched entries are carried in
+      // staleDiscoveredModels (never in the user-managed models list), which
+      // routing reads as a partial catalog: the healthy provider is gated and
+      // the failed one stays fail-open. The
       // authoritative provider LISTING is conclusive independently of the
       // catalogs, so it is still persisted — custom-named instances must stay
       // resolvable for manually added models.
@@ -4536,6 +4589,7 @@ describe("CoderOauthService", () => {
         coder: { deploymentUrl: DEPLOYMENT_URL, coderOauth: validAuth() },
       };
 
+      let openaiHealthy = false;
       mockFetch((input) => {
         const url = fetchUrl(input);
         if (url === `${DEPLOYMENT_URL}/api/v2/ai/providers`) {
@@ -4550,13 +4604,22 @@ describe("CoderOauthService", () => {
           return Promise.resolve(jsonResponse({ data: [{ id: "claude-sonnet-4-5" }] }));
         }
         if (url === `${DEPLOYMENT_URL}/api/v2/aibridge/openai/v1/models`) {
-          return Promise.resolve(new Response("gateway overloaded", { status: 500 }));
+          return Promise.resolve(
+            openaiHealthy
+              ? jsonResponse({ data: [{ id: "gpt-5" }] })
+              : new Response("gateway overloaded", { status: 500 })
+          );
         }
         return Promise.resolve(new Response(`unexpected url: ${url}`, { status: 500 }));
       });
+      const routesThroughCoder = (modelId: string) =>
+        createGatewayRouting(deps.providersConfig).isGatewayModelAccessible("coder", modelId);
 
       const result = await service.refreshModels();
-      expect(result.success).toBe(false);
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.warning).toContain("openai (HTTP 500)");
+      }
 
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
       expect(coderSection.discoveredModels).toBeUndefined();
@@ -4567,6 +4630,20 @@ describe("CoderOauthService", () => {
         { name: "prod-anthropic", type: "anthropic" },
         { name: "openai", type: "openai" },
       ]);
+      expect(routesThroughCoder("prod-anthropic/claude-sonnet-4-5")).toBe(true);
+      expect(routesThroughCoder("prod-anthropic/claude-opus-4-6")).toBe(false);
+      expect(routesThroughCoder("openai/gpt-4")).toBe(true);
+
+      // The failed provider recovers: the catalog becomes authoritative.
+      openaiHealthy = true;
+      expect(await service.refreshModels()).toEqual(Ok({}));
+      const recovered = deps.providersConfig.coder as Record<string, unknown>;
+      expect(recovered.discoveredModels).toEqual([
+        "prod-anthropic/claude-sonnet-4-5",
+        "openai/gpt-5",
+      ]);
+      expect(recovered.staleDiscoveredModels).toBeUndefined();
+      expect(routesThroughCoder("openai/gpt-4")).toBe(false);
     });
 
     it("persists the authoritative provider listing when every catalog fetch fails", async () => {
@@ -4602,13 +4679,13 @@ describe("CoderOauthService", () => {
       ]);
     });
 
-    it("flips the catalog to unknown when a newly listed provider's first fetch fails", async () => {
+    it("keeps the loaded providers gated when a newly listed provider's first fetch fails", async () => {
       // A KNOWN catalog + an admin-added provider whose first catalog fetch
       // errors: the new provider has no prior state to carry forward, so
       // persisting the other providers' lists would read as an authoritative
       // catalog that blocks every model of the new provider. The catalog
-      // must flip to unknown (fail-open) — losing one refresh's worth of
-      // data — while manual entries and the authoritative listing persist.
+      // must become partial: the new provider fails open, the others stay
+      // gated, and manual entries and the authoritative listing persist.
       deps.providersConfig = {
         coder: {
           deploymentUrl: DEPLOYMENT_URL,
@@ -4643,11 +4720,15 @@ describe("CoderOauthService", () => {
       });
 
       const result = await service.refreshModels();
-      expect(result.success).toBe(false);
+      expect(result.success).toBe(true);
 
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
-      // Catalog unknown: vertex models stay reachable through fail-open routing.
+      // No authoritative marker: vertex models stay reachable through fail-open routing.
       expect(coderSection.discoveredModels).toBeUndefined();
+      const routing = createGatewayRouting(deps.providersConfig);
+      expect(routing.isGatewayModelAccessible("coder", "vertex/gemini-pro")).toBe(true);
+      expect(routing.isGatewayModelAccessible("coder", "anthropic/claude-new")).toBe(true);
+      expect(routing.isGatewayModelAccessible("coder", "anthropic/claude-gone")).toBe(false);
       // The user-managed list is untouched (edited object AND the plain entry
       // the fresh fetch no longer lists); the healthy provider's fetched
       // catalog is carried in the stale marker only.
@@ -4689,7 +4770,7 @@ describe("CoderOauthService", () => {
       });
 
       const result = await service.refreshModels();
-      expect(result.success).toBe(false);
+      expect(result.success).toBe(true);
 
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
       expect(coderSection.discoveredModels).toBeUndefined();
@@ -4748,8 +4829,9 @@ describe("CoderOauthService", () => {
       // After an inconclusive refresh the authoritative catalog is gone and
       // only staleDiscoveredModels remains. A second refresh where the same
       // provider flakes again must carry those entries forward instead of
-      // dropping them: the stale marker is the carry-forward source, while
-      // the catalog stays fail-open. The user-managed list plays no part.
+      // dropping them: the stale marker is the carry-forward source, and the
+      // flaky provider stays gated by them. The user-managed list plays no
+      // part in the carry-forward.
       deps.providersConfig = {
         coder: {
           deploymentUrl: DEPLOYMENT_URL,
@@ -4783,10 +4865,10 @@ describe("CoderOauthService", () => {
       });
 
       const result = await service.refreshModels();
-      expect(result.success).toBe(false);
+      expect(result.success).toBe(true);
 
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
-      // Catalog still unknown (fail-open); the healthy provider's fresh list
+      // Still no authoritative marker; the healthy provider's fresh list
       // and the flaky provider's stale entries are carried in the marker.
       expect(coderSection.discoveredModels).toBeUndefined();
       expect(coderSection.models).toEqual(["openai/my-manual-model"]);
@@ -4794,6 +4876,9 @@ describe("CoderOauthService", () => {
         "prod-anthropic/claude-opus-4-6",
         "openai/gpt-5",
       ]);
+      const routing = createGatewayRouting(deps.providersConfig);
+      expect(routing.isGatewayModelAccessible("coder", "openai/gpt-5")).toBe(true);
+      expect(routing.isGatewayModelAccessible("coder", "openai/gpt-4")).toBe(false);
     });
 
     it("clears stale-flagged catalog entries on disconnect", async () => {
@@ -4877,9 +4962,9 @@ describe("CoderOauthService", () => {
       // The admin re-pointed the "llm" instance from an Anthropic upstream to
       // an OpenAI-compatible one. Its first /models fetch flakes: carrying the
       // Anthropic-era IDs forward while persisting the new type would leave
-      // stale entries selectable on the wrong wire, so the catalog must go
-      // inconclusive (unknown) instead — new metadata persisted, old catalog
-      // dropped, routing fails open until a successful refresh.
+      // stale entries selectable on the wrong wire, so the instance's catalog
+      // must go unknown instead — new metadata persisted, its old entries
+      // dropped, its routing fails open until a successful refresh.
       deps.providersConfig = {
         coder: {
           deploymentUrl: DEPLOYMENT_URL,
@@ -4912,12 +4997,12 @@ describe("CoderOauthService", () => {
       });
 
       const result = await service.refreshModels();
-      // Inconclusive catalogs report the transient failure to the caller.
-      expect(result.success).toBe(false);
+      expect(result.success).toBe(true);
 
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
-      // Catalog stays unknown — no stale llm/* entries survive on the new wire.
+      // No stale llm/* entries survive on the new wire.
       expect(coderSection.discoveredModels).toBeUndefined();
+      expect(coderSection.staleDiscoveredModels).toEqual(["anthropic/claude-opus-4-6"]);
       // The authoritative listing is still persisted: the new type must win.
       expect(coderSection.discoveredProviders).toEqual([
         { name: "llm", type: "openai-compat" },
@@ -5082,9 +5167,9 @@ describe("CoderOauthService", () => {
     });
 
     it("finishes a skipped discovered-models migration on an inconclusive refresh", async () => {
-      // A newly listed provider's first fetch fails: the catalog flips to
-      // unknown (see the fail-open test above), but the write still stamps
-      // the flag and therefore still has to separate the merged list.
+      // A newly listed provider's first fetch fails: the catalog becomes
+      // partial (see the newly-listed-provider test above), but the write still
+      // stamps the flag and therefore still has to separate the merged list.
       seedUnmigratedMergedList();
       mockFetch((input) => {
         const url = fetchUrl(input);
@@ -5105,7 +5190,7 @@ describe("CoderOauthService", () => {
         return Promise.resolve(new Response(`unexpected url: ${url}`, { status: 500 }));
       });
 
-      expect((await service.refreshModels()).success).toBe(false);
+      expect((await service.refreshModels()).success).toBe(true);
 
       const coderSection = deps.providersConfig.coder as Record<string, unknown>;
       expect(coderSection.models).toEqual(SEPARATED_USER_MANAGED_LIST);
