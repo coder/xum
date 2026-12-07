@@ -805,8 +805,6 @@ interface LineHandler {
   add: (line: string, endBytes: number) => void;
   /** Whether a line of this many bytes, before its line end, passes a hard limit. */
   passesHardLimit: (lineBytes: number) => boolean;
-  /** True once a hard limit stopped reading. */
-  stopped: () => boolean;
   /** Aborted when a hard limit stops reading, so the reader of every stream stops. */
   stopSignal: AbortSignal;
   overflow: () => OutputOverflow | undefined;
@@ -855,6 +853,8 @@ function createLineHandler(
   };
   return {
     add: (line, endBytes) => {
+      // After a hard stop the readers still hand over the rest of the chunks they read and their
+      // open lines; none of it is kept.
       if (stopReason !== undefined) return;
       const bytesAfterLine = totalBytes + line.length + endBytes;
       stopReason = hardLimitReason(line.length, bytesAfterLine);
@@ -870,7 +870,6 @@ function createLineHandler(
     },
     passesHardLimit: (lineBytes) =>
       hardLimitReason(lineBytes, totalBytes + lineBytes) !== undefined,
-    stopped: () => stopReason !== undefined,
     stopSignal: stop.signal,
     overflow: () => (reason === undefined ? undefined : { reason, stopReason }),
   };
@@ -897,14 +896,15 @@ interface ChunkReader {
  * limit stops reading at once, so output that never ends a line cannot grow without bound.
  */
 async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): Promise<void> {
-  // A hard limit on the other stream stops this one too, even while its read waits on the
-  // command's next write: reading stops where the note says.
+  // A hard limit on either stream cancels this reader, even while its read waits on the
+  // command's next write, and a cancelled reader's next read is the end: reading stops where the
+  // note says, and the closed stream stops the command at its next write.
   handler.stopSignal.addEventListener("abort", () => {
     reader.cancel().catch(() => undefined);
   });
   // The bytes of the line not ended yet, one Latin-1 character per byte.
   let open = "";
-  while (!handler.stopped()) {
+  for (;;) {
     const { value, done } = await reader.read();
     if (done) {
       // At the end, a CR that a next chunk could have joined to an LF ends the last line.
@@ -919,8 +919,6 @@ async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): P
     const content = open.endsWith("\r") ? open.slice(0, -1) : open;
     if (handler.passesHardLimit(content.length)) handler.add(content, 0);
   }
-  // A hard limit stopped reading, and its signal cancelled the reader: the closed stream stops
-  // the command at its next write.
 }
 
 /**
