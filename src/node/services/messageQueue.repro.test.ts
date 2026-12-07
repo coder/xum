@@ -4,6 +4,7 @@
  */
 import { describe, expect, spyOn, test } from "bun:test";
 import type { SendMessageOptions } from "@/common/orpc/types";
+import type { MuxMessageMetadata } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import { createAgentSessionHarness } from "./agentSession.testHarness";
 import { MessageQueue } from "./messageQueue";
@@ -29,7 +30,7 @@ describe("promoteAheadOfHiddenTurnEnd: hidden entries never block a promoted ent
     queue.add(
       "progress report",
       { ...options, queueDispatchMode: "tool-end" },
-      { ...hidden, removableDedupeKey: true, promoteAheadOfHiddenTurnEnd: true }
+      { ...hidden, promoteAheadOfHiddenTurnEnd: true }
     );
 
     expect(queue.getNextDispatchableMode()).toBe("tool-end");
@@ -51,7 +52,7 @@ describe("promoteAheadOfHiddenTurnEnd: hidden entries never block a promoted ent
     queue.add(
       "progress report",
       { ...options, queueDispatchMode: "tool-end" },
-      { ...hidden, removableDedupeKey: true, promoteAheadOfHiddenTurnEnd: true }
+      { ...hidden, promoteAheadOfHiddenTurnEnd: true }
     );
 
     expect(queue.getNextDispatchableMode()).toBe("tool-end");
@@ -60,17 +61,96 @@ describe("promoteAheadOfHiddenTurnEnd: hidden entries never block a promoted ent
 
 describe("removeByDedupeKeyPrefix", () => {
   // Removal used to pair messages[i] with [...dedupeKeys][i], which holds only when every add in
-  // the entry carried a key. Latent: every prefix-removed key is sent with
-  // removableQueueDedupeKey, which seals its entry to one message.
+  // the entry carried a key. Then it removed only the keyed text from a mixed entry and kept the
+  // send's attachments, reviews and options. A keyed add now owns its entry.
+  const background = { synthetic: true, agentInitiated: true };
   test("removes the keyed message, not an unkeyed one batched before it", () => {
     const queue = new MessageQueue();
-    const background = { synthetic: true, agentInitiated: true };
     queue.add("unkeyed", options, background);
     queue.addOnce("keyed", options, "agent-report:child:call-1", background);
 
     queue.removeByDedupeKeyPrefix("agent-report:child:");
 
     expect(queue.getMessages()).toEqual(["unkeyed"]);
+  });
+
+  test("takes the keyed send's attachment and options with its text", () => {
+    const file = { url: "data:image/png;base64,a", mediaType: "image/png" };
+    const queue = new MessageQueue();
+    queue.addOnce(
+      "keyed",
+      { model: "anthropic:claude-opus-4-1", agentId: "exec", fileParts: [file] },
+      "agent-report:child:call-1",
+      background
+    );
+    queue.add("unkeyed", options, background);
+
+    expect(queue.removeByDedupeKeyPrefix("agent-report:child:").removedCount).toBe(1);
+
+    const dispatched = queue.dequeueNext();
+    expect(dispatched.message).toBe("unkeyed");
+    expect(dispatched.options?.model).toBe(TEST_MODEL);
+    expect(dispatched.options?.fileParts).toBeUndefined();
+    expect(queue.isEmpty()).toBe(true);
+  });
+});
+
+describe("display-metadata sends own their turn", () => {
+  // A batch keeps its first send's metadata and its latest send's options. A model one-shot, a
+  // workflow result or a question answer batched with a typed send therefore ran the turn on the
+  // other send's model, showed one send's command for both texts, or dropped the answer.
+  const ONE_SHOT_MODEL = "anthropic:claude-opus-4-1";
+  const oneShot: SendMessageOptions = {
+    model: ONE_SHOT_MODEL,
+    agentId: "exec",
+    thinkingLevel: "high",
+    muxMetadata: {
+      type: "normal",
+      rawCommand: "/opus+high first",
+      commandPrefix: "/opus+high",
+      requestedModel: ONE_SHOT_MODEL,
+    },
+  };
+  const typed: SendMessageOptions = { ...options, muxMetadata: { type: "normal" } };
+  const answer: MuxMessageMetadata = {
+    type: "normal",
+    askUserQuestionAnswer: { toolCallId: "call-1", answers: { "Ship it?": "yes" } },
+  };
+  const workflowResult: MuxMessageMetadata = {
+    type: "workflow-result",
+    rawCommand: "/wf",
+    runId: "run-1",
+  };
+
+  test.each([
+    ["a one-shot first", oneShot, typed],
+    ["a one-shot last", typed, oneShot],
+    ["an answer last", typed, { ...options, muxMetadata: answer }],
+    ["a workflow result first", { ...options, muxMetadata: workflowResult }, typed],
+  ])("%s: each send dispatches alone with its own options and metadata", (_name, a, b) => {
+    const queue = new MessageQueue();
+    queue.add("first", a);
+    queue.add("second", b);
+
+    for (const [message, sent] of [
+      ["first", a],
+      ["second", b],
+    ] as const) {
+      const dispatched = queue.dequeueNext();
+      expect(dispatched.message).toBe(message);
+      expect(dispatched.options?.model).toBe(sent.model);
+      expect(dispatched.options?.muxMetadata).toEqual(sent.muxMetadata);
+    }
+    expect(queue.isEmpty()).toBe(true);
+  });
+
+  // Stop restored only the text, so the re-send ran on the default model.
+  test("Stop gives back a queued one-shot as its typed command", () => {
+    const queue = new MessageQueue();
+    queue.add("first", oneShot);
+
+    expect(queue.getInputForRestore()?.text).toBe("/opus+high first");
+    expect(queue.getInputsForRestore().map((input) => input.text)).toEqual(["/opus+high first"]);
   });
 });
 

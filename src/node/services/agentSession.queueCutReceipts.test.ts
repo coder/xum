@@ -173,7 +173,6 @@ describe("AgentSession queue-cut receipts", () => {
           synthetic: true,
           agentInitiated: true,
           dedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "completion"),
-          removableDedupeKey: true,
         }
       );
       const candidate = queueOf(h).getNextQueueCutCandidate();

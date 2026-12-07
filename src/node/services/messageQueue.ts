@@ -24,22 +24,36 @@ interface CompactionMetadata {
   rawCommand: string;
 }
 
-// Type guard for agent skill metadata (for display + batching constraints)
-interface AgentSkillMetadata {
-  type: "agent-skill";
-  rawCommand: string;
-  skillName: string;
-  scope: "project" | "global" | "built-in";
-}
-
-function isAgentSkillMetadata(meta: unknown): meta is AgentSkillMetadata {
+// Display metadata describes one send to the transcript: a command the bubble shows instead of
+// the text (a /compact, an agent skill, a model one-shot, a browser workflow result) or the
+// question an answer closes. Batched with other sends, the row would show one send's command for
+// several texts, or lose the answer and leave its question open, so these sends start and seal
+// their own entry.
+function hasDisplayMetadata(meta: unknown): boolean {
   if (typeof meta !== "object" || meta === null) return false;
   const obj = meta as Record<string, unknown>;
-  if (obj.type !== "agent-skill") return false;
-  if (typeof obj.rawCommand !== "string") return false;
-  if (typeof obj.skillName !== "string") return false;
-  if (obj.scope !== "project" && obj.scope !== "global" && obj.scope !== "built-in") return false;
-  return true;
+  return typeof obj.rawCommand === "string" || obj.askUserQuestionAnswer != null;
+}
+
+// The metadata types whose rawCommand is what the user typed for the send. A workflow result's
+// rawCommand names the script that produced it, not text the user can send again.
+const TYPED_COMMAND_TYPES: ReadonlySet<unknown> = new Set([
+  "compaction-request",
+  "agent-skill",
+  "normal",
+]);
+
+/**
+ * The command the user typed for an entry's send (a /compact, an agent skill, a model one-shot
+ * such as "/opus+high <text>"), which the queued card shows and Stop gives back in place of the
+ * model-facing text, so a re-send keeps its command.
+ */
+function typedCommandOf(meta: unknown): string | undefined {
+  if (typeof meta !== "object" || meta === null) return undefined;
+  const obj = meta as Record<string, unknown>;
+  return typeof obj.rawCommand === "string" && TYPED_COMMAND_TYPES.has(obj.type)
+    ? obj.rawCommand
+    : undefined;
 }
 
 // MCP prompt and inline skill refs ride on type "normal" metadata but are
@@ -197,10 +211,8 @@ interface QueuedMessageInternalOptions {
   authoredAtMs?: number;
   /** True only for a report that continues an existing workspace turn. */
   workspaceTurnContinuation?: boolean;
-  /** Keep this queued add isolated so its dedupe key can be removed without affecting siblings. */
+  /** Keep this queued add isolated: later adds start a new entry instead of batching into it. */
   sealed?: boolean;
-  /** Dedupe-keyed maintenance sends are removable by prefix without changing global queue rules. */
-  removableDedupeKey?: boolean;
   /**
    * Enqueue this tool-end entry ahead of hidden (non-user-authored) turn-end entries queued
    * before it. Only the FIFO head's mode can cut the active stream, so a background turn-end
@@ -265,17 +277,18 @@ function clearCallbacksFor(entry: QueueEntry): QueueClearCallbacks {
   };
 }
 
-/**
- * The texts a composer restore gets for an entry: the authored texts, except that a compaction
- * entry's first text is its model-facing summarization prompt, so the user's command comes back
- * instead. Texts queued behind it follow, so "/compact" plus a draft is re-sent as one /compact
- * with that follow-up.
- */
-function restoredTextsOf(entry: QueueEntry): readonly string[] {
-  return isCompactionMetadata(entry.muxMetadata)
-    ? [entry.muxMetadata.rawCommand, ...entry.authoredMessages.slice(1)]
-    : entry.authoredMessages;
+/** The cancellation notifications of the entries that have any, in queue order. */
+function clearCallbacksOfEntries(entries: readonly QueueEntry[]): QueueClearCallbacks[] {
+  return entries
+    .filter((entry) => entry.onCanceled != null || entry.onAcceptedPreStreamFailure != null)
+    .map(clearCallbacksFor);
 }
+
+/**
+ * The texts a composer restore gets for an entry: the authored texts, without the review notes
+ * formatted into its messages (those come back as structured reviews).
+ */
+const authoredTextsOf = (entry: QueueEntry): readonly string[] => entry.authoredMessages;
 
 /**
  * A /compact's own follow-up: prepareCompactionMessage keeps its attachments and review notes
@@ -305,19 +318,12 @@ function recordAddMetadata(entry: QueueEntry, muxMetadata: unknown): void {
 
 /**
  * The entry's metadata with the batched adds' reviews added, for a dispatch or a held re-send: the
- * transcript row shows review blocks from `muxMetadata.reviews` (Codex PRRT_kwDOPxxmWM6s3RUw). A /compact's
- * metadata keeps its shape: its restore returns the reviews instead.
+ * transcript row shows review blocks from `muxMetadata.reviews` (Codex PRRT_kwDOPxxmWM6s3RUw).
  */
 function metadataWithBatchedReviews(entry: QueueEntry): unknown {
   const batched = entry.batchedReviews ?? [];
   const meta = entry.muxMetadata;
-  if (
-    batched.length === 0 ||
-    isCompactionMetadata(meta) ||
-    typeof meta !== "object" ||
-    meta === null
-  )
-    return meta;
+  if (batched.length === 0 || typeof meta !== "object" || meta === null) return meta;
   const own = hasReviews(meta) ? (meta.reviews ?? []) : [];
   return { ...meta, reviews: [...own, ...batched] };
 }
@@ -325,9 +331,9 @@ function metadataWithBatchedReviews(entry: QueueEntry): unknown {
 /**
  * One dispatchable unit in the queue. Plain follow-up messages batch into a single
  * entry (joined text, accumulated file parts); "special" sends (compaction requests,
- * agent-skill invocations, workspace-turn follow-ups, callback-carrying internal
- * sends) always start their own entry so their metadata/callbacks stay attached to
- * exactly one dispatch.
+ * agent-skill invocations, other display-metadata sends, workspace-turn follow-ups,
+ * dedupe-keyed and callback-carrying internal sends) always start their own sealed entry
+ * so their metadata/callbacks stay attached to exactly one dispatch.
  */
 interface QueueEntry {
   entryId: string;
@@ -343,24 +349,21 @@ interface QueueEntry {
   authoredMessages: string[];
   /**
    * Send ids of the entry's adds, in order (idempotent sends). The entry publishes as one row,
-   * so its ids are accepted together or not at all. `dedupeKey` ties an id to its add for
-   * selective removal.
+   * so its ids are accepted together or not at all.
    */
-  sendIdentities: Array<SendIdentity & { dedupeKey?: string }>;
+  sendIdentities: SendIdentity[];
   /** First muxMetadata added to this entry (never overwritten by later batched adds). */
   muxMetadata?: unknown;
   /** Reviews of later adds, whose metadata the entry did not adopt (see muxMetadata). */
   batchedReviews?: ReviewNoteData[];
   latestOptions?: SendMessageOptions;
   fileParts: FilePart[];
-  /** Dedupe keys registered by addOnce for adds that landed in this entry. */
-  dedupeKeys: Set<string>;
   /**
-   * Same index as `messages`: the addOnce dedupe key that message was added with, if any.
-   * Prefix removal drops exactly the keyed messages; pairing messages with `dedupeKeys` by
-   * position was wrong once an entry mixed keyed and unkeyed adds.
+   * The addOnce dedupe key of the entry's one add. A keyed add starts and seals its own entry, so
+   * prefix removal takes whole entries: an entry mixing keyed and unkeyed adds would have to split
+   * its joined texts, files, reviews and options per add.
    */
-  messageDedupeKeys: Array<string | undefined>;
+  dedupeKey?: string;
   goalInterventionPolicy?: GoalInterventionPolicy;
   dispatchMode: QueueDispatchMode;
   /**
@@ -376,10 +379,9 @@ interface QueueEntry {
   addCount: number;
   syntheticCount: number;
   agentInitiatedCount: number;
-  // Keep per-add origins so removing a keyed manual add cannot promote remaining
-  // automatic work into replacement authority. This does not change queue grouping.
+  // Per-add origins and Stop probes: dequeueNext folds each add's into the dispatched send's.
   acceptanceOrigins: Array<
-    { origin: TurnAcceptanceOrigin; dedupeKey?: string } & Pick<
+    { origin: TurnAcceptanceOrigin } & Pick<
       QueuedMessageInternalOptions,
       "compactionAdmissionStale" | "refreshCompactionAdmission" | "readCompactionAdmission"
     >
@@ -425,22 +427,22 @@ function isEntryDispatchable(entry: QueueEntry): boolean {
  * The queue holds ordered entries that dispatch one at a time (see dequeueNext):
  * - Plain messages batch into the newest open entry (texts joined, file parts
  *   accumulated, first muxMetadata preserved, latest options win).
- * - Compaction requests, agent-skill invocations, workspace-turn follow-ups, plan-review
- *   feedback, and callback-carrying internal sends each start their own entry, so queueing
- *   one never blocks later sends — they simply dispatch after it (no enqueue errors).
- * - Agent-skill / workspace-turn / plan-review / callback entries are sealed: later
- *   messages start a new entry instead of adopting their metadata or callbacks.
+ * - Display-metadata sends (compaction requests, agent-skill invocations, model one-shots,
+ *   workflow results, question answers), workspace-turn follow-ups, plan-review feedback,
+ *   dedupe-keyed sends and callback-carrying internal sends each start their own entry, so
+ *   queueing one never blocks later sends — they simply dispatch after it (no enqueue errors).
+ * - Those entries are sealed: later messages start a new entry instead of adopting their
+ *   metadata, options or callbacks. A follow-up typed behind a pending /compact therefore
+ *   runs as its own turn after the compaction, which runs with only its own options.
  * - User-authored and background/agent-initiated messages never share an entry,
  *   so renderer/restoration projections can omit background work precisely.
- * - Compaction entries stay open: a follow-up typed behind a pending /compact
- *   batches under the compaction request (long-standing behavior).
  * - Only the FIFO head's dispatch mode can cut the active stream. Tool-end sends flagged
  *   promoteAheadOfHiddenTurnEnd (sub-agent progress reports) therefore enqueue ahead of
  *   hidden turn-end predecessors, never ahead of a user-authored entry.
  *
  * Display logic:
- * - A single-message compaction or agent-skill entry shows its rawCommand
- *   (e.g. /compact, /{skill}); otherwise entries show their actual message texts.
+ * - An entry whose send has a typed command (/compact, /{skill}, a model one-shot) shows that
+ *   command, and Stop restores it; otherwise entries show their actual message texts.
  */
 export class MessageQueue {
   private entries: QueueEntry[] = [];
@@ -492,7 +494,7 @@ export class MessageQueue {
     return this.entries.filter(
       (entry) =>
         isAgentPeerMessageMetadata(entry.muxMetadata) ||
-        [...entry.dedupeKeys].some((key) => key.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX)) ||
+        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true ||
         (entry.preTurnMessages?.some(
           (row) => row.metadata?.muxMetadata?.type === "family-message"
         ) ??
@@ -736,7 +738,7 @@ export class MessageQueue {
    * Keys release when their entry dispatches or the queue is cleared.
    */
   hasDedupeKey(dedupeKey: string): boolean {
-    return this.entries.some((entry) => entry.dedupeKeys.has(dedupeKey));
+    return this.entries.some((entry) => entry.dedupeKey === dedupeKey);
   }
 
   /** Whether the entry is still queued (neither dispatched nor removed). */
@@ -746,20 +748,16 @@ export class MessageQueue {
 
   /** Identity of the queued entry holding this addOnce key, for the enqueuer's own bookkeeping. */
   getEntryIdByDedupeKey(dedupeKey: string): string | undefined {
-    return this.entries.find((entry) => entry.dedupeKeys.has(dedupeKey))?.entryId;
+    return this.entries.find((entry) => entry.dedupeKey === dedupeKey)?.entryId;
   }
 
   /**
-   * Whether the queue's only content is the single message queued under this dedupe key.
-   * Used to supersede low-value scheduled entries (heartbeats): a later real message must
-   * not batch behind them, because batching would adopt the first entry's muxMetadata.
+   * Whether the queue's only content is the single message queued under this dedupe key (a keyed
+   * add owns its entry). Used to supersede low-value scheduled entries (heartbeats) when real
+   * input arrives, so the input does not wait behind a check-in turn.
    */
   holdsOnlyDedupeKey(dedupeKey: string): boolean {
-    return (
-      this.entries.length === 1 &&
-      this.entries[0].addCount === 1 &&
-      this.entries[0].dedupeKeys.has(dedupeKey)
-    );
+    return this.entries.length === 1 && this.entries[0].dedupeKey === dedupeKey;
   }
 
   /**
@@ -776,13 +774,7 @@ export class MessageQueue {
       return false;
     }
 
-    const entry = this.addInternal(message, options, internal, dedupeKey);
-    if (entry != null && dedupeKey !== undefined) {
-      entry.dedupeKeys.add(dedupeKey);
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      entry.acceptanceOrigins.at(-1)!.dedupeKey = dedupeKey;
-    }
-    return entry != null;
+    return this.addInternal(message, options, internal, dedupeKey) != null;
   }
 
   /** Returns the entry the message landed in, or undefined when nothing was queued. */
@@ -826,13 +818,15 @@ export class MessageQueue {
     const incomingIsUserAuthored =
       internal?.synthetic !== true && internal?.agentInitiated !== true;
     // Sealed entries must own their turn end-to-end: workspace-turn metadata and
-    // internal callbacks correlate to exactly one dispatch, and agent-skill metadata
+    // internal callbacks correlate to exactly one dispatch, and display metadata
     // must not leak onto batched follow-ups.
     const incomingIsSealed =
       internal?.sealed === true ||
       overlapsQueuedSendIds ||
-      internal?.removableDedupeKey === true ||
-      isAgentSkillMetadata(options?.muxMetadata) ||
+      // A keyed add owns its entry, so prefix removal takes exactly the keyed send.
+      dedupeKey !== undefined ||
+      // Compactions, agent skills, model one-shots, workflow results and question answers.
+      hasDisplayMetadata(options?.muxMetadata) ||
       isWorkspaceTurnMetadata(options?.muxMetadata) ||
       isPlanReviewMetadata(options?.muxMetadata) ||
       hasSnapshotRefs(options?.muxMetadata) ||
@@ -855,10 +849,6 @@ export class MessageQueue {
       // batching would drop that correlation or lend it to other messages.
       options?.acpPromptId != null ||
       incomingHasAcceptedCallbacks;
-    // Compaction starts its own entry (its metadata must not adopt earlier batched
-    // texts), but stays open so a follow-up typed behind a pending /compact batches
-    // under the compaction request, preserving long-standing behavior.
-    const incomingStartsNewEntry = incomingIsSealed || isCompactionMetadata(options?.muxMetadata);
     const incomingMode = options?.queueDispatchMode ?? "tool-end";
 
     const tail = this.entries[this.entries.length - 1];
@@ -866,7 +856,7 @@ export class MessageQueue {
     if (
       tail !== undefined &&
       !tail.sealed &&
-      !incomingStartsNewEntry &&
+      !incomingIsSealed &&
       tail.userAuthored === incomingIsUserAuthored
     ) {
       entry = tail;
@@ -881,8 +871,8 @@ export class MessageQueue {
         messages: [],
         authoredMessages: [],
         fileParts: [],
-        dedupeKeys: new Set<string>(),
-        messageDedupeKeys: [],
+        // A keyed add is sealed, so it always creates its entry.
+        dedupeKey,
         sendIdentities: [],
         dispatchMode: incomingMode,
         sealed: incomingIsSealed,
@@ -919,14 +909,8 @@ export class MessageQueue {
     if (trimmedMessage.length > 0) {
       entry.messages.push(trimmedMessage);
       entry.authoredMessages.push((options?.authoredText ?? trimmedMessage).trim());
-      entry.messageDedupeKeys.push(dedupeKey);
     }
-    entry.sendIdentities.push(
-      ...incomingSendIds.map((identity) => ({
-        ...identity,
-        ...(dedupeKey != null ? { dedupeKey } : {}),
-      }))
-    );
+    entry.sendIdentities.push(...incomingSendIds);
 
     if (options) {
       // authoredText describes this add only: it must not ride along as the entry's options.
@@ -1054,12 +1038,9 @@ export class MessageQueue {
   ): string {
     return entries
       .map((entry) => {
-        if (
-          entry.messages.length <= 1 &&
-          (isCompactionMetadata(entry.muxMetadata) || isAgentSkillMetadata(entry.muxMetadata))
-        ) {
-          return entry.muxMetadata.rawCommand;
-        }
+        // A send with a typed command is sealed, so the command speaks for the whole entry.
+        const command = typedCommandOf(entry.muxMetadata);
+        if (command !== undefined) return command;
         return textsOf(entry)
           .filter((text) => text.length > 0)
           .join("\n");
@@ -1096,7 +1077,7 @@ export class MessageQueue {
 
   /**
    * Get display text for queued messages.
-   * - A single-message compaction/agent-skill entry shows its rawCommand (/compact, /{skill})
+   * - An entry with a typed command shows it (/compact, /{skill}, a model one-shot)
    * - Otherwise entries show their actual message texts, joined with newlines
    */
   getDisplayText(): string {
@@ -1170,7 +1151,7 @@ export class MessageQueue {
       const reviews = this.getReviewsForEntries([entry]);
       const fileParts = this.getFilePartsForEntries([entry]);
       return {
-        text: this.getDisplayTextForEntries([entry], restoredTextsOf),
+        text: this.getDisplayTextForEntries([entry], authoredTextsOf),
         ...(fileParts.length > 0 ? { fileParts } : {}),
         ...(reviews ? { reviews } : {}),
         sendIds: entry.sendIdentities.map(({ id }) => id),
@@ -1212,7 +1193,7 @@ export class MessageQueue {
       ? {
           // Authored text, not the provider-facing message: reviews formatted into a message
           // come back as `reviews` below, so the composer would otherwise hold them twice.
-          text: this.getDisplayTextForEntries(restorable, restoredTextsOf),
+          text: this.getDisplayTextForEntries(restorable, authoredTextsOf),
           fileParts: this.getFilePartsForEntries(restorable),
           reviews: this.getReviewsForEntries(restorable),
         }
@@ -1229,9 +1210,7 @@ export class MessageQueue {
    * Callers must notify each one when clearing the queue.
    */
   getClearCallbacks(): QueueClearCallbacks[] {
-    return this.entries
-      .filter((entry) => entry.onCanceled != null || entry.onAcceptedPreStreamFailure != null)
-      .map(clearCallbacksFor);
+    return clearCallbacksOfEntries(this.entries);
   }
 
   /**
@@ -1269,7 +1248,10 @@ export class MessageQueue {
     return clearCallbacksFor(entry);
   }
 
-  /** Remove queued entries carrying a dedupe key with the given prefix. */
+  /**
+   * Remove the queued entries whose dedupe key has the given prefix. A keyed add owns its entry,
+   * so each match removes exactly that send.
+   */
   removeByDedupeKeyPrefix(prefix: string): {
     removedCount: number;
     callbacks: QueueClearCallbacks[];
@@ -1277,50 +1259,12 @@ export class MessageQueue {
     if (prefix.length === 0) {
       return { removedCount: 0, callbacks: [] };
     }
-    let removedCount = 0;
-    const removedCallbacks: QueueClearCallbacks[] = [];
-    this.entries = this.entries.flatMap((entry) => {
-      const matchingKeys = [...entry.dedupeKeys].filter((dedupeKey) =>
-        dedupeKey.startsWith(prefix)
-      );
-      if (matchingKeys.length === 0) {
-        return [entry];
-      }
-      removedCount += matchingKeys.length;
-      // Dedupe-keyed progress sends are agent-initiated and therefore isolated from user entries,
-      // but multiple progress sends can still batch together. Remove only the matched messages and
-      // preserve unrelated keys/messages that share the same entry.
-      const matchingKeySet = new Set(matchingKeys);
-      const isKept = (_message: unknown, index: number) => {
-        const key = entry.messageDedupeKeys[index];
-        return key == null || !matchingKeySet.has(key);
-      };
-      const keptMessages = entry.messages.filter(isKept);
-      if (keptMessages.length > 0) {
-        entry.sendIdentities = entry.sendIdentities.filter(
-          (identity) => identity.dedupeKey == null || !matchingKeySet.has(identity.dedupeKey)
-        );
-        entry.messages = keptMessages;
-        entry.authoredMessages = entry.authoredMessages.filter(isKept);
-        entry.messageDedupeKeys = entry.messageDedupeKeys.filter(isKept);
-        for (const key of matchingKeys) {
-          entry.dedupeKeys.delete(key);
-        }
-        entry.addCount -= matchingKeys.length;
-        entry.syntheticCount = Math.min(entry.syntheticCount, entry.addCount);
-        entry.agentInitiatedCount = Math.min(entry.agentInitiatedCount, entry.addCount);
-        entry.acceptanceOrigins = entry.acceptanceOrigins.filter(
-          (add) => add.dedupeKey == null || !matchingKeySet.has(add.dedupeKey)
-        );
-        return [entry];
-      }
+    const removed = this.entries.filter((entry) => entry.dedupeKey?.startsWith(prefix) === true);
+    this.entries = this.entries.filter((entry) => !removed.includes(entry));
+    for (const entry of removed) {
       entry.turnAdmission?.onDisposed("canceled-before-admission");
-      if (entry.onCanceled != null || entry.onAcceptedPreStreamFailure != null) {
-        removedCallbacks.push(clearCallbacksFor(entry));
-      }
-      return [];
-    });
-    return { removedCount, callbacks: removedCallbacks };
+    }
+    return { removedCount: removed.length, callbacks: clearCallbacksOfEntries(removed) };
   }
 
   /**
@@ -1414,15 +1358,12 @@ export class MessageQueue {
 
   /**
    * The send an entry holds, as {@link dequeueNext} would send it (joined texts with the latest
-   * options, first metadata, all file parts), plus its display data. Undefined when it has nothing
-   * to send or no send options to re-send with.
+   * options, first metadata, all file parts), plus its display data. Undefined when it has no
+   * send options to re-send with. Every entry has something to send: an add with neither text
+   * nor files is refused, and removals take whole entries.
    */
   private manualSend(entry: QueueEntry): RefusedManualSend | undefined {
     if (entry.latestOptions == null) return undefined;
-    const reviewCount = this.getReviewsForEntries([entry])?.length ?? 0;
-    if (entry.messages.length === 0 && entry.fileParts.length === 0 && reviewCount === 0) {
-      return undefined;
-    }
     const options: SendMessageOptions & { fileParts?: FilePart[] } = { ...entry.latestOptions };
     // The original dispatch mode described the queue it waited in; a re-send picks its own.
     delete options.queueDispatchMode;
@@ -1439,9 +1380,9 @@ export class MessageQueue {
         // Kept so a re-send that is queued and refused again is held with the same display text.
         ...(authoredText !== entry.messages.join("\n") ? { authoredText } : {}),
       },
-      displayText: this.getDisplayTextForEntries([entry], restoredTextsOf),
+      displayText: this.getDisplayTextForEntries([entry], authoredTextsOf),
       attachmentCount: entry.fileParts.length,
-      reviewCount,
+      reviewCount: this.getReviewsForEntries([entry])?.length ?? 0,
       ...sendIdentitiesOf(entry),
     };
   }
@@ -1456,10 +1397,7 @@ export class MessageQueue {
     entryId?: string;
     message: string;
     options?: SendMessageOptions & { fileParts?: FilePart[] };
-    internal?: QueuedMessageInternalOptions & {
-      /** See SendMessageInternalOptions.textBatchedBehindCompaction. */
-      textBatchedBehindCompaction?: string;
-    };
+    internal?: QueuedMessageInternalOptions;
     /** Timestamp of the latest add batched into this entry (see QueueEntry.lastAddedAtMs). */
     enqueuedAtMs?: number;
   } {
@@ -1469,15 +1407,6 @@ export class MessageQueue {
     }
 
     const joinedMessages = entry.messages.join("\n");
-    // A compaction entry stays open, so sends added after it join its request. Its first message
-    // is the compaction request's own text (compaction always starts a new entry); the rest were
-    // sent separately and must still reach the message.send prompt hooks. An attachment-only add
-    // adds no message but is a send too: it reaches the hooks with empty text, like a direct
-    // attachment-only send (Codex PRRT_kwDOPxxmWM6rZqyv).
-    const textBatchedBehindCompaction =
-      isCompactionMetadata(entry.muxMetadata) && (entry.addCount > 1 || entry.messages.length > 1)
-        ? entry.messages.slice(1).join("\n")
-        : undefined;
     const options = entry.latestOptions
       ? (() => {
           const restOptions: SendMessageOptions = { ...entry.latestOptions };
@@ -1487,8 +1416,8 @@ export class MessageQueue {
           }
           return {
             ...restOptions,
-            // First metadata takes precedence (preserves compaction + agent-skill invocations).
-            // Later adds' reviews join it: the transcript draws review cards from it (Codex
+            // First metadata takes precedence (display-metadata sends are sealed, so it is
+            // theirs alone). Later adds' reviews join it: the transcript draws review cards from it (Codex
             // PRRT_kwDOPxxmWM6s3-n2).
             muxMetadata: metadataWithBatchedReviews(entry),
             fileParts: entry.fileParts.length > 0 ? entry.fileParts : undefined,
@@ -1496,12 +1425,12 @@ export class MessageQueue {
         })()
       : undefined;
 
-    const allAddsAreSynthetic = entry.addCount > 0 && entry.syntheticCount === entry.addCount;
-    const allAddsAreAgentInitiated =
-      entry.addCount > 0 && entry.agentInitiatedCount === entry.addCount;
+    // Every queued entry holds at least the add that created it.
+    const allAddsAreSynthetic = entry.syntheticCount === entry.addCount;
+    const allAddsAreAgentInitiated = entry.agentInitiatedCount === entry.addCount;
     const automaticAcceptance = this.getAcceptanceOrigin(entry) === "automatic";
-    // Stop fences every add without sealing ordinary follow-ups. Keep the probes
-    // with their origins so keyed removal also removes only that add's authority.
+    // Stop fences every add without sealing ordinary follow-ups: the dispatched send is stale
+    // when any add's probe reads stale.
     const admissionStale = entry.acceptanceOrigins.some((add) => add.compactionAdmissionStale)
       ? () =>
           entry.admissionStale?.() === true ||
@@ -1564,7 +1493,6 @@ export class MessageQueue {
       refreshCompactionAdmission != null ||
       readCompactionAdmission != null ||
       (entry.preTurnMessages?.length ?? 0) > 0 ||
-      textBatchedBehindCompaction != null ||
       entry.sendIdentities.length > 0;
     const internal = hasInternalOptions
       ? {
@@ -1590,7 +1518,6 @@ export class MessageQueue {
           ...(entry.turnAdmission != null ? { turnAdmission: entry.turnAdmission } : {}),
           ...(readCompactionAdmission != null ? { readCompactionAdmission } : {}),
           ...(refreshCompactionAdmission != null ? { refreshCompactionAdmission } : {}),
-          ...(textBatchedBehindCompaction != null ? { textBatchedBehindCompaction } : {}),
         }
       : undefined;
 
