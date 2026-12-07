@@ -285,13 +285,18 @@ export function sanitizeWorkflowAgentReportSchemaForOpenAI<T>(schema: T): T {
   return clonedSchema;
 }
 
-/**
- * The schema of a name an allOf branch declares, merged into the node's own declaration of it:
- * the branch's keywords on top of the node's, so a branch that adds nothing (`true`, `{}`) keeps
- * the node's schema and every keyword OpenAI supports on it.
- */
-function mergeSchemaRecords(own: unknown, branch: unknown): unknown {
-  return isPlainObject(own) ? { ...own, ...(branch as object) } : branch;
+function mergeSchemaRecords(left: unknown, right: unknown): unknown {
+  if (
+    left != null &&
+    typeof left === "object" &&
+    !Array.isArray(left) &&
+    right != null &&
+    typeof right === "object" &&
+    !Array.isArray(right)
+  ) {
+    return { ...(left as Record<string, unknown>), ...(right as Record<string, unknown>) };
+  }
+  return right;
 }
 
 /** Whether a JSON Schema `type` admits objects. */
