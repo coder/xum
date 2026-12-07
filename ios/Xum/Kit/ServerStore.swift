@@ -18,10 +18,12 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
     var addedAt: Date
     var lastVersion: String?
     var lastConnectedAt: Date?
+    /// Set for a server added with "Connect with Coder": reached through that workspace app.
+    var coder: CoderLink?
 
     init(id: String = UUID().uuidString, name: String, addresses: [ServerAddress], credentialKind: CredentialKind,
          credentialHint: String? = nil, sessionCreatedAt: Date? = nil, bonjourName: String? = nil,
-         addedAt: Date = Date(), lastVersion: String? = nil, lastConnectedAt: Date? = nil) {
+         addedAt: Date = Date(), lastVersion: String? = nil, lastConnectedAt: Date? = nil, coder: CoderLink? = nil) {
         self.id = id
         self.name = name
         self.addresses = addresses
@@ -32,6 +34,7 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
         self.addedAt = addedAt
         self.lastVersion = lastVersion
         self.lastConnectedAt = lastConnectedAt
+        self.coder = coder
     }
 
     /// The preferred address.
@@ -43,6 +46,9 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, addresses, credentialKind, credentialHint, sessionCreatedAt, bonjourName, addedAt, lastVersion, lastConnectedAt
+        // Optional, so older builds ignore it; the Coder address itself is saved as a `user`
+        // address, which those builds can still decode.
+        case coder
         // v1 (`baseURL`, `tokenLast4`): read from a v1 file, and written for the previous build.
         case baseURL, tokenLast4
     }
@@ -62,6 +68,7 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
             sessionCreatedAt = try c.decodeIfPresent(Date.self, forKey: .sessionCreatedAt)
             bonjourName = try c.decodeIfPresent(String.self, forKey: .bonjourName)
             lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+            coder = try? c.decodeIfPresent(CoderLink.self, forKey: .coder)
         } else {
             let url = try c.decode(URL.self, forKey: .baseURL)
             // The user consented to plain HTTP when they added an http server.
@@ -88,6 +95,7 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
         try c.encode(addedAt, forKey: .addedAt)
         try c.encodeIfPresent(lastVersion, forKey: .lastVersion)
         try c.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
+        try c.encodeIfPresent(coder, forKey: .coder)
         // The build before v2 requires these to decode the file at all: written so a rollback
         // keeps the saved servers.
         try c.encode(baseURL, forKey: .baseURL)
@@ -97,7 +105,7 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
     static func == (a: ServerRecord, b: ServerRecord) -> Bool {
         a.id == b.id && a.name == b.name && a.addresses == b.addresses && a.credentialKind == b.credentialKind
             && a.credentialHint == b.credentialHint && a.sessionCreatedAt == b.sessionCreatedAt && a.bonjourName == b.bonjourName
-            && a.addedAt == b.addedAt && a.lastVersion == b.lastVersion && a.lastConnectedAt == b.lastConnectedAt
+            && a.addedAt == b.addedAt && a.lastVersion == b.lastVersion && a.lastConnectedAt == b.lastConnectedAt && a.coder == b.coder
     }
 
     func hash(into h: inout Hasher) { h.combine(id) }
@@ -152,8 +160,9 @@ final class ServerStore {
             switch s {
             case .checking: .checking
             case .connected(let ms, let v, _): .online(latencyMs: ms, version: v)
-            case .signInNeeded: .unauthorized
+            case .signInNeeded, .coderSignInNeeded: .unauthorized
             case .offline(let since, _): .offline(since: since)
+            case .workspaceStopped, .workspaceStarting: .unknown
             }
         }
     }
@@ -168,6 +177,11 @@ final class ServerStore {
     /// Answers every request for the demo record in process; no other server reaches it.
     @ObservationIgnored private(set) var demo: DemoServer
     private let now: () -> Date
+    /// The Coder deployments servers added with "Connect with Coder" are reached through.
+    let coderAccounts: CoderAccounts
+    /// What a Coder server's probes go over before the gate: redirects refused, so Coder's
+    /// sign-in redirect reaches the gate.
+    private let coderTransport: HTTPTransport
 
     enum SaveError: Error, Equatable, LocalizedError {
         case keychain
@@ -176,7 +190,7 @@ final class ServerStore {
 
     init(fileURL: URL? = nil, secrets: SecretStore = KeychainSecretStore(), defaults: UserDefaults = .standard,
          transport: HTTPTransport = APIClient.liveTransport, routeClients: Bool = false, demo: DemoServer = DemoServer(),
-         now: @escaping () -> Date = Date.init) {
+         coderAccounts: CoderAccounts? = nil, now: @escaping () -> Date = Date.init) {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = fileURL ?? dir.appending(path: "servers.json")
@@ -186,6 +200,10 @@ final class ServerStore {
         clientTransport = routeClients ? transport : nil
         self.demo = demo
         self.now = now
+        // Beside a given servers file (tests), so stores never share accounts.
+        let accountsFile = fileURL.map { $0.deletingPathExtension().appendingPathExtension("coder-accounts.json") }
+        self.coderAccounts = coderAccounts ?? CoderAccounts(fileURL: accountsFile, secrets: secrets, transport: routeClients ? transport : APIClient.probeTransport)
+        coderTransport = routeClients ? transport : HTTPTransport(send: APIClient.live(APIClient.probeSession, followRedirects: false))
         if let d = try? Data(contentsOf: self.fileURL), let s = try? JSONDecoder().decode([ServerRecord].self, from: d) {
             servers = s
             if s.contains(where: \.decodedFromV1) { persist() }
@@ -223,9 +241,24 @@ final class ServerStore {
         var c = APIClient(baseURL: url, credential: credential, transport: server.isDemo ? demo.transport : clientTransport) { [weak self] in
             self?.markUnauthorized(id, credential: credential)
         }
+        c.coder = coderGate(for: server)
         c.onTransportFailure = { [weak self] in self?.lostConnection(id) }
         c.providerOptions = { [weak self] in self?.providerOptions?(id) }
         return c
+    }
+
+    /// Adds the Coder credential to a Coder server's requests; nil for any other server.
+    func coderGate(for server: ServerRecord) -> CoderGate? {
+        guard let link = server.coder else { return nil }
+        let accounts = coderAccounts
+        return CoderGate(link: link, token: { await accounts.accessToken(for: link.deployment) },
+                         refresh: { await accounts.renew(link.deployment, rejected: $0) })
+    }
+
+    /// What requests made for a server outside its APIClient (probes, sign-in checks) go over.
+    func transport(for server: ServerRecord) -> HTTPTransport {
+        if server.isDemo { return demo.transport }
+        return coderGate(for: server)?.wrap(coderTransport) ?? transport
     }
 
     /// The saved provider options of a server, by id (AppModel's server config).
@@ -264,7 +297,7 @@ final class ServerStore {
     /// Throws, and saves nothing, when Keychain refuses the credential.
     @discardableResult
     func save(address: ServerAddress, name: String, version: String?, credential: ServerCredential?,
-              bonjourName: String? = nil) throws(SaveError) -> ServerRecord {
+              bonjourName: String? = nil, coder: CoderLink? = nil) throws(SaveError) -> ServerRecord {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         let finalName = trimmed.isEmpty ? ServerAddress.suggestedName(for: address.url) : trimmed
         if let existing = servers.match(url: address.url, bonjourName: bonjourName),
@@ -275,9 +308,11 @@ final class ServerStore {
             } else {
                 servers[i].addresses.insert(address, at: 0)
             }
-            if credential == nil { setNoAuth(at: i) }
+            // A Coder app URL without a token says nothing about the server's sign-in.
+            if credential == nil, coder == nil { setNoAuth(at: i) }
             servers[i].lastVersion = version ?? servers[i].lastVersion
             servers[i].bonjourName = bonjourName ?? servers[i].bonjourName
+            servers[i].coder = coder ?? servers[i].coder
             currentID = servers[i].id
             status[servers[i].id] = nil
             persist()
@@ -286,7 +321,7 @@ final class ServerStore {
         let id = UUID().uuidString
         if let credential, !secrets.save(credential.secret, for: id) { throw .keychain }
         var rec = ServerRecord(id: id, name: finalName, addresses: [address], credentialKind: credential?.kind ?? .none,
-                               bonjourName: bonjourName, lastVersion: version)
+                               bonjourName: bonjourName, lastVersion: version, coder: coder)
         if let credential { apply(credential, to: &rec) }
         servers.append(rec)
         currentID = id
@@ -420,6 +455,8 @@ final class ServerStore {
     /// Addresses the server reports (`server.getApiServerStatus().networkBaseUrls`), saved as
     /// `reported` and never used over plain HTTP until the user allows it.
     func addReported(_ urls: [URL], to id: String) {
+        // A workspace's own addresses (its localhost) are not reachable from here.
+        guard server(id)?.coder == nil else { return }
         for url in urls where !ServerAddress.isProtected(url) || url.scheme == "https" {
             if server(id)?.address(url) == nil, servers.match(url: url) == nil {
                 addAddress(ServerAddress(url: url, source: .reported), to: id)
@@ -453,13 +490,27 @@ final class ServerStore {
     /// Runs the probe sequence for one server. A server that already has a status keeps showing
     /// it while the probe runs.
     func refresh(_ id: String) async {
+        await refresh(id, rereadCoderToken: true)
+    }
+
+    private func refresh(_ id: String, rereadCoderToken: Bool) async {
         guard let rec = server(id) else { return }
         let firstCheck = status[id] == nil
         if firstCheck { status[id] = .checking }
         let credential = credential(for: id)
         let addresses = activeFirst(rec)
-        let outcome = await ServerProbe.run(addresses: addresses, credential: credential, sessionCreatedAt: rec.sessionCreatedAt,
-                                            now: now(), transport: rec.isDemo ? demo.transport : transport)
+        var outcome = await ServerProbe.run(addresses: addresses, credential: credential, sessionCreatedAt: rec.sessionCreatedAt,
+                                            now: now(), transport: transport(for: rec))
+        if let link = rec.coder, !Task.isCancelled {
+            if case .unavailable = outcome.coder { outcome.status = await workspaceStatus(link) ?? outcome.status }
+            // The workspace's template may have given the server a new token: read it once
+            // before asking for a sign-in.
+            if rereadCoderToken, case .signInNeeded = outcome.status, credential?.kind != .githubSession,
+               let token = await xumToken(link), token != credential?.secret, self.credential(for: id) == credential {
+                try? setCredential(.token(token), for: id)
+                return await refresh(id, rereadCoderToken: false)
+            }
+        }
         // Cancelling fails the requests in flight, which reads as no answer: not a sign of Offline.
         if Task.isCancelled {
             if firstCheck, status[id] == .checking { status[id] = nil }
@@ -469,6 +520,57 @@ final class ServerStore {
         guard let i = servers.firstIndex(where: { $0.id == id }), self.credential(for: id) == credential else { return }
         apply(outcome, at: i)
     }
+
+    // MARK: Coder
+
+    /// What the workspace behind a Coder app that did not answer is doing; nil when it runs
+    /// (the server itself is down) or Coder could not tell.
+    private func workspaceStatus(_ link: CoderLink) async -> ServerStatus? {
+        do {
+            let w = try await coderAccounts.withClient(link.deployment) { c throws(CoderClient.Failure) in try await c.workspace(link.workspaceID) }
+            switch w.state {
+            case .starting: return .workspaceStarting
+            case .stopping, .stopped, .failed: return .workspaceStopped
+            case .running, .other: return nil
+            }
+        } catch .unauthorized {
+            return .coderSignInNeeded
+        } catch {
+            return nil
+        }
+    }
+
+    /// The Xum token in the workspace app's URL (the `coder/xum` module puts it there).
+    func xumToken(_ link: CoderLink) async -> String? {
+        let w = try? await coderAccounts.withClient(link.deployment) { c throws(CoderClient.Failure) in try await c.workspace(link.workspaceID) }
+        let app = w?.agents.first { $0.name == link.agentName }?.apps.first { $0.slug == link.appSlug }
+        return app.flatMap { CoderAppURL.xumToken(fromAppURL: $0.url) }
+    }
+
+    /// Starts a Coder server's stopped workspace, then waits until its app answers (at most
+    /// `timeout`) and probes it.
+    func startWorkspace(_ id: String, poll: Duration = .seconds(3), timeout: Duration = .seconds(600)) async throws(CoderClient.Failure) {
+        guard let link = server(id)?.coder else { return }
+        try await coderAccounts.withClient(link.deployment) { c throws(CoderClient.Failure) in try await c.start(link.workspaceID) }
+        let before = status[id]
+        status[id] = .workspaceStarting
+        onProbe?(id, before, false)
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: poll)
+            guard let w = try? await coderAccounts.withClient(link.deployment, { c throws(CoderClient.Failure) in try await c.workspace(link.workspaceID) })
+            else { continue }
+            if w.state == .failed || w.state == .stopped { break }
+            let agent = w.agents.first { $0.name == link.agentName }
+            let health = agent?.apps.first { $0.slug == link.appSlug }?.health ?? ""
+            if w.state == .running, agent?.status == "connected", ["healthy", "disabled", ""].contains(health) { break }
+        }
+        await refresh(id)
+    }
+
+    /// Whether any saved server is still reached through this deployment.
+    func usesCoder(_ deployment: URL) -> Bool { servers.contains { $0.coder?.deployment == deployment } }
 
     /// Keeps the address that answered last in front, so a working one is not retried after a
     /// dead one on every probe.

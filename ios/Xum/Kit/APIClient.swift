@@ -66,6 +66,8 @@ struct APIClient: Sendable {
     /// Runs when a call or stream loses the server, so the app can check whether it went Offline
     /// instead of waiting for the next scheduled probe.
     var onTransportFailure: (@MainActor @Sendable () -> Void)?
+    /// Set for a server reached through Coder's app proxy: adds the Coder credential to its requests.
+    var coder: CoderGate?
     /// The saved provider options (ModelSettings.sendProviderOptions) for every send and resume,
     /// as the web's send options carry them; `nil` until the server's config is loaded.
     var providerOptions: (@MainActor @Sendable () -> JSONValue?)?
@@ -79,7 +81,7 @@ struct APIClient: Sendable {
 
     /// The server names a GitHub session after the User-Agent of its sign-in request, so it must
     /// hold the device noun and must not hold `Safari/` (src/node/services/serverAuthService.ts).
-    static var userAgent: String {
+    nonisolated static var userAgent: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         return "Xum-iOS/\(version) (\(DeviceNoun.current))"
     }
@@ -90,7 +92,7 @@ struct APIClient: Sendable {
 
     /// Auth travels only in the headers the credential sets: a cookie jar would add a stored
     /// session to requests for a server that was signed out or edited.
-    private static func configuration() -> URLSessionConfiguration {
+    nonisolated private static func configuration() -> URLSessionConfiguration {
         let c = URLSessionConfiguration.default
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
@@ -98,7 +100,9 @@ struct APIClient: Sendable {
         return c
     }
 
-    private static let session: URLSession = {
+    nonisolated static var probeSession: URLSession { session }
+
+    nonisolated private static let session: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 20
         c.waitsForConnectivity = false
@@ -118,7 +122,7 @@ struct APIClient: Sendable {
         "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
         "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
     ]
-    private static let turnSession: URLSession = {
+    nonisolated private static let turnSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 24 * 3600
@@ -126,7 +130,7 @@ struct APIClient: Sendable {
         return URLSession(configuration: c)
     }()
 
-    private static let streamSession: URLSession = {
+    nonisolated private static let streamSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 7 * 24 * 3600
@@ -172,7 +176,7 @@ struct APIClient: Sendable {
         let response: URLResponse
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
-            let send = transport?.send ?? { try await session.data(for: $0) }
+            let send = sender(transport?.send ?? Self.live(session, followRedirects: coder == nil))
             let saved = Self.sendProcedures.contains(procedure) ? await providerOptions?() : nil
             let body = Self.withProviderOptions(procedure, body, saved)
             (data, response) = try await send(request(procedure, body: body))
@@ -207,7 +211,7 @@ struct APIClient: Sendable {
         let data: Data
         let response: URLResponse
         do {
-            let send = transport?.send ?? { try await Self.session.data(for: $0) }
+            let send = sender(transport?.send ?? Self.live(Self.session, followRedirects: coder == nil))
             (data, response) = try await send(r)
         } catch {
             throw APIError.transport(error.localizedDescription)
@@ -227,6 +231,42 @@ struct APIClient: Sendable {
         return (id, authorize)
     }
 
+    private func sender(_ base: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse))
+        -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
+        guard let coder else { return base }
+        return { try await coder.send($0, via: base) }
+    }
+
+    /// A Coder app's requests refuse redirects, so the gate sees Coder's sign-in redirect.
+    nonisolated static func live(_ session: URLSession, followRedirects: Bool) -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
+        let delegate: NoRedirect? = followRedirects ? nil : .shared
+        return { @Sendable r in try await session.data(for: r, delegate: delegate) }
+    }
+
+    /// The stream session's body in line-sized chunks, for a transport that wraps the stream.
+    nonisolated static func liveStream(followRedirects: Bool) -> HTTPTransport.Stream {
+        { request in
+            let (bytes, response) = try await streamSession.bytes(for: request, delegate: followRedirects ? nil : NoRedirect.shared)
+            let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    do {
+                        var line = Data()
+                        for try await byte in bytes {
+                            line.append(byte)
+                            if byte == 0x0A { continuation.yield(line); line.removeAll(keepingCapacity: true) }
+                        }
+                        if !line.isEmpty { continuation.yield(line) }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (chunks, response)
+        }
+    }
+
     /// A Result's `error` is a string or a typed object (SendMessageError and friends) whose
     /// text is in `message`, `raw` or `reason`, else only its type and provider.
     static func resultError(_ e: JSONValue?) -> String {
@@ -243,7 +283,13 @@ struct APIClient: Sendable {
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
-        let open = transport?.stream
+        let open: HTTPTransport.Stream? = if let coder {
+            { [stream = transport?.stream ?? Self.liveStream(followRedirects: false)] r in
+                try await coder.send(r, via: stream, body: { _ in nil })
+            }
+        } else {
+            transport?.stream
+        }
         let onUnauthorized = onUnauthorized
         let onTransportFailure = onTransportFailure
         return AsyncThrowingStream { continuation in

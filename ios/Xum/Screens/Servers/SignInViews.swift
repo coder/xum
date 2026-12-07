@@ -285,7 +285,7 @@ struct TokenForm: View {
         }
         verifying = true
         let credential = ServerCredential.token(secret)
-        check.start(credential, at: target.url, transport: APIClient.probeTransport) { answer in
+        check.start(credential, at: target.url, transport: model.signInTransport(target)) { answer in
             verifying = false
             switch answer {
             case .ok:
@@ -294,6 +294,8 @@ struct TokenForm: View {
                 rejected = true
             case .failed:
                 error = AddressCheck.noAnswer.message
+            case .coder(let e):
+                error = e.localizedDescription
             }
         }
     }
