@@ -441,24 +441,19 @@ oracleProperty({
   },
   calibrations: [
     {
-      name: "the mapped name sends the next lower effort",
+      // The bug this law found: the OpenAI SDK dropped `reasoning` for an id it does not know.
+      // Every level loses it, so the wrong answer stays wrong whichever levels the ladder lists.
+      name: "the mapped name sends no reasoning",
       law: "mapped names",
       history: { enumerated: mappedLabel("built-in", "openai:gpt-6.2-sol") },
       corrupt: (trace) =>
         trace.map((observation) => {
           const sent = observation.value as Sent;
-          return observation.checkpoint === "send max" && "settings" in sent
-            ? {
-                ...observation,
-                value: {
-                  ...sent,
-                  settings: {
-                    ...sent.settings,
-                    reasoning: { effort: "xhigh", summary: "detailed" },
-                  },
-                },
-              }
-            : observation;
+          if (!observation.checkpoint.startsWith("send ") || !("settings" in sent)) {
+            return observation;
+          }
+          const { reasoning: _dropped, ...settings } = sent.settings;
+          return { ...observation, value: { ...sent, settings } };
         }),
     },
   ],
