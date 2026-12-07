@@ -2340,15 +2340,13 @@ const SSH_RESOLVE_STATES = [
  */
 const startsFromHome = (asked: string) => asked === "~" || asked.startsWith("~/");
 
-/** An absolute read, a create and a replace, then a read from the home, on SSH. */
-const SSH_RESOLVE_OPS: PathHistory = {
+/** An absolute read, a create and a replace through W/~/, on SSH. */
+const SSH_ABSOLUTE_OPS: PathHistory = {
   runtime: "ssh",
   ops: [
     op("read", req("W/", ["src", "main.ts"])),
     op("insert", req("", ["src", "new.txt"])),
     op("replace", req("W/~/", ["h.txt"])),
-    op("read", req("~\\", ["x.txt"])),
-    op("read", req("~/", ["h.txt"])),
   ],
 };
 
@@ -2369,9 +2367,17 @@ oracleProperty({
     states: SSH_RESOLVE_STATES,
     constructed: [
       {
-        name: "absolute reads, a create and a replace, then a read of ~/h.txt, on SSH",
-        enters: [...SSH_RESOLVE_STATES],
-        build: () => SSH_RESOLVE_OPS,
+        name: "a read, a create and a replace of absolute paths on SSH",
+        enters: ["an SSH op", "a W-joined path whose rest starts with a tilde"],
+        build: () => SSH_ABSOLUTE_OPS,
+      },
+      {
+        name: "a read of ~\\x.txt, then of ~/h.txt, on SSH",
+        enters: ["an SSH op", "a request that starts with ~\\"],
+        build: (): PathHistory => ({
+          runtime: "ssh",
+          ops: [op("read", req("~\\", ["x.txt"])), op("read", req("~/", ["h.txt"]))],
+        }),
       },
     ],
   },
@@ -2402,7 +2408,7 @@ oracleProperty({
       name: "the read of W/src/main.ts asks the host to resolve its path",
       law: SSH_RESOLVE_LAW,
       history: {
-        constructed: "absolute reads, a create and a replace, then a read of ~/h.txt, on SSH",
+        constructed: "a read, a create and a replace of absolute paths on SSH",
       },
       corrupt: (trace) =>
         trace.map((observation) =>
