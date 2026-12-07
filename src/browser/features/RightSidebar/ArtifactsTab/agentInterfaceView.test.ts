@@ -74,7 +74,7 @@ describe("agent interface view choice storage", () => {
 
 describe("status page fallback to the transcript", () => {
   const meta = { path: "status.html", kind: "html", size: 12, modifiedMs: 1000 } as const;
-  const html = { ...meta, status: "ok", encoding: "utf8" } as const;
+  const html = { ...meta, status: "ok", encoding: "utf8", lossless: true } as const;
   // DOMParser, for the HTML checks.
   let cleanupDom: (() => void) | null = null;
   beforeEach(() => {
@@ -86,14 +86,14 @@ describe("status page fallback to the transcript", () => {
   });
 
   test.each<[string, ArtifactReadResult, boolean]>([
-    ["an HTML page shows", { ...meta, status: "ok", encoding: "utf8", content: "<p>hi</p>" }, true],
+    ["an HTML page shows", { ...html, content: "<p>hi</p>" }, true],
     ["a page of bare text shows", { ...html, content: "Working on it" }, true],
     [
       "a page with only a text-free control shows",
       { ...html, content: '<!doctype html><body><progress value="1" max="2"></progress></body>' },
       true,
     ],
-    ["a blank page does not", { ...meta, status: "ok", encoding: "utf8", content: " \n\t" }, false],
+    ["a blank page does not", { ...html, content: " \n\t" }, false],
     [
       "an empty HTML skeleton does not",
       { ...html, content: "<!doctype html><html><head></head><body></body></html>" },

@@ -191,6 +191,7 @@ describe("inlineArtifactHtmlAssets", () => {
       modifiedMs: 1,
       encoding: kind === "image" ? "base64" : "utf8",
       content,
+      lossless: true,
     };
   }
 
