@@ -56,6 +56,9 @@ function buildFailedRun(
   });
 }
 
+const CORRECTED_SOURCE =
+  'export default function workflow() { return { reportMarkdown: "corrected" }; }\n';
+
 interface WorkflowServiceMockOverrides {
   getRun?: ReturnType<typeof mock>;
   resumeRun?: ReturnType<typeof mock>;
@@ -489,7 +492,10 @@ describe("workflow_resume tool", () => {
     expect(result).not.toHaveProperty("run");
   });
 
-  test("rejects checkpoint retry of an ineligible failed run", async () => {
+  test.each([
+    ["an explicit mode", { mode: "retry_from_checkpoint" as const }],
+    ["a corrected script", { mode: null, script_source: CORRECTED_SOURCE }],
+  ])("rejects checkpoint retry of an ineligible failed run with %s", async (_label, request) => {
     using tempDir = new TestTempDir("test-workflow-resume-retry-unsafe");
     // An unfinished patch step makes checkpoint retry unsafe.
     const unsafeRun = buildRun({
@@ -516,11 +522,89 @@ describe("workflow_resume tool", () => {
     await expect(
       Promise.resolve(
         tool.execute!(
-          { run_id: "wfr_resume_me", run_in_background: false, mode: "retry_from_checkpoint" },
+          { run_id: "wfr_resume_me", run_in_background: false, ...request },
           mockToolCallOptions
         )
       )
     ).rejects.toThrow(/cannot be retried from checkpoint/i);
+    expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["failed", false, "retryRunFromCheckpoint", "retry_from_checkpoint"],
+    ["failed", true, "retryRunFromCheckpointInBackground", "retry_from_checkpoint"],
+    ["interrupted", false, "resumeRun", "resume"],
+    ["interrupted", true, "resumeRunInBackground", "resume"],
+  ] as const)(
+    "continues a %s run from a corrected script (background: %s) through %s",
+    async (status, background, method, mode) => {
+      using tempDir = new TestTempDir("test-workflow-resume-corrected-script");
+      // A script error: rerunning the stored script is refused, the corrected one is not.
+      const run =
+        status === "failed"
+          ? buildFailedRun("TypeError: cannot read property 'id' of undefined")
+          : buildRun();
+      const workflowService = buildWorkflowService({ getRun: mock(async () => run) });
+      const tool = createWorkflowResumeTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+        trusted: true,
+        workflowService,
+      });
+
+      const result = await tool.execute!(
+        {
+          run_id: "wfr_resume_me",
+          run_in_background: background,
+          mode: null,
+          script_source: CORRECTED_SOURCE,
+        },
+        mockToolCallOptions
+      );
+
+      const methods = [
+        "resumeRun",
+        "resumeRunInBackground",
+        "retryRunFromCheckpoint",
+        "retryRunFromCheckpointInBackground",
+      ] as const;
+      for (const other of methods.filter((name) => name !== method)) {
+        expect(workflowService[other]).not.toHaveBeenCalled();
+      }
+      expect(workflowService[method]).toHaveBeenCalledTimes(1);
+      expect(workflowService[method]).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runId: "wfr_resume_me",
+          script: expect.objectContaining({ source: CORRECTED_SOURCE, sourceKind: "inline" }),
+        })
+      );
+      expect(result).toMatchObject({ runId: "wfr_resume_me", mode });
+    }
+  );
+
+  test("refuses a corrected inline script when the project is not trusted", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-corrected-untrusted");
+    const workflowService = buildWorkflowService({
+      getRun: mock(async () => buildFailedRun("TypeError: boom")),
+    });
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: false,
+      workflowService,
+    });
+
+    await expect(
+      Promise.resolve(
+        tool.execute!(
+          {
+            run_id: "wfr_resume_me",
+            run_in_background: false,
+            mode: null,
+            script_source: CORRECTED_SOURCE,
+          },
+          mockToolCallOptions
+        )
+      )
+    ).rejects.toThrow(/Project trust is required/);
     expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
   });
 

@@ -5,6 +5,7 @@ import type {
   StructuredTaskOutput,
   WorkflowResult,
   WorkflowRunEvent,
+  WorkflowRunRecord,
   WorkflowStepRecord,
 } from "@/common/types/workflow";
 import { parseThinkingInput, type ParsedThinkingInput } from "@/common/types/thinking";
@@ -28,6 +29,7 @@ import type {
   AppendWorkflowRunEventOptions,
   WorkflowAgentAttemptWriteOptions,
   WorkflowCancellationSettlement,
+  WorkflowRunScriptReplacement,
   WorkflowRunStore,
 } from "./WorkflowRunStore";
 import { runWorkflowEvaluationStep, type WorkflowEvaluationPort } from "./workflowEvaluationStep";
@@ -419,6 +421,8 @@ export interface WorkflowRunnerRunOptions {
   backgroundOnMessageQueued?: boolean;
   allowResumeFromInterrupted?: boolean;
   allowRetryFromFailedCheckpoint?: boolean;
+  /** A resume's corrected script: replaces the stored one once this runner holds the lease. */
+  replaceScript?: WorkflowRunScriptReplacement;
   leaseHold?: WorkflowRunnerLeaseHold;
 }
 
@@ -711,7 +715,7 @@ export class WorkflowRunner {
 
     let removeAbortListener: () => void = () => undefined;
     try {
-      const run = await this.runStore.getRun(runId);
+      const run = await this.readRunUnderLease(runId, options);
       const sequence = new WorkflowEventSequence(run.events.at(-1)?.sequence ?? 0);
       if (run.status === "completed") {
         const completedResult = run.events.findLast((event) => event.type === "result")?.result;
@@ -1046,6 +1050,19 @@ export class WorkflowRunner {
         options?.leaseHold?.markReleased();
       }
     }
+  }
+
+  private async readRunUnderLease(
+    runId: string,
+    options: WorkflowRunnerRunOptions | undefined
+  ): Promise<WorkflowRunRecord> {
+    const script = options?.replaceScript;
+    if (script == null) {
+      return await this.runStore.getRun(runId);
+    }
+    return await this.runStore.replaceScript(runId, script, {
+      expectedLeaseOwnerId: this.runnerId,
+    });
   }
 
   private async appendFailureStatus(

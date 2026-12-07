@@ -1675,10 +1675,31 @@ export const WorkflowResumeToolArgsSchema = z
       .default(false)
       .describe("Default false: wait for the terminal result. True: resume in the background."),
     mode: WorkflowResumeModeSchema.nullish().describe(
-      "Default 'resume'; 'retry_from_checkpoint' only for failed runs."
+      "Default 'resume'; 'retry_from_checkpoint' reruns the stored script of a failed run."
     ),
+    script_source: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe(
+        "Corrected inline JavaScript workflow source the run continues from, in place of its stored script."
+      ),
+    script_path: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Corrected script by path, as in workflow_run; instead of script_source."),
   })
-  .strict();
+  .strict()
+  .superRefine((args, ctx) => {
+    if (args.script_path != null && args.script_source != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Provide at most one of script_path or script_source.",
+        path: ["script_path"],
+      });
+    }
+  });
 
 export const WorkflowResumeToolResultSchema = z
   .object({
@@ -3214,7 +3235,8 @@ export const TOOL_DEFINITIONS = {
     description:
       "Continue a pending or interrupted workflow run from its last checkpoint; completed steps never re-run. " +
       "Running/backgrounded runs need task_await, not resume; a completed run returns its stored result. " +
-      "For a failed run, mode 'retry_from_checkpoint' re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
+      "A run that failed on a script error keeps its finished steps and its running agents: fix the script and pass it as script_source (or script_path) to continue; steps whose id and prompt are unchanged replay or re-attach, changed ones run anew. " +
+      "For a failed run, mode 'retry_from_checkpoint' reruns the stored script and re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
       "Prefer foreground; if the result status is running or backgrounded, task_await the runId before using it.",
     schema: WorkflowResumeToolArgsSchema,
   },

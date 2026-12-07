@@ -14,8 +14,14 @@ export interface WorkflowCheckpointRetryEligibility {
 
 type WorkflowPatchEvent = Extract<WorkflowRunEvent, { type: "patch" }>;
 
+/**
+ * `correctedScript`: the retry continues from a script the caller supplies. Rerunning the stored
+ * script only helps when the failure was not the script's doing, hence the rules on the latest
+ * error; a corrected script may answer any failure, so only the patch rule still applies to it.
+ */
 export function getWorkflowCheckpointRetryEligibility(
-  run: WorkflowRunRecord | null | undefined
+  run: WorkflowRunRecord | null | undefined,
+  options: { correctedScript?: boolean } = {}
 ): WorkflowCheckpointRetryEligibility {
   if (run == null) {
     return { canRetry: false, reason: "Workflow run is not available" };
@@ -23,25 +29,33 @@ export function getWorkflowCheckpointRetryEligibility(
   if (run.status !== "failed") {
     return { canRetry: false, reason: `Workflow run is not failed: ${run.id}` };
   }
-  const latestError = run.events.findLast((event) => event.type === "error");
-  const failedEvaluation = findFailedEvaluationAdmission(run, latestError?.message);
-  if (
-    latestError?.message !== WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE &&
-    failedEvaluation === undefined
-  ) {
-    return { canRetry: false, reason: "Workflow run cannot be retried from checkpoint" };
-  }
-  // The admission's attempt is the last billable attempt admitted; once it
-  // reaches the cap the runner would only record `attempts-exhausted` (which
-  // keeps that admission), so offering another retry would loop forever.
-  if (failedEvaluation !== undefined && failedEvaluation.attempt >= EVALUATION_MAX_ATTEMPTS) {
-    return { canRetry: false, reason: WORKFLOW_EVALUATION_ATTEMPTS_EXHAUSTED_RETRY_REASON };
+  const sameScriptReason = options.correctedScript === true ? null : getSameScriptRetryRefusal(run);
+  if (sameScriptReason != null) {
+    return { canRetry: false, reason: sameScriptReason };
   }
   const unsafePatchReason = getUnsafePatchRetryReason(run);
   if (unsafePatchReason != null) {
     return { canRetry: false, reason: unsafePatchReason };
   }
   return { canRetry: true, reason: null };
+}
+
+function getSameScriptRetryRefusal(run: WorkflowRunRecord): string | null {
+  const latestError = run.events.findLast((event) => event.type === "error");
+  const failedEvaluation = findFailedEvaluationAdmission(run, latestError?.message);
+  if (
+    latestError?.message !== WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE &&
+    failedEvaluation === undefined
+  ) {
+    return "Workflow run cannot be retried from checkpoint";
+  }
+  // The admission's attempt is the last billable attempt admitted; once it
+  // reaches the cap the runner would only record `attempts-exhausted` (which
+  // keeps that admission), so offering another retry would loop forever.
+  if (failedEvaluation !== undefined && failedEvaluation.attempt >= EVALUATION_MAX_ATTEMPTS) {
+    return WORKFLOW_EVALUATION_ATTEMPTS_EXHAUSTED_RETRY_REASON;
+  }
+  return null;
 }
 
 export function canRetryWorkflowFromCheckpoint(run: WorkflowRunRecord | null | undefined): boolean {

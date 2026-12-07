@@ -2,7 +2,6 @@ import { tool } from "ai";
 import { nodeClock } from "@/node/utils/hostClock";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
-import { toolRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
 import {
   COMPLETED_REPORT_REFETCH_NOTE,
   WorkflowRunToolResultSchema,
@@ -17,12 +16,8 @@ import {
   recordBackgroundWorkflowRunReference,
   requireWorkspaceId,
 } from "./toolUtils";
-import { resolveSkillStorageContext } from "@/node/services/agentSkills/skillStorageContext";
-import { toolSandboxGate } from "@/node/services/agentSandbox/fileToolSandbox";
-import {
-  resolveWorkflowScript,
-  type ResolvedWorkflowScript,
-} from "@/node/services/workflows/workflowScriptResolver";
+import type { ResolvedWorkflowScript } from "@/node/services/workflows/workflowScriptResolver";
+import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
 
 function requireWorkflowService(config: ToolConfiguration) {
@@ -226,25 +221,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
       const workflowService = requireWorkflowService(config);
       const toolCallId = options.toolCallId;
 
-      const skillCtx =
-        config.xumScope?.type === "project"
-          ? resolveSkillStorageContext({
-              runtime: config.runtime,
-              runtimeFactory: toolRuntimeFactory(config),
-              workspacePath: config.cwd,
-              xumScope: config.xumScope,
-            })
-          : null;
-      const script = await resolveWorkflowScript({
-        scriptPath: args.script_path,
-        scriptSource: args.script_source,
-        runtime: config.runtime,
-        workspacePath: config.cwd,
-        projectTrusted: config.trusted === true,
-        ...(skillCtx != null ? { skillStorageContext: skillCtx } : {}),
-        runtimeFactory: toolRuntimeFactory(config),
-        sandboxGate: toolSandboxGate(config),
-      });
+      const script = await resolveToolWorkflowScript(config, args);
       // Duplicate guard: a retried or replayed turn must not mint a second active run of the
       // same script. The admission gate serializes check + creation for one script identity.
       const releaseAdmission =
