@@ -1998,7 +1998,7 @@ export class ProjectService {
             .split("\n")
             .map((line) => line.trim())
             .filter((line) => line.length > 0)
-            // File @mentions are whitespace-delimited (extractAtMentions uses /@(\\S+)/), so
+            // A file @mention ends at whitespace (scanAtMentions in atMentions.ts), so
             // suggestions containing spaces would be inserted incorrectly (e.g. "@foo bar.ts").
             .filter((filePath) => !/\s/.test(filePath));
 
