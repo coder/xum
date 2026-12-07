@@ -109,11 +109,12 @@ export function schemaAcceptsNull(schema: unknown): boolean {
   if (typeof schema === "boolean") {
     return schema;
   }
-  if (!isPlainObject(schema) || schema.$ref !== undefined) {
-    return false;
-  }
-  return Object.entries(NULL_READERS).every(
-    ([keyword, accepts]) => !Object.hasOwn(schema, keyword) || accepts(schema[keyword], schema)
+  return (
+    isPlainObject(schema) &&
+    schema.$ref === undefined &&
+    Object.entries(NULL_READERS).every(
+      ([keyword, accepts]) => !Object.hasOwn(schema, keyword) || accepts(schema[keyword], schema)
+    )
   );
 }
 
@@ -130,10 +131,8 @@ export function makeNullable(schema: unknown): unknown {
   }
   if (isPlainObject(schema)) {
     const widened: Record<string, unknown> = { ...schema };
-    const types: unknown[] | undefined = Array.isArray(schema.type) ? schema.type : undefined;
-    if (typeof schema.type === "string") {
-      widened.type = [schema.type, "null"];
-    } else if (types !== undefined && !types.includes("null")) {
+    const types: unknown[] = schema.type === undefined ? [] : [schema.type].flat();
+    if (types.length > 0 && !types.includes("null")) {
       widened.type = [...types, "null"];
     }
     const values: unknown[] | undefined = Array.isArray(schema.enum) ? schema.enum : undefined;
@@ -190,9 +189,8 @@ export function requiredPropertyNames(schema: unknown): Set<string> {
   }
   if (Array.isArray(schema.required)) {
     for (const key of schema.required) {
-      if (typeof key === "string") {
-        required.add(key);
-      }
+      // Ajv reads a non-string entry by its string form (a 1 requires "1").
+      required.add(String(key));
     }
   }
   if (Array.isArray(schema.allOf)) {

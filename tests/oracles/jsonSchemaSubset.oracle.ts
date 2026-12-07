@@ -276,6 +276,7 @@ const GUARDS = [
   "oneOf of bounds that stripping empties",
   "oneOf with an any branch",
   "oneOf with a not branch",
+  "if string, else number or null",
 ] as const;
 type Guard = (typeof GUARDS)[number];
 const guardNamed = (name: Guard): number => GUARDS.indexOf(name);
@@ -436,6 +437,8 @@ function guardSchema(form: Guard, leaf: Json): Json {
       return { oneOf: [{}, { type: "string" }] };
     case "oneOf with a not branch":
       return { oneOf: [{ not: { type: "string" } }, { type: "string", minLength: 1 }] };
+    case "if string, else number or null":
+      return { if: { type: "string" }, then: { minLength: 1 }, else: { type: ["number", "null"] } };
   }
 }
 
@@ -1340,6 +1343,8 @@ interface SchemaHistory {
   path: SchemaPath;
   root: ObjectSpec;
   seed: number;
+  /** A constructed schema the grammar cannot write, used instead of `root`. */
+  raw?: JsonObject;
 }
 interface SchemaPlan {
   path: SchemaPath;
@@ -1361,7 +1366,7 @@ const schemaHistory: fc.Arbitrary<SchemaHistory> = fc.record({
 });
 
 function resolveSchema(history: SchemaHistory): SchemaPlan {
-  const generated = objectSchemaOf(history.root);
+  const generated = history.raw === undefined ? objectSchemaOf(history.root) : copy(history.raw);
   // A workflow output schema is an object schema (agent_report's requireObjectSchema), and an MCP
   // tool's inputSchema has type "object" (the MCP SDK's Tool schema).
   const schema: JsonObject = { ...generated, type: "object" };
@@ -1516,6 +1521,8 @@ interface Shape {
   name: string;
   enters: string[];
   root: ObjectSpec;
+  /** A schema the grammar cannot write, used instead of `root`. */
+  raw?: JsonObject;
 }
 
 const SHAPES: readonly Shape[] = [
@@ -1561,6 +1568,7 @@ const SHAPES: readonly Shape[] = [
       optional("b", guard("oneOf with a not branch")),
       optional("c", guard("oneOf of bounds that stripping empties")),
       optional("id", leaf("any")),
+      optional("kind", guard("if string, else number or null")),
     ]),
   },
   {
@@ -1672,6 +1680,17 @@ const SHAPES: readonly Shape[] = [
     ),
   },
   {
+    // MCP only in effect: the gate reports $ref on the workflow path.
+    name: "an optional $ref to a definition",
+    enters: ["an optional property that rejects null"],
+    root: object([]),
+    raw: {
+      type: "object",
+      properties: { r: { $ref: "#/definitions/s" }, a: { type: "string" } },
+      definitions: { s: { type: "string", minLength: 1 } },
+    },
+  },
+  {
     name: "a nullable array of objects with optional properties",
     enters: ["an optional property that admits null"],
     root: object([
@@ -1701,6 +1720,7 @@ function constructedSchemas(
         path,
         root: shape.root,
         seed: generated.seed,
+        ...(shape.raw === undefined ? {} : { raw: shape.raw }),
       }),
     }))
   );
@@ -1733,7 +1753,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no allOf branch declares properties (mcpClient.ts declaredToolInputSchema). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). No $ref or $defs on the MCP path.`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no allOf branch declares properties (mcpClient.ts declaredToolInputSchema). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable.`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2792,6 +2812,16 @@ oracleProperty({
         enters: ["a huge schema", "an object schema"],
         build: (generated: ThrowHistory): ThrowHistory => ({ ...generated, size }),
       })),
+      {
+        name: "a property schema that is null",
+        enters: ["an object schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({
+          ...generated,
+          kind: 0,
+          size: 0,
+          value: { type: "object", properties: { a: null }, required: [] },
+        }),
+      },
       {
         name: "propertyNames the SDK refuses on an MCP schema",
         enters: ["a propertyNames the SDK refuses", "an object schema"],
