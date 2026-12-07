@@ -285,7 +285,7 @@ struct APIClient: Sendable {
         let session = Self.streamSession
         let open: HTTPTransport.Stream? = if let coder {
             { [stream = transport?.stream ?? Self.liveStream(followRedirects: false)] r in
-                try await coder.send(r, via: stream, body: { _ in nil })
+                try await coder.stream(r, via: stream)
             }
         } else {
             transport?.stream

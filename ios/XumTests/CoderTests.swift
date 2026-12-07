@@ -188,6 +188,65 @@ struct CoderGateTests {
         #expect((response as? HTTPURLResponse)?.statusCode == 200)
         #expect(log.requests.map { $0.value(forHTTPHeaderField: CoderGate.header) } == ["coder-tok", "coder-tok-2"])
     }
+
+    nonisolated private static func streamAnswer(_ req: URLRequest, _ code: Int, _ body: String,
+                                     _ headers: [String: String] = ["Content-Type": "application/json"]) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
+        let (data, response) = answer(req, code, body, headers)
+        return (AsyncThrowingStream { $0.yield(data); $0.finish() }, response)
+    }
+
+    nonisolated private static func read(_ chunks: AsyncThrowingStream<Data, Error>) async throws -> String {
+        var body = Data()
+        for try await chunk in chunks { body.append(chunk) }
+        return String(decoding: body, as: UTF8.self)
+    }
+
+    /// Coder's JSON rejection has no realm header, so only its body tells it from Xum's.
+    @Test func aStreamCoderRejectsIsRenewedAndOpenedAgain() async throws {
+        let log = Log()
+        let base = HTTPTransport(stream: { req in
+            log.add(req)
+            return req.value(forHTTPHeaderField: CoderGate.header) == "coder-tok-2"
+                ? Self.streamAnswer(req, 200, "data: hi\n\n", ["Content-Type": "text/event-stream"])
+                : Self.streamAnswer(req, 401, #"{"message":"API key expired"}"#)
+        }, send: { req in answer(req, 500) })
+        let open = try #require(gate(refresh: .token("coder-tok-2")).wrap(base).stream)
+        let (chunks, response) = try await open(URLRequest(url: appURL.appending(path: "api/events")))
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        let text = try await Self.read(chunks)
+        #expect(text == "data: hi\n\n")
+        #expect(log.requests.map { $0.value(forHTTPHeaderField: CoderGate.header) } == ["coder-tok", "coder-tok-2"])
+    }
+
+    @Test func aStreamXumRejectsKeepsItsBody() async throws {
+        let base = HTTPTransport(stream: { req in Self.streamAnswer(req, 401, #"{"error":"Unauthorized"}"#) },
+                                 send: { req in answer(req, 500) })
+        let open = try #require(gate(refresh: .token("coder-tok-2")).wrap(base).stream)
+        let (chunks, response) = try await open(URLRequest(url: appURL.appending(path: "api/events")))
+        #expect((response as? HTTPURLResponse)?.statusCode == 401)
+        let text = try await Self.read(chunks)
+        #expect(text == #"{"error":"Unauthorized"}"#)
+    }
+}
+
+// MARK: Coder API
+
+struct CoderClientTests {
+    @Test func everyPageOfWorkspacesIsRead() async throws {
+        let log = Log()
+        let client = CoderClient(deployment: deployment, transport: HTTPTransport { req in
+            log.add(req)
+            let items = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let offset = Int(items.first { $0.name == "offset" }?.value ?? "") ?? 0
+            let rows = (offset..<min(offset + 2, 3)).map {
+                workspaceJSON(status: "running").replacingOccurrences(of: #""id":"w1""#, with: #""id":"w\#($0)""#)
+            }
+            return answer(req, 200, #"{"workspaces":[\#(rows.joined(separator: ","))],"count":3}"#)
+        }, token: "t")
+        let list = try await client.workspaces(pageSize: 2)
+        #expect(list.map(\.id) == ["w0", "w1", "w2"])
+        #expect(log.requests.count == 2)
+    }
 }
 
 // MARK: Probes through the gate
@@ -392,6 +451,17 @@ struct CoderRenewalTests {
         #expect(a.tokens(for: deployment) == CoderOAuth.Tokens(access: "coder-tok", refresh: "r1", expiresAt: nil))
     }
 
+    @Test func aRenewalThatAnswersAfterSignOutStoresNothing() async throws {
+        let log = Log()
+        let a = try accounts(Self.tokenEndpoint(log) { _ in (200, Self.renewed) })
+        let renewal = Task { await a.renew(deployment, rejected: "coder-tok") }
+        while log.count("refresh") == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        await a.signOut(deployment)
+        #expect(await renewal.value == .signInNeeded)
+        #expect(a.tokens(for: deployment) == nil)
+        #expect(await a.accessToken(for: deployment) == nil)
+    }
+
     @Test func anExpiredRefreshTokenShowsCoderSignInNeeded() async throws {
         let net = coderNet(api: { path, _ in path == "oauth2/tokens" ? (400, #"{"error":"invalid_grant"}"#) : nil })
         let (servers, rec) = try coderStore(net)
@@ -509,6 +579,26 @@ struct CoderSignInTests {
         let flow = ConnectCoderModel(start: .reauth(serverID: "s1"), accounts: accounts(HTTPTransport { _ in throw URLError(.cannotConnectToHost) }),
                                      deployment: url)
         #expect(flow.parsedDeployment == url)
+    }
+
+    /// The user allowed plain HTTP for the deployment's own host, not for a wildcard app host.
+    @Test(arguments: [("*.apps.evil.example", false), ("", true)])
+    func aPlainHTTPDeploymentKeepsTheSignInsOnItsOwnHost(host: String, links: Bool) async throws {
+        let local = URL(string: "http://127.0.0.1:3000/")!
+        let a = accounts(HTTPTransport { req in
+            req.url?.path() == "/api/v2/applications/host" ? answer(req, 200, #"{"host":"\#(host)"}"#) : answer(req, 404)
+        })
+        try a.save(CoderAccount(deployment: local, userID: "u1", username: "alice", method: .pastedToken, clientID: nil,
+                                tokenEndpoint: nil, revocationEndpoint: nil),
+                   tokens: CoderOAuth.Tokens(access: "t", refresh: nil, expiresAt: nil))
+        let flow = ConnectCoderModel(start: .new, accounts: a, deployment: local)
+        let app = CoderWorkspace.App(slug: "xum", displayName: "", icon: "", subdomain: true, subdomainName: "xum--main--dev--alice",
+                                     external: false, command: nil, url: "", health: "healthy")
+        let candidate = CoderCandidate(workspace: CoderWorkspace(id: "w1", name: "dev", ownerName: "alice", status: "running", agents: []),
+                                       agent: "main", app: app)
+        let result = await flow.link(for: candidate)
+        #expect((result != nil) == links)
+        #expect((flow.error != nil) == !links)
     }
 
     @Test func anAddressThatIsNotCoderSaysSo() async {

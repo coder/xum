@@ -588,8 +588,10 @@ final class AppModel {
     /// Coder, with the Xum token its URL carries (none: the server asks for a sign-in).
     @discardableResult
     func finishCoderAdd(link: CoderLink, token: String?, name: String) -> ServerStore.SaveError? {
-        // Plain HTTP to the app was allowed with the deployment's address.
-        let address = ServerAddress(url: link.appURL, source: .user, allowsPlainHTTP: !ServerAddress.isProtected(link.appURL))
+        // Plain HTTP to the app was allowed with the deployment's address; any other plain HTTP host
+        // waits for the user's consent like any other address.
+        let address = ServerAddress(url: link.appURL, source: .user,
+                                    allowsPlainHTTP: CoderLink.mayUsePlainHTTP(link.appURL, deployment: link.deployment))
         return finishAdd(address: address, name: name, version: nil, credential: token.map(ServerCredential.token), coder: link)
     }
 

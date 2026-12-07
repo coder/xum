@@ -128,6 +128,10 @@ final class ConnectCoderModel {
                                                 agent: candidate.agent, app: candidate.app) else {
                 throw CoderClient.Failure.decoding
             }
+            // Plain HTTP was allowed for the deployment's host only (or not asked: loopback, LAN).
+            guard CoderLink.mayUsePlainHTTP(built.url, deployment: deployment) || built.url.scheme == "https" else {
+                throw CoderSignInError.plainHTTPApp(ServerAddress.label(built.url))
+            }
             let link = CoderLink(deployment: deployment, workspaceID: candidate.workspace.id, workspaceName: candidate.workspace.name,
                                  ownerName: candidate.workspace.ownerName, agentName: candidate.agent, appSlug: candidate.app.slug,
                                  subdomain: built.subdomain, appURL: built.url)

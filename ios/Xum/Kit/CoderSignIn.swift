@@ -25,6 +25,8 @@ nonisolated enum CoderSignInError: Error, Equatable, LocalizedError {
     case callback(CoderOAuth.CallbackError)
     case api(CoderClient.Failure)
     case keychain
+    /// The deployment's app host is another host reached over plain HTTP.
+    case plainHTTPApp(String)
 
     var errorDescription: String? {
         switch self {
@@ -34,6 +36,7 @@ nonisolated enum CoderSignInError: Error, Equatable, LocalizedError {
         case .callback(let e): e.errorDescription
         case .api(let e): e.errorDescription
         case .keychain: ServerStore.SaveError.keychain.errorDescription
+        case .plainHTTPApp(let host): "Coder serves this app at \(host) over plain HTTP, which would expose your Coder and Xum sign-ins. Ask the Coder admin for an HTTPS app host."
         }
     }
 }

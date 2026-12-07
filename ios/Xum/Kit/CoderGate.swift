@@ -63,11 +63,36 @@ nonisolated struct CoderGate: Sendable {
         try await self.send(request, via: send, body: { $0 })
     }
 
+    /// Opens an event stream through the gate. An error answer's body is read first: Coder's
+    /// JSON rejection is told apart from Xum's only by it.
+    func stream(_ request: URLRequest, via open: HTTPTransport.Stream) async throws -> (AsyncThrowingStream<Data, Error>, URLResponse) {
+        let (body, response) = try await send(request, via: { r -> (StreamBody, URLResponse) in
+            let (chunks, response) = try await open(r)
+            guard let code = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(code) else { return (.live(chunks), response) }
+            var data = Data()
+            for try await chunk in chunks {
+                data.append(chunk)
+                if data.count >= 65_536 { break }
+            }
+            return (.read(data), response)
+        }, body: { if case .read(let d) = $0 { d } else { nil } })
+        switch body {
+        case .live(let chunks): return (chunks, response)
+        case .read(let data):
+            return (AsyncThrowingStream { $0.yield(data); $0.finish() }, response)
+        }
+    }
+
+    private enum StreamBody {
+        case live(AsyncThrowingStream<Data, Error>)
+        case read(Data)
+    }
+
     /// An HTTPTransport that sends every request through this gate.
     func wrap(_ base: HTTPTransport) -> HTTPTransport {
         let gate = self
-        let stream = base.stream ?? APIClient.liveStream(followRedirects: false)
-        return HTTPTransport(stream: { r in try await gate.send(r, via: stream, body: { _ in nil }) },
+        let open = base.stream ?? APIClient.liveStream(followRedirects: false)
+        return HTTPTransport(stream: { r in try await gate.stream(r, via: open) },
                              send: { r in try await gate.send(r, via: base.send) })
     }
 

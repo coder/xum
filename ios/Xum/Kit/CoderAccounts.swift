@@ -110,9 +110,16 @@ nonisolated struct CoderClient: Sendable {
         return (id, name)
     }
 
-    func workspaces() async throws(Failure) -> [CoderWorkspace] {
-        let list = try await get("api/v2/workspaces?q=owner:me&limit=100")
-        return (list["workspaces"]?.array ?? []).compactMap(CoderWorkspace.init(json:))
+    /// Every page of the user's workspaces.
+    func workspaces(pageSize: Int = 100) async throws(Failure) -> [CoderWorkspace] {
+        var all: [JSONValue] = []
+        while true {
+            let page = try await get("api/v2/workspaces?q=owner:me&limit=\(pageSize)&offset=\(all.count)")
+            let rows = page["workspaces"]?.array ?? []
+            all += rows
+            guard !rows.isEmpty, all.count < page["count"]?.int ?? 0 else { break }
+        }
+        return all.compactMap(CoderWorkspace.init(json:))
     }
 
     func workspace(_ id: String) async throws(Failure) -> CoderWorkspace {
@@ -143,6 +150,8 @@ final class CoderAccounts {
     /// One renewal per deployment at a time: Coder rotates the refresh token on every use and
     /// refuses the second of two concurrent renewals with the same one.
     @ObservationIgnored private var renewing: [String: Task<CoderRefresh, Never>] = [:]
+    /// Bumped by each sign-out, so a renewal that answers afterwards stores nothing.
+    @ObservationIgnored private var signOuts: [String: Int] = [:]
 
     /// Renew this long before the access token expires.
     static let renewalMargin: TimeInterval = 5 * 60
@@ -196,7 +205,7 @@ final class CoderAccounts {
     /// The access token to send, renewed first when it expires within `renewalMargin`. A failed
     /// renewal sends the old one: Coder extends a token that is in use, so it may still work.
     func accessToken(for deployment: URL) async -> String? {
-        guard let t = tokens(for: deployment) else { return nil }
+        guard account(for: deployment) != nil, let t = tokens(for: deployment) else { return nil }
         if let expires = t.expiresAt, expires.timeIntervalSince(now()) < Self.renewalMargin, t.refresh != nil {
             if case .token(let renewed) = await renew(deployment, rejected: t.access) { return renewed }
         }
@@ -214,11 +223,13 @@ final class CoderAccounts {
               let clientID = account.clientID else { return .signInNeeded }
         let transport = transport
         let request = CoderOAuth.refreshRequest(endpoint: endpoint, clientID: clientID, refreshToken: refresh)
+        let generation = signOuts[key, default: 0]
         let task = Task { [weak self] () -> CoderRefresh in
             guard let (data, response) = try? await transport.send(request) else { return .failed }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             let json = JSONValue.parse(data)
             guard let self else { return .failed }
+            guard self.signOuts[key, default: 0] == generation else { return .signInNeeded }
             if code == 200, let renewed = CoderOAuth.tokens(fromResponse: json, now: self.now()) {
                 // Stored before anyone uses it: the old refresh token is already spent.
                 var next = renewed
@@ -232,7 +243,7 @@ final class CoderAccounts {
         }
         renewing[key] = task
         let result = await task.value
-        renewing[key] = nil
+        if renewing[key] == task { renewing[key] = nil }
         return result
     }
 
@@ -253,6 +264,8 @@ final class CoderAccounts {
 
     /// Signs out: revokes an OAuth sign-in on the deployment, then forgets it here either way.
     func signOut(_ deployment: URL) async {
+        signOuts[Self.key(deployment), default: 0] += 1
+        renewing[Self.key(deployment)] = nil
         if let account = account(for: deployment), account.method == .oauth, let endpoint = account.revocationEndpoint,
            let clientID = account.clientID, let t = tokens(for: deployment) {
             _ = try? await transport.send(CoderOAuth.revokeRequest(endpoint: endpoint, clientID: clientID, token: t.refresh ?? t.access))

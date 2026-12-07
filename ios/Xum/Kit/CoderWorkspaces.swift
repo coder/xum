@@ -26,6 +26,13 @@ nonisolated struct CoderLink: Codable, Hashable, Sendable {
         return path == String(base.dropLast()) || path.hasPrefix(base)
     }
 
+    /// Whether a plain HTTP app URL may carry the sign-ins: it is on the deployment's own host,
+    /// whose plain HTTP the user allowed when adding it (or that needs no consent).
+    static func mayUsePlainHTTP(_ app: URL, deployment: URL) -> Bool {
+        app.scheme == "http" && app.host()?.lowercased() == deployment.host()?.lowercased()
+            && port(app) == port(deployment) && deployment.scheme == "http"
+    }
+
     /// The workspace's page in the Coder dashboard.
     var dashboardURL: URL {
         deployment.appending(path: "@\(ownerName)/\(workspaceName)")
