@@ -41,7 +41,8 @@
  * whole hands the file-change tracker that read's content and modification time ("the recorded
  * state is the read's"). Every read has ended, failed or been cancelled when the call settles
  * ("every read is closed"), and on the host-local runtime no command runs ("host-local expansion
- * runs no command").
+ * runs no command"). Both scans of a message up to 1 MB finish within 2 s ("the scan finishes in
+ * bounded time").
  *
  * Two grammars feed the laws. Message histories are lists of parts (a mention with a left and a
  * right context, joined mentions, prose, emails, code spans, fences, URLs, a bare `@`), and the
@@ -3548,6 +3549,214 @@ oracleProperty({
           ...observation,
           value: [{ threw: "RangeError: lone surrogate" }, { threw: "RangeError: lone surrogate" }],
         })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "the scan finishes in bounded time": long adversarial messages to the parser
+// ---------------------------------------------------------------------------------------------
+
+const L_SCAN_TIME = "the scan finishes in bounded time";
+// The most a message holds, in UTF-16 units, and the time each scan of it may take.
+const MAX_SCAN_UNITS = 1024 * 1024;
+const SCAN_BOUND_MS = 2000;
+// A run this long, or this many repeats, is what a law-breaking scan pays for.
+const LONG_RUN = 64 * 1024;
+const MANY = 10_000;
+// The shapes that cost a scan the most: a run of letters and one of scheme characters (a URL's
+// scheme), the `://` that ends a scheme, code spans and fences, URLs, mentions bare, dense and
+// in emphasis, and a non-ASCII letter.
+const SCAN_UNITS = [
+  "x",
+  "a1+.-",
+  "://",
+  "`a` ",
+  "```\n@a\n```\n",
+  "http://x.com/@me ",
+  "@",
+  "@a.ts,",
+  " @",
+  "**@a** ",
+  "\u00E9",
+];
+const SPAN_UNITS = new Set(["`a` ", "```\n@a\n```\n"]);
+const MENTION_UNITS = new Set(["@", "@a.ts,", " @", "**@a** "]);
+interface ScanPiece {
+  unit: number;
+  repeat: number;
+}
+interface ScanHistory {
+  pieces: ScanPiece[];
+}
+// Generated messages stay small; a rare piece runs to the most a message holds.
+const scanHistory: fc.Arbitrary<ScanHistory> = fc.record({
+  pieces: fc.array(
+    fc.record({
+      unit: fc.nat({ max: SCAN_UNITS.length - 1 }),
+      repeat: fc.oneof(
+        { weight: 30, arbitrary: fc.integer({ min: 1, max: 2000 }) },
+        { weight: 1, arbitrary: fc.integer({ min: 1, max: MAX_SCAN_UNITS }) }
+      ),
+    }),
+    { minLength: 1, maxLength: 3 }
+  ),
+});
+interface ScanPlan {
+  text: string;
+  /** Each piece's unit and how many units of text it holds. */
+  pieces: { unit: string; length: number }[];
+}
+/** The pieces in order, each cut to the room left in a message of MAX_SCAN_UNITS. */
+function resolveScan(history: ScanHistory): ScanPlan {
+  let text = "";
+  const pieces: ScanPlan["pieces"] = [];
+  for (const piece of history.pieces) {
+    const unit = SCAN_UNITS[piece.unit];
+    const room = MAX_SCAN_UNITS - text.length;
+    const added = unit.repeat(Math.min(piece.repeat, Math.ceil(room / unit.length))).slice(0, room);
+    text += added;
+    pieces.push({ unit, length: added.length });
+  }
+  return { text, pieces };
+}
+function scanReach(plan: ScanPlan): string[] {
+  const met: string[] = [];
+  const has = (
+    units: (unit: string) => boolean,
+    enough: (piece: ScanPlan["pieces"][number]) => boolean
+  ) => plan.pieces.some((piece) => units(piece.unit) && enough(piece));
+  const long = (piece: ScanPlan["pieces"][number]) => piece.length >= LONG_RUN;
+  const many = (piece: ScanPlan["pieces"][number]) => piece.length / piece.unit.length >= MANY;
+  if (plan.text.length >= 1_000_000) met.push("a 1 MB message");
+  if (has((unit) => unit === "x" || unit === "\u00E9", long)) met.push("a long run of letters");
+  if (has((unit) => unit === "a1+.-", long)) met.push("a long run of scheme characters");
+  if (has((unit) => SPAN_UNITS.has(unit), many)) met.push("many code spans");
+  if (has((unit) => unit.startsWith("http"), many)) met.push("many URLs");
+  if (has((unit) => MENTION_UNITS.has(unit), many)) met.push("many mentions");
+  if (new Set(plan.pieces.filter(long).map((piece) => piece.unit)).size > 1)
+    met.push("a mix of long pieces");
+  return met;
+}
+const scanOf = (...pieces: [string, number][]): ScanHistory => ({
+  pieces: pieces.map(([unit, repeat]) => ({ unit: SCAN_UNITS.indexOf(unit), repeat })),
+});
+const SCANS = ["extractAtMentions", "findAtMentionAtCursor"] as const;
+
+oracleProperty({
+  id: "at-mentions-scan-time",
+  owns: [
+    "src/common/utils/atMentions.ts#extractAtMentions",
+    "src/common/utils/atMentions.ts#findAtMentionAtCursor",
+  ],
+  law: {
+    statement: `For every message up to 1 MB built from the adversarial shapes (long letter or scheme-char runs, many code spans, many URLs, many @, and their mixes), extractAtMentions and findAtMentionAtCursor at a cursor near the end each finish within ${SCAN_BOUND_MS / 1000} s.`,
+    authority: `${DELEGATED_DECISION}. Its reasons: the composer scans the message on every keystroke (useComposerSuggestions, through findAtMentionAtCursor) and every send scans it (materializeFileAtMentions), AGENTS.md ("UX must be fast, responsive, predictable"), and agentSession.tokenBudget.test.ts sends messages of 350 KB.`,
+    limits: `It bounds the at-mention scan only, not the composer's render. It is not a precise complexity claim: ${SCAN_BOUND_MS / 1000} s is about 25 times the measured linear cost of a 1 MB scan and far below a quadratic scan's tens of seconds, so host load cannot flip a verdict. 1 MB is ${MAX_SCAN_UNITS} UTF-16 units; a message is at most three pieces, each one shape repeated.`,
+  },
+  histories: {
+    arbitrary: scanHistory,
+    runs: 20,
+    fixedSeeds: [1],
+    // A constructed message ignores its base, so one base is enough.
+    bases: 1,
+    states: [
+      "a 1 MB message",
+      "a long run of letters",
+      "a long run of scheme characters",
+      "many code spans",
+      "many URLs",
+      "many mentions",
+      "a mix of long pieces",
+    ],
+    constructed: [
+      {
+        name: "a 1 MB run of letters",
+        enters: ["a 1 MB message", "a long run of letters"],
+        build: () => scanOf(["x", MAX_SCAN_UNITS]),
+      },
+      {
+        name: "a 1 MB run of scheme characters",
+        enters: ["a 1 MB message", "a long run of scheme characters"],
+        build: () => scanOf(["a1+.-", 209_715]),
+      },
+      {
+        name: "a 1 MB scheme of letters, then :// and a URL",
+        enters: ["a 1 MB message", "a long run of letters"],
+        build: () => scanOf(["x", 1_000_000], ["://", 1], ["http://x.com/@me ", 2000]),
+      },
+      {
+        name: "1 MB of code spans and fences",
+        enters: ["a 1 MB message", "many code spans"],
+        build: () => scanOf(["`a` ", 200_000], ["```\n@a\n```\n", 20_000]),
+      },
+      {
+        name: "1 MB of URLs",
+        enters: ["a 1 MB message", "many URLs"],
+        build: () => scanOf(["http://x.com/@me ", 61_680]),
+      },
+      {
+        name: "1 MB of mentions, bare, dense and in emphasis",
+        enters: ["a 1 MB message", "many mentions", "a mix of long pieces"],
+        build: () => scanOf(["@", 500_000], ["@a.ts,", 50_000], ["**@a** ", 35_000]),
+      },
+      {
+        name: "a mix: letters, URLs and spaced mentions",
+        enters: [
+          "a 1 MB message",
+          "a long run of letters",
+          "many URLs",
+          "many mentions",
+          "a mix of long pieces",
+        ],
+        build: () => scanOf(["x", 349_000], ["http://x.com/@me ", 20_000], [" @", 170_000]),
+      },
+      {
+        name: "128 KB of letters",
+        enters: ["a long run of letters"],
+        build: () => scanOf(["x", 2 * LONG_RUN]),
+      },
+    ],
+  },
+  resolve: resolveScan,
+  reached: scanReach,
+  model: () => null,
+  // Each scan is timed on its own; only whether it stayed within the bound is observed, so two
+  // runs of the same history observe the same.
+  driver: (plan, observe) => {
+    const cursor = plan.text.length;
+    const calls: Record<(typeof SCANS)[number], () => unknown> = {
+      extractAtMentions: () => extractAtMentions(plan.text),
+      findAtMentionAtCursor: () => findAtMentionAtCursor(plan.text, cursor),
+    };
+    for (const name of SCANS) {
+      const started = performance.now();
+      const outcome = attempt(calls[name]);
+      const within = performance.now() - started <= SCAN_BOUND_MS;
+      observe(name, "threw" in outcome ? { within, threw: outcome.threw } : { within });
+    }
+  },
+  check: (_plan, observations) => {
+    for (const name of SCANS) {
+      const scan = observed(observations, name) as { within: boolean; threw?: string } | undefined;
+      if (scan === undefined) return violation(name, "the driver recorded no scan", L_SCAN_TIME);
+      if (scan.threw !== undefined)
+        return violation(name, `the scan threw ${scan.threw}`, L_NO_THROW);
+      if (!scan.within) return violation(name, `${name} ran past ${SCAN_BOUND_MS} ms`, L_SCAN_TIME);
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a scan of 1 MB of letters runs past the bound",
+      law: L_SCAN_TIME,
+      history: { constructed: "a 1 MB run of letters" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "extractAtMentions"
+            ? { ...observation, value: { within: false } }
+            : observation
+        ),
     },
   ],
 });

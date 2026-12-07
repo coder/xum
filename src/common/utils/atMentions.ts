@@ -48,18 +48,30 @@ const TRAILING_UNICODE_RE = /^(?!\p{ASCII})[\p{P}\p{Cf}]$/u;
 // digit, `+`, `.` or `-` instead of its first letter blanks no `@`.
 const URL_RE = /(?<![A-Za-z0-9+.-])[0-9+.-]*[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*/g;
 const RANGE_RE = /^L(\d+)(?:-L?(\d+))?$/i;
+const SURROGATE_PAIR_RE = /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/;
 
 function isTrailingPunctuation(ch: string): boolean {
   return TRAILING_ASCII.has(ch) || TRAILING_UNICODE_RE.test(ch);
 }
 
-/** The token without its trailing punctuation: everything after its last character that stays. */
+/**
+ * The token without its trailing punctuation: everything after its last character that stays.
+ * It walks back from the end and copies nothing until it stops, so a message of a million bare
+ * `@`s costs a million short loops, not a million arrays.
+ */
 function stripTrailingPunctuation(token: string): string {
-  const chars = Array.from(token);
-  // A `~` goes only as part of a run of two or more.
-  const strips = (ch: string, index: number): boolean =>
-    ch === "~" ? chars[index - 1] === "~" || chars[index + 1] === "~" : isTrailingPunctuation(ch);
-  return chars.slice(0, chars.findLastIndex((ch, index) => !strips(ch, index)) + 1).join("");
+  let end = token.length;
+  while (end > 0) {
+    // The character that ends at `end`: a surrogate pair is one character.
+    const start = end > 1 && SURROGATE_PAIR_RE.test(token.slice(end - 2, end)) ? end - 2 : end - 1;
+    const ch = token.slice(start, end);
+    // A `~` goes only as part of a run of two or more.
+    const strips =
+      ch === "~" ? token[start - 1] === "~" || token[end] === "~" : isTrailingPunctuation(ch);
+    if (!strips) break;
+    end = start;
+  }
+  return token.slice(0, end);
 }
 
 /** The text with its code spans, fences and URLs blanked, so an `@` inside one starts no mention. */
