@@ -778,7 +778,8 @@ export async function findProviderHistoryStart(
     feedProbe(parts);
     return classifyHistoryScanRow(text, probe);
   };
-  type Delivered = LocatedHistoryBoundary | typeof STOPPED | null;
+  // What one delivered row decides: the start, a stop, or nothing yet (undefined).
+  type Delivered = LocatedHistoryBoundary | typeof STOPPED | undefined;
   const settle = (start: number, message: MuxMessage | null): Delivered => {
     const stopRequested = visit?.({ start, size, message }) === true;
     if (message) unreadableRunEnd = null;
@@ -829,13 +830,13 @@ export async function findProviderHistoryStart(
     size = 0;
     rowEnd = start;
     oversizedProbe = null;
-    return null;
+    return undefined;
   };
   /** Synchronous for rows up to the line limit: only an oversized row may re-read the file. */
   const deliver = (start: number): Delivered | Promise<Delivered> => {
     if (size === 0) {
       rowEnd = start;
-      return null;
+      return undefined;
     }
     // A row turns oversized when its probe starts (add), so the probe marks it.
     if (oversizedProbe)
@@ -847,7 +848,7 @@ export async function findProviderHistoryStart(
   // Chunks by index from the end of the file, so every chunk is read once and the loop always
   // ends (a moving offset could stop moving).
   const chunks = Math.ceil(fileSize / SESSION_HISTORY_SCAN_CHUNK_BYTES);
-  let location: Delivered = null;
+  let location: Delivered;
   scan: for (let index = 0; index < chunks; index++) {
     const end = fileSize - index * SESSION_HISTORY_SCAN_CHUNK_BYTES;
     const start = Math.max(0, end - SESSION_HISTORY_SCAN_CHUNK_BYTES);
@@ -862,17 +863,17 @@ export async function findProviderHistoryStart(
       add(chunk.subarray(i + 1, edge));
       const delivered = deliver(start + i + 1);
       location = delivered instanceof Promise ? await delivered : delivered;
-      if (location !== null) break scan;
+      if (location !== undefined) break scan;
       edge = i;
     }
     add(chunk.subarray(0, edge));
   }
   // The file's first row, which no newline starts.
-  if (location === null) {
+  if (location === undefined) {
     const delivered = deliver(0);
     location = delivered instanceof Promise ? await delivered : delivered;
   }
-  return location === null || location === STOPPED
+  return location === undefined || location === STOPPED
     ? { kind: "exhausted", oldestBoundary, boundaryCount }
     : { kind: "start", ...location };
 }
@@ -1154,11 +1155,10 @@ async function scanHistorySnapshot(
     const rows: ScannedHistoryRow[] = [];
     const location = await findProviderHistoryStart(file.handle, file.size, 0, false, (row) => {
       rows.push(row);
-      if (!stop) return false;
       // Only rows the full read projects count; oversized rows are parsed below.
-      if (row.message !== null && stop.matches(row.message)) matching++;
+      if (stop && row.message !== null && stop.matches(row.message)) matching++;
       // Monotonic: the stop stays requested across unreadable rows until a safe one.
-      return matching >= stop.minMatching;
+      return stop !== undefined && matching >= stop.minMatching;
     });
     scanned.push({ file, rows, from: location.kind === "start" ? location.offset : 0 });
     // A start ends the read, and so does a full window (whose stop leaves the file
