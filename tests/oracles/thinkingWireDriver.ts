@@ -19,7 +19,7 @@ import { ProviderService } from "@/node/services/providerService";
 import { ProviderModelFactory } from "@/node/services/providerModelFactory";
 import type { CoderOauthService } from "@/node/services/coderOauthService";
 import { buildProviderOptions, buildRequestHeaders } from "@/common/utils/ai/providerOptions";
-import { getAvailableThinkingLevels } from "@/common/utils/thinking/policy";
+import { enforceThinkingPolicy, getAvailableThinkingLevels } from "@/common/utils/thinking/policy";
 import { getModelStats, getModelStatsResolved } from "@/common/utils/tokens/modelStats";
 import type { MuxMessage } from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
@@ -215,6 +215,22 @@ function listedOrEvery(env: Env, raw: string): Level[] {
 }
 
 /**
+ * The level the policy clamps each level to, the level a request at it runs at; each level
+ * itself where clamping throws (see listedOrEvery). The clamp is the policy oracle's to judge.
+ */
+function clampedOrSelf(env: Env, raw: string): Record<Level, Level> {
+  return Object.fromEntries(
+    LEVELS.map((level) => {
+      try {
+        return [level, enforceThinkingPolicy(raw, level, "off", env.providers())];
+      } catch {
+        return [level, level];
+      }
+    })
+  ) as Record<Level, Level>;
+}
+
+/**
  * What one send recorded: the request's URL and settings (the body without the conversation,
  * tools and identity); or the route's refusal to build a model, which is not a send; or what
  * threw before a request went out.
@@ -324,9 +340,13 @@ export async function send(
   }
 }
 
-/** The levels the picker lists for one model, and each level's request, sent on first read. */
+/**
+ * The levels the picker lists for one model, the level each level runs at, and each level's
+ * request, sent on first read.
+ */
 export interface Ladder {
   ladder: Level[];
+  runsAt: Record<Level, Level>;
   sendAt: (level: Level) => Promise<Sent>;
 }
 
@@ -359,7 +379,11 @@ export function ladderSends(setup: Setup, raw: string, prior: Prior): Promise<La
         }
         return sent;
       };
-      return Promise.resolve({ ladder: listedOrEvery(env, raw), sendAt });
+      return Promise.resolve({
+        ladder: listedOrEvery(env, raw),
+        runsAt: clampedOrSelf(env, raw),
+        sendAt,
+      });
     });
     ladders.set(key, ladder);
   }
