@@ -33,6 +33,8 @@ enum ServersRoute: Hashable {
     case signIn(SignInTarget)
     case github(SignInTarget)
     case token(SignInTarget)
+    /// "Connect with Coder", or a Coder sign-in again for a server added that way.
+    case coder(CoderFlowStart)
 
     var isGitHub: Bool { if case .github = self { true } else { false } }
 
@@ -41,6 +43,8 @@ enum ServersRoute: Hashable {
         case .add: nil
         case .detail(let id), .access(let id), .share(let id), .addAddress(let id): id
         case .signIn(let t), .github(let t), .token(let t): t.serverID
+        case .coder(.new): nil
+        case .coder(.reauth(let id)): id
         }
     }
 }
@@ -334,9 +338,16 @@ final class AppModel {
         let url = target.url
         if let flow = gitHubSignIn, flow.serverURL == url { return flow }
         gitHubSignIn?.cancel()
-        let flow = GitHubSignIn(client: ServerLoginClient(baseURL: url))
+        let coder = target.serverID.flatMap(servers.server).flatMap(servers.coderGate(for:))
+        let flow = GitHubSignIn(client: ServerLoginClient(baseURL: url, coder: coder))
         gitHubSignIn = flow
         return flow
+    }
+
+    /// What a sign-in check for `target` goes over: the saved server's own transport, so a server
+    /// reached through Coder gets its Coder credential, else the plain probe transport.
+    func signInTransport(_ target: SignInTarget) -> HTTPTransport {
+        target.serverID.flatMap(servers.server).map(servers.transport(for:)) ?? APIClient.probeTransport
     }
 
     func signInTarget(_ id: String) -> SignInTarget? {
@@ -365,6 +376,8 @@ final class AppModel {
     let nearby = NearbyServers()
     /// Posts a workspace's alert as a local notification.
     var postAlert: (LocalAlert, _ serverId: String?) -> Void = { LocalNotifications.shared.post($0, serverId: $1) }
+    /// A Coder deployment no saved server uses any more, to offer signing out of.
+    var coderSignOutOffer: URL?
     /// The GitHub sign-in in progress. Held here, not in a screen, so folding the Duo (which
     /// rebuilds the root) keeps the waiting request and its in-app browser (docs/04 §4).
     var gitHubSignIn: GitHubSignIn?
@@ -441,7 +454,12 @@ final class AppModel {
     private func probeChanged(_ id: String, before: ServerStatus?, activeChanged: Bool) {
         guard id == servers.currentID else { return }
         let now = servers.status[id]
+        // A Coder server's token is read again from its workspace when the template rotated it
+        // (every start of a `coder/xum` workspace does): the open connection still sends the old one.
+        let staleCredential = list.map { $0.client.credential != servers.credential(for: id) } ?? false
         if activeChanged, before != nil, servers.current.map(servers.url(for:)) != list?.client.baseURL {
+            connectCurrent()
+        } else if staleCredential {
             connectCurrent()
         } else if now?.isConnected == true, before?.isConnected != true, before != nil {
             Task { await list?.refresh() }
@@ -549,9 +567,10 @@ final class AppModel {
     /// now and becomes current (docs/01 §7.2). Nothing is saved before this.
     @discardableResult
     func finishAdd(address: ServerAddress, name: String, version: String?, credential: ServerCredential?,
-                   bonjourName: String? = nil) -> ServerStore.SaveError? {
+                   bonjourName: String? = nil, coder: CoderLink? = nil) -> ServerStore.SaveError? {
         do {
-            let rec = try servers.save(address: address, name: name, version: version, credential: credential, bonjourName: bonjourName)
+            let rec = try servers.save(address: address, name: name, version: version, credential: credential, bonjourName: bonjourName,
+                                       coder: coder)
             connectCurrent()
             closeServerFlows()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -562,6 +581,50 @@ final class AppModel {
             return nil
         } catch {
             return error
+        }
+    }
+
+    /// The end of "Connect with Coder": the workspace app is saved as a server reached through
+    /// Coder, with the Xum token its URL carries (none: the server asks for a sign-in).
+    @discardableResult
+    func finishCoderAdd(link: CoderLink, token: String?, name: String) -> ServerStore.SaveError? {
+        // Plain HTTP to the app was allowed with the deployment's address; any other plain HTTP host
+        // waits for the user's consent like any other address.
+        let address = ServerAddress(url: link.appURL, source: .user,
+                                    allowsPlainHTTP: CoderLink.mayUsePlainHTTP(link.appURL, deployment: link.deployment))
+        return finishAdd(address: address, name: name, version: nil, credential: token.map(ServerCredential.token), coder: link)
+    }
+
+    /// Signs out of a Coder deployment; its servers then need a Coder sign-in.
+    func signOutOfCoder(_ deployment: URL) async {
+        await servers.coderAccounts.signOut(deployment)
+        for s in servers.servers where s.coder?.deployment == deployment { await servers.refresh(s.id) }
+    }
+
+    /// Sign in to Coder again for a server reached through it.
+    func openCoderSignIn(_ id: String) {
+        serversPath = [.coder(.reauth(serverID: id))]
+        sheet = .servers
+    }
+
+    /// A Coder sign-in again succeeded: back to where it was opened from (the sheet closes when it
+    /// was opened on its own), and the server probed with the new token.
+    func coderSignedIn(_ id: String) {
+        let route = ServersRoute.coder(.reauth(serverID: id))
+        if serversPath == [route], sheet == .servers { sheet = nil }
+        serversPath.removeAll { $0 == route }
+        signedIn(id)
+    }
+
+    /// Starts the stopped workspace of a server reached through Coder; the error to show, if any.
+    func startWorkspace(_ id: String) async -> String? {
+        do {
+            try await servers.startWorkspace(id)
+            reschedule()
+            return nil
+        } catch {
+            await servers.refresh(id)
+            return error.localizedDescription
         }
     }
 
@@ -648,7 +711,12 @@ final class AppModel {
     func removeServer(_ id: String) {
         let wasCurrent = id == servers.currentID
         let wasDemo = servers.server(id)?.isDemo == true
+        let deployment = servers.server(id)?.coder?.deployment
         servers.remove(id)
+        // The last server reached through a deployment: offer to sign out of it too.
+        if let deployment, !servers.usesCoder(deployment), servers.coderAccounts.account(for: deployment) != nil {
+            coderSignOutOffer = deployment
+        }
         if wasCurrent { connectCurrent() }
         if wasDemo { servers.endDemoSession() }
         for path in [\AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {

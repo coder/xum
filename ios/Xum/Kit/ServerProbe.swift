@@ -11,6 +11,8 @@ enum ServerProbe {
         case xum(version: String, latencyMs: Int)
         case notXum
         case noAnswer
+        /// Coder's app proxy answered instead of the server.
+        case coder(CoderGateError)
     }
 
     enum AuthAnswer: Equatable, Sendable {
@@ -18,6 +20,7 @@ enum ServerProbe {
         case unauthorized
         /// Answered with something other than 2xx or 401, or the request failed.
         case failed
+        case coder(CoderGateError)
     }
 
     struct Outcome: Equatable, Sendable {
@@ -29,6 +32,13 @@ enum ServerProbe {
         var authOff = false
         /// Loaded only for Sign-in needed; nil when the request failed.
         var offersGitHub: Bool?
+        /// Coder's app proxy answered for the server's Coder address instead of the server.
+        var coder: CoderGateError?
+    }
+
+    /// Sends a probe request; Coder's own answers come back as errors to tell apart.
+    private static func send(_ r: URLRequest, _ transport: HTTPTransport) async -> Result<(Data, URLResponse), CoderGateError>? {
+        do { return .success(try await transport.send(r)) } catch let e as CoderGateError { return .failure(e) } catch { return nil }
     }
 
     static func version(at url: URL, timeout: TimeInterval = versionTimeout, transport: HTTPTransport) async -> VersionAnswer {
@@ -36,7 +46,9 @@ enum ServerProbe {
         r.timeoutInterval = timeout
         r.setValue(APIClient.userAgent, forHTTPHeaderField: "User-Agent")
         let start = Date()
-        guard let (data, response) = try? await transport.send(r) else { return .noAnswer }
+        let answer = await send(r, transport)
+        if case .failure(let e) = answer { return .coder(e) }
+        guard case .success(let (data, response)) = answer else { return .noAnswer }
         let ms = max(Int(Date().timeIntervalSince(start) * 1000), 1)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let v = ServerVersion(xumJSON: JSONValue.parse(data)) else { return .notXum }
@@ -46,7 +58,9 @@ enum ServerProbe {
     static func auth(at url: URL, credential: ServerCredential?, transport: HTTPTransport) async -> AuthAnswer {
         var r = APIClient(baseURL: url, credential: credential).request("projects/list", body: nil)
         r.timeoutInterval = versionTimeout
-        guard let (_, response) = try? await transport.send(r) else { return .failed }
+        let answer = await send(r, transport)
+        if case .failure(let e) = answer { return .coder(e) }
+        guard case .success(let (_, response)) = answer else { return .failed }
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200..<300: return .ok
         case 401: return .unauthorized
@@ -75,8 +89,11 @@ enum ServerProbe {
                     now: Date = Date(), transport: HTTPTransport) async -> Outcome {
         var latency: [URL: Int] = [:]
         var plainHTTPOnly: URL?
+        var coder: CoderGateError?
         for address in addresses {
-            guard case .xum(let version, let ms) = await version(at: address.url, transport: transport) else { continue }
+            let answer = await version(at: address.url, transport: transport)
+            if case .coder(let e) = answer { coder = coder ?? e }
+            guard case .xum(let version, let ms) = answer else { continue }
             latency[address.url] = ms
             // Plain HTTP the user has not allowed is never used (docs/01 §10): it would receive
             // the credential, and without one, prompts and settings under this server's name
@@ -96,9 +113,12 @@ enum ServerProbe {
             case .failed:
                 return Outcome(status: .connected(latencyMs: ms, version: version, degraded: true),
                                activeURL: address.url, latency: latency)
+            case .coder(let e):
+                coder = coder ?? e
             }
         }
-        return Outcome(status: .offline(since: now, plainHTTPOnly: plainHTTPOnly), latency: latency)
+        if coder == .signInNeeded { return Outcome(status: .coderSignInNeeded, latency: latency, coder: coder) }
+        return Outcome(status: .offline(since: now, plainHTTPOnly: plainHTTPOnly), latency: latency, coder: coder)
     }
 
     /// The add path: what the address field holds, checked without any credential except a
@@ -108,7 +128,7 @@ enum ServerProbe {
         for (i, url) in input.candidates.enumerated() {
             let guessing = !input.schemeGiven && i == 0
             switch await version(at: url, timeout: guessing ? httpsGuessTimeout : versionTimeout, transport: transport) {
-            case .noAnswer: continue
+            case .noAnswer, .coder: continue
             case .notXum: sawSomething = true; continue
             case .xum(let v, let ms):
                 let open = await auth(at: url, credential: nil, transport: transport)

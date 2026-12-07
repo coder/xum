@@ -30,6 +30,7 @@ struct RootView: View {
         }
         .measuresTopBarRoom()
         .modifier(WorkspaceDialogs())
+        .modifier(CoderSignOutOffer(inServersSheet: false))
         .fullScreenCover(isPresented: scannerBinding) {
             ScannerView { model.openAddServer(prefill: $0) }
                 .xumPresentationTheme()
