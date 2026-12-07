@@ -49,7 +49,7 @@ import {
   stripModelProviderPrefixes,
 } from "@/common/types/thinking";
 import {
-  isGeminiFlashMinimalRejectingModelName,
+  enforceThinkingPolicy,
   isGeminiFlashThinkingLevelModelName,
   assistantThinkingLevels,
   resolveBetweenToolsThinkingLevel,
@@ -190,20 +190,20 @@ export function resolveRequestProviderOptionsNamespaceKey(
  */
 function geminiThinkingConfig(
   capModelName: string,
-  effectiveThinking: ThinkingLevel
+  level: ThinkingLevel
 ): GoogleGenerativeAIProviderOptions["thinkingConfig"] {
   const capBareModelName = capModelName.slice(capModelName.lastIndexOf("/") + 1);
-  if (isGeminiFlashThinkingLevelModelName(capBareModelName) && effectiveThinking === "off") {
+  // A caller bypassing the policy (branchSummary sends "off") gets what the policy's clamp
+  // sends: a model with no off level (Gemini 3 Pro, 3.7 and 3.8 Flash, Gemini 4) runs at "low",
+  // not at its default level, and never at "minimal", which 3.7 and 3.8 Flash reject with a 400.
+  const effectiveThinking =
+    level === "off" ? enforceThinkingPolicy(`google:${capBareModelName}`, level) : level;
+  if (effectiveThinking === "off") {
     // Gemini Flash chat models default to medium and do not support true thinking-off;
     // send minimal explicitly so Xum's "off" setting means lowest-effort behavior.
-    // Gemini 3.7 and 3.8 Flash reject "minimal" with a 400 (policy already excludes "off");
-    // clamp to "low" here too so a caller bypassing policy cannot trigger the error.
-    return isGeminiFlashMinimalRejectingModelName(capBareModelName)
-      ? { includeThoughts: true, thinkingLevel: "low" }
-      : { thinkingLevel: "minimal" };
-  }
-  if (effectiveThinking === "off") {
-    return undefined;
+    return isGeminiFlashThinkingLevelModelName(capBareModelName)
+      ? { thinkingLevel: "minimal" }
+      : undefined;
   }
   if (/gemini-[34]/.test(capBareModelName)) {
     return {

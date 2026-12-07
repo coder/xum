@@ -1115,7 +1115,11 @@ describe("Coder gateway-scoped models (wire-canonical option building)", () => {
         thinking: "high",
         expected: thinkingConfig({ include_thoughts: true, thinking_budget: 16384 }),
       },
-      { model: "gemini-3-pro", thinking: "off", expected: { coderGoogle: {} } },
+      {
+        model: "gemini-3-pro",
+        thinking: "off",
+        expected: thinkingConfig({ include_thoughts: true, thinking_level: "low" }),
+      },
       {
         model: "gemini-3-flash",
         thinking: "off",
@@ -3450,11 +3454,24 @@ describe("buildProviderOptions - Google", () => {
     });
   });
 
-  test("keeps Gemini 3.1 Pro off without provider thinking config", () => {
-    expect(buildProviderOptions("google:gemini-3.1-pro-preview", "off")).toEqual({
-      google: {
-        thinkingConfig: undefined,
-      },
+  test("sends off on a Gemini model without an off level as the low its policy clamps it to", () => {
+    // A caller bypassing the policy (branchSummary sends "off") would otherwise run at the
+    // model's default level: high on Gemini 3.1 Pro and 4 Neon, medium on 4 Carbon.
+    for (const model of [
+      "google:gemini-3.1-pro-preview",
+      "google:gemini-3-pro-preview",
+      "google:gemini-3.1-flash-lite-preview",
+      "google:gemini-4-neon",
+      "google:gemini-4-carbon",
+    ]) {
+      expect(buildProviderOptions(model, "off")).toEqual(buildProviderOptions(model, "low"));
+      expect(buildProviderOptions(model, "off")).toEqual({
+        google: { thinkingConfig: { includeThoughts: true, thinkingLevel: "low" } },
+      });
+    }
+    // Gemini 2.5 lists off, so off still sends no thinking config.
+    expect(buildProviderOptions("google:gemini-2.5-pro", "off")).toEqual({
+      google: { thinkingConfig: undefined },
     });
   });
 });

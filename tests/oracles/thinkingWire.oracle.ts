@@ -44,9 +44,10 @@
  * whose request thinks asks for the thinking back where the docs give a field for it:
  * `includeThoughts` on Gemini, `display: "summarized"` on Claude 5 and later, `reasoning.summary`
  * on Responses, never OpenRouter's `exclude` ("thinking is shown"). Where a docs row names the
- * default a model's effort or Gemini level runs at, a level other than off, listed or not, sets
- * the field unless the policy clamps it to off or that default, so it does not run at the default
- * ("the level is sent"). Every request
+ * default a model's effort or Gemini level runs at, every level, listed or not and off included,
+ * sets the field unless the policy clamps it to off or that default, so it does not run at the
+ * default; where a Claude model does not think without `thinking`, every level the policy clamps
+ * above off sets it ("the level is sent"). Every request
  * sends `between_tools` only where the route takes it, the Claude API through the built-in
  * provider or an anthropic-typed Coder instance, whatever form the model id takes ("between_tools
  * by route"). Building and sending at any level, listed or not, never throws, and the same inputs
@@ -76,9 +77,10 @@
  * pairs are outside "distinct levels", and Sonnet 5.5 "off" on Bedrock outside "off is off". No
  * page gives a field that returns the thinking on xAI, DeepSeek, Z.ai, Moonshot or Meta, or says
  * what `display` defaults to on Opus 4.7, Opus 4.8 and Mythos Preview; none names the default of
- * OpenRouter, GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Catalog-only ids
- * (`grok-4.3`, Azure or Fireworks names) are not generated. One turn's history holds only the
- * levels earlier turns recorded.
+ * OpenRouter, GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. An off request that still
+ * thinks is outside "thinking is shown": a user who picked off should not see thinking.
+ * Catalog-only ids (`grok-4.3`, Azure or Fireworks names) are not generated. One turn's history
+ * holds only the levels earlier turns recorded.
  */
 
 import { oracleProperty, pass, violation, type Observation, type Verdict } from "@tanstack/oracles";
@@ -109,12 +111,15 @@ import {
   type Prior,
   type Route,
   type RouteName,
+  type ThinkingView,
 } from "./thinkingWireModel";
 import { ladderSends, sendAgain, type Sent, type Setup } from "./thinkingWireDriver";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const LEAD =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const LEAD_PL6 =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
 const DOCS =
   "The provider pages in thinkingWireModel.ts's source key, fetched 2026-12-05 (O2a, G5a and the OpenRouter defaults on 2026-12-06); each rule names its row (A1b, R1k ...).";
 const UNDOCUMENTED =
@@ -835,8 +840,8 @@ oracleProperty({
   law: {
     statement:
       'For every model and route whose upstream documents how a request asks for the thinking to come back, and every level other than off that a caller can send, listed or not, whose request thinks, the request asks for it: `includeThoughts: true` on Gemini (G5a) and `include_thoughts: true` in its OpenAI layer (G4d), `display: "summarized"` on Claude 5 and later, where `display` defaults to `omitted` (A2b), `reasoning.summary` on OpenAI Responses at any effort but `none` (O2a), and never `reasoning.exclude: true` on OpenRouter (R1e).',
-    authority: `${DOCS} ${LEAD}: thinking is shown, as proposed: Xum shows the model's thinking, so a request that thinks asks for it back. ${LEAD}: PL-5 widens it, like documented values, to every level a caller can send.`,
-    limits: `${UNDOCUMENTED} No page gives such a field for xAI, DeepSeek, Z.ai, Moonshot or Meta, or states the display default of Opus 4.7, Opus 4.8 and Mythos Preview; Chat Completions has no summary field. "disabled" and "between_tools" take no display (B1e, A5b), so a level that sends one is not judged.`,
+    authority: `${DOCS} ${LEAD}: thinking is shown, as proposed: Xum shows the model's thinking, so a request that thinks asks for it back. ${LEAD}: PL-5 widens it, like documented values, to every level a caller can send. ${LEAD_PL6}: a user who picked off should not see thinking.`,
+    limits: `${UNDOCUMENTED} No page gives such a field for xAI, DeepSeek, Z.ai, Moonshot or Meta, or states the display default of Opus 4.7, Opus 4.8 and Mythos Preview; Chat Completions has no summary field. "disabled" and "between_tools" take no display (B1e, A5b), so a level that sends one is not judged. An off request that still thinks is not judged by "thinking is shown".`,
   },
   histories: {
     enumerated: WIRE_HISTORIES,
@@ -897,6 +902,32 @@ oracleProperty({
 // the level is sent
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * What a plan's requests must set at every level the policy clamps above off: the default an
+ * effort or Gemini level must not fall back to (undefined where no row names one), and whether
+ * the request must set `thinking` (A2c: a Claude model off by default does not think without it).
+ * Undefined where no row covers the plan, or where no level sends thinking (Claude 4.5 and older
+ * on Bedrock Converse, #7180).
+ */
+interface SentRule {
+  fallback?: string;
+  needsThinking: boolean;
+}
+function sentRule(plan: WirePlan): SentRule | undefined {
+  const docs = docsOf(plan);
+  if (docs === undefined) return undefined;
+  if (docs.claude?.adaptive === false && plan.route.name.startsWith("bedrock")) return undefined;
+  return {
+    fallback: documentedDefault(docs),
+    // OpenRouter decides per model whether a request without reasoning thinks (R1i).
+    needsThinking:
+      docs.claude?.default === "off" &&
+      (docs.upstream === "anthropic" || docs.upstream === "bedrock"),
+  };
+}
+const thinks = (view: ThinkingView): boolean =>
+  view.thinking?.type === "enabled" || view.thinking?.type === "adaptive";
+
 const SENT_STATES: StateTable = {
   "a Claude effort default below the top": (plan) =>
     docsOf(plan)?.claude?.defaultEffort === "medium",
@@ -906,6 +937,17 @@ const SENT_STATES: StateTable = {
   "an OpenAI effort default": (plan) => docsOf(plan)?.openai?.defaultEffort !== undefined,
   // Every level runs at max, Kimi K3's only effort and its default, so no level must set it.
   "a model whose every level runs at its default": is("direct", "moonshotai:kimi-k3"),
+  // Off has no near-off level to go to, so the policy clamps it to low (PL-6b).
+  "a Gemini model without minimal": (plan) => {
+    const docs = docsOf(plan);
+    return (
+      docs?.gemini !== undefined &&
+      !docs.gemini.includes("minimal") &&
+      docs.upstream !== "openrouter"
+    );
+  },
+  "a Claude model that does not think without thinking": (plan) =>
+    sentRule(plan)?.needsThinking === true,
 };
 
 oracleProperty({
@@ -939,9 +981,9 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every model and route whose docs row names the default of the model's effort or Gemini thinking level, every level other than off that a caller can send, listed or not, sets the field unless the policy clamps it to off or to that default (the level the request runs at): Claude's effort (A1e: medium on Opus 5.5 and Haiku 5.5, high on the others), OpenAI's (medium on GPT-6 Luna, GPT-6.1 Sol, GPT-5.6 and GPT-5.5: O1d, O1e, O1g, O1h), Gemini's level (G1a, G1b, G1g), Grok's effort (high, X1d), DeepSeek's (high, D1a), Kimi K3's (max, K1a), Muse's (max on Wonder and Ember, high on Spark, M1c) and GLM 5.3's (max, Z1a).",
-    authority: `${DOCS} ${LEAD}: PL-3 adopted for the routes where a docs row names the default. ${LEAD}: PL-5 widens it to every level a caller can send, judged at the level the policy clamps it to, so a level that runs at the default may leave the field out (Kimi K3 without an effort runs at max, K1a).`,
-    limits: `${UNDOCUMENTED} OpenRouter names no default (R1i: each model's metadata decides), and no page names one for GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Claude 4.5 and older on Bedrock Converse send no thinking at any level (#7180). Off is judged by "off is off", and the value a field takes by "documented values", "distinct levels" and "monotone". The clamp is the policy's (the policy oracle judges it, probe 14).`,
+      "For every model and route whose docs row names the default of the model's effort or Gemini thinking level, every level a caller can send, listed or not and off included, sets the field unless the policy clamps it to off or to that default (the level the request runs at): Claude's effort (A1e: medium on Opus 5.5 and Haiku 5.5, high on the others), OpenAI's (medium on GPT-6 Luna, GPT-6.1 Sol, GPT-5.6 and GPT-5.5: O1d, O1e, O1g, O1h), Gemini's level (G1a, G1b, G1g), Grok's effort (high, X1d), DeepSeek's (high, D1a), Kimi K3's (max, K1a), Muse's (max on Wonder and Ember, high on Spark, M1c) and GLM 5.3's (max, Z1a). For every Claude model whose docs row says a request without `thinking` does not think (A2c), on the Claude API and Bedrock, every level a caller can send that the policy clamps to a level other than off sets `thinking`.",
+    authority: `${DOCS} ${LEAD}: PL-3 adopted for the routes where a docs row names the default. ${LEAD}: PL-5 widens it to every level a caller can send, judged at the level the policy clamps it to, so a level that runs at the default may leave the field out (Kimi K3 without an effort runs at max, K1a). ${LEAD_PL6}: PL-6a adopted (a Claude model off by default sets \`thinking\` at every level the policy clamps above off) and PL-6b adopted (off is judged at the level the policy clamps it to, like every other level).`,
+    limits: `${UNDOCUMENTED} OpenRouter names no default (R1i: each model's metadata decides), and no page names one for GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Claude 4.5 and older on Bedrock Converse send no thinking at any level (#7180), and OpenRouter decides per model whether a request without reasoning thinks (R1i). Off that the policy keeps as off is judged by "off is off", and the value a field takes by "documented values", "distinct levels" and "monotone". The clamp is the policy's (the policy oracle judges it, probe 14).`,
   },
   histories: {
     enumerated: WIRE_HISTORIES,
@@ -950,25 +992,27 @@ oracleProperty({
   label: labelWire,
   resolve: resolveWire,
   reached: reachedIn(SENT_STATES),
-  // The default the plan's levels must not fall back to, or undefined where no row names one.
-  model: (plan) => {
-    const docs = docsOf(plan);
-    if (docs === undefined) return undefined;
-    const noThinking = docs.claude?.adaptive === false && plan.route.name.startsWith("bedrock");
-    return noThinking ? undefined : documentedDefault(docs);
-  },
+  model: sentRule,
   driver: driveWire,
-  check: (_plan, observations, fallback) => {
+  check: (_plan, observations, rule) => {
     const read = requestsOf(observations, LEVELS);
     if ("verdict" in read) return read.verdict;
-    if (fallback === undefined) return pass;
+    if (rule === undefined) return pass;
     for (const request of read.requests) {
       const runsAt = runsAtIn(observations, request.level);
-      if (request.level === "off" || runsAt === "off" || runsAt === fallback) continue;
-      if (!setsLevelField(viewOf(wireOf(request.url), request.settings))) {
+      if (runsAt === "off") continue;
+      const view = viewOf(wireOf(request.url), request.settings);
+      if (rule.needsThinking && !thinks(view)) {
         return violation(
           `send ${request.level}`,
-          `"${request.level}" runs at "${runsAt}" but sets no effort or level, so it runs at the default "${fallback}"`,
+          `"${request.level}" runs at "${runsAt}" but sets no \`thinking\`, so it does not think (A2c)`,
+          "the level is sent"
+        );
+      }
+      if (rule.fallback !== undefined && runsAt !== rule.fallback && !setsLevelField(view)) {
+        return violation(
+          `send ${request.level}`,
+          `"${request.level}" runs at "${runsAt}" but sets no effort or level, so it runs at the default "${rule.fallback}"`,
           "the level is sent"
         );
       }
@@ -1011,6 +1055,33 @@ oracleProperty({
               },
             },
           };
+        }),
+    },
+    {
+      // TH M90's wrong answer: max, which the policy clamps to high, sends no budget.
+      name: "Sonnet 4.5 at max without thinking",
+      law: "the level is sent",
+      history: { enumerated: at("direct", "anthropic:claude-sonnet-4-5") },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const sent = observation.value as Sent;
+          if (observation.checkpoint !== "send max" || !("settings" in sent)) return observation;
+          const { thinking: _thinking, ...settings } = sent.settings;
+          return { ...observation, value: { ...sent, settings } };
+        }),
+    },
+    {
+      // The off a caller bypassing the policy sent before PL-6b: no level, so Gemini 4 Neon runs
+      // at its default high where the policy clamps off to low.
+      name: "Gemini 4 Neon at off without its level",
+      law: "the level is sent",
+      history: { enumerated: at("direct", "google:gemini-4-neon") },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const sent = observation.value as Sent;
+          if (observation.checkpoint !== "send off" || !("settings" in sent)) return observation;
+          const { generationConfig: _config, ...settings } = sent.settings;
+          return { ...observation, value: { ...sent, settings } };
         }),
     },
   ],
