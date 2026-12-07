@@ -1021,6 +1021,7 @@ export class WorkflowRunner {
         });
         throw error;
       }
+      await this.stopAgentsLeftRunning(runId, sequence, leaseGuard);
       leaseGuard.throwIfLost();
       await this.appendEvent(runId, {
         sequence: sequence.next(),
@@ -1049,6 +1050,50 @@ export class WorkflowRunner {
       } finally {
         options?.leaseHold?.markReleased();
       }
+    }
+  }
+
+  /**
+   * A script that returns has waited for every agent it still wants. An agent step that is still
+   * started is one nothing will read: a corrected script (workflow_resume) no longer asks for it,
+   * or the script caught the error of a sibling. A completed run would leave that agent working
+   * to the end of its turn, so it is stopped here and its step says why.
+   */
+  private async stopAgentsLeftRunning(
+    runId: string,
+    sequence: WorkflowEventSequence,
+    leaseGuard: WorkflowRunnerLeaseGuard
+  ): Promise<void> {
+    const leftRunning = listStartedAgentSteps(await this.runStore.getRun(runId));
+    if (leftRunning.length === 0) {
+      return;
+    }
+    try {
+      await this.taskAdapter.interruptRun?.();
+    } catch (error) {
+      // The result must not be lost to cleanup: an agent that could not be stopped ends with its
+      // turn, because a completed run does not recover its agents.
+      log.warn("[workflow-runner] Could not stop the agents left running", {
+        runId,
+        error: getErrorMessage(error),
+      });
+      return;
+    }
+    for (const step of leftRunning) {
+      leaseGuard.throwIfLost();
+      sequence.next();
+      await this.runStore.recordStepFailedIfCurrent(
+        runId,
+        {
+          stepId: step.stepId,
+          inputHash: step.inputHash,
+          taskId: step.taskId,
+          error: `agent ${step.stepId} task ${step.taskId} was stopped: the workflow completed without waiting for it`,
+          startedAt: step.startedAt,
+          completedAt: this.clock.nowIso(),
+        },
+        this.attemptWriteOptions()
+      );
     }
   }
 
@@ -3935,6 +3980,26 @@ export class WorkflowRunner {
       taskId: step.taskId,
     });
   }
+}
+
+/**
+ * Started steps whose task is their own agent. A patch step carries a task id too, the one of the
+ * agent whose patch it applies, so the step must be the one that agent's task event names.
+ */
+function listStartedAgentSteps(
+  run: WorkflowRunRecord
+): Array<WorkflowStepRecord & { taskId: string }> {
+  const stepIdsByAgentTaskId = new Map(
+    run.events.flatMap((event) =>
+      event.type === "task" ? [[event.taskId, event.stepId] as const] : []
+    )
+  );
+  return run.steps.filter(
+    (step): step is WorkflowStepRecord & { taskId: string } =>
+      step.status === "started" &&
+      step.taskId != null &&
+      stepIdsByAgentTaskId.get(step.taskId) === step.stepId
+  );
 }
 
 class WorkflowEventSequence {

@@ -373,3 +373,115 @@ ${CORRECTED}`;
     });
   });
 });
+
+describe("WorkflowService: a run that completes stops the agents it no longer waits for", () => {
+  test("an agent the corrected script no longer asks for is stopped when the run completes", async () => {
+    using tmp = new DisposableTempDir("workflow-corrected-script-dropped");
+    const children = createChildren();
+    const { runStore, service } = createService(tmp.path, children.adapter);
+    await failOnScriptError(service, children);
+    const withoutB = CORRECTED.replace('["a", "b"]', '["a"]');
+
+    await expect(
+      service.retryRunFromCheckpoint({ ...TARGET, script: createScript(withoutB) })
+    ).resolves.toMatchObject({
+      status: "completed",
+      result: { reportMarkdown: "report from task_find-a for nobody" },
+    });
+
+    expect(children.stops()).toBe(1);
+    const run = await runStore.getRun(RUN_ID);
+    expect(run.steps.map((step) => [step.stepId, step.status])).toEqual([
+      ["find-a", "completed"],
+      ["find-b", "failed"],
+    ]);
+    expect(run.steps[1]?.error).toContain("find-b");
+  });
+
+  test("the run still completes when the agent left running cannot be stopped", async () => {
+    using tmp = new DisposableTempDir("workflow-corrected-script-stop-fails");
+    const children = createChildren();
+    const { runStore, service } = createService(tmp.path, {
+      ...children.adapter,
+      async interruptRun() {
+        throw new Error("stop failed");
+      },
+    });
+    await failOnScriptError(service, children);
+    const withoutB = CORRECTED.replace('["a", "b"]', '["a"]');
+
+    await expect(
+      service.retryRunFromCheckpoint({ ...TARGET, script: createScript(withoutB) })
+    ).resolves.toMatchObject({ status: "completed" });
+
+    // Not recorded as stopped: it may still be running.
+    const run = await runStore.getRun(RUN_ID);
+    expect(run.steps.find((step) => step.stepId === "find-b")?.status).toBe("started");
+  });
+
+  test("a patch step that never finished is not an agent to stop", async () => {
+    using tmp = new DisposableTempDir("workflow-corrected-script-patch-step");
+    const children = createChildren();
+    const { runStore, service } = createService(tmp.path, children.adapter);
+    const started = service.startWorkflow({
+      script: createScript(BROKEN),
+      workspaceId: WORKSPACE_ID,
+      projectTrusted: true,
+      args: {},
+    });
+    await children.until(() => children.waits.length === 2, started);
+    // A patch step carries the task id of the agent whose patch it applies.
+    await runStore.recordStepStarted(RUN_ID, {
+      stepId: "apply-find-a",
+      inputHash: "sha256:apply-find-a",
+      taskId: "task_find-a",
+      startedAt: "2026-05-29T00:00:00.000Z",
+    });
+    children.finish("task_find-a");
+    await expect(started).rejects.toThrow("cannot read property 'id' of undefined");
+    children.finish("task_find-b");
+
+    await service.retryRunFromCheckpoint({ ...TARGET, script: createScript(CORRECTED) });
+
+    expect(children.stops()).toBe(0);
+    const run = await runStore.getRun(RUN_ID);
+    expect(run.steps.find((step) => step.stepId === "apply-find-a")?.status).toBe("started");
+  });
+
+  test("a script that catches a stage error and returns leaves no agent running", async () => {
+    using tmp = new DisposableTempDir("workflow-caught-stage-error");
+    const children = createChildren();
+    const { runStore, service } = createService(tmp.path, children.adapter);
+    const catching = `export default function workflow({ agent, pipeline }) {
+  try {
+    pipeline(
+      ["a", "b"],
+      (item) => agent("Find " + item, { id: "find-" + item }),
+      () => {
+        throw new Error("stage failed");
+      }
+    );
+  } catch (error) {
+    return { reportMarkdown: "gave up: " + error.message };
+  }
+}
+`;
+
+    const started = service.startWorkflow({
+      script: createScript(catching),
+      workspaceId: WORKSPACE_ID,
+      projectTrusted: true,
+      args: {},
+    });
+    await children.until(() => children.waits.length === 2, started);
+    children.finish("task_find-a");
+
+    await expect(started).resolves.toMatchObject({ status: "completed" });
+    expect(children.stops()).toBe(1);
+    const run = await runStore.getRun(RUN_ID);
+    expect(run.steps.map((step) => [step.stepId, step.status])).toEqual([
+      ["find-a", "completed"],
+      ["find-b", "failed"],
+    ]);
+  });
+});
