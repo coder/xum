@@ -1474,10 +1474,12 @@ describe("redactSecretLike", () => {
       String.raw`a\tCookie: v1 ` + "\n?sig=[redacted]",
       String.raw`a\tCookie: [redacted] ` + "\n?sig=[redacted]",
     ],
+    // The bracket closes the list's inner `[`, so the list ends at the text's own `]` and takes the
+    // bracket with it: the reader's edit covers the tracked position, which goes.
     [
-      "a reader list that ends at it",
+      "a reader list that holds it",
       String.raw`a\tcookie": [token=?sig=[redacted]`,
-      String.raw`a\tcookie": [redacted]]`,
+      String.raw`a\tcookie": [redacted]`,
     ],
   ])("follows the added bracket past another pass: %s", (_label, text, expected) => {
     const redacted = redactSecretLike(text);
@@ -1602,6 +1604,29 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(text)).toBe(expected);
       expect(containsSecretLike(text)).toBe(true);
       expect(addsSecretLike("", text)).toBe(true);
+    });
+
+    // A key's value can take a header's name: a quoted value glued to it (`password="` reads to the
+    // quote of `-H "` and on through `Cookie:`), or one unquoted word. The header's value still goes,
+    // through what the shell joins behind its close or to the end of its line.
+    it.each([
+      [
+        "a quoted value from the line above",
+        'password="\ncurl -H "Cookie: sid=prefix","x"SEKRIT https://example.com',
+        "password=[redacted] [redacted] https://example.com",
+      ],
+      [
+        "a quoted value on the header's line",
+        'token=" curl -H "Cookie: sid=a",SEKRIT https://example.com',
+        "token=[redacted] [redacted] https://example.com",
+      ],
+      [
+        "an unquoted word",
+        'password=Cookie: sid=a"SEKRIT\nNext line.',
+        "password=[redacted] [redacted]\nNext line.",
+      ],
+    ])("redacts a cookie header's value when %s takes its name", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
     });
 
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.

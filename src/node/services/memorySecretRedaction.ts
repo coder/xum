@@ -865,7 +865,7 @@ function redactCookieHeaders(
 }
 
 /**
- * Which passes took a value out: main's regex passes, the reader that runs on their output, or
+ * Which passes took a value out: main's regex passes, the reader that runs before the key pass, or
  * main's key and `Bearer` reads (`MAIN_READS`, only for the guards). The write guard compares each
  * apart, so its verdict on the regex passes' values is main's own: a value the reader takes out of
  * the previous text never excuses one the regex takes out of the new.
@@ -939,7 +939,7 @@ function runRedactionPasses(
     }
   );
   let { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
-  // On the text the key pass reads, as main's key read read main's.
+  // On the text main's key pass read: after the standalone patterns, before the reader.
   if (readsMain) {
     for (const pattern of MAIN_READS) {
       for (const match of redacted.matchAll(pattern)) {
@@ -949,6 +949,19 @@ function runRedactionPasses(
       }
     }
   }
+  // Before the key pass, on what the passes above left: the reader finds a header by its name, and
+  // a key's value can take that name (`password="` over `curl -H "Cookie: ...` reads to the
+  // argument's quote and takes `Cookie:` glued behind it), which would leave the rest of the
+  // header's value readable. The reader only replaces spans of their output with the marker, so it
+  // never brings back a character they took out. It adds the rest of a value that the regex ended
+  // early (at a quote, a `]` or a marker inside it), and never redacts less.
+  const readerEdits: Edit[] = [];
+  redacted = redactCookieHeaders(
+    redacted,
+    (removed) => onRemoved(removed, "reader"),
+    artifacts.length === 0 ? undefined : (edit) => readerEdits.push(edit)
+  );
+  artifacts = followPositions(artifacts, readerEdits);
   const replaceKeyValue = (match: string, prefix: string): string => {
     fromRegex(match.slice(prefix.length));
     return `${prefix}${REDACTED}`;
@@ -963,16 +976,7 @@ function runRedactionPasses(
     // A key's prefix holds no marker, so the whole match counts as the span that was replaced.
     artifacts = followPositions(artifacts, keyValue.edits);
   }
-  // Last, on what the passes above left: the reader only replaces spans of their output with the
-  // marker, so it never brings back a character they took out. It adds the rest of a value that
-  // the regex ended early (at a quote, a `]` or a marker inside it), and never redacts less.
-  const readerEdits: Edit[] = [];
-  redacted = redactCookieHeaders(
-    redacted,
-    (removed) => onRemoved(removed, "reader"),
-    artifacts.length === 0 ? undefined : (edit) => readerEdits.push(edit)
-  );
-  return { text: redacted, artifacts: followPositions(artifacts, readerEdits) };
+  return { text: redacted, artifacts };
 }
 
 /** Replaces common credential shapes with `[redacted]`. */
