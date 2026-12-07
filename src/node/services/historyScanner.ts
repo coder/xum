@@ -666,10 +666,13 @@ interface LocatedHistoryBoundary {
   boundaryPublicationId?: string;
   boundary: Exclude<PendingBoundary, { kind: "none" }>;
 }
+/**
+ * "exhausted": no start among the rows visited, which are the whole file unless `visit` stopped
+ * the scan. Its boundary fields count those rows for the two-pass reader, which never stops.
+ */
 type ProviderHistoryStart =
   | ({ kind: "start" } & LocatedHistoryBoundary)
-  | { kind: "exhausted"; oldestBoundary: LocatedHistoryBoundary | null; boundaryCount: number }
-  | { kind: "stopped" };
+  | { kind: "exhausted"; oldestBoundary: LocatedHistoryBoundary | null; boundaryCount: number };
 
 /** One non-empty row delivered by the provider locator, newest first. */
 interface ScannedHistoryRow {
@@ -687,7 +690,8 @@ const STOPPED = Symbol("stopped");
 /**
  * Provider-only location: bound row/probe carryover, not the amount of context scanned.
  * `visit` sees every delivered row and may request a stop; the stop is honored only right
- * after a readable row that is not the start, where no scan state carries over.
+ * after a readable row that is not the start, where no scan state carries over. A stopped scan
+ * is "exhausted" (it found no start); the caller knows it asked to stop and ends its read.
  */
 // Exported for tests: historyScanner.differential.test.ts compares it with the frozen #4655 oracle.
 export async function findProviderHistoryStart(
@@ -840,29 +844,35 @@ export async function findProviderHistoryStart(
       );
     return settle(start, readBufferedRow());
   };
-  for (let end = fileSize; end > 0; ) {
+  // Chunks by index from the end of the file, so every chunk is read once and the loop always
+  // ends (a moving offset could stop moving).
+  const chunks = Math.ceil(fileSize / SESSION_HISTORY_SCAN_CHUNK_BYTES);
+  let location: Delivered = null;
+  scan: for (let index = 0; index < chunks; index++) {
+    const end = fileSize - index * SESSION_HISTORY_SCAN_CHUNK_BYTES;
     const start = Math.max(0, end - SESSION_HISTORY_SCAN_CHUNK_BYTES);
     const chunk = Buffer.alloc(end - start);
     const read = await handle.read(chunk, 0, chunk.length, start);
     if (read.bytesRead !== chunk.length) throw new Error("History changed during provider read");
     let edge = chunk.length;
-    // Native newline search. Stop explicitly at index 0: a negative offset would search from the
-    // end of the chunk again.
-    for (let i = chunk.lastIndexOf(10); i >= 0; i = i > 0 ? chunk.lastIndexOf(10, i - 1) : -1) {
+    // Native newline search, each time only below the newline just found: every newline is
+    // visited once and the search ends below index 0 (a negative fromIndex would search from the
+    // end of the chunk again).
+    for (let i = chunk.lastIndexOf(10); i >= 0; i = chunk.subarray(0, i).lastIndexOf(10)) {
       add(chunk.subarray(i + 1, edge));
       const delivered = deliver(start + i + 1);
-      const location = delivered instanceof Promise ? await delivered : delivered;
-      if (location === STOPPED) return { kind: "stopped" };
-      if (location !== null) return { kind: "start", ...location };
+      location = delivered instanceof Promise ? await delivered : delivered;
+      if (location !== null) break scan;
       edge = i;
     }
     add(chunk.subarray(0, edge));
-    end = start;
   }
-  const delivered = deliver(0);
-  const location = delivered instanceof Promise ? await delivered : delivered;
-  if (location === STOPPED) return { kind: "stopped" };
-  return location === null
+  // The file's first row, which no newline starts.
+  if (location === null) {
+    const delivered = deliver(0);
+    location = delivered instanceof Promise ? await delivered : delivered;
+  }
+  return location === null || location === STOPPED
     ? { kind: "exhausted", oldestBoundary, boundaryCount }
     : { kind: "start", ...location };
 }
@@ -964,17 +974,11 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
     const locate = async (
       artifact: HistoryArtifact,
       skipCount: number
-    ): Promise<Exclude<ProviderHistoryStart, { kind: "stopped" }>> => {
+    ): Promise<ProviderHistoryStart> => {
       const file = files.get(artifact);
       if (!file) return { kind: "exhausted", oldestBoundary: null, boundaryCount: 0 };
-      const location = await findProviderHistoryStart(
-        file.handle,
-        file.size,
-        skipCount,
-        includeReadableResetFloor
-      );
-      assert(location.kind !== "stopped", "provider reads without a visitor never stop");
-      return location;
+      // Without a visitor the scan never stops, so "exhausted" means the whole file.
+      return findProviderHistoryStart(file.handle, file.size, skipCount, includeReadableResetFloor);
     };
     const readTail = async (artifact: HistoryArtifact, offset: number): Promise<Row[]> => {
       const file = files.get(artifact);
@@ -1157,8 +1161,9 @@ async function scanHistorySnapshot(
       return matching >= stop.minMatching;
     });
     scanned.push({ file, rows, from: location.kind === "start" ? location.offset : 0 });
-    // A start or a clean stop ends the read. An exhausted file keeps all its rows (no older
-    // file can exclude them); continue into the archive only while the window is short.
+    // A start ends the read, and so does a full window (whose stop leaves the file
+    // "exhausted"). An exhausted file keeps all its rows (no older file can exclude them);
+    // continue into the archive only while the window is short.
     if (location.kind !== "exhausted" || (stop && matching >= stop.minMatching)) break;
   }
   const messages: MuxMessage[] = [];
@@ -1362,7 +1367,15 @@ function readActiveEpochTail(
       // A cursor row below the file's epoch start is not a row of full replay.
       if (cursor?.file === file && cursor.start < from) unpageable = true;
       for (const row of fileRows) if (row.start >= from) kept.push({ file, row });
-      if (location.kind !== "exhausted" || overBudget || unpageable) break;
+      // A start ends the read, and so does every stop the visitor asks for (which leaves the
+      // file "exhausted"): a full budget, an unpageable range, or the since floor row.
+      if (
+        location.kind !== "exhausted" ||
+        overBudget ||
+        unpageable ||
+        (since !== undefined && cursor !== undefined)
+      )
+        break;
     }
     if (unpageable) return { kind: "not-pageable" };
     // The floor row is found only within the budget; the since read then ends at it.
