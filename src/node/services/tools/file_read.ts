@@ -18,12 +18,9 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.file_read.description,
     inputSchema: TOOL_DEFINITIONS.file_read.schema,
-    execute: async (
-      { path, offset, limit },
-      { abortSignal: _abortSignal }
-    ): Promise<FileReadToolResult> => {
-      // Note: abortSignal available but not used - file reads are fast and complete quickly
-
+    execute: async ({ path, offset, limit }, { abortSignal }): Promise<FileReadToolResult> => {
+      // The call's signal reaches the runtime: a stopped read neither waits out a slow host
+      // (SSH resolves a `~` path in a login shell) nor returns the file after the abort.
       const filePath = path;
       try {
         const {
@@ -41,7 +38,7 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
         // Check if file exists using runtime
         let fileStat;
         try {
-          fileStat = await config.runtime.stat(resolvedPath);
+          fileStat = await config.runtime.stat(resolvedPath, abortSignal);
         } catch (err) {
           if (err instanceof RuntimeError) {
             return {
@@ -70,7 +67,7 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
         // Read full file content using runtime helper
         let fullContent: string;
         try {
-          fullContent = await readFileString(config.runtime, resolvedPath);
+          fullContent = await readFileString(config.runtime, resolvedPath, abortSignal);
         } catch (err) {
           if (err instanceof RuntimeError) {
             return {

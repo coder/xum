@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import type { FileStat } from "@/node/runtime/Runtime";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
@@ -544,6 +545,62 @@ describe("file_read tool", () => {
     } finally {
       await fs.rm(planDir, { recursive: true, force: true });
     }
+  });
+});
+
+/** A host whose stat, like an SSH resolve held up by a slow host, ends only when it is aborted. */
+class StatEndsOnAbortRuntime extends LocalRuntime {
+  readonly statStarted = Promise.withResolvers<void>();
+
+  override stat(_filePath: string, abortSignal?: AbortSignal): Promise<FileStat> {
+    this.statStarted.resolve();
+    return new Promise((_resolve, reject) => {
+      abortSignal?.addEventListener("abort", () => reject(abortSignal.reason as Error), {
+        once: true,
+      });
+    });
+  }
+}
+
+// The user's Stop aborts a tool call: file_read hands the call's signal to the runtime, so a
+// stopped read neither waits out a slow host nor returns text after the abort.
+describe("file_read tool when its call is aborted", () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = await fs.mkdtemp(path.join(os.tmpdir(), "fileRead-abort-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it("settles a read aborted while the host's stat runs", async () => {
+    const runtime = new StatEndsOnAbortRuntime(testDir);
+    const config = createTestToolConfig(testDir, { runtime });
+    const controller = new AbortController();
+    const pending = createFileReadTool(config).execute!(
+      { path: "slow.txt" },
+      { ...mockToolCallOptions, abortSignal: controller.signal }
+    ) as Promise<FileReadToolResult>;
+    await runtime.statStarted.promise;
+    controller.abort();
+    const result = await pending;
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error).toContain("aborted");
+  });
+
+  it("fails a local read aborted before it starts instead of returning the file's text", async () => {
+    await fs.writeFile(path.join(testDir, "a.txt"), "the file's text");
+    const config = createTestToolConfig(testDir);
+    const controller = new AbortController();
+    controller.abort();
+    const result = (await createFileReadTool(config).execute!(
+      { path: "a.txt" },
+      { ...mockToolCallOptions, abortSignal: controller.signal }
+    )) as FileReadToolResult;
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error).toContain("aborted");
   });
 });
 
