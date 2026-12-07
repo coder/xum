@@ -70,6 +70,7 @@ import {
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { createAgentReportTool } from "@/node/services/tools/agent_report";
+import { declaredToolInputSchema } from "@/node/services/mcpClient";
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
 
 // ---------------------------------------------------------------------------------------------
@@ -741,15 +742,6 @@ function lowerWorkflow(schema: Json, value: Json): Json {
   return lowered;
 }
 
-/** The schema an MCP tool declares: mcpClient defaults `properties` and `additionalProperties`. */
-function mcpDeclared(schema: JsonObject): JsonObject {
-  return {
-    ...schema,
-    properties: schema.properties ?? {},
-    additionalProperties: schema.additionalProperties ?? false,
-  };
-}
-
 /**
  * A value an MCP server schema accepts, as strict mode must send it: only properties maps and
  * items are widened (composition branches are left as they are), and only the root defaults to
@@ -1194,7 +1186,7 @@ function mcpTool(schema: JsonObject): Outcome<McpTool> {
   let received: unknown = NOTHING;
   const raw = dynamicTool({
     description: "oracle",
-    inputSchema: jsonSchema(mcpDeclared(copy(schema)) as never),
+    inputSchema: jsonSchema(declaredToolInputSchema(copy(schema))),
     execute: (args: unknown) => {
       received = args;
       return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
@@ -1640,6 +1632,7 @@ oracleProperty({
     "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
     "src/common/utils/tools/schemaSanitizer.ts#makeNullable",
     "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema",
+    "src/node/services/mcpClient.ts#declaredToolInputSchema",
   ],
   law: {
     statement:
@@ -1783,6 +1776,7 @@ oracleProperty({
     "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset",
     "src/node/services/mcpServerManager.ts#sanitizeMCPToolArgs",
     "src/node/services/mcpServerManager.ts#rawInputSchema",
+    "src/node/services/mcpClient.ts#declaredToolInputSchema",
   ],
   law: {
     statement:
@@ -2440,7 +2434,7 @@ oracleProperty({
       });
       return;
     }
-    const declared = mcpDeclared(plan.schema);
+    const declared = declaredToolInputSchema(copy(plan.schema));
     const once = sanitizeJsonSchemaForOpenAI(copy(declared));
     const tool = dynamicTool({
       description: "oracle",

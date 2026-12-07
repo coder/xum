@@ -507,6 +507,22 @@ interface ListedCatalog {
 }
 
 /**
+ * The JSON schema a listed tool declares to the AI SDK. Server-provided JSON schemas are runtime
+ * data; the SDK types them as loose JSON values, so narrow to the AI SDK's JSONSchema7 shape.
+ * Preserve a server-declared additionalProperties (map-style params like env vars or labels rely
+ * on it); default to false only when absent, matching the previous @ai-sdk/mcp behavior for
+ * strict providers. Provider-specific strictness stays in schemaSanitizer.
+ */
+export function declaredToolInputSchema(inputSchema: Record<string, unknown> | undefined): JSONSchema7 {
+  const schema = inputSchema ?? { type: "object" };
+  return {
+    ...schema,
+    properties: schema.properties ?? {},
+    additionalProperties: schema.additionalProperties ?? false,
+  } as JSONSchema7;
+}
+
+/**
  * The catalog to keep after a listing answers (#6611): overlapping listings (relistTools, a
  * send) can answer out of order, and a late, older response must not overwrite a newer catalog.
  */
@@ -620,21 +636,10 @@ export async function createMCPClient(config: MCPClientConfig): Promise<MCPClien
         // MCP Apps: "Host MUST NOT include tools in the agent's tool list" when visibility
         // lacks "model". Such tools stay callable by their views (callToolForApp).
         if (!isModelVisibleTool(ui)) continue;
-        const inputSchema = definition.inputSchema ?? { type: "object" };
         const tool = dynamicTool({
           description: definition.description,
           title: definition.title ?? definition.annotations?.title,
-          // Server-provided JSON schemas are runtime data; the SDK types them
-          // as loose JSON values, so narrow to the AI SDK's JSONSchema7 shape.
-          // Preserve a server-declared additionalProperties (map-style params
-          // like env vars or labels rely on it); default to false only when
-          // absent, matching the previous @ai-sdk/mcp behavior for strict
-          // providers. Provider-specific strictness stays in schemaSanitizer.
-          inputSchema: jsonSchema({
-            ...inputSchema,
-            properties: inputSchema.properties ?? {},
-            additionalProperties: inputSchema.additionalProperties ?? false,
-          } as JSONSchema7),
+          inputSchema: jsonSchema(declaredToolInputSchema(definition.inputSchema)),
           execute: async (args: unknown, options: { abortSignal?: AbortSignal }) => {
             options.abortSignal?.throwIfAborted();
             return await callModelTool(
