@@ -4371,57 +4371,86 @@ function compileWorkflowSource(source: string, options: { allowLegacyAgentType: 
   // template-literal line inside the workflow that starts with `export ` would
   // also be rewritten, so authors must keep flush-left `export ` lines out of
   // template literals.
+  // The rewrites keep every newline they match, so a line number in a script error is the
+  // author's own line.
+  const keepNewlines = (match: string) => match.replace(/[^\n]/gu, "");
   const withoutNamedExports = source.replace(
     /^export\s+(?=(?:async\s+)?function\s|class\s|const\s|let\s|var\s)/gmu,
-    ""
+    keepNewlines
   );
   const compiled = withoutNamedExports.replace(
     /export\s+default\s+(async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\(/u,
-    (_match, asyncKeyword: string | undefined) => `${asyncKeyword ?? ""}function __muxWorkflow(`
+    (match, asyncKeyword: string | undefined) =>
+      `${asyncKeyword ?? ""}function __muxWorkflow(${keepNewlines(match)}`
   );
   assert(compiled !== withoutNamedExports, "Workflow script must export a default function");
 
-  return `
+  const prelude = `
 Date = undefined;
 Math.random = undefined;
 ${WORKFLOW_RUNTIME_STDLIB_SOURCE}
-let __muxParallelCollectingAgents = null;
-let __muxPipelineCollectingAgents = null;
-const __MUX_PARALLEL_AGENT_MARKER = "__muxParallelAgentMarker";
+let __muxDeferredAgentCalls = null;
 const __MUX_ALLOW_LEGACY_AGENT_TYPE = ${options.allowLegacyAgentType ? "true" : "false"};
+function __muxCollectAgentCalls(run) {
+  const calls = [];
+  const previous = __muxDeferredAgentCalls;
+  __muxDeferredAgentCalls = calls;
+  try {
+    return { value: run(), calls };
+  } finally {
+    __muxDeferredAgentCalls = previous;
+  }
+}
+function __muxRequireReturnedAgentCall(where, calls, returned, combineHint) {
+  if (calls.length === 1 && returned === calls[0]) {
+    return calls[0];
+  }
+  const ids = calls.map((call) => JSON.stringify(call.spec.id)).join(", ");
+  const rule =
+    "Inside parallel() and pipeline(), agent() only schedules the agent: " +
+    "a stage or thunk must return one agent() call itself.";
+  throw new Error(
+    calls.length === 1
+      ? where + " called agent(" + ids + ") but did not return that call. " + rule + " " + combineHint
+      : where + " called agent() " + calls.length + " times (" + ids + "). " + rule +
+          " Run several agents with a nested parallel()."
+  );
+}
 function __muxParallel(thunks, options) {
   if (!Array.isArray(thunks)) {
     throw new Error("parallel requires an array of thunks");
   }
-  const collected = [];
-  const previous = __muxParallelCollectingAgents;
-  __muxParallelCollectingAgents = collected;
-  let branchResults;
-  try {
-    branchResults = thunks.map((thunk, index) => {
-      if (typeof thunk !== "function") {
-        throw new Error("parallel entries must be functions");
-      }
-      return thunk(index);
-    });
-  } finally {
-    __muxParallelCollectingAgents = previous;
-  }
-  if (collected.length === 0) {
-    return branchResults;
-  }
-  const taskResults = __workflowParallelAgents(collected.map((entry) => entry.spec), options);
-  return branchResults.map((branchResult) => {
-    if (
-      branchResult === null ||
-      typeof branchResult !== "object" ||
-      branchResult[__MUX_PARALLEL_AGENT_MARKER] !== true
-    ) {
-      return branchResult;
+  const calls = [];
+  const branches = thunks.map((thunk, index) => {
+    if (typeof thunk !== "function") {
+      throw new Error("parallel entries must be functions");
     }
-    const taskResult = taskResults[branchResult.index];
-    return __muxAgentReturnValue(taskResult, branchResult.hasSchema, branchResult.isPlanAgent);
+    const branch = __muxCollectAgentCalls(() => thunk(index));
+    if (branch.calls.length === 0) {
+      return { value: branch.value };
+    }
+    const call = __muxRequireReturnedAgentCall(
+      "parallel thunk at index " + index,
+      branch.calls,
+      branch.value,
+      "Combine the results after parallel() returns; they are in input order."
+    );
+    calls.push(call);
+    return { call, resultIndex: calls.length - 1 };
   });
+  if (calls.length === 0) {
+    return branches.map((branch) => branch.value);
+  }
+  const taskResults = __workflowParallelAgents(calls.map((call) => call.spec), options);
+  return branches.map((branch) =>
+    branch.call === undefined
+      ? branch.value
+      : __muxAgentReturnValue(
+          taskResults[branch.resultIndex],
+          branch.call.hasSchema,
+          branch.call.isPlanAgent
+        )
+  );
 }
 function __muxPipeline(items, ...stages) {
   if (!Array.isArray(items)) {
@@ -4432,37 +4461,35 @@ function __muxPipeline(items, ...stages) {
       throw new Error("pipeline stages must be functions");
     }
   }
-  const states = items.map((item, index) => ({ index, stageIndex: 0, value: item, done: false }));
+  const states = items.map((item, index) => ({ index, stageIndex: 0, value: item }));
   const pending = new Map();
-  function startNextStage(state) {
+  function nextAgentCall(state) {
     while (state.stageIndex < stages.length) {
       const stage = stages[state.stageIndex];
-      const previous = __muxPipelineCollectingAgents;
-      const collected = [];
-      __muxPipelineCollectingAgents = collected;
-      let stageResult;
-      try {
-        stageResult = stage(state.value, state.index);
-      } finally {
-        __muxPipelineCollectingAgents = previous;
+      const run = __muxCollectAgentCalls(() => stage(state.value, state.index, items[state.index]));
+      if (run.calls.length > 0) {
+        const stageNumber = state.stageIndex + 1 + " of " + stages.length;
+        return __muxRequireReturnedAgentCall(
+          "pipeline stage " + stageNumber + " (item index " + state.index + ")",
+          run.calls,
+          run.value,
+          "Combine its result in the next stage, which receives (result, index, item)."
+        );
       }
-      if (collected.length > 0) {
-        if (collected.length !== 1) {
-          throw new Error("pipeline stages must start exactly one agent task");
-        }
-        const collectedAgent = collected[0];
-        const handle = collectedAgent.handle;
-        pending.set(handle.handleId, { state, collectedAgent, handle });
-        return;
-      }
-      state.value = stageResult;
+      state.value = run.value;
       state.stageIndex += 1;
     }
-    state.done = true;
+    return null;
   }
-  for (const state of states) {
-    startNextStage(state);
+  function startAgentCall(state, call) {
+    if (call !== null) {
+      const handle = __workflowAgentStart(call.spec);
+      pending.set(handle.handleId, { state, call, handle });
+    }
   }
+  // Every item's first agent call is checked before any of them starts.
+  const firstCalls = states.map(nextAgentCall);
+  states.forEach((state, index) => startAgentCall(state, firstCalls[index]));
   while (pending.size > 0) {
     const completion = __workflowAgentWaitAny(
       Array.from(pending.values()).map((entry) => entry.handle)
@@ -4475,11 +4502,11 @@ function __muxPipeline(items, ...stages) {
     const taskResult = completion.result;
     pendingEntry.state.value = __muxAgentReturnValue(
       taskResult,
-      pendingEntry.collectedAgent.hasSchema,
-      pendingEntry.collectedAgent.isPlanAgent
+      pendingEntry.call.hasSchema,
+      pendingEntry.call.isPlanAgent
     );
     pendingEntry.state.stageIndex += 1;
-    startNextStage(pendingEntry.state);
+    startAgentCall(pendingEntry.state, nextAgentCall(pendingEntry.state));
   }
   return states.map((state) => state.value);
 }
@@ -4511,7 +4538,7 @@ function __muxApplyPatch(spec) {
   return __workflowApplyPatch(spec);
 }
 function __muxEvaluate(state, options) {
-  if (__muxParallelCollectingAgents !== null || __muxPipelineCollectingAgents !== null) {
+  if (__muxDeferredAgentCalls !== null) {
     throw new Error("evaluate() cannot run inside parallel()/pipeline() yet; call it sequentially");
   }
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
@@ -4586,38 +4613,64 @@ function __muxAgent(prompt, options) {
   if (!hasSchema) {
     spec.markdownOnly = true;
   }
-  if (__muxParallelCollectingAgents !== null) {
-    const index = __muxParallelCollectingAgents.length;
-    __muxParallelCollectingAgents.push({ spec });
-    return {
-      [__MUX_PARALLEL_AGENT_MARKER]: true,
-      index,
-      hasSchema,
-      isPlanAgent,
-    };
-  }
-  if (__muxPipelineCollectingAgents !== null) {
-    __muxPipelineCollectingAgents.push({
-      handle: __workflowAgentStart(spec),
-      hasSchema,
-      isPlanAgent,
-    });
-    return null;
+  if (__muxDeferredAgentCalls !== null) {
+    const call = { spec, hasSchema, isPlanAgent };
+    __muxDeferredAgentCalls.push(call);
+    return call;
   }
   const result = __workflowAgent(spec);
   return __muxAgentReturnValue(result, hasSchema, isPlanAgent);
 }
-${compiled}
-return (async () => await __muxWorkflow({
-  args: __workflowArgs(),
-  phase: __workflowPhase,
-  log: __workflowLog,
-  agent: __muxAgent,
-  parallel: __muxParallel,
-  pipeline: __muxPipeline,
-  applyPatch: __muxApplyPatch,
-  evaluate: __muxEvaluate,
-  workflow: __muxNestedWorkflow,
-}))();
+// Names the script line of an error that script code raised. Errors raised by the workflow API
+// (a failed step, a rejected call) keep their exact text, which the checkpoint-retry check
+// compares. QuickJS records no line for a function written on one line, so such a frame falls
+// back to its nearest caller in the script.
+function __muxAppendScriptLine(error, firstLine, lastLine) {
+  if (!(error instanceof Error) || typeof error.stack !== "string") {
+    return error;
+  }
+  let exact = true;
+  for (const frame of error.stack.split("\\n")) {
+    if (frame.endsWith("(native)")) {
+      continue;
+    }
+    const match = /[(]eval[.]js(?::([0-9]+))?[)]$/.exec(frame);
+    if (match === null) {
+      break;
+    }
+    const line = match[1] === undefined ? null : Number(match[1]);
+    if (line !== null && line >= firstLine && line <= lastLine) {
+      const scriptLine = (exact ? "line " : "near line ") + (line - firstLine + 1);
+      error.message += " (workflow script " + scriptLine + ")";
+      break;
+    }
+    if (line !== null && exact) {
+      break;
+    }
+    exact = false;
+  }
+  return error;
+}
+`;
+  const scriptFirstLine = prelude.split("\n").length;
+  const scriptLastLine = scriptFirstLine + compiled.split("\n").length - 1;
+  return `${prelude}${compiled}
+return (async () => {
+  try {
+    return await __muxWorkflow({
+      args: __workflowArgs(),
+      phase: __workflowPhase,
+      log: __workflowLog,
+      agent: __muxAgent,
+      parallel: __muxParallel,
+      pipeline: __muxPipeline,
+      applyPatch: __muxApplyPatch,
+      evaluate: __muxEvaluate,
+      workflow: __muxNestedWorkflow,
+    });
+  } catch (error) {
+    throw __muxAppendScriptLine(error, ${scriptFirstLine}, ${scriptLastLine});
+  }
+})();
 `;
 }
