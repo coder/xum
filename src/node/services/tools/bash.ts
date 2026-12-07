@@ -807,6 +807,8 @@ interface LineHandler {
   passesHardLimit: (lineBytes: number) => boolean;
   /** True once a hard limit stopped reading. */
   stopped: () => boolean;
+  /** Aborted when a hard limit stops reading, so the reader of every stream stops. */
+  stopSignal: AbortSignal;
   overflow: () => OutputOverflow | undefined;
 }
 
@@ -832,6 +834,7 @@ function createLineHandler(
   let totalBytes = 0;
   let reason: string | undefined;
   let stopReason: string | undefined;
+  const stop = new AbortController();
   const hardLimitReason = (lineBytes: number, bytesAfterLine: number): string | undefined => {
     if (lineBytes > limits.maxLineBytes) {
       return `Line ${lines.length + 1} exceeded per-line limit: ${lineBytes} bytes > ${limits.maxLineBytes} bytes`;
@@ -857,6 +860,7 @@ function createLineHandler(
       stopReason = hardLimitReason(line.length, bytesAfterLine);
       if (stopReason !== undefined) {
         reason ??= stopReason;
+        stop.abort();
         onHardLimit();
         return;
       }
@@ -867,6 +871,7 @@ function createLineHandler(
     passesHardLimit: (lineBytes) =>
       hardLimitReason(lineBytes, totalBytes + lineBytes) !== undefined,
     stopped: () => stopReason !== undefined,
+    stopSignal: stop.signal,
     overflow: () => (reason === undefined ? undefined : { reason, stopReason }),
   };
 }
@@ -892,6 +897,11 @@ interface ChunkReader {
  * limit stops reading at once, so output that never ends a line cannot grow without bound.
  */
 async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): Promise<void> {
+  // A hard limit on the other stream stops this one too, even while its read waits on the
+  // command's next write: reading stops where the note says.
+  handler.stopSignal.addEventListener("abort", () => {
+    reader.cancel().catch(() => undefined);
+  });
   // The bytes of the line not ended yet, one Latin-1 character per byte.
   let open = "";
   while (!handler.stopped()) {
@@ -909,8 +919,8 @@ async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): P
     const content = open.endsWith("\r") ? open.slice(0, -1) : open;
     if (handler.passesHardLimit(content.length)) handler.add(content, 0);
   }
-  // A hard limit stopped reading: the closed stream stops the command at its next write.
-  await reader.cancel().catch(() => undefined);
+  // A hard limit stopped reading, and its signal cancelled the reader: the closed stream stops
+  // the command at its next write.
 }
 
 /**
@@ -1531,9 +1541,6 @@ ${scriptWithEnv}`;
       const lines: string[] = [];
       // Set when the truncate policy stopped the command at the file limit (#6732).
       let stoppedAtFileLimit = false;
-      // Fires at a hard limit, so the other stream's reader stops too instead of waiting on its
-      // next write: the note says where reading stopped.
-      const stopReading = new AbortController();
       const lineHandler = createLineHandler(
         lines,
         // The truncate policy serves IPC callers that parse the output, so it keeps it as decoded.
@@ -1546,7 +1553,6 @@ ${scriptWithEnv}`;
           );
           // Each reader cancels its own branch; cancelling the unread branches too closes the
           // streams, so the command stops at its next write.
-          stopReading.abort();
           stdoutForMigration.cancel().catch(() => {
             /* ignore */ return;
           });
@@ -1653,13 +1659,11 @@ ${scriptWithEnv}`;
       ): Promise<void> => {
         const reader = stream.getReader();
         const decoder = new TextDecoder("utf-8");
-        // Cancelling the reader interrupts a read() that waits on a command that writes nothing,
-        // or on a stream the other one's hard limit stopped.
+        // Cancelling the reader interrupts a read() that waits on a command that writes nothing.
         const cancel = () => {
           reader.cancel().catch(() => undefined);
         };
         abortSignal?.addEventListener("abort", cancel);
-        stopReading.signal.addEventListener("abort", cancel);
         try {
           await consumeOutputStream(
             {
@@ -1677,7 +1681,6 @@ ${scriptWithEnv}`;
           );
         } finally {
           abortSignal?.removeEventListener("abort", cancel);
-          stopReading.signal.removeEventListener("abort", cancel);
         }
       };
 
