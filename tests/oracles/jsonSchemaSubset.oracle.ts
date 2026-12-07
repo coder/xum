@@ -1,0 +1,2468 @@
+/**
+ * This oracle owns the promise that a JSON Schema Xum hands a provider keeps its meaning: every
+ * value the original schema accepts can still be sent, what comes back is what was meant, and a
+ * schema outside the supported subset is reported or degraded in a stated way. It owns the
+ * workflow `agent_report` conversion and its host check, the MCP tool conversion and argument
+ * strip, and the subset gate in `jsonSchemaSubset.ts`.
+ *
+ * ```ts
+ * createAgentReportTool({ workflowAgentOutputSchema: S }).inputSchema.jsonSchema // → P
+ * accepts(P, lift(v)) // → true for every v that S accepts: an omitted optional field is null
+ * host(lift(v)) // → v, undeclared keys dropped
+ * host(w).success // → accepts(S, lower(w)) for every w that P accepts, lower(w) within degrade(S)
+ * sanitize(sanitize(S)) // → sanitize(S)
+ * validateJsonSchemaSubsetSchema(S, { requireObjectSchema: true }) // → a result, never a throw
+ * ```
+ *
+ * OpenAI's strict mode makes every property required, so an optional field is written as a type
+ * that also admits `null`. Is `{ type: ["string", "null"], enum: ["a", "b"] }` such a field? It is
+ * OpenAI's own nullable example, yet under JSON Schema its enum still rejects `null`. So the
+ * provider schema must widen the enum too, and the host, given the model's `null`, must read it as
+ * "omitted", because the original schema rejects it. Where the original schema accepts `null`
+ * (`{}`, `{ const: null }`), the `null` is a value and stays.
+ *
+ * Three parts make the behavior. The reference meaning: the set of JSON values a draft-07
+ * validator accepts. Lift and lower: strict mode sends every declared property, so a value is
+ * lifted by writing `null` for each omitted optional property and dropping keys that a strict
+ * object no longer declares, and lowered by dropping that `null` wherever the original property
+ * schema rejects it. The degrade table: the keywords each path may drop, as its sanitizer states.
+ *
+ * For every schema the gate accepts (workflow) or a server sends (MCP), and every value it
+ * accepts, the provider schema accepts the lifted value ("sound"). For every value the provider
+ * schema accepts, the host accepts it exactly when the original accepts its lowering, the tool
+ * receives that lowering, and the degraded original accepts it ("faithful"). The host returns a
+ * lifted value as it was, minus undeclared keys ("round trip"). Every object of a workflow
+ * provider schema is strict, its root is a plain object, it holds no keyword OpenAI does not
+ * support, and it keeps every one OpenAI does ("strict shape"). The gate returns a verdict for any
+ * JSON value, the same on every call, and reports `$ref` in a schema position, a root
+ * composition, a draft other than draft-07, the 2019 keywords and OpenAI's size limits
+ * ("reported"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned function
+ * throws on a JSON value, and the installed OpenAI SDK builds a request from every MCP provider
+ * schema ("no throw").
+ *
+ * The model is a fresh draft-07 Ajv from node_modules, never the gate's own, plus lift, lower
+ * and the degrade table, written from the documented rules alone. The histories are generated
+ * object schemas (constrained scalars, nullable forms, enum and const, objects with required
+ * subsets and every kind of additionalProperties, arrays, compositions, not, if/then, allOf
+ * merges, minProperties, prototype-named properties) with values drawn from the schema and kept
+ * when the reference accepts them, and gate inputs that put `$ref`, `$schema`, the 2019 keywords
+ * and the size limits at their boundaries. The drivers build the real `agent_report` tool and the
+ * MCP pipeline as `mcpClient` wires it, and record the provider schema, each host verdict and
+ * value, and what the MCP server receives.
+ *
+ * Limits: `format` is not validated on either side. Schemas with `$ref` or `$defs` are not
+ * generated for the MCP path. A value inside a composition is matched to the first branch that
+ * validates.
+ */
+
+import fc from "fast-check";
+import Ajv from "ajv";
+import { createOpenAI } from "@ai-sdk/openai";
+import { safeValidateTypes } from "@ai-sdk/provider-utils";
+import { dynamicTool, jsonSchema, type Tool } from "ai";
+import { differs, oracleProperty, pass, violation, type Verdict } from "@tanstack/oracles";
+import { validateJsonSchemaSubsetSchema } from "@/common/utils/jsonSchemaSubset";
+import {
+  sanitizeJsonSchemaForOpenAI,
+  sanitizeMCPToolsForOpenAI,
+  sanitizeWorkflowAgentReportSchemaForOpenAI,
+} from "@/common/utils/tools/schemaSanitizer";
+import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
+import type { ToolConfiguration } from "@/common/utils/tools/tools";
+import { createAgentReportTool } from "@/node/services/tools/agent_report";
+import { wrapMCPTools } from "@/node/services/mcpServerManager";
+
+// ---------------------------------------------------------------------------------------------
+// Authorities.
+// ---------------------------------------------------------------------------------------------
+
+const OPENAI_STRICT =
+  'OpenAI structured outputs, "Supported schemas": "`additionalProperties: false` must always be set in objects", "All fields must be `required`", "Root objects must not be `anyOf` and must be an object", "Some type-specific keywords are not yet supported" (allOf, not, dependentRequired, dependentSchemas, if, then, else) and "Supported properties" (pattern, format, multipleOf, maximum, exclusiveMaximum, minimum, exclusiveMinimum, minItems, maxItems); function calling, Strict mode: "You can denote optional fields by adding `null` as a `type` option".';
+const DECISIONS =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06: the MCP path keeps the nine keywords OpenAI documents as supported; the gate reports a root anyOf/oneOf in workflow schemas and the sanitizer leaves alone a composition branch that declares no properties; an explicit null on an optional field is kept wherever the original schema accepts null; the gate admits draft-07 only and reports any other $schema and the 2019 keywords (dependentRequired, dependentSchemas, unevaluatedProperties, prefixItems), and minProperties/maxProperties are stripped from the workflow provider schema; the gate reports workflow schemas over 10 nesting levels, 5,000 properties or 1,000 enum values; $ref is rejected only in schema positions; the MCP sanitizer drops propertyNames.";
+const HOST_NULL =
+  'workflowReportPayload.ts: "a `null` value for an optional non-nullable field means \\"the model omitted it\\""; mcpServerManager.ts sanitizeMCPToolArgs: "this null is our own artifact ... A null the schema does accept passes through" and "LLMs often fill optional parameters with \\"\\" instead of omitting them" (#2887).';
+const SANITIZER_DOCS =
+  'schemaSanitizer.ts: sanitizeJsonSchemaForOpenAI "unsupported keywords stripped, optional properties nullable"; makeNullable "Widen a schema so it also admits `null` ... otherwise strict-mode validation still rejects the null"; sanitizeWorkflowAgentReportSchemaForOpenAI "removes unsupported composition/annotation keys and makes object schemas strict"; mcpClient.ts: an absent additionalProperties defaults to false at the root.';
+
+// ---------------------------------------------------------------------------------------------
+// The reference meaning: a fresh draft-07 Ajv, never the gate's own. `addUsedSchema: false` keeps
+// a schema's `$id` out of the instance, so one history cannot change another's verdict; the cache
+// is keyed by the schema's text and holds no other state.
+// ---------------------------------------------------------------------------------------------
+
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+type JsonObject = { [key: string]: Json };
+
+const reference = new Ajv({
+  strict: false,
+  allErrors: false,
+  validateSchema: false,
+  addUsedSchema: false,
+  validateFormats: false,
+  logger: false,
+});
+const referenceCache = new Map<string, ((value: unknown) => boolean) | null>();
+
+function compiled(schema: unknown): ((value: unknown) => boolean) | null {
+  const key = JSON.stringify(schema);
+  if (!referenceCache.has(key)) {
+    let validate: ((value: unknown) => boolean) | null = null;
+    try {
+      const fn = reference.compile(schema as object | boolean);
+      validate = (value) => fn(value) === true;
+    } catch {
+      validate = null;
+    }
+    referenceCache.set(key, validate);
+  }
+  return referenceCache.get(key) ?? null;
+}
+
+/** Whether draft-07 JSON Schema accepts `value`; a schema that does not compile accepts nothing. */
+function accepts(schema: unknown, value: unknown): boolean {
+  return compiled(schema)?.(value) ?? false;
+}
+
+const acceptsNull = (schema: unknown): boolean => accepts(schema, null);
+
+const isRecord = (value: unknown): value is JsonObject =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const hasOwn = (value: object, key: string): boolean => Object.hasOwn(value, key);
+/** An object with these own entries; `Object.fromEntries` keeps a `__proto__` key as data. */
+const objectOf = (entries: Iterable<readonly [string, Json]>): JsonObject =>
+  Object.fromEntries(entries) as JsonObject;
+const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+/** Key-order-independent text of a JSON value. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRecord(value))
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "undefined";
+}
+
+/** The driver's text of a value production returned: functions and `undefined` stay visible. */
+const encode = (value: unknown): string =>
+  JSON.stringify(value, (_key, inner: unknown) =>
+    typeof inner === "function"
+      ? `[function ${(inner as { name?: string }).name ?? ""}]`
+      : inner === undefined
+        ? "[undefined]"
+        : inner
+  ) ?? "[undefined]";
+const decode = (text: string): unknown => JSON.parse(text) as unknown;
+
+// ---------------------------------------------------------------------------------------------
+// The schema grammar: a tree of table indexes that `schemaOf` turns into JSON Schema. Each table
+// row names a shape the probes found at a boundary, so a constructed history picks it by name.
+// ---------------------------------------------------------------------------------------------
+
+/** Scalar and leaf subschemas: constraints, OpenAI's nine keywords, annotations, data keywords. */
+const LEAVES: readonly { name: string; schema: Json }[] = [
+  { name: "string", schema: { type: "string" } },
+  { name: "string with minLength", schema: { type: "string", minLength: 1 } },
+  { name: "string with maxLength", schema: { type: "string", maxLength: 3 } },
+  { name: "string with pattern", schema: { type: "string", pattern: "^a" } },
+  { name: "string with format", schema: { type: "string", format: "date" } },
+  { name: "string enum", schema: { type: "string", enum: ["a", "b"] } },
+  { name: "bounded number", schema: { type: "number", minimum: -2, maximum: 5 } },
+  { name: "number under an exclusive bound", schema: { type: "number", exclusiveMaximum: 3 } },
+  { name: "positive integer", schema: { type: "integer", exclusiveMinimum: 0 } },
+  { name: "even integer", schema: { type: "integer", multipleOf: 2 } },
+  { name: "boolean", schema: { type: "boolean" } },
+  { name: "null", schema: { type: "null" } },
+  { name: "string or number", schema: { type: ["string", "number"] } },
+  { name: "const string", schema: { const: "a" } },
+  { name: "const number", schema: { const: 1 } },
+  { name: "const null", schema: { const: null } },
+  // zod's `z.literal("fast").optional()`.
+  { name: "optional literal", schema: { type: "string", const: "fast" } },
+  { name: "mixed enum", schema: { enum: ["a", 1] } },
+  { name: "enum with null", schema: { enum: ["a", null] } },
+  { name: "null enum", schema: { enum: [null] } },
+  { name: "any", schema: {} },
+  {
+    name: "annotated string",
+    schema: { type: "string", description: "d", default: "z", examples: ["e"] },
+  },
+  {
+    name: "deprecated number",
+    schema: { type: "number", deprecated: true, readOnly: true, writeOnly: false },
+  },
+  { name: "true schema", schema: true },
+  { name: "false schema", schema: false },
+  { name: "free-form object", schema: { type: "object" } },
+  { name: "nullable free-form object", schema: { type: ["object", "null"] } },
+  { name: "map of strings", schema: { type: "object", additionalProperties: { type: "string" } } },
+  { name: "propertyNames false", schema: { type: "object", propertyNames: false } },
+  { name: "integer propertyNames", schema: { type: "object", propertyNames: { type: "integer" } } },
+  {
+    name: "propertyNames pattern",
+    schema: { type: "object", propertyNames: { pattern: "^[a-z]+$" } },
+  },
+  {
+    name: "bounded string array",
+    schema: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 3 },
+  },
+  { name: "unique items", schema: { type: "array", uniqueItems: true } },
+  // Branches that only constrain the object their parent describes.
+  { name: "requires a", schema: { required: ["a"] } },
+  { name: "requires b", schema: { required: ["b"] } },
+];
+const leafNamed = (name: string): number => LEAVES.findIndex((leaf) => leaf.name === name);
+
+/** The nullable forms a schema author writes, around a base subschema. */
+const NULLABLE = [
+  "type list",
+  "anyOf with a null branch",
+  "oneOf with a null branch",
+  "enum with null",
+  // OpenAI's own example: `type` admits null, the enum does not.
+  "type list beside an enum without null",
+  "enum with null beside a type without null",
+  "anyOf null branch beside a type without null",
+] as const;
+type NullableForm = (typeof NULLABLE)[number];
+const nullableNamed = (name: NullableForm): number => NULLABLE.indexOf(name);
+
+/** Keywords no provider schema carries, and composition shapes that stripping can break. */
+const GUARDS = [
+  "not",
+  "allOf annotation",
+  "allOf constraint",
+  "if then",
+  "oneOf of bounds that stripping empties",
+  "oneOf with an any branch",
+  "oneOf with a not branch",
+] as const;
+type Guard = (typeof GUARDS)[number];
+const guardNamed = (name: Guard): number => GUARDS.indexOf(name);
+
+/** Property names: ordinary ones, and Object.prototype members a careless `in` finds. */
+const NAMES = [
+  "a",
+  "b",
+  "c",
+  "id",
+  "kind",
+  "constructor",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "__proto__",
+] as const;
+const nameNamed = (name: (typeof NAMES)[number]): number => NAMES.indexOf(name);
+
+const OBJECT_TYPES = ["object", "object or null", "untyped"] as const;
+const EXTRAS = ["absent", "false", "true", "a schema"] as const;
+const ARRAY_BOUNDS = ["none", "minItems", "maxItems", "uniqueItems", "tuple"] as const;
+const UNION_KEYWORDS = ["anyOf", "oneOf", "allOf"] as const;
+
+interface PropSpec {
+  name: number;
+  schema: Spec;
+  required: boolean;
+}
+interface ObjectSpec {
+  kind: "object";
+  props: PropSpec[];
+  type: number;
+  extra: number;
+  /** An allOf branch that declares and requires one more property, `m`. */
+  allOf: boolean;
+  minProperties: boolean;
+  /** Composition at the object level: branches beside the object's own properties. */
+  union: { keyword: number; branches: Spec[] } | null;
+}
+type Spec =
+  | { kind: "leaf"; form: number }
+  | { kind: "nullable"; form: number; base: Spec }
+  | { kind: "guard"; form: number; leaf: number }
+  | { kind: "array"; items: Spec; bound: number }
+  | { kind: "union"; keyword: number; branches: Spec[] }
+  | ObjectSpec;
+
+const depthIdentifier = fc.createDepthIdentifier();
+const { object: objectArb } = fc.letrec<{ spec: Spec; object: ObjectSpec }>(
+  (tie) => ({
+    spec: fc.oneof(
+      { depthIdentifier, maxDepth: 3, depthSize: "small" },
+      fc.record({ kind: fc.constant("leaf" as const), form: fc.nat({ max: LEAVES.length - 1 }) }),
+      fc.record({
+        kind: fc.constant("nullable" as const),
+        form: fc.nat({ max: NULLABLE.length - 1 }),
+        base: tie("spec"),
+      }),
+      fc.record({
+        kind: fc.constant("guard" as const),
+        form: fc.nat({ max: GUARDS.length - 1 }),
+        leaf: fc.nat({ max: LEAVES.length - 1 }),
+      }),
+      fc.record({
+        kind: fc.constant("array" as const),
+        items: tie("spec"),
+        bound: fc.nat({ max: ARRAY_BOUNDS.length - 1 }),
+      }),
+      fc.record({
+        kind: fc.constant("union" as const),
+        keyword: fc.nat({ max: UNION_KEYWORDS.length - 1 }),
+        branches: fc.array(tie("spec"), { minLength: 1, maxLength: 3 }),
+      }),
+      tie("object")
+    ),
+    object: fc.record({
+      kind: fc.constant("object" as const),
+      props: fc.array(
+        fc.record({
+          name: fc.nat({ max: NAMES.length - 1 }),
+          schema: tie("spec"),
+          required: fc.boolean(),
+        }),
+        { maxLength: 4 }
+      ),
+      type: fc.nat({ max: OBJECT_TYPES.length - 1 }),
+      extra: fc.nat({ max: EXTRAS.length - 1 }),
+      allOf: fc.boolean(),
+      minProperties: fc.boolean(),
+      union: fc.option(
+        fc.record({
+          keyword: fc.nat({ max: 1 }),
+          branches: fc.array(tie("spec"), { minLength: 1, maxLength: 2 }),
+        }),
+        { nil: null, freq: 5 }
+      ),
+    }),
+  })
+);
+
+function nullableSchema(form: NullableForm, base: Json): Json {
+  const record = isRecord(base) ? base : undefined;
+  const type = typeof record?.type === "string" ? record.type : undefined;
+  const values = Array.isArray(record?.enum) ? record.enum : undefined;
+  switch (form) {
+    case "type list":
+      return type !== undefined && record !== undefined
+        ? { ...record, type: [type, "null"] }
+        : { anyOf: [base, { type: "null" }] };
+    case "anyOf with a null branch":
+      return { anyOf: [base, { type: "null" }] };
+    case "oneOf with a null branch":
+      return { oneOf: [base, { type: "null" }] };
+    case "enum with null":
+      return values !== undefined && record !== undefined
+        ? {
+            ...record,
+            ...(type === undefined ? {} : { type: [type, "null"] }),
+            enum: [...values, null],
+          }
+        : { anyOf: [base, { type: "null" }] };
+    case "type list beside an enum without null":
+      return type !== undefined && record !== undefined
+        ? { ...record, type: [type, "null"], enum: values ?? ["a", "b"] }
+        : base;
+    case "enum with null beside a type without null":
+      return type !== undefined && record !== undefined
+        ? { ...record, enum: [...(values ?? ["a", "b"]), null] }
+        : base;
+    case "anyOf null branch beside a type without null":
+      return type !== undefined && record !== undefined
+        ? { ...record, anyOf: [{ type: "null" }, {}] }
+        : base;
+  }
+}
+
+function guardSchema(form: Guard, leaf: Json): Json {
+  const base = isRecord(leaf) ? leaf : {};
+  switch (form) {
+    case "not":
+      return { ...base, not: { const: "zz" } };
+    case "allOf annotation":
+      return { ...base, allOf: [{ description: "x" }] };
+    case "allOf constraint":
+      return base.type === "string"
+        ? { ...base, allOf: [{ minLength: 2 }] }
+        : base.type === "number" || base.type === "integer"
+          ? { ...base, allOf: [{ maximum: 3 }] }
+          : { allOf: [{ type: "string" }, { maxLength: 3 }] };
+    case "if then":
+      return { ...base, if: { type: "string" }, then: { minLength: 1 } };
+    case "oneOf of bounds that stripping empties":
+      return { type: "string", oneOf: [{ maxLength: 3 }, { pattern: "^z" }] };
+    case "oneOf with an any branch":
+      return { oneOf: [{}, { type: "string" }] };
+    case "oneOf with a not branch":
+      return { oneOf: [{ not: { type: "string" } }, { type: "string", minLength: 1 }] };
+  }
+}
+
+/** The JSON Schema a spec stands for, fresh on every call. */
+function schemaOf(spec: Spec): Json {
+  switch (spec.kind) {
+    case "leaf":
+      return copy(LEAVES[spec.form].schema);
+    case "nullable":
+      return nullableSchema(NULLABLE[spec.form], schemaOf(spec.base));
+    case "guard":
+      return guardSchema(GUARDS[spec.form], copy(LEAVES[spec.leaf].schema));
+    case "array": {
+      const items = schemaOf(spec.items);
+      switch (ARRAY_BOUNDS[spec.bound]) {
+        case "none":
+          return { type: "array", items };
+        case "minItems":
+          return { type: "array", items, minItems: 1 };
+        case "maxItems":
+          return { type: "array", items, maxItems: 2 };
+        case "uniqueItems":
+          return { type: "array", items, uniqueItems: true };
+        case "tuple":
+          return { type: "array", items: [items, { type: "string" }] };
+      }
+      throw new Error("unreachable array bound");
+    }
+    case "union":
+      return { [UNION_KEYWORDS[spec.keyword]]: spec.branches.map(schemaOf) };
+    case "object":
+      return objectSchemaOf(spec);
+  }
+}
+
+function objectSchemaOf(spec: ObjectSpec): JsonObject {
+  // A name declared twice keeps its first declaration: a properties map has one entry per name.
+  const props = spec.props.filter(
+    (prop, index) => spec.props.findIndex((other) => other.name === prop.name) === index
+  );
+  const schema: JsonObject = {};
+  const type = OBJECT_TYPES[spec.type];
+  if (type === "object") schema.type = "object";
+  if (type === "object or null") schema.type = ["object", "null"];
+  schema.properties = objectOf(props.map((prop) => [NAMES[prop.name], schemaOf(prop.schema)]));
+  const required = props.filter((prop) => prop.required).map((prop) => NAMES[prop.name]);
+  if (required.length > 0) schema.required = required;
+  const extra = EXTRAS[spec.extra];
+  if (extra === "false") schema.additionalProperties = false;
+  if (extra === "true") schema.additionalProperties = true;
+  if (extra === "a schema") schema.additionalProperties = { type: "string" };
+  if (spec.allOf) schema.allOf = [{ required: ["m"], properties: { m: { type: "string" } } }];
+  if (spec.minProperties) schema.minProperties = 1;
+  if (spec.union !== null)
+    schema[UNION_KEYWORDS[spec.union.keyword]] = spec.union.branches.map(schemaOf);
+  return schema;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values: drawn from a schema by a seeded generator that tries to satisfy it, kept when the
+// reference accepts them. The draw is part of the plan, so the model and driver share it.
+// ---------------------------------------------------------------------------------------------
+
+function random(seed: number) {
+  let state = seed >>> 0;
+  const next = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return {
+    int: (low: number, high: number): number => low + Math.floor(next() * (high - low + 1)),
+    pick: <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)],
+    chance: (p: number): boolean => next() < p,
+  };
+}
+type Random = ReturnType<typeof random>;
+
+const JUNK: readonly Json[] = [null, true, false, 0, 3, -1, 1.5, "", "a", "zz", "abcd", [], {}];
+
+/**
+ * A value shaped by `schema`: `omit` is the chance to leave out an optional property, `nulls`
+ * the chance to send null for any property, `junk` the chance of an unrelated value anywhere.
+ */
+function draw(
+  r: Random,
+  schema: unknown,
+  odds: { omit: number; nulls: number; junk: number },
+  depth = 0
+): Json {
+  if (depth > 6 || !isRecord(schema) || r.chance(odds.junk)) return r.pick(JUNK);
+  if ("const" in schema && r.chance(0.9)) return copy(schema.const);
+  if (Array.isArray(schema.enum) && schema.enum.length > 0 && r.chance(0.9))
+    return copy(r.pick(schema.enum));
+  for (const keyword of ["anyOf", "oneOf"] as const) {
+    const branches = schema[keyword];
+    if (Array.isArray(branches) && branches.length > 0 && r.chance(0.85)) {
+      const branch = r.pick(branches);
+      const rest = objectOf(Object.entries(schema).filter(([key]) => key !== keyword));
+      return draw(r, isRecord(branch) ? { ...rest, ...branch } : branch, odds, depth + 1);
+    }
+  }
+  if (Array.isArray(schema.allOf) && r.chance(0.5)) {
+    let merged: JsonObject = objectOf(Object.entries(schema).filter(([key]) => key !== "allOf"));
+    for (const branch of schema.allOf)
+      if (isRecord(branch))
+        merged = {
+          ...merged,
+          ...branch,
+          properties: {
+            ...(isRecord(merged.properties) ? merged.properties : {}),
+            ...(isRecord(branch.properties) ? branch.properties : {}),
+          },
+          required: [
+            ...(Array.isArray(merged.required) ? merged.required : []),
+            ...(Array.isArray(branch.required) ? branch.required : []),
+          ],
+        };
+    return draw(r, merged, odds, depth + 1);
+  }
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  let type = r.pick(types);
+  if (typeof type !== "string")
+    type = isRecord(schema.properties)
+      ? "object"
+      : schema.items !== undefined
+        ? "array"
+        : r.pick(["string", "number", "integer", "boolean", "null", "object", "array"]);
+  switch (type) {
+    case "null":
+      return null;
+    case "boolean":
+      return r.chance(0.5);
+    case "integer":
+    case "number": {
+      const low = typeof schema.minimum === "number" ? schema.minimum : -3;
+      const high = typeof schema.maximum === "number" ? schema.maximum : low + 6;
+      const whole = r.int(Math.ceil(low), Math.floor(high));
+      if (type === "number" && r.chance(0.4)) return whole + 0.5;
+      return schema.multipleOf === 2 && whole % 2 !== 0 ? whole + 1 : whole;
+    }
+    case "string": {
+      if (schema.format === "date") return "2026-01-02";
+      if (typeof schema.pattern === "string") return r.pick(["a", "abc", "b", "zz", "zzzz"]);
+      const low = typeof schema.minLength === "number" ? schema.minLength : 0;
+      const high = typeof schema.maxLength === "number" ? schema.maxLength : 4;
+      return "abcdefgh".slice(0, r.int(low, Math.max(low, high)));
+    }
+    case "array": {
+      const low = typeof schema.minItems === "number" ? schema.minItems : 0;
+      const high = typeof schema.maxItems === "number" ? schema.maxItems : 3;
+      const items = schema.items;
+      return Array.from({ length: r.int(low, Math.max(low, high)) }, (_, index) =>
+        draw(r, Array.isArray(items) ? items[index] : items, odds, depth + 1)
+      );
+    }
+    default: {
+      const properties = isRecord(schema.properties) ? schema.properties : {};
+      const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+      const entries: [string, Json][] = [];
+      for (const [name, propSchema] of Object.entries(properties)) {
+        if (!required.has(name) && r.chance(odds.omit)) continue;
+        entries.push([name, r.chance(odds.nulls) ? null : draw(r, propSchema, odds, depth + 1)]);
+      }
+      for (const name of required)
+        if (typeof name === "string" && !entries.some(([key]) => key === name))
+          entries.push([name, r.pick(JUNK)]);
+      if (r.chance(0.1))
+        entries.push([
+          `extra_${r.int(0, 9)}`,
+          isRecord(schema.additionalProperties)
+            ? draw(r, schema.additionalProperties, odds, depth + 1)
+            : "x",
+        ]);
+      return objectOf(entries);
+    }
+  }
+}
+
+const SCHEMA_VALUES = 6;
+const VALUE_ATTEMPTS = 16;
+
+/** Up to six distinct values that the schema accepts. */
+function valuesOf(schema: Json, seed: number): Json[] {
+  const r = random(seed);
+  const values: Json[] = [];
+  for (let attempt = 0; attempt < VALUE_ATTEMPTS && values.length < SCHEMA_VALUES; attempt++) {
+    const value = draw(r, schema, { omit: 0.4, nulls: 0, junk: 0.02 });
+    if (accepts(schema, value) && !values.some((other) => canonical(other) === canonical(value)))
+      values.push(value);
+  }
+  return values;
+}
+
+/** Values the model may send in strict mode: every property present, nulls and junk mixed in. */
+function candidatesOf(schema: Json, seed: number): Json[] {
+  const r = random(seed ^ 0x5bd1e995);
+  return Array.from({ length: SCHEMA_VALUES }, () =>
+    draw(r, schema, { omit: 0.05, nulls: 0.3, junk: 0.08 })
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lift and lower. Strict mode sends every declared property, so the model lifts a value by
+// writing null for each omitted optional property and dropping the keys a strict object no
+// longer declares; it lowers what the model sent by dropping that null wherever the original
+// property schema rejects null. The reference decides every null and every branch.
+// ---------------------------------------------------------------------------------------------
+
+interface DeclaredObject {
+  properties: Map<string, Json>;
+  required: Set<string>;
+}
+
+/** Names an allOf-merged object requires: its own `required` and every allOf branch's. */
+function requiredNames(schema: Json | undefined): Set<string> {
+  const required = new Set<string>();
+  const collect = (node: Json | undefined): void => {
+    if (!isRecord(node)) return;
+    if (Array.isArray(node.required))
+      for (const name of node.required) if (typeof name === "string") required.add(name);
+    if (Array.isArray(node.allOf)) node.allOf.forEach(collect);
+  };
+  collect(schema);
+  return required;
+}
+
+const isObjectType = (type: Json | undefined): boolean =>
+  type === "object" || (Array.isArray(type) && type.includes("object"));
+
+/**
+ * The object a workflow schema node describes, with the properties its allOf branches declare
+ * merged in (both schemas apply to a shared name): the sanitizer keeps "object properties and
+ * required" of an allOf and makes the object strict. Undefined for a node that is no object.
+ */
+function workflowObject(schema: JsonObject): DeclaredObject | undefined {
+  const properties = new Map<string, Json>();
+  let declares = false;
+  const collect = (node: Json): void => {
+    if (!isRecord(node)) return;
+    if (isRecord(node.properties)) {
+      declares = true;
+      for (const [name, propSchema] of Object.entries(node.properties)) {
+        const earlier = properties.get(name);
+        properties.set(name, earlier === undefined ? propSchema : { allOf: [earlier, propSchema] });
+      }
+    }
+    if (Array.isArray(node.allOf)) node.allOf.forEach(collect);
+  };
+  collect(schema);
+  return declares || isObjectType(schema.type)
+    ? { properties, required: requiredNames(schema) }
+    : undefined;
+}
+
+/** The anyOf, then oneOf, branches of a node. */
+const branchesOf = (schema: JsonObject): Json[] => [
+  ...(Array.isArray(schema.anyOf) ? schema.anyOf : []),
+  ...(Array.isArray(schema.oneOf) ? schema.oneOf : []),
+];
+
+function mapItems(items: Json, value: Json[], each: (schema: Json, item: Json) => Json): Json[] {
+  return Array.from(value, (item, index) =>
+    Array.isArray(items)
+      ? index < items.length
+        ? each(items[index], item)
+        : item
+      : each(items, item)
+  );
+}
+
+/** A value the original workflow schema accepts, as strict mode must send it. */
+function liftWorkflow(schema: Json, value: Json): Json {
+  if (!isRecord(schema)) return value;
+  const object = isRecord(value) ? workflowObject(schema) : undefined;
+  if (object !== undefined && isRecord(value))
+    return objectOf(
+      Array.from(object.properties, ([name, propSchema]): [string, Json] => [
+        name,
+        hasOwn(value, name) ? liftWorkflow(propSchema, value[name]) : null,
+      ])
+    );
+  if (Array.isArray(value) && schema.items !== undefined)
+    return mapItems(schema.items, value, liftWorkflow);
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch === undefined ? value : liftWorkflow(branch, value);
+}
+
+/** What the workflow host owes for a value the model sent. */
+function lowerWorkflow(schema: Json, value: Json): Json {
+  if (!isRecord(schema)) return value;
+  let lowered = value;
+  const object = isRecord(value) ? workflowObject(schema) : undefined;
+  if (object !== undefined && isRecord(value))
+    lowered = objectOf(
+      Object.entries(value).flatMap(([name, inner]): [string, Json][] => {
+        const propSchema = object.properties.get(name);
+        if (propSchema === undefined) return [[name, inner]];
+        if (inner === null && !object.required.has(name) && !acceptsNull(propSchema)) return [];
+        return [[name, lowerWorkflow(propSchema, inner)]];
+      })
+    );
+  else if (Array.isArray(value) && schema.items !== undefined)
+    lowered = mapItems(schema.items, value, lowerWorkflow);
+  // A value inside a composition is matched to the first branch that validates.
+  for (const branch of branchesOf(schema)) {
+    const candidate = lowerWorkflow(branch, lowered);
+    if (accepts(branch, candidate)) return candidate;
+  }
+  return lowered;
+}
+
+/** The schema an MCP tool declares: mcpClient defaults `properties` and `additionalProperties`. */
+function mcpDeclared(schema: JsonObject): JsonObject {
+  return {
+    ...schema,
+    properties: schema.properties ?? {},
+    additionalProperties: schema.additionalProperties ?? false,
+  };
+}
+
+/**
+ * A value an MCP server schema accepts, as strict mode must send it: only properties maps and
+ * items are widened (composition branches are left as they are), and only the root defaults to
+ * `additionalProperties: false`.
+ */
+function liftMcp(schema: Json, value: Json, root: boolean): Json {
+  if (!isRecord(schema)) return value;
+  if (Array.isArray(value)) {
+    const items = schema.items;
+    return isRecord(items) ? value.map((item) => liftMcp(items, item, false)) : value;
+  }
+  if (!isRecord(value) || !isRecord(schema.properties)) return value;
+  const properties = schema.properties;
+  const required = requiredNames(schema);
+  const strict = root && schema.additionalProperties === undefined;
+  const kept = Object.entries(value).flatMap(([name, inner]): [string, Json][] =>
+    hasOwn(properties, name)
+      ? [[name, liftMcp(properties[name], inner, false)]]
+      : strict
+        ? []
+        : [[name, inner]]
+  );
+  const omitted = Object.keys(properties)
+    .filter((name) => !required.has(name) && !hasOwn(value, name))
+    .map((name): [string, Json] => [name, null]);
+  return objectOf([...kept, ...omitted]);
+}
+
+/**
+ * What an MCP server receives for the arguments the model sent: on an optional parameter, ""
+ * and a null its schema rejects are dropped, through nested objects that declare properties
+ * and through array items; a free-form object keeps every value.
+ */
+function lowerMcp(schema: Json | undefined, value: Json): Json {
+  if (!isRecord(value)) return value;
+  const properties =
+    isRecord(schema) && isRecord(schema.properties) ? schema.properties : undefined;
+  const required = requiredNames(schema);
+  return objectOf(
+    Object.entries(value).flatMap(([name, inner]): [string, Json][] => {
+      const propSchema =
+        properties !== undefined && hasOwn(properties, name) ? properties[name] : undefined;
+      if (!required.has(name)) {
+        if (inner === "") return [];
+        if (inner === null && propSchema !== undefined && !acceptsNull(propSchema)) return [];
+      }
+      return [[name, lowerMcpNested(propSchema, inner)]];
+    })
+  );
+}
+
+function lowerMcpNested(schema: Json | undefined, value: Json): Json {
+  if (!isRecord(schema)) return value;
+  if (Array.isArray(value)) {
+    const items = schema.items;
+    return isRecord(items) ? value.map((item) => lowerMcpNested(items, item)) : value;
+  }
+  return isRecord(schema.properties) ? lowerMcp(schema, value) : value;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The degrade table: the keywords each path's sanitizer states it drops. Deleting them widens the
+// schema; the host still enforces the original.
+// ---------------------------------------------------------------------------------------------
+
+/** Workflow: "removes unsupported composition/annotation keys"; minProperties by decision. */
+const WORKFLOW_DEGRADED = new Set([
+  "not",
+  "if",
+  "then",
+  "else",
+  "dependentRequired",
+  "dependentSchemas",
+  "minProperties",
+  "maxProperties",
+]);
+
+/** The workflow original with its stated degradations: allOf merged, oneOf read as anyOf. */
+function degradeWorkflow(schema: Json): Json {
+  if (!isRecord(schema)) return schema;
+  const object = workflowObject(schema);
+  const entries = Object.entries(schema).filter(
+    ([key]) => !WORKFLOW_DEGRADED.has(key) && key !== "allOf" && key !== "oneOf" && key !== "anyOf"
+  );
+  const degraded: JsonObject = objectOf(
+    entries.map(([key, value]) => [key, degradeChild(key, value)])
+  );
+  if (object !== undefined && Array.isArray(schema.allOf)) {
+    degraded.properties = objectOf(
+      Array.from(object.properties, ([name, propSchema]) => [name, degradeWorkflow(propSchema)])
+    );
+    if (object.required.size > 0) degraded.required = [...object.required];
+    if (degraded.type === undefined && schema.allOf.some((b) => isRecord(b) && b.type === "object"))
+      degraded.type = "object";
+  }
+  // oneOf's exclusivity goes: each composition keeps its branches, as an anyOf.
+  const unions = (["anyOf", "oneOf"] as const)
+    .map((keyword) => schema[keyword])
+    .filter((branches): branches is Json[] => Array.isArray(branches))
+    .map((branches) => branches.map(degradeWorkflow));
+  if (unions.length === 1) degraded.anyOf = unions[0];
+  if (unions.length === 2) degraded.allOf = unions.map((branches) => ({ anyOf: branches }));
+  return degraded;
+
+  function degradeChild(key: string, value: Json): Json {
+    if (key === "properties" && isRecord(value))
+      return objectOf(Object.entries(value).map(([name, inner]) => [name, degradeWorkflow(inner)]));
+    if (key === "items")
+      return Array.isArray(value) ? value.map(degradeWorkflow) : degradeWorkflow(value);
+    if (key === "additionalProperties") return degradeWorkflow(value);
+    return value;
+  }
+}
+
+/**
+ * MCP: the keywords schemaSanitizer.ts strips (OpenAI's nine supported keywords stay, and
+ * propertyNames goes, by decision). Deleting one widens the schema only under properties, items,
+ * additionalProperties, anyOf, allOf and $defs, so those are the positions it may go from;
+ * propertyNames goes from every position the SDK reads.
+ */
+const MCP_DEGRADED = new Set([
+  "minLength",
+  "maxLength",
+  "uniqueItems",
+  "minProperties",
+  "maxProperties",
+  "default",
+  "examples",
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+]);
+const SINGLE_SUBSCHEMA = [
+  "additionalItems",
+  "contains",
+  "additionalProperties",
+  "propertyNames",
+  "not",
+  "if",
+  "then",
+  "else",
+];
+const LIST_SUBSCHEMAS = ["items", "allOf", "anyOf", "oneOf"];
+const MAP_SUBSCHEMAS = ["properties", "patternProperties", "definitions", "$defs", "dependencies"];
+const WIDENING = new Set([
+  "properties",
+  "items",
+  "additionalProperties",
+  "anyOf",
+  "allOf",
+  "$defs",
+  "definitions",
+]);
+
+function degradeMcp(schema: Json, widening = true): Json {
+  if (!isRecord(schema)) return schema;
+  return objectOf(
+    Object.entries(schema)
+      .filter(([key]) => key !== "propertyNames" && !(widening && MCP_DEGRADED.has(key)))
+      .map(([key, value]): [string, Json] => {
+        const inner = widening && WIDENING.has(key);
+        if (MAP_SUBSCHEMAS.includes(key) && isRecord(value))
+          return [
+            key,
+            objectOf(
+              Object.entries(value).map(([name, s]) => [
+                name,
+                Array.isArray(s) ? s : degradeMcp(s, inner),
+              ])
+            ),
+          ];
+        if (LIST_SUBSCHEMAS.includes(key) && Array.isArray(value))
+          return [key, value.map((s) => degradeMcp(s, inner))];
+        if (SINGLE_SUBSCHEMA.includes(key) || key === "items")
+          return [key, degradeMcp(value, inner)];
+        return [key, value];
+      })
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Schema positions: the subschemas draft-07 applies. Everything else (enum, const, default,
+// examples, unknown keywords, property names) is data.
+// ---------------------------------------------------------------------------------------------
+
+interface Position {
+  schema: Json;
+  /** Subschema steps from the root. */
+  depth: number;
+  /** `properties` maps on the way from the root, this node's own excluded. */
+  nesting: number;
+  path: string;
+}
+
+function* positions(schema: Json, depth = 0, nesting = 0, path = "$"): Generator<Position> {
+  yield { schema, depth, nesting, path };
+  if (!isRecord(schema)) return;
+  for (const [key, value] of Object.entries(schema)) {
+    if (SINGLE_SUBSCHEMA.includes(key) || (key === "items" && !Array.isArray(value)))
+      yield* positions(value, depth + 1, nesting, `${path}.${key}`);
+    else if (LIST_SUBSCHEMAS.includes(key) && Array.isArray(value))
+      for (const [index, inner] of value.entries())
+        yield* positions(inner, depth + 1, nesting, `${path}.${key}[${index}]`);
+    else if (MAP_SUBSCHEMAS.includes(key) && isRecord(value))
+      for (const [name, inner] of Object.entries(value))
+        if (!(key === "dependencies" && Array.isArray(inner)))
+          yield* positions(
+            inner,
+            depth + 1,
+            nesting + (key === "properties" ? 1 : 0),
+            `${path}.${key}.${name}`
+          );
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strict shape: OpenAI's documented rules for a strict tool, read off the provider schema.
+// ---------------------------------------------------------------------------------------------
+
+const STRICT_UNSUPPORTED = [
+  "allOf",
+  "not",
+  "if",
+  "then",
+  "else",
+  "dependentRequired",
+  "dependentSchemas",
+  "oneOf",
+];
+const OPENAI_SUPPORTED = [
+  "pattern",
+  "format",
+  "multipleOf",
+  "maximum",
+  "exclusiveMaximum",
+  "minimum",
+  "exclusiveMinimum",
+  "minItems",
+  "maxItems",
+];
+const isStrictObject = (schema: JsonObject): boolean =>
+  isObjectType(schema.type) || isRecord(schema.properties);
+const sortedNames = (names: Iterable<Json>): string => canonical([...names].map(String).sort());
+
+/** The first way the provider schema breaks a strict rule, or undefined. */
+function strictShapeBreak(provider: Json, original: Json): string | undefined {
+  if (!isRecord(provider) || provider.type !== "object") return "the root is not an object";
+  if (provider.anyOf !== undefined) return "the root holds anyOf";
+  for (const { schema, path } of positions(provider)) {
+    if (!isRecord(schema)) continue;
+    const keyword = STRICT_UNSUPPORTED.find((name) => schema[name] !== undefined);
+    if (keyword !== undefined) return `${path} holds ${keyword}`;
+    if (!isStrictObject(schema)) continue;
+    if (schema.additionalProperties !== false)
+      return `${path} is an object without additionalProperties: false`;
+    const names = Object.keys(isRecord(schema.properties) ? schema.properties : {});
+    const required = Array.isArray(schema.required) ? schema.required : [];
+    if (sortedNames(names) !== sortedNames(required))
+      return `${path} does not require every property`;
+  }
+  return keptKeywordLoss(original, provider, "$");
+}
+
+/** A supported keyword the original puts on a property or item that the provider schema lost. */
+function keptKeywordLoss(original: Json, provider: Json, path: string): string | undefined {
+  if (!isRecord(original)) return undefined;
+  // makeNullable may wrap a node as `{ anyOf: [node, { type: "null" }] }`.
+  const target =
+    isRecord(provider) &&
+    !isRecord(original.anyOf) &&
+    Array.isArray(provider.anyOf) &&
+    !Array.isArray(original.anyOf)
+      ? (provider.anyOf.find((branch) => isRecord(branch) && branch.type !== "null") ?? provider)
+      : provider;
+  if (!isRecord(target)) return `${path} is gone`;
+  for (const keyword of OPENAI_SUPPORTED)
+    if (
+      original[keyword] !== undefined &&
+      canonical(original[keyword]) !== canonical(target[keyword])
+    )
+      return `${path} lost ${keyword}`;
+  if (isRecord(original.properties) && isRecord(target.properties))
+    for (const [name, inner] of Object.entries(original.properties)) {
+      const lost = keptKeywordLoss(
+        inner,
+        hasOwn(target.properties, name) ? target.properties[name] : null,
+        `${path}.${name}`
+      );
+      if (lost !== undefined) return lost;
+    }
+  if (isRecord(original.items))
+    return keptKeywordLoss(original.items, target.items ?? null, `${path}[]`);
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The gate's verdict: what the decisions report, and otherwise the draft-07 meta-schema's.
+// ---------------------------------------------------------------------------------------------
+
+const DRAFT_07 = new Set([
+  "http://json-schema.org/draft-07/schema#",
+  "http://json-schema.org/draft-07/schema",
+]);
+const LATER_KEYWORDS = [
+  "dependentRequired",
+  "dependentSchemas",
+  "unevaluatedProperties",
+  "prefixItems",
+];
+const MAX_DEPTH = 64;
+const MAX_NESTING = 10;
+const MAX_PROPERTIES = 5000;
+const MAX_ENUM_VALUES = 1000;
+
+function metaValid(schema: Json): boolean {
+  try {
+    return reference.validateSchema(schema as object) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Why the gate must report a workflow output schema, or undefined when it must accept it. */
+function gateReport(schema: Json): string | undefined {
+  if (!isRecord(schema)) return "not an object";
+  if (schema.type !== "object") return "the root is not type object";
+  if (schema.$schema !== undefined && !DRAFT_07.has(schema.$schema as string))
+    return "a draft other than draft-07";
+  if (schema.anyOf !== undefined || schema.oneOf !== undefined) return "a root composition";
+  let properties = 0;
+  let enumValues = 0;
+  for (const { schema: node, depth, nesting } of positions(schema)) {
+    if (depth > MAX_DEPTH) return "nested too deep";
+    if (!isRecord(node)) continue;
+    if (node.$ref !== undefined) return "$ref in a schema position";
+    const later = LATER_KEYWORDS.find((keyword) => node[keyword] !== undefined);
+    if (later !== undefined) return `the 2019 keyword ${later}`;
+    if (isRecord(node.properties)) {
+      if (nesting + 1 > MAX_NESTING) return "over 10 nesting levels";
+      properties += Object.keys(node.properties).length;
+    }
+    if (Array.isArray(node.enum)) enumValues += node.enum.length;
+  }
+  if (properties > MAX_PROPERTIES) return "over 5,000 properties";
+  if (enumValues > MAX_ENUM_VALUES) return "over 1,000 enum values";
+  if (!metaValid(schema)) return "invalid under the draft-07 meta-schema";
+  if (compiled(schema) === null) return "does not compile";
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drivers: the real agent_report tool, and the MCP tool as mcpClient builds it and tools.ts
+// sanitizes it for OpenAI. Every observation is JSON text, so a function production writes into a
+// value stays visible.
+// ---------------------------------------------------------------------------------------------
+
+type Outcome<T> = { returned: T } | { threw: string };
+const describe = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+function attempt<T>(call: () => T): Outcome<T> {
+  try {
+    return { returned: call() };
+  } catch (error) {
+    return { threw: describe(error) };
+  }
+}
+async function attemptAsync<T>(call: () => Promise<T>): Promise<Outcome<T>> {
+  try {
+    return { returned: await call() };
+  } catch (error) {
+    return { threw: describe(error) };
+  }
+}
+
+const NOTHING = "[nothing]";
+type HostRecord = { accepted: false } | { accepted: true; value: string; stored: string };
+interface WorkflowTool {
+  provider: Json;
+  host: (value: Json) => Promise<HostRecord>;
+}
+
+/** createAgentReportTool for an output schema: its provider schema and its host check. */
+async function workflowTool(schema: JsonObject): Promise<Outcome<WorkflowTool>> {
+  let stored: unknown = NOTHING;
+  const taskService = {
+    reportAgentProgress: (
+      _workspaceId: string,
+      _toolCallId: string,
+      report: { structuredOutput?: unknown }
+    ) => {
+      stored = report.structuredOutput;
+      return Promise.resolve();
+    },
+  };
+  const config = {
+    workflowAgentOutputSchema: copy(schema),
+    workspaceId: "oracle-workspace",
+    taskService,
+  } as unknown as ToolConfiguration;
+  const built = attempt(() => createAgentReportTool(config));
+  if ("threw" in built) return built;
+  const tool = built.returned;
+  const inputSchema = tool.inputSchema as { jsonSchema: unknown };
+  const provider = copy((await inputSchema.jsonSchema) as Json);
+  const execute = tool.execute;
+  if (execute === undefined) return { threw: "agent_report has no execute" };
+  return {
+    returned: {
+      provider,
+      host: async (value) => {
+        const result = await safeValidateTypes({
+          value: copy(value),
+          schema: tool.inputSchema as never,
+        });
+        if (!result.success) return { accepted: false };
+        stored = NOTHING;
+        await execute(result.value, { toolCallId: "oracle-call", messages: [], context: undefined });
+        return {
+          accepted: true,
+          value: encode(result.value),
+          stored: stored === NOTHING ? NOTHING : encode(stored),
+        };
+      },
+    },
+  };
+}
+
+interface McpTool {
+  provider: Json;
+  /** What the MCP server receives when the model sends `args`. */
+  send: (args: Json) => Promise<string>;
+}
+
+/** An MCP tool built as mcpClient.ts builds it, wrapped by wrapMCPTools, sanitized for OpenAI. */
+function mcpTool(schema: JsonObject): Outcome<McpTool> {
+  let received: unknown = NOTHING;
+  const raw = dynamicTool({
+    description: "oracle",
+    inputSchema: jsonSchema(mcpDeclared(copy(schema)) as never),
+    execute: (args: unknown) => {
+      received = args;
+      return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+    },
+  });
+  const sanitized = attempt(
+    () => sanitizeMCPToolsForOpenAI(wrapMCPTools({ oracle: raw as Tool })).oracle
+  );
+  if ("threw" in sanitized) return sanitized;
+  const tool = sanitized.returned;
+  const execute = tool.execute;
+  if (execute === undefined) return { threw: "the MCP tool has no execute" };
+  return {
+    returned: {
+      provider: copy((tool.inputSchema as unknown as { jsonSchema: Json }).jsonSchema),
+      send: async (args) => {
+        received = NOTHING;
+        await execute(copy(args), { toolCallId: "oracle-call", messages: [], context: undefined });
+        return received === NOTHING ? NOTHING : encode(received);
+      },
+    },
+  };
+}
+
+/** The Responses request the installed @ai-sdk/openai builds for a function tool. */
+async function openAIRequest(provider: Json): Promise<Outcome<string>> {
+  let body: unknown = NOTHING;
+  const openai = createOpenAI({
+    apiKey: "oracle-not-a-key",
+    fetch: ((_url: unknown, init?: { body?: unknown }) => {
+      body = JSON.parse(String(init?.body)) as unknown;
+      return Promise.reject(new Error("the oracle captured the request"));
+    }) as unknown as typeof fetch,
+  });
+  const sent = await attemptAsync(async () =>
+    openai.responses("gpt-5").doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      tools: [
+        { type: "function", name: "oracle", description: "d", inputSchema: provider as never },
+      ],
+    })
+  );
+  if (body !== NOTHING) return { returned: encode(body) };
+  return "threw" in sent ? sent : { threw: "the SDK sent no request" };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Schema histories: one generated object schema on one path, with its values.
+// ---------------------------------------------------------------------------------------------
+
+const PATHS = ["workflow", "mcp"] as const;
+type SchemaPath = (typeof PATHS)[number];
+interface SchemaHistory {
+  path: SchemaPath;
+  root: ObjectSpec;
+  seed: number;
+}
+interface SchemaPlan {
+  path: SchemaPath;
+  schema: JsonObject;
+  /** Values the schema accepts. */
+  values: Json[];
+  /** Each value lifted the way strict mode must send it. */
+  lifted: Json[];
+  /** Values the model may send: kept by the check when the provider schema accepts them. */
+  candidates: Json[];
+  /** Why the gate must report the schema (workflow), or undefined. */
+  report: string | undefined;
+}
+
+const schemaHistory: fc.Arbitrary<SchemaHistory> = fc.record({
+  path: fc.constantFrom(...PATHS),
+  root: objectArb,
+  seed: fc.nat(),
+});
+
+function resolveSchema(history: SchemaHistory): SchemaPlan {
+  const generated = objectSchemaOf(history.root);
+  // A workflow output schema is an object schema (agent_report's requireObjectSchema).
+  const schema: JsonObject =
+    history.path === "workflow" ? { ...generated, type: "object" } : generated;
+  const report = history.path === "workflow" ? gateReport(schema) : undefined;
+  const values = report === undefined ? valuesOf(schema, history.seed) : [];
+  const lifted = values.map((value) =>
+    history.path === "workflow"
+      ? liftWorkflow(schema, value)
+      : liftMcp(mcpDeclared(schema), value, true)
+  );
+  const candidates = report === undefined ? [...lifted, ...candidatesOf(schema, history.seed)] : [];
+  return { path: history.path, schema, values, lifted, candidates, report };
+}
+
+const PROTOTYPE_NAMES = new Set([
+  "constructor",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "__proto__",
+]);
+
+/** The states a schema history enters, read off the plan alone. */
+function schemaStates(plan: SchemaPlan): string[] {
+  const states = new Set<string>([`a ${plan.path} schema`]);
+  if (plan.report !== undefined) states.add("a schema the gate reports");
+  if (plan.values.some((value, index) => canonical(value) !== canonical(plan.lifted[index])))
+    states.add("a lifted value differs from its original");
+  for (const { schema, depth } of positions(plan.schema)) {
+    if (!isRecord(schema)) continue;
+    if (depth > 0 && isRecord(schema.properties) && branchesOf(schema).length > 0)
+      states.add("a composition beside properties below the root");
+    if (!isRecord(schema.properties)) continue;
+    const required = requiredNames(schema);
+    for (const [name, inner] of Object.entries(schema.properties)) {
+      if (required.has(name)) continue;
+      if (PROTOTYPE_NAMES.has(name)) states.add("an optional prototype-named property");
+      if (isRecord(inner) && inner.const !== undefined) states.add("an optional const");
+      if (acceptsNull(inner)) states.add("an optional property that admits null");
+      else states.add("an optional property that rejects null");
+    }
+  }
+  return [...states];
+}
+const SCHEMA_STATES = [
+  "a workflow schema",
+  "a mcp schema",
+  "a schema the gate reports",
+  "a lifted value differs from its original",
+  "a composition beside properties below the root",
+  "an optional prototype-named property",
+  "an optional const",
+  "an optional property that admits null",
+  "an optional property that rejects null",
+];
+const measuredBesides = (states: readonly string[]): string[] =>
+  SCHEMA_STATES.filter((state) => !states.includes(state));
+
+/** The observation at `checkpoint`. */
+function observed<T>(
+  observations: readonly { checkpoint: string; value: unknown }[],
+  checkpoint: string
+): T | undefined {
+  return observations.find((observation) => observation.checkpoint === checkpoint)?.value as
+    | T
+    | undefined;
+}
+
+/**
+ * The provider schema the driver recorded, once the gate verdict agrees with the model: a
+ * workflow schema the gate must report makes agent_report throw, and one it must accept builds.
+ */
+function providerOrVerdict(
+  plan: SchemaPlan,
+  observations: readonly { checkpoint: string; value: unknown }[]
+): { provider: Json } | { verdict: Verdict } | { skip: true } {
+  const outcome = observed<Outcome<string>>(observations, "provider schema");
+  if (outcome === undefined)
+    return {
+      verdict: violation("provider schema", "the driver recorded no provider schema", "no throw"),
+    };
+  if (plan.report !== undefined)
+    return "threw" in outcome
+      ? { skip: true }
+      : {
+          verdict: violation(
+            "provider schema",
+            `the gate accepted a schema it must report (${plan.report})`,
+            "reported"
+          ),
+        };
+  if ("threw" in outcome)
+    return {
+      verdict: violation(
+        "provider schema",
+        `building the tool threw ${outcome.threw}`,
+        plan.path === "workflow" && outcome.threw.includes("Invalid workflow agent output schema")
+          ? "reported"
+          : "no throw"
+      ),
+    };
+  return { provider: decode(outcome.returned) as Json };
+}
+
+async function driveProvider(
+  plan: SchemaPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<WorkflowTool | McpTool | undefined> {
+  const tool = plan.path === "workflow" ? await workflowTool(plan.schema) : mcpTool(plan.schema);
+  observe("provider schema", "threw" in tool ? tool : { returned: encode(tool.returned.provider) });
+  return "threw" in tool ? undefined : tool.returned;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Constructed shapes: each boundary the probes found, as an object spec the grammar can generate.
+// ---------------------------------------------------------------------------------------------
+
+const leaf = (name: string): Spec => ({ kind: "leaf", form: leafNamed(name) });
+const nullable = (form: NullableForm, base: Spec): Spec => ({
+  kind: "nullable",
+  form: nullableNamed(form),
+  base,
+});
+const guard = (form: Guard, leafName = "string"): Spec => ({
+  kind: "guard",
+  form: guardNamed(form),
+  leaf: leafNamed(leafName),
+});
+const optional = (name: (typeof NAMES)[number], schema: Spec): PropSpec => ({
+  name: nameNamed(name),
+  schema,
+  required: false,
+});
+const required = (name: (typeof NAMES)[number], schema: Spec): PropSpec => ({
+  name: nameNamed(name),
+  schema,
+  required: true,
+});
+const object = (
+  props: PropSpec[],
+  options: Partial<Omit<ObjectSpec, "kind" | "props">> = {}
+): ObjectSpec => ({
+  kind: "object",
+  props,
+  type: 0,
+  extra: 0,
+  allOf: false,
+  minProperties: false,
+  union: null,
+  ...options,
+});
+
+interface Shape {
+  name: string;
+  enters: string[];
+  root: ObjectSpec;
+}
+
+const SHAPES: readonly Shape[] = [
+  {
+    name: "nullable forms of an enum on optional properties",
+    enters: [
+      "an optional property that admits null",
+      "an optional property that rejects null",
+      "a lifted value differs from its original",
+    ],
+    root: object([
+      required("id", leaf("string")),
+      optional("a", nullable("type list", leaf("string enum"))),
+      optional("b", nullable("anyOf with a null branch", leaf("string enum"))),
+      optional("c", nullable("oneOf with a null branch", leaf("string enum"))),
+    ]),
+  },
+  {
+    name: "nullable forms that admit null in one keyword only",
+    enters: ["an optional property that rejects null"],
+    root: object([
+      optional("a", nullable("type list beside an enum without null", leaf("string enum"))),
+      optional("b", nullable("enum with null beside a type without null", leaf("string enum"))),
+      optional("c", nullable("anyOf null branch beside a type without null", leaf("string"))),
+      optional("kind", nullable("enum with null", leaf("string enum"))),
+    ]),
+  },
+  {
+    name: "an optional literal, consts and a false schema",
+    enters: ["an optional const", "an optional property that admits null"],
+    root: object([
+      optional("kind", leaf("optional literal")),
+      optional("a", leaf("const string")),
+      optional("b", leaf("const null")),
+      optional("c", leaf("false schema")),
+    ]),
+  },
+  {
+    name: "oneOf shapes that stripping or widening breaks",
+    enters: ["an optional property that admits null", "an optional property that rejects null"],
+    root: object([
+      optional("a", guard("oneOf with an any branch")),
+      optional("b", guard("oneOf with a not branch")),
+      optional("c", guard("oneOf of bounds that stripping empties")),
+      optional("id", leaf("any")),
+    ]),
+  },
+  {
+    name: "optional properties named after Object.prototype members",
+    enters: ["an optional prototype-named property"],
+    root: object([
+      optional("constructor", leaf("string")),
+      optional("toString", leaf("string")),
+      optional("valueOf", leaf("bounded number")),
+      optional("hasOwnProperty", leaf("boolean")),
+    ]),
+  },
+  {
+    name: "an optional __proto__ property",
+    enters: ["an optional prototype-named property"],
+    root: object([required("a", leaf("string")), optional("__proto__", leaf("string"))]),
+  },
+  {
+    name: "a free-form object branch beside properties below the root",
+    enters: ["a composition beside properties below the root"],
+    root: object([
+      required(
+        "a",
+        object([optional("b", leaf("string")), required("c", leaf("boolean"))], {
+          union: { keyword: 1, branches: [leaf("free-form object")] },
+        })
+      ),
+    ]),
+  },
+  {
+    name: "an anyOf branch that declares a property below the root",
+    enters: ["a composition beside properties below the root"],
+    root: object([
+      optional(
+        "a",
+        object([optional("b", leaf("string"))], {
+          union: { keyword: 0, branches: [object([optional("c", leaf("string"))])] },
+        })
+      ),
+    ]),
+  },
+  {
+    name: "free-form and nullable free-form objects",
+    enters: ["an optional property that admits null"],
+    root: object([
+      optional("a", leaf("nullable free-form object")),
+      optional("b", leaf("free-form object")),
+      optional("c", leaf("map of strings")),
+    ]),
+  },
+  {
+    name: "a root oneOf of required lists",
+    enters: [],
+    root: object([optional("a", leaf("string")), optional("b", leaf("string"))], {
+      union: { keyword: 1, branches: [leaf("requires a"), leaf("requires b")] },
+    }),
+  },
+  {
+    name: "true and false subschemas",
+    enters: ["an optional property that admits null"],
+    root: object([
+      optional("a", leaf("true schema")),
+      optional("b", leaf("false schema")),
+      required("c", { kind: "array", items: leaf("true schema"), bound: 0 }),
+    ]),
+  },
+  {
+    name: "propertyNames false and integer-typed",
+    enters: ["an optional property that rejects null"],
+    root: object([
+      optional("a", leaf("propertyNames false")),
+      optional("b", leaf("integer propertyNames")),
+      optional("c", leaf("propertyNames pattern")),
+    ]),
+  },
+  {
+    name: "OpenAI's supported string and number keywords",
+    enters: ["an optional property that rejects null"],
+    root: object([
+      optional("a", leaf("string with pattern")),
+      optional("b", leaf("string with format")),
+      optional("c", leaf("bounded number")),
+      optional("id", leaf("number under an exclusive bound")),
+    ]),
+  },
+  {
+    name: "OpenAI's supported integer and array keywords",
+    enters: ["an optional property that rejects null"],
+    root: object([
+      optional("a", leaf("positive integer")),
+      optional("b", leaf("even integer")),
+      optional("c", leaf("bounded string array")),
+      optional("id", leaf("string with minLength")),
+    ]),
+  },
+  {
+    name: "minProperties with only optional properties",
+    enters: ["an optional property that rejects null"],
+    root: object([optional("a", leaf("string")), optional("b", leaf("boolean"))], {
+      minProperties: true,
+    }),
+  },
+  {
+    name: "an allOf that declares a property",
+    enters: ["an optional property that rejects null"],
+    root: object(
+      [optional("a", leaf("string")), required("b", guard("allOf constraint", "string"))],
+      { allOf: true }
+    ),
+  },
+  {
+    name: "a nullable array of objects with optional properties",
+    enters: ["an optional property that admits null"],
+    root: object([
+      optional(
+        "a",
+        nullable("anyOf with a null branch", {
+          kind: "array",
+          items: object([optional("b", leaf("string")), required("c", leaf("string"))]),
+          bound: 0,
+        })
+      ),
+    ]),
+  },
+];
+
+/** The constructed histories of `shapes` on each of `paths`, entering the `states` they declare. */
+function constructedSchemas(
+  paths: readonly SchemaPath[],
+  states: readonly string[],
+  shapes: readonly Shape[] = SHAPES
+) {
+  return paths.flatMap((path) =>
+    shapes.map((shape) => ({
+      name: `${shape.name} (${path})`,
+      enters: [`a ${path} schema`, ...shape.enters.filter((state) => states.includes(state))],
+      build: (generated: SchemaHistory): SchemaHistory => ({
+        path,
+        root: shape.root,
+        seed: generated.seed,
+      }),
+    }))
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// "sound": every value the original accepts can be sent.
+// ---------------------------------------------------------------------------------------------
+
+const SOUND_STATES = [
+  "a workflow schema",
+  "a mcp schema",
+  "an optional property that admits null",
+  "an optional property that rejects null",
+  "an optional const",
+  "an optional prototype-named property",
+  "a composition beside properties below the root",
+];
+
+oracleProperty({
+  id: "json-schema-subset-sound",
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#makeNullable",
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema",
+  ],
+  law: {
+    statement:
+      "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
+    authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
+    limits:
+      "Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties (mcpClient.ts). No $ref or $defs on the MCP path.",
+  },
+  histories: {
+    arbitrary: schemaHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    states: SOUND_STATES,
+    measured: measuredBesides(SOUND_STATES),
+    constructed: constructedSchemas(PATHS, SOUND_STATES),
+  },
+  resolve: resolveSchema,
+  reached: (plan) => schemaStates(plan),
+  model: (plan) => plan.lifted,
+  driver: async (plan, observe) => {
+    await driveProvider(plan, observe);
+  },
+  check: (plan, observations, lifted) => {
+    const provider = providerOrVerdict(plan, observations);
+    if ("verdict" in provider) return provider.verdict;
+    if ("skip" in provider) return pass;
+    const index = lifted.findIndex((value) => !accepts(provider.provider, value));
+    return index === -1
+      ? pass
+      : violation(
+          "provider schema",
+          `the provider schema rejects ${canonical(lifted[index])}, the lift of ${canonical(plan.values[index])}`,
+          "sound",
+          { actual: provider.provider, expected: lifted[index] }
+        );
+  },
+  calibrations: [
+    {
+      name: "the provider schema is the original, so an omitted optional field cannot be null",
+      law: "sound",
+      history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "provider schema"
+            ? { ...observation, value: { returned: encode(plan.schema) } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "faithful": what the model may send reaches the tool as its lowering, the host judges that
+// lowering by the original, and only a degraded keyword lets a sendable value fail there.
+// ---------------------------------------------------------------------------------------------
+
+type Sent = { workflow: HostRecord } | { mcp: string };
+
+const FAITHFUL_STATES = [
+  "a workflow schema",
+  "a mcp schema",
+  "an optional property that admits null",
+  "an optional property that rejects null",
+  "an optional prototype-named property",
+];
+
+/** The first candidate whose host verdict, host value or received arguments break "faithful". */
+function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]): Verdict {
+  for (const [index, candidate] of plan.candidates.entries()) {
+    if (!accepts(provider, candidate)) continue;
+    const record = sent[index];
+    const shown = canonical(candidate);
+    if (record === undefined) return violation("sent", `the driver did not send ${shown}`, "faithful");
+    if ("mcp" in record) {
+      const lowered = lowerMcp(plan.schema, candidate);
+      if (record.mcp === NOTHING) return violation("sent", `the server received nothing for ${shown}`, "faithful");
+      const received = decode(record.mcp) as Json;
+      const differ = differs("sent", "faithful", received, lowered, `the server received ${canonical(received)} for ${shown}`);
+      if (differ !== undefined) return differ;
+      if (!accepts(degradeMcp(plan.schema), received))
+        return violation("sent", `the degraded server schema rejects ${canonical(received)}, sent as ${shown}`, "faithful");
+      continue;
+    }
+    const lowered = lowerWorkflow(plan.schema, candidate);
+    const owed = accepts(plan.schema, lowered);
+    if (record.workflow.accepted !== owed)
+      return violation(
+        "sent",
+        `the host ${record.workflow.accepted ? "accepted" : "rejected"} ${shown}, whose lowering ${canonical(lowered)} the schema ${owed ? "accepts" : "rejects"}`,
+        "faithful"
+      );
+    if (record.workflow.accepted) {
+      const value = decode(record.workflow.value) as Json;
+      const stored = record.workflow.stored === NOTHING ? NOTHING : (decode(record.workflow.stored) as Json);
+      const differ =
+        differs("sent", "faithful", value, lowered, `the host returned ${canonical(value)} for ${shown}`) ??
+        differs("sent", "faithful", stored, lowered, `agent_report stored ${canonical(stored)} for ${shown}`);
+      if (differ !== undefined) return differ;
+    }
+    if (!accepts(degradeWorkflow(plan.schema), lowered))
+      return violation(
+        "sent",
+        `the provider schema accepts ${shown}, whose lowering ${canonical(lowered)} even the degraded schema rejects`,
+        "faithful"
+      );
+  }
+  return pass;
+}
+
+oracleProperty({
+  id: "json-schema-subset-faithful",
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
+    "src/common/utils/tools/workflowReportPayload.ts#normalizeWorkflowAgentReportPayloadForHostSchema",
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset",
+    "src/node/services/mcpServerManager.ts#sanitizeMCPToolArgs",
+    "src/node/services/mcpServerManager.ts#rawInputSchema",
+  ],
+  law: {
+    statement:
+      "For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without \"\" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).",
+    authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
+    limits:
+      "format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity; the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere.",
+  },
+  histories: {
+    arbitrary: schemaHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    states: FAITHFUL_STATES,
+    measured: measuredBesides(FAITHFUL_STATES),
+    constructed: constructedSchemas(PATHS, FAITHFUL_STATES),
+  },
+  resolve: resolveSchema,
+  reached: (plan) => schemaStates(plan),
+  model: (plan) => plan.candidates,
+  driver: async (plan, observe) => {
+    const tool = await driveProvider(plan, observe);
+    if (tool === undefined) return;
+    const sent: Sent[] = [];
+    for (const candidate of plan.candidates)
+      sent.push("host" in tool ? { workflow: await tool.host(candidate) } : { mcp: await tool.send(candidate) });
+    observe("sent", sent);
+  },
+  check: (plan, observations) => {
+    const provider = providerOrVerdict(plan, observations);
+    if ("verdict" in provider) return provider.verdict;
+    if ("skip" in provider) return pass;
+    return faithfulBreak(plan, provider.provider, observed<Sent[]>(observations, "sent") ?? []);
+  },
+  calibrations: [
+    {
+      name: "the host keeps the null of an optional enum field that the original rejects",
+      law: "faithful",
+      history: { constructed: "nullable forms that admit null in one keyword only (workflow)" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "sent"
+            ? { ...observation, value: (observation.value as Sent[]).map((): Sent => ({ workflow: { accepted: false } })) }
+            : observation
+        ),
+    },
+    {
+      name: "the MCP strip passes the null of an optional string on",
+      law: "faithful",
+      history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "sent"
+            ? { ...observation, value: plan.candidates.map((candidate): Sent => ({ mcp: encode(candidate) })) }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "round trip": the host gives back what was meant.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A value the workflow schema accepts, as the host owes it back after the model sent its lift:
+ * undeclared keys of strict objects gone, every declared value kept, and an omitted optional
+ * property whose schema accepts null present as null (an explicit null and an omission look the
+ * same in strict mode, and the null is kept wherever the original accepts it).
+ */
+function roundTrip(schema: Json, value: Json): Json {
+  if (!isRecord(schema)) return value;
+  const object = isRecord(value) ? workflowObject(schema) : undefined;
+  if (object !== undefined && isRecord(value))
+    return objectOf(
+      Array.from(object.properties).flatMap(([name, propSchema]): [string, Json][] =>
+        hasOwn(value, name)
+          ? [[name, roundTrip(propSchema, value[name])]]
+          : !object.required.has(name) && acceptsNull(propSchema)
+            ? [[name, null]]
+            : []
+      )
+    );
+  if (Array.isArray(value) && schema.items !== undefined) return mapItems(schema.items, value, roundTrip);
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch === undefined ? value : roundTrip(branch, value);
+}
+
+const workflowHistory: fc.Arbitrary<SchemaHistory> = fc.record({
+  path: fc.constant("workflow" as const),
+  root: objectArb,
+  seed: fc.nat(),
+});
+const ROUND_TRIP_STATES = [
+  "a workflow schema",
+  "a lifted value differs from its original",
+  "an optional property that admits null",
+  "an optional prototype-named property",
+];
+
+oracleProperty({
+  id: "json-schema-subset-round-trip",
+  owns: [
+    "src/common/utils/tools/workflowReportPayload.ts#normalizeWorkflowAgentReportPayloadForHostSchema",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI",
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset",
+  ],
+  law: {
+    statement:
+      "For every workflow output schema S the gate accepts and every value v that S accepts, the host accepts lift(v) and returns v: undeclared keys dropped, every declared value kept, and an explicit null kept where S accepts it.",
+    authority: `${HOST_NULL} agent_report.test.ts (strict-provider nulls for optional fields, nullable branch values kept). ${DECISIONS}`,
+    limits:
+      "A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null.",
+  },
+  histories: {
+    arbitrary: workflowHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    states: ROUND_TRIP_STATES,
+    measured: measuredBesides(ROUND_TRIP_STATES),
+    constructed: constructedSchemas(["workflow"], ROUND_TRIP_STATES).filter(
+      (history) => history.enters.length > 1
+    ),
+  },
+  resolve: resolveSchema,
+  reached: (plan) => schemaStates(plan),
+  model: (plan) =>
+    plan.values.map((value, index) => [
+      canonical(roundTrip(plan.schema, value)),
+      canonical(lowerWorkflow(plan.schema, plan.lifted[index])),
+    ]),
+  driver: async (plan, observe) => {
+    const tool = await driveProvider(plan, observe);
+    if (tool === undefined || !("host" in tool)) return;
+    const sent: HostRecord[] = [];
+    for (const value of plan.lifted) sent.push(await tool.host(value));
+    observe("returned", sent);
+  },
+  check: (plan, observations, owed) => {
+    const provider = providerOrVerdict(plan, observations);
+    if ("verdict" in provider) return provider.verdict;
+    if ("skip" in provider) return pass;
+    const sent = observed<HostRecord[]>(observations, "returned") ?? [];
+    for (const [index, allowed] of owed.entries()) {
+      const record = sent[index];
+      const shown = canonical(plan.lifted[index]);
+      if (record === undefined || !record.accepted)
+        return violation("returned", `the host rejected ${shown}, the lift of ${canonical(plan.values[index])}`, "round trip");
+      for (const [what, text] of [
+        ["returned", record.value],
+        ["stored", record.stored],
+      ] as const) {
+        const got = text === NOTHING ? NOTHING : canonical(decode(text));
+        if (!allowed.includes(got))
+          return violation("returned", `the host ${what} ${got} for ${shown}`, "round trip", {
+            actual: got,
+            expected: allowed[0],
+          });
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "an absent constructor field comes back as Object's constructor",
+      law: "round trip",
+      history: { constructed: "optional properties named after Object.prototype members (workflow)" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "returned"
+            ? {
+                ...observation,
+                value: (observation.value as HostRecord[]).map((record): HostRecord =>
+                  record.accepted
+                    ? { accepted: true, value: encode({ ...(decode(record.value) as JsonObject), constructor: "[function Object]" }), stored: record.stored }
+                    : record
+                ),
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "strict shape": the workflow provider schema follows OpenAI's documented strict rules.
+// ---------------------------------------------------------------------------------------------
+
+const STRICT_STATES = ["a workflow schema", "a composition beside properties below the root"];
+
+oracleProperty({
+  id: "json-schema-subset-strict-shape",
+  owns: ["src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI"],
+  law: {
+    statement:
+      'For every workflow output schema S the gate accepts, every object in the provider schema P (type "object", a type list holding "object", or a properties map) has additionalProperties: false and requires exactly its property names; P holds no allOf, not, if, then, else, dependentRequired, dependentSchemas or oneOf; P\'s root is an object without anyOf; and every keyword on OpenAI\'s supported list that S puts on a property survives into P.',
+    authority: `${OPENAI_STRICT} schemaSanitizer.ts sanitizeWorkflowAgentReportSchemaForOpenAI: "keeps supported constraints (pattern, numeric bounds, array bounds, enum, anyOf) but removes unsupported composition/annotation keys and makes object schemas strict". ${DECISIONS}`,
+    limits:
+      "The workflow path only: the MCP path sends strict omitted and relies on OpenAI's own normalization. The size limits are the gate's (\"reported\").",
+  },
+  histories: {
+    arbitrary: workflowHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    states: STRICT_STATES,
+    measured: measuredBesides(STRICT_STATES),
+    constructed: constructedSchemas(["workflow"], STRICT_STATES),
+  },
+  resolve: resolveSchema,
+  reached: (plan) => schemaStates(plan),
+  model: () => undefined,
+  driver: async (plan, observe) => {
+    await driveProvider(plan, observe);
+  },
+  check: (plan, observations) => {
+    const provider = providerOrVerdict(plan, observations);
+    if ("verdict" in provider) return provider.verdict;
+    if ("skip" in provider) return pass;
+    const broken = strictShapeBreak(provider.provider, plan.schema);
+    return broken === undefined ? pass : violation("provider schema", broken, "strict shape");
+  },
+  calibrations: [
+    {
+      name: "a nested object keeps additionalProperties open",
+      law: "strict shape",
+      history: { constructed: "a nullable array of objects with optional properties (workflow)" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "provider schema" && "returned" in (observation.value as Outcome<string>)
+            ? {
+                ...observation,
+                value: {
+                  returned: (observation.value as { returned: string }).returned.replaceAll(
+                    '"additionalProperties":false',
+                    '"additionalProperties":true'
+                  ),
+                },
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "reported": the gate's verdict for any JSON value given as a workflow output schema.
+// ---------------------------------------------------------------------------------------------
+
+const GATE_FEATURES = [
+  "none",
+  "$ref keyword",
+  "$ref under not",
+  "$ref as a property name",
+  "$ref in enum data",
+  "$ref in const data",
+  "$ref in default data",
+  "$ref in examples data",
+  "$ref inside an unknown keyword",
+  "draft-07 $schema",
+  "draft-07 $schema without #",
+  "2019-09 $schema",
+  "2020-12 $schema",
+  "draft-04 $schema",
+  "garbage $schema",
+  "root anyOf",
+  "root oneOf",
+  "dependentRequired",
+  "dependentSchemas",
+  "unevaluatedProperties",
+  "prefixItems",
+  "a 2019 keyword as a property name",
+  "a shared $id",
+  "10 nesting levels",
+  "11 nesting levels",
+  "31 nesting levels",
+  "32 nesting levels",
+  "64 subschemas deep",
+  "65 subschemas deep",
+  "5,000 properties",
+  "5,001 properties",
+  "1,000 enum values",
+  "1,001 enum values",
+  "a root type list",
+  "an untyped root",
+  "a JSON value",
+] as const;
+type GateFeature = (typeof GATE_FEATURES)[number];
+const featureNamed = (name: GateFeature): number => GATE_FEATURES.indexOf(name);
+
+interface GateInput {
+  root: ObjectSpec;
+  feature: number;
+  value: Json;
+}
+interface GateHistory {
+  inputs: GateInput[];
+}
+
+/** Objects nested `levels` deep through `properties`, the root included. */
+function nestedObjects(levels: number): JsonObject {
+  let schema: JsonObject = { type: "object", properties: { leaf: { type: "string" } } };
+  for (let level = 1; level < levels; level++) schema = { type: "object", properties: { next: schema } };
+  return schema;
+}
+/** A root whose deepest subschema is `depth` steps down a chain of `items`. */
+function deepItems(depth: number): JsonObject {
+  let schema: Json = { type: "string" };
+  for (let step = 1; step < depth; step++) schema = { type: "array", items: schema };
+  return { type: "object", properties: { chain: schema } };
+}
+
+const SCHEMA_URIS: Partial<Record<GateFeature, string>> = {
+  "draft-07 $schema": "http://json-schema.org/draft-07/schema#",
+  "draft-07 $schema without #": "http://json-schema.org/draft-07/schema",
+  "2019-09 $schema": "https://json-schema.org/draft/2019-09/schema",
+  "2020-12 $schema": "https://json-schema.org/draft/2020-12/schema",
+  "draft-04 $schema": "http://json-schema.org/draft-04/schema#",
+  "garbage $schema": "not a schema",
+};
+
+function gateSchemaOf(input: GateInput): Json {
+  const feature = GATE_FEATURES[input.feature];
+  const base: JsonObject = { ...objectSchemaOf(input.root), type: "object" };
+  const withProperty = (name: string, schema: Json): JsonObject => ({
+    ...base,
+    properties: { ...(isRecord(base.properties) ? base.properties : {}), [name]: schema },
+  });
+  const uri = SCHEMA_URIS[feature];
+  if (uri !== undefined) return { $schema: uri, ...base };
+  switch (feature) {
+    case "none":
+      return base;
+    case "$ref keyword":
+      return { ...withProperty("r", { $ref: "#/definitions/x" }), definitions: { x: { type: "string" } } };
+    case "$ref under not":
+      return withProperty("r", { not: { $ref: "#" } });
+    case "$ref as a property name":
+      return withProperty("$ref", { type: "string" });
+    case "$ref in enum data":
+      return withProperty("r", { enum: [{ $ref: "x" }, "a"] });
+    case "$ref in const data":
+      return withProperty("r", { const: { $ref: "x" } });
+    case "$ref in default data":
+      return withProperty("r", { type: "object", default: { $ref: "x" } });
+    case "$ref in examples data":
+      return withProperty("r", { type: "string", examples: [{ $ref: "x" }] });
+    case "$ref inside an unknown keyword":
+      return withProperty("r", { type: "string", "x-meta": { $ref: "x" } });
+    case "root anyOf":
+      return { ...base, anyOf: [{ type: "object" }] };
+    case "root oneOf":
+      return { ...base, oneOf: [{ required: [] }] };
+    case "dependentRequired":
+      return { ...base, dependentRequired: { a: ["b"] } };
+    case "dependentSchemas":
+      return withProperty("r", { type: "object", dependentSchemas: { a: { required: ["b"] } } });
+    case "unevaluatedProperties":
+      return { ...base, unevaluatedProperties: false };
+    case "prefixItems":
+      return withProperty("r", { type: "array", prefixItems: [{ type: "string" }] });
+    case "a 2019 keyword as a property name":
+      return withProperty("dependentRequired", { type: "string" });
+    case "a shared $id":
+      return { $id: "result", ...base };
+    case "10 nesting levels":
+      return nestedObjects(10);
+    case "11 nesting levels":
+      return nestedObjects(11);
+    case "31 nesting levels":
+      return nestedObjects(31);
+    case "32 nesting levels":
+      return nestedObjects(32);
+    case "64 subschemas deep":
+      return deepItems(64);
+    case "65 subschemas deep":
+      return deepItems(65);
+    case "5,000 properties":
+    case "5,001 properties": {
+      const count = feature === "5,000 properties" ? 5000 : 5001;
+      return { type: "object", properties: objectOf(Array.from({ length: count }, (_, i) => [`p${i}`, { type: "string" }])) };
+    }
+    case "1,000 enum values":
+    case "1,001 enum values": {
+      const count = feature === "1,000 enum values" ? 1000 : 1001;
+      return { type: "object", properties: { e: { enum: Array.from({ length: count }, (_, i) => i) } } };
+    }
+    case "a root type list":
+      return { ...base, type: ["object", "null"] };
+    case "an untyped root":
+      return objectOf(Object.entries(base).filter(([key]) => key !== "type"));
+    case "a JSON value":
+      return input.value;
+  }
+  throw new Error(`unreachable gate feature ${feature}`);
+}
+
+const gateInput: fc.Arbitrary<GateInput> = fc.record({
+  root: objectArb,
+  // Most draws keep the generated schema as it is, so the meta-schema and compile paths run too.
+  feature: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(featureNamed("none")) },
+    { weight: 2, arbitrary: fc.nat({ max: GATE_FEATURES.length - 1 }) }
+  ),
+  value: fc.jsonValue({ maxDepth: 3 }) as fc.Arbitrary<Json>,
+});
+const gateHistory: fc.Arbitrary<GateHistory> = fc.record({
+  inputs: fc.array(gateInput, { minLength: 1, maxLength: 3 }),
+});
+
+const GATE_STATES = [
+  "a schema the gate accepts",
+  "a schema the gate reports",
+  "a $schema other than draft-07",
+  "$ref in data or a property name",
+  "two schemas share an $id",
+  "a size limit",
+];
+function gateStates(plan: GateHistory): string[] {
+  const states = new Set<string>();
+  const features = plan.inputs.map((input) => GATE_FEATURES[input.feature]);
+  for (const input of plan.inputs)
+    states.add(gateReport(gateSchemaOf(input)) === undefined ? "a schema the gate accepts" : "a schema the gate reports");
+  if (features.some((feature) => feature.endsWith("$schema") && !feature.startsWith("draft-07")))
+    states.add("a $schema other than draft-07");
+  if (features.some((feature) => feature.startsWith("$ref") && feature !== "$ref keyword" && feature !== "$ref under not"))
+    states.add("$ref in data or a property name");
+  if (features.filter((feature) => feature === "a shared $id").length > 1) states.add("two schemas share an $id");
+  if (features.some((feature) => /properties|enum values|nesting levels|subschemas deep/u.test(feature)))
+    states.add("a size limit");
+  return [...states];
+}
+
+/** The plain object schema a constructed gate history puts its feature on. */
+const GATE_ROOT = object([optional("a", leaf("string"))]);
+const gateConstructed = [
+  ...GATE_FEATURES.filter((feature) => feature !== "none" && feature !== "a JSON value").map((feature) => ({
+    name: `the gate on ${feature}`,
+    enters: gateStates({ inputs: [{ root: GATE_ROOT, feature: featureNamed(feature), value: null }] }),
+    build: (): GateHistory => ({ inputs: [{ root: GATE_ROOT, feature: featureNamed(feature), value: null }] }),
+  })),
+  {
+    name: "two different schemas that share an $id",
+    enters: ["two schemas share an $id", "a schema the gate accepts"],
+    build: (): GateHistory => ({
+      inputs: [
+        { root: object([optional("a", leaf("string"))]), feature: featureNamed("a shared $id"), value: null },
+        { root: object([optional("b", leaf("boolean"))]), feature: featureNamed("a shared $id"), value: null },
+      ],
+    }),
+  },
+  ...[true, false, null, [], 0, "object"].map((value) => ({
+    name: `the gate on the JSON value ${JSON.stringify(value)}`,
+    enters: ["a schema the gate reports"],
+    build: (): GateHistory => ({ inputs: [{ root: GATE_ROOT, feature: featureNamed("a JSON value"), value }] }),
+  })),
+];
+
+type GateCall = { success: boolean } | { threw: string };
+
+oracleProperty({
+  id: "json-schema-subset-reported",
+  owns: ["src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema"],
+  law: {
+    statement:
+      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
+    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS}`,
+    limits:
+      "Nesting counts properties maps on a path, the root's own included. Enum values count every enum array in a schema position. $schema is read at the root only.",
+  },
+  histories: {
+    arbitrary: gateHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    bases: 2,
+    states: GATE_STATES,
+    constructed: gateConstructed,
+  },
+  reached: (plan) => gateStates(plan),
+  model: (plan) => plan.inputs.map((input) => gateReport(gateSchemaOf(input)) ?? null),
+  driver: (plan, observe) => {
+    const schemas = plan.inputs.map(gateSchemaOf);
+    const call = (schema: Json): GateCall => {
+      const result = attempt(() => validateJsonSchemaSubsetSchema(copy(schema), { requireObjectSchema: true }));
+      return "threw" in result ? result : { success: result.returned.success };
+    };
+    // Every schema once, then every schema again: a verdict may not depend on an earlier call.
+    observe("verdicts", [...schemas.map(call), ...schemas.map(call)]);
+  },
+  check: (plan, observations, reports) => {
+    const calls = observed<GateCall[]>(observations, "verdicts") ?? [];
+    for (const [index, call] of calls.entries()) {
+      const report = reports[index % reports.length];
+      const round = index < reports.length ? "first" : "second";
+      const feature = GATE_FEATURES[plan.inputs[index % reports.length].feature];
+      if ("threw" in call)
+        return violation("verdicts", `the gate threw ${call.threw} on the ${round} call (${feature})`, "reported");
+      if (call.success !== (report === null))
+        return violation(
+          "verdicts",
+          `the gate ${call.success ? "accepted" : "rejected"} a schema (${feature}) on the ${round} call; it must ${report === null ? "accept it" : `report it: ${report}`}`,
+          "reported"
+        );
+    }
+    return calls.length === reports.length * 2 ? pass : violation("verdicts", "the driver recorded too few calls", "reported");
+  },
+  calibrations: [
+    {
+      name: "the gate throws on a 2020-12 $schema",
+      law: "reported",
+      history: { constructed: "the gate on 2020-12 $schema" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: (observation.value as GateCall[]).map((): GateCall => ({ threw: 'Error: no schema with key or ref' })),
+        })),
+    },
+    {
+      name: "the second schema with a reused $id is rejected once",
+      law: "reported",
+      history: { constructed: "two different schemas that share an $id" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: (observation.value as GateCall[]).map((call, index): GateCall => (index === 1 ? { success: false } : call)),
+        })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "idempotent": a sanitizer normalizes, so a second pass changes nothing, and every entry point
+// gives the same provider schema.
+// ---------------------------------------------------------------------------------------------
+
+const IDEMPOTENT_STATES = ["a workflow schema", "a mcp schema", "an optional property that admits null"];
+
+oracleProperty({
+  id: "json-schema-subset-idempotent",
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeJsonSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeToolSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
+  ],
+  law: {
+    statement:
+      "For every schema S and both sanitizers, sanitizing the provider schema P again returns P, and two sanitizations of S are equal, through every entry point (sanitizeJsonSchemaForOpenAI, sanitizeToolSchemaForOpenAI on an inputSchema or a parameters tool, sanitizeMCPToolsForOpenAI once or twice).",
+    authority:
+      "The law for a normalizer: it is idempotent and deterministic. schemaSanitizer.ts sanitizeToolSchemaForOpenAI: MCP tools carry the schema in inputSchema, regular tools in parameters.",
+    limits: "Equality is JSON equality: key order does not count.",
+  },
+  histories: {
+    arbitrary: schemaHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    states: IDEMPOTENT_STATES,
+    measured: measuredBesides(IDEMPOTENT_STATES),
+    constructed: constructedSchemas(PATHS, IDEMPOTENT_STATES, SHAPES.slice(0, 4)),
+  },
+  resolve: resolveSchema,
+  reached: (plan) => schemaStates(plan),
+  model: () => undefined,
+  driver: (plan, observe) => {
+    if (plan.path === "workflow") {
+      const once = sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema));
+      observe("sanitized", {
+        once: encode(once),
+        again: encode(sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema))),
+        twice: encode(sanitizeWorkflowAgentReportSchemaForOpenAI(once)),
+      });
+      return;
+    }
+    const declared = mcpDeclared(plan.schema);
+    const once = sanitizeJsonSchemaForOpenAI(copy(declared));
+    const tool = dynamicTool({ description: "oracle", inputSchema: jsonSchema(copy(declared) as never), execute: () => Promise.resolve(null) });
+    const first = sanitizeMCPToolsForOpenAI({ oracle: tool as Tool }).oracle;
+    const second = sanitizeMCPToolsForOpenAI({ oracle: first }).oracle;
+    const legacy = sanitizeMCPToolsForOpenAI({ oracle: { parameters: copy(declared) } as unknown as Tool }).oracle;
+    observe("sanitized", {
+      once: encode(once),
+      again: encode(sanitizeJsonSchemaForOpenAI(copy(declared))),
+      twice: encode(sanitizeJsonSchemaForOpenAI(once)),
+      tool: encode((first.inputSchema as { jsonSchema: unknown }).jsonSchema),
+      "tool twice": encode((second.inputSchema as { jsonSchema: unknown }).jsonSchema),
+      parameters: encode((legacy as unknown as { parameters: unknown }).parameters),
+    });
+  },
+  check: (_plan, observations) => {
+    const sanitized = observed<Record<string, string>>(observations, "sanitized");
+    if (sanitized === undefined) return violation("sanitized", "the driver recorded nothing", "idempotent");
+    const once = decode(sanitized.once);
+    for (const [entry, text] of Object.entries(sanitized)) {
+      const differ = differs("sanitized", "idempotent", decode(text), once, `the ${entry} sanitization differs from the first`);
+      if (differ !== undefined) return differ;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a repeat run appends a second null branch",
+      law: "idempotent",
+      history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const sanitized = observation.value as Record<string, string>;
+          return { ...observation, value: { ...sanitized, twice: sanitized.twice.replace('"null"', '"null","null"') } };
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "no throw": the sanitizers and the normalizer return on any JSON value, and the installed
+// OpenAI SDK builds a request from every MCP provider schema.
+// ---------------------------------------------------------------------------------------------
+
+const SIZES = ["as drawn", "3,000 levels deep", "20,000 properties"] as const;
+interface ThrowHistory {
+  /** 0: an arbitrary JSON value as the schema, 1: a generated object schema. */
+  kind: number;
+  value: Json;
+  root: ObjectSpec;
+  size: number;
+  seed: number;
+}
+interface ThrowPlan {
+  size: (typeof SIZES)[number];
+  schema: Json;
+  mcp: JsonObject;
+  values: Json[];
+}
+
+function sizedSchema(size: (typeof SIZES)[number], schema: Json): Json {
+  if (size === "3,000 levels deep") {
+    let deep: JsonObject = { type: "object", properties: { leaf: { type: "string" } } };
+    for (let level = 1; level < 3000; level++) deep = { type: "object", properties: { next: deep } };
+    return deep;
+  }
+  if (size === "20,000 properties")
+    return { type: "object", properties: objectOf(Array.from({ length: 20000 }, (_, i) => [`p${i}`, { type: "string" }])) };
+  return schema;
+}
+
+const throwHistory: fc.Arbitrary<ThrowHistory> = fc.record({
+  kind: fc.nat({ max: 1 }),
+  value: fc.jsonValue({ maxDepth: 3 }) as fc.Arbitrary<Json>,
+  root: objectArb,
+  // Huge schemas are rare in random draws: each one costs a second of sanitizing.
+  size: fc.oneof({ weight: 30, arbitrary: fc.constant(0) }, { weight: 1, arbitrary: fc.nat({ max: SIZES.length - 1 }) }),
+  seed: fc.nat(),
+});
+const THROW_STATES = ["a JSON value as the schema", "an object schema", "a huge schema", "a propertyNames the SDK refuses"];
+
+oracleProperty({
+  id: "json-schema-subset-no-throw",
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeJsonSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
+    "src/common/utils/tools/workflowReportPayload.ts#normalizeWorkflowAgentReportPayloadForHostSchema",
+  ],
+  law: {
+    statement:
+      "For every JSON value used as a schema, sanitizeWorkflowAgentReportSchemaForOpenAI, sanitizeJsonSchemaForOpenAI and normalizeWorkflowAgentReportPayloadForHostSchema return. For every MCP server schema, the installed @ai-sdk/openai builds a Responses request from the provider schema without an UnsupportedFunctionalityError.",
+    authority:
+      "AGENTS.md: invalid persisted state is \"never allowed to brick a workspace\". The SDK rule is observed in installed code: node_modules/@ai-sdk/openai/dist/index.js normalizeOpenAIJsonSchema throws on a boolean or non-string propertyNames. " +
+      DECISIONS,
+    limits: "Cyclic and non-JSON values are outside the domain: schemas arrive as JSON.",
+  },
+  histories: {
+    arbitrary: throwHistory,
+    runs: 40,
+    fixedSeeds: [1],
+    bases: 2,
+    states: THROW_STATES,
+    constructed: [
+      ...[true, false, null, [], "object", 3].map((value) => ({
+        name: `the JSON value ${JSON.stringify(value)} as a schema`,
+        enters: ["a JSON value as the schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({ ...generated, kind: 0, value }),
+      })),
+      ...[1, 2].map((size) => ({
+        name: `a schema ${SIZES[size]}`,
+        enters: ["a huge schema", "an object schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({ ...generated, size }),
+      })),
+      {
+        name: "propertyNames the SDK refuses on an MCP schema",
+        enters: ["a propertyNames the SDK refuses", "an object schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({
+          ...generated,
+          kind: 1,
+          root: SHAPES.find((shape) => shape.name === "propertyNames false and integer-typed")?.root ?? generated.root,
+        }),
+      },
+    ],
+  },
+  resolve: (history): ThrowPlan => {
+    const mcp = objectSchemaOf(history.root);
+    const schema = sizedSchema(SIZES[history.size], history.kind === 0 ? history.value : mcp);
+    return {
+      size: SIZES[history.size],
+      schema,
+      mcp,
+      values: [null, {}, [], history.value, ...candidatesOf(schema, history.seed).slice(0, 3)],
+    };
+  },
+  reached: (plan) => [
+    isRecord(plan.schema) && plan.schema.type === "object" ? "an object schema" : "a JSON value as the schema",
+    ...(plan.size === "as drawn" ? [] : ["a huge schema"]),
+    ...([...positions(plan.mcp)].some(({ schema }) => isRecord(schema) && (schema.propertyNames === false || (isRecord(schema.propertyNames) && schema.propertyNames.type === "integer")))
+      ? ["a propertyNames the SDK refuses"]
+      : []),
+  ],
+  model: () => undefined,
+  driver: async (plan, observe) => {
+    const outcome = <T>(result: Outcome<T>): Outcome<null> => ("threw" in result ? result : { returned: null });
+    observe("workflow sanitizer", outcome(attempt(() => sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema)))));
+    observe("MCP sanitizer", outcome(attempt(() => sanitizeJsonSchemaForOpenAI(copy(plan.schema)))));
+    observe(
+      "normalizer",
+      plan.values.map((value) => outcome(attempt(() => normalizeWorkflowAgentReportPayloadForHostSchema(copy(plan.schema), copy(value)))))
+    );
+    const tool = mcpTool(plan.mcp);
+    observe("OpenAI request", "threw" in tool ? tool : outcome(await openAIRequest(tool.returned.provider)));
+  },
+  check: (_plan, observations) => {
+    for (const { checkpoint, value } of observations)
+      for (const result of Array.isArray(value) ? (value as Outcome<null>[]) : [value as Outcome<null>])
+        if ("threw" in result) return violation(checkpoint, `${checkpoint} threw ${result.threw}`, "no throw");
+    return observations.length === 4 ? pass : violation("OpenAI request", "the driver recorded too few calls", "no throw");
+  },
+  calibrations: [
+    {
+      name: "the provider schema keeps propertyNames: false",
+      law: "no throw",
+      history: { constructed: "propertyNames the SDK refuses on an MCP schema" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "OpenAI request"
+            ? { ...observation, value: { threw: "AI_UnsupportedFunctionalityError: 'JSON Schema propertyNames that does not use a string schema' functionality not supported." } }
+            : observation
+        ),
+    },
+  ],
+});
