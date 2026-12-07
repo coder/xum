@@ -483,6 +483,28 @@ describe("RemoteRuntime.normalizePath", () => {
   });
 });
 
+describe("RemoteRuntime file operations on a relative path", () => {
+  it.skipIf(noShellTransport)(
+    "name a file in the base folder, as path.resolve reads the path",
+    async () => {
+      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "remote-relative-")));
+      try {
+        await fs.mkdir(path.join(root, "src"));
+        await fs.writeFile(path.join(root, "src", "x.txt"), "x");
+        const runtime = new RootShellRemoteRuntime(root);
+        const stats = await Promise.all(
+          ["src/x.txt", "src/x.txt/", "zz/../src/x.txt"].map((relative) => runtime.stat(relative))
+        );
+        expect(stats.map((stat) => ({ size: stat.size, isDirectory: stat.isDirectory }))).toEqual(
+          Array(3).fill({ size: 1, isDirectory: false })
+        );
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
 describe("RemoteRuntime.writeFile when the write fails", () => {
   // Longer than a name may be (255 bytes on Linux).
   const tooLong = "n".repeat(300);

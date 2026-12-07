@@ -443,12 +443,12 @@ export abstract class RemoteRuntime implements Runtime {
     if (path.posix.isAbsolute(filePath)) {
       return path.posix.normalize(filePath);
     }
-    // A relative path names a file in the base folder, normalized as the other arms are.
+    // A relative path names a file in the base folder.
     const basePath = await this.resolveWithAbort(
       this.resolvePathOnce(this.getBasePath()),
       abortSignal
     );
-    return path.posix.normalize(`${basePath}/${filePath}`);
+    return path.posix.resolve(path.posix.join(basePath, filePath));
   }
 
   /**
