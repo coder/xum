@@ -54,6 +54,9 @@ struct ChatView: View {
     @State private var confirmingClear: String?
     /// The slash pick that set the composer text: its menu stays closed until the text changes.
     @State private var pickedSlash: String?
+    /// The composer text right after an inline `$skill` pick: its menu stays closed until the text changes.
+    @State private var pickedInline: String?
+    @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
     @State private var composerFocus = 0
@@ -819,14 +822,25 @@ struct ChatView: View {
                     .id(question.toolCallId)
                 }
                 let slash = pickedSlash == store.draft.text ? [] : SlashCommands.suggestions(store.draft.text, skills: store.skills, plugins: store.pluginCommands)
+                let text = store.draft.text
+                let inlineToken = slash.isEmpty && pickedInline != text ? cursorOffset(in: text).flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
+                let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
                 if !slash.isEmpty {
                     SlashMenu(suggestions: slash) { s in
                         pickedSlash = s.replacement
                         store.draft.setText(s.replacement)
                     }
+                } else if let inlineToken, !inlineRows.isEmpty {
+                    SlashMenu(suggestions: inlineRows) { s in
+                        let picked = InlineSkills.apply(s, token: inlineToken, to: text)
+                        pickedInline = picked.text
+                        store.draft.setText(picked.text)
+                        composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                    }
                 }
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
+                    selection: $composerSelection,
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
@@ -1007,6 +1021,15 @@ struct ChatView: View {
         }
     }
 
+    /// Where the caret sits in `text`, in Characters: the end before the field reports one, nil
+    /// while a range is selected.
+    private func cursorOffset(in text: String) -> Int? {
+        guard let indices = composerSelection?.indices else { return text.count }
+        guard case .selection(let range) = indices, range.isEmpty else { return nil }
+        let caret = min(range.lowerBound, text.endIndex)
+        return text.distance(from: text.startIndex, to: caret)
+    }
+
     /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
     /// a message (the draft takes it out of the composer and puts it back if it was not sent).
     /// The draft takes the text as typed and trims what it sends, as the web composer does: a
@@ -1024,10 +1047,16 @@ struct ChatView: View {
         store.deferredSend = nil
         revisingPlan = false
         let options = sendOptions
+        // Read from the text as typed, so `/skill … $other` names both and the slash ref wins.
+        let inline = InlineSkills.refs(in: text, skills: store.skills)
+        let inlineMetadata = InlineSkills.metadata(nil, adding: inline)
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
             markPickSent()
-            Task { try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions) }
+            Task {
+                try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking,
+                                      dispatch: dispatch, selection: selectionOptions)
+            }
         case .clear(let soft)?:
             if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
                 store.report("This command cannot include staged files. Remove them or send a normal message.")
@@ -1039,10 +1068,11 @@ struct ChatView: View {
         case .compact(let maxTokens, let model, let continueMessage)?:
             Task {
                 await store.compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage, typed: typed,
-                                    attachments: attachments, options: options, dispatch: dispatch)
+                                    attachments: attachments, options: options, dispatch: dispatch, skillRefs: inline)
             }
         case .skill(let skill, let message, let arguments)?:
-            let metadata = SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments)
+            let metadata = InlineSkills.metadata(SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments),
+                                                 adding: inline)
             markPickSent()
             Task {
                 try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
@@ -1052,7 +1082,7 @@ struct ChatView: View {
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
             Task {
-                try? await store.send(typed, attachments: attachments, model: modelId, agentId: agent,
+                try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent,
                                       thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
             }
         case .unavailable(let reason)?, .invalid(let reason)?:

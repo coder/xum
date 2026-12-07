@@ -133,6 +133,8 @@ const SECRET_ENCRYPTED_REASONING = "gAAAAABencrypted-reasoning-blob-xyz";
 const SECRET_SIGNATURE = "EqQBCkYIBRgCKkAthinking-signature";
 
 // Provider-shaped body as the SDK serializes it, with a credential and encrypted reasoning.
+/** The smallest Messages API body the cache wrapper marks: one user message with one block. */
+const ONE_USER_MESSAGE = { messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] };
 const FAILED_REQUEST_BODY = JSON.stringify({
   model: "gpt-test",
   api_key: SECRET_API_KEY,
@@ -662,7 +664,7 @@ describe("createDevToolsMiddleware", () => {
           await cachingFetch("https://api.anthropic.com/v1/messages", {
             method: "POST",
             headers: params.headers as Record<string, string>,
-            body: JSON.stringify({ messages: [] }),
+            body: JSON.stringify(ONE_USER_MESSAGE),
           });
           return {
             stream: new ReadableStream<LanguageModelV4StreamPart>({
@@ -709,7 +711,7 @@ describe("createDevToolsMiddleware", () => {
         cachingFetch("https://api.anthropic.com/v1/messages", {
           method: "POST",
           headers: params.headers as Record<string, string>,
-          body: JSON.stringify({ messages: [] }),
+          body: JSON.stringify(ONE_USER_MESSAGE),
         });
       const streaming = wrapStream({
         doGenerate: () => Promise.reject(new Error("doGenerate should not be called")),

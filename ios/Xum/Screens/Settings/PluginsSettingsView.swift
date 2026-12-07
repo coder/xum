@@ -393,7 +393,7 @@ private struct PluginReviewPanel: View {
             Text(PluginSettings.reviewCommits(review, mode: mode)).textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
             HStack {
                 Button(busy ? (mode == .update ? "Updating…" : "Approving…") : (mode == .update ? "Apply update" : "Approve components"), action: onConfirm)
-                    .buttonStyle(.borderedProminent)
+                    .primaryActionStyle(controlSize: .regular)
                     .disabled(busy || locked)
                 Button("Cancel", action: onCancel)
                     .buttonStyle(.bordered)
@@ -557,7 +557,7 @@ private struct PluginHookRow: View {
         HStack {
             if hook.review != .trusted {
                 Button("Trust") { onDecide(.trusted) }
-                    .buttonStyle(.borderedProminent)
+                    .primaryActionStyle(controlSize: .regular)
                     .disabled(busy)
                     .accessibilityLabel("Trust \(hook.event) hook \(summary)")
             }
@@ -626,11 +626,11 @@ struct PluginComponentsView: View {
                 HStack {
                     if components.inventory != nil {
                         Button("Save changes") { Task { await components.save(s, onSaved: onSaved) } }
-                            .buttonStyle(.borderedProminent)
+                            .primaryActionStyle(controlSize: .regular)
                             .disabled(!components.canSave)
                     } else {
                         Button("Retry inventory") { Task { await components.retry(s) } }
-                            .buttonStyle(.borderedProminent)
+                            .primaryActionStyle(controlSize: .regular)
                             .disabled(components.busy)
                     }
                     Button(components.saved ? "Done" : "Cancel") { dismiss() }
