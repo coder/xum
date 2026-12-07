@@ -99,7 +99,6 @@ import {
   type Page,
   PAGES,
   PIECE,
-  PIECES,
   resolveBackground,
   resolveForeground,
   STATUS,
@@ -533,9 +532,6 @@ oracleProperty({
   ],
 });
 
-/** A line of `pad` filler bytes, then a character, then a short tail. */
-const across = (pad: number, piece: number) =>
-  bgSegment([piece, PIECE.word], pad + PIECES[piece].length + PIECES[PIECE.word].length, END.lf, 1);
 oracleProperty({
   id: "bash-output-background-cuts",
   owns: [
@@ -582,10 +578,16 @@ oracleProperty({
         ),
       },
       {
-        name: "an é and an emoji across the cut after exit",
-        enters: ["a character across the cut"],
+        // A 16385-byte line that ends in a character has 1, 2 or 3 of its bytes before the cut.
+        name: "an é, a 中 and an emoji across the cut after exit",
+        enters: ["a line one byte over a page", "a character across the cut"],
         build: backgroundBuilt(
-          [across(16383, PIECE.eAcute), across(16382, PIECE.emoji)],
+          [
+            bgSegment([PIECE.word, PIECE.eAcute], 16385, END.lf, 1),
+            bgSegment([PIECE.cjk], 16385, END.lf, 1),
+            bgSegment([PIECE.emoji], 16385, END.lf, 1),
+            bgSegment([PIECE.word], 0, END.lf, 1),
+          ],
           AFTER_EXIT,
           TASK_AWAIT
         ),
@@ -594,7 +596,7 @@ oracleProperty({
         name: "a 16385-byte line and an emoji across the cut while running",
         enters: ["a line one byte over a page", "a character across the cut"],
         build: backgroundBuilt(
-          [bgSegment([], 16385, END.lf, 1), across(16381, PIECE.emoji)],
+          [bgSegment([], 16385, END.lf, 1), bgSegment([PIECE.emoji], 16385, END.lf, 1)],
           WHILE_RUNNING,
           TASK_AWAIT
         ),
