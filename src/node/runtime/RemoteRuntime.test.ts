@@ -508,32 +508,46 @@ describe("RemoteRuntime.writeFile when the write fails", () => {
   // Longer than a name may be (255 bytes on Linux).
   const tooLong = "n".repeat(300);
 
+  /** Writes each target under the empty folder `kept`, and expects it to fail and leave `kept` empty. */
+  async function expectEachFailsAndLeavesKeptEmpty(
+    targets: (kept: string) => string[]
+  ): Promise<void> {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "remote-write-fail-")));
+    try {
+      const kept = path.join(root, "kept");
+      await fs.mkdir(kept);
+      const runtime = new RootShellRemoteRuntime(root);
+      for (const target of targets(kept)) {
+        const failed = await writeFileString(runtime, target, "x").then(
+          () => false,
+          () => true
+        );
+        expect({ failed, left: await fs.readdir(kept) }).toEqual({ failed: true, left: [] });
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
   it.skipIf(noShellTransport)(
     "leaves no folder it created and keeps the folders that existed",
-    async () => {
-      const root = await fs.realpath(
-        await fs.mkdtemp(path.join(os.tmpdir(), "remote-write-fail-"))
-      );
-      try {
-        await fs.mkdir(path.join(root, "kept"));
-        const runtime = new RootShellRemoteRuntime(root);
-        // The first fails in mkdir -p, the second when it writes its temp file.
-        for (const target of [
-          path.join(root, "kept", "a", tooLong, "file.txt"),
-          path.join(root, "kept", "a", "b", tooLong),
-        ]) {
-          const failed = await writeFileString(runtime, target, "x").then(
-            () => false,
-            () => true
-          );
-          expect({ failed, left: await fs.readdir(path.join(root, "kept")) }).toEqual({
-            failed: true,
-            left: [],
-          });
-        }
-      } finally {
-        await fs.rm(root, { recursive: true, force: true });
-      }
-    }
+    // The first fails in mkdir -p, the second when it writes its temp file, and the third after
+    // it created 501 folders, which one rmdir -p removes. The fourth creates no folder: the empty
+    // folder it writes into stays.
+    () =>
+      expectEachFailsAndLeavesKeptEmpty((kept) => [
+        path.join(kept, "a", tooLong, "file.txt"),
+        path.join(kept, "a", "b", tooLong),
+        path.join(kept, "a", "a/".repeat(500), tooLong),
+        path.join(kept, tooLong),
+      ]),
+    // Each write starts a shell, which can take a second on a loaded host.
+    20_000
+  );
+
+  it.skipIf(noShellTransport)(
+    "refuses a path with more names than a path may hold before it walks them",
+    // The default time limit is part of the check: a walk that forks once per name takes minutes.
+    () => expectEachFailsAndLeavesKeptEmpty((kept) => [path.join(kept, "a/".repeat(10_000), "x")])
   );
 });

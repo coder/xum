@@ -66,6 +66,19 @@ import {
 // on stderr-flooding commands.
 const STDERR_ERROR_REPORTING_CAP_BYTES = 16 * 1024;
 
+// PATH_MAX on Linux, counting the closing NUL. The write command refuses a longer path before it
+// creates a folder, so its folder walks stay short and a hostile path costs no fork per name.
+const REMOTE_PATH_MAX = 4096;
+
+/**
+ * A shell loop body that moves the folder in variable `name` up one level with parameter
+ * expansion (a builtin, no fork) and leaves the loop at the root or at a name with no slash, so
+ * each pass shortens the string and the loop always ends.
+ */
+function shellStepUp(name: string): string {
+  return `UP=\${${name}%/*}; UP=\${UP:-/}; [ "$UP" != "$${name}" ] || break; ${name}=$UP`;
+}
+
 /**
  * Result from spawning a remote process.
  */
@@ -542,18 +555,33 @@ export abstract class RemoteRuntime implements Runtime {
    * an existing file's mode (a new file gets newFileMode()), creates the missing parent folders,
    * and renames the temp file into place. The folder is quoted, so a blank in a name does not
    * split it into other folders. A write that fails leaves no folder of its own: it removes its
-   * temp file, then with rmdir (never a recursive rm, so a folder a concurrent writer filled stays)
-   * each folder below KEEP, the deepest one that existed before, and keeps the failure's status.
+   * temp file, then the folders below KEEP, the deepest entry that existed before, and keeps the
+   * failure's status. One `rmdir -p` (never a recursive rm, so a folder a concurrent writer
+   * filled stays, and so do the folders above it) removes them from the deepest one that exists.
+   *
+   * The command costs the same few forks for any path: a path of REMOTE_PATH_MAX or more is
+   * refused before anything is created, and both folder walks step with parameter expansion.
+   * The path and the temp path are quoted once each, into FILE and TEMP, so the command holds a
+   * long path twice, not six times.
    */
   protected buildWriteCommand(quotedPath: string, quotedTempPath: string): string {
-    const write = `mkdir -p "$DIR" && cat > ${quotedTempPath} && chmod "$PERMS" ${quotedTempPath} && mv ${quotedTempPath} "$RESOLVED"`;
-    const undo = `STATUS=$?; rm -f ${quotedTempPath} 2>/dev/null; P=$DIR; while [ "$P" != "$KEEP" ]; do rmdir "$P" 2>/dev/null; P=$(dirname "$P"); done; (exit $STATUS)`;
+    const write = `mkdir -p "$DIR" && cat > "$TEMP" && chmod "$PERMS" "$TEMP" && mv "$TEMP" "$RESOLVED"`;
+    const undo = [
+      `STATUS=$?; rm -f "$TEMP" 2>/dev/null`,
+      `P=$DIR; while [ "$P" != "$KEEP" ] && [ ! -d "$P" ]; do ${shellStepUp("P")}; done`,
+      `REL=\${P#"$KEEP"}; REL=\${REL#/}`,
+      `[ -z "$REL" ] || { cd -- "$KEEP" && rmdir -p -- "$REL"; } 2>/dev/null`,
+      `(exit $STATUS)`,
+    ].join("; ");
     return [
-      `RESOLVED=$(readlink -f ${quotedPath} 2>/dev/null || echo ${quotedPath})`,
+      `FILE=${quotedPath}`,
+      `TEMP=${quotedTempPath}`,
+      `{ [ \${#FILE} -lt ${REMOTE_PATH_MAX} ] || { echo "File path is longer than ${REMOTE_PATH_MAX - 1} characters" >&2; false; }; }`,
+      `RESOLVED=$(readlink -f "$FILE" 2>/dev/null || echo "$FILE")`,
       `PERMS=$(stat -c '%a' "$RESOLVED" 2>/dev/null || echo ${this.newFileMode()})`,
       `DIR=$(dirname "$RESOLVED")`,
       `KEEP=$DIR`,
-      `while [ ! -e "$KEEP" ] && [ ! -L "$KEEP" ]; do KEEP=$(dirname "$KEEP"); done`,
+      `while [ ! -e "$KEEP" ] && [ ! -L "$KEEP" ]; do ${shellStepUp("KEEP")}; done`,
       `{ { ${write}; } || { ${undo}; }; }`,
     ].join(" && ");
   }
