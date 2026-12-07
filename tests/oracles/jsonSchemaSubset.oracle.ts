@@ -277,6 +277,7 @@ const GUARDS = [
   "oneOf with an any branch",
   "oneOf with a not branch",
   "if string, else number or null",
+  "anyOf beside oneOf",
 ] as const;
 type Guard = (typeof GUARDS)[number];
 const guardNamed = (name: Guard): number => GUARDS.indexOf(name);
@@ -300,6 +301,12 @@ const OBJECT_TYPES = ["object", "object or null", "untyped"] as const;
 const EXTRAS = ["absent", "false", "true", "a schema"] as const;
 const ARRAY_BOUNDS = ["none", "minItems", "maxItems", "uniqueItems", "tuple"] as const;
 const UNION_KEYWORDS = ["anyOf", "oneOf", "allOf"] as const;
+/** What the allOf branch declares beside `m`: a name the object declares too, or a false one. */
+const ALL_OF_EXTRAS = [
+  "nothing more",
+  "the first property again, as true",
+  "an optional property n that is false",
+] as const;
 
 interface PropSpec {
   name: number;
@@ -313,6 +320,8 @@ interface ObjectSpec {
   extra: number;
   /** An allOf branch that declares and requires one more property, `m`. */
   allOf: boolean;
+  /** An index into ALL_OF_EXTRAS: what else that branch declares. */
+  allOfExtra: number;
   minProperties: boolean;
   /** Composition at the object level: branches beside the object's own properties. */
   union: { keyword: number; branches: Spec[] } | null;
@@ -365,6 +374,7 @@ const { object: objectArb } = fc.letrec<{ spec: Spec; object: ObjectSpec }>((tie
     type: fc.nat({ max: OBJECT_TYPES.length - 1 }),
     extra: fc.nat({ max: EXTRAS.length - 1 }),
     allOf: fc.boolean(),
+    allOfExtra: fc.nat({ max: ALL_OF_EXTRAS.length - 1 }),
     minProperties: fc.boolean(),
     // One object in five carries a composition: a workflow root with one is reported.
     union: fc.oneof(
@@ -439,6 +449,14 @@ function guardSchema(form: Guard, leaf: Json): Json {
       return { oneOf: [{ not: { type: "string" } }, { type: "string", minLength: 1 }] };
     case "if string, else number or null":
       return { if: { type: "string" }, then: { minLength: 1 }, else: { type: ["number", "null"] } };
+    case "anyOf beside oneOf":
+      return {
+        anyOf: [{ type: "string" }, { type: "integer" }],
+        oneOf: [
+          { type: "string", maxLength: 3 },
+          { type: "integer", maximum: 9 },
+        ],
+      };
   }
 }
 
@@ -490,7 +508,14 @@ function objectSchemaOf(spec: ObjectSpec): JsonObject {
   if (extra === "false") schema.additionalProperties = false;
   if (extra === "true") schema.additionalProperties = true;
   if (extra === "a schema") schema.additionalProperties = { type: "string" };
-  if (spec.allOf) schema.allOf = [{ required: ["m"], properties: { m: { type: "string" } } }];
+  if (spec.allOf) {
+    const declared: JsonObject = { m: { type: "string" } };
+    const extra = ALL_OF_EXTRAS[spec.allOfExtra];
+    if (extra === "the first property again, as true" && props.length > 0)
+      declared[NAMES[props[0].name]] = true;
+    if (extra === "an optional property n that is false") declared.n = false;
+    schema.allOf = [{ required: ["m"], properties: declared }];
+  }
   if (spec.minProperties) schema.minProperties = 1;
   if (spec.union !== null)
     schema[UNION_KEYWORDS[spec.union.keyword]] = spec.union.branches.map(schemaOf);
@@ -1247,12 +1272,14 @@ async function workflowTool(schema: JsonObject): Promise<Outcome<WorkflowTool>> 
   if ("threw" in built) return built;
   const tool = built.returned;
   const inputSchema = tool.inputSchema as { jsonSchema: unknown };
-  const provider = copy((await inputSchema.jsonSchema) as Json);
+  // Read inside attempt: a provider schema that is no JSON value is an observation, not a crash.
+  const provider = await attemptAsync(async () => copy((await inputSchema.jsonSchema) as Json));
+  if ("threw" in provider) return provider;
   const execute = tool.execute;
   if (execute === undefined) return { threw: "agent_report has no execute" };
   return {
     returned: {
-      provider,
+      provider: provider.returned,
       host: async (value) => {
         const result = await safeValidateTypes({
           value: copy(value),
@@ -1284,24 +1311,29 @@ interface McpTool {
 /** An MCP tool built as mcpClient.ts builds it, wrapped by wrapMCPTools, sanitized for OpenAI. */
 function mcpTool(schema: JsonObject): Outcome<McpTool> {
   let received: unknown = NOTHING;
-  const raw = dynamicTool({
-    description: "oracle",
-    inputSchema: jsonSchema(declaredToolInputSchema(copy(schema))),
-    execute: (args: unknown) => {
-      received = args;
-      return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
-    },
+  // Built inside attempt: a throw, or a provider schema that is no JSON value, is an observation.
+  const built = attempt(() => {
+    const raw = dynamicTool({
+      description: "oracle",
+      inputSchema: jsonSchema(declaredToolInputSchema(copy(schema))),
+      execute: (args: unknown) => {
+        received = args;
+        return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+      },
+    });
+    const tool = sanitizeMCPToolsForOpenAI(wrapMCPTools({ oracle: raw as Tool })).oracle;
+    return {
+      tool,
+      provider: copy((tool.inputSchema as unknown as { jsonSchema: Json }).jsonSchema),
+    };
   });
-  const sanitized = attempt(
-    () => sanitizeMCPToolsForOpenAI(wrapMCPTools({ oracle: raw as Tool })).oracle
-  );
-  if ("threw" in sanitized) return sanitized;
-  const tool = sanitized.returned;
+  if ("threw" in built) return built;
+  const { tool, provider } = built.returned;
   const execute = tool.execute;
   if (execute === undefined) return { threw: "the MCP tool has no execute" };
   return {
     returned: {
-      provider: copy((tool.inputSchema as unknown as { jsonSchema: Json }).jsonSchema),
+      provider,
       send: async (args) => {
         received = NOTHING;
         await execute(copy(args), { toolCallId: "oracle-call", messages: [], context: undefined });
@@ -1531,6 +1563,7 @@ const object = (
   type: 0,
   extra: 0,
   allOf: false,
+  allOfExtra: 0,
   minProperties: false,
   union: null,
   ...options,
@@ -1587,6 +1620,15 @@ const SHAPES: readonly Shape[] = [
       optional("b", guard("oneOf with a not branch")),
       optional("c", guard("oneOf of bounds that stripping empties")),
       optional("id", leaf("any")),
+    ]),
+  },
+  {
+    // Each composition constrains the value: the provider schema must keep both.
+    name: "an anyOf beside a oneOf",
+    enters: ["an optional property that rejects null"],
+    root: object([
+      optional("a", guard("anyOf beside oneOf")),
+      required("b", guard("anyOf beside oneOf")),
     ]),
   },
   {
@@ -1701,6 +1743,31 @@ const SHAPES: readonly Shape[] = [
       [optional("a", leaf("string")), required("b", guard("allOf constraint", "string"))],
       { allOf: true }
     ),
+  },
+  {
+    // `true` adds nothing: each name keeps the object's own schema and its supported keywords.
+    name: "an allOf branch that declares a property again, as true",
+    enters: ["an optional property that rejects null"],
+    root: object(
+      [optional("a", leaf("bounded number")), required("b", leaf("string with pattern"))],
+      { allOf: true, allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true") }
+    ),
+  },
+  {
+    name: "an allOf branch that declares a nested object again, as true",
+    enters: ["an optional property that rejects null"],
+    root: object([optional("a", object([required("c", leaf("string with pattern"))]))], {
+      allOf: true,
+      allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true"),
+    }),
+  },
+  {
+    name: "an allOf branch that declares an optional false property",
+    enters: ["an optional property that rejects null"],
+    root: object([optional("a", leaf("string"))], {
+      allOf: true,
+      allOfExtra: ALL_OF_EXTRAS.indexOf("an optional property n that is false"),
+    }),
   },
   ...RAW_SCHEMAS.map((raw, index) => ({
     name: raw.name,
@@ -2244,6 +2311,7 @@ const GATE_FEATURES = [
   "none",
   "$ref keyword",
   "$ref under not",
+  "$ref under dependencies",
   "$ref as a property name",
   "$ref in enum data",
   "$ref in const data",
@@ -2270,6 +2338,7 @@ const GATE_FEATURES = [
   "32 nesting levels",
   "64 subschemas deep",
   "65 subschemas deep",
+  "a property-name list 65 subschemas deep",
   "5,000 properties",
   "5,001 properties",
   "1,000 enum values",
@@ -2283,6 +2352,8 @@ const GATE_FEATURES = [
   "a required name declared through allOf",
   "a typed branch requiring a name beside properties",
   "a required name under not",
+  "an invalid keyword value",
+  "a pattern that does not compile",
   "a JSON value",
 ] as const;
 type GateFeature = (typeof GATE_FEATURES)[number];
@@ -2305,8 +2376,8 @@ function nestedObjects(levels: number): JsonObject {
   return schema;
 }
 /** A root whose deepest subschema is `depth` steps down a chain of `items`. */
-function deepItems(depth: number): JsonObject {
-  let schema: Json = { type: "string" };
+function deepItems(depth: number, innermost: Json = { type: "string" }): JsonObject {
+  let schema: Json = innermost;
   for (let step = 1; step < depth; step++) schema = { type: "array", items: schema };
   return { type: "object", properties: { chain: schema } };
 }
@@ -2339,6 +2410,8 @@ function gateSchemaOf(input: GateInput): Json {
       };
     case "$ref under not":
       return withProperty("r", { not: { $ref: "#" } });
+    case "$ref under dependencies":
+      return withProperty("r", { type: "object", dependencies: { a: { $ref: "#" }, b: ["a"] } });
     case "$ref as a property name":
       return withProperty("$ref", { type: "string" });
     case "$ref in enum data":
@@ -2379,6 +2452,9 @@ function gateSchemaOf(input: GateInput): Json {
       return deepItems(64);
     case "65 subschemas deep":
       return deepItems(65);
+    case "a property-name list 65 subschemas deep":
+      // A dependencies list holds property names, not a schema: it adds no depth.
+      return deepItems(64, { dependencies: { a: ["b"] } });
     case "5,000 properties":
     case "5,001 properties": {
       const count = feature === "5,000 properties" ? 5000 : 5001;
@@ -2438,6 +2514,10 @@ function gateSchemaOf(input: GateInput): Json {
       return withProperty("r", { type: "string", not: { type: "object", required: ["x"] } });
     case "an untyped root":
       return objectOf(Object.entries(base).filter(([key]) => key !== "type"));
+    case "an invalid keyword value":
+      return withProperty("v", { type: "nope" });
+    case "a pattern that does not compile":
+      return withProperty("v", { type: "string", pattern: "(" });
     case "a JSON value":
       return input.value;
   }
@@ -2480,7 +2560,8 @@ function gateStates(plan: GateHistory): string[] {
   if (
     features.some(
       (feature) =>
-        feature.startsWith("$ref") && feature !== "$ref keyword" && feature !== "$ref under not"
+        feature.startsWith("$ref") &&
+        !["$ref keyword", "$ref under not", "$ref under dependencies"].includes(feature)
     )
   )
     states.add("$ref in data or a property name");
@@ -2538,7 +2619,8 @@ const gateConstructed = [
   })),
 ];
 
-type GateCall = { success: boolean } | { threw: string };
+/** A verdict, and for a rejection how many of its errors name a path and a message. */
+type GateCall = { success: boolean; named: number } | { threw: string };
 
 oracleProperty({
   id: "json-schema-subset-reported",
@@ -2566,7 +2648,12 @@ oracleProperty({
       const result = attempt(() =>
         validateJsonSchemaSubsetSchema(copy(schema), { requireObjectSchema: true })
       );
-      return "threw" in result ? result : { success: result.returned.success };
+      if ("threw" in result) return result;
+      const verdict = result.returned;
+      const named = verdict.success
+        ? 0
+        : verdict.errors.filter((error) => error.path !== "" && error.message !== "").length;
+      return { success: verdict.success, named };
     };
     // Every schema once, then every schema again: a verdict may not depend on an earlier call.
     observe("verdicts", [...schemas.map(call), ...schemas.map(call)]);
@@ -2587,6 +2674,13 @@ oracleProperty({
         return violation(
           "verdicts",
           `the gate ${call.success ? "accepted" : "rejected"} a schema (${feature}) on the ${round} call; it must ${report === null ? "accept it" : `report it: ${report}`}`,
+          "reported"
+        );
+      // A report is a rejection with a reason: at least one error with a path and a message.
+      if (!call.success && call.named === 0)
+        return violation(
+          "verdicts",
+          `the gate rejected a schema (${feature}) on the ${round} call without an error that names a path and a message`,
           "reported"
         );
     }
@@ -2614,7 +2708,9 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) => ({
           ...observation,
-          value: (observation.value as GateCall[]).map((): GateCall => ({ success: true })),
+          value: (observation.value as GateCall[]).map(
+            (): GateCall => ({ success: true, named: 0 })
+          ),
         })),
     },
     {
@@ -2624,7 +2720,21 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((observation) => ({
           ...observation,
-          value: (observation.value as GateCall[]).map((): GateCall => ({ success: true })),
+          value: (observation.value as GateCall[]).map(
+            (): GateCall => ({ success: true, named: 0 })
+          ),
+        })),
+    },
+    {
+      name: "the gate rejects a schema the meta-schema rejects without an error",
+      law: "reported",
+      history: { constructed: "the gate on an invalid keyword value" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: (observation.value as GateCall[]).map(
+            (): GateCall => ({ success: false, named: 0 })
+          ),
         })),
     },
     {
@@ -2635,7 +2745,7 @@ oracleProperty({
         trace.map((observation) => ({
           ...observation,
           value: (observation.value as GateCall[]).map(
-            (call, index): GateCall => (index === 1 ? { success: false } : call)
+            (call, index): GateCall => (index === 1 ? { success: false, named: 1 } : call)
           ),
         })),
     },
@@ -2780,9 +2890,20 @@ function sizedSchema(size: (typeof SIZES)[number], schema: Json): Json {
   return schema;
 }
 
+/**
+ * Schemas deeper than the JSON-value draw writes, which constructed histories name by reference (a
+ * constant takes back only the same object).
+ */
+const DEEP_THROW_VALUES: readonly Json[] = [
+  // properties that are no object, beside an allOf branch that declares one.
+  { type: "object", properties: 5, allOf: [{ properties: { a: {} } }] },
+];
 const throwHistory: fc.Arbitrary<ThrowHistory> = fc.record({
   kind: fc.nat({ max: 1 }),
-  value: fc.jsonValue({ maxDepth: 3 }) as fc.Arbitrary<Json>,
+  value: fc.oneof(
+    { weight: 30, arbitrary: fc.jsonValue({ maxDepth: 3 }) as fc.Arbitrary<Json> },
+    { weight: 1, arbitrary: fc.constantFrom(...DEEP_THROW_VALUES) }
+  ),
   root: objectArb,
   // Huge schemas are rare in random draws: the runner takes about a second over each.
   size: fc.oneof(
@@ -2824,7 +2945,12 @@ oracleProperty({
       ...[true, false, null, [], "object", 3].map((value) => ({
         name: `the JSON value ${JSON.stringify(value)} as a schema`,
         enters: ["a JSON value as the schema"],
-        build: (generated: ThrowHistory): ThrowHistory => ({ ...generated, kind: 0, value }),
+        build: (generated: ThrowHistory): ThrowHistory => ({
+          ...generated,
+          kind: 0,
+          value,
+          size: 0,
+        }),
       })),
       ...[1, 2].map((size) => ({
         name: `a schema ${SIZES[size]}`,
@@ -2839,6 +2965,16 @@ oracleProperty({
           kind: 0,
           size: 0,
           value: { type: "object", properties: { a: null }, required: [] },
+        }),
+      },
+      {
+        name: "properties that are no object beside an allOf that declares one",
+        enters: ["an object schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({
+          ...generated,
+          kind: 0,
+          size: 0,
+          value: DEEP_THROW_VALUES[0],
         }),
       },
       {

@@ -518,6 +518,20 @@ describe("schemaSanitizer", () => {
       });
     });
 
+    it("keeps a property's own schema when an allOf branch declares it again as true", () => {
+      const sanitized = sanitizeWorkflowAgentReportSchemaForOpenAI({
+        type: "object",
+        properties: { count: { type: "number", minimum: 1 } },
+        required: ["count"],
+        allOf: [{ properties: { count: true } }],
+      });
+
+      expect((sanitized.properties as Record<string, unknown>).count).toEqual({
+        type: "number",
+        minimum: 1,
+      });
+    });
+
     it("merges an allOf property named __proto__ as an own key", () => {
       const schema = JSON.parse(
         '{"type":"object","allOf":[{"properties":{"__proto__":{"type":"string"}}}]}'
