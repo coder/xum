@@ -3,8 +3,8 @@ import LocalAuthentication
 import SwiftUI
 
 /// S6: a QR code of a server's address for another device. By default it holds no secret; the
-/// token goes in only after Face ID and is off again whenever the page closes (docs/01 §7.8,
-/// decision #6).
+/// token goes in only after the device owner confirms (Face ID, Touch ID or the passcode) and is
+/// off again whenever the page closes (docs/01 §7.8, decision #6).
 struct ShareServerView: View {
     @Environment(AppModel.self) private var model
     let serverID: String
@@ -13,6 +13,7 @@ struct ShareServerView: View {
     @State private var token: String?
     @State private var serverToken: String?
     @State private var authError: String?
+    @State private var auth = DeviceAuth.current()
 
     var body: some View {
         if let server = model.servers.server(serverID) {
@@ -42,10 +43,14 @@ struct ShareServerView: View {
                 if availableToken(server) != nil {
                     Section {
                         Toggle(isOn: tokenBinding) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Include the access token")
-                                Text("The other device connects without signing in. Asks for Face ID.")
-                                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Include the access token")
+                                    Text("The other device connects without signing in. Asks for \(auth.name).")
+                                        .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                                }
+                            } icon: {
+                                Image(systemName: auth.systemImage)
                             }
                         }
                     } footer: {
@@ -112,6 +117,8 @@ struct ShareServerView: View {
     private func authorize() {
         guard let server = model.servers.server(serverID) else { return }
         authError = nil
+        // Settings may have changed the enrolled biometry since the page opened.
+        auth = DeviceAuth.current()
         let context = LAContext()
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Include the access token for \(server.name)") { ok, _ in
             Task { @MainActor in
@@ -119,7 +126,7 @@ struct ShareServerView: View {
                     token = availableToken(server)
                     includeToken = token != nil
                 } else {
-                    authError = "Face ID did not confirm. The code holds no secret."
+                    authError = "\(auth.notConfirmed) The code holds no secret."
                 }
             }
         }
