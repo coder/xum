@@ -19,7 +19,10 @@ type Scalar =
   | { t: "bool"; v: boolean }
   | { t: "num"; text: string }
   | { t: "str"; v: string };
-export type Json = Scalar | { t: "arr"; items: Json[] } | { t: "obj"; members: Member[]; bare: boolean };
+export type Json =
+  | Scalar
+  | { t: "arr"; items: Json[] }
+  | { t: "obj"; members: Member[]; bare: boolean };
 export interface Absent {
   t: "undefined";
 }
@@ -73,7 +76,10 @@ export const text = fc.oneof(
   // Lone surrogates, which a JSON string holds as escapes.
   fc.string({ unit: fc.constantFrom("\ud800", "\udbff", "\udc00", "\udfff", "a"), maxLength: 3 })
 );
-export const name = fc.oneof(fc.constantFrom(...NAMES), fc.string({ unit: "binary", maxLength: 3 }));
+export const name = fc.oneof(
+  fc.constantFrom(...NAMES),
+  fc.string({ unit: "binary", maxLength: 3 })
+);
 export const scalar: fc.Arbitrary<Scalar> = fc.oneof(
   fc.record({ t: fc.constant("null" as const) }),
   fc.record({ t: fc.constant("bool" as const), v: fc.boolean() }),
@@ -163,7 +169,10 @@ function jsonOf(value: unknown): Json {
 export const parsed = (source: string): Json => jsonOf(JSON.parse(source));
 
 /** Whether some node of the tree passes `test` (iterative: wrapped trees are deep). */
-export function anyNode(root: Json | Absent, test: (node: Json | Absent, nameAbove?: string) => boolean) {
+export function anyNode(
+  root: Json | Absent,
+  test: (node: Json | Absent, nameAbove?: string) => boolean
+) {
   const stack: [Json | Absent, string | undefined][] = [[root, undefined]];
   for (let entry = stack.pop(); entry !== undefined; entry = stack.pop()) {
     const [node, nameAbove] = entry;
@@ -335,7 +344,8 @@ export function flatten(root: Seen): Row[] {
     const index = rows.length;
     if (node.t === "arr") {
       rows.push([parent, key, { t: "arr", proto: node.proto, odd: node.odd }]);
-      for (let item = node.items.length - 1; item >= 0; item--) stack.push([node.items[item], index, item]);
+      for (let item = node.items.length - 1; item >= 0; item--)
+        stack.push([node.items[item], index, item]);
     } else if (node.t === "obj") {
       rows.push([parent, key, { t: "obj", proto: node.proto, odd: node.odd }]);
       for (let member = node.members.length - 1; member >= 0; member--) {
@@ -352,7 +362,11 @@ export function unflatten(rows: readonly Row[]): Seen {
   const nodes: Seen[] = [];
   for (const [parent, key, flat] of rows) {
     const node: Seen =
-      flat.t === "arr" ? { ...flat, items: [] } : flat.t === "obj" ? { ...flat, members: [] } : flat;
+      flat.t === "arr"
+        ? { ...flat, items: [] }
+        : flat.t === "obj"
+          ? { ...flat, members: [] }
+          : flat;
     nodes.push(node);
     const holder = nodes[parent] as Seen | undefined;
     if (holder?.t === "arr") holder.items.push(node);
@@ -380,7 +394,12 @@ export const brief = (node: Seen | Json | Absent): string =>
  * Where `got` differs from `want`: as a JSON value (any plain prototype, -0 equal to 0, no
  * undefined member), or, when `exact`, as the very value the history built.
  */
-export function differsAt(got: Seen, want: Json | Absent, exact: boolean, at = "$"): string | undefined {
+export function differsAt(
+  got: Seen,
+  want: Json | Absent,
+  exact: boolean,
+  at = "$"
+): string | undefined {
   const mismatch = `${at} is ${brief(got)}, not ${brief(want)}`;
   switch (want.t) {
     case "undefined":
@@ -454,7 +473,10 @@ export function outcome(run: () => unknown): Outcome {
     return { threw: describeError(error) };
   }
 }
-export function observed<T>(observations: readonly Observation[], checkpoint: string): T | undefined {
+export function observed<T>(
+  observations: readonly Observation[],
+  checkpoint: string
+): T | undefined {
   return observations.find((observation) => observation.checkpoint === checkpoint)?.value as
     | T
     | undefined;
@@ -527,7 +549,6 @@ export const mergeModel = (plan: MergePlan): Json[] => {
   return results;
 };
 
-
 /** The depth along each node's first child, which is where the wrapping nests. */
 export function depthOf(root: Json): number {
   let depth = 0;
@@ -537,7 +558,11 @@ export function depthOf(root: Json): number {
   return depth;
 }
 
-export const obj = (members: Member[], isBare = false): Json => ({ t: "obj", members, bare: isBare });
+export const obj = (members: Member[], isBare = false): Json => ({
+  t: "obj",
+  members,
+  bare: isBare,
+});
 export const num = (value: string): Json => ({ t: "num", text: value });
 export const str = (value: string): Json => ({ t: "str", v: value });
 export const NULL: Json = { t: "null" };
@@ -566,7 +591,6 @@ export const RFC_CASES: [string, string, string][] = [
     '{"title":"Hello!","phoneNumber":"+01-123-456-7890","author":{"familyName":null},"tags":["example"]}',
   ],
 ];
-
 
 // ---------------------------------------------------------------------------------------------
 // stableStringify: one value in two member orders.
@@ -627,8 +651,14 @@ export const LEAVES: readonly Leaf[] = [
   { path: ["ui", "tutorialState", "completed", "creation"], values: [true, true] },
   { path: ["memory", "dreamRunTimeoutMinutes"], values: [0, 30] },
   { path: ["ai", "autoCompactionThresholdByModel", "anthropic:claude-x"], values: [50, 80] },
-  { path: ["workspaceCreation", "byProject", "/repo/a", "notifyOnResponseAutoEnable"], values: [true, false] },
-  { path: ["workspaceCreation", "byProject", "/repo/a", "lastRuntimeConfig", "type"], values: ["local", "ssh"] },
+  {
+    path: ["workspaceCreation", "byProject", "/repo/a", "notifyOnResponseAutoEnable"],
+    values: [true, false],
+  },
+  {
+    path: ["workspaceCreation", "byProject", "/repo/a", "lastRuntimeConfig", "type"],
+    values: ["local", "ssh"],
+  },
 ];
 export const GROUPS: readonly (readonly string[])[] = [
   ["appearance"],
@@ -690,7 +720,12 @@ function entriesOf(patch: PatchOps): Entry[] {
   const entries = patch.ops.flatMap((leafOp, index): Entry[] =>
     leafOp === "keep"
       ? []
-      : [{ path: LEAVES[index].path, value: leafOp === "delete" ? null : LEAVES[index].values[leafOp] }]
+      : [
+          {
+            path: LEAVES[index].path,
+            value: leafOp === "delete" ? null : LEAVES[index].values[leafOp],
+          },
+        ]
   );
   const group = patch.group === null ? undefined : GROUPS[patch.group];
   return group === undefined || entries.some((entry) => isUnder(entry.path, group))
@@ -726,7 +761,12 @@ export function objectFrom(entries: readonly Entry[]): Record<string, unknown> {
     for (const key of entry.path.slice(0, -1)) {
       const next = Object.hasOwn(at, key) ? at[key] : undefined;
       if (next === null || typeof next !== "object") {
-        Object.defineProperty(at, key, { value: {}, enumerable: true, writable: true, configurable: true });
+        Object.defineProperty(at, key, {
+          value: {},
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       at = at[key] as Record<string, unknown>;
     }
@@ -743,11 +783,11 @@ export function objectFrom(entries: readonly Entry[]): Record<string, unknown> {
 export function leafIn(node: Seen, at: readonly string[]): Seen | undefined {
   let current: Seen | undefined = node;
   for (const key of at) {
-    current = current?.t === "obj" ? current.members.find(([member]) => member === key)?.[1] : undefined;
+    current =
+      current?.t === "obj" ? current.members.find(([member]) => member === key)?.[1] : undefined;
   }
   return current;
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // The refusal: one invalid value in the last patch of a call, beside valid fields. Nothing after
@@ -765,8 +805,16 @@ export const INVALID: readonly { path: readonly string[]; value: unknown; kind: 
   { path: ["appearance", "transcriptDensity"], value: "bogus", kind: "unknown enum value" },
   // router.test.ts "refuses values that loading would discard".
   { path: ["navigation", "projectOrder"], value: ["/a", " "], kind: "value loading discards" },
-  { path: ["appearance", "terminalFontConfig", "fontFamily"], value: " ", kind: "value loading discards" },
-  { path: ["review", "defaultBaseByProject", "/repo/a"], value: " ", kind: "value loading discards" },
+  {
+    path: ["appearance", "terminalFontConfig", "fontFamily"],
+    value: " ",
+    kind: "value loading discards",
+  },
+  {
+    path: ["review", "defaultBaseByProject", "/repo/a"],
+    value: " ",
+    kind: "value loading discards",
+  },
   { path: ["ai", "globalDefaults", "agentId"], value: " ", kind: "value loading discards" },
   { path: ["memory", "dreamRunTimeoutMinutes"], value: -1, kind: "value loading discards" },
 ];
@@ -793,7 +841,10 @@ export const resolveRefusal = (history: RefusalHistory): RefusalPlan => {
   );
   return {
     stored: storedEntries(history.stored),
-    patches: [...history.before.map(entriesOf), [...beside, { path: invalid.path, value: invalid.value }]],
+    patches: [
+      ...history.before.map(entriesOf),
+      [...beside, { path: invalid.path, value: invalid.value }],
+    ],
     kind: invalid.kind,
   };
 };

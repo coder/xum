@@ -413,7 +413,6 @@ const MERGE_HISTORIES = {
   ],
 };
 
-
 const apply = (target: unknown, patch: unknown) => applyMergePatch(target, patch);
 
 /** A wrong merge for calibration: the RFC pseudocode run literally, editing the target. */
@@ -599,7 +598,9 @@ oracleProperty({
       corrupt: (trace) => {
         const again = observed<Outcome>(trace, "apply again");
         return again !== undefined && "returned" in again
-          ? replaced("apply again", { returned: flatten(doubled(unflatten(again.returned))) })(trace)
+          ? replaced("apply again", { returned: flatten(doubled(unflatten(again.returned))) })(
+              trace
+            )
           : undefined;
       },
     },
@@ -802,7 +803,6 @@ const STRINGIFY_HISTORIES = {
   ],
 };
 
-
 oracleProperty({
   id: "stable-stringify-canonical",
   owns: ["src/common/utils/stableStringify.ts#stableStringify"],
@@ -987,7 +987,9 @@ function clientOf(config: Config, write: Write, held: Promise<void>): APIClient 
   const api = {
     config: {
       getConfig: () =>
-        Promise.resolve({ userPreferences: structuredClone(config.loadConfigOrDefault().userPreferences) }),
+        Promise.resolve({
+          userPreferences: structuredClone(config.loadConfigOrDefault().userPreferences),
+        }),
       updateUserPreferences: async (input: { patches: unknown[] }) => {
         await held;
         await write(config, JSON.parse(JSON.stringify(input.patches)) as unknown[]);
@@ -1005,7 +1007,8 @@ function clientOf(config: Config, write: Write, held: Promise<void>): APIClient 
  * the empty list, which no client sends.
  */
 const writerDriver =
-  (write: Write) => async (plan: WriterPlan, observe: (checkpoint: string, value: unknown) => void) => {
+  (write: Write) =>
+  async (plan: WriterPlan, observe: (checkpoint: string, value: unknown) => void) => {
     await withConfig(plan.stored, async (config, file) => {
       if (plan.patches.length === 0) {
         observe("write", await settled(write(config, [])));
@@ -1045,12 +1048,16 @@ const writerReached = (plan: WriterPlan, _trace: readonly Observation[], leaves:
     ...(plan.stored.some((entry) => !named.some((patch) => isUnder(entry.path, patch.path)))
       ? ["unnamed leaf kept"]
       : []),
-    ...(named.some((entry) => GROUPS.some((group) => group === entry.path)) ? ["group delete"] : []),
+    ...(named.some((entry) => GROUPS.some((group) => group === entry.path))
+      ? ["group delete"]
+      : []),
     ...(plan.patches.length > 2 ? ["batched patches"] : []),
     ...([...plan.stored, ...named].some((entry) => entry.path.includes("constructor"))
       ? ["prototype-named record key"]
       : []),
-    ...(plan.patches.length > 0 && leaves.every((leaf) => leaf === undefined) ? ["preferences emptied"] : []),
+    ...(plan.patches.length > 0 && leaves.every((leaf) => leaf === undefined)
+      ? ["preferences emptied"]
+      : []),
     ...(plan.patches.length === 0 ? ["no patches"] : []),
   ];
 };
@@ -1067,7 +1074,6 @@ const opsWith = (named: Record<string, Op>, group: number | null = null): PatchO
   return { ops: LEAVES.map((leaf) => named[leaf.path.join(".")] ?? "keep"), group };
 };
 const EMPTY_SEEN: Seen = { t: "obj", proto: "object", members: [], odd: [] };
-
 
 oracleProperty({
   id: "preference-writers-keep-unnamed-fields",
@@ -1133,7 +1139,10 @@ oracleProperty({
             "review.defaultBaseByProject.10": 1,
           }),
           patches: [
-            opsWith({ "review.defaultBaseByProject./repo/a": 0, "review.defaultBaseByProject.10": "delete" }),
+            opsWith({
+              "review.defaultBaseByProject./repo/a": 0,
+              "review.defaultBaseByProject.10": "delete",
+            }),
           ],
         }),
       },
@@ -1160,13 +1169,20 @@ oracleProperty({
     const law = "writers keep what the patch does not name";
     const write = observed<Settled>(observations, "write");
     if (write === undefined || "rejected" in write) {
-      return violation("write", `the write failed: ${write === undefined ? "not recorded" : write.rejected}`, law);
+      return violation(
+        "write",
+        `the write failed: ${write === undefined ? "not recorded" : write.rejected}`,
+        law
+      );
     }
     const stored = observed<Seen>(observations, "stored") ?? { t: "undefined" };
     for (const [index, leaf] of LEAVES.entries()) {
       const got = leafIn(stored, leaf.path);
       const want = leaves[index];
-      const same = want === undefined ? got === undefined : got !== undefined && canon(got) === canon(seen(want));
+      const same =
+        want === undefined
+          ? got === undefined
+          : got !== undefined && canon(got) === canon(seen(want));
       if (!same) {
         return violation(
           "stored",
@@ -1179,7 +1195,11 @@ oracleProperty({
     const optimistic = observed<Seen>(observations, "optimistic");
     const shown = observed<Seen>(observations, "shown");
     if (optimistic === undefined || shown === undefined || canon(optimistic) !== canon(shown)) {
-      return violation("optimistic", "the optimistic snapshot differs from the one the store shows once Config stored the patches", law);
+      return violation(
+        "optimistic",
+        "the optimistic snapshot differs from the one the store shows once Config stored the patches",
+        law
+      );
     }
     return canon(shown) === canon(stored.t === "undefined" ? EMPTY_SEEN : stored)
       ? pass
@@ -1205,7 +1225,8 @@ oracleProperty({
 
 /** Writes the stored preferences through Config once, then sends the whole call to Config. */
 const refusalDriver =
-  (write: Write) => async (plan: RefusalPlan, observe: (checkpoint: string, value: unknown) => void) => {
+  (write: Write) =>
+  async (plan: RefusalPlan, observe: (checkpoint: string, value: unknown) => void) => {
     await withConfig(plan.stored, async (config, file) => {
       // The first edit rewrites a hand-written config.json in Config's own form (the load-time
       // migration persist), so the bytes the law keeps are the ones Config last wrote.
@@ -1225,14 +1246,21 @@ oracleProperty({
     statement:
       "For every valid stored preferences and every patch sequence whose merged result fails the strict UserPreferencesSchema (a wrong type, an unknown enum value, or a value loading would discard), Config.updateUserPreferences rejects with BAD_REQUEST and config.json keeps every byte.",
     authority: `userPreferencesPatch.ts ("Normalization drops invalid fields, so an invalid patch would silently delete the stored value; refuse it instead"); router.test.ts ("refuses an invalid value and keeps the stored one", "refuses values that loading would discard"). ${LEAD_DECISION}: adopted as its own law.`,
-    limits: "The invalid value sits in the call's last patch: a later patch that overwrites it makes the merged result valid, and the writers' law owns valid results.",
+    limits:
+      "The invalid value sits in the call's last patch: a later patch that overwrites it makes the merged result valid, and the writers' law owns valid results.",
   },
   histories: {
     arbitrary: refusalHistory,
     runs: 15,
     fixedSeeds: [1],
     bases: 1,
-    states: ["wrong type", "unknown enum value", "value loading discards", "valid patches first", "group replaced by a scalar"],
+    states: [
+      "wrong type",
+      "unknown enum value",
+      "value loading discards",
+      "valid patches first",
+      "group replaced by a scalar",
+    ],
     constructed: [
       ...(["wrong type", "unknown enum value", "value loading discards"] as const).map((kind) => ({
         name: `${kind}, beside a valid field`,
@@ -1248,8 +1276,15 @@ oracleProperty({
         name: "a group replaced by a scalar after valid patches",
         enters: ["wrong type", "valid patches first", "group replaced by a scalar"],
         build: (base: RefusalHistory): RefusalHistory => ({
-          stored: storedWith({ "appearance.theme": 0, "appearance.vimEnabled": 1, "ui.sidebarFlatMode": 0 }),
-          before: [opsWith({ "appearance.powerModeEnabled": 0 }), opsWith({ "navigation.launchBehavior": 1 })],
+          stored: storedWith({
+            "appearance.theme": 0,
+            "appearance.vimEnabled": 1,
+            "ui.sidebarFlatMode": 0,
+          }),
+          before: [
+            opsWith({ "appearance.powerModeEnabled": 0 }),
+            opsWith({ "navigation.launchBehavior": 1 }),
+          ],
           beside: base.beside,
           invalid: 0,
         }),
@@ -1260,7 +1295,9 @@ oracleProperty({
   reached: (plan) => [
     plan.kind,
     ...(plan.patches.length > 1 ? ["valid patches first"] : []),
-    ...(plan.patches.some((patch) => patch.some((entry) => entry.path.length === 1 && entry.value === true))
+    ...(plan.patches.some((patch) =>
+      patch.some((entry) => entry.path.length === 1 && entry.value === true)
+    )
       ? ["group replaced by a scalar"]
       : []),
   ],
@@ -1270,7 +1307,11 @@ oracleProperty({
     const law = "writers refuse an invalid patch";
     const write = observed<Settled>(observations, "write");
     if (write === undefined || !("rejected" in write) || write.rejected !== code) {
-      return violation("write", `the call ${write === undefined ? "was not recorded" : "rejected" in write ? `rejected with ${write.rejected}` : "resolved"}, not with ${code}`, law);
+      return violation(
+        "write",
+        `the call ${write === undefined ? "was not recorded" : "rejected" in write ? `rejected with ${write.rejected}` : "resolved"}, not with ${code}`,
+        law
+      );
     }
     return observed<{ unchanged: boolean }>(observations, "config.json")?.unchanged === true
       ? pass
@@ -1285,7 +1326,10 @@ oracleProperty({
         config.editConfig((current) => ({
           ...current,
           userPreferences: normalizeUserPreferences(
-            patches.reduce<unknown>((prefs, patch) => applyMergePatch(prefs, patch), current.userPreferences)
+            patches.reduce<unknown>(
+              (prefs, patch) => applyMergePatch(prefs, patch),
+              current.userPreferences
+            )
           ),
         }))
       ),

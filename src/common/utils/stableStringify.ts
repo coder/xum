@@ -12,7 +12,11 @@ export function stableStringify(value: unknown): string {
   return (
     JSON.stringify(value, (_key, member: unknown) =>
       isRecord(member)
-        ? Object.fromEntries(Object.keys(member).sort().map((key) => [key, member[key]]))
+        ? Object.fromEntries(
+            Object.keys(member)
+              .sort()
+              .map((key) => [key, member[key]])
+          )
         : member
     ) ?? "undefined"
   );
