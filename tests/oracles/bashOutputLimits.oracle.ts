@@ -43,9 +43,10 @@
  * script, `execute` resolves to a value that `BashToolResultSchema` accepts ("no throw, a valid
  * result").
  *
- * The model is the generated output itself: writes of lines built from a table of byte pieces
- * (words, multi-byte characters, tabs, SGR and other escapes, NUL, controls, invalid bytes) with
- * their line ends, each on stdout or stderr, and the status the command exits with. From it alone
+ * The model is the generated output itself: writes of runs of lines built from a table of byte
+ * pieces (words, multi-byte characters, tabs, SGR and other escapes, NUL, controls, invalid bytes)
+ * with their line ends, each on stdout or stderr (a run may join the write before it, so a chunk
+ * can hold different lines), and the status the command exits with. From it alone
  * the model computes each line's safe text (with its own UTF-8 table, Unicode 15 Table 3-7), the
  * raw byte counts, the first limit passed and where a hard limit stops reading. Foreground
  * histories run the real `createBashTool` on a scripted runtime that hands the writes over in
@@ -192,6 +193,7 @@ const overStates = [
   "a hard stop at a long line",
   "a hard stop at the file limit",
   "a display limit before a hard stop",
+  "a hard stop with a keepable line after it in its chunk",
   "an endless command",
 ];
 oracleProperty({

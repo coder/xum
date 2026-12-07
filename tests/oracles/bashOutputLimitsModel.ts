@@ -253,13 +253,18 @@ export function safeText(bytes: Bytes): string {
 
 export type Stream = 0 | 1;
 
-/** A write: one line (pieces after "x" padding up to `size` bytes), `repeat` times. */
+/**
+ * A run of one line (pieces after "x" padding up to `size` bytes), `repeat` times. Each run is a
+ * write of its own, unless it joins the write before it on the same stream: then one chunk can
+ * hold the end of one line and different lines after it.
+ */
 export interface Segment {
   pieces: number[];
   size: number;
   end: number;
   repeat: number;
   stream: number;
+  joins: boolean;
 }
 export interface ForegroundHistory {
   segments: Segment[];
@@ -293,6 +298,7 @@ export const segmentArb: fc.Arbitrary<Segment> = fc.record({
     { weight: 1, arbitrary: fc.integer({ min: 1, max: 2400 }) }
   ),
   stream: fc.nat({ max: 1 }),
+  joins: fc.boolean(),
 });
 export const MAX_SEGMENTS = 4;
 export const foregroundArb: fc.Arbitrary<ForegroundHistory> = fc.record({
@@ -330,7 +336,9 @@ export function lineBytes(segment: Segment, end: number): number[] {
  * stream writes again later (no line end, or a CR that a later LF could join) has no promised
  * order against the other stream's lines, so such a write's last line ends with LF instead. An
  * endless command's last write fills the plan, and the command writes that line on past it (an
- * empty line written forever writes nothing, so that command is not endless).
+ * empty line written forever writes nothing, so that command is not endless). A run that joins
+ * the write before it on the same stream extends that write; the stream's bytes stay the same,
+ * only the chunks change.
  */
 export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
   let planned = 0;
@@ -338,7 +346,7 @@ export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
   const endlessLine = history.endless
     ? lineBytes(history.segments[last], history.segments[last].end)
     : [];
-  const writes = history.segments.map((segment, index): Write => {
+  const runs = history.segments.map((segment, index): Write => {
     const stream = segment.stream as Stream;
     const next = history.segments[index + 1];
     const resumesLater =
@@ -359,6 +367,15 @@ export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
     }
     planned += bytes.length;
     return { stream, bytes };
+  });
+  const writes: Write[] = [];
+  runs.forEach((run, index) => {
+    const before = writes.at(-1);
+    if (history.segments[index].joins && before?.stream === run.stream) {
+      writes[writes.length - 1] = { stream: run.stream, bytes: [...before.bytes, ...run.bytes] };
+    } else {
+      writes.push(run);
+    }
   });
   return {
     writes,
@@ -515,13 +532,15 @@ export interface Chunk {
   start: number;
 }
 
+/** The size of a write's chunks: the plan's, or larger so the write has at most 400 chunks. */
+function chunkSize(plan: ForegroundPlan, write: Write): number {
+  return Math.max(CHUNK_SIZES[plan.chunk], Math.ceil(write.bytes.length / MAX_CHUNKS_PER_WRITE));
+}
+
 /** Every chunk the command can write: its writes', then an endless command's tail to its ceiling. */
 export function chunksOf(plan: ForegroundPlan): Chunk[] {
   const chunks = plan.writes.flatMap((write, index) => {
-    const size = Math.max(
-      CHUNK_SIZES[plan.chunk],
-      Math.ceil(write.bytes.length / MAX_CHUNKS_PER_WRITE)
-    );
+    const size = chunkSize(plan, write);
     const own: Chunk[] = [];
     for (let at = 0; at < write.bytes.length; at += size) {
       own.push({
@@ -898,15 +917,37 @@ export function readNote(note: string): NoteClaims {
 /** True when some chunk ends with a CR whose LF opens the next chunk of the same write. */
 export function splitsCrlf(plan: ForegroundPlan): boolean {
   return plan.writes.some((write) => {
-    const size = Math.max(
-      CHUNK_SIZES[plan.chunk],
-      Math.ceil(write.bytes.length / MAX_CHUNKS_PER_WRITE)
-    );
+    const size = chunkSize(plan, write);
     for (let at = size; at < write.bytes.length; at += size) {
       if (write.bytes[at - 1] === 0x0d && write.bytes[at] === 0x0a) return true;
     }
     return false;
   });
+}
+
+/**
+ * True when the line reading stops at lies in one chunk, and that chunk also ends a later line
+ * that passes no hard limit: the tool reads that line in the same chunk, and it must not undo the
+ * stop.
+ */
+export function keepableLineAfterTheStop(plan: ForegroundPlan, fileLines: number): boolean {
+  const lines = outputLines(plan);
+  const stop = lines[fileLines];
+  const size = chunkSize(plan, plan.writes[stop.write]);
+  const chunkStart = Math.floor(stop.lastByte / size) * size;
+  if (stop.lastByte + 1 - stop.ending - stop.bytes.length < chunkStart) return false;
+  const kept = lines
+    .slice(0, fileLines)
+    .reduce((sum, line) => sum + line.bytes.length + line.ending, 0);
+  return lines
+    .slice(fileLines + 1)
+    .some(
+      (line) =>
+        line.write === stop.write &&
+        line.lastByte < chunkStart + size &&
+        line.bytes.length <= MAX_LINE_BYTES &&
+        kept + line.bytes.length + line.ending <= MAX_FILE_BYTES
+    );
 }
 
 export function foregroundReached(plan: ForegroundPlan, expected: Expected): string[] {
@@ -930,6 +971,9 @@ export function foregroundReached(plan: ForegroundPlan, expected: Expected): str
       expected.over.first[0].line !== expected.over.stop[0].line
     ) {
       states.push("a display limit before a hard stop");
+    }
+    if (keepableLineAfterTheStop(plan, expected.over.fileLines)) {
+      states.push("a hard stop with a keepable line after it in its chunk");
     }
   }
   if (lines.some((line) => line.ending === 2)) states.push("a CRLF line end");
@@ -965,6 +1009,7 @@ export const FOREGROUND_STATES = [
   "a hard stop at a long line",
   "a hard stop at the file limit",
   "a display limit before a hard stop",
+  "a hard stop with a keepable line after it in its chunk",
   "a CRLF line end",
   "a CRLF across chunks",
   "a lone CR",
@@ -990,8 +1035,9 @@ export const segment = (
   size: number,
   end: number,
   repeat: number,
-  stream = 0
-): Segment => ({ pieces, size, end, repeat, stream });
+  stream = 0,
+  joins = false
+): Segment => ({ pieces, size, end, repeat, stream, joins });
 export const CHUNK_OF_64 = CHUNK_SIZES.indexOf(64);
 
 /** A constructed foreground history: the base's status and chunk size, unless it names its own. */
@@ -1176,6 +1222,33 @@ export const OVER_HISTORIES = [
       status: 0,
       chunk: CHUNK_SIZES.indexOf(65536),
     }),
+  },
+  {
+    // The short lines come in the chunk of the long line: reading one must not undo the stop.
+    name: "a long line, then short lines in its chunk",
+    enters: [
+      "a hard stop at a long line",
+      "a hard stop with a keepable line after it in its chunk",
+    ],
+    build: built([segment([], 1025, END.lf, 1), segment([PIECE.word], 0, END.lf, 3, 0, true)], {
+      chunk: CHUNK_SIZES.indexOf(4096),
+    }),
+  },
+  {
+    name: "a file-limit stop, then short lines in its chunk",
+    enters: [
+      "a hard stop at the file limit",
+      "a display limit before a hard stop",
+      "a hard stop with a keepable line after it in its chunk",
+    ],
+    build: built(
+      [
+        segment([], 1023, END.lf, 99),
+        segment([], 1024, END.lf, 1, 0, true),
+        segment([PIECE.word], 0, END.lf, 2, 0, true),
+      ],
+      { chunk: CHUNK_SIZES.indexOf(65536) }
+    ),
   },
 ];
 
