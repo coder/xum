@@ -24,7 +24,14 @@ import { getModelStats, getModelStatsResolved } from "@/common/utils/tokens/mode
 import type { MuxMessage } from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
 import { Ok } from "@/common/types/result";
-import { CODER_URL, LEVELS, record, type Fields, type Level, type Prior } from "./thinkingWireModel";
+import {
+  CODER_URL,
+  LEVELS,
+  record,
+  type Fields,
+  type Level,
+  type Prior,
+} from "./thinkingWireModel";
 
 // A base URL from the host moves a route, and a host key must never reach a recorded request.
 for (const name of [
