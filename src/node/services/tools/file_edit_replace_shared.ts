@@ -141,53 +141,64 @@ export interface LineBreakView {
   text: string;
   /**
    * Turns `parts` (the text before, between and after copies `gap` characters long, in order) into
-   * the file's own text, in place: each break the file spells otherwise is spelled back, and one
-   * inside a copy goes with the copy.
+   * the file's own text, in place: each becomes the slice of the file it covers, so each break the
+   * file spells otherwise is spelled back, and one inside a copy goes with the copy.
    */
   restore: (parts: string[], gap: number) => void;
 }
 
 // The breaks a file of each style spells otherwise, one character each: a lone `\r` or `\n` in a
-// CRLF file, and a `\r` in an LF file (which has no `\r\n`).
-const OTHER_BREAKS: Record<FileEol, RegExp> = { "\r\n": /\r(?!\n)|(?<!\r)\n/, "\n": /\r/ };
+// CRLF file, and a `\r` in an LF file (which has no `\r\n`). A string splits a megabyte of them
+// in about half the time a pattern takes.
+const OTHER_BREAKS: Record<FileEol, string | RegExp> = { "\r\n": /\r(?!\n)|(?<!\r)\n/, "\n": "\r" };
 
 export function lineBreakView(content: string): LineBreakView {
   const eol = detectFileEol(content);
   // The file between the breaks it spells otherwise. A file that spells every break one way is
-  // one run, its own text, and `restore` has nothing to do (Codex security review: a view that
+  // one run, its own text, and `restore` only slices it (Codex security review: a view that
   // spelled every break as LF cost a 1 MiB CRLF file 2 to 4 times what main's search took).
   const runs = content.split(OTHER_BREAKS[eol]);
   return {
     eol,
     text: runs.join(eol),
     restore: (parts, gap) => {
+      // An other break is one character of the file and `eol.length` of `text`. A part that holds
+      // one becomes the slice of the file it covers, found by counting the other breaks before
+      // its ends; a part that holds none is the file's text already. Nothing is built per break
+      // (Codex security review: spelling a megabyte of lone `\r` back one at a time took 1.26 s
+      // and +80 MiB RSS).
+      const longer = eol.length - 1;
+      // Where parts[k] starts in `text` and its length there; once an other break is found
+      // inside it, where it starts in the file (until then -1), and the other breaks up to the
+      // last one inside it.
       let k = 0;
-      // Where parts[k] starts in `text`, and parts[k] up to `from` as the file spells it.
       let start = 0;
-      let done = "";
-      let from = 0;
-      // Where the next other break is in `text`, and in the file.
+      let length = parts[0].length;
+      let from = -1;
+      let through = 0;
+      const finish = () => {
+        if (from !== -1) parts[k] = content.slice(from, start + length - through * longer);
+      };
+      // Where other break i starts in `text`.
       let at = 0;
-      let atFile = 0;
       for (let i = 0; i !== runs.length - 1; i++) {
         at += runs[i].length;
-        atFile += runs[i].length;
         // Finish the parts, and pass the copies, that end before it.
-        while (start + parts[k].length + gap <= at) {
-          start += parts[k].length + gap;
-          parts[k] = done + parts[k].slice(from);
+        while (start + length + gap <= at) {
+          finish();
+          start += length + gap;
           k++;
-          done = "";
-          from = 0;
+          length = parts[k].length;
+          from = -1;
         }
-        if (at < start + parts[k].length) {
-          done += parts[k].slice(from, at - start) + content[atFile];
-          from = at - start + eol.length;
+        // One inside a copy goes with the copy.
+        if (at < start + length) {
+          if (from === -1) from = start - i * longer;
+          through = i + 1;
         }
         at += eol.length;
-        atFile++;
       }
-      parts[k] = done + parts[k].slice(from);
+      finish();
     },
   };
 }
