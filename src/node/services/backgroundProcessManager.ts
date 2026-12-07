@@ -512,8 +512,11 @@ interface BackgroundOutputPage {
   shownLines: number;
   /** Raw output this read leaves for the next one; it starts at the first line not returned. */
   unread: string;
-  /** True when the read stopped at the cap with complete lines still unread. */
-  capped: boolean;
+  /**
+   * True when the read stopped at the cap with complete lines still unread. A read whose window
+   * ends inside output.log is capped whatever this says.
+   */
+  capped?: boolean;
   /** Set when `unread` starts with the tail of a line split by this read or an earlier one. */
   unreadLineDecision: SplitLineDecision | undefined;
   /** True when this read decided a line longer than the window on its head. */
@@ -567,7 +570,7 @@ function takeBackgroundOutputPage(
  * one when the page took no line (the split line is still the first unread line); else none.
  */
 function nextLineDecision(
-  splitLine: boolean,
+  splitLine: true | undefined,
   tookNoLine: boolean,
   decision: SplitLineDecision | undefined
 ): SplitLineDecision | undefined {
@@ -591,7 +594,6 @@ function takeLinePastWindow(
     output: kept ? head : "",
     shownLines: kept ? 1 : 0,
     unread: line.slice(head.length),
-    capped: true,
     unreadLineDecision: kept ? "kept" : "dropped",
     decidedOnHead: decision == null,
   };
@@ -616,7 +618,7 @@ function pageLineFilter(
 function takeLinesWithinByteCap(
   lines: string[],
   keepLine: (line: string, index: number) => boolean
-): { shown: string[]; rest: string[]; splitLine: boolean } {
+): { shown: string[]; rest: string[]; splitLine?: true } {
   const shown: string[] = [];
   let bytes = 0;
   for (let index = 0; index < lines.length; index++) {
@@ -628,12 +630,12 @@ function takeLinesWithinByteCap(
       bytes += lineBytes;
       continue;
     }
-    if (shown.length > 0) return { shown, rest: lines.slice(index), splitLine: false };
+    if (shown.length > 0) return { shown, rest: lines.slice(index) };
     const head = truncateUtf8Prefix(line, BASH_MAX_TOTAL_BYTES);
     const tail = [line.slice(head.length), ...lines.slice(index + 1)];
     return { shown: [head], rest: tail, splitLine: true };
   }
-  return { shown, rest: [], splitLine: false };
+  return { shown, rest: [] };
 }
 
 /** Identifies a read's filter mode, so a split line's decision is reused only under it. */
@@ -657,10 +659,9 @@ function formatCappedReadNote(
   unreadBytes: number,
   continuesLine: boolean,
   toolName: string,
-  filter: string | undefined,
-  filterExclude: boolean | undefined
+  /** The read's filter arguments, which the next-read call repeats (see formatFilterArgs). */
+  filterArgs: string
 ): string {
-  const filterArgs = formatFilterArgs(filter, filterExclude);
   const call =
     toolName === "task_await"
       ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
@@ -2928,7 +2929,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       keepLine
     );
     // Capped too when output.log goes on past the window.
-    const capped = page.capped || !window.reachedEnd;
+    const capped = page.capped === true || !window.reachedEnd;
     proc.incompleteLineBuffer = page.unread;
     proc.unreadLineDecision = page.unreadLineDecision;
     proc.lastReadCapped = capped;
@@ -2999,8 +3000,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           unreadBytes,
           page.unreadLineDecision === "kept",
           pollingToolName,
-          filter,
-          filterExclude
+          formatFilterArgs(filter, filterExclude)
         )
       : formatPollingNote(callCount, filterExclude, currentStatus === "running", pollingToolName);
 

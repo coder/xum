@@ -763,9 +763,10 @@ const SGR_SEQUENCE = /\x1b\[[0-9;:]*m/g;
 const UNSAFE_CHARACTER = /[\u0000-\u0008\u000a-\u001f\u007f\ufffd]/g;
 
 const escapeBytes = (text: string, encoding: BufferEncoding): string =>
-  Array.from(Buffer.from(text, encoding), (byte) => `\\x${byte.toString(16).padStart(2, "0")}`).join(
-    ""
-  );
+  Array.from(
+    Buffer.from(text, encoding),
+    (byte) => `\\x${byte.toString(16).padStart(2, "0")}`
+  ).join("");
 
 /**
  * A line's text as the model sees it, from its bytes (one Latin-1 character per byte). Each
@@ -880,47 +881,36 @@ function takeEndedLines(text: string, handler: LineHandler): string {
   return text.slice(start);
 }
 
+/** The reads consumeOutputStream makes of one output stream. */
+interface ChunkReader {
+  read: () => Promise<{ done: true; value?: undefined } | { done: false; value: Uint8Array }>;
+  cancel: () => Promise<void>;
+}
+
 /**
- * Reads one output stream into lines for the handler, and hands each chunk to `onChunk` as it
- * comes. An open line that already passes a hard limit stops reading at once, so output that
- * never ends a line cannot grow without bound.
+ * Reads one output stream into lines for the handler. An open line that already passes a hard
+ * limit stops reading at once, so output that never ends a line cannot grow without bound.
  */
-async function consumeOutputStream(
-  stream: ReadableStream<Uint8Array>,
-  handler: LineHandler,
-  onChunk: (bytes: Uint8Array) => void,
-  abortSignal: AbortSignal | undefined
-): Promise<void> {
-  const reader = stream.getReader();
-  // Cancelling the reader interrupts a read() that waits on a command that writes nothing.
-  const cancel = () => {
-    reader.cancel().catch(() => undefined);
-  };
-  abortSignal?.addEventListener("abort", cancel);
-  try {
-    // The bytes of the line not ended yet, one Latin-1 character per byte.
-    let open = "";
-    while (!handler.stopped()) {
-      const { value, done } = await reader.read();
-      if (done) {
-        // At the end, a CR that a next chunk could have joined to an LF ends the last line.
-        if (open.endsWith("\r")) handler.add(open.slice(0, -1), 1);
-        else if (open !== "") handler.add(open, 0);
-        return;
-      }
-      onChunk(value);
-      open = takeEndedLines(
-        open + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"),
-        handler
-      );
-      const content = open.endsWith("\r") ? open.slice(0, -1) : open;
-      if (handler.passesHardLimit(content.length)) handler.add(content, 0);
+async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): Promise<void> {
+  // The bytes of the line not ended yet, one Latin-1 character per byte.
+  let open = "";
+  while (!handler.stopped()) {
+    const { value, done } = await reader.read();
+    if (done) {
+      // At the end, a CR that a next chunk could have joined to an LF ends the last line.
+      if (open.endsWith("\r")) handler.add(open.slice(0, -1), 1);
+      else if (open !== "") handler.add(open, 0);
+      return;
     }
-    // A hard limit stopped reading: the closed stream stops the command at its next write.
-    await reader.cancel().catch(() => undefined);
-  } finally {
-    abortSignal?.removeEventListener("abort", cancel);
+    open = takeEndedLines(
+      open + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"),
+      handler
+    );
+    const content = open.endsWith("\r") ? open.slice(0, -1) : open;
+    if (handler.passesHardLimit(content.length)) handler.add(content, 0);
   }
+  // A hard limit stopped reading: the closed stream stops the command at its next write.
+  await reader.cancel().catch(() => undefined);
 }
 
 /**
@@ -1651,22 +1641,36 @@ ${scriptWithEnv}`;
         }
       };
 
-      // Reads one stream into the line handler. The live UI output is decoded as it streams, so a
-      // character split across chunks stays whole.
+      // Reads one stream into the line handler, and shows each chunk as live UI output, decoded as
+      // it streams so a character split across chunks stays whole.
       const consumeStream = async (
         stream: ReadableStream<Uint8Array>,
         isError: boolean
       ): Promise<void> => {
+        const reader = stream.getReader();
         const decoder = new TextDecoder("utf-8");
+        // Cancelling the reader interrupts a read() that waits on a command that writes nothing.
+        const cancel = () => {
+          reader.cancel().catch(() => undefined);
+        };
+        abortSignal?.addEventListener("abort", cancel);
         try {
           await consumeOutputStream(
-            stream,
-            lineHandler,
-            (bytes) => appendLiveOutput(isError, decoder.decode(bytes, { stream: true })),
-            abortSignal
+            {
+              read: async () => {
+                const chunk = await reader.read();
+                appendLiveOutput(
+                  isError,
+                  chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true })
+                );
+                return chunk;
+              },
+              cancel: () => reader.cancel(),
+            },
+            lineHandler
           );
         } finally {
-          appendLiveOutput(isError, decoder.decode());
+          abortSignal?.removeEventListener("abort", cancel);
         }
       };
 

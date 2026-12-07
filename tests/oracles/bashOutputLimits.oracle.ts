@@ -51,13 +51,17 @@
  * histories run the real `createBashTool` on a scripted runtime that hands the writes over in
  * chunks of a chosen size, switches streams only after the tool read the previous write, and dies
  * with status 141 (SIGPIPE) when the tool closes its streams before it wrote everything, as a
- * shell builtin does. Background histories run real processes under a real
+ * shell builtin does. The command keeps its own record of that broken pipe and of the bytes it
+ * got written, which says whether the tool stopped reading where its note says; an endless
+ * command (as `yes`) writes its last line on to a fixed ceiling, and marks itself not stopped if
+ * it gets there. Background histories run real processes under a real
  * `BackgroundProcessManager`, read after exit or while the process waits on a gate file.
  *
  * Limits: the time order of lines across stdout and stderr is not promised, so a line left open
  * (no line end, or a CR that may start a CRLF) when the other stream writes is not generated. A
  * command that ignores SIGPIPE is not modeled. Background pages are decoded text, not safe text,
- * and filtered reads, monitors and the truncate policy (IPC) are not checked. The report trims
+ * and so is the output of the truncate policy (IPC), whose callers parse it; filtered reads,
+ * monitors and the truncate policy are not checked. The report trims
  * trailing whitespace from the output it fences.
  */
 
@@ -101,7 +105,11 @@ import {
   WITHIN,
   WITHIN_HISTORIES,
   withResult,
+  type WriterRecord,
 } from "./bashOutputLimitsModel";
+
+const ORACLE_LEAD =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 
 const withinStates = [
   "within the limits",
@@ -125,9 +133,9 @@ oracleProperty({
   law: {
     statement:
       "For every foreground output within the limits (at most 300 lines, each at most 1024 bytes, at most 16384 bytes in all, counted as written, a CRLF being one line end), the result's output is the output's safe text (ANSI SGR stripped, every C0 control but tab, DEL, U+FFFD and byte outside UTF-8 shown as \\xHH escapes of its bytes) with LF line ends and one final line end dropped, the result has no overflow note, and sanitizeUnknownForProviderOutput leaves that output unchanged.",
-    authority: `${DESCRIPTION}, read for its converse; bash.ts's splitter comment ("support both \\n and \\r\\n"); providerOutputSanitization.ts ("any other string keeps its full length"). ${DECISION}: exactly 300 lines and exactly 16384 bytes pass, bytes counted as written (DQ1 A); a CRLF is one line end shown as LF, a lone CR stays a line end (DQ2 A); bash makes its text safe character by character and counts the limits on raw bytes (DQ4 B).`,
+    authority: `${DESCRIPTION}, read for its converse; bash.ts's splitter comment ("support both \\n and \\r\\n"); providerOutputSanitization.ts ("any other string keeps its full length"). ${DECISION}: exactly 300 lines and exactly 16384 bytes pass, bytes counted as written (DQ1 A); a CRLF is one line end shown as LF, a lone CR stays a line end (DQ2 A); bash makes its text safe character by character and counts the limits on raw bytes (DQ4 B). ${ORACLE_LEAD}: the truncate policy of IPC executeBash keeps the decoded text.`,
     limits:
-      "The time order of lines across stdout and stderr is not checked: streams switch only after the tool read the previous write, and a line left open at a switch is not generated.",
+      "The time order of lines across stdout and stderr is not checked: streams switch only after the tool read the previous write, and a line left open at a switch is not generated. Safe text is promised for the result the model sees; the truncate policy of IPC executeBash keeps the decoded text, because its callers parse the output.",
   },
   timeout: 300_000,
   histories: {
@@ -170,6 +178,7 @@ const overStates = [
   "a hard stop at a long line",
   "a hard stop at the file limit",
   "a display limit before a hard stop",
+  "an endless command",
 ];
 oracleProperty({
   id: "bash-output-over-a-limit",
@@ -182,9 +191,9 @@ oracleProperty({
   law: {
     statement:
       "For every foreground output over a limit, the result's output is \"\", the note's [OUTPUT OVERFLOW - ...] line names the first limit passed with its line and numbers, and the file at the note's path holds the safe text of the output's first N lines, LF-joined, N being the count the note gives: every line (\"Full output (N lines)\"), unless the note says that reading stopped at line N + 1 and names the hard limit it passed there (a line over 1024 bytes, or a total over 102400 bytes).",
-    authority: `${DESCRIPTION} ("FAILS with no partial output"), and its note sentence ("the result's note then names the limit and the file that holds the output"). ${DECISION}: when the file is not the full output, the note says where it stopped (line K, which limit) and that the file holds the first N lines (DQ3 A); the limits count raw bytes as written (DQ1 A, DQ4 B).`,
+    authority: `${DESCRIPTION} ("FAILS with no partial output"), and its note sentence ("the result's note then names the limit and the file that holds the output"). ${DECISION}: when the file is not the full output, the note says where it stopped (line K, which limit) and that the file holds the first N lines (DQ3 A); the limits count raw bytes as written (DQ1 A, DQ4 B). ${ORACLE_LEAD}: the note's "reading stopped" is checked against the command's record of a broken pipe and the bytes it got written, and an endless command writes to a fixed ceiling and marks itself not stopped.`,
     limits:
-      "The tool may stop reading inside a line that passes a hard limit, so a hard limit's count is any count past the limit up to the whole line's; when two limits pass at one line, the note may name either.",
+      "The tool may stop reading inside a line that passes a hard limit, so a hard limit's count is any count past the limit up to the whole line's; when two limits pass at one line, the note may name either. That reading stopped is read off the command's own record, not a timing: it may get written the chunk that ends line N + 1 and two more (one when a CR may start a CRLF, one its reader buffers), and an endless command writes at most 1024000 bytes, then exits marked not stopped. The file must keep its output while another call of the stream overflows too.",
   },
   timeout: 300_000,
   histories: {
@@ -209,6 +218,20 @@ oracleProperty({
         ...result,
         output: Array.from({ length: 300 }, () => "word ").join("\n"),
       })),
+    },
+    {
+      name: "the tool reads an endless command to its ceiling",
+      law: OVER,
+      history: { constructed: "endless short lines in 64 KiB chunks, exit 7" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "writer"
+            ? {
+                ...observation,
+                value: { ...(observation.value as WriterRecord), notStopped: true },
+              }
+            : observation
+        ),
     },
     {
       name: "the note claims every line when the file holds the first 5",
@@ -272,7 +295,10 @@ oracleProperty({
 const noThrowStates = ["within the limits", "over a display limit", "a hard stop at a long line"];
 oracleProperty({
   id: "bash-output-valid-result",
-  owns: ["src/node/services/tools/bash.ts#formatResult", "src/node/services/tools/bash.ts#overflowToTempFile"],
+  owns: [
+    "src/node/services/tools/bash.ts#formatResult",
+    "src/node/services/tools/bash.ts#overflowToTempFile",
+  ],
   law: {
     statement:
       "For every foreground script, execute resolves to a value that BashToolResultSchema accepts.",

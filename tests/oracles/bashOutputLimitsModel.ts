@@ -31,6 +31,19 @@ export const MAX_FILE_BYTES = 102400;
 export const PAGE_BYTES = 16384;
 /** The status a shell gets from SIGPIPE: 128 + 13. */
 export const SIGPIPE_STATUS = 141;
+/**
+ * How much an endless command writes at most: ten times the file limit. A tool that stops reading
+ * at a hard limit closes its streams long before; one that reads on lets the command reach this
+ * ceiling, and the command then exits and marks itself not stopped.
+ */
+export const ENDLESS_CEILING = 10 * MAX_FILE_BYTES;
+/** The block an endless command writes past its plan: a pipe's 64 KiB, or one line if longer. */
+export const ENDLESS_BLOCK_BYTES = 65536;
+/**
+ * The chunks the tool may get the command to write past the chunk that ends the stop line: the
+ * next one when that line ends in a CR (a CRLF may follow), and one its stream reader buffers.
+ */
+export const CHUNKS_PAST_THE_STOP = 2;
 
 /** The trace a check reads. */
 export type Observations = readonly { checkpoint: string; value: unknown }[];
@@ -252,6 +265,8 @@ export interface ForegroundHistory {
   segments: Segment[];
   status: number;
   chunk: number;
+  /** The command writes its last segment's line until its streams close (as `yes` does). */
+  endless: boolean;
 }
 
 /** The chunk sizes the scripted runtime hands writes over in, a pipe's 64 KiB included. */
@@ -284,6 +299,10 @@ export const foregroundArb: fc.Arbitrary<ForegroundHistory> = fc.record({
   segments: fc.array(segmentArb, { minLength: 1, maxLength: MAX_SEGMENTS }),
   status: fc.constantFrom(...STATUSES),
   chunk: fc.nat({ max: CHUNK_SIZES.length - 1 }),
+  endless: fc.oneof(
+    { weight: 5, arbitrary: fc.constant(false) },
+    { weight: 1, arbitrary: fc.constant(true) }
+  ),
 });
 
 /** A write as the command makes it: its stream and its bytes. */
@@ -295,6 +314,8 @@ export interface ForegroundPlan {
   writes: Write[];
   status: number;
   chunk: number;
+  /** The line an endless command keeps writing past its writes, or null for a command that ends. */
+  endlessLine: Bytes | null;
 }
 
 /** A line's bytes: "x" padding up to `size` bytes, then the pieces, then the line end. */
@@ -307,10 +328,16 @@ export function lineBytes(segment: Segment, end: number): number[] {
 /**
  * The writes of a history. Legality: a line left open when the other stream writes and this
  * stream writes again later (no line end, or a CR that a later LF could join) has no promised
- * order against the other stream's lines, so such a write's last line ends with LF instead.
+ * order against the other stream's lines, so such a write's last line ends with LF instead. An
+ * endless command's last write fills the plan, and the command writes that line on past it (an
+ * empty line written forever writes nothing, so that command is not endless).
  */
 export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
   let planned = 0;
+  const last = history.segments.length - 1;
+  const endlessLine = history.endless
+    ? lineBytes(history.segments[last], history.segments[last].end)
+    : [];
   const writes = history.segments.map((segment, index): Write => {
     const stream = segment.stream as Stream;
     const next = history.segments[index + 1];
@@ -321,9 +348,10 @@ export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
     const closedEnd = resumesLater && (segment.end === END.cr || segment.end === END.none);
     const line = lineBytes(segment, segment.end);
     // Past twice the file limit nothing more is read, so a write stops there.
+    const repeat = endlessLine.length > 0 && index === last ? Infinity : segment.repeat;
     const copies = Math.max(
       1,
-      Math.min(segment.repeat, Math.floor((MAX_PLAN_BYTES - planned) / Math.max(line.length, 1)))
+      Math.min(repeat, Math.floor((MAX_PLAN_BYTES - planned) / Math.max(line.length, 1)))
     );
     const bytes: number[] = [];
     for (let copy = 0; copy < copies; copy++) {
@@ -332,7 +360,12 @@ export function resolveForeground(history: ForegroundHistory): ForegroundPlan {
     planned += bytes.length;
     return { stream, bytes };
   });
-  return { writes, status: history.status, chunk: history.chunk };
+  return {
+    writes,
+    status: history.status,
+    chunk: history.chunk,
+    endlessLine: endlessLine.length > 0 ? endlessLine : null,
+  };
 }
 
 /** One line of the output: its content bytes, the bytes of its line end, and its stream. */
@@ -342,6 +375,8 @@ export interface OutputLine {
   stream: Stream;
   /** The write that holds the line's last byte, which orders it against the other stream. */
   write: number;
+  /** Where in that write the line's last byte (its line end's, when it has one) is. */
+  lastByte: number;
 }
 
 /**
@@ -354,19 +389,27 @@ export function outputLines(plan: ForegroundPlan): OutputLine[] {
   for (const stream of [0, 1] as const) {
     const bytes: number[] = [];
     const writeOf: number[] = [];
+    const offsetOf: number[] = [];
     plan.writes.forEach((write, index) => {
       if (write.stream !== stream) return;
-      for (const byte of write.bytes) {
+      write.bytes.forEach((byte, offset) => {
         bytes.push(byte);
         writeOf.push(index);
-      }
+        offsetOf.push(offset);
+      });
     });
     let start = 0;
     for (let at = 0; at < bytes.length; at++) {
       if (bytes[at] !== 0x0a && bytes[at] !== 0x0d) continue;
       const ending = bytes[at] === 0x0d && bytes[at + 1] === 0x0a ? 2 : 1;
       const last = at + ending - 1;
-      lines.push({ bytes: bytes.slice(start, at), ending, stream, write: writeOf[last] });
+      lines.push({
+        bytes: bytes.slice(start, at),
+        ending,
+        stream,
+        write: writeOf[last],
+        lastByte: offsetOf[last],
+      });
       at = last;
       start = at + 1;
     }
@@ -376,6 +419,7 @@ export function outputLines(plan: ForegroundPlan): OutputLine[] {
         ending: 0,
         stream,
         write: writeOf[bytes.length - 1],
+        lastByte: offsetOf[bytes.length - 1],
       });
     }
   }
@@ -466,23 +510,59 @@ export function foregroundModel(plan: ForegroundPlan): Expected {
 export interface Chunk {
   stream: Stream;
   bytes: Uint8Array;
+  /** The write the chunk belongs to (-1 past an endless command's writes), and where it starts. */
+  write: number;
+  start: number;
 }
 
+/** Every chunk the command can write: its writes', then an endless command's tail to its ceiling. */
 export function chunksOf(plan: ForegroundPlan): Chunk[] {
-  return plan.writes.flatMap((write) => {
+  const chunks = plan.writes.flatMap((write, index) => {
     const size = Math.max(
       CHUNK_SIZES[plan.chunk],
       Math.ceil(write.bytes.length / MAX_CHUNKS_PER_WRITE)
     );
-    const chunks: Chunk[] = [];
+    const own: Chunk[] = [];
     for (let at = 0; at < write.bytes.length; at += size) {
-      chunks.push({
+      own.push({
         stream: write.stream,
         bytes: Uint8Array.from(write.bytes.slice(at, at + size)),
+        write: index,
+        start: at,
       });
     }
-    return chunks;
+    return own;
   });
+  if (plan.endlessLine === null) return chunks;
+  const line = plan.endlessLine;
+  const block = Uint8Array.from(
+    Array.from({ length: Math.ceil(ENDLESS_BLOCK_BYTES / line.length) }, () => line).flat()
+  );
+  const stream = plan.writes[plan.writes.length - 1].stream;
+  let total = chunks.reduce((sum, chunk) => sum + chunk.bytes.length, 0);
+  while (total < ENDLESS_CEILING) {
+    chunks.push({ stream, bytes: block, write: -1, start: 0 });
+    total += block.length;
+  }
+  return chunks;
+}
+
+/**
+ * The most bytes the command may get written when the tool stops reading at the line after the
+ * file's last one: through the chunk that ends that line and CHUNKS_PAST_THE_STOP more.
+ */
+export function bytesThroughTheStop(plan: ForegroundPlan, fileLines: number): number {
+  const line = outputLines(plan)[fileLines];
+  const chunks = chunksOf(plan);
+  const ending = chunks.findIndex(
+    (chunk) =>
+      chunk.write === line.write &&
+      line.lastByte >= chunk.start &&
+      line.lastByte < chunk.start + chunk.bytes.length
+  );
+  return chunks
+    .slice(0, ending + 1 + CHUNKS_PAST_THE_STOP)
+    .reduce((sum, chunk) => sum + chunk.bytes.length, 0);
 }
 
 /**
@@ -492,10 +572,13 @@ export function chunksOf(plan: ForegroundPlan): Chunk[] {
  * soon as the command has nothing more to write to it. When the tool cancels the streams before
  * the command wrote everything, the command dies as a shell builtin does when its write hits a
  * closed pipe: status 141, nothing more written. Otherwise it exits with the plan's status once it
- * has written everything.
+ * has written everything; an endless command that gets there reached its ceiling, so the tool
+ * never stopped reading it. The command keeps its own record of that, not a timing.
  */
 export class ScriptedCommand {
   status: number | undefined;
+  /** The command's own record: a write hit a closed pipe, the bytes it got written, its ceiling. */
+  readonly record = { brokenPipe: false, bytesWritten: 0, notStopped: false };
   readonly exit: Promise<number>;
   private resolveExit!: (code: number) => void;
   private readonly queue: Chunk[];
@@ -510,7 +593,8 @@ export class ScriptedCommand {
 
   constructor(
     chunks: readonly Chunk[],
-    private readonly planned: number
+    private readonly planned: number,
+    private readonly endless: boolean
   ) {
     this.queue = [...chunks];
     this.turn = chunks[0]?.stream ?? 0;
@@ -542,7 +626,9 @@ export class ScriptedCommand {
           this.pump();
         },
         cancel: () => {
-          if (this.queue.length > 0) this.finish(SIGPIPE_STATUS);
+          if (this.queue.length === 0) return;
+          this.record.brokenPipe = true;
+          this.finish(SIGPIPE_STATUS);
         },
       },
       { highWaterMark: 0 }
@@ -570,9 +656,14 @@ export class ScriptedCommand {
     if (chunk === undefined) return;
     this.waiting[chunk.stream] = false;
     this.controllers[chunk.stream]?.enqueue(chunk.bytes);
+    this.record.bytesWritten += chunk.bytes.length;
     if (!this.queue.some((next) => next.stream === chunk.stream)) this.close(chunk.stream);
-    if (this.queue.length === 0) this.finish(this.planned);
-    else this.pump();
+    if (this.queue.length > 0) {
+      this.pump();
+      return;
+    }
+    this.record.notStopped = this.endless;
+    this.finish(this.planned);
   }
 
   private close(stream: Stream): void {
@@ -599,12 +690,16 @@ export class ScriptedCommand {
 export class ScriptedRuntime extends LocalRuntime {
   command: ScriptedCommand | undefined;
   readonly files = new Map<string, Uint8Array>();
-  next: { chunks: Chunk[]; status: number } = { chunks: [], status: 0 };
+  next: { chunks: Chunk[]; status: number; endless: boolean } = {
+    chunks: [],
+    status: 0,
+    endless: false,
+  };
 
   override exec(command: string, options: ExecOptions): Promise<ExecStream> {
     // The tool runs every script as `exec </dev/null` and the script; anything else is not ours.
     if (!command.startsWith("exec </dev/null")) return super.exec(command, options);
-    this.command = new ScriptedCommand(this.next.chunks, this.next.status);
+    this.command = new ScriptedCommand(this.next.chunks, this.next.status, this.next.endless);
     return Promise.resolve(this.command.streams());
   }
 
@@ -658,12 +753,24 @@ export function stableResult(
   return { result: stable, file: decoder.decode(files.get(named)) };
 }
 
+/** A later call's output, over the line count, that the driver runs after an overflow. */
+export const LATER_OVERFLOW: ForegroundPlan = {
+  writes: [{ stream: 0, bytes: ascii("later\n".repeat(MAX_LINES + 1)) }],
+  status: 0,
+  chunk: CHUNK_SIZES.indexOf(4096),
+  endlessLine: null,
+};
+
 export async function driveForeground(
   plan: ForegroundPlan,
   observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
   const runtime = new ScriptedRuntime(os.tmpdir());
-  runtime.next = { chunks: chunksOf(plan), status: plan.status };
+  runtime.next = {
+    chunks: chunksOf(plan),
+    status: plan.status,
+    endless: plan.endlessLine !== null,
+  };
   const config: ToolConfiguration = {
     cwd: os.tmpdir(),
     runtime,
@@ -674,12 +781,14 @@ export async function driveForeground(
     trusted: true,
   };
   const tool = createBashTool(config);
-  let result: unknown;
-  try {
-    result = await tool.execute?.(
+  const call = async (): Promise<unknown> =>
+    (await tool.execute?.(
       { script: "emit", run_in_background: false, display_name: "emit", timeout_secs: 60 },
       { toolCallId: "oracle-call", messages: [], context: undefined }
-    );
+    )) as unknown;
+  let result: unknown;
+  try {
+    result = await call();
   } catch (error) {
     observe("result", { threw: describeError(error) });
     return;
@@ -688,10 +797,18 @@ export async function driveForeground(
     observe("result", { threw: `execute resolved to ${String(result)}` });
     return;
   }
+  const command = runtime.command;
+  // The note's file must keep this output while the stream lasts: another call of the same
+  // stream that overflows too must not write over it.
+  if ("note" in result) {
+    runtime.next = { chunks: chunksOf(LATER_OVERFLOW), status: 0, endless: false };
+    await call();
+  }
   const stable = stableResult(result as ResultView, runtime.files);
   observe("result", { returned: stable.result });
   observe("file", stable.file);
-  observe("command", runtime.command?.status ?? null);
+  observe("command", command?.status ?? null);
+  observe("writer", command?.record ?? null);
   // What the provider gets: the sanitizer runs on every tool result before a request.
   observe("provider", (sanitizeUnknownForProviderOutput(result) as ResultView).output);
 }
@@ -836,6 +953,7 @@ export function foregroundReached(plan: ForegroundPlan, expected: Expected): str
   );
   if (streams.size === 2) states.push("both streams");
   else if (streams.has(1)) states.push("stderr only");
+  if (plan.endlessLine !== null) states.push("an endless command");
   return states;
 }
 
@@ -855,6 +973,7 @@ export const FOREGROUND_STATES = [
   "a failing command over a limit",
   "both streams",
   "stderr only",
+  "an endless command",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -885,6 +1004,7 @@ export const built =
     segments,
     status: overrides.status ?? base.status,
     chunk: overrides.chunk ?? base.chunk,
+    endless: overrides.endless ?? false,
   });
 
 export const WITHIN_HISTORIES = [
@@ -1014,6 +1134,38 @@ export const OVER_HISTORIES = [
     name: "150 KB of short lines",
     enters: ["a hard stop at the file limit", "a display limit before a hard stop"],
     build: built([segment([], 63, END.lf, 2400)]),
+  },
+  {
+    name: "an endless line with no line end",
+    enters: ["a hard stop at a long line", "an endless command"],
+    build: built([segment([PIECE.word], 80, END.none, 1)], { endless: true }),
+  },
+  {
+    name: "endless short lines in 64 KiB chunks, exit 7",
+    enters: [
+      "a hard stop at the file limit",
+      "a display limit before a hard stop",
+      "a failing command over a limit",
+      "an endless command",
+    ],
+    build: built([segment([PIECE.word], 0, END.lf, 1)], {
+      endless: true,
+      status: 7,
+      chunk: CHUNK_SIZES.indexOf(65536),
+    }),
+  },
+  {
+    name: "endless CR frames after a line on stderr",
+    enters: [
+      "a hard stop at the file limit",
+      "a display limit before a hard stop",
+      "a lone CR",
+      "both streams",
+      "an endless command",
+    ],
+    build: built([segment([PIECE.word], 0, END.lf, 1, 1), segment([PIECE.cjk], 0, END.cr, 1)], {
+      endless: true,
+    }),
   },
 ];
 
@@ -1184,7 +1336,7 @@ export async function readPages(
       exitCode: read.exitCode ?? null,
       note,
     });
-    if (note === null || !/Read the next part with/.test(note)) return pages;
+    if (!note?.includes("Read the next part with")) return pages;
     if (pages.length >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES} pages`);
   }
 }
@@ -1345,7 +1497,7 @@ export function backgroundReached(plan: BackgroundPlan): string[] {
     states.push("a line longer than the read window");
   if (lines.some((line) => utf8Length(line) > PAGE_BYTES && line.includes("é")))
     states.push("a long line of é");
-  if (/\n\n/.test(text.replace(/\n$/, ""))) states.push("blank lines");
+  if (text.replace(/\n$/, "").includes("\n\n")) states.push("blank lines");
   if (text.includes("```")) states.push("a fence in the output");
   if (!text.endsWith("\n") && text !== "") states.push("no final line end");
   return states;
@@ -1437,7 +1589,7 @@ export function checkWithin(
 
 /** "over a limit, no partial output, and the note tells the truth": the note's claims against the model and the file. */
 export function checkOver(
-  _plan: ForegroundPlan,
+  plan: ForegroundPlan,
   observations: Observations,
   expected: Expected
 ): Verdict {
@@ -1481,6 +1633,8 @@ export function checkOver(
         }
       );
     }
+    const stoppedReading = checkReadingStopped(plan, observations, over.fileLines);
+    if (stoppedReading !== undefined) return stoppedReading;
   } else if (claims.stopped !== undefined) {
     return violation(
       "result",
@@ -1488,7 +1642,7 @@ export function checkOver(
       OVER
     );
   }
-  if (fileClaim === undefined || fileClaim.file !== "<file>") {
+  if (fileClaim?.file !== "<file>") {
     return violation("result", "the note names no file the tool wrote", OVER);
   }
   return (
@@ -1502,6 +1656,41 @@ export function checkOver(
     ) ??
     pass
   );
+}
+
+export interface WriterRecord {
+  brokenPipe: boolean;
+  bytesWritten: number;
+  notStopped: boolean;
+}
+
+/**
+ * The note's "reading stopped" against the command's own record: an endless command must not
+ * reach its ceiling, and no command may get more written than the chunks through the stop.
+ */
+export function checkReadingStopped(
+  plan: ForegroundPlan,
+  observations: Observations,
+  fileLines: number
+): Verdict | undefined {
+  const writer = observedAt(observations, "writer") as WriterRecord | null | undefined;
+  if (writer == null) return violation("writer", "the command kept no record", OVER);
+  if (writer.notStopped) {
+    return violation(
+      "writer",
+      "the note says reading stopped, but the endless command wrote to its ceiling: the tool read on",
+      OVER
+    );
+  }
+  const bound = bytesThroughTheStop(plan, fileLines);
+  return writer.bytesWritten > bound
+    ? violation(
+        "writer",
+        `the note says reading stopped at line ${fileLines + 1}, but the command got ${writer.bytesWritten} bytes written, past the ${bound} through the stop`,
+        OVER,
+        { actual: writer, expected: { bytesWrittenAtMost: bound } }
+      )
+    : undefined;
 }
 
 /** "the status is the command's": the result's status against the scripted command's. */
@@ -1524,7 +1713,7 @@ export function checkStatus(
       STATUS
     );
   }
-  const said = typeof result.note === "string" && /may have been cut short/.test(result.note);
+  const said = typeof result.note === "string" && result.note.includes("may have been cut short");
   return (
     differs("result", STATUS, result.exitCode, command, "the result gives another status") ??
     differs("result", STATUS, result.success, command === 0, "success disagrees with the status") ??
