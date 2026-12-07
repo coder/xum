@@ -323,6 +323,13 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `{"cmd": "curl -H \\"Cookie: sid=prefix\\",${s}", "ok": 1}`,
     kept: { before: '{"cmd": "curl -H \\"Cookie: ', after: '", "ok": 1}' },
   },
+  // A header's value reads on past a quote that a value character follows (`"=`), so it takes the
+  // name of the key pair behind it, and the key's value still goes.
+  {
+    name: "key pair behind a curl cookie whose value takes its name",
+    render: (s) => `curl -H "Cookie: a"=token=" ${s}" https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: " https://example.com" },
+  },
   // Punctuation alone behind a shell argument's close holds no value: the close stays.
   {
     name: "prose cookie with a comma behind its quote",
@@ -375,6 +382,7 @@ const VALUE_ON_NEXT_LINE = SHAPES.findIndex(
   (shape) => shape.name === "password with its value on the next line"
 );
 const shapeNamed = (name: string): number => SHAPES.findIndex((shape) => shape.name === name);
+const KEY_IN_COOKIE_VALUE = shapeNamed("key pair behind a curl cookie whose value takes its name");
 
 // Shapes that start only after a non-word character, and what glued right before one keeps it
 // ordinary text: a letter, a digit or `_` (the `\b` before a provider prefix and `Bearer`), and
@@ -748,6 +756,7 @@ oracleProperty({
       "value on the next line",
       "JSON-escaped note",
       "shell word behind a cookie header",
+      "key name in a cookie header's value",
     ],
     constructed: [
       // Each shell word behind a cookie header's close, before an ordinary line it must not take.
@@ -819,6 +828,17 @@ oracleProperty({
           withLine(generated, {
             kind: "credential",
             shape: PEM,
+            body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+            lead: 0,
+          }),
+      },
+      {
+        name: "a key pair whose name a cookie header's value takes",
+        enters: ["key name in a cookie header's value"],
+        build: (generated: NoteHistory): NoteHistory =>
+          withLine(generated, {
+            kind: "credential",
+            shape: KEY_IN_COOKIE_VALUE,
             body: "BCDFGHJKLMNPQRSTVWXYZ0123",
             lead: 0,
           }),
@@ -896,6 +916,9 @@ oracleProperty({
       : []),
     ...(plan.lines.some((line) => line.kind === "credential" && SHELL_WORD_SHAPES.has(line.shape))
       ? ["shell word behind a cookie header"]
+      : []),
+    ...(plan.lines.some((line) => line.kind === "credential" && line.shape === KEY_IN_COOKIE_VALUE)
+      ? ["key name in a cookie header's value"]
       : []),
   ],
   // The model: the secrets the note's credentials carry.
