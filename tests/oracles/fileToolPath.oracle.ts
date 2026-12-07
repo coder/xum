@@ -46,7 +46,10 @@
  * An aborted edit stops at once and changes nothing: on SSH and Docker, an insert or replace that the
  * user's Stop aborts before it starts or while the host resolves its path fails saying so, changes
  * no entry and does not wait for the resolve (ruling by the oracle program lead under delegation
- * from Thomas Kosiewski, 2026-12-07). Every runtime names the same file. A failed write leaves no folder of
+ * from Thomas Kosiewski, 2026-12-07). A relative path that a caller hands a remote runtime's file
+ * member (readFile, writeFile, stat, ensureDir) names the file under the runtime's base folder
+ * (Runtime.ts: "Adapters canonicalize tilde and relative paths"; the same decision, 2026-12-07).
+ * Every runtime names the same file. A failed write leaves no folder of
  * its own: a local write that failed on a name longer than the file system allows, or on a NUL in
  * the file's name, used to leave the missing folders it had created (decision by the oracle
  * program lead under delegation from Thomas Kosiewski, 2026-12-06).
@@ -1082,8 +1085,9 @@ const STATES = {
   "a write outside W": (s) => s.op.tool !== "read" && !s.naming.file.startsWith(`${s.w.ws}/`),
   "a read in the home folder": (s) =>
     s.op.tool === "read" && s.naming.file.startsWith(`${s.w.home}/`),
-  "an edit aborted before it starts": (s) => s.op.abort === "before",
-  "an edit aborted while its path resolves on SSH": (s) =>
+  "a resolve aborted before it starts": (s) =>
+    s.op.abort === "before" && s.runtime !== "local" && startsFromHome(s.asked),
+  "an abort while a resolve runs": (s) =>
     s.op.abort === "resolve" &&
     s.runtime === "ssh" &&
     startsFromHome(s.asked) &&
@@ -2697,8 +2701,8 @@ const ABORT_LAW = "an aborted edit stops at once and changes nothing";
 const ABORT_DECISION =
   "Ruling by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07: a user reaches the abort arm of the path resolve with Stop during a slow SSH resolve";
 const ABORT_STATES = [
-  "an edit aborted before it starts",
-  "an edit aborted while its path resolves on SSH",
+  "a resolve aborted before it starts",
+  "an abort while a resolve runs",
   "an aborted edit of a ~ path on Docker",
   "an aborted insert of a missing file",
   "an SSH op",
@@ -2752,7 +2756,7 @@ oracleProperty({
       {
         name: "edits of ~ paths aborted while they resolve on SSH",
         enters: [
-          "an edit aborted while its path resolves on SSH",
+          "an abort while a resolve runs",
           "an aborted insert of a missing file",
           "an SSH op",
         ],
@@ -2761,7 +2765,7 @@ oracleProperty({
       {
         name: "edits aborted before they start on SSH",
         enters: [
-          "an edit aborted before it starts",
+          "a resolve aborted before it starts",
           "an aborted insert of a missing file",
           "an SSH op",
         ],
@@ -2777,7 +2781,7 @@ oracleProperty({
       {
         name: "edits of ~ paths aborted before they start on Docker",
         enters: [
-          "an edit aborted before it starts",
+          "a resolve aborted before it starts",
           "an aborted edit of a ~ path on Docker",
           "an aborted insert of a missing file",
           "a Docker op",
@@ -2885,6 +2889,289 @@ oracleProperty({
               }
             : observation;
         }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// A relative path handed to a remote file member names the file under the base folder.
+// ---------------------------------------------------------------------------------------------
+
+const RELATIVE_LAW = "a relative path names the file under the base folder";
+const RELATIVE_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
+
+/** The runtime file members, which callers other than the file tools hand any path. */
+type Member = "readFile" | "writeFile" | "stat" | "ensureDir";
+const MEMBERS: readonly Member[] = ["readFile", "writeFile", "stat", "ensureDir"];
+type RemoteKind = "ssh" | "docker";
+
+interface MemberOp {
+  member: Member;
+  request: RequestSpec;
+}
+
+interface MemberHistory {
+  runtime: RemoteKind;
+  ops: MemberOp[];
+}
+
+/** A path that is neither absolute nor starts from the home: the members' relative case. */
+const isRelative = (text: string) => !text.startsWith("/") && !startsFromHome(text);
+
+/** The folder a remote runtime's relative paths name files in: SSH's srcBaseDir, Docker's W. */
+const baseFolder = (kind: RemoteKind, w: World) => (kind === "ssh" ? w.root : w.ws);
+
+/** What a member call returned: the text read, the stat, or only that it worked or failed. */
+type MemberOutcome =
+  | { read: string }
+  | { stat: { size: number; isDirectory: boolean } }
+  | { done: true }
+  | { failed: true };
+
+async function callMember(
+  runtime: Runtime,
+  member: Member,
+  target: string,
+  index: number
+): Promise<MemberOutcome> {
+  try {
+    if (member === "readFile") return { read: await new Response(runtime.readFile(target)).text() };
+    if (member === "stat") {
+      const { size, isDirectory } = await runtime.stat(target);
+      return { stat: { size, isDirectory } };
+    }
+    if (member === "ensureDir") await runtime.ensureDir(target);
+    else {
+      const writer = runtime.writeFile(target).getWriter();
+      await writer.write(new TextEncoder().encode(`WROTE${index}\n`));
+      await writer.close();
+    }
+    return { done: true } as const;
+  } catch {
+    // The error names the path as spelled, so only the failure is compared.
+    return { failed: true } as const;
+  }
+}
+
+interface MemberRecord {
+  outcome: MemberOutcome;
+  changes: Change[];
+}
+
+/**
+ * Runs the members twice, each run in its own fresh world: once with each path as asked, once
+ * with the absolute path the model says it names (the base folder joined with it, `..` as text,
+ * Runtime.ts's "Adapters canonicalize tilde and relative paths"). Checkpoints are
+ * `relative <i>` and `absolute <i>`.
+ */
+async function driveMembers(
+  plan: MemberHistory,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const spellings = ["relative", "absolute"] as const;
+  const runs = spellings.map((spelling) => ({
+    spelling,
+    w: worldAt(
+      path.posix.join(WORLDS_FOLDER, `${WORLD_NAME}-${process.pid}-${threadId}-${spelling}`)
+    ),
+  }));
+  try {
+    const records = await Promise.all(
+      runs.map(async ({ spelling, w }) => {
+        plantWorld(w);
+        const runtime = runtimeFor(plan.runtime, w, false);
+        const out: MemberRecord[] = [];
+        let before = snapshot(w);
+        for (const [index, planned] of plan.ops.entries()) {
+          const text = requestText(planned.request, w);
+          const target =
+            spelling === "relative" ? text : path.posix.resolve(baseFolder(plan.runtime, w), text);
+          const outcome = await callMember(runtime, planned.member, target, index);
+          const after = snapshot(w);
+          out.push({ outcome, changes: changesBetween(before, after) });
+          before = after;
+        }
+        return out;
+      })
+    );
+    for (const [at, run] of runs.entries()) {
+      for (const [index, record] of records[at].entries()) {
+        observe(`${run.spelling} ${index}`, asRecorded(record, run.w));
+      }
+    }
+  } finally {
+    for (const { w } of runs) {
+      fs.rmSync(w.top, { recursive: true, force: true });
+      fs.rmSync(`${w.top}.tmp`, { recursive: true, force: true });
+    }
+  }
+}
+
+const MEMBER_STATES = {
+  "a relative path reaching the members": (_m: MemberOp, _kind: RemoteKind, text: string) =>
+    isRelative(text),
+  "a relative ensureDir": (m: MemberOp, _kind: RemoteKind, text: string) =>
+    m.member === "ensureDir" && isRelative(text),
+  "a relative path whose first name is ~ and a user": (
+    _m: MemberOp,
+    _kind: RemoteKind,
+    text: string
+  ) => /^~[^/]/.test(text),
+  "a relative path above the base folder": (_m: MemberOp, _kind: RemoteKind, text: string) =>
+    isRelative(text) && path.posix.normalize(text).startsWith(".."),
+  "a relative member call on SSH": (_m: MemberOp, kind: RemoteKind, text: string) =>
+    kind === "ssh" && isRelative(text),
+  "a relative member call on Docker": (_m: MemberOp, kind: RemoteKind, text: string) =>
+    kind === "docker" && isRelative(text),
+} satisfies Record<string, (m: MemberOp, kind: RemoteKind, text: string) => boolean>;
+type MemberStateName = keyof typeof MEMBER_STATES;
+const MEMBER_STATE_NAMES = Object.keys(MEMBER_STATES) as MemberStateName[];
+
+function memberStatesOf(plan: MemberHistory): MemberStateName[] {
+  const texts = plan.ops.map((planned) => requestText(planned.request, RECORDED_WORLD));
+  return MEMBER_STATE_NAMES.filter((name) =>
+    plan.ops.some((planned, index) => MEMBER_STATES[name](planned, plan.runtime, texts[index]))
+  );
+}
+
+/** A request of the relative prefixes only: the route, extras and tail as any other request's. */
+const relativeRequestArb: fc.Arbitrary<RequestSpec> = fc.record({
+  prefix: fc.constantFrom<PrefixToken>("", "./", "../"),
+  route: fc.nat({ max: ROUTES.length - 1 }),
+  extras: fc.array(fc.record({ at: fc.nat({ max: 3 }), extra: fc.constantFrom(...EXTRA_TOKENS) }), {
+    maxLength: 2,
+  }),
+  sep: fc.constantFrom(...SEPARATORS),
+  tail: fc.constantFrom(...TAILS),
+  nul: fc.constant(false),
+});
+
+const memberOp = (member: Member, request: RequestSpec): MemberOp => ({ member, request });
+
+oracleProperty({
+  id: "file-tool-path-relative-member",
+  owns: ["src/node/runtime/RemoteRuntime.ts#RemoteRuntime.resolveFilePath"],
+  law: {
+    statement:
+      "For every relative path a caller hands readFile, writeFile, stat or ensureDir on SSH or Docker, the member names the file that path names under the runtime's base folder.",
+    authority: `${RELATIVE_DECISION}. Runtime.ts readFile, writeFile, stat and ensureDir take an "Absolute or relative path", and "Adapters canonicalize tilde and relative paths"; RemoteRuntime.test.ts "resolves relative and tilde paths inside file operations" (#3997): \`nested/../read.txt\` reads /workspace/read.txt.`,
+    limits: `${LINUX_LIMITS} The local runtimes are not judged: they resolve a relative path against the process's cwd, not a base folder. The base folder is SSH's srcBaseDir and Docker's workspace. A path is relative when it neither starts with \`/\` nor is \`~\` or starts with \`~/\` (so \`~u/x\` is relative). The file is named as the absolute path made by joining the base folder and the path, \`..\` as text, and the law compares the two calls' results and changed entries, not their error text, which names the path as spelled.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      runtime: fc.constantFrom<RemoteKind>("ssh", "docker"),
+      ops: fc.array(
+        fc.record({ member: fc.constantFrom(...MEMBERS), request: relativeRequestArb }),
+        { minLength: 1, maxLength: 4 }
+      ),
+    }),
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: MEMBER_STATE_NAMES,
+    constructed: [
+      {
+        name: "relative members on SSH",
+        enters: [
+          "a relative path reaching the members",
+          "a relative ensureDir",
+          "a relative member call on SSH",
+        ],
+        build: (): MemberHistory => ({
+          runtime: "ssh",
+          ops: [
+            memberOp("ensureDir", req("", ["n1", "n2", "n.txt"])),
+            memberOp("readFile", req("", ["ws", "src", "main.ts"])),
+            memberOp("writeFile", req("./", ["new dir", "x.txt"])),
+            memberOp(
+              "stat",
+              req("", ["ws", "src", "main.ts"], { extras: [{ at: 1, extra: "zz/.." }] })
+            ),
+          ],
+        }),
+      },
+      {
+        name: "relative members on Docker",
+        enters: [
+          "a relative path reaching the members",
+          "a relative ensureDir",
+          "a relative member call on Docker",
+        ],
+        build: (): MemberHistory => ({
+          runtime: "docker",
+          ops: [
+            memberOp("ensureDir", req("", ["n1", "n2", "n.txt"])),
+            memberOp(
+              "readFile",
+              req("", ["src", "main.ts"], { extras: [{ at: 0, extra: "zz/.." }] })
+            ),
+            memberOp("writeFile", req("", ["my docs", "new.txt"])),
+          ],
+        }),
+      },
+      {
+        name: "a ~u path and a path above the base on SSH",
+        enters: [
+          "a relative path whose first name is ~ and a user",
+          "a relative path above the base folder",
+          "a relative member call on SSH",
+        ],
+        build: (): MemberHistory => ({
+          runtime: "ssh",
+          ops: [
+            memberOp("writeFile", req("", ["x.txt"], { extras: [{ at: 0, extra: "~u" }] })),
+            memberOp("readFile", req("../", ["outside", "x.txt"])),
+          ],
+        }),
+      },
+    ],
+  },
+  reached: (plan: MemberHistory) => memberStatesOf(plan),
+  // The model: which ops are relative. Each must agree with its absolute spelling.
+  model: (plan: MemberHistory) =>
+    plan.ops.map((planned, index) => ({
+      index,
+      text: requestText(planned.request, RECORDED_WORLD),
+      judged: isRelative(requestText(planned.request, RECORDED_WORLD)),
+    })),
+  driver: driveMembers,
+  check: (_plan, trace, expected) => {
+    for (const owed of expected) {
+      if (!owed.judged) continue;
+      const find = (checkpoint: string) =>
+        trace.find((observation) => observation.checkpoint === checkpoint)?.value as
+          | MemberRecord
+          | undefined;
+      const asked = find(`relative ${owed.index}`);
+      const named = find(`absolute ${owed.index}`);
+      if (asked === undefined || named === undefined) {
+        return violation(`relative ${owed.index}`, "the driver recorded no result", RELATIVE_LAW);
+      }
+      const verdict = differs(
+        `relative ${owed.index}`,
+        RELATIVE_LAW,
+        asked,
+        named,
+        `${quote(owed.text)} named another file than its absolute spelling`
+      );
+      if (verdict !== undefined) return verdict;
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      // What RemoteRuntime.ts M174 (a relative path taken as absolute) does: ensureDir runs in
+      // `/`, so n1/n2/n.txt lands at /n1/n2/n.txt, which the host refuses.
+      name: "the relative ensureDir of n1/n2/n.txt on SSH lands at /n1/n2/n.txt",
+      law: RELATIVE_LAW,
+      history: { constructed: "relative members on SSH" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "relative 0"
+            ? { ...observation, value: { outcome: { failed: true }, changes: [] } }
+            : observation
+        ),
     },
   ],
 });
