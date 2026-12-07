@@ -5875,9 +5875,10 @@ export class AgentSession {
     // This ensures prompt-cache stability: we read files once and persist the content,
     // so subsequent turns don't re-read (which would change the prompt prefix if files changed).
     // File changes after this point are surfaced via <system-file-update> notices instead.
-    const snapshotResult = isPlanReviewFeedbackSend
-      ? null
-      : await this.materializeFileAtMentionsSnapshot(trimmedMessage);
+    const snapshotResult = await this.materializeFileAtMentionsSnapshot(trimmedMessage, {
+      isPlanReviewFeedbackSend,
+      agentInitiated,
+    });
 
     if (await cancelBeforeAcceptance()) {
       return Ok(undefined);
@@ -13878,11 +13879,20 @@ export class AgentSession {
    *
    * @returns The snapshot message and list of materialized mentions, or null if no mentions found
    */
-  private async materializeFileAtMentionsSnapshot(messageText: string): Promise<{
+  private async materializeFileAtMentionsSnapshot(
+    messageText: string,
+    send: { isPlanReviewFeedbackSend: boolean; agentInitiated: boolean }
+  ): Promise<{
     snapshotMessage: MuxMessage;
     materializedTokens: string[];
     fileStates: Array<{ path: string; state: FileState }>;
   } | null> {
+    // Only text the user typed reads files: a model-written send (a task prompt, guidance to a
+    // sub-agent, an automatic turn) is agentInitiated, and an `@path` in it is the model's
+    // words, not the user's request for that file. A compaction follow-up keeps the
+    // agentInitiated of the send it continues, so a user's mentions still read after compaction.
+    // Plan-review feedback reads none either.
+    if (send.isPlanReviewFeedbackSend || send.agentInitiated) return null;
     const metadataResult = await this.aiService.getWorkspaceMetadata(this.workspaceId);
     if (!metadataResult.success) {
       log.debug("Cannot materialize @file mentions: workspace metadata not found", {
