@@ -59,6 +59,7 @@ struct ServersList: View {
         }
         .refreshable { await model.probeAll() }
         .modifier(ServerActions(renaming: $renaming, forgetting: $forgetting))
+        .modifier(CoderSignOutOffer(inServersSheet: true))
         .onAppear {
             model.serverScreenAppeared()
             model.nearby.start()

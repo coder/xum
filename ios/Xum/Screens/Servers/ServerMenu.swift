@@ -96,8 +96,10 @@ struct StatusMarkImage: View {
         switch status {
         case .checking: Image(systemName: "ellipsis.circle")
         case .connected(_, _, let degraded): Image(systemName: "circle.fill").foregroundStyle(degraded ? XumColor.warning : XumColor.success)
-        case .signInNeeded: Image(systemName: "key.fill").foregroundStyle(XumColor.warning)
+        case .signInNeeded, .coderSignInNeeded: Image(systemName: "key.fill").foregroundStyle(XumColor.warning)
         case .offline: Image(systemName: "circle").foregroundStyle(XumColor.destructive)
+        case .workspaceStopped: Image(systemName: "stop.circle").foregroundStyle(XumColor.warning)
+        case .workspaceStarting: Image(systemName: "hourglass.circle").foregroundStyle(XumColor.warning)
         }
     }
 }
