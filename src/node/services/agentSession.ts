@@ -1330,12 +1330,6 @@ interface SendMessageInternalOptions {
    */
   skipPromptHooks?: boolean;
   /**
-   * Texts sent after a queued compaction request and batched into it (MessageQueue joins them
-   * into the request's message). The message.send prompt hooks run on these texts only: the
-   * compaction prompt never reaches them, but separately sent user text must.
-   */
-  textBatchedBehindCompaction?: string;
-  /**
    * Task-attempt obligation for this send (see TurnAdmissionToken): notified of the coordinator's
    * admission inside the synchronous prepare callback. Its staleness is already composed into
    * `admissionStale` by WorkspaceService.
@@ -4925,29 +4919,18 @@ export class AgentSession {
       );
     if (!isCompactionRequestMetadata(muxMetadata))
       return this.assertSendHookOutcome(await run(message), canBlock);
-    // A compaction request carries up to two user messages; its own prompt never reaches the
-    // hooks. The follow-up and the texts batched behind the request each get their own run, so
-    // each one's context stays with the row that carries that text: the follow-up's travels with
-    // the follow-up (withHookedCompactionFollowUp), the batched texts' stays on this row. A
-    // manual request's follow-up is checked here, where a block can still stop the whole send:
-    // it later dispatches as an automatic send, which no plugin may block. Automatic requests
-    // (mid-stream, idle, heartbeat) carry no user text in their follow-up.
+    // A compaction request's own prompt never reaches the hooks; only its follow-up does, and
+    // that run's context travels with the follow-up (withHookedCompactionFollowUp). A send typed
+    // behind a queued /compact is its own queued turn, so it runs the hooks itself. A manual
+    // request's follow-up is checked here, where a block can still stop the whole send: it later
+    // dispatches as an automatic send, which no plugin may block. Automatic requests (mid-stream,
+    // idle, heartbeat) carry no user text in their follow-up.
     const followUpText = canBlock ? compactionFollowUpText(muxMetadata) : undefined;
-    const batchedText = internal?.textBatchedBehindCompaction;
-    const followUp =
-      followUpText != null
-        ? this.assertSendHookOutcome(await run(followUpText), canBlock)
-        : undefined;
-    if (followUp?.kind === "blocked") return followUp;
-    const request =
-      // Empty text with attachments behind the request is still a send (Codex
-      // PRRT_kwDOPxxmWM6rZqyv): the queue reports it as "".
-      batchedText != null
-        ? this.assertSendHookOutcome(await run(batchedText), canBlock)
-        : ({ kind: "none" } as const);
-    if (request.kind === "blocked" || followUp == null) return request;
+    if (followUpText == null) return { kind: "none" };
+    const followUp = this.assertSendHookOutcome(await run(followUpText), canBlock);
+    if (followUp.kind === "blocked") return followUp;
     return {
-      ...request,
+      kind: "none",
       followUpHook: followUp.kind === "context" ? { context: followUp.entries } : {},
     };
   }
@@ -5875,9 +5858,10 @@ export class AgentSession {
     // This ensures prompt-cache stability: we read files once and persist the content,
     // so subsequent turns don't re-read (which would change the prompt prefix if files changed).
     // File changes after this point are surfaced via <system-file-update> notices instead.
-    const snapshotResult = isPlanReviewFeedbackSend
-      ? null
-      : await this.materializeFileAtMentionsSnapshot(trimmedMessage);
+    const snapshotResult = await this.materializeFileAtMentionsSnapshot(trimmedMessage, {
+      isPlanReviewFeedbackSend,
+      agentInitiated,
+    });
 
     if (await cancelBeforeAcceptance()) {
       return Ok(undefined);
@@ -7512,7 +7496,6 @@ export class AgentSession {
       synthetic: true,
       agentInitiated: true,
       sealed: true,
-      removableDedupeKey: true,
       goalKind: args.goalKind,
       goalId: args.goalId,
       taskTurnKind: args.taskTurnKind,
@@ -11648,10 +11631,11 @@ export class AgentSession {
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
-      /** Coalescing: drop the message when an entry with the same key is already queued. */
+      /**
+       * Coalescing: drop the message when an entry with the same key is already queued. A keyed
+       * message owns its queue entry, so it can be selectively superseded later.
+       */
       dedupeKey?: string;
-      /** Isolate this keyed message so it can be selectively superseded later. */
-      removableDedupeKey?: boolean;
       /** Queue ahead of hidden turn-end predecessors (see MessageQueue). */
       promoteAheadOfHiddenTurnEnd?: boolean;
       onAccepted?: () => Promise<void> | void;
@@ -13878,11 +13862,20 @@ export class AgentSession {
    *
    * @returns The snapshot message and list of materialized mentions, or null if no mentions found
    */
-  private async materializeFileAtMentionsSnapshot(messageText: string): Promise<{
+  private async materializeFileAtMentionsSnapshot(
+    messageText: string,
+    send: { isPlanReviewFeedbackSend: boolean; agentInitiated: boolean }
+  ): Promise<{
     snapshotMessage: MuxMessage;
     materializedTokens: string[];
     fileStates: Array<{ path: string; state: FileState }>;
   } | null> {
+    // Only text the user typed reads files: a model-written send (a task prompt, guidance to a
+    // sub-agent, an automatic turn) is agentInitiated, and an `@path` in it is the model's
+    // words, not the user's request for that file. A compaction follow-up keeps the
+    // agentInitiated of the send it continues, so a user's mentions still read after compaction.
+    // Plan-review feedback reads none either.
+    if (send.isPlanReviewFeedbackSend || send.agentInitiated) return null;
     const metadataResult = await this.aiService.getWorkspaceMetadata(this.workspaceId);
     if (!metadataResult.success) {
       log.debug("Cannot materialize @file mentions: workspace metadata not found", {

@@ -1,3 +1,4 @@
+import { isUtf8 } from "buffer";
 import { randomUUID } from "crypto";
 import * as fs from "fs/promises";
 import { constants as fsConstants, type Dirent, type Stats } from "fs";
@@ -667,10 +668,22 @@ export function buildArtifactReadResult(
   }
   const meta = { path: relPath, kind, size: bytes.length, modifiedMs };
   if (isBinaryArtifactKind(kind)) {
-    return { status: "ok", ...meta, encoding: "base64", content: bytes.toString("base64") };
+    return {
+      status: "ok",
+      ...meta,
+      encoding: "base64",
+      content: bytes.toString("base64"),
+      lossless: true,
+    };
   }
   if (bytes.includes(0)) return { status: "binary", ...meta };
-  return { status: "ok", ...meta, encoding: "utf8", content: bytes.toString("utf8") };
+  return {
+    status: "ok",
+    ...meta,
+    encoding: "utf8",
+    content: bytes.toString("utf8"),
+    lossless: isUtf8(bytes),
+  };
 }
 
 /** Newest first; ties by path, so host and runtime listings order identically. */

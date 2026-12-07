@@ -2363,7 +2363,6 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
           synthetic: true,
           agentInitiated: true,
           dedupeKey: "agent-report:child:wst_1:call-1",
-          removableDedupeKey: true,
           onCanceled: progressCanceled,
         })
       ).toBe("tool-end");
@@ -2372,7 +2371,6 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
           synthetic: true,
           agentInitiated: true,
           dedupeKey: "bash-monitor-wake:owner:1",
-          removableDedupeKey: true,
           onCanceled: wakeCanceled,
         })
       ).toBe("tool-end");

@@ -12737,10 +12737,9 @@ export class TaskService implements AgentTaskIntegration {
         // Peer sends must not count as fresh user attention: resetAutoResumeCount clears the
         // auto-resume budget and the user's interrupt latch, which only the user or parent may do.
         skipAutoResumeReset: true,
-        // Unique key ⇒ never coalesces (removable dedupe keys force a sealed queue entry), so
-        // sender attribution, queue caps, and previews survive later queued messages.
+        // Unique key ⇒ never coalesces (a dedupe key seals its queue entry), so sender
+        // attribution, queue caps, and previews survive later queued messages.
         queueDedupeKey: `${AGENT_PEER_MESSAGE_DEDUPE_PREFIX}${senderWorkspaceId}:${randomUUID()}`,
-        removableQueueDedupeKey: true,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
         preTurnMessages: [payloadRow],
         onAccepted: () => {
@@ -16031,9 +16030,7 @@ export class TaskService implements AgentTaskIntegration {
         ...(params.resolveRecipientHold === true ? { honorRecipientHold: true } : {}),
         ...(params.preTurnMessages != null ? { preTurnMessages: params.preTurnMessages } : {}),
         ...(params.onAccepted != null ? { onAccepted: params.onAccepted } : {}),
-        ...(params.queueDedupeKey != null
-          ? { queueDedupeKey: params.queueDedupeKey, removableQueueDedupeKey: true }
-          : {}),
+        ...(params.queueDedupeKey != null ? { queueDedupeKey: params.queueDedupeKey } : {}),
         ...(params.promoteAheadOfHiddenTurnEnd === true
           ? { promoteAheadOfHiddenTurnEnd: true }
           : {}),
@@ -16252,7 +16249,6 @@ export class TaskService implements AgentTaskIntegration {
         taskTurnKind: "required_report",
         startStreamInBackground: true,
         queueDedupeKey: taskRecoveryPromptDedupeKey(taskId, "timeout-finalization"),
-        removableQueueDedupeKey: true,
         onAccepted: persistFinalizationToken,
         onCanceled: (reason) => {
           log.debug("Workflow timeout finalization prompt was canceled", {
@@ -20026,7 +20022,6 @@ export class TaskService implements AgentTaskIntegration {
         agentInitiated: true,
         taskTurnKind: "required_report",
         queueDedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "completion"),
-        removableQueueDedupeKey: true,
         // Startup recovery gates the server listener: return once the prompt is accepted and
         // let stream startup (runtime readiness, MCP, model) continue in the background.
         startStreamInBackground: options?.reason === "startup",
@@ -21294,7 +21289,6 @@ export class TaskService implements AgentTaskIntegration {
         goalId: goal.goalId,
         taskTurnKind: kind,
         queueDedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "goal"),
-        removableQueueDedupeKey: true,
         turnAdmission: token,
         admissionStale: isStale,
         // The one wrap-up is consumed only by an accepted send (a canceled or refused one leaves

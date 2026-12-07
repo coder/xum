@@ -415,7 +415,6 @@ describe("TaskService", () => {
         expect(options?.queueDispatchMode).toBe("turn-end");
         expect(internal).toMatchObject({
           queueDedupeKey: taskRecoveryPromptDedupeKey(t.childId, "completion"),
-          removableQueueDedupeKey: true,
         });
         expect(t.child()?.taskStatus).toBe("awaiting_report");
         expect(t.child()?.taskRecoveryAttempts).toBe(1);
@@ -808,7 +807,6 @@ describe("TaskService", () => {
       expect(options?.queueDispatchMode).toBe("turn-end");
       expect(internal).toMatchObject({
         queueDedupeKey: taskRecoveryPromptDedupeKey(t.childId, "timeout-finalization"),
-        removableQueueDedupeKey: true,
         // An automatic report prompt: it cannot create or replace the child's goal.
         taskTurnKind: "required_report",
       });

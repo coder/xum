@@ -16286,10 +16286,8 @@ export class WorkspaceService
           }
         }
 
-        // The reverse of yieldToQueuedMessages below: a pending scheduled heartbeat must
-        // never absorb real input. MessageQueue batches later texts under the first entry's
-        // muxMetadata, so a message queued behind a heartbeat would dispatch tagged (and
-        // displayed) as a heartbeat. New input supersedes the check-in instead — the
+        // The reverse of yieldToQueuedMessages below: real input must never wait behind a
+        // pending scheduled heartbeat. New input supersedes the check-in instead — the
         // heartbeat is periodic and its next slot will fire anyway.
         if (
           internal?.queueDedupeKey !== HEARTBEAT_QUEUE_DEDUPE_KEY &&
@@ -16352,7 +16350,6 @@ export class WorkspaceService
             // provenance must reach the dispatched send.
             taskTurnKind: internal?.taskTurnKind,
             dedupeKey: internal?.queueDedupeKey,
-            removableDedupeKey: internal?.removableQueueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,

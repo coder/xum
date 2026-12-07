@@ -1,5 +1,5 @@
 import type { SlashSuggestion } from "@/browser/utils/slashCommands/types";
-import { collectCodeRanges, isCursorInsideCodeRange } from "@/browser/utils/markdown/codeRanges";
+import { collectCodeRanges, isCursorInsideCodeRange } from "@/common/utils/markdown/codeRanges";
 
 /**
  * Backslash symbol shortcuts for the chat input (math + trading use cases).

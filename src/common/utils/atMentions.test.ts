@@ -52,6 +52,28 @@ describe("atMentions", () => {
         },
       ]);
     });
+
+    it("splits mentions joined without a space, and keeps an @ inside a path", () => {
+      const paths = extractAtMentions("@a.ts,@b.ts and @src/@types/x.d.ts").map((m) => m.path);
+      expect(paths).toEqual(["a.ts", "b.ts", "src/@types/x.d.ts"]);
+    });
+
+    it("finds no mention in code, a URL or a non-ASCII email", () => {
+      const text = "`@a.ts` https://x.com/@me josé@example.com\n```\n@b.ts\n```\nthen @c.ts";
+      expect(extractAtMentions(text).map((m) => m.path)).toEqual(["c.ts"]);
+    });
+
+    it("strips Unicode punctuation and Markdown emphasis from a mention's end", () => {
+      const tokens = extractAtMentions("**@a.ts** _@b.ts_ «@c.ts»。 ~~@d.ts~~").map((m) => m.token);
+      expect(tokens).toEqual(["a.ts", "b.ts", "c.ts", "d.ts"]);
+    });
+
+    it("reads #L<line> and #L<start>-L<end> as ranges", () => {
+      expect(extractAtMentions("@a.ts#L10 @b.ts#l10-L20").map((m) => m.range)).toEqual([
+        { startLine: 10, endLine: 10 },
+        { startLine: 10, endLine: 20 },
+      ]);
+    });
   });
 
   describe("findAtMentionAtCursor", () => {
@@ -83,6 +105,19 @@ describe("atMentions", () => {
       expect(findAtMentionAtCursor(text, text.length)).toBeNull();
     });
 
+    it("names the mention the backend finds when an @ follows a slash or a joined mention", () => {
+      expect(findAtMentionAtCursor("@src/@ty", 8)).toEqual({
+        startIndex: 0,
+        endIndex: 8,
+        query: "src/@ty",
+      });
+      expect(findAtMentionAtCursor("@a.ts,@src/fo", 13)).toEqual({
+        startIndex: 6,
+        endIndex: 13,
+        query: "src/fo",
+      });
+    });
+
     it("excludes trailing punctuation from the match", () => {
       const text = "see @src/foo.ts,";
       expect(findAtMentionAtCursor(text, text.length)).toEqual({
@@ -92,4 +127,19 @@ describe("atMentions", () => {
       });
     });
   });
+
+  // A pasted message can run to hundreds of KB, and the composer scans it on every keystroke. A
+  // scan whose work grows with the square of the length takes half a minute on these and fails
+  // by the timeout; a linear one takes milliseconds.
+  it(
+    "scans a 300 KB message of letters, and one of many URLs and code spans",
+    () => {
+      const letters = "x".repeat(300_000);
+      expect(extractAtMentions(letters)).toEqual([]);
+      expect(findAtMentionAtCursor(letters, letters.length)).toBeNull();
+      const spans = "`a` https://x.com/@me ".repeat(15_000) + "@a.ts";
+      expect(extractAtMentions(spans)).toEqual([{ token: "a.ts", path: "a.ts" }]);
+    },
+    { timeout: 5_000 }
+  );
 });
