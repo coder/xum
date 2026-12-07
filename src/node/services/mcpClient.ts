@@ -9,7 +9,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai";
 import assert from "@/common/utils/assert";
-import { isPlainObject } from "@/common/utils/isPlainObject";
+import { declaresProperties } from "@/common/utils/jsonSchemaSubset";
 import {
   advertisedMCPSettingsToolNames,
   parseMCPSettingsCapability,
@@ -520,16 +520,10 @@ export function declaredToolInputSchema(
   inputSchema: Record<string, unknown> | undefined
 ): JSONSchema7 {
   const schema = inputSchema ?? { type: "object" };
-  const allOfDeclaresProperties = (node: unknown): boolean =>
-    isPlainObject(node) &&
-    Array.isArray(node.allOf) &&
-    node.allOf.some(
-      (branch) =>
-        isPlainObject(branch) &&
-        (isPlainObject(branch.properties) || allOfDeclaresProperties(branch))
-    );
   const declared: Record<string, unknown> = { ...schema, properties: schema.properties ?? {} };
-  if (schema.additionalProperties === undefined && !allOfDeclaresProperties(schema)) {
+  const allOfDeclaresProperties =
+    Array.isArray(schema.allOf) && schema.allOf.some(declaresProperties);
+  if (schema.additionalProperties === undefined && !allOfDeclaresProperties) {
     declared.additionalProperties = false;
   }
   return declared as JSONSchema7;

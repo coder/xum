@@ -1,4 +1,5 @@
 import Ajv, { type AnySchema, type ErrorObject, type ValidateFunction } from "ajv";
+import { isObjectType, requiredPropertyNames } from "@/common/utils/tools/schemaSanitizer";
 
 export interface JsonSchemaValidationError {
   path: string;
@@ -52,12 +53,33 @@ function schemaError(path: string, message: string): JsonSchemaSubsetValidationR
   return { success: false, errors: [{ path, message }] };
 }
 
+/** The first root rule a schema breaks: an object root and no root anyOf/oneOf (workflow), draft-07. */
+function rootRuleError(
+  schema: Record<string, unknown>,
+  workflow: boolean
+): JsonSchemaValidationError | null {
+  if (workflow && schema.type !== "object") {
+    return {
+      path: "$.type",
+      message:
+        "Workflow agent schemas must be object schemas; wrap scalar or array results in an object field",
+    };
+  }
+  if (schema.$schema !== undefined && !DRAFT_07_SCHEMA_URIS.has(schema.$schema as string)) {
+    return { path: "$.$schema", message: "Only draft-07 JSON Schema is supported" };
+  }
+  if (workflow && (schema.anyOf !== undefined || schema.oneOf !== undefined)) {
+    return { path: "$", message: "A workflow schema root must not be anyOf or oneOf" };
+  }
+  return null;
+}
+
 /**
  * Validate a JSON Schema for the supported subset: draft-07, no `$ref`, no later-draft keywords.
  * `requireObjectSchema` (workflow agent output schemas) also requires an object root without a
- * root anyOf/oneOf, rejects a composition beside properties whose branches declare properties
- * (strict mode cannot send such a value), and applies OpenAI's size limits. Returns a result for
- * any value; it never throws.
+ * root anyOf/oneOf, rejects what strict mode cannot send (a composition beside properties whose
+ * branches declare properties, an object that requires a property it does not declare), and
+ * applies OpenAI's size limits. Returns a result for any value; it never throws.
  */
 export function validateJsonSchemaSubsetSchema(
   schema: unknown,
@@ -67,19 +89,8 @@ export function validateJsonSchemaSubsetSchema(
     return schemaError("$", "Schema must be an object");
   }
   const workflow = options?.requireObjectSchema === true;
-  if (workflow && schema.type !== "object") {
-    return schemaError(
-      "$.type",
-      "Workflow agent schemas must be object schemas; wrap scalar or array results in an object field"
-    );
-  }
-  if (schema.$schema !== undefined && !DRAFT_07_SCHEMA_URIS.has(schema.$schema as string)) {
-    return schemaError("$.$schema", "Only draft-07 JSON Schema is supported");
-  }
-  if (workflow && (schema.anyOf !== undefined || schema.oneOf !== undefined)) {
-    return schemaError("$", "A workflow schema root must not be anyOf or oneOf");
-  }
-  const structureError = findUnsupportedStructure(schema, workflow);
+  const structureError =
+    rootRuleError(schema, workflow) ?? findUnsupportedStructure(schema, workflow);
   if (structureError != null) {
     return { success: false, errors: [structureError] };
   }
@@ -230,46 +241,85 @@ function unescapePointer(part: string): string {
   return part.replaceAll("~1", "/").replaceAll("~0", "~");
 }
 
-const SINGLE_SUBSCHEMA_KEYWORDS = [
-  "additionalItems",
-  "contains",
-  "additionalProperties",
-  "propertyNames",
-  "not",
-  "if",
-  "then",
-  "else",
-];
-const LIST_SUBSCHEMA_KEYWORDS = ["items", "allOf", "anyOf", "oneOf"];
-const MAP_SUBSCHEMA_KEYWORDS = [
-  "properties",
-  "patternProperties",
-  "definitions",
-  "$defs",
-  "dependencies",
-];
+/** A keyword's subschemas: each one's path suffix and value. */
+type SubschemaReader = (key: string, value: unknown) => Array<[string, unknown]>;
+const single: SubschemaReader = (key, value) => [[`.${key}`, value]];
+const list: SubschemaReader = (key, value) =>
+  Array.isArray(value)
+    ? value.map((item, index): [string, unknown] => [`.${key}[${index}]`, item])
+    : [];
+const map: SubschemaReader = (key, value) =>
+  isPlainRecord(value)
+    ? Object.entries(value).map(([name, item]): [string, unknown] => [`.${key}.${name}`, item])
+    : [];
 
-/** The subschemas draft-07 applies under a node; enum, const, default and examples hold data. */
-function subschemaEntries(node: Record<string, unknown>): Array<[string, string, unknown]> {
-  const entries: Array<[string, string, unknown]> = [];
-  for (const [key, value] of Object.entries(node)) {
-    if (SINGLE_SUBSCHEMA_KEYWORDS.includes(key) || (key === "items" && !Array.isArray(value))) {
-      entries.push([key, `.${key}`, value]);
-    } else if (LIST_SUBSCHEMA_KEYWORDS.includes(key) && Array.isArray(value)) {
-      for (const [index, item] of value.entries()) entries.push([key, `.${key}[${index}]`, item]);
-    } else if (MAP_SUBSCHEMA_KEYWORDS.includes(key) && isPlainRecord(value)) {
-      for (const [name, item] of Object.entries(value)) {
-        if (key !== "dependencies" || !Array.isArray(item)) {
-          entries.push([key, `.${key}.${name}`, item]);
-        }
-      }
-    }
-  }
-  return entries;
+/** Where draft-07 applies subschemas under a node; enum, const, default and examples hold data. */
+const SUBSCHEMA_READERS: Record<string, SubschemaReader> = {
+  additionalItems: single,
+  contains: single,
+  additionalProperties: single,
+  propertyNames: single,
+  not: single,
+  if: single,
+  then: single,
+  else: single,
+  items: (key, value) => (Array.isArray(value) ? list(key, value) : single(key, value)),
+  allOf: list,
+  anyOf: list,
+  oneOf: list,
+  properties: map,
+  patternProperties: map,
+  definitions: map,
+  $defs: map,
+  // A dependencies entry is a schema or a list of property names.
+  dependencies: (key, value) => map(key, value).filter(([, item]) => !Array.isArray(item)),
+};
+
+/**
+ * How the workflow sanitizer reaches a node: made strict when it is an object, sent as its author
+ * wrote it ("open": a composition branch beside an object that declares properties), merged into
+ * its parent (an allOf branch: only its type, properties and required survive), or not sent.
+ */
+type Reach = "strict" | "open" | "merged" | "outside";
+const branchReach = (parent: Reach, node: Record<string, unknown>): Reach =>
+  parent === "strict" && !declaresProperties(node) ? "strict" : "open";
+/** The reach of a child under each keyword the sanitizer recurses through; any other is not sent. */
+const CHILD_REACH: Record<string, (parent: Reach, node: Record<string, unknown>) => Reach> = {
+  properties: () => "strict",
+  allOf: () => "merged",
+  items: (parent) => (parent === "merged" ? "outside" : "strict"),
+  anyOf: (parent, node) => (parent === "merged" ? "outside" : branchReach(parent, node)),
+  // The sanitizer keeps oneOf as anyOf only where the node has no anyOf of its own.
+  oneOf: (parent, node) =>
+    parent === "merged" || Array.isArray(node.anyOf) ? "outside" : branchReach(parent, node),
+};
+
+function childReach(parent: Reach, keyword: string, node: Record<string, unknown>): Reach {
+  return parent === "outside" || !Object.hasOwn(CHILD_REACH, keyword)
+    ? "outside"
+    : CHILD_REACH[keyword](parent, node);
+}
+
+interface SchemaChild {
+  keyword: string;
+  path: string;
+  schema: unknown;
+}
+
+function subschemaEntries(node: Record<string, unknown>): SchemaChild[] {
+  return Object.entries(node).flatMap(([keyword, value]) =>
+    Object.hasOwn(SUBSCHEMA_READERS, keyword)
+      ? SUBSCHEMA_READERS[keyword](keyword, value).map(([path, schema]) => ({
+          keyword,
+          path,
+          schema,
+        }))
+      : []
+  );
 }
 
 /** Whether a node declares properties, itself or through allOf. */
-function declaresProperties(node: unknown): boolean {
+export function declaresProperties(node: unknown): boolean {
   return (
     isPlainRecord(node) &&
     (isPlainRecord(node.properties) ||
@@ -292,73 +342,144 @@ function branchDeclaresProperties(branch: unknown): boolean {
   );
 }
 
+/** Whether a node is typed object, itself or, when it states no type, through an allOf branch. */
+function objectTyped(node: unknown): boolean {
+  if (!isPlainRecord(node)) return false;
+  if (node.type !== undefined) return isObjectType(node.type);
+  return Array.isArray(node.allOf) && node.allOf.some(objectTyped);
+}
+
+/** Property names a node declares, itself and through allOf. */
+function declaredPropertyNames(node: unknown, names = new Set<string>()): Set<string> {
+  if (!isPlainRecord(node)) return names;
+  if (isPlainRecord(node.properties)) {
+    for (const name of Object.keys(node.properties)) names.add(name);
+  }
+  if (Array.isArray(node.allOf)) {
+    for (const branch of node.allOf) declaredPropertyNames(branch, names);
+  }
+  return names;
+}
+
+/** A name a strict object requires (itself or through allOf) that it does not declare. */
+function undeclaredRequiredName(node: Record<string, unknown>): string | undefined {
+  if (!objectTyped(node) && !declaresProperties(node)) return undefined;
+  const declared = declaredPropertyNames(node);
+  return [...requiredPropertyNames(node)].find((name) => !declared.has(name));
+}
+
+interface StructureWalk {
+  workflow: boolean;
+  properties: number;
+  enumValues: number;
+}
+
+interface SchemaPosition {
+  path: string;
+  /** Subschema steps from the root. */
+  depth: number;
+  /** `properties` maps on the way from the root, this node's own excluded. */
+  nesting: number;
+  reach: Reach;
+}
+
+/** The first rule a node breaks on its own: `$ref`, a later-draft keyword. */
+function nodeError(node: Record<string, unknown>, path: string): JsonSchemaValidationError | null {
+  if (Object.hasOwn(node, "$ref")) {
+    return { path, message: "$ref is not supported in workflow schemas" };
+  }
+  const later = LATER_DRAFT_KEYWORDS.find((keyword) => Object.hasOwn(node, keyword));
+  return later === undefined
+    ? null
+    : { path: `${path}.${later}`, message: `${later} is not supported (draft-07 only)` };
+}
+
+/**
+ * The first workflow rule a node breaks: properties nested too deep, a composition beside
+ * properties whose branch declares properties, a strict object requiring an undeclared name.
+ * Counts the node's properties and enum values into the walk.
+ */
+function workflowNodeError(
+  walk: StructureWalk,
+  node: Record<string, unknown>,
+  at: SchemaPosition
+): JsonSchemaValidationError | null {
+  if (isPlainRecord(node.properties)) {
+    if (at.nesting + 1 > MAX_PROPERTY_NESTING) {
+      return { path: at.path, message: "Schema nests properties more than 10 levels deep" };
+    }
+    walk.properties += Object.keys(node.properties).length;
+  }
+  if (Array.isArray(node.enum)) {
+    walk.enumValues += node.enum.length;
+  }
+  if (declaresProperties(node) && unionBranches(node).some(branchDeclaresProperties)) {
+    return {
+      path: at.path,
+      message:
+        "An anyOf/oneOf beside properties must not declare properties; move them into the object",
+    };
+  }
+  const undeclared = at.reach === "strict" ? undeclaredRequiredName(node) : undefined;
+  return undeclared === undefined
+    ? null
+    : {
+        path: `${at.path}.required`,
+        message: `Required property "${undeclared}" must be declared in properties`,
+      };
+}
+
+function structureError(
+  walk: StructureWalk,
+  node: unknown,
+  at: SchemaPosition
+): JsonSchemaValidationError | null {
+  if (at.depth > MAX_SCHEMA_DEPTH) {
+    return { path: at.path, message: "Schema is too deeply nested" };
+  }
+  if (!isPlainRecord(node)) {
+    return null;
+  }
+  const error =
+    nodeError(node, at.path) ?? (walk.workflow ? workflowNodeError(walk, node, at) : null);
+  return error ?? childStructureError(walk, node, at);
+}
+
+function childStructureError(
+  walk: StructureWalk,
+  node: Record<string, unknown>,
+  at: SchemaPosition
+): JsonSchemaValidationError | null {
+  for (const child of subschemaEntries(node)) {
+    const error = structureError(walk, child.schema, {
+      path: at.path + child.path,
+      depth: at.depth + 1,
+      nesting: child.keyword === "properties" ? at.nesting + 1 : at.nesting,
+      reach: childReach(at.reach, child.keyword, node),
+    });
+    if (error != null) return error;
+  }
+  return null;
+}
+
 /**
  * The first unsupported structure in any schema position: too deep, `$ref`, a later-draft
- * keyword, and for workflow schemas a composition beside properties whose branch declares
- * properties, more than 10 nested properties levels, 5,000 properties or 1,000 enum values.
+ * keyword, and for workflow schemas the rules of workflowNodeError and OpenAI's totals of 5,000
+ * properties and 1,000 enum values.
  */
 function findUnsupportedStructure(
   root: Record<string, unknown>,
   workflow: boolean
 ): JsonSchemaValidationError | null {
-  let properties = 0;
-  let enumValues = 0;
-  const visit = (
-    node: unknown,
-    path: string,
-    depth: number,
-    nesting: number
-  ): JsonSchemaValidationError | null => {
-    if (depth > MAX_SCHEMA_DEPTH) {
-      return { path, message: "Schema is too deeply nested" };
-    }
-    if (!isPlainRecord(node)) {
-      return null;
-    }
-    if (Object.hasOwn(node, "$ref")) {
-      return { path, message: "$ref is not supported in workflow schemas" };
-    }
-    const later = LATER_DRAFT_KEYWORDS.find((keyword) => Object.hasOwn(node, keyword));
-    if (later !== undefined) {
-      return { path: `${path}.${later}`, message: `${later} is not supported (draft-07 only)` };
-    }
-    if (workflow) {
-      if (isPlainRecord(node.properties)) {
-        if (nesting + 1 > MAX_PROPERTY_NESTING) {
-          return { path, message: "Schema nests properties more than 10 levels deep" };
-        }
-        properties += Object.keys(node.properties).length;
-      }
-      if (Array.isArray(node.enum)) {
-        enumValues += node.enum.length;
-      }
-      if (declaresProperties(node) && unionBranches(node).some(branchDeclaresProperties)) {
-        return {
-          path,
-          message:
-            "An anyOf/oneOf beside properties must not declare properties; move them into the object",
-        };
-      }
-    }
-    for (const [keyword, childPath, child] of subschemaEntries(node)) {
-      const error = visit(
-        child,
-        path + childPath,
-        depth + 1,
-        nesting + (keyword === "properties" ? 1 : 0)
-      );
-      if (error != null) return error;
-    }
-    return null;
-  };
-  const error = visit(root, "$", 0, 0);
+  const walk: StructureWalk = { workflow, properties: 0, enumValues: 0 };
+  const error = structureError(walk, root, { path: "$", depth: 0, nesting: 0, reach: "strict" });
   if (error != null) {
     return error;
   }
-  if (workflow && properties > MAX_PROPERTIES) {
+  if (walk.properties > MAX_PROPERTIES) {
     return { path: "$", message: "Schema has more than 5000 properties" };
   }
-  if (workflow && enumValues > MAX_ENUM_VALUES) {
+  if (walk.enumValues > MAX_ENUM_VALUES) {
     return { path: "$", message: "Schema has more than 1000 enum values" };
   }
   return null;

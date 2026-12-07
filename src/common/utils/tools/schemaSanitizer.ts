@@ -84,6 +84,21 @@ function dropPropertyNames(schema: unknown): void {
   }
 }
 
+/** Whether each keyword, where a schema holds it, lets `null` through. */
+const NULL_READERS: Record<string, (value: unknown, schema: Record<string, unknown>) => boolean> = {
+  type: (type) => type === "null" || (Array.isArray(type) && type.includes("null")),
+  enum: (values) => !Array.isArray(values) || values.includes(null),
+  const: (value) => value === null,
+  not: (inner) => !schemaAcceptsNull(inner),
+  allOf: (branches) => !Array.isArray(branches) || branches.every(schemaAcceptsNull),
+  anyOf: (branches) => !Array.isArray(branches) || branches.some(schemaAcceptsNull),
+  oneOf: (branches) => !Array.isArray(branches) || branches.filter(schemaAcceptsNull).length === 1,
+  if: (condition, schema) => {
+    const branch = schemaAcceptsNull(condition) ? schema.then : schema.else;
+    return branch === undefined || schemaAcceptsNull(branch);
+  },
+};
+
 /**
  * Whether draft-07 JSON Schema accepts `null` for this schema. The one null reader for
  * makeNullable and both inverses (mcpServerManager's argument strip and the workflow host), so
@@ -97,17 +112,8 @@ export function schemaAcceptsNull(schema: unknown): boolean {
   if (!isPlainObject(schema) || schema.$ref !== undefined) {
     return false;
   }
-  const { type } = schema;
-  const branch = schemaAcceptsNull(schema.if) ? schema.then : schema.else;
-  return (
-    (type === undefined || type === "null" || (Array.isArray(type) && type.includes("null"))) &&
-    (!Array.isArray(schema.enum) || schema.enum.includes(null)) &&
-    (!Object.hasOwn(schema, "const") || schema.const === null) &&
-    (schema.not === undefined || !schemaAcceptsNull(schema.not)) &&
-    (!Array.isArray(schema.allOf) || schema.allOf.every(schemaAcceptsNull)) &&
-    (!Array.isArray(schema.anyOf) || schema.anyOf.some(schemaAcceptsNull)) &&
-    (!Array.isArray(schema.oneOf) || schema.oneOf.filter(schemaAcceptsNull).length === 1) &&
-    (schema.if === undefined || branch === undefined || schemaAcceptsNull(branch))
+  return Object.entries(NULL_READERS).every(
+    ([keyword, accepts]) => !Object.hasOwn(schema, keyword) || accepts(schema[keyword], schema)
   );
 }
 
@@ -290,46 +296,46 @@ function mergeSchemaRecords(left: unknown, right: unknown): unknown {
   return right;
 }
 
+/** Whether a JSON Schema `type` admits objects. */
+export const isObjectType = (type: unknown): boolean =>
+  type === "object" || (Array.isArray(type) && type.includes("object"));
+
+/** Merge one allOf branch's object type and properties into the node the branch constrains. */
+function mergeAllOfBranch(schema: Record<string, unknown>, branch: Record<string, unknown>): void {
+  mergeAllOfObjectProperties(branch);
+  if (isObjectType(branch.type) && schema.type == null) {
+    schema.type = branch.type;
+  }
+  if (!isPlainObject(branch.properties)) {
+    return;
+  }
+  schema.properties ??= {};
+  if (!isPlainObject(schema.properties)) {
+    return;
+  }
+  const properties = schema.properties;
+  for (const [propertyName, propertySchema] of Object.entries(branch.properties)) {
+    // Own keys only, and defined rather than assigned: a property named `__proto__` would
+    // otherwise read Object.prototype and set the map's prototype instead of a key.
+    Object.defineProperty(properties, propertyName, {
+      value: mergeSchemaRecords(
+        Object.hasOwn(properties, propertyName) ? properties[propertyName] : undefined,
+        propertySchema
+      ),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+}
+
 function mergeAllOfObjectProperties(schema: Record<string, unknown>): void {
   if (!Array.isArray(schema.allOf)) {
     return;
   }
-  for (const subSchema of schema.allOf) {
-    if (subSchema == null || typeof subSchema !== "object" || Array.isArray(subSchema)) {
-      continue;
-    }
-    const subSchemaRecord = subSchema as Record<string, unknown>;
-    mergeAllOfObjectProperties(subSchemaRecord);
-    if (subSchemaRecord.type === "object" && schema.type == null) {
-      schema.type = "object";
-    }
-    if (subSchemaRecord.properties != null) {
-      if (
-        typeof subSchemaRecord.properties !== "object" ||
-        Array.isArray(subSchemaRecord.properties)
-      ) {
-        continue;
-      }
-      schema.properties ??= {};
-      if (typeof schema.properties !== "object" || Array.isArray(schema.properties)) {
-        continue;
-      }
-      const properties = schema.properties as Record<string, unknown>;
-      for (const [propertyName, propertySchema] of Object.entries(
-        subSchemaRecord.properties as Record<string, unknown>
-      )) {
-        // Own keys only, and defined rather than assigned: a property named `__proto__` would
-        // otherwise read Object.prototype and set the map's prototype instead of a key.
-        Object.defineProperty(properties, propertyName, {
-          value: mergeSchemaRecords(
-            Object.hasOwn(properties, propertyName) ? properties[propertyName] : undefined,
-            propertySchema
-          ),
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
+  for (const branch of schema.allOf) {
+    if (isPlainObject(branch)) {
+      mergeAllOfBranch(schema, branch);
     }
   }
   const required = requiredPropertyNames(schema);
@@ -337,9 +343,6 @@ function mergeAllOfObjectProperties(schema: Record<string, unknown>): void {
     schema.required = [...required];
   }
 }
-
-const isObjectType = (type: unknown): boolean =>
-  type === "object" || (Array.isArray(type) && type.includes("object"));
 
 /**
  * Sanitize one node in place. `strict: false` leaves the node itself as open as its author wrote
