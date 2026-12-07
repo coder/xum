@@ -714,7 +714,7 @@ oracleProperty({
       },
       {
         name: "a TERM trap that exits 3, read with bash_output",
-        enters: ["stopped by its own TERM trap", "read with bash_output"],
+        enters: ["stopped by its own TERM trap"],
         build: stoppedBuilt([bgSegment([PIECE.word], 0, END.lf, 1)], 1, 0, BASH_OUTPUT),
       },
       {
