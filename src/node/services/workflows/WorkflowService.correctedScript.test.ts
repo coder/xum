@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/require-await */
+/* eslint-disable @typescript-eslint/await-thenable, @typescript-eslint/require-await */
 import { afterEach, describe, expect, test } from "bun:test";
 import assert from "@/common/utils/assert";
 import { DisposableTempDir } from "@/node/services/tempDir";
