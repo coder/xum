@@ -582,6 +582,19 @@ async function call(tool: Tool, input: Record<string, unknown>): Promise<unknown
   return tool.execute(input, CALL_OPTIONS) as Promise<unknown>;
 }
 
+/**
+ * One insert op: file_edit_insert after the ANCHOR line, and when that fails, again without the
+ * anchor. file_edit_insert refuses an anchor in a missing file (#8255), and an agent that writes
+ * a file it may not have does just this, so an insert op still creates a missing file, as one
+ * anchored insert did before. Its record holds both calls' changes and the last call's result.
+ */
+async function callInsert(tool: Tool, input: Record<string, unknown>): Promise<unknown> {
+  const anchored = await call(tool, input);
+  if ((anchored as { success?: unknown }).success === true) return anchored;
+  const { insert_after: _anchor, ...unanchored } = input;
+  return call(tool, unanchored);
+}
+
 /** What a tool result shows about paths. */
 interface ToolSummary {
   success: boolean;
@@ -712,7 +725,11 @@ async function driveOne(
       insert: { path: request, content: `MARK${index}\n`, insert_after: "ANCHOR\n" },
       replace: { path: request, old_string: "ANCHOR", new_string: "REPLACED" },
     };
-    const outcome = await attempt(() => call(tools[op.tool], input[op.tool]));
+    const outcome = await attempt(() =>
+      op.tool === "insert"
+        ? callInsert(tools.insert, input.insert)
+        : call(tools[op.tool], input[op.tool])
+    );
     const after = snapshot(w);
     const reported = "returned" in outcome ? outcome.returned.reported : null;
     const fedBack =
