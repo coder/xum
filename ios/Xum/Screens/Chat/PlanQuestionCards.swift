@@ -242,6 +242,8 @@ struct QuestionCard: View {
     @Binding var form: QuestionForm
     /// Its answer is on its way.
     var busy = false
+    /// The docked card's room in the chat, which the keyboard shrinks.
+    var maxHeight: CGFloat?
     var onSubmit: (QuestionAnswers) -> Void = { _ in }
 
     @State private var windowHeight: CGFloat = 0
@@ -260,13 +262,19 @@ struct QuestionCard: View {
             header
                 .padding(.bottom, 10)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chromeHeight = $0 + buttonsHeight }
-            ScrollView {
-                questionBody
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    questionBody
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0; followOther(proxy) }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: panel ? nil : scrollHeight)
+                .frame(maxHeight: panel ? .infinity : nil)
+                // The typed answer grows to four lines and the keyboard shrinks the card: keep the
+                // field's last line, where the caret is, in view.
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in followOther(proxy) }
+                .onChange(of: otherFocused) { followOther(proxy) }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: panel ? nil : scrollHeight)
-            .frame(maxHeight: panel ? .infinity : nil)
             buttons
                 .padding(.top, 10)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { buttonsHeight = $0 }
@@ -278,11 +286,18 @@ struct QuestionCard: View {
     }
 
     @State private var buttonsHeight: CGFloat = 0
+    private static let otherFieldID = "other-answer"
+
+    private func followOther(_ proxy: ScrollViewProxy) {
+        guard otherFocused else { return }
+        proxy.scrollTo(Self.otherFieldID, anchor: .bottom)
+    }
 
     /// The card is at most 55% of the window (docs/04 §2); what does not fit scrolls.
     private var scrollHeight: CGFloat {
         guard windowHeight > 0 else { return bodyHeight }
-        let limit = max(120, windowHeight * Self.maxWindowFraction - chromeHeight - 26)
+        var limit = max(120, windowHeight * Self.maxWindowFraction - chromeHeight - 26)
+        if let maxHeight { limit = min(limit, max(60, maxHeight - chromeHeight - 26)) }
         return min(bodyHeight, limit)
     }
 
@@ -339,42 +354,12 @@ struct QuestionCard: View {
         return Button {
             form.toggle(index, option: i, multi: q.multiSelect)
         } label: {
-            optionLabel(title: QuestionForm.displayLabel(option.label), detail: option.description,
-                        recommended: QuestionForm.isRecommended(option.label), selected: selected)
+            QuestionOptionLabel(title: QuestionForm.displayLabel(option.label), detail: option.description,
+                                recommended: QuestionForm.isRecommended(option.label), selected: selected, multiSelect: q.multiSelect)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
-    }
-
-    private func optionLabel(title: String, detail: String, recommended: Bool, selected: Bool) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
-                    if recommended {
-                        Text("Recommended").textStyle(.label).foregroundStyle(XumColor.contentSecondary)
-                    }
-                }
-                if !detail.isEmpty {
-                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            if selected {
-                Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-            } else if q.multiSelect {
-                RoundedRectangle(cornerRadius: 4).strokeBorder(XumColor.borderControl).frame(width: 16, height: 16)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 52)
-        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
-        .contentShape(Rectangle())
     }
 
     private var otherRow: some View {
@@ -384,7 +369,7 @@ struct QuestionCard: View {
                 form.toggleOther(index, multi: q.multiSelect)
                 otherFocused = form.otherChosen(index)
             } label: {
-                optionLabel(title: "Other", detail: "Type your own answer", recommended: false, selected: selected)
+                QuestionOptionLabel(title: "Other", detail: "Type your own answer", recommended: false, selected: selected, multiSelect: q.multiSelect)
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
@@ -399,6 +384,7 @@ struct QuestionCard: View {
                     .frame(minHeight: 44)
                     .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(XumColor.borderControl))
+                    .id(Self.otherFieldID)
             }
         }
     }
@@ -421,6 +407,51 @@ struct QuestionCard: View {
     private func advance(skipping: Bool) {
         if skipping { form.skip(index) }
         if isLast { onSubmit(form.answers(question.questions)) } else { form.index += 1 }
+    }
+}
+
+/// An option row of the question card: title, Recommended tag, description, and the trailing mark.
+struct QuestionOptionLabel: View {
+    let title: String
+    let detail: String
+    let recommended: Bool
+    let selected: Bool
+    let multiSelect: Bool
+
+    static let markWidth: CGFloat = 20
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
+                    if recommended {
+                        Text("Recommended").textStyle(.label).foregroundStyle(XumColor.contentSecondary)
+                    }
+                }
+                if !detail.isEmpty {
+                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            // A fixed slot, empty or not: picking a row must not rewrap its text.
+            ZStack {
+                if selected {
+                    Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
+                } else if multiSelect {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(XumColor.borderControl).frame(width: 16, height: 16)
+                }
+            }
+            .frame(width: Self.markWidth)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
+        .contentShape(Rectangle())
     }
 }
 
