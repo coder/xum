@@ -1675,20 +1675,18 @@ export const WorkflowResumeToolArgsSchema = z
       .default(false)
       .describe("Default false: wait for the terminal result. True: resume in the background."),
     mode: WorkflowResumeModeSchema.nullish().describe(
-      "Default 'resume'; 'retry_from_checkpoint' reruns the stored script of a failed run."
+      "Default 'resume'; 'retry_from_checkpoint' only for failed runs."
     ),
     script_source: z
       .string()
       .min(1)
       .nullish()
-      .describe(
-        "Corrected inline JavaScript workflow source the run continues from, in place of its stored script."
-      ),
+      .describe("Corrected inline workflow source that replaces the run's stored script."),
     script_path: z
       .string()
       .min(1)
       .nullish()
-      .describe("Corrected script by path, as in workflow_run; instead of script_source."),
+      .describe("Or the corrected script's path, as in workflow_run."),
   })
   .strict()
   .superRefine((args, ctx) => {
@@ -3196,7 +3194,7 @@ export const TOOL_DEFINITIONS = {
   task_stop: {
     resultSchema: TaskStopToolResultSchema,
     description:
-      "Stop tasks without removing their workspaces: sub-agent trees stop leaf-first (unfinished children become interrupted), workspace turns and workflow runs are interrupted (a failed run's remaining agents are stopped), bash processes are killed. Idempotent. Only for abandoned work: to keep useful progress, ask the child to finalize with task_send_message and await its report.",
+      "Stop tasks without removing their workspaces: sub-agent trees stop leaf-first (unfinished children become interrupted), workspace turns and workflow runs are interrupted, bash processes are killed. Idempotent. Only for abandoned work: to keep useful progress, ask the child to finalize with task_send_message and await its report.",
     schema: TaskStopToolArgsSchema,
   },
   task_remove: {
@@ -3235,8 +3233,8 @@ export const TOOL_DEFINITIONS = {
     description:
       "Continue a pending or interrupted workflow run from its last checkpoint; completed steps never re-run. " +
       "Running/backgrounded runs need task_await, not resume; a completed run returns its stored result. " +
-      "A failed run keeps its finished steps and its running agents: fix the script and pass it as script_source (or script_path) to continue. Steps whose id and input are unchanged replay or re-attach, changed ones run anew, and an agent the corrected script no longer waits for is stopped when the run completes. " +
-      "For a failed run, mode 'retry_from_checkpoint' reruns the stored script and re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
+      "A failed run keeps its finished steps and running agents: to continue it, pass the fixed script (same step ids) as script_source or script_path. " +
+      "For a failed run, mode 'retry_from_checkpoint' re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
       "Prefer foreground; if the result status is running or backgrounded, task_await the runId before using it.",
     schema: WorkflowResumeToolArgsSchema,
   },
