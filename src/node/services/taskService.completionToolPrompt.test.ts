@@ -466,7 +466,6 @@ describe("TaskService.promptTaskForRequiredCompletionTool before the split", () 
       agentInitiated: true,
       taskTurnKind: "required_report",
       queueDedupeKey: taskRecoveryPromptDedupeKey(TASK_ID, "completion"),
-      removableQueueDedupeKey: true,
       startStreamInBackground: token != null,
       ...(sentToken != null ? { turnAdmission: sentToken } : {}),
     });
