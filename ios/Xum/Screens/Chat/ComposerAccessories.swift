@@ -8,6 +8,8 @@ import UIKit
 /// The web's slash suggestion list above the composer: one flat list, commands first.
 struct SlashMenu: View {
     let suggestions: [SlashSuggestion]
+    /// The room above the composer: the list scrolls inside it rather than moving the composer.
+    var maxHeight: CGFloat
     var onPick: (SlashSuggestion) -> Void
 
     var body: some View {
@@ -39,9 +41,21 @@ struct SlashMenu: View {
             .padding(.vertical, 6)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(maxHeight: 260)
+        .frame(maxHeight: maxHeight)
         .fixedSize(horizontal: false, vertical: true)
+        // Glass does not clip: without this, rows past the card's edge draw over the composer.
+        .clipShape(.rect(cornerRadius: 20))
         .glassRect(20)
+    }
+}
+
+extension View {
+    /// Hangs `menu` above this view, out of its layout: the view keeps its place and size
+    /// whatever the menu's height.
+    func menuAbove(@ViewBuilder _ menu: () -> some View) -> some View {
+        overlay(alignment: .top) {
+            menu().alignmentGuide(.top) { $0[.bottom] + ComposerBottomPadding.gap }
+        }
     }
 }
 

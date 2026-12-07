@@ -254,22 +254,25 @@ export function stripModelProviderPrefixes(modelString: string): string {
  * (distinct from "max").
  *
  * Matches:
- * - `claude-opus-4-7`, `claude-opus-4-8`, ... `claude-opus-4-99`, and any Opus 5+.
+ * - `claude-opus-4-7`, `claude-opus-4-8`, ... `claude-opus-4-99`, and any Opus 5+. A dated
+ *   Opus 4 snapshot (`claude-opus-4-20250514`) is Opus 4, not Opus 4.20.
  * - `claude-sonnet-5` and any future Sonnet 5+ (Sonnet 5 introduced native xhigh effort for
  *   the Sonnet tier; Sonnet 4.6 and earlier did not).
- * - Mythos-class models (`claude-fable-*`, `claude-mythos-*`), the tier above Opus.
+ * - Mythos-class models (`claude-fable-*`, `claude-mythos-*`), the tier above Opus, except
+ *   Claude Mythos Preview: the effort docs list `max` for it and not `xhigh`.
  * - `claude-haiku-5-5` and any future Haiku 5+ (Haiku 5.5 supports all five effort levels
  *   with adaptive thinking only; Haiku 4.5 uses `budget_tokens` and has no effort).
+ * See https://platform.claude.com/docs/en/build-with-claude/effort
  */
 export function anthropicSupportsNativeXhigh(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  // Opus 4.7+ (4-7, 4-8, 4-9, 4-10, 4-11, ...) or any Opus 5+, Sonnet 5+ (5, 6, ... 10+),
-  // plus the Mythos-class Fable / Mythos models that sit above Opus.
+  // Opus 4.7+ (4-7, 4-8, 4-9, 4-10, 4-11 ... but no 8-digit date) or any Opus 5+, Sonnet 5+
+  // (5, 6, ... 10+), plus the Mythos-class Fable / Mythos models that sit above Opus.
   return (
-    /claude-opus-(?:4-(?:[7-9]|\d{2,})|[5-9]|\d{2,})/.test(withoutPrefix) ||
+    /claude-opus-(?:4-(?:[7-9]|\d{2})(?!\d)|[5-9]|\d{2,})/.test(withoutPrefix) ||
     /claude-sonnet-(?:[5-9]|\d{2,})/.test(withoutPrefix) ||
     /claude-haiku-(?:[5-9]|\d{2,})/.test(withoutPrefix) ||
-    /claude-(?:fable|mythos)-/.test(withoutPrefix)
+    /claude-(?:fable|mythos)-(?!preview)/.test(withoutPrefix)
   );
 }
 
@@ -353,6 +356,14 @@ export function isGpt6FamilyModel(modelString: string): boolean {
 function isGpt56FamilyModel(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
   return /^gpt-5\.6(?:-(?:sol|terra|luna))?(?:-\d{4}-\d{2}-\d{2}|-\d{8})?$/.test(withoutPrefix);
+}
+
+/**
+ * GPT-5.5 (`gpt-5.5` and its dated snapshots). It takes `none` through `xhigh`, with no
+ * native `max`. https://developers.openai.com/api/docs/models/gpt-5.5
+ */
+function isGpt55Model(modelString: string): boolean {
+  return /^gpt-5\.5(?:-\d{4}-\d{2}-\d{2}|-\d{8})?$/.test(stripModelProviderPrefixes(modelString));
 }
 
 /**
@@ -451,6 +462,15 @@ export function isGlm53Model(modelString: string): boolean {
 }
 
 /**
+ * DeepSeek V4 (`deepseek-v4-pro`, `deepseek-v4-flash`): thinking on by default, off with
+ * `thinking: { type: "disabled" }`, effort low, high or max.
+ * https://api-docs.deepseek.com/guides/thinking_mode
+ */
+export function isDeepSeekV4Model(modelString: string): boolean {
+  return /^deepseek-v4-(?:pro|flash)$/.test(stripModelProviderPrefixes(modelString));
+}
+
+/**
  * Kimi K3 (Moonshot AI) always reasons and supports only the max reasoning
  * effort; the thinking policy and the Moonshot/OpenRouter provider-options
  * branches key off this predicate.
@@ -458,6 +478,15 @@ export function isGlm53Model(modelString: string): boolean {
 export function isKimiK3Model(modelString: string): boolean {
   return stripModelProviderPrefixes(modelString) === "kimi-k3";
 }
+
+/**
+ * The end of an exact Claude model id: an optional snapshot date, then an optional Bedrock
+ * version (`anthropic.claude-sonnet-5-5-v1:0`), and nothing more, so one model resolves the
+ * same way in every id form while `claude-sonnet-5-5-foo` stays a different model.
+ */
+const CLAUDE_ID_END = String.raw`(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?:-v\d+(?::\d+)?)?(?![\w-])`;
+const OPUS_OR_SONNET_5_5 = new RegExp(`claude-(?:opus|sonnet)-5-5${CLAUDE_ID_END}`);
+const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
 
 /**
  * Whether the given Anthropic model rejects `thinking: { type: "disabled" }`.
@@ -483,10 +512,7 @@ export function isKimiK3Model(modelString: string): boolean {
  */
 export function anthropicRejectsDisabledThinking(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return (
-    /claude-(?:fable|mythos)-/.test(withoutPrefix) ||
-    /claude-(?:opus|sonnet)-5-5(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(withoutPrefix)
-  );
+  return /claude-(?:fable|mythos)-/.test(withoutPrefix) || OPUS_OR_SONNET_5_5.test(withoutPrefix);
 }
 
 /**
@@ -513,8 +539,7 @@ export function anthropicThinksUnlessDisabled(modelString: string): boolean {
  * https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5#turn-off-up-front-thinking
  */
 export function anthropicSupportsBetweenToolsThinking(modelString: string): boolean {
-  const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return /claude-sonnet-5-5(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(withoutPrefix);
+  return SONNET_5_5.test(stripModelProviderPrefixes(modelString));
 }
 
 /**
@@ -580,8 +605,8 @@ export const OPENAI_REASONING_EFFORT: Record<ThinkingLevel, string | undefined> 
  * Responses API (live-verified on GPT-5.6: the response echoes `effort: max`;
  * not yet in the SDK's typed union).
  *
- * GPT-6 Luna and GPT-5.6 "off" map to the explicit "none" effort: omitting the
- * field defaults the request to medium (live-verified 2026-07-10 — an
+ * GPT-6 Luna, GPT-5.6 and GPT-5.5 "off" map to the explicit "none" effort:
+ * omitting the field defaults the request to medium (live-verified 2026-07-10 — an
  * effort-less request echoed `effort: medium`), which would silently ignore the
  * user's off selection.
  *
@@ -598,15 +623,9 @@ export function getOpenAIReasoningEffort(
     if (level === "max") return "max";
     if (level === "off") return openaiRejectsDisabledReasoning(modelString) ? "low" : "none";
   }
+  if (level === "off" && isGpt55Model(modelString)) return "none";
   return OPENAI_REASONING_EFFORT[level];
 }
-
-/**
- * OpenRouter reasoning effort mapping
- *
- * Maps our unified levels to OpenRouter's reasoning.effort parameter
- * (used by Claude Sonnet Thinking and other reasoning models via OpenRouter)
- */
 
 /**
  * Thinking budgets for Gemini 2.5 models (in tokens)
@@ -634,14 +653,20 @@ export const GEMINI_THINKING_LEVELS: Record<
   xhigh: "high",
   max: "high",
 };
+/**
+ * OpenRouter's reasoning.effort per level. OpenRouter documents every effort from
+ * "none" to "max" and maps each onto the model's own controls, so each level sends its
+ * own value. "off" depends on the model (see openRouterReasoning).
+ * https://openrouter.ai/docs/use-cases/reasoning-tokens
+ */
 export const OPENROUTER_REASONING_EFFORT: Record<
   ThinkingLevel,
-  "low" | "medium" | "high" | undefined
+  "low" | "medium" | "high" | "xhigh" | "max" | undefined
 > = {
   off: undefined,
   low: "low",
   medium: "medium",
   high: "high",
-  xhigh: "high", // Fallback to high - OpenRouter doesn't support xhigh
-  max: "high",
+  xhigh: "xhigh",
+  max: "max",
 };

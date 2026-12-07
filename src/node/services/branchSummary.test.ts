@@ -684,7 +684,7 @@ describe("maybeAppendAbandonedBranchSummary", () => {
         },
       },
     ],
-    ["openrouter", { openrouter: { reasoning: { effort: "none" } } }],
+    ["openrouter", { openrouter: { reasoning: { enabled: false } } }],
   ] as const)(
     "Haiku 5.5 gets disabled thinking on the %s route",
     async (routeProvider, expected) => {
