@@ -1167,6 +1167,16 @@ export const OVER_HISTORIES = [
       endless: true,
     }),
   },
+  {
+    // The stop comes on stdout while the stderr reader waits: that reader must stop too, not take
+    // the next write (found by a random seed in CI).
+    name: "a file-limit stop on stdout while stderr waits, in 64 KiB chunks",
+    enters: ["a hard stop at the file limit", "a display limit before a hard stop", "both streams"],
+    build: built([segment([PIECE.run], 0, END.lf, 2149), segment([], 1023, END.lf, 65, 1)], {
+      status: 0,
+      chunk: CHUNK_SIZES.indexOf(65536),
+    }),
+  },
 ];
 
 export const STATUS_HISTORIES = [

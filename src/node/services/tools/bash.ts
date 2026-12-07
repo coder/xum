@@ -1531,6 +1531,9 @@ ${scriptWithEnv}`;
       const lines: string[] = [];
       // Set when the truncate policy stopped the command at the file limit (#6732).
       let stoppedAtFileLimit = false;
+      // Fires at a hard limit, so the other stream's reader stops too instead of waiting on its
+      // next write: the note says where reading stopped.
+      const stopReading = new AbortController();
       const lineHandler = createLineHandler(
         lines,
         // The truncate policy serves IPC callers that parse the output, so it keeps it as decoded.
@@ -1543,6 +1546,7 @@ ${scriptWithEnv}`;
           );
           // Each reader cancels its own branch; cancelling the unread branches too closes the
           // streams, so the command stops at its next write.
+          stopReading.abort();
           stdoutForMigration.cancel().catch(() => {
             /* ignore */ return;
           });
@@ -1649,11 +1653,13 @@ ${scriptWithEnv}`;
       ): Promise<void> => {
         const reader = stream.getReader();
         const decoder = new TextDecoder("utf-8");
-        // Cancelling the reader interrupts a read() that waits on a command that writes nothing.
+        // Cancelling the reader interrupts a read() that waits on a command that writes nothing,
+        // or on a stream the other one's hard limit stopped.
         const cancel = () => {
           reader.cancel().catch(() => undefined);
         };
         abortSignal?.addEventListener("abort", cancel);
+        stopReading.signal.addEventListener("abort", cancel);
         try {
           await consumeOutputStream(
             {
@@ -1671,6 +1677,7 @@ ${scriptWithEnv}`;
           );
         } finally {
           abortSignal?.removeEventListener("abort", cancel);
+          stopReading.signal.removeEventListener("abort", cancel);
         }
       };
 
