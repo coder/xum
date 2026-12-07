@@ -24,8 +24,9 @@ import { getExplicitGatewayPrefix, normalizeToCanonical } from "./models";
  */
 export type AnthropicCacheTtl = "5m" | "1h";
 
-function isAnthropicCacheTtl(value: unknown): value is AnthropicCacheTtl {
-  return value === "5m" || value === "1h";
+/** A TTL Anthropic accepts, or undefined for any other value (a user-written extra, a typo). */
+export function parseAnthropicCacheTtl(value: unknown): AnthropicCacheTtl | undefined {
+  return value === "5m" || value === "1h" ? value : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,9 +40,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * anthropic.cacheTtl setting is unset.
  */
 export function getAnthropicCacheTtl(
-  providerOptions?: Record<string, unknown>
+  providerOptions: Record<string, unknown>
 ): AnthropicCacheTtl | undefined {
-  const anthropicOptions = providerOptions?.anthropic;
+  const anthropicOptions = providerOptions.anthropic;
   if (!isRecord(anthropicOptions)) {
     return undefined;
   }
@@ -49,19 +50,7 @@ export function getAnthropicCacheTtl(
   if (!isRecord(cacheControl)) {
     return undefined;
   }
-  return isAnthropicCacheTtl(cacheControl.ttl) ? cacheControl.ttl : undefined;
-}
-
-/**
- * A built request's marker TTL: the turn's resolved TTL (the agent's, else the global one), else
- * a per-model providerOptions extra. Markers added to the request later (a continuous-compaction
- * or refusal-fallback prefix) use it, so no 1h marker follows a 5m one.
- */
-export function getRequestAnthropicCacheTtl(request: {
-  anthropicCacheTtl?: AnthropicCacheTtl;
-  providerOptions?: Record<string, unknown>;
-}): AnthropicCacheTtl | undefined {
-  return request.anthropicCacheTtl ?? getAnthropicCacheTtl(request.providerOptions);
+  return parseAnthropicCacheTtl(cacheControl.ttl);
 }
 
 /**
@@ -80,21 +69,28 @@ export function supportsAnthropicCache(
 ): boolean {
   // ZDR: the backend-authoritative disableBetaFeatures flag turns prompt
   // caching off for every Anthropic-wire route (direct, Coder instances). The
-  // provider fetch wrapper only skips INJECTING markers — it never strips ones
-  // already serialized by these helpers — so eligibility itself must be
-  // rejected here.
-  if (providersConfig?.anthropic?.disableBetaFeatures === true) {
-    return false;
-  }
-  // Custom providers (including ones shadowing built-in ids) speak the wire
-  // their providerType selects; name normalization below cannot see that.
+  // provider fetch wrapper strips markers under it too, but eligibility itself
+  // is rejected here so no helper marks the request at all.
+  return (
+    providersConfig?.anthropic?.disableBetaFeatures !== true &&
+    speaksAnthropicWire(modelString, providersConfig)
+  );
+}
+
+/** Whether the model's route speaks Anthropic's Messages wire (see supportsAnthropicCache). */
+function speaksAnthropicWire(
+  modelString: string,
+  providersConfig: ProvidersConfigMap | null | undefined
+): boolean {
+  // Custom providers (including ones shadowing built-in ids, `coder` among them) speak the
+  // wire their providerType selects; name normalization below cannot see that.
   const colonIndex = modelString.indexOf(":");
   const prefixEntry =
     colonIndex > 0 ? providersConfig?.[modelString.slice(0, colonIndex)] : undefined;
   if (isCustomProviderConfig(prefixEntry)) {
     return customProviderWireOrigin(prefixEntry.providerType) === "anthropic";
   }
-  if (modelString.startsWith("coder:") && !isCustomProviderConfig(providersConfig?.coder)) {
+  if (modelString.startsWith("coder:")) {
     const wire = resolveCoderWireCanonicalModel(
       modelString.slice("coder:".length),
       providersConfig?.coder
@@ -103,16 +99,17 @@ export function supportsAnthropicCache(
       return wire.origin === "anthropic";
     }
   }
-  const normalized = normalizeToCanonical(modelString);
   // After normalizeToCanonical, all gateway Anthropic models normalize to "anthropic:..."
   // so we only need to check for the "anthropic:" prefix.
-  return normalized.startsWith("anthropic:");
+  return normalizeToCanonical(modelString).startsWith("anthropic:");
 }
 
 /**
  * The TTL of the turn's Anthropic cache markers. The running agent's TTL wins on a cache-capable
  * model. Otherwise markers honor a TTL set through per-model providerOptions extras when the
  * dedicated mux-level setting is unset, matching the pre-assembler request-config behavior.
+ * The request keeps it as `anthropicCacheTtl`: markers added to the request later (a
+ * continuous-compaction or refusal-fallback prefix) use it, so no 1h marker follows a 5m one.
  */
 export function resolveTurnAnthropicCacheTtl(input: {
   agentCacheTtl: AnthropicCacheTtl | undefined;
@@ -129,19 +126,20 @@ export function resolveTurnAnthropicCacheTtl(input: {
   );
 }
 
-/** Build cache control providerOptions for Anthropic with optional TTL. */
-function anthropicCacheControl(cacheTtl?: AnthropicCacheTtl | null) {
-  return {
-    anthropic: {
-      cacheControl: cacheTtl
-        ? { type: "ephemeral" as const, ttl: cacheTtl }
-        : { type: "ephemeral" as const },
-    },
-  };
-}
+type ProviderOptions = NonNullable<ModelMessage["providerOptions"]>;
 
-/** Default cache control (no explicit TTL — Anthropic defaults to 5m). */
-const ANTHROPIC_CACHE_CONTROL = anthropicCacheControl();
+/**
+ * `providerOptions` with Anthropic's cache marker (no TTL takes Anthropic's 5m default). Merge,
+ * never replace: every other key survives, Anthropic's own included (a signed reasoning part
+ * keeps its signature, or its thinking block leaves the wire).
+ */
+function withAnthropicCacheControl(
+  providerOptions: ProviderOptions | undefined,
+  cacheTtl?: AnthropicCacheTtl | null
+): ProviderOptions {
+  const cacheControl = cacheTtl ? { type: "ephemeral", ttl: cacheTtl } : { type: "ephemeral" };
+  return { ...providerOptions, anthropic: { ...providerOptions?.anthropic, cacheControl } };
+}
 
 /**
  * Add providerOptions to the last content part of a message.
@@ -155,38 +153,28 @@ function addCacheControlToLastContentPart(
   msg: ModelMessage,
   cacheTtl?: AnthropicCacheTtl | null
 ): ModelMessage {
-  const cacheOpts = cacheTtl ? anthropicCacheControl(cacheTtl) : ANTHROPIC_CACHE_CONTROL;
   const content = msg.content;
 
   // String content (typically system messages): use message-level providerOptions
   // The SDK correctly translates this for system messages
   if (typeof content === "string") {
-    return {
-      ...msg,
-      providerOptions: { ...msg.providerOptions, ...cacheOpts },
-    };
+    return { ...msg, providerOptions: withAnthropicCacheControl(msg.providerOptions, cacheTtl) };
   }
 
-  // Array content: add providerOptions to the last part
-  // Use type assertion since we're adding providerOptions which is valid but not in base types
-  if (Array.isArray(content) && content.length > 0) {
-    const lastIndex = content.length - 1;
-    // Merge, never replace: the part can already carry providerOptions (for
-    // example the tool-search dedupe projection's restoration stash). Approval
-    // parts have no providerOptions field, hence the `in` narrowing.
-    const newContent = content.map((part, i) => {
-      if (i !== lastIndex) return part;
-      const existing = "providerOptions" in part ? part.providerOptions : undefined;
-      return { ...part, providerOptions: { ...existing, ...cacheOpts } };
-    });
-    // Type assertion needed: ModelMessage types are strict unions but providerOptions
-    // on content parts is valid per SDK docs
-    const result = { ...msg, content: newContent };
-    return result as ModelMessage;
-  }
-
-  // Empty or unexpected content: return as-is
-  return msg;
+  // Array content: add providerOptions to the last part (an empty array has none to mark).
+  // The part can already carry providerOptions (for example the tool-search dedupe
+  // projection's restoration stash). Approval parts have no providerOptions field, hence
+  // the `in` narrowing.
+  const lastIndex = content.length - 1;
+  const newContent = content.map((part, i) => {
+    if (i !== lastIndex) return part;
+    const existing = "providerOptions" in part ? part.providerOptions : undefined;
+    return { ...part, providerOptions: withAnthropicCacheControl(existing, cacheTtl) };
+  });
+  // Type assertion needed: ModelMessage types are strict unions but providerOptions
+  // on content parts is valid per SDK docs
+  const result = { ...msg, content: newContent };
+  return result as ModelMessage;
 }
 
 /**
@@ -207,12 +195,7 @@ export function applyCacheControl(
     return messages;
   }
 
-  // Need at least 1 message to add a cache breakpoint
-  if (messages.length < 1) {
-    return messages;
-  }
-
-  // Add cache breakpoint at the last message
+  // Add cache breakpoint at the last message (an empty conversation has none)
   const cacheIndex = messages.length - 1;
 
   return messages.map((msg, index) => {
@@ -240,9 +223,12 @@ export function createCachedSystemMessage(
   return {
     role: "system" as const,
     content: systemContent,
-    providerOptions: cacheTtl ? anthropicCacheControl(cacheTtl) : ANTHROPIC_CACHE_CONTROL,
+    providerOptions: withAnthropicCacheControl(undefined, cacheTtl),
   };
 }
+
+/** The paths an official endpoint's base URL may have: the root or the API version. */
+const OFFICIAL_BASE_URL_PATHS: ReadonlySet<string> = new Set(["/", "/v1", "/v1/"]);
 
 /**
  * Whether a configured base URL is a provider's canonical official endpoint
@@ -250,14 +236,9 @@ export function createCachedSystemMessage(
  * Callers treat an absent override as the SDK's official default.
  */
 export function isOfficialProviderBaseUrl(baseUrl: string, hostname: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(baseUrl);
-  } catch {
-    return false;
-  }
-
+  const url = URL.canParse(baseUrl) ? new URL(baseUrl) : null;
   return (
+    url !== null &&
     url.protocol === "https:" &&
     url.hostname === hostname &&
     url.port === "" &&
@@ -265,7 +246,7 @@ export function isOfficialProviderBaseUrl(baseUrl: string, hostname: string): bo
     url.password === "" &&
     url.search === "" &&
     url.hash === "" &&
-    (url.pathname === "/" || url.pathname === "/v1" || url.pathname === "/v1/")
+    OFFICIAL_BASE_URL_PATHS.has(url.pathname)
   );
 }
 
@@ -294,54 +275,30 @@ export function openaiExplicitPromptCachingAvailable(
   providersConfig: ProvidersConfigMap | null,
   options?: CodexOauthRoutingOptions
 ): boolean {
-  if (routeProvider !== "openai") {
-    return false;
-  }
-
-  // Explicit gateway namespaces (e.g. openrouter:openai/gpt-6.1-sol) fail closed
-  // even though they canonicalize to an openai: origin — the request namespace
-  // itself must be OpenAI.
-  if (getExplicitGatewayPrefix(modelString) != null) {
-    return false;
-  }
-
   const normalized = normalizeToCanonical(modelString);
-  const [origin, modelName] = normalized.split(":", 2);
-  if (origin !== "openai" || !modelName) {
-    return false;
-  }
-
   // Mapped aliases inherit eligibility only when the resolved capability
   // target is also an OpenAI GPT-6-family model.
   const capabilityModel = resolveModelForMetadata(normalized, providersConfig);
-  const [capabilityOrigin, capabilityModelName] = capabilityModel.split(":", 2);
-  if (capabilityOrigin !== "openai" || !capabilityModelName) {
-    return false;
-  }
-  if (!isGpt6FamilyModel(capabilityModel)) {
-    return false;
-  }
-
   // Without a providers config view we cannot verify auth precedence or the
   // active endpoint, so eligibility cannot be established.
   const openaiConfig = providersConfig?.openai;
-  if (openaiConfig == null) {
-    return false;
-  }
-
-  if (wouldRouteOpenAIThroughCodexOauth(normalized, providersConfig, options)) {
-    return false;
-  }
-
   // baseUrl is the config-set value (which wins over env in the provider
   // factory); baseUrlResolved carries the active env value when config is
   // unset. Absence of both means the SDK's official default endpoint.
-  const activeBaseUrl = openaiConfig.baseUrl ?? openaiConfig.baseUrlResolved;
-  if (activeBaseUrl != null && !isOfficialProviderBaseUrl(activeBaseUrl, "api.openai.com")) {
-    return false;
-  }
-
-  return true;
+  const activeBaseUrl = openaiConfig?.baseUrl ?? openaiConfig?.baseUrlResolved;
+  return (
+    routeProvider === "openai" &&
+    // Explicit gateway namespaces (e.g. openrouter:openai/gpt-6.1-sol) fail closed
+    // even though they canonicalize to an openai: origin — the request namespace
+    // itself must be OpenAI.
+    getExplicitGatewayPrefix(modelString) == null &&
+    normalized.startsWith("openai:") &&
+    capabilityModel.startsWith("openai:") &&
+    isGpt6FamilyModel(capabilityModel) &&
+    openaiConfig != null &&
+    !wouldRouteOpenAIThroughCodexOauth(normalized, providersConfig, options) &&
+    (activeBaseUrl == null || isOfficialProviderBaseUrl(activeBaseUrl, "api.openai.com"))
+  );
 }
 
 /**
@@ -384,11 +341,12 @@ export function createOpenAICachedSystemMessage(
  * Apply cache control to tool definitions for Anthropic models.
  * Tools are static per model and should always be cached.
  *
- * IMPORTANT: Anthropic has a 4 cache breakpoint limit. We use:
- * 1. System message (1 breakpoint)
- * 2. Conversation history (1 breakpoint)
- * 3. Last non-deferred tool only (1 breakpoint) - caches all tools up to and including this one
- * = 3 total, leaving 1 for future use
+ * IMPORTANT: Anthropic has a 4 cache breakpoint limit, and a request can use all 4:
+ * 1. Last non-deferred tool only - caches all tools up to and including this one
+ * 2. The stable system block
+ * 3. The conversation's last message, which stays marked in every step of the turn
+ * 4. The newest block of each later step, which the Anthropic fetch wrapper adds
+ * So no other marker source may add one (a top-level cache_control counts too).
  */
 export function applyCacheControlToTools<T extends Record<string, Tool>>(
   tools: T,
@@ -412,8 +370,6 @@ export function applyCacheControlToTools<T extends Record<string, Tool>>(
     return tools;
   }
 
-  const cacheOpts = cacheTtl ? anthropicCacheControl(cacheTtl) : ANTHROPIC_CACHE_CONTROL;
-
   // Clone tools and add cache control ONLY to that tool
   // Anthropic caches everything up to the cache breakpoint, so marking
   // only the last tool will cache all tools
@@ -425,11 +381,10 @@ export function applyCacheControlToTools<T extends Record<string, Tool>>(
       // toModelOutput and own symbol markers (e.g. the built-in task-tool parallelism marker).
       // Merge so the tool's other provider options survive.
       const cachedTool = cloneToolPreservingDescriptors(existingTool);
-      const existingOptions = existingTool.providerOptions ?? {};
-      cachedTool.providerOptions = {
-        ...existingOptions,
-        anthropic: { ...existingOptions.anthropic, ...cacheOpts.anthropic },
-      };
+      cachedTool.providerOptions = withAnthropicCacheControl(
+        existingTool.providerOptions,
+        cacheTtl
+      );
       // eslint-disable-next-line local/no-chained-type-assertions -- grandfathered when the rule was introduced; fix the underlying type instead of copying this pattern
       cachedTools[key as keyof T] = cachedTool as unknown as T[keyof T];
     } else {
