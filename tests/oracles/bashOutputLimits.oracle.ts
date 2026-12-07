@@ -533,17 +533,16 @@ oracleProperty({
   ],
 });
 
-const BG_OWNS = [
-  "src/node/services/backgroundProcessManager.ts#takeBackgroundOutputPage",
-  "src/node/services/backgroundProcessManager.ts#takeLinesWithinByteCap",
-  "src/node/services/backgroundProcessManager.ts#takeLinePastWindow",
-];
 /** A line of `pad` filler bytes, then a character, then a short tail. */
 const across = (pad: number, piece: number) =>
   bgSegment([piece, PIECE.word], pad + PIECES[piece].length + PIECES[PIECE.word].length, END.lf, 1);
 oracleProperty({
   id: "bash-output-background-cuts",
-  owns: BG_OWNS,
+  owns: [
+    "src/node/services/backgroundProcessManager.ts#takeBackgroundOutputPage",
+    "src/node/services/backgroundProcessManager.ts#takeLinesWithinByteCap",
+    "src/node/services/backgroundProcessManager.ts#takeLinePastWindow",
+  ],
   law: {
     statement:
       "For every background output and read timing, a capped page's note says the next part continues the current line only when that line is over 16384 bytes, and the page then holds only that line, as many of its bytes as fit in 16384 without splitting a character.",

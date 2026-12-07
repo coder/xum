@@ -659,9 +659,10 @@ function formatCappedReadNote(
   unreadBytes: number,
   continuesLine: boolean,
   toolName: string,
-  /** The read's filter arguments, which the next-read call repeats (see formatFilterArgs). */
-  filterArgs: string
+  filter: string | undefined,
+  filterExclude: boolean | undefined
 ): string {
+  const filterArgs = formatFilterArgs(filter, filterExclude);
   const call =
     toolName === "task_await"
       ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
@@ -3000,7 +3001,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           unreadBytes,
           page.unreadLineDecision === "kept",
           pollingToolName,
-          formatFilterArgs(filter, filterExclude)
+          filter,
+          filterExclude
         )
       : formatPollingNote(callCount, filterExclude, currentStatus === "running", pollingToolName);
 
