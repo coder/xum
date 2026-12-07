@@ -1330,12 +1330,6 @@ interface SendMessageInternalOptions {
    */
   skipPromptHooks?: boolean;
   /**
-   * Texts sent after a queued compaction request and batched into it (MessageQueue joins them
-   * into the request's message). The message.send prompt hooks run on these texts only: the
-   * compaction prompt never reaches them, but separately sent user text must.
-   */
-  textBatchedBehindCompaction?: string;
-  /**
    * Task-attempt obligation for this send (see TurnAdmissionToken): notified of the coordinator's
    * admission inside the synchronous prepare callback. Its staleness is already composed into
    * `admissionStale` by WorkspaceService.
@@ -4925,29 +4919,18 @@ export class AgentSession {
       );
     if (!isCompactionRequestMetadata(muxMetadata))
       return this.assertSendHookOutcome(await run(message), canBlock);
-    // A compaction request carries up to two user messages; its own prompt never reaches the
-    // hooks. The follow-up and the texts batched behind the request each get their own run, so
-    // each one's context stays with the row that carries that text: the follow-up's travels with
-    // the follow-up (withHookedCompactionFollowUp), the batched texts' stays on this row. A
-    // manual request's follow-up is checked here, where a block can still stop the whole send:
-    // it later dispatches as an automatic send, which no plugin may block. Automatic requests
-    // (mid-stream, idle, heartbeat) carry no user text in their follow-up.
+    // A compaction request's own prompt never reaches the hooks; only its follow-up does, and
+    // that run's context travels with the follow-up (withHookedCompactionFollowUp). A send typed
+    // behind a queued /compact is its own queued turn, so it runs the hooks itself. A manual
+    // request's follow-up is checked here, where a block can still stop the whole send: it later
+    // dispatches as an automatic send, which no plugin may block. Automatic requests (mid-stream,
+    // idle, heartbeat) carry no user text in their follow-up.
     const followUpText = canBlock ? compactionFollowUpText(muxMetadata) : undefined;
-    const batchedText = internal?.textBatchedBehindCompaction;
-    const followUp =
-      followUpText != null
-        ? this.assertSendHookOutcome(await run(followUpText), canBlock)
-        : undefined;
-    if (followUp?.kind === "blocked") return followUp;
-    const request =
-      // Empty text with attachments behind the request is still a send (Codex
-      // PRRT_kwDOPxxmWM6rZqyv): the queue reports it as "".
-      batchedText != null
-        ? this.assertSendHookOutcome(await run(batchedText), canBlock)
-        : ({ kind: "none" } as const);
-    if (request.kind === "blocked" || followUp == null) return request;
+    if (followUpText == null) return { kind: "none" };
+    const followUp = this.assertSendHookOutcome(await run(followUpText), canBlock);
+    if (followUp.kind === "blocked") return followUp;
     return {
-      ...request,
+      kind: "none",
       followUpHook: followUp.kind === "context" ? { context: followUp.entries } : {},
     };
   }
@@ -7513,7 +7496,6 @@ export class AgentSession {
       synthetic: true,
       agentInitiated: true,
       sealed: true,
-      removableDedupeKey: true,
       goalKind: args.goalKind,
       goalId: args.goalId,
       taskTurnKind: args.taskTurnKind,
@@ -11649,10 +11631,11 @@ export class AgentSession {
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
-      /** Coalescing: drop the message when an entry with the same key is already queued. */
+      /**
+       * Coalescing: drop the message when an entry with the same key is already queued. A keyed
+       * message owns its queue entry, so it can be selectively superseded later.
+       */
       dedupeKey?: string;
-      /** Isolate this keyed message so it can be selectively superseded later. */
-      removableDedupeKey?: boolean;
       /** Queue ahead of hidden turn-end predecessors (see MessageQueue). */
       promoteAheadOfHiddenTurnEnd?: boolean;
       onAccepted?: () => Promise<void> | void;

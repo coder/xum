@@ -457,12 +457,13 @@ export interface SendMessageInternalOptions {
   planReviewFeedback?: true;
   /** Preserve workspace-turn correlation only when this send is the next continuation. */
   workspaceTurnContinuation?: boolean;
-  /** Coalescing for queued sends: drop the message when the same key is already queued. */
+  /**
+   * Coalescing for queued sends: drop the message when the same key is already queued. A keyed
+   * send owns its queue entry, so it can be selectively superseded by key prefix.
+   */
   queueDedupeKey?: string;
   /** Restore durable guidance behind a restarted question without dispatching a turn. */
   restoreQueued?: boolean;
-  /** Keep this dedupe-keyed queue entry isolated so it can be selectively superseded. */
-  removableQueueDedupeKey?: boolean;
   /**
    * For queued tool-end sends: enqueue ahead of hidden (non-user-authored) turn-end entries so
    * a background turn-end predecessor cannot hold this send until the turn ends naturally.
