@@ -1414,6 +1414,15 @@ oracleProperty({
           ops: [op("insert", req("~/", ["a\\b.txt"]))],
         }),
       },
+      {
+        // SSH resolves `~` with a remote echo, whose output it trimmed: the blank went too.
+        name: "an insert into ~/src/main.ts␠ on SSH",
+        enters: ["an SSH op"],
+        build: (): PathHistory => ({
+          runtime: "ssh",
+          ops: [op("insert", req("~/", ["src", "main.ts"], { tail: " /" }))],
+        }),
+      },
     ],
   },
   reached: reachedOf(onPlanRuntime, [...EDIT_STATES, ...EDIT_MEASURED]),
@@ -1883,6 +1892,15 @@ oracleProperty({
         build: (): PathHistory => ({
           runtime: "ssh",
           ops: [op("replace", req("", ["src", "main.ts"], { tail: " /" }))],
+        }),
+      },
+      {
+        // The CI run's counterexample (seed -138332819), shrunk: SSH wrote ~/src/main.ts.
+        name: "an insert into ~/src/main.ts␠ on SSH",
+        enters: ["an edit of a name that ends in a blank", "an SSH op"],
+        build: (): PathHistory => ({
+          runtime: "ssh",
+          ops: [op("insert", req("~/", ["src", "main.ts"], { tail: " /" }))],
         }),
       },
       {

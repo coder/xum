@@ -1346,7 +1346,9 @@ export class SSHRuntime extends RemoteRuntime {
         throw new Error(`Failed to resolve SSH path: ${message}`);
       }
 
-      return result.stdout.trim();
+      // Only the newline echo adds: a blank that ends the last name is part of the path, and
+      // trimming it named another file (`~/x ` resolved to $HOME/x).
+      return result.stdout.replace(/\n$/, "");
     } finally {
       abortController.dispose();
     }
