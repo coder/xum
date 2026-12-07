@@ -100,9 +100,11 @@ export const CoderProviderConfigSchema = BaseProviderConfigSchema.extend({
   coderOauth: z.record(z.string(), z.unknown()).optional(),
   /**
    * Model IDs discovered from the deployment's AI Bridge catalogs (written by
-   * coderOauthService only). The ONLY place the catalog is persisted, and the
-   * authoritative-catalog marker for gateway routing (see
-   * gatewayModelCatalog.ts): present = known, absent = unknown (fail open).
+   * coderOauthService only). The authoritative-catalog marker for gateway
+   * routing (see gatewayModelCatalog.ts): present = known. When absent, the
+   * catalog is unknown (fail open), or partial when a refresh that loaded some
+   * instances only kept their IDs in `staleDiscoveredModels`
+   * (readCoderCatalogState).
    * Discovery never copies these into `models`; Settings offers them in an
    * "add model" dropdown so the user adds the few they want.
    */

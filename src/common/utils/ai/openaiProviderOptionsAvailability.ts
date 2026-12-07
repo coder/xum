@@ -51,7 +51,8 @@ export function resolveProviderOptionsRoute(
             modelString.slice(modelString.indexOf(":") + 1),
             gatewayConfig.models,
             gatewayConfig.discoveredModels,
-            gatewayConfig.removedModels
+            gatewayConfig.removedModels,
+            gatewayConfig.catalogPartial
           )));
     if (gatewayWinsRoute) {
       return explicitGateway;

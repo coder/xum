@@ -467,6 +467,12 @@ export const ProviderConfigInfoSchema = z.object({
    */
   discoveredModels: z.array(z.string()).optional(),
   /**
+   * Coder-only: `discoveredModels` loaded for some gateway instances only.
+   * An instance with no listed model passes the catalog gate (see
+   * readCoderCatalogState in gatewayModelCatalog.ts).
+   */
+  catalogPartial: z.boolean().optional(),
+  /**
    * Coder-only: legacy routing tombstones — model IDs the user removed while
    * discovery still merged the catalog into `models`. Excluded from
    * accessibility even while the discovered catalog is unknown, so the
@@ -732,9 +738,10 @@ export const coderOauth = {
   // Load (or re-load) the AI Gateway provider list and every instance's model
   // catalog with the stored credential. User-triggered only: login discovers
   // provider instances, not catalogs.
+  // `warning` reports the instances whose catalog failed when the others loaded.
   refreshModels: {
     input: z.void(),
-    output: ResultSchema(z.void(), z.string()),
+    output: ResultSchema(z.object({ warning: z.string().optional() }), z.string()),
   },
   // Re-list the deployment's AI Gateway provider instances only (no catalogs).
   refreshProviders: {

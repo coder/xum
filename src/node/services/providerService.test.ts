@@ -600,6 +600,29 @@ describe("ProviderService.getConfig", () => {
     });
   });
 
+  it("sends the entries a partly failed Coder catalog refresh kept as a partial catalog", () => {
+    withTempConfig((config, service) => {
+      // #5659: such a refresh writes no discoveredModels (readCoderCatalogState).
+      const store = new ProvidersConfigStore(config.rootDir);
+      store.saveProvidersConfig({
+        coder: {
+          deploymentUrl: "https://coder.example.com",
+          staleDiscoveredModels: ["anthropic/claude-sonnet-4-5"],
+        },
+      });
+      const partial = service.getConfig().coder;
+      expect(partial.discoveredModels).toEqual(["anthropic/claude-sonnet-4-5"]);
+      expect(partial.catalogPartial).toBe(true);
+
+      store.saveProvidersConfig({
+        coder: { deploymentUrl: "https://coder.example.com", discoveredModels: [] },
+      });
+      const loaded = service.getConfig().coder;
+      expect(loaded.discoveredModels).toEqual([]);
+      expect(loaded.catalogPartial).toBeUndefined();
+    });
+  });
+
   it("exposes Coder canonicalRoutes limited to known origins with instance names", () => {
     withTempConfig((config, service) => {
       new ProvidersConfigStore(config.rootDir).saveProvidersConfig({

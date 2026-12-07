@@ -42,6 +42,10 @@ import type {
   ProvidersConfigMap,
 } from "@/common/orpc/types";
 import { isProviderDisabledInConfig } from "@/common/utils/providers/isProviderDisabled";
+import {
+  readCoderCatalogState,
+  type CoderCatalogSection,
+} from "@/common/utils/providers/gatewayModelCatalog";
 import { modelStringStartsWithProvider } from "@/common/utils/providers/modelString";
 import { resolveConfigBaseUrl } from "@/common/utils/providers/baseUrl";
 import { sessionHeaderNameError } from "@/common/utils/providers/sessionHeader";
@@ -80,6 +84,18 @@ import { parseCoderOauthAuth } from "@/node/utils/coderOauthAuth";
 import { getErrorMessage } from "@/common/utils/errors";
 import { MODEL_DISCOVERY_BASE_URLS } from "@/constants/modelDiscovery";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
+
+function coderCatalogInfo(
+  config: CoderCatalogSection
+): Pick<ProviderConfigInfo, "discoveredModels" | "catalogPartial"> {
+  const catalog = readCoderCatalogState(config);
+  if (catalog.models === undefined) {
+    return {};
+  }
+  return catalog.partial
+    ? { discoveredModels: catalog.models, catalogPartial: true }
+    : { discoveredModels: catalog.models };
+}
 
 function buildCustomProviderConfigInfo(config: BaseProviderConfig): ProviderConfigInfo {
   const baseUrl = resolveConfigBaseUrl(config);
@@ -423,6 +439,7 @@ export class ProviderService {
         coderOauth?: unknown;
         /** Coder-only: model IDs discovered from the deployment's AI Bridge. */
         discoveredModels?: unknown;
+        staleDiscoveredModels?: unknown;
         /** Coder-only: legacy routing tombstones (see providersConfig.ts). */
         removedModels?: unknown;
         /** Coder-only: discovered AI Gateway provider instances ({name, type}). */
@@ -570,12 +587,10 @@ export class ProviderService {
         // The discovered AI Bridge catalog gates gateway routing (see
         // gatewayModelCatalog.ts); the frontend needs it to mirror the
         // backend's accessibility decisions. Presence matters (present []
-        // means "authoritatively empty"), so only a missing key is dropped.
-        if (Array.isArray(config.discoveredModels)) {
-          providerInfo.discoveredModels = config.discoveredModels.filter(
-            (id): id is string => typeof id === "string"
-          );
-        }
+        // means "authoritatively empty"), so only a missing key is dropped. A
+        // partial catalog (readCoderCatalogState) goes in the same field,
+        // flagged `catalogPartial`.
+        Object.assign(providerInfo, coderCatalogInfo(config));
         // Gateway provider instance metadata ({name, type}): option/header
         // builders and the frontend derive the wire protocol for
         // gateway-scoped coder:<name>/<model> strings from these.
