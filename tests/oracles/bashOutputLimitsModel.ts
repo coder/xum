@@ -1493,6 +1493,9 @@ class KillFailsRuntime extends LocalRuntime {
   }
 }
 
+/** A report's lines before its fence: the process id, the status and the exit code. */
+const reportHeader = (report: string): string => report.split("\n").slice(0, 4).join("\n");
+
 export async function driveStopped(
   plan: StoppedPlan,
   observe: (checkpoint: string, value: unknown) => void
@@ -1522,10 +1525,14 @@ export async function driveStopped(
       { script, run_in_background: true, display_name: "payload", timeout_secs: 60 },
       { toolCallId: "oracle-stop-call", messages: [], context: undefined }
     )) as ResultView | undefined;
-    observe("start", started);
     const processId = started?.backgroundProcessId;
     if (typeof processId !== "string")
       throw new Error(`no background process: ${JSON.stringify(started)}`);
+    // The process id and the wall time differ from run to run; the law judges neither.
+    observe("start", {
+      ...(JSON.parse(JSON.stringify(started).replaceAll(processId, "<id>")) as ResultView),
+      ...(typeof started?.wall_duration_ms === "number" ? { wall_duration_ms: 0 } : {}),
+    });
     const proc = await manager.getProcess(processId);
     if (proc === null) throw new Error(`process ${processId} is not registered`);
     exitCodeFile = path.join(proc.outputDir, "exit_code");
@@ -1533,8 +1540,16 @@ export async function driveStopped(
     const stopped = await manager.terminate(processId, { monitorDisposition: "discard" });
     if (!stopped.success) throw new Error(`terminate failed: ${stopped.error}`);
     const pages = await readPages(manager, processId, workspaceId, plan.reader, "exited");
-    observe("pages", { returned: pages });
-    observe("reports", reportsOf(processId, pages));
+    // A killed shell may add a job-control line whose text varies, so only what the law judges
+    // is recorded: each read's status and exit code, and each report's header.
+    observe("pages", {
+      returned: pages.map(({ phase, status, exitCode }) => ({ phase, status, exitCode })),
+    });
+    const reports = reportsOf(processId, pages);
+    observe(
+      "reports",
+      "threw" in reports ? reports : { returned: reports.returned.map(reportHeader) }
+    );
   } catch (error) {
     observe("pages", { threw: describeError(error) });
   } finally {
@@ -1554,7 +1569,9 @@ export async function driveStopped(
 export function checkStopped(_plan: StoppedPlan, observations: Observations): Verdict {
   const started = BashToolResultSchema.safeParse(observedAt(observations, "start"));
   if (!started.success) return violation("start", "the schema refuses the start result", NO_THROW);
-  const outcome = observedAt(observations, "pages") as Outcome<Page[]> | undefined;
+  const outcome = observedAt(observations, "pages") as
+    | Outcome<Pick<Page, "status" | "exitCode">[]>
+    | undefined;
   if (outcome === undefined) return violation("pages", "the driver recorded no pages", STOPPED);
   if ("threw" in outcome) return violation("pages", `the stop failed: ${outcome.threw}`, STOPPED);
   const reports = observedAt(observations, "reports") as Outcome<string[]>;
@@ -1655,7 +1672,7 @@ export function readReport(report: string): {
 }
 
 /** The exit code a report must show: the read's, or none when the process has none. */
-const shownExitCode = (page: Page): string | undefined =>
+const shownExitCode = (page: Pick<Page, "exitCode">): string | undefined =>
   page.exitCode === null ? undefined : String(page.exitCode);
 
 export const utf8Length = (text: string): number => new TextEncoder().encode(text).length;
