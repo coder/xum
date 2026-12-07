@@ -78,6 +78,9 @@ import type { ArtifactKind } from "@/common/utils/artifactKind";
 import { toArtifactReadOutcome } from "@/node/services/artifactStore";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+// The same maintainer widened "exact bytes" past the cap, made "faithful files are offered" cover
+// binary and too_large reads, and adopted "download type".
+const WIDENING_DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
 // The panel's rule for lossy text, in artifactDownload.ts downloadableArtifact.
 const EXACT_BYTES_RULE =
   'artifactDownload.ts downloadableArtifact: "downloading would re-encode that string and save different bytes than the file on disk, so such files are not downloadable here".';
@@ -775,7 +778,7 @@ oracleProperty({
   law: {
     statement:
       "For every artifact file whose read the Artifacts panel offers for download, the downloaded bytes equal the file's bytes.",
-    authority: `${DECISION}: a download saves exactly the file's bytes. ${EXACT_BYTES_RULE}`,
+    authority: `${DECISION}: a download saves exactly the file's bytes. ${WIDENING_DECISION}: the law holds for a file past the cap too. ${EXACT_BYTES_RULE}`,
     limits:
       "Checked on the Blob that artifactToBlob makes; the browser's anchor click that saves it is not driven. Files hold a few dozen bytes.",
   },
@@ -833,7 +836,7 @@ oracleProperty({
   law: {
     statement:
       "For every read of an artifact file that fits the read cap, Download is offered for image and PDF kinds, and for text kinds exactly when the file's bytes are valid UTF-8 (RFC 3629 / WHATWG), whatever they decode to, U+FFFD and a BOM included, unless a NUL byte makes the read binary. A file past the cap (too_large) is never offered.",
-    authority: `${DECISION}: a file whose bytes reach the panel exactly is downloadable; text whose bytes are not valid UTF-8 is not. ${EXACT_BYTES_RULE} schemas/artifacts.ts: binary is "A non-image file containing NUL bytes", too_large "The file is larger than the read cap".`,
+    authority: `${DECISION}: a file whose bytes reach the panel exactly is downloadable; text whose bytes are not valid UTF-8 is not. ${WIDENING_DECISION}: binary and too_large reads are never offered. ${EXACT_BYTES_RULE} schemas/artifacts.ts: binary is "A non-image file containing NUL bytes", too_large "The file is larger than the read cap".`,
     limits:
       "Text whose bytes are not valid UTF-8 is not downloadable: its bytes never reach the browser. Text with a NUL byte and a file past the cap carry no content, so neither is offered.",
   },
@@ -904,8 +907,7 @@ oracleProperty({
   law: {
     statement:
       "For every download the Artifacts panel offers, the Blob is typed text/plain;charset=utf-8 for every text kind, application/pdf for a PDF, and its extension's image MIME type for an image (application/octet-stream when the extension names none).",
-    authority:
-      'artifactDownload.ts mimeTypeFor: "Text kinds download as plain text: the browser must never sniff them into HTML". artifactKind.ts IMAGE_EXTENSION_TO_MIME, "Image MIME types for kinds the renderer shows". openArtifactInNewWindow opens a PDF in "the browser\'s own PDF viewer".',
+    authority: `${WIDENING_DECISION}: the download type law. artifactDownload.ts mimeTypeFor: "Text kinds download as plain text: the browser must never sniff them into HTML". artifactKind.ts IMAGE_EXTENSION_TO_MIME, "Image MIME types for kinds the renderer shows". openArtifactInNewWindow opens a PDF in "the browser's own PDF viewer".`,
     limits: "The type of a read that is not offered is not judged.",
   },
   work: { ratio: 1 },
