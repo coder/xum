@@ -394,12 +394,24 @@ function nodeError(node: Record<string, unknown>, path: string): JsonSchemaValid
 }
 
 /**
- * The first workflow rule a node breaks: properties nested too deep, an anyOf beside a oneOf
- * (strict mode has no oneOf, and one anyOf cannot carry both), a composition beside properties
- * whose branch declares properties, a strict object requiring an undeclared name. Counts the
- * node's properties and enum values into the walk.
+ * The first workflow rule a node breaks: properties nested too deep, a composition strict mode
+ * cannot send, a strict object requiring an undeclared name. Counts the node's properties and
+ * enum values into the walk.
  */
 function workflowNodeError(
+  walk: StructureWalk,
+  node: Record<string, unknown>,
+  at: SchemaPosition
+): JsonSchemaValidationError | null {
+  return (
+    countedNestingError(walk, node, at) ??
+    compositionError(node, at.path) ??
+    undeclaredRequiredError(node, at)
+  );
+}
+
+/** Counts the node's properties and enum values; properties nested too deep are an error. */
+function countedNestingError(
   walk: StructureWalk,
   node: Record<string, unknown>,
   at: SchemaPosition
@@ -413,16 +425,34 @@ function workflowNodeError(
   if (Array.isArray(node.enum)) {
     walk.enumValues += node.enum.length;
   }
+  return null;
+}
+
+/**
+ * An anyOf beside a oneOf (strict mode has no oneOf, and one anyOf cannot carry both), or a
+ * composition beside properties whose branch declares properties.
+ */
+function compositionError(
+  node: Record<string, unknown>,
+  path: string
+): JsonSchemaValidationError | null {
   if (Array.isArray(node.anyOf) && Array.isArray(node.oneOf)) {
-    return { path: at.path, message: "A schema must not hold both anyOf and oneOf" };
+    return { path, message: "A schema must not hold both anyOf and oneOf" };
   }
   if (declaresProperties(node) && unionBranches(node).some(branchDeclaresProperties)) {
     return {
-      path: at.path,
+      path,
       message:
         "An anyOf/oneOf beside properties must not declare properties; move them into the object",
     };
   }
+  return null;
+}
+
+function undeclaredRequiredError(
+  node: Record<string, unknown>,
+  at: SchemaPosition
+): JsonSchemaValidationError | null {
   const undeclared = at.reach === "strict" ? undeclaredRequiredName(node) : undefined;
   return undeclared === undefined
     ? null
