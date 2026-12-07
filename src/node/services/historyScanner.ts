@@ -687,6 +687,12 @@ interface ScannedHistoryRow {
 }
 const STOPPED = Symbol("stopped");
 
+/** A durable boundary row. getContextBoundaryKind reads every boundary kind from metadata. */
+type DurableBoundaryRow = MuxMessage & { metadata: NonNullable<MuxMessage["metadata"]> };
+function isDurableBoundaryRow(message: MuxMessage | null): message is DurableBoundaryRow {
+  return message !== null && isDurableContextBoundaryMarker(message);
+}
+
 /**
  * Provider-only location: bound row/probe carryover, not the amount of context scanned.
  * `visit` sees every delivered row and may request a stop; the stop is honored only right
@@ -784,27 +790,28 @@ export async function findProviderHistoryStart(
     const stopRequested = visit?.({ start, size, message }) === true;
     if (message) unreadableRunEnd = null;
     else unreadableRunEnd ??= rowEnd;
-    const durableBoundary = message !== null && isDurableContextBoundaryMarker(message);
+    const durableBoundary = isDurableBoundaryRow(message);
     if (isManualHistoryReset(message, probe.possibleReset)) {
       // Retain readable reset markers, but never count them as skippable boundaries.
-      // Deletion also needs readable malformed-role floors that provider requests exclude.
-      if (durableBoundary || (includeReadableResetFloor && message))
+      if (durableBoundary)
         return {
           offset: start,
-          boundaryPublicationId: message.metadata?.compactionPublicationId,
-          boundary: durableBoundary
-            ? { kind: "identified", messageId: message.id }
-            : { kind: "unreadable-reset" },
+          boundaryPublicationId: message.metadata.compactionPublicationId,
+          boundary: { kind: "identified", messageId: message.id },
         };
-      // A fragmented marker may end several rows to the right of the key that
-      // completed recognition. Never return any of that unreadable evidence.
-      return { offset: unreadableRunEnd ?? rowEnd, boundary: { kind: "unreadable-reset" } };
+      // Deletion also needs readable malformed-role floors that provider requests exclude (it
+      // reads only their rows). A fragmented marker may end several rows to the right of the
+      // key that completed recognition. Never return any of that unreadable evidence.
+      return {
+        offset: includeReadableResetFloor && message ? start : (unreadableRunEnd ?? rowEnd),
+        boundary: { kind: "unreadable-reset" },
+      };
     }
     if (durableBoundary) {
       oldestBoundary = {
         offset: start,
         boundary: { kind: "identified", messageId: message.id },
-        boundaryPublicationId: message.metadata?.compactionPublicationId,
+        boundaryPublicationId: message.metadata.compactionPublicationId,
       };
       if (boundaryCount++ === skip) return oldestBoundary;
     }
@@ -1183,13 +1190,16 @@ async function scanHistorySnapshot(
   return messages;
 }
 
-/** A located row as the full read projects it: the locator's parse, or a re-read if oversized. */
+/**
+ * A located row as the full read projects it: the locator's parse, or a re-read if oversized.
+ * Undefined when it is no row (both callers test it for truthiness).
+ */
 async function projectScannedRow(
   file: HistorySnapshotFile,
   row: ScannedHistoryRow,
   projectOversized: boolean
-): Promise<MuxMessage | null> {
-  if (row.size <= SESSION_HISTORY_MAX_LINE_BYTES) return row.message;
+): Promise<MuxMessage | undefined> {
+  if (row.size <= SESSION_HISTORY_MAX_LINE_BYTES) return row.message ?? undefined;
   // The locator does not parse oversized rows, but the full read's tail projection does.
   // allocUnsafe is safe only because a short read throws before any byte is decoded.
   const buffer = Buffer.allocUnsafe(row.size);
@@ -1200,10 +1210,10 @@ async function projectScannedRow(
     const text =
       (projectOversized ? projectStatusHistoryRow(buffer) : null) ?? buffer.toString("utf8");
     const value: unknown = JSON.parse(text.trim());
-    return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null;
+    return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : undefined;
   } catch {
     // Same as the full read: unusable rows are not projected.
-    return null;
+    return undefined;
   }
 }
 
@@ -1377,12 +1387,12 @@ function readActiveEpochTail(
       )
         break;
     }
-    if (unpageable) return { kind: "not-pageable" };
     // The floor row is found only within the budget; the since read then ends at it.
-    if (since && !cursor) return { kind: "not-pageable" };
+    if (unpageable || (since && !cursor)) return { kind: "not-pageable" };
     if (before !== undefined && !cursor) {
-      // Missing from the epoch: older than all of it, or gone (truncated) while held.
-      const older = oldestSequence === undefined || before < oldestSequence;
+      // Missing from the epoch: older than all of it, or gone (truncated) while held. No row
+      // holds `before`, so it is never the oldest sequence: older means it is the minimum.
+      const older = oldestSequence === undefined || Math.min(before, oldestSequence) === before;
       return { kind: older ? "before-epoch" : "not-pageable" };
     }
     const messages: MuxMessage[] = [];
