@@ -11,6 +11,7 @@ import type { GoogleGenerativeAIProviderOptions } from "@ai-sdk/google";
 import type { OpenAIResponsesProviderOptions } from "@ai-sdk/openai";
 import type { OpenAICompatibleLanguageModelChatOptions } from "@ai-sdk/openai-compatible";
 import type { JSONObject, JSONValue } from "@ai-sdk/provider";
+import type { DeepSeekLanguageModelChatOptions } from "@ai-sdk/deepseek";
 import type { ZaiLanguageModelChatOptions } from "@ai-sdk/zai";
 import type {
   XaiProviderOptions,
@@ -20,7 +21,7 @@ import type {
 import type { ProviderName } from "@/common/constants/providers";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
-import assert from "@/common/utils/assert";
+import { assertNever } from "@/common/utils/assertNever";
 import type {
   AnthropicEffortLevel,
   OpenAIReasoningMode,
@@ -41,13 +42,14 @@ import {
   grokSupportsNativeXhigh,
   isGrokFrontierModel,
   isGlm53Model,
+  isDeepSeekV4Model,
   isKimiK3Model,
   openaiSupportsProMode,
   OPENROUTER_REASONING_EFFORT,
-  anthropicThinksUnlessDisabled,
+  stripModelProviderPrefixes,
 } from "@/common/types/thinking";
 import {
-  isGeminiFlashMinimalRejectingModelName,
+  enforceThinkingPolicy,
   isGeminiFlashThinkingLevelModelName,
   assistantThinkingLevels,
   resolveBetweenToolsThinkingLevel,
@@ -188,33 +190,44 @@ export function resolveRequestProviderOptionsNamespaceKey(
  */
 function geminiThinkingConfig(
   capModelName: string,
-  effectiveThinking: ThinkingLevel
+  level: ThinkingLevel
 ): GoogleGenerativeAIProviderOptions["thinkingConfig"] {
-  const capBareModelName = capModelName.split("/").at(-1) ?? capModelName;
-  if (isGeminiFlashThinkingLevelModelName(capBareModelName) && effectiveThinking === "off") {
+  const capBareModelName = capModelName.slice(capModelName.lastIndexOf("/") + 1);
+  // A caller bypassing the policy (branchSummary sends "off") gets what the policy's clamp
+  // sends: a model with no off level (Gemini 3 Pro, 3.7 and 3.8 Flash, Gemini 4) runs at "low",
+  // not at its default level, and never at "minimal", which 3.7 and 3.8 Flash reject with a 400.
+  const effectiveThinking =
+    level === "off" ? enforceThinkingPolicy(`google:${capBareModelName}`, level) : level;
+  if (effectiveThinking === "off") {
     // Gemini Flash chat models default to medium and do not support true thinking-off;
     // send minimal explicitly so Xum's "off" setting means lowest-effort behavior.
-    // Gemini 3.8 Flash rejects "minimal" with a 400 (policy already excludes "off");
-    // clamp to "low" here too so a caller bypassing policy cannot trigger the error.
-    return isGeminiFlashMinimalRejectingModelName(capBareModelName)
-      ? { includeThoughts: true, thinkingLevel: "low" }
-      : { thinkingLevel: "minimal" };
-  }
-  if (effectiveThinking === "off") {
-    return undefined;
+    return isGeminiFlashThinkingLevelModelName(capBareModelName)
+      ? { thinkingLevel: "minimal" }
+      : undefined;
   }
   if (/gemini-[34]/.test(capBareModelName)) {
-    // Policy enforcement should clamp to valid Google levels before this adapter runs.
-    // Avoid leaking xhigh/max to Google if a caller bypasses policy.
-    const thinkingLevel =
-      effectiveThinking === "xhigh" && geminiSupportsXhigh(capBareModelName)
-        ? "xhigh"
-        : GEMINI_THINKING_LEVELS[effectiveThinking];
-    return { includeThoughts: true, thinkingLevel };
+    return {
+      includeThoughts: true,
+      thinkingLevel: geminiThinkingLevel(capBareModelName, effectiveThinking),
+    };
   }
-  // Gemini 2.5 uses thinkingBudget
-  const budget = GEMINI_THINKING_BUDGETS[effectiveThinking];
-  return { includeThoughts: true, ...(budget > 0 && { thinkingBudget: budget }) };
+  // Gemini 2.5 uses thinkingBudget; "off" returned above, so every budget here is positive.
+  return { includeThoughts: true, thinkingBudget: GEMINI_THINKING_BUDGETS[effectiveThinking] };
+}
+
+/**
+ * A Gemini 3 or 4 model's thinking level for a Xum level other than off. Policy enforcement
+ * should clamp to the model's levels before this adapter runs; a caller that bypasses it must
+ * still not send a level the model lacks: xhigh only where native, never max, and medium on
+ * Gemini 3 Pro (which takes only low and high) as low, the level the policy clamps it to.
+ */
+function geminiThinkingLevel(
+  capBareModelName: string,
+  level: Exclude<ThinkingLevel, "off">
+): "low" | "medium" | "high" | "xhigh" {
+  if (level === "xhigh" && geminiSupportsXhigh(capBareModelName)) return "xhigh";
+  if (level === "medium" && /^gemini-3-pro(?:-|$)/.test(capBareModelName)) return "low";
+  return GEMINI_THINKING_LEVELS[level];
 }
 
 /**
@@ -226,10 +239,7 @@ interface OpenRouterReasoningOptions {
   service_tier?: OpenAIResponsesProviderOptions["serviceTier"];
   reasoning?: {
     enabled?: boolean;
-    exclude?: boolean;
-    // "max" is not in OpenRouter's generic low/medium/high set; it is the only
-    // effort Kimi K3 accepts (model metadata supported_efforts: ["max"]).
-    effort?: "none" | "low" | "medium" | "high" | "max";
+    effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
   };
 }
 
@@ -264,12 +274,22 @@ type ProviderOptions =
   | { openrouter: OpenRouterReasoningOptions }
   | { moonshotai: MoonshotAIProviderOptions }
   | { zai: ZaiLanguageModelChatOptions }
+  | { deepseek: DeepSeekLanguageModelChatOptions }
   | { xai: XaiBuiltProviderOptions }
   | { "github-copilot": OpenAICompatibleGatewayProviderOptions }
   | { bedrock: BedrockProviderOptions }
   | { openaiCompatible: OpenAICompatibleLanguageModelChatOptions }
   | { [CODER_GOOGLE_PROVIDER_OPTIONS_NAMESPACE]: JSONObject }
   | Record<string, never>; // Empty object for unsupported providers
+
+/**
+ * DeepSeek V4's thinking fields for a level: off disables thinking, and the levels
+ * take DeepSeek's three efforts (its docs run medium as high).
+ */
+function deepseekV4Thinking(thinking: ThinkingLevel): DeepSeekLanguageModelChatOptions {
+  if (thinking === "off") return { thinking: { type: "disabled" } };
+  return { reasoningEffort: thinking === "low" ? "low" : thinking === "max" ? "max" : "high" };
+}
 
 /** GLM 5.3's reasoning effort for a level, on Z.ai and on OpenAI-compatible hosts alike. */
 function glm53ReasoningEffort(thinking: ThinkingLevel): "low" | "high" | "max" {
@@ -293,6 +313,10 @@ const DIRECT_REASONING_BUILDERS: Record<
       reasoningSummary: "auto",
     },
   }),
+  // DeepSeek V4 thinks at its default effort unless told otherwise, so "off" and
+  // every level must be sent (https://api-docs.deepseek.com/guides/thinking_mode).
+  deepseek: (model, thinking): ProviderOptions =>
+    isDeepSeekV4Model(model) ? { deepseek: deepseekV4Thinking(thinking) } : {},
   moonshotai: (model): ProviderOptions => {
     // Kimi K3 always reasons and supports only max; do not rely on the API default.
     return isKimiK3Model(model) ? { moonshotai: { reasoningEffort: "max" } } : {};
@@ -325,15 +349,23 @@ interface BedrockProviderOptions {
  * wire (direct Anthropic or Bedrock). `effort` is set only for models with the
  * effort parameter; `thinking` is undefined when the request omits it.
  */
-interface AnthropicThinkingShape {
-  usesAdaptiveThinking: boolean;
-  effort?: AnthropicEffortLevel;
-  thinking?:
-    | { type: "adaptive"; summarized: boolean }
-    | { type: "enabled"; budgetTokens: number }
-    | { type: "disabled" }
-    | { type: "between_tools" };
-}
+type AnthropicThinkingShape =
+  | {
+      /** Adaptive thinking: the effort always goes out; `thinking` is omitted for the default. */
+      kind: "adaptive";
+      effort: AnthropicEffortLevel;
+      thinking?:
+        | { type: "adaptive"; summarized: boolean }
+        | { type: "disabled" }
+        | { type: "between_tools" };
+    }
+  | {
+      /** Manual budget thinking (Claude 4.5 and older); only Opus 4.5 also takes an effort. */
+      kind: "budget";
+      effort?: AnthropicEffortLevel;
+      thinking?: { type: "enabled"; budgetTokens: number };
+    };
+type AdaptiveThinkingShape = Extract<AnthropicThinkingShape, { kind: "adaptive" }>;
 
 /**
  * Per-model Anthropic thinking rules, shared by the direct and Bedrock routes so
@@ -359,21 +391,21 @@ interface AnthropicThinkingShape {
  */
 function resolveAnthropicThinkingShape(
   capabilityModel: string,
-  capModelName: string | undefined,
+  capModelName: string,
   level: ThinkingLevel
 ): AnthropicThinkingShape {
-  if (!anthropicUsesAdaptiveThinking(capabilityModel, capModelName ?? "")) {
-    return budgetThinkingShape(capabilityModel, capModelName ?? "", level);
+  if (!anthropicUsesAdaptiveThinking(capabilityModel, capModelName)) {
+    return budgetThinkingShape(capabilityModel, capModelName, level);
   }
   const thinking =
     level === "off"
       ? adaptiveModelOffThinking(capabilityModel)
       : ({
           type: "adaptive",
-          summarized: anthropicSupportsNativeXhigh(capabilityModel),
+          summarized: anthropicAdaptiveGeneration(capabilityModel),
         } as const);
   return {
-    usesAdaptiveThinking: true,
+    kind: "adaptive",
     effort: getAnthropicEffort(level, capabilityModel),
     ...(thinking && { thinking }),
   };
@@ -389,28 +421,43 @@ function anthropicUsesAdaptiveThinking(capabilityModel: string, capModelName: st
   return (
     capModelName.includes("opus-4-6") ||
     capModelName.includes("sonnet-4-6") ||
-    anthropicSupportsNativeXhigh(capabilityModel)
+    anthropicAdaptiveGeneration(capabilityModel)
   );
 }
 
-/** Opus 4.5 and older Claude: a thinking budget; only Opus 4.5 has effort. */
+/**
+ * The Claude models that think adaptively and return their thinking only with
+ * `display: "summarized"`: the native-xhigh models, and Claude Mythos Preview,
+ * which always thinks but stops at effort max.
+ */
+function anthropicAdaptiveGeneration(capabilityModel: string): boolean {
+  return (
+    anthropicSupportsNativeXhigh(capabilityModel) ||
+    anthropicRejectsDisabledThinking(capabilityModel)
+  );
+}
+
+/**
+ * Opus 4.5 and older Claude: a thinking budget; only Opus 4.5 has effort, and only low, medium
+ * and high ("Requests using max on unsupported models return an error"), so the xhigh and max
+ * a caller bypassing policy can send go out as high.
+ */
 function budgetThinkingShape(
   capabilityModel: string,
   capModelName: string,
   level: ThinkingLevel
 ): AnthropicThinkingShape {
   const budgetTokens = ANTHROPIC_THINKING_BUDGETS[level];
+  const effort = getAnthropicEffort(level, capabilityModel);
   return {
-    usesAdaptiveThinking: false,
-    ...(capModelName.includes("opus-4-5") && {
-      effort: getAnthropicEffort(level, capabilityModel),
-    }),
+    kind: "budget",
+    ...(capModelName.includes("opus-4-5") && { effort: effort === "max" ? "high" : effort }),
     ...(budgetTokens > 0 && { thinking: { type: "enabled" as const, budgetTokens } }),
   };
 }
 
 /** The "off" thinking field of an adaptive model; undefined omits `thinking`. */
-function adaptiveModelOffThinking(capabilityModel: string): AnthropicThinkingShape["thinking"] {
+function adaptiveModelOffThinking(capabilityModel: string): AdaptiveThinkingShape["thinking"] {
   if (anthropicSupportsBetweenToolsThinking(capabilityModel)) {
     return { type: "between_tools" };
   }
@@ -418,7 +465,7 @@ function adaptiveModelOffThinking(capabilityModel: string): AnthropicThinkingSha
 }
 
 /**
- * The canonical `anthropic:claude-*` id of a Claude model on Bedrock, or null for
+ * The canonical `anthropic:claude-*` id of a Claude model on Bedrock, or undefined for
  * other models. Cross-region inference profiles (`us.`, `global.` ...) keep the
  * `bedrock:` origin, and Bedrock ids end in -vN[:M]; both defeat the anchored
  * capability matchers (a missed "rejects disabled" match would send a 400).
@@ -426,10 +473,10 @@ function adaptiveModelOffThinking(capabilityModel: string): AnthropicThinkingSha
 function bedrockClaudeCapabilityModel(
   formatProvider: string | undefined,
   capabilityModel: string
-): string | null {
-  if (formatProvider !== "bedrock") return null;
+): string | undefined {
+  if (formatProvider !== "bedrock") return undefined;
   const match = /(?:^|[.:])(claude-[a-z0-9-]+?)(?:-v\d+(?::\d+)?)?$/i.exec(capabilityModel);
-  return match ? `anthropic:${match[1].toLowerCase()}` : null;
+  return match ? `anthropic:${match[1].toLowerCase()}` : undefined;
 }
 
 /**
@@ -444,12 +491,18 @@ function bedrockClaudeCapabilityModel(
  * overshoots, and Bedrock reasoning signatures are not yet kept for replay.
  */
 function buildBedrockClaudeOptions(shape: AnthropicThinkingShape): ProviderOptions {
-  return shape.usesAdaptiveThinking ? bedrockAdaptiveClaudeOptions(shape) : {};
+  switch (shape.kind) {
+    case "adaptive":
+      return bedrockAdaptiveClaudeOptions(shape);
+    case "budget":
+      return {};
+    default:
+      return assertNever(shape);
+  }
 }
 
-function bedrockAdaptiveClaudeOptions(shape: AnthropicThinkingShape): ProviderOptions {
+function bedrockAdaptiveClaudeOptions(shape: AdaptiveThinkingShape): ProviderOptions {
   const effort = shape.effort;
-  assert(effort != null, "adaptive Claude thinking always carries an effort");
   if (shape.thinking?.type === "disabled") {
     return {
       bedrock: {
@@ -678,9 +731,8 @@ export function anthropicBetweenToolsRouteAvailable(
   routeProvider: ProviderName | undefined,
   providersConfig: ProvidersConfigMap | null | undefined
 ): boolean {
-  if (!resolveOptionsCanonicalModel(modelString, providersConfig).startsWith("anthropic:")) {
-    return false;
-  }
+  // Each route checks the Anthropic origin itself: an `anthropic:` string on the built-in
+  // provider, the canonical model inside anthropicTypedCoderRoute on Coder.
   if (routeProvider === "anthropic") {
     const anthropicConfig = providersConfig?.anthropic;
     return (
@@ -748,6 +800,165 @@ function anthropicTypedCoderRoute(
     resolveCoderWireCanonicalModel(gatewayModelId, providersConfig?.coder)?.providerType ===
       "anthropic"
   );
+}
+
+/**
+ * Whether a Coder request reaches Bedrock Mantle's OpenAI Responses wire.
+ *
+ * Bedrock Mantle keeps openai.<model> on the wire, which @ai-sdk/openai
+ * does not classify as a reasoning model (it anchors on gpt-* and o* IDs) and
+ * would drop the ENTIRE reasoning object (effort, summary, and pro mode).
+ * Force the classification; Mantle rejects every reasoning.summary value
+ * except "auto" with HTTP 400. Mantle is reachable through two Coder
+ * instance types: bedrock (whose OpenAI-namespaced IDs already select the
+ * Responses wire) and openai (Mantle speaks OpenAI Responses natively).
+ * Key on the wire model ID's namespace, not the instance type alone, so
+ * the real OpenAI upstream on an openai-typed instance keeps the SDK's
+ * own detection and "detailed" summaries.
+ */
+function coderBedrockOpenAIWire(
+  modelString: string,
+  routeProvider: ProviderName | undefined,
+  providersConfig: ProvidersConfigMap | null | undefined
+): boolean {
+  const coderWire =
+    routeProvider === "coder" && modelString.startsWith("coder:")
+      ? resolveCoderWireCanonicalModel(modelString.slice("coder:".length), providersConfig?.coder)
+      : null;
+  return (
+    coderWire != null &&
+    (coderWire.providerType === "bedrock" || coderWire.providerType === "openai") &&
+    bedrockOpenAIModelId(coderWire.modelId) != null
+  );
+}
+
+/**
+ * Whether @ai-sdk/openai treats a bare model id as a reasoning model: the o-series,
+ * and GPT-5 and later apart from the undotted chat variants (`gpt-5-chat-latest`).
+ * The SDK drops the whole `reasoning` object for any other id, a mapped name's own
+ * id (`team-sol`) included.
+ */
+function openaiSdkReasoningModel(modelId: string): boolean {
+  const gpt = /^gpt-(\d+)(\.\d+)?(?:-(.+))?$/.exec(modelId);
+  return (
+    /^o\d+(?:-|$)/.test(modelId) ||
+    (gpt != null && Number(gpt[1]) >= 5 && (gpt[2] != null || !gpt[3]?.startsWith("chat")))
+  );
+}
+
+/**
+ * The thinking fields of an OpenAI-wire request for one level.
+ *
+ * Model-aware: native-max models (the GPT-6 tiers and the GPT-5.6 family, see
+ * openaiSupportsNativeMaxEffort) map ThinkingLevel "max" to the native "max"
+ * effort; other OpenAI models keep the max -> "xhigh" downgrade. Use
+ * capabilityModel so mapped aliases (mappedToModel) inherit their target's
+ * native effort, and force the SDK's reasoning classification from it so the
+ * alias's request reasons as its target's does. GPT-6 Luna and GPT-5.6 "off"
+ * must be explicit "none" because omission defaults to medium; the other GPT-6
+ * tiers instead clamp "off" to "low".
+ */
+function openaiReasoningOptions(
+  capabilityModel: string,
+  thinking: ThinkingLevel,
+  isResponses: boolean,
+  bedrockOpenAIWire: boolean
+): Pick<
+  OpenAIResponsesProviderOptions,
+  "forceReasoning" | "reasoningEffort" | "reasoningSummary" | "include"
+> {
+  // Luna only supports Chat Completions function calls at effort none.
+  // Xum turns are tool-driven, so keep tools working on this opt-in route;
+  // Responses (the default) preserves the selected reasoning effort.
+  const reasoningEffort =
+    !isResponses && isGpt6LunaModel(capabilityModel)
+      ? "none"
+      : getOpenAIReasoningEffort(thinking, capabilityModel);
+  const forceReasoning =
+    bedrockOpenAIWire || openaiSdkReasoningModel(stripModelProviderPrefixes(capabilityModel));
+  return {
+    ...(forceReasoning && { forceReasoning: true }),
+    ...(reasoningEffort && {
+      reasoningEffort,
+      ...(isResponses && {
+        reasoningSummary: bedrockOpenAIWire ? ("auto" as const) : ("detailed" as const),
+        // Include reasoning encrypted content to preserve reasoning context across conversation steps
+        // Required when using reasoning models (gpt-5, o3, o4-mini) with tool calls
+        // See: https://sdk.vercel.ai/providers/ai-sdk-providers/openai#responses-models
+        include: ["reasoning.encrypted_content"],
+      }),
+    }),
+  };
+}
+
+/**
+ * OpenRouter's unified `reasoning` field for one level, or undefined to omit it.
+ * The effort alone is enough: OpenRouter infers `enabled` from it, and returns the
+ * reasoning tokens (which the UI shows) unless `exclude` asks it not to.
+ * @see https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
+ */
+function openRouterReasoning(
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): OpenRouterReasoningOptions["reasoning"] {
+  // Kimi K3 always reasons and supports only the max reasoning effort. Send it
+  // explicitly: without an effort OpenRouter falls back to its default (medium),
+  // which the model does not support.
+  const effort = isKimiK3Model(capabilityModel) ? "max" : OPENROUTER_REASONING_EFFORT[thinking];
+  return effort ? { effort } : openRouterOffReasoning(capabilityModel);
+}
+
+/**
+ * OpenRouter's "off" for one model, or undefined to omit `reasoning`. Claude turns
+ * reasoning off with `enabled: false` (it rejects effort "none"); a model whose own
+ * API takes effort "none" gets it, which OpenRouter documents as disabling reasoning
+ * entirely. Omitting `reasoning` would leave a model that thinks by default thinking.
+ */
+function openRouterOffReasoning(capabilityModel: string): OpenRouterReasoningOptions["reasoning"] {
+  if (stripModelProviderPrefixes(capabilityModel).startsWith("claude-")) {
+    // Models that cannot turn thinking off keep their default (the policy offers no "off").
+    return anthropicRejectsDisabledThinking(capabilityModel) ? undefined : { enabled: false };
+  }
+  return getOpenAIReasoningEffort("off", capabilityModel) === "none" ||
+    isDeepSeekV4Model(capabilityModel)
+    ? { effort: "none" }
+    : undefined;
+}
+
+/** A frontier Grok's reasoning effort for one level; undefined for other xAI models. */
+function xaiReasoningEffort(
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): XaiProviderOptions["reasoningEffort"] {
+  if (!isGrokFrontierModel(capabilityModel)) return undefined;
+  // Grok 4.6/4.7 support native xhigh effort; Grok 4.5 tops out at high.
+  if (thinking === "xhigh" || thinking === "max") {
+    return grokSupportsNativeXhigh(capabilityModel) ? "xhigh" : "high";
+  }
+  return thinking === "off" ? "low" : thinking;
+}
+
+/**
+ * The reasoning effort an OpenAI model takes through an OpenAI-compatible gateway
+ * (Copilot). capabilityModel keeps mapped aliases consistent with raw ids on the
+ * same route. Copilot's Chat Completions upstream has not published native-max or
+ * explicit-none support, so degrade native-max models' (the GPT-6 tiers and
+ * GPT-5.6) "max" to xhigh (the older top effort) and "none" back to omission
+ * instead of risking a rejection. Explicit Copilot IDs (another origin) gain the
+ * tier only; don't reinterpret their reasoning capabilities.
+ */
+function copilotReasoningEffort(
+  origin: string,
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): string | undefined {
+  if (origin !== "openai") return undefined;
+  const nativeReasoningEffort = getOpenAIReasoningEffort(thinking, capabilityModel);
+  return nativeReasoningEffort === "max"
+    ? "xhigh"
+    : nativeReasoningEffort === "none"
+      ? undefined
+      : nativeReasoningEffort;
 }
 
 /**
@@ -945,13 +1156,6 @@ export function buildProviderOptions(
 
   // Build OpenAI-specific options
   if (formatProvider === "openai") {
-    // Model-aware: native-max models (the GPT-6 tiers and the GPT-5.6 family, see
-    // openaiSupportsNativeMaxEffort) map ThinkingLevel "max" to the native "max"
-    // effort; other OpenAI models keep the max -> "xhigh" downgrade. Use
-    // capabilityModel so mapped aliases (mappedToModel) inherit their target's
-    // native effort. GPT-6 Luna and GPT-5.6 "off" must be explicit "none" because
-    // omission defaults to medium; the other GPT-6 tiers instead clamp "off" to "low".
-
     // Xum always sends the latest conversation history explicitly. OpenAI's
     // previous_response_id is an alternative state-management path, not an additive one.
     // Chaining it on top of explicit history double-counts prior turns and caused GPT-5.4
@@ -967,13 +1171,6 @@ export function buildProviderOptions(
     const wireFormat = muxProviderOptions?.openai?.wireFormat ?? "responses";
     const store = muxProviderOptions?.openai?.store;
     const isResponses = wireFormat === "responses";
-    // Luna only supports Chat Completions function calls at effort none.
-    // Xum turns are tool-driven, so keep tools working on this opt-in route;
-    // Responses (the default) preserves the selected reasoning effort.
-    const reasoningEffort =
-      !isResponses && isGpt6LunaModel(capabilityModel)
-        ? "none"
-        : getOpenAIReasoningEffort(effectiveThinking, capabilityModel);
     const routeIsDirect = routeProvider == null || routeProvider === origin;
     const shouldUseProMode =
       isResponses &&
@@ -996,27 +1193,15 @@ export function buildProviderOptions(
           })
         : undefined;
     const truncationMode = openaiTruncationMode ?? "disabled";
-    // Bedrock Mantle keeps openai.<model> on the wire, which @ai-sdk/openai
-    // does not classify as a reasoning model (it anchors on gpt-*/o* IDs) and
-    // would drop the ENTIRE reasoning object (effort, summary, and pro mode).
-    // Force the classification; Mantle rejects every reasoning.summary value
-    // except "auto" with HTTP 400. Mantle is reachable through two Coder
-    // instance types: bedrock (whose OpenAI-namespaced IDs already select the
-    // Responses wire) and openai (Mantle speaks OpenAI Responses natively).
-    // Key on the wire model ID's namespace, not the instance type alone, so
-    // the real OpenAI upstream on an openai-typed instance keeps the SDK's
-    // own detection and "detailed" summaries.
-    const coderWire =
-      routeProvider === "coder" && modelString.startsWith("coder:")
-        ? resolveCoderWireCanonicalModel(modelString.slice("coder:".length), providersConfig?.coder)
-        : null;
-    const bedrockOpenAIWire =
-      coderWire != null &&
-      (coderWire.providerType === "bedrock" || coderWire.providerType === "openai") &&
-      bedrockOpenAIModelId(coderWire.modelId) != null;
+    const reasoning = openaiReasoningOptions(
+      capabilityModel,
+      effectiveThinking,
+      isResponses,
+      coderBedrockOpenAIWire(modelString, routeProvider, providersConfig)
+    );
 
     log.debug("buildProviderOptions: OpenAI config", {
-      reasoningEffort,
+      reasoning,
       thinkingLevel: effectiveThinking,
       historyMessages: messages?.length ?? 0,
       promptCacheKey,
@@ -1029,7 +1214,6 @@ export function buildProviderOptions(
     const options = {
       openai: {
         parallelToolCalls: true, // Always enable concurrent tool execution
-        ...(bedrockOpenAIWire && { forceReasoning: true }),
         ...(serviceTier != null && { serviceTier }),
         ...(store != null && { store }), // ZDR: pass store flag through to OpenAI SDK
         ...(isResponses && {
@@ -1058,19 +1242,7 @@ export function buildProviderOptions(
               openaiWireFormat: wireFormat,
             }
           ) && { promptCacheKey }),
-        // Conditionally add reasoning configuration
-        ...(reasoningEffort && {
-          reasoningEffort,
-          ...(isResponses && {
-            reasoningSummary: bedrockOpenAIWire ? ("auto" as const) : ("detailed" as const),
-          }),
-          ...(isResponses && {
-            // Include reasoning encrypted content to preserve reasoning context across conversation steps
-            // Required when using reasoning models (gpt-5, o3, o4-mini) with tool calls
-            // See: https://sdk.vercel.ai/providers/ai-sdk-providers/openai#responses-models
-            include: ["reasoning.encrypted_content"],
-          }),
-        }),
+        ...reasoning,
       },
     } satisfies { openai: OpenAIResponsesProviderOptions };
     log.info("buildProviderOptions: Returning OpenAI options", options);
@@ -1101,40 +1273,18 @@ export function buildProviderOptions(
 
   // Build OpenRouter-specific options
   if (formatProvider === "openrouter") {
-    // Kimi K3 always reasons and supports only the max reasoning effort. Send it
-    // explicitly: `enabled: true` alone falls back to OpenRouter's default (medium)
-    // effort, which the model does not support.
-    const reasoningEffort = isKimiK3Model(capabilityModel)
-      ? "max"
-      : OPENROUTER_REASONING_EFFORT[effectiveThinking];
-    // Haiku 5.5 reasons adaptively when `reasoning` is omitted, so "off" must
-    // disable it explicitly, as on the direct and Bedrock routes. OpenRouter
-    // documents effort "none" as disabling reasoning entirely.
-    const disableReasoning =
-      !reasoningEffort &&
-      effectiveThinking === "off" &&
-      anthropicThinksUnlessDisabled(capabilityModel);
-
+    const reasoning = openRouterReasoning(capabilityModel, effectiveThinking);
     log.debug("buildProviderOptions: OpenRouter config", {
-      reasoningEffort,
-      disableReasoning,
+      reasoning,
       thinkingLevel: effectiveThinking,
     });
 
     // OpenRouter spreads this namespace directly into the HTTP body.
-    if (reasoningEffort || disableReasoning || serviceTier != null) {
+    if (reasoning || serviceTier != null) {
       const options = {
         openrouter: {
           ...(serviceTier != null && { service_tier: serviceTier }),
-          ...(reasoningEffort && {
-            reasoning: {
-              enabled: true,
-              effort: reasoningEffort,
-              // Don't exclude reasoning content - we want to display it in the UI
-              exclude: false,
-            },
-          }),
-          ...(disableReasoning && { reasoning: { effort: "none" } }),
+          ...(reasoning && { reasoning }),
         },
       } satisfies { openrouter: OpenRouterReasoningOptions };
       log.debug("buildProviderOptions: Returning OpenRouter options", options);
@@ -1157,15 +1307,7 @@ export function buildProviderOptions(
       ...overrides
     } = muxProviderOptions?.xai ?? {};
     const isGrokFrontier = isGrokFrontierModel(capabilityModel);
-    // Grok 4.6/4.7 support native xhigh effort; Grok 4.5 tops out at high.
-    const topEffort = grokSupportsNativeXhigh(capabilityModel) ? "xhigh" : "high";
-    const reasoningEffort: XaiProviderOptions["reasoningEffort"] = isGrokFrontier
-      ? effectiveThinking === "xhigh" || effectiveThinking === "max"
-        ? topEffort
-        : effectiveThinking === "off"
-          ? "low"
-          : effectiveThinking
-      : undefined;
+    const reasoningEffort = xaiReasoningEffort(capabilityModel, effectiveThinking);
 
     const defaultSearchParameters: XaiProviderOptions["searchParameters"] = {
       mode: "auto",
@@ -1199,22 +1341,7 @@ export function buildProviderOptions(
     (origin === "openai" && formatProvider !== origin) ||
     (providerOptionsNamespaceKey === "github-copilot" && serviceTier != null)
   ) {
-    // capabilityModel keeps mapped aliases consistent with raw ids on the same route.
-    // Copilot's Chat Completions upstream has not published native-max or
-    // explicit-none support, so degrade native-max models' (the GPT-6 tiers and
-    // GPT-5.6) "max" to xhigh (the older top effort) and "none" back to omission
-    // instead of risking a rejection.
-    // Explicit Copilot IDs gain the tier only; don't reinterpret their reasoning capabilities.
-    const nativeReasoningEffort =
-      origin === "openai"
-        ? getOpenAIReasoningEffort(effectiveThinking, capabilityModel)
-        : undefined;
-    const reasoningEffort =
-      nativeReasoningEffort === "max"
-        ? "xhigh"
-        : nativeReasoningEffort === "none"
-          ? undefined
-          : nativeReasoningEffort;
+    const reasoningEffort = copilotReasoningEffort(origin, capabilityModel, effectiveThinking);
     if (!reasoningEffort && serviceTier == null) {
       log.debug(
         "buildProviderOptions: OpenAI-compatible gateway (thinking off, no provider options)",
