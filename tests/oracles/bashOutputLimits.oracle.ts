@@ -75,6 +75,9 @@ import {
   backgroundReached,
   BASH_OUTPUT,
   bgSegment,
+  CUT_STATES,
+  CUTS,
+  checkCuts,
   checkOver,
   checkPages,
   checkStatus,
@@ -96,6 +99,7 @@ import {
   type Page,
   PAGES,
   PIECE,
+  PIECES,
   resolveBackground,
   resolveForeground,
   STATUS,
@@ -108,8 +112,9 @@ import {
   type WriterRecord,
 } from "./bashOutputLimitsModel";
 
-const ORACLE_LEAD =
-  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const leadDecision = (date: string) =>
+  `Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), ${date}`;
+const ORACLE_LEAD = leadDecision("2026-12-06");
 
 const withinStates = [
   "within the limits",
@@ -190,8 +195,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every foreground output over a limit, the result's output is \"\", the note's [OUTPUT OVERFLOW - ...] line names the first limit passed with its line and numbers, and the file at the note's path holds the safe text of the output's first N lines, LF-joined, N being the count the note gives: every line (\"Full output (N lines)\"), unless the note says that reading stopped at line N + 1 and names the hard limit it passed there (a line over 1024 bytes, or a total over 102400 bytes).",
-    authority: `${DESCRIPTION} ("FAILS with no partial output"), and its note sentence ("the result's note then names the limit and the file that holds the output"). ${DECISION}: when the file is not the full output, the note says where it stopped (line K, which limit) and that the file holds the first N lines (DQ3 A); the limits count raw bytes as written (DQ1 A, DQ4 B). ${ORACLE_LEAD}: the note's "reading stopped" is checked against the command's record of a broken pipe and the bytes it got written, and an endless command writes to a fixed ceiling and marks itself not stopped.`,
+      "For every foreground output over a limit, the result's output is \"\", the note's [OUTPUT OVERFLOW - ...] line names the first limit passed with its line and numbers, and the file at the note's path holds the safe text of the output's first N lines, LF-joined, N being the count the note gives: every line (\"Full output (N lines)\"), unless the note says that reading stopped at line N + 1 and names the hard limit it passed there (a line over 1024 bytes, or a total over 102400 bytes); and the result's truncated gives the note's reason and N.",
+    authority: `${DESCRIPTION} ("FAILS with no partial output"), and its note sentence ("the result's note then names the limit and the file that holds the output"). ${DECISION}: when the file is not the full output, the note says where it stopped (line K, which limit) and that the file holds the first N lines (DQ3 A); the limits count raw bytes as written (DQ1 A, DQ4 B). ${ORACLE_LEAD}: the note's "reading stopped" is checked against the command's record of a broken pipe and the bytes it got written, and an endless command writes to a fixed ceiling and marks itself not stopped. ${leadDecision("2026-12-07")}: the result's truncated gives the note's reason and N (TruncatedInfoSchema; BashToolCall.tsx renders it).`,
     limits:
       "The tool may stop reading inside a line that passes a hard limit, so a hard limit's count is any count past the limit up to the whole line's; when two limits pass at one line, the note may name either. That reading stopped is read off the command's own record, not a timing: it may get written the chunk that ends line N + 1 and two more (one when a CR may start a CRLF, one its reader buffers), and an endless command writes at most 1024000 bytes, then exits marked not stopped. The file must keep its output while another call of the stream overflows too.",
   },
@@ -232,6 +237,15 @@ oracleProperty({
               }
             : observation
         ),
+    },
+    {
+      name: "truncated gives another line count than the file",
+      law: OVER,
+      history: { constructed: "400 lines and exit 7" },
+      corrupt: withResult((result) => {
+        const truncated = result.truncated as { reason: string; totalLines: number };
+        return { ...result, truncated: { ...truncated, totalLines: truncated.totalLines + 1 } };
+      }),
     },
     {
       name: "the note claims every line when the file holds the first 5",
@@ -357,6 +371,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: BACKGROUND_STATES,
+    measured: CUT_STATES,
     constructed: [
       {
         name: "600 lines of 80 bytes after exit",
@@ -514,6 +529,139 @@ oracleProperty({
               }
             : observation
         ),
+    },
+  ],
+});
+
+const BG_OWNS = [
+  "src/node/services/backgroundProcessManager.ts#takeBackgroundOutputPage",
+  "src/node/services/backgroundProcessManager.ts#takeLinesWithinByteCap",
+  "src/node/services/backgroundProcessManager.ts#takeLinePastWindow",
+];
+/** A line of `pad` filler bytes, then a character, then a short tail. */
+const across = (pad: number, piece: number) =>
+  bgSegment([piece, PIECE.word], pad + PIECES[piece].length + PIECES[PIECE.word].length, END.lf, 1);
+oracleProperty({
+  id: "bash-output-background-cuts",
+  owns: BG_OWNS,
+  law: {
+    statement:
+      "For every background output and read timing, a capped page's note says the next part continues the current line only when that line is over 16384 bytes, and the page then holds only that line, as many of its bytes as fit in 16384 without splitting a character.",
+    authority: `backgroundProcessManager.ts takeBackgroundOutputPage ("A single line over the byte cap returns its head and leaves its tail as the first unread line") and takeLinesWithinByteCap ("When the first kept line alone is over the cap, its head is shown"). ${leadDecision("2026-12-07")}: a page cuts only a line over a page (L4b).`,
+    limits: "Filtered reads and monitors are not checked.",
+  },
+  timeout: 600_000,
+  histories: {
+    arbitrary: backgroundArb,
+    runs: 4,
+    fixedSeeds: [1],
+    bases: 1,
+    states: CUT_STATES,
+    measured: BACKGROUND_STATES,
+    constructed: [
+      {
+        name: "lines of 16383, 16384 and 16385 bytes after exit",
+        enters: ["a line of exactly a page", "a line one byte over a page"],
+        build: backgroundBuilt(
+          [
+            bgSegment([], 16383, END.lf, 1),
+            bgSegment([], 16384, END.lf, 1),
+            bgSegment([], 16385, END.lf, 1),
+            bgSegment([PIECE.word], 0, END.lf, 1),
+          ],
+          AFTER_EXIT,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "a 16384-byte line while running",
+        enters: ["a line of exactly a page"],
+        build: backgroundBuilt(
+          [bgSegment([], 16384, END.lf, 1), bgSegment([PIECE.word], 0, END.lf, 2)],
+          WHILE_RUNNING,
+          BASH_OUTPUT
+        ),
+      },
+      {
+        name: "an é and an emoji across the cut after exit",
+        enters: ["a character across the cut"],
+        build: backgroundBuilt(
+          [across(16383, PIECE.eAcute), across(16382, PIECE.emoji)],
+          AFTER_EXIT,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "a 16385-byte line and an emoji across the cut while running",
+        enters: ["a line one byte over a page", "a character across the cut"],
+        build: backgroundBuilt(
+          [bgSegment([], 16385, END.lf, 1), across(16381, PIECE.emoji)],
+          WHILE_RUNNING,
+          TASK_AWAIT
+        ),
+      },
+    ],
+  },
+  resolve: resolveBackground,
+  reached: (plan) => backgroundReached(plan),
+  model: backgroundModel,
+  driver: driveBackground,
+  check: checkCuts,
+  calibrations: [
+    {
+      // The shape of the mutant that reads every window as one line (`raw.includes("\n")`).
+      name: "a page cut inside lines that fit",
+      law: CUTS,
+      history: { constructed: "lines of 16383, 16384 and 16385 bytes after exit" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "pages") return observation;
+          const pages = (observation.value as { returned: Page[] }).returned;
+          const continued = pages.find((page) =>
+            (page.note ?? "").includes("continues the current line")
+          );
+          return {
+            ...observation,
+            value: {
+              returned: pages.map((page, index) =>
+                index === 0 && continued !== undefined
+                  ? {
+                      ...page,
+                      output: `${page.output.slice(0, 8000)}\n${page.output.slice(8001)}`,
+                      note: continued.note,
+                    }
+                  : page
+              ),
+            },
+          };
+        }),
+    },
+    {
+      // The shape of the page-size edge mutants: a line of exactly a page cut at its end.
+      name: "a line of exactly a page cut at its end",
+      law: CUTS,
+      history: { constructed: "a 16384-byte line while running" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "pages") return observation;
+          const pages = (observation.value as { returned: Page[] }).returned;
+          return {
+            ...observation,
+            value: {
+              returned: pages.map((page, index) => {
+                if (index === 0) {
+                  const note = (page.note ?? "").replace(
+                    "starts a new line",
+                    "continues the current line"
+                  );
+                  return { ...page, note };
+                }
+                // The cut line's empty tail opens the next part, so the pages still join.
+                return index === 1 ? { ...page, output: `\n${page.output}` } : page;
+              }),
+            },
+          };
+        }),
     },
   ],
 });

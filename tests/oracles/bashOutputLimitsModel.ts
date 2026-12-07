@@ -1500,8 +1500,22 @@ export function backgroundReached(plan: BackgroundPlan): string[] {
   if (text.replace(/\n$/, "").includes("\n\n")) states.push("blank lines");
   if (text.includes("```")) states.push("a fence in the output");
   if (!text.endsWith("\n") && text !== "") states.push("no final line end");
+  if (lines.some((line) => utf8Length(line) === PAGE_BYTES))
+    states.push("a line of exactly a page");
+  if (lines.some((line) => utf8Length(line) === PAGE_BYTES + 1))
+    states.push("a line one byte over a page");
+  // The byte after the cut continues a character: the cut would split it.
+  if (lines.some((line) => (new TextEncoder().encode(line)[PAGE_BYTES] ?? 0) >> 6 === 0b10))
+    states.push("a character across the cut");
   return states;
 }
+
+/** The states the cut law needs; the pages law only measures them. */
+export const CUT_STATES = [
+  "a line of exactly a page",
+  "a line one byte over a page",
+  "a character across the cut",
+];
 
 export const BACKGROUND_STATES = [
   "read after exit",
@@ -1648,6 +1662,13 @@ export function checkOver(
   return (
     differs("result", OVER, fileClaim.lines, over.fileLines, "the note gives another line count") ??
     differs(
+      "result",
+      OVER,
+      result.truncated,
+      { reason: claims.reason, totalLines: over.fileLines },
+      "truncated gives another reason or line count than the note"
+    ) ??
+    differs(
       "file",
       OVER,
       observedAt(observations, "file"),
@@ -1691,6 +1712,53 @@ export function checkReadingStopped(
         { actual: writer, expected: { bytesWrittenAtMost: bound } }
       )
     : undefined;
+}
+
+export const CUTS = "a page cuts only a line over a page";
+
+/**
+ * "a page cuts only a line over a page": each page whose note says the next part continues the
+ * current line holds no line end, the line it cuts (the pages that continue it, then the next
+ * one up to its first line end) is over a page, and the page holds as much of it as fits.
+ */
+export function checkCuts(_plan: BackgroundPlan, observations: Observations): Verdict {
+  const outcome = observedAt(observations, "pages") as Outcome<Page[]> | undefined;
+  if (outcome === undefined) return violation("pages", "the driver recorded no pages", CUTS);
+  if ("threw" in outcome) return violation("pages", `the read failed: ${outcome.threw}`, CUTS);
+  const pages = outcome.returned;
+  const continues = (page: Page | undefined) => readNextPart(page?.note ?? null)?.join === "";
+  for (const [index, page] of pages.entries()) {
+    if (!continues(page)) continue;
+    if (page.output.includes("\n")) {
+      return violation("pages", `page ${index + 1} continues its line but holds a line end`, CUTS);
+    }
+    let first = index;
+    while (continues(pages[first - 1])) first--;
+    let last = index;
+    while (continues(pages[last])) last++;
+    const line =
+      pages
+        .slice(first, last)
+        .map((part) => part.output)
+        .join("") + (pages[last]?.output.split("\n")[0] ?? "");
+    if (utf8Length(line) <= PAGE_BYTES) {
+      return violation(
+        "pages",
+        `page ${index + 1} cuts a line of ${utf8Length(line)} bytes, which fits a page`,
+        CUTS
+      );
+    }
+    const next = pages[index + 1]?.output.codePointAt(0);
+    const nextBytes = next === undefined ? 0 : utf8Length(String.fromCodePoint(next));
+    if (next !== undefined && utf8Length(page.output) + nextBytes <= PAGE_BYTES) {
+      return violation(
+        "pages",
+        `page ${index + 1} holds ${utf8Length(page.output)} bytes of its line, and the next character would fit`,
+        CUTS
+      );
+    }
+  }
+  return pass;
 }
 
 /** "the status is the command's": the result's status against the scripted command's. */
