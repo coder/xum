@@ -43,9 +43,10 @@
  * included, to the host (decision by the oracle program lead under delegation from Thomas
  * Kosiewski, 2026-12-07). On SSH, an absolute path starts no remote command that resolves it
  * (Runtime.ts: "Adapters canonicalize tilde and relative paths"; the same decision, 2026-12-07).
- * An aborted edit stops at once and changes nothing: on SSH and Docker, an insert or replace that the
- * user's Stop aborts before it starts or while the host resolves its path fails saying so, changes
- * no entry and does not wait for the resolve (ruling by the oracle program lead under delegation
+ * An aborted file-tool call stops at once and changes nothing: on SSH and Docker, a read, insert or
+ * replace that the user's Stop aborts before it starts or while its path resolves fails saying so,
+ * with the abort's own error when the host resolves its path, starts no file command, changes no
+ * entry and does not wait for the resolver (rulings by the oracle program lead under delegation
  * from Thomas Kosiewski, 2026-12-07). A relative path that a caller hands a remote runtime's file
  * member (readFile, writeFile, stat, ensureDir) names the file under the runtime's base folder
  * (Runtime.ts: "Adapters canonicalize tilde and relative paths"; the same decision, 2026-12-07).
@@ -388,7 +389,7 @@ type RuntimeKind = (typeof RUNTIMES)[number];
 type ToolName = "read" | "insert" | "replace";
 
 /**
- * When an edit's call is aborted, as the user's Stop aborts it: before the call starts, or as soon
+ * When a file tool's call is aborted, as the user's Stop aborts it: before the call starts, or as soon
  * as the call asks the host to resolve its path (SSH's login shell), while that resolve runs.
  */
 type AbortPoint = "before" | "resolve";
@@ -1093,7 +1094,15 @@ const STATES = {
     startsFromHome(s.asked) &&
     !s.text.includes("\u0000"),
   "an aborted edit of a ~ path on Docker": (s) =>
-    s.op.abort === "before" && s.runtime === "docker" && startsFromHome(s.asked),
+    s.op.abort === "before" &&
+    s.op.tool !== "read" &&
+    s.runtime === "docker" &&
+    startsFromHome(s.asked),
+  "an aborted read of a ~ path": (s) =>
+    s.op.abort !== undefined &&
+    s.op.tool === "read" &&
+    s.runtime !== "local" &&
+    startsFromHome(s.asked),
   "an aborted insert of a missing file": (s) =>
     s.op.abort !== undefined &&
     s.op.tool === "insert" &&
@@ -2694,20 +2703,28 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
-// An aborted edit stops at once and changes nothing.
+// An aborted file-tool call stops at once and changes nothing.
 // ---------------------------------------------------------------------------------------------
 
-const ABORT_LAW = "an aborted edit stops at once and changes nothing";
+const ABORT_LAW = "an aborted file-tool call stops at once and changes nothing";
 const ABORT_DECISION =
-  "Ruling by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07: a user reaches the abort arm of the path resolve with Stop during a slow SSH resolve";
+  "Rulings by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07: a user reaches the abort arm of the path resolve with Stop during a slow SSH resolve; the law judges file_read too; an aborted call whose path the host resolves fails with the abort's own error, because the abort's reason is what the user's Stop produced and what callers see";
 const ABORT_STATES = [
   "a resolve aborted before it starts",
   "an abort while a resolve runs",
   "an aborted edit of a ~ path on Docker",
+  "an aborted read of a ~ path",
   "an aborted insert of a missing file",
   "an SSH op",
   "a Docker op",
 ] as const satisfies readonly StateName[];
+
+/** The error an abort without a reason carries: what the driver's Stop produces. */
+const ABORT_ERROR_MESSAGE = (() => {
+  const controller = new AbortController();
+  controller.abort();
+  return (controller.signal.reason as Error).message;
+})();
 
 /**
  * Whether an op's abort fires during its call: an abort before the call always does, and one at
@@ -2721,13 +2738,21 @@ function abortFires(planned: Op, runtime: RuntimeKind, asked: string): boolean {
   );
 }
 
-/** One insert and one replace of a planted `~` file, and an insert of a missing one. */
+/**
+ * Whether the host resolves an op's path: on SSH and Docker, the runtime resolves a path that
+ * starts from the home, and fileCommon hands it every other request as an absolute path.
+ */
+const hostResolves = (runtime: RuntimeKind, asked: string): boolean =>
+  runtime !== "local" && startsFromHome(asked);
+
+/** One insert and one replace of a planted `~` file, an insert of a missing one, and a read. */
 const abortedOps = (runtime: RuntimeKind, point: AbortPoint): PathHistory => ({
   runtime,
   ops: [
     op("insert", req("~/", ["h.txt"]), point),
     op("replace", req("~/", ["x.txt"]), point),
     op("insert", req("~/", ["new.txt"]), point),
+    op("read", req("~/", ["h.txt"]), point),
   ],
 });
 
@@ -2739,33 +2764,40 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file_edit_insert or file_edit_replace_string request on SSH or Docker whose call is aborted before it starts or while the host resolves its path, the call returns a failed result that says it was aborted, changes no entry, starts no command but resolves once the abort fired, and returns without waiting for a resolve to finish.",
+      "For every file-tool request on SSH or Docker aborted before or while its path resolves, the tool settles without waiting for the resolver, starts no file command, changes no entry, and fails with an error that says it was aborted; an aborted call whose path the host resolves fails with the abort's own error, not a substitute.",
     authority: `${ABORT_DECISION}. RemoteRuntime.ts resolveWithAbort: a canceled file operation "must not wait out the resolver", it settles the caller "immediately and let[s] the orphaned resolver finish in the background"; RemoteRuntime.test.ts: "stat settles immediately when aborted instead of waiting out path resolution"; file_edit_operation.ts answers an aborted edit with "Failed to edit file: " and the abort's reason before it writes; RemoteRuntime.exec refuses an aborted signal ("Operation aborted before execution").`,
-    limits: `${LINUX_LIMITS} file_read takes no abort (file_read.ts: "abortSignal available but not used"), so no read is aborted. The local runtime is not judged: its file members ignore the signal (LocalBaseRuntime.ts writeFile and stat). Docker resolves in TypeScript, so its aborts fire before the call only. An abort after the path resolved is the edit's own (waitForFileEditOrAbort) and is not generated. The host holds a resolve back until the call returns, ${RESOLVE_HOLD_MS} ms at most; a resolve the host already started keeps running after the abort, by design.`,
+    limits: `${LINUX_LIMITS} The local runtime is not judged: its writeFile and stat ignore the signal (LocalBaseRuntime.ts). Docker resolves in TypeScript, so its aborts fire before the call only. An abort after the path resolved is not generated (an edit's is waitForFileEditOrAbort's). The abort's own error is judged only where the host resolves the path (a path from the home): an absolute path reaches exec, which refuses the aborted signal with its own error. The host holds a resolve back until the call returns, ${RESOLVE_HOLD_MS} ms at most; a resolve the host already started keeps running after the abort, by design.`,
   },
   histories: {
-    arbitrary: historyArb(["insert", "replace"], fc.constantFrom<RuntimeKind>("ssh", "docker"), {
-      nul: fc.constant(false),
-      abort: fc.constantFrom<AbortPoint>("before", "resolve"),
-    }),
+    arbitrary: historyArb(
+      ["read", "insert", "replace"],
+      fc.constantFrom<RuntimeKind>("ssh", "docker"),
+      {
+        maxOps: 4,
+        nul: fc.constant(false),
+        abort: fc.constantFrom<AbortPoint>("before", "resolve"),
+      }
+    ),
     runs: 10,
     fixedSeeds: [1],
     bases: 1,
     states: ABORT_STATES,
     constructed: [
       {
-        name: "edits of ~ paths aborted while they resolve on SSH",
+        name: "calls on ~ paths aborted while they resolve on SSH",
         enters: [
           "an abort while a resolve runs",
+          "an aborted read of a ~ path",
           "an aborted insert of a missing file",
           "an SSH op",
         ],
         build: () => abortedOps("ssh", "resolve"),
       },
       {
-        name: "edits aborted before they start on SSH",
+        name: "calls aborted before they start on SSH",
         enters: [
           "a resolve aborted before it starts",
+          "an aborted read of a ~ path",
           "an aborted insert of a missing file",
           "an SSH op",
         ],
@@ -2775,14 +2807,16 @@ oracleProperty({
             op("insert", req("~/", ["h.txt"]), "before"),
             op("replace", req("W/", ["src", "main.ts"]), "before"),
             op("insert", req("", ["new dir", "x.txt"]), "before"),
+            op("read", req("~/", ["x.txt"]), "before"),
           ],
         }),
       },
       {
-        name: "edits of ~ paths aborted before they start on Docker",
+        name: "calls on ~ paths aborted before they start on Docker",
         enters: [
           "a resolve aborted before it starts",
           "an aborted edit of a ~ path on Docker",
+          "an aborted read of a ~ path",
           "an aborted insert of a missing file",
           "a Docker op",
         ],
@@ -2791,12 +2825,13 @@ oracleProperty({
     ],
   },
   reached: reachedOf(onPlanRuntime, ABORT_STATES),
-  // The model: which ops' aborts fire. Every such op stops; an op whose abort never fires runs as
-  // any other and is another law's.
+  // The model: which ops' aborts fire, and which of them the host resolves. Every such op stops;
+  // an op whose abort never fires runs as any other and is another law's.
   model: (plan) =>
     expectations(plan, plan.runtime).map((owed, index) => ({
       ...owed,
       aborts: abortFires(plan.ops[index], plan.runtime, owed.text.trim()),
+      hostResolves: hostResolves(plan.runtime, owed.text.trim()),
     })),
   driver: driveOn(onPlanRuntime),
   check: (_plan, trace, expected) => {
@@ -2821,6 +2856,14 @@ oracleProperty({
           owed.checkpoint,
           `the aborted ${quote(owed.text)} failed with ${quote(summary.error ?? "")}`,
           ABORT_LAW
+        );
+      }
+      if (owed.hostResolves && !(summary.error ?? "").includes(ABORT_ERROR_MESSAGE)) {
+        return violation(
+          owed.checkpoint,
+          `the aborted ${quote(owed.text)} failed with ${quote(summary.error ?? "")}, not its abort's own error`,
+          ABORT_LAW,
+          { actual: summary.error ?? "", expected: ABORT_ERROR_MESSAGE }
         );
       }
       if (record.changes.length > 0) {
@@ -2853,7 +2896,7 @@ oracleProperty({
       // What RemoteRuntime.ts M188 (the resolve raced without the signal) does.
       name: "the aborted insert of ~/h.txt on SSH waits for its resolve",
       law: ABORT_LAW,
-      history: { constructed: "edits of ~ paths aborted while they resolve on SSH" },
+      history: { constructed: "calls on ~ paths aborted while they resolve on SSH" },
       corrupt: (trace) =>
         trace.map((observation) => {
           const record = observation.value as OpRecord;
@@ -2869,7 +2912,7 @@ oracleProperty({
       // What RemoteRuntime.ts M190 (an aborted race read as resolved) does.
       name: "the aborted insert of ~/h.txt on Docker fails with a TypeError",
       law: ABORT_LAW,
-      history: { constructed: "edits of ~ paths aborted before they start on Docker" },
+      history: { constructed: "calls on ~ paths aborted before they start on Docker" },
       corrupt: (trace) =>
         trace.map((observation) => {
           const record = observation.value as OpRecord;
@@ -2884,6 +2927,27 @@ oracleProperty({
                       error:
                         "Failed to insert content: Cannot read properties of undefined (reading 'startsWith')",
                     },
+                  },
+                },
+              }
+            : observation;
+        }),
+    },
+    {
+      // What RemoteRuntime.ts M192 (the race's abort answered with a substitute error) does.
+      name: "the aborted read of ~/h.txt on SSH fails with a substitute error",
+      law: ABORT_LAW,
+      history: { constructed: "calls on ~ paths aborted while they resolve on SSH" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const record = observation.value as OpRecord;
+          return observation.checkpoint === "ssh 3" && "returned" in record.outcome
+            ? {
+                ...observation,
+                value: {
+                  ...record,
+                  outcome: {
+                    returned: { ...record.outcome.returned, error: "Path resolution aborted" },
                   },
                 },
               }
