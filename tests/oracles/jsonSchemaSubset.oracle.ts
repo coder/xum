@@ -35,7 +35,8 @@
  * provider schema is strict, its root is a plain object, it holds no keyword OpenAI does not
  * support, and it keeps every one OpenAI does ("strict shape"). The gate returns a verdict for any
  * JSON value, the same on every call, and reports `$ref` in a schema position, a root
- * composition, a composition beside properties whose branch declares properties, a strict object
+ * composition, a node holding both anyOf and oneOf, a composition beside properties whose branch
+ * declares properties, a strict object
  * that requires a property it does not declare, a draft other than draft-07, the 2019 keywords
  * and OpenAI's size limits ("reported"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned function
  * throws on a JSON value, and the installed OpenAI SDK builds a request from every MCP provider
@@ -58,7 +59,9 @@
  * properties stays as written; the host does not validate a field named `__proto__`; a value
  * that S accepts only through undeclared keys is outside the round trip; a value with an own
  * `valueOf` or `toString` key that const, enum or uniqueItems compares is outside the domain
- * (coder/xum#8294); a schema deeper than JSON.stringify can serialize is outside the domain.
+ * (coder/xum#8294); a schema deeper than JSON.stringify can serialize is outside the domain; the
+ * gate's error wording and paths are not checked; an MCP tool without an object inputSchema, which
+ * no MCP server can produce, is outside the domain.
  */
 
 import fc from "fast-check";
@@ -89,6 +92,7 @@ const DECISIONS =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06: the MCP path keeps the nine keywords OpenAI documents as supported; the gate reports a root anyOf/oneOf in workflow schemas and the sanitizer leaves alone a composition branch that declares no properties; an explicit null on an optional field is kept wherever the original schema accepts null; the gate admits draft-07 only and reports any other $schema and the 2019 keywords (dependentRequired, dependentSchemas, unevaluatedProperties, prefixItems), and minProperties/maxProperties are stripped from the workflow provider schema; the gate reports workflow schemas over 10 nesting levels, 5,000 properties or 1,000 enum values; $ref is rejected only in schema positions; the MCP sanitizer drops propertyNames.";
 const DECIDED_0712 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
+const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema, a legacy parameters tool, and a declaredToolInputSchema call without an inputSchema are outside the domain (${DECIDED_0712}).`;
 const HOST_NULL =
   'workflowReportPayload.ts: "a `null` value for an optional non-nullable field means \\"the model omitted it\\""; mcpServerManager.ts sanitizeMCPToolArgs: "this null is our own artifact ... A null the schema does accept passes through" and "LLMs often fill optional parameters with \\"\\" instead of omitting them" (#2887).';
 const SANITIZER_DOCS =
@@ -450,12 +454,10 @@ function guardSchema(form: Guard, leaf: Json): Json {
     case "if string, else number or null":
       return { if: { type: "string" }, then: { minLength: 1 }, else: { type: ["number", "null"] } };
     case "anyOf beside oneOf":
+      // The oneOf admits values the anyOf rejects, so which composition P sends is visible.
       return {
-        anyOf: [{ type: "string" }, { type: "integer" }],
-        oneOf: [
-          { type: "string", maxLength: 3 },
-          { type: "integer", maximum: 9 },
-        ],
+        anyOf: [{ type: "string" }],
+        oneOf: [{ type: "integer" }, { type: "string", maxLength: 3 }],
       };
   }
 }
@@ -884,13 +886,10 @@ function degradeWorkflow(schema: Json): Json {
     if (degraded.type === undefined && schema.allOf.some((b) => isRecord(b) && b.type === "object"))
       degraded.type = "object";
   }
-  // oneOf's exclusivity goes: each composition keeps its branches, as an anyOf.
-  const unions = (["anyOf", "oneOf"] as const)
-    .map((keyword) => schema[keyword])
-    .filter((branches): branches is Json[] => Array.isArray(branches))
-    .map((branches) => branches.map(degradeWorkflow));
-  if (unions.length === 1) degraded.anyOf = unions[0];
-  if (unions.length === 2) degraded.allOf = unions.map((branches) => ({ anyOf: branches }));
+  // oneOf's exclusivity goes: its branches are sent as an anyOf (the gate reports a node that
+  // holds both).
+  if (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf))
+    degraded.anyOf = branchesOf(schema).map(degradeWorkflow);
   return degraded;
 
   function degradeChild(key: string, value: Json): Json {
@@ -1167,13 +1166,8 @@ function* strictNodes(node: Json, strict = true): Generator<JsonObject> {
       for (const inner of Object.values(merged.properties)) yield* strictNodes(inner);
   for (const item of Array.isArray(node.items) ? node.items : [node.items ?? null])
     yield* strictNodes(item);
-  // oneOf is read as anyOf, so a node that holds both sends its anyOf alone.
-  const branches = Array.isArray(node.anyOf)
-    ? node.anyOf
-    : Array.isArray(node.oneOf)
-      ? node.oneOf
-      : [];
-  for (const branch of branches) yield* strictNodes(branch, strict && !declares(node));
+  // oneOf is read as anyOf (the gate reports a node that holds both).
+  for (const branch of branchesOf(node)) yield* strictNodes(branch, strict && !declares(node));
 }
 
 /** Whether an object requires, itself or through allOf, a name that no merged branch declares. */
@@ -1207,6 +1201,7 @@ function gateReport(schema: Json): string | undefined {
       properties += Object.keys(node.properties).length;
     }
     if (Array.isArray(node.enum)) enumValues += node.enum.length;
+    if (node.anyOf !== undefined && node.oneOf !== undefined) return "an anyOf beside a oneOf";
     if (declares(node) && branchesOf(node).some(branchDeclares))
       return "a composition beside properties whose branch declares properties";
   }
@@ -1575,6 +1570,8 @@ interface Shape {
   root: ObjectSpec;
   /** An index into RAW_SCHEMAS, used instead of `root`. */
   raw?: number;
+  /** The paths the shape is built on; every path when absent. */
+  paths?: readonly SchemaPath[];
 }
 
 const SHAPES: readonly Shape[] = [
@@ -1623,9 +1620,11 @@ const SHAPES: readonly Shape[] = [
     ]),
   },
   {
-    // Each composition constrains the value: the provider schema must keep both.
+    // Each composition constrains the value: the provider schema must keep both. The workflow
+    // gate reports this shape, so it is built on the MCP path only.
     name: "an anyOf beside a oneOf",
     enters: ["an optional property that rejects null"],
+    paths: ["mcp"],
     root: object([
       optional("a", guard("anyOf beside oneOf")),
       required("b", guard("anyOf beside oneOf")),
@@ -1798,16 +1797,18 @@ function constructedSchemas(
   shapes: readonly Shape[] = SHAPES
 ) {
   return paths.flatMap((path) =>
-    shapes.map((shape) => ({
-      name: `${shape.name} (${path})`,
-      enters: [`a ${path} schema`, ...shape.enters.filter((state) => states.includes(state))],
-      build: (generated: SchemaHistory): SchemaHistory => ({
-        path,
-        root: shape.root,
-        seed: generated.seed,
-        raw: shape.raw ?? null,
-      }),
-    }))
+    shapes
+      .filter((shape) => shape.paths?.includes(path) ?? true)
+      .map((shape) => ({
+        name: `${shape.name} (${path})`,
+        enters: [`a ${path} schema`, ...shape.enters.filter((state) => states.includes(state))],
+        build: (generated: SchemaHistory): SchemaHistory => ({
+          path,
+          root: shape.root,
+          seed: generated.seed,
+          raw: shape.raw ?? null,
+        }),
+      }))
   );
 }
 
@@ -1838,7 +1839,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no allOf branch declares properties (mcpClient.ts declaredToolInputSchema). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable.`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no allOf branch declares properties (mcpClient.ts declaredToolInputSchema). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2030,7 +2031,7 @@ oracleProperty({
     statement:
       'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
-    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity; the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). ${METHOD_KEY_LIMIT}`,
+    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${TOOL_SHAPE_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2326,6 +2327,8 @@ const GATE_FEATURES = [
   "garbage $schema",
   "root anyOf",
   "root oneOf",
+  "an anyOf beside a oneOf on a property",
+  "an anyOf beside a oneOf under not",
   "dependentRequired",
   "dependentSchemas",
   "unevaluatedProperties",
@@ -2428,6 +2431,14 @@ function gateSchemaOf(input: GateInput): Json {
       return { ...base, anyOf: [{ type: "object" }] };
     case "root oneOf":
       return { ...base, oneOf: [{ required: [] }] };
+    case "an anyOf beside a oneOf on a property":
+      return withProperty("r", { anyOf: [{ type: "string" }], oneOf: [{ type: "integer" }] });
+    case "an anyOf beside a oneOf under not":
+      // A schema position the provider schema drops: the gate reports the node anyway.
+      return withProperty("r", {
+        type: "string",
+        not: { anyOf: [{ maxLength: 1 }], oneOf: [{ minLength: 3 }] },
+      });
     case "dependentRequired":
       return { ...base, dependentRequired: { a: ["b"] } };
     case "dependentSchemas":
@@ -2545,6 +2556,7 @@ const GATE_STATES = [
   "two schemas share an $id",
   "a size limit",
   "a composition beside properties",
+  "an anyOf beside a oneOf",
 ];
 function gateStates(plan: GateHistory): string[] {
   const states = new Set<string>();
@@ -2569,6 +2581,8 @@ function gateStates(plan: GateHistory): string[] {
     states.add("two schemas share an $id");
   if (features.some((feature) => feature.endsWith("beside properties")))
     states.add("a composition beside properties");
+  if (features.some((feature) => feature.startsWith("an anyOf beside a oneOf")))
+    states.add("an anyOf beside a oneOf");
   if (
     features.some((feature) =>
       /^[\d,]+ (properties|enum values|nesting levels|subschemas deep)$/u.test(feature)
@@ -2627,10 +2641,9 @@ oracleProperty({
   owns: ["src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema"],
   law: {
     statement:
-      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, an anyOf or oneOf beside properties whose branch declares properties (itself, through allOf or in a nested anyOf/oneOf) at any depth, an object the provider schema makes strict whose required list (its own or an allOf branch's) names a property it does not declare, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
-    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS} The composition beside properties and the undeclared required name: ${DECIDED_0712}.`,
-    limits:
-      "Nesting counts properties maps on a path, the root's own included. Enum values count every enum array in a schema position. $schema is read at the root only. The strict objects are those the sanitizer reaches through properties, items and anyOf/oneOf, allOf branches merged into their node; a branch beside an object that declares properties stays as written.",
+      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, a node in a schema position that holds both anyOf and oneOf, an anyOf or oneOf beside properties whose branch declares properties (itself, through allOf or in a nested anyOf/oneOf) at any depth, an object the provider schema makes strict whose required list (its own or an allOf branch's) names a property it does not declare, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
+    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS} The composition beside properties, the undeclared required name and the anyOf beside a oneOf: ${DECIDED_0712}.`,
+    limits: `Nesting counts properties maps on a path, the root's own included. Enum values count every enum array in a schema position. $schema is read at the root only. The strict objects are those the sanitizer reaches through properties, items and anyOf/oneOf, allOf branches merged into their node; a branch beside an object that declares properties stays as written. A report is a rejection with at least one error that names a path and a message; the wording, and which path an error names, are not checked (${DECIDED_0712}).`,
   },
   histories: {
     arbitrary: gateHistory,

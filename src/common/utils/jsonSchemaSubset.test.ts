@@ -271,6 +271,24 @@ describe("validateJsonSchemaSubset", () => {
     expect(verdict({ type: "object", properties: { r: { type: "array", items } } })).toBe(false);
   });
 
+  test("reports a node that holds both anyOf and oneOf, with its path", () => {
+    // The provider schema keeps one composition, so the model would see a looser schema.
+    const value = { anyOf: [{ type: "string" }], oneOf: [{ type: "integer" }] };
+    const result = validateJsonSchemaSubsetSchema(
+      { type: "object", properties: { value } },
+      workflow
+    );
+    expect(result.success ? [] : result.errors.map((error) => error.path)).toEqual([
+      "$.properties.value",
+    ]);
+    expect(verdict({ type: "object", properties: { value: { anyOf: value.anyOf } } })).toBe(true);
+    expect(verdict({ type: "object", properties: { value: { oneOf: value.oneOf } } })).toBe(true);
+    // The MCP gate has no strict provider schema to keep, so it does not report the pair.
+    expect(validateJsonSchemaSubsetSchema({ type: "object", properties: { value } }).success).toBe(
+      true
+    );
+  });
+
   test("accepts required names declared through allOf or meant for the parent", () => {
     expect(
       verdict({
