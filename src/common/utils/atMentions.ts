@@ -41,7 +41,12 @@ const OPENING_AT_RE = /(?<![\p{L}\p{M}\p{N}.+\-/\\][*_~]*)@/gu;
 const TRAILING_ASCII = new Set([..."(){}<>,.;:!?\"'`]*_"]);
 // Non-ASCII punctuation (`…`, `。`, `»`) and format characters (a zero-width space) go too.
 const TRAILING_UNICODE_RE = /^(?!\p{ASCII})[\p{P}\p{Cf}]$/u;
-const URL_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*/g;
+// A URL: a scheme (a letter among letters, digits, `+`, `.` and `-`), `://`, then all to
+// whitespace. The match may start only where a run of scheme characters starts, so each run is
+// tried once: a scheme allowed to start anywhere retries every character of a long run of
+// letters, which takes seconds on a pasted 100 KB message. Starting a URL at its run's leading
+// digit, `+`, `.` or `-` instead of its first letter blanks no `@`.
+const URL_RE = /(?<![A-Za-z0-9+.-])[0-9+.-]*[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*/g;
 const RANGE_RE = /^L(\d+)(?:-L?(\d+))?$/i;
 
 function isTrailingPunctuation(ch: string): boolean {
@@ -63,12 +68,10 @@ function maskSkipped(text: string): string {
   for (const match of text.matchAll(URL_RE)) {
     ranges.push({ start: match.index, end: match.index + match[0].length });
   }
-  let masked = text;
-  for (const range of ranges) {
-    masked =
-      masked.slice(0, range.start) + " ".repeat(range.end - range.start) + masked.slice(range.end);
-  }
-  return masked;
+  // One pass over the text's UTF-16 units, so many code spans or URLs cost no copy each.
+  const units = text.split("");
+  for (const range of ranges) units.fill(" ", range.start, range.end);
+  return units.join("");
 }
 
 /**

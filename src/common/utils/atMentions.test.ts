@@ -127,4 +127,19 @@ describe("atMentions", () => {
       });
     });
   });
+
+  // A pasted message can run to hundreds of KB, and the composer scans it on every keystroke. A
+  // scan whose work grows with the square of the length takes half a minute on these and fails
+  // by the timeout; a linear one takes milliseconds.
+  it(
+    "scans a 300 KB message of letters, and one of many URLs and code spans",
+    () => {
+      const letters = "x".repeat(300_000);
+      expect(extractAtMentions(letters)).toEqual([]);
+      expect(findAtMentionAtCursor(letters, letters.length)).toBeNull();
+      const spans = "`a` https://x.com/@me ".repeat(15_000) + "@a.ts";
+      expect(extractAtMentions(spans)).toEqual([{ token: "a.ts", path: "a.ts" }]);
+    },
+    { timeout: 5_000 }
+  );
 });
