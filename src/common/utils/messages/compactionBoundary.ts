@@ -28,11 +28,11 @@ export function isDurableCompactionBoundaryMarker(message: MuxMessage | undefine
   );
 }
 
-export function isDurableContextResetBoundaryMarker(message: MuxMessage | undefined): boolean {
+export function isDurableContextResetBoundaryMarker(message: MuxMessage): boolean {
   // Context resets are transcript structure, not model content. Persist them as
   // assistant rows so existing chat event and display plumbing can carry them.
   return (
-    message?.role === "assistant" &&
+    message.role === "assistant" &&
     message.metadata?.contextBoundaryKind === CONTEXT_BOUNDARY_KINDS.RESET
   );
 }
@@ -40,6 +40,9 @@ export function isDurableContextResetBoundaryMarker(message: MuxMessage | undefi
 export function getContextBoundaryKind(
   message: MuxMessage | undefined
 ): ContextBoundaryKind | null {
+  // Callers that may hold no message (a scan's unreadable row, an index past the end) come
+  // through here, so the reset predicate can require one.
+  if (message == null) return null;
   if (isDurableContextResetBoundaryMarker(message)) {
     return CONTEXT_BOUNDARY_KINDS.RESET;
   }
