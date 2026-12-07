@@ -1,6 +1,10 @@
 import type { EvaluationAdmission } from "@/common/types/evaluation";
 import { WORKFLOW_EVALUATION_STEP_ERROR_NAME } from "@/common/types/evaluation";
-import type { WorkflowRunEvent, WorkflowRunRecord } from "@/common/types/workflow";
+import {
+  listStartedAgentSteps,
+  type WorkflowRunEvent,
+  type WorkflowRunRecord,
+} from "@/common/types/workflow";
 import { EVALUATION_MAX_ATTEMPTS } from "@/constants/evaluation";
 
 export const WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE = "Execution interrupted";
@@ -56,6 +60,35 @@ function getSameScriptRetryRefusal(run: WorkflowRunRecord): string | null {
     return WORKFLOW_EVALUATION_ATTEMPTS_EXHAUSTED_RETRY_REASON;
   }
   return null;
+}
+
+/**
+ * What is left of a failed run and how to go on, for the message that reports the failure. The
+ * model otherwise sees only the error and starts the whole run again, while the agents of the
+ * failed run keep working for nobody.
+ */
+export function describeFailedWorkflowRunRecovery(run: WorkflowRunRecord): string {
+  const running = listStartedAgentSteps(run).length;
+  const correctedScript = getWorkflowCheckpointRetryEligibility(run, { correctedScript: true });
+  if (!correctedScript.canRetry) {
+    return (
+      `${correctedScript.reason ?? "The run cannot continue"}. Start a fresh run with workflow_run.` +
+      (running === 0
+        ? ""
+        : ` The failed run still has running agents (${running}): task_stop with the run ID stops them.`)
+    );
+  }
+  const finished = run.steps.filter((step) => step.status === "completed").length;
+  const sameScript = canRetryWorkflowFromCheckpoint(run)
+    ? " If the script is not at fault, mode 'retry_from_checkpoint' reruns it unchanged."
+    : "";
+  return (
+    `The run keeps its finished steps (${finished}) and its running agents (${running}). ` +
+    "To continue, fix the script and call workflow_resume with the run ID and script_source (or script_path): " +
+    "finished steps are not run again and running agents are waited for." +
+    sameScript +
+    (running === 0 ? "" : " To give up instead, task_stop with the run ID stops those agents.")
+  );
 }
 
 export function canRetryWorkflowFromCheckpoint(run: WorkflowRunRecord | null | undefined): boolean {

@@ -5,7 +5,10 @@ import { createWorkflowResumeTool } from "./workflow_resume";
 import { WorkflowRunAlreadyActiveError } from "@/node/services/workflows/WorkflowRunner";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
 import { readAgentWorkflowRunReferences } from "@/node/services/agentWorkflowRunReferences";
-import { WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE } from "@/common/utils/workflowRetryEligibility";
+import {
+  WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE,
+  describeFailedWorkflowRunRecovery,
+} from "@/common/utils/workflowRetryEligibility";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import type { TaskService } from "@/node/services/taskService";
 import type { WorkflowRunAttachedEvent } from "@/common/types/stream";
@@ -406,7 +409,7 @@ describe("workflow_resume tool", () => {
     expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
   });
 
-  test("explains when a failed run cannot be retried and suggests a fresh run", async () => {
+  test("rejects default resume of a run its own script failed, and asks for a corrected script", async () => {
     using tempDir = new TestTempDir("test-workflow-resume-failed-ineligible");
     const workflowService = buildWorkflowService({
       getRun: mock(async () => buildFailedRun("SyntaxError: Unexpected token")),
@@ -424,8 +427,89 @@ describe("workflow_resume tool", () => {
           mockToolCallOptions
         )
       )
-    ).rejects.toThrow(/start a fresh run with workflow_run/);
+    ).rejects.toThrow(/script_source/);
     expect(workflowService.resumeRun).not.toHaveBeenCalled();
+    expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
+  });
+
+  test("an unchanged rerun of a run its own script failed is refused, with how to continue it", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-same-script-refused");
+    const failedRun = buildFailedRun("SyntaxError: Unexpected token");
+    const workflowService = buildWorkflowService({ getRun: mock(async () => failedRun) });
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService,
+    });
+
+    await expect(
+      Promise.resolve(
+        tool.execute!(
+          { run_id: "wfr_resume_me", run_in_background: false, mode: "retry_from_checkpoint" },
+          mockToolCallOptions
+        )
+      )
+    ).rejects.toThrow(describeFailedWorkflowRunRecovery(failedRun));
+    expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
+  });
+
+  test("a resumed run that fails again reports how to continue it", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-fails-again");
+    const failedBefore = buildFailedRun();
+    const failedAgain = buildRun({
+      status: "failed",
+      events: [
+        ...failedBefore.events,
+        { sequence: 4, type: "status", at: "2026-05-29T00:00:02.000Z", status: "running" },
+        { sequence: 5, type: "error", at: "2026-05-29T00:00:03.000Z", message: "later stage" },
+        { sequence: 6, type: "status", at: "2026-05-29T00:00:03.000Z", status: "failed" },
+      ],
+    });
+    const getRun = mock(async () => failedAgain);
+    getRun.mockImplementationOnce(async () => failedBefore);
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService: buildWorkflowService({
+        getRun,
+        retryRunFromCheckpoint: mock(async () => {
+          throw new Error("later stage");
+        }),
+      }),
+    });
+
+    await expect(
+      Promise.resolve(
+        tool.execute!(
+          { run_id: "wfr_resume_me", run_in_background: false, script_source: CORRECTED_SOURCE },
+          mockToolCallOptions
+        )
+      )
+    ).rejects.toThrow(`later stage. ${describeFailedWorkflowRunRecovery(failedAgain)}`);
+  });
+
+  test("a resume refused before its runner starts keeps its own error", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-refused");
+    const refusal = new Error("Project trust is required to resume project-local workflow runs");
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService: buildWorkflowService({
+        getRun: mock(async () => buildFailedRun()),
+        retryRunFromCheckpoint: mock(async () => {
+          throw refusal;
+        }),
+      }),
+    });
+
+    const thrown: unknown = await Promise.resolve(
+      tool.execute!(
+        { run_id: "wfr_resume_me", run_in_background: false, script_source: CORRECTED_SOURCE },
+        mockToolCallOptions
+      )
+    ).catch((error: unknown) => error);
+
+    expect(thrown).toBe(refusal);
   });
 
   test("retries a failed run from checkpoint when explicitly requested", async () => {

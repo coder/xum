@@ -1,12 +1,13 @@
 import { StructuredTaskOutputSchema, WorkflowResultSchema } from "@/common/orpc/schemas";
 import { TaskApplyGitPatchToolResultSchema } from "@/common/utils/tools/toolDefinitions";
 import type { TaskAttemptOutcome, TaskAttemptSettlement } from "@/common/types/tasks";
-import type {
-  StructuredTaskOutput,
-  WorkflowResult,
-  WorkflowRunEvent,
-  WorkflowRunRecord,
-  WorkflowStepRecord,
+import {
+  listStartedAgentSteps,
+  type StructuredTaskOutput,
+  type WorkflowResult,
+  type WorkflowRunEvent,
+  type WorkflowRunRecord,
+  type WorkflowStepRecord,
 } from "@/common/types/workflow";
 import { parseThinkingInput, type ParsedThinkingInput } from "@/common/types/thinking";
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
@@ -3980,26 +3981,6 @@ export class WorkflowRunner {
       taskId: step.taskId,
     });
   }
-}
-
-/**
- * Started steps whose task is their own agent. A patch step carries a task id too, the one of the
- * agent whose patch it applies, so the step must be the one that agent's task event names.
- */
-function listStartedAgentSteps(
-  run: WorkflowRunRecord
-): Array<WorkflowStepRecord & { taskId: string }> {
-  const stepIdsByAgentTaskId = new Map(
-    run.events.flatMap((event) =>
-      event.type === "task" ? [[event.taskId, event.stepId] as const] : []
-    )
-  );
-  return run.steps.filter(
-    (step): step is WorkflowStepRecord & { taskId: string } =>
-      step.status === "started" &&
-      step.taskId != null &&
-      stepIdsByAgentTaskId.get(step.taskId) === step.stepId
-  );
 }
 
 class WorkflowEventSequence {

@@ -17,6 +17,7 @@ import {
   requireWorkspaceId,
 } from "./toolUtils";
 import type { ResolvedWorkflowScript } from "@/node/services/workflows/workflowScriptResolver";
+import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
 
@@ -198,18 +199,18 @@ function latestCompletedWorkflowResult(run: WorkflowRunRecord): unknown {
 }
 
 function workflowRunRecoveryNote(run: WorkflowRunRecord, error: unknown): string {
-  const statusGuidance: Record<WorkflowRunRecord["status"], string> = {
+  const opening = `workflow_run errored after creating durable run \`${run.id}\`: ${getErrorMessage(error)}. The durable run is ${run.status}`;
+  if (run.status === "failed") {
+    return `${opening}. ${describeFailedWorkflowRunRecovery(run)}`;
+  }
+  const statusGuidance: Record<Exclude<WorkflowRunRecord["status"], "failed">, string> = {
     pending: "resume it with workflow_resume because no runner may be active yet",
     running: "await it with task_await",
     backgrounded: "await it with task_await",
     interrupted: "resume it with workflow_resume",
-    failed: "use workflow_resume({ mode: 'retry_from_checkpoint' }) only if the run is eligible",
     completed: "inspect the returned durable result instead of rerunning",
   };
-  return (
-    `workflow_run errored after creating durable run \`${run.id}\`: ${getErrorMessage(error)}. ` +
-    `The durable run is ${run.status}; ${statusGuidance[run.status]}. Do not start another copy.`
-  );
+  return `${opening}; ${statusGuidance[run.status]}. Do not start another copy.`;
 }
 
 export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) => {

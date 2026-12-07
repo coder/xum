@@ -8,7 +8,10 @@ import type {
   WorkflowResumeServiceInput,
 } from "@/common/utils/tools/tools";
 import { isTerminalWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
-import { getWorkflowCheckpointRetryEligibility } from "@/common/utils/workflowRetryEligibility";
+import {
+  describeFailedWorkflowRunRecovery,
+  getWorkflowCheckpointRetryEligibility,
+} from "@/common/utils/workflowRetryEligibility";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import {
   WorkflowResumeToolResultSchema,
@@ -103,30 +106,52 @@ function assertRunStatusAllowsMode(
     }
     const eligibility = getWorkflowCheckpointRetryEligibility(run, { correctedScript });
     if (!eligibility.canRetry) {
+      const recovery = describeFailedWorkflowRunRecovery(run);
+      // When no script can continue the run, the recovery text gives that reason itself.
       throw new Error(
-        `${eligibility.reason ?? "Workflow run cannot be retried from checkpoint"}. ` +
-          "Start a fresh run with workflow_run instead."
+        getWorkflowCheckpointRetryEligibility(run, { correctedScript: true }).canRetry
+          ? `${eligibility.reason ?? "Workflow run cannot be retried from checkpoint"}. ${recovery}`
+          : recovery
       );
     }
     return;
   }
 
   if (run.status === "failed") {
-    const eligibility = getWorkflowCheckpointRetryEligibility(run);
     throw new Error(
-      `Workflow run failed: ${run.id}. Resume only continues interrupted or crash-orphaned runs. ` +
-        (eligibility.canRetry
-          ? "Retry it from the last durable checkpoint with mode 'retry_from_checkpoint' (re-executes work after the checkpoint), or start a fresh run with workflow_run."
-          : `It cannot be retried from checkpoint (${eligibility.reason ?? "ineligible"}); start a fresh run with workflow_run.`)
+      `Workflow run failed: ${run.id}. Resume without a script only continues interrupted or crash-orphaned runs. ` +
+        describeFailedWorkflowRunRecovery(run)
     );
   }
+}
+
+/**
+ * The error of a resumed run that failed again, with what is left of the run, as workflow_run
+ * says it for a first failure. A dispatch refused before its runner started appended no event
+ * and keeps its own error.
+ */
+async function describeResumeFailure(
+  service: WorkflowResumeService,
+  input: WorkflowResumeServiceInput,
+  eventsBefore: number,
+  error: unknown
+): Promise<unknown> {
+  const run = await getWorkflowRunForWorkspace(service, input.workspaceId, input.runId).catch(
+    () => null
+  );
+  if (run?.status !== "failed" || run.events.length === eventsBefore) {
+    return error;
+  }
+  return new Error(`${getErrorMessage(error)}. ${describeFailedWorkflowRunRecovery(run)}`, {
+    cause: error,
+  });
 }
 
 async function dispatchWorkflowResume(
   service: WorkflowResumeService,
   mode: WorkflowResumeMode,
   input: WorkflowResumeServiceInput,
-  options: { background: boolean; abortSignal: AbortSignal | undefined }
+  options: { background: boolean; abortSignal: AbortSignal | undefined; eventsBefore: number }
 ): Promise<{ runId: string; status: string; result: unknown }> {
   const foregroundInput = {
     ...input,
@@ -148,7 +173,7 @@ async function dispatchWorkflowResume(
         `${getErrorMessage(error)}. It does not need resuming — await it with task_await.`
       );
     }
-    throw error;
+    throw await describeResumeFailure(service, input, options.eventsBefore, error);
   }
 }
 
@@ -237,7 +262,11 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
           projectTrusted: config.trusted === true,
           ...(script != null ? { script } : {}),
         },
-        { background: args.run_in_background === true, abortSignal: options.abortSignal }
+        {
+          background: args.run_in_background === true,
+          abortSignal: options.abortSignal,
+          eventsBefore: run.events.length,
+        }
       );
 
       // Background-style resumes outlive this turn; persist provenance so the run is
