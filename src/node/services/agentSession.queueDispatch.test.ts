@@ -1319,7 +1319,6 @@ describe("AgentSession queued message tool-call dispatch", () => {
     synthetic: true,
     agentInitiated: true,
     dedupeKey,
-    removableDedupeKey: true,
     preTurnMessages: [
       createMuxMessage(`${dedupeKey}-payload`, "assistant", "<mux_agent_message>…", {
         timestamp: 0,
