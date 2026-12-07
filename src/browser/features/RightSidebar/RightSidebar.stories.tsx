@@ -2372,6 +2372,7 @@ const PINNED_REPORT: ArtifactReadResult = {
   modifiedMs: 1,
   encoding: "utf8",
   content: "# Weekly report\n\nAll good.",
+  lossless: true,
 };
 
 /**
