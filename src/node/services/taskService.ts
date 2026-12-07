@@ -3257,6 +3257,8 @@ const RUNNING_TASK_TERMINAL_STREAM_ERRORS: ReadonlySet<StreamErrorType> = new Se
   "runtime_not_ready",
   // The child's in-stream repair failed or was unsafe; no automatic recovery remains.
   "reasoning_rejected",
+  // A typed 4xx or a 5xx that says not to retry: the same request fails the same way.
+  "request_rejected",
 ]);
 
 /** handleTaskStreamError's request to run failTaskIfAutoRetryExhausted once its lock is released. */

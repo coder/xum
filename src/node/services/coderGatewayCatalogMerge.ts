@@ -19,6 +19,12 @@ export type CoderProviderCatalogResult =
   // `reason` names the last attempt's failure for the user-facing error (#5659).
   | { kind: "error"; reason: string };
 
+/** A catalog refresh that wrote the catalog. */
+export interface CoderCatalogRefreshOutcome {
+  /** Names the providers whose fetch failed (catalogPartialRefreshWarning). */
+  warning?: string;
+}
+
 /** Catalog state persisted before this refresh, read INSIDE the locked mutation. */
 export interface PriorCoderCatalog {
   /** True when an authoritative `discoveredModels` list exists. */
@@ -187,21 +193,43 @@ export function reconcileProviderCatalog(
   return { ids: [], providers: [], inconclusive: false };
 }
 
+type ProviderCatalogResults = ReadonlyArray<{
+  provider: CoderGatewayProvider;
+  result: CoderProviderCatalogResult;
+}>;
+
+/** Each provider whose fetch failed, with its last failure: "anthropic (HTTP 502)" (#5659). */
+function failedFetches(results: ProviderCatalogResults): string[] {
+  return results.flatMap(({ provider, result }) =>
+    result.kind === "error" ? [`${provider.name} (${result.reason})`] : []
+  );
+}
+
+/**
+ * The user-facing warning of a refresh that wrote a catalog although some providers' fetches
+ * failed (#5659), or undefined when no fetch failed.
+ */
+export function catalogPartialRefreshWarning(results: ProviderCatalogResults): string | undefined {
+  const failures = failedFetches(results);
+  if (failures.length === 0) {
+    return undefined;
+  }
+  return (
+    `Model discovery failed for AI Gateway providers: ${failures.join(", ")}. ` +
+    "The catalog loaded for the other providers. A failed provider keeps the models from its last load."
+  );
+}
+
 /**
  * The user-facing error of an inconclusive catalog refresh. It names each provider whose fetch
- * failed, with its last failure: "anthropic (HTTP 502)" (#5659). A refresh can also be
- * inconclusive with no failed fetch (a probed provider's 404 without a known catalog): then the
- * message stays generic.
+ * failed, with its last failure. A refresh can also be inconclusive with no failed fetch (a
+ * probed provider's 404 without a known catalog): then the message stays generic.
  */
 export function catalogRefreshFailureMessage(
-  results: ReadonlyArray<{ provider: CoderGatewayProvider; result: CoderProviderCatalogResult }>,
+  results: ProviderCatalogResults,
   everyFetchFailed: boolean
 ): string {
-  const failures = results
-    .flatMap(({ provider, result }) =>
-      result.kind === "error" ? [`${provider.name} (${result.reason})`] : []
-    )
-    .join(", ");
+  const failures = failedFetches(results).join(", ");
   if (everyFetchFailed) {
     return `Model discovery failed for every AI Gateway provider: ${failures}`;
   }

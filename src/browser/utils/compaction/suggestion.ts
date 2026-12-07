@@ -9,10 +9,8 @@ import { isModelAvailable } from "@/common/routing";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { normalizeToCanonical } from "@/common/utils/ai/models";
 import { formatModelDisplayName } from "@/common/utils/ai/modelDisplay";
-import {
-  createGatewayRouting,
-  isProviderModelAccessibleFromAuthoritativeCatalog,
-} from "@/common/utils/providers/gatewayModelCatalog";
+import { isAuthoritativeProviderModelAccessible } from "@/common/utils/ai/selectableModels";
+import { createGatewayRouting } from "@/common/utils/providers/gatewayModelCatalog";
 import { getModelStats, getModelStatsResolved } from "@/common/utils/tokens/modelStats";
 
 export interface CompactionSuggestion {
@@ -48,20 +46,7 @@ function buildIsAuthoritativeProviderModelAccessible(
     const normalized = modelString.startsWith("coder:")
       ? modelString
       : normalizeToCanonical(modelString);
-    const colonIndex = normalized.indexOf(":");
-    if (colonIndex <= 0 || colonIndex >= normalized.length - 1) {
-      return true;
-    }
-
-    const provider = normalized.slice(0, colonIndex);
-    const providerModelId = normalized.slice(colonIndex + 1);
-    return isProviderModelAccessibleFromAuthoritativeCatalog(
-      provider,
-      providerModelId,
-      providersConfig?.[provider]?.models,
-      providersConfig?.[provider]?.discoveredModels,
-      providersConfig?.[provider]?.removedModels
-    );
+    return isAuthoritativeProviderModelAccessible(providersConfig, normalized);
   };
 }
 
