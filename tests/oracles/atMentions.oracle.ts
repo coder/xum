@@ -245,6 +245,9 @@ const RIGHTS = [
   "\u00BB",
   "\u201D",
   "\u200B",
+  // Punctuation outside the BMP (a surrogate pair), with and without ASCII after it.
+  "\u{10100}",
+  "\u{16FE2})",
   "**",
   "*",
   "_",
@@ -474,6 +477,7 @@ const otherPart = (text: string): MessagePart => ({ kind: "other", which: OTHERS
 const MESSAGE_STATES = [
   "mention in Markdown emphasis",
   "mention before Unicode punctuation",
+  "mention before punctuation outside the BMP",
   "joined mentions",
   "an @ after a slash in a path",
   "an @ in code",
@@ -495,6 +499,8 @@ function messageReach(plan: MessagePlan): string[] {
     if (["**", "*", "_", "~~"].includes(LEFTS[part.left]) || /[*_~]/.test(plan.rights[index]))
       reached.add("mention in Markdown emphasis");
     if (/[^\p{ASCII}]/u.test(plan.rights[index])) reached.add("mention before Unicode punctuation");
+    if (/[\u{10000}-\u{10FFFF}]/u.test(plan.rights[index]))
+      reached.add("mention before punctuation outside the BMP");
     if (part.path.slice(1).some((segment) => segment.at))
       reached.add("an @ after a slash in a path");
     if (part.range && part.range.form !== 0) reached.add("a single-line or L-to-L range");
@@ -523,6 +529,12 @@ const MESSAGE_CONSTRUCTED = [
         mentionPart("\u00AB", "\u3002"),
         mentionPart("", "\u200B")
       ),
+  },
+  {
+    name: "mentions before an Aegean word separator and an Old Chinese hook mark with a bracket",
+    enters: ["mention before Unicode punctuation", "mention before punctuation outside the BMP"],
+    build: (generated: MessageHistory): MessageHistory =>
+      messageWith(generated, mentionPart("", "\u{10100}"), mentionPart("(", "\u{16FE2})")),
   },
   {
     name: "mentions joined by a comma, a doubled @ and an email",
@@ -596,6 +608,8 @@ oracleProperty({
     limits:
       "A path holds no whitespace and no #, and does not end in a character the scan strips. A possessive 's or a :10 suffix stays part of the path. Prose holds no backtick outside its code parts.",
   },
+  // Every shortcut in the scan keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
   histories: {
     arbitrary: messageHistory,
     runs: 200,
