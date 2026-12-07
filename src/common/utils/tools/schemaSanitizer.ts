@@ -1,6 +1,11 @@
 import { type Tool } from "ai";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 
+/** A schema keyword read as a list: its items when it is an array, else none. */
+export function listOf(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
 /**
  * JSON Schema keywords stripped from MCP tool schemas for OpenAI's Responses API.
  *
@@ -47,10 +52,10 @@ function stripUnsupportedProperties(schema: unknown): void {
   }
   for (const subSchema of [
     ...Object.values(isPlainObject(schema.properties) ? schema.properties : {}),
-    ...(Array.isArray(schema.items) ? schema.items : [schema.items]),
+    ...[schema.items].flat(),
     schema.additionalProperties,
-    ...(Array.isArray(schema.anyOf) ? schema.anyOf : []),
-    ...(Array.isArray(schema.allOf) ? schema.allOf : []),
+    ...listOf(schema.anyOf),
+    ...listOf(schema.allOf),
     ...Object.values(isPlainObject(schema.definitions) ? schema.definitions : {}),
     ...Object.values(isPlainObject(schema.$defs) ? schema.$defs : {}),
   ]) {
@@ -69,7 +74,7 @@ function dropPropertyNames(schema: unknown): void {
   while (pending.length > 0) {
     const node = pending.pop();
     if (Array.isArray(node)) {
-      pending.push(...node);
+      pending.push(...listOf(node));
       continue;
     }
     if (!isPlainObject(node)) continue;
@@ -142,7 +147,7 @@ export function makeNullable(schema: unknown): unknown {
     for (const keyword of ["anyOf", "oneOf"] as const) {
       const options = schema[keyword];
       if (Array.isArray(options) && !options.some(schemaAcceptsNull)) {
-        widened[keyword] = [...options, { type: "null" }];
+        widened[keyword] = [...listOf(options), { type: "null" }];
       }
     }
     if (schemaAcceptsNull(widened)) {

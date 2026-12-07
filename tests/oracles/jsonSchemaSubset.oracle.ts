@@ -2124,7 +2124,7 @@ oracleProperty({
       if (allowed === null) continue;
       const record = sent[index];
       const shown = canonical(plan.lifted[index]);
-      if (record === undefined || !record.accepted)
+      if (!record?.accepted)
         return violation(
           "returned",
           `the host rejected ${shown}, the lift of ${canonical(plan.values[index])}`,

@@ -1,5 +1,5 @@
 import Ajv, { type AnySchema, type ErrorObject, type ValidateFunction } from "ajv";
-import { isObjectType, requiredPropertyNames } from "@/common/utils/tools/schemaSanitizer";
+import { isObjectType, listOf, requiredPropertyNames } from "@/common/utils/tools/schemaSanitizer";
 
 export interface JsonSchemaValidationError {
   path: string;
@@ -328,10 +328,7 @@ export function declaresProperties(node: unknown): boolean {
 }
 
 function unionBranches(node: Record<string, unknown>): unknown[] {
-  return [
-    ...(Array.isArray(node.anyOf) ? node.anyOf : []),
-    ...(Array.isArray(node.oneOf) ? node.oneOf : []),
-  ];
+  return [...listOf(node.anyOf), ...listOf(node.oneOf)];
 }
 
 /** Whether a composition branch declares properties, itself or in a nested anyOf/oneOf. */
