@@ -2334,6 +2334,26 @@ oracleProperty({
           },
         }),
       },
+      // A quote that a key's line leaves open (`password="`) reads on to the quote of the curl
+      // argument on the next line, and the key's value takes the header name glued behind it. The
+      // cookie's value still runs through the word the shell joins behind its close, across the cap.
+      {
+        name: "a key's open quote over a curl cookie that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: [PIECES.indexOf("password="), PIECES.indexOf('"')],
+          credential: {
+            shape: shapeNamed(
+              "curl cookie with a quoted segment and a word glued behind its quote"
+            ),
+            body: "BBBBBBBBBBBBBBBBBBBBBBBB",
+            lead: 0,
+          },
+          tail: [],
+          cap: 116,
+          cut: generated.cut,
+        }),
+      },
       {
         name: "a canary right past the cap",
         enters: ["character past the cap"],
