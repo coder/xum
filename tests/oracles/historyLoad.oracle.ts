@@ -80,12 +80,12 @@
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need and one at Number.MAX_SAFE_INTEGER, floor files no build wrote, appends
  * with no chat.jsonl or an empty one, a torn tail with two appends, a second backend's append
- * between two appends, an oversized boundary and an oversized malformed one, a newline at a scan
- * chunk's first byte, both reset floors, a garbage-only file, a boundary with malformed parts, a
- * BOM-wrapped replay copy and an archive torn at its end into every campaign. The driver runs real
- * HistoryServices on a temporary root, through a SessionFiles that counts open handles and
- * SessionLocks that refuse a lock already held, and records every read, every append's result and
- * each file's lines.
+ * between two appends, an oversized boundary, an oversized malformed one and one that is no
+ * JSON, a newline at a scan chunk's first byte, both reset floors, a garbage-only file, a
+ * boundary with malformed parts, a BOM-wrapped replay copy and an archive torn at its end into
+ * every campaign. The driver runs real HistoryServices on a temporary root, through a
+ * SessionFiles that counts open handles and SessionLocks that refuse a lock already held, and
+ * records every read, every append's result and each file's lines.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. Outside the rotation law no row repeats byte for byte
@@ -197,6 +197,7 @@ const WRAPS: readonly { name: string; before: string; after: string; trimmed: bo
   { name: "U+200B before", before: "\u200b", after: "", trimmed: false },
 ];
 const BOM_WRAP = WRAPS.findIndex((wrap) => wrap.name === "BOM before");
+const UNTRIMMED_WRAP = WRAPS.findIndex((wrap) => !wrap.trimmed);
 const NON_JSON_WRAPS = new Set([
   "BOM before",
   "NBSP after",
@@ -1471,6 +1472,11 @@ const fileReached = (plan: FilePlan): string[] => {
       : []),
     ...((plan.chat ?? [])
       .slice(newestStartIndex + 1)
+      .some((line) => line.kind === "row" && line.bytes.length === SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["provider read crosses a row at the line limit"]
+      : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
       .some(
         (line) =>
           line.kind === "row" &&
@@ -1478,6 +1484,16 @@ const fileReached = (plan: FilePlan): string[] => {
           line.bytes.includes(SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE)
       )
       ? ["oversized row spelling the boundary key"]
+      : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some(
+        (line) =>
+          line.kind === "no row" &&
+          line.form === "compaction boundary" &&
+          line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES
+      )
+      ? ["oversized boundary that is no JSON"]
       : []),
     ...(newlineAtChunkEdge(plan) ? ["newline at a scan-chunk edge"] : []),
     ...(lines.some((line) => line.kind === "reset floor" || line.kind === "garbage floor")
@@ -1558,10 +1574,12 @@ const FILE_STATES = [
   "provider read from the archive",
   "provider read starts at an oversized boundary",
   "provider read crosses an oversized row",
+  "provider read crosses a row at the line limit",
   "reset floor",
   "trimmed window",
   "torn tail",
   "oversized row spelling the boundary key",
+  "oversized boundary that is no JSON",
   "newline at a scan-chunk edge",
 ] as const;
 const FILE_MEASURED = [
@@ -1653,6 +1671,21 @@ const FILE_CONSTRUCTED = [
     }),
   },
   {
+    // It spells a compaction boundary, so the scan re-reads it; it is no JSON, so the parse
+    // fails and it is no boundary and no row for any read.
+    name: "an oversized boundary that is no JSON",
+    enters: ["oversized boundary that is no JSON"],
+    build: (generated: FileHistory): FileHistory => ({
+      ...withChat(
+        { ...generated, chat: withoutStarts(generated.chat) },
+        line(MESSAGE),
+        line(COMPACTION_BOUNDARY, { size: 2, wrap: UNTRIMMED_WRAP }),
+        line(MESSAGE, { role: ASSISTANT })
+      ),
+      archive: [],
+    }),
+  },
+  {
     // The first row's newline is the last chunk's first byte.
     name: "a newline at the first byte of a scan chunk",
     enters: ["newline at a scan-chunk edge"],
@@ -1671,6 +1704,19 @@ const FILE_CONSTRUCTED = [
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
         line(formNamed("tool message"), { size: 2 }),
+        line(MESSAGE, { role: ASSISTANT })
+      ),
+      archive: [],
+    }),
+  },
+  {
+    // At the line limit the scan still buffers and classifies the row; one byte more streams it.
+    name: "a row at the line limit",
+    enters: ["provider read crosses a row at the line limit"],
+    build: (generated: FileHistory): FileHistory => ({
+      ...withChat(
+        { ...generated, chat: withoutStarts(generated.chat) },
+        line(MESSAGE, { size: 1 }),
         line(MESSAGE, { role: ASSISTANT })
       ),
       archive: [],
@@ -2345,6 +2391,17 @@ const outOfOrder = (lines: readonly PlanLine[]): boolean => {
   return safe.some((sequence, index) => safe.slice(index + 1).some((later) => later < sequence));
 };
 
+/**
+ * chat.jsonl is gone and the archive's newest row holds no safe sequence while an older row does:
+ * the archive's tail scan must read past its newest row.
+ */
+const archiveSequenceBehindTail = (plan: FilePlan): boolean => {
+  const rows = (plan.archive ?? []).filter((line) => isRow(line.kind));
+  return (
+    plan.chat === null && newestRowSequence(rows.slice(-1)) === -1 && newestRowSequence(rows) !== -1
+  );
+};
+
 /** chat.jsonl holds a durable boundary after its first line, so the first provider read rotates. */
 const rotatesAtLoad = (plan: FilePlan): boolean =>
   (plan.chat ?? []).findLastIndex((line) => line.kind === "boundary") > 0;
@@ -2368,6 +2425,7 @@ const opsReached = (plan: OpsPlan): string[] => {
       ? ["append past a malformed floor"]
       : []),
     ...(outOfOrder(plan.chat ?? []) ? ["out-of-order sequences in chat.jsonl"] : []),
+    ...(archiveSequenceBehindTail(plan) ? ["archive's newest sequence behind its newest row"] : []),
     ...(consuming.some(({ op }) => op.boundary) ? ["boundary appended"] : []),
     ...(restartIndex !== -1 && appends.some(({ index }) => index > restartIndex)
       ? ["append after a restart"]
@@ -2415,6 +2473,7 @@ const OPS_MEASURED = [
   "append past a floor file no build wrote",
   "append past a malformed floor",
   "out-of-order sequences in chat.jsonl",
+  "archive's newest sequence behind its newest row",
   "boundary appended",
   "append after a restart",
   "torn tail then two appends",
@@ -2677,6 +2736,7 @@ const FRESH_STATES = [
   "a second backend appended between two appends",
   "floor of exactly 256 bytes",
   "out-of-order sequences in chat.jsonl",
+  "archive's newest sequence behind its newest row",
   "huge sequence in a row",
   "sequence just below the maximum",
   "huge floor",
@@ -2837,6 +2897,20 @@ oracleProperty({
             line(MESSAGE, { size: 1 }),
             line(MESSAGE, { role: ASSISTANT }),
           ],
+          floor: floorNamed("absent"),
+        }),
+      },
+      {
+        // Without chat.jsonl the archive decides the next sequence, and its newest row holds none.
+        name: "an archive whose newest row holds no sequence, without chat.jsonl, then an append",
+        enters: ["archive's newest sequence behind its newest row"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append")),
+          archive: [
+            line(MESSAGE),
+            line(MESSAGE, { role: ASSISTANT, sequence: SEQUENCES.indexOf("missing") }),
+          ],
+          noChat: true,
           floor: floorNamed("absent"),
         }),
       },
