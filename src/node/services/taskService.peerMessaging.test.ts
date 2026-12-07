@@ -499,7 +499,6 @@ describe("TaskService", () => {
       },
       {
         skipAutoResumeReset?: boolean;
-        removableQueueDedupeKey?: boolean;
         queueDedupeKey?: string;
         preTurnMessages?: MuxMessage[];
       },
@@ -541,7 +540,6 @@ describe("TaskService", () => {
     });
     // Peer sends must not reset the wake budget, and must never coalesce in the queue.
     expect(internal.skipAutoResumeReset).toBe(true);
-    expect(internal.removableQueueDedupeKey).toBe(true);
     expect(internal.queueDedupeKey).toStartWith("agent-msg:sib-a:");
   });
 

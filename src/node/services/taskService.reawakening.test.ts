@@ -1830,7 +1830,6 @@ describe("TaskService", () => {
     // updates, and the report may overtake hidden turn-end predecessors in the owner's queue.
     expect(progressSend[3]).toMatchObject({
       queueDedupeKey: `agent-report:${childTaskId}:wst_reactivatehandle:progress-call`,
-      removableQueueDedupeKey: true,
       promoteAheadOfHiddenTurnEnd: true,
     });
   });
