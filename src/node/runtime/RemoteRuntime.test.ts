@@ -492,11 +492,10 @@ describe("RemoteRuntime file operations on a relative path", () => {
         await fs.mkdir(path.join(root, "src"));
         await fs.writeFile(path.join(root, "src", "x.txt"), "x");
         const runtime = new RootShellRemoteRuntime(root);
-        const stats = await Promise.all(
-          ["src/x.txt", "src/x.txt/", "zz/../src/x.txt"].map((relative) => runtime.stat(relative))
-        );
+        const relatives = ["src/x.txt", "src/x.txt/", "zz/../src/x.txt"];
+        const stats = await Promise.all(relatives.map((relative) => runtime.stat(relative)));
         expect(stats.map((stat) => ({ size: stat.size, isDirectory: stat.isDirectory }))).toEqual(
-          Array(3).fill({ size: 1, isDirectory: false })
+          relatives.map(() => ({ size: 1, isDirectory: false }))
         );
       } finally {
         await fs.rm(root, { recursive: true, force: true });
