@@ -41,7 +41,9 @@
  * in a blank is reported with a trailing `/`. The sandbox decides about the file named. No call
  * throws. A NUL is refused before any command: the SSH2 transport sends a command's bytes, NUL
  * included, to the host (decision by the oracle program lead under delegation from Thomas
- * Kosiewski, 2026-12-07). Every runtime names the same file. A failed write leaves no folder of
+ * Kosiewski, 2026-12-07). On SSH, an absolute path starts no remote command that resolves it
+ * (Runtime.ts: "Adapters canonicalize tilde and relative paths"; the same decision, 2026-12-07).
+ * Every runtime names the same file. A failed write leaves no folder of
  * its own: a local write that failed on a name longer than the file system allows, or on a NUL in
  * the file's name, used to leave the missing folders it had created (decision by the oracle
  * program lead under delegation from Thomas Kosiewski, 2026-12-06).
@@ -504,10 +506,22 @@ function rewriteOwed(text: string, naming: Naming, w: World): boolean {
 
 /** How many remote commands each world's runtime has started, by the world's top folder. */
 const commandsStarted = new Map<string, number>();
+/** How many of those asked the host to resolve a path, by the world's top folder. */
+const resolvesStarted = new Map<string, number>();
+
+/**
+ * Whether a remote command asks the host to resolve a path. SSHRuntime expands `~` in a login
+ * shell, where HOME and the profile are the remote user's, and no other file-tool command starts
+ * one; the check reads the shell's options, not its script, so a reworded resolver still counts.
+ */
+function startsLoginShell(command: string): boolean {
+  return /(?:^|[\s;&|('"])bash\s+(?:-[a-zA-Z]*l[a-zA-Z]*|--login)\b/.test(command);
+}
 
 /** The remote host of SSH and Docker: a local bash. It counts each command it is asked to start. */
 function localShell(command: string, w: World): Promise<SpawnResult> {
   commandsStarted.set(w.top, (commandsStarted.get(w.top) ?? 0) + 1);
+  if (startsLoginShell(command)) resolvesStarted.set(w.top, (resolvesStarted.get(w.top) ?? 0) + 1);
   const child = spawn("bash", ["-c", command], {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: w.home },
     stdio: ["pipe", "pipe", "pipe"],
@@ -665,12 +679,15 @@ interface OpRecord {
   fedBack: Outcome | null;
   /** The remote commands the op started (the NUL law only). */
   commands?: number;
+  /** The remote commands the op started that resolve a path (the SSH resolve law only). */
+  resolves?: number;
 }
 
 interface DriveOptions {
   sandboxed?: boolean;
   feedBack?: boolean;
   countCommands?: boolean;
+  countResolves?: boolean;
 }
 
 /** HOME and the Xum home point into the world while its ops run, so no real file is touched. */
@@ -717,8 +734,10 @@ async function driveOne(
   const records: OpRecord[] = [];
   let before = snapshot(w);
   const started = () => commandsStarted.get(w.top) ?? 0;
+  const resolved = () => resolvesStarted.get(w.top) ?? 0;
   let startedBefore = started();
   for (const [index, op] of plan.ops.entries()) {
+    const resolvedBefore = resolved();
     const request = requestText(op.request, w);
     const input: Record<ToolName, Record<string, unknown>> = {
       read: { path: request },
@@ -730,6 +749,7 @@ async function driveOne(
         ? callInsert(tools.insert, input.insert)
         : call(tools[op.tool], input[op.tool])
     );
+    const resolves = resolved() - resolvedBefore;
     const after = snapshot(w);
     const reported = "returned" in outcome ? outcome.returned.reported : null;
     const fedBack =
@@ -743,6 +763,7 @@ async function driveOne(
       changes: changesBetween(before, after),
       fedBack,
       ...(options.countCommands === true && { commands }),
+      ...(options.countResolves === true && { resolves }),
     });
     before = after;
     startedBefore = started();
@@ -2295,6 +2316,98 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "ssh 2"
             ? { ...observation, value: { ...(observation.value as OpRecord), commands: 1 } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// On SSH, an absolute path starts no remote command that resolves it.
+// ---------------------------------------------------------------------------------------------
+
+const SSH_RESOLVE_LAW = "an absolute path starts no remote resolve on SSH";
+const SSH_RESOLVE_STATES = [
+  "an SSH op",
+  "a W-joined path whose rest starts with a tilde",
+  "a request that starts with ~\\",
+] as const satisfies readonly StateName[];
+
+/**
+ * Whether fileCommon hands the runtime a path that starts from the home: on SSH only a first name
+ * of `~` does (a backslash separates no names there), and every other request reaches the runtime
+ * as an absolute path, W's or the root's.
+ */
+const startsFromHome = (asked: string) => asked === "~" || asked.startsWith("~/");
+
+/** An absolute read, a create and a replace, then a read from the home, on SSH. */
+const SSH_RESOLVE_OPS: PathHistory = {
+  runtime: "ssh",
+  ops: [
+    op("read", req("W/", ["src", "main.ts"])),
+    op("insert", req("", ["src", "new.txt"])),
+    op("replace", req("W/~/", ["h.txt"])),
+    op("read", req("~\\", ["x.txt"])),
+    op("read", req("~/", ["h.txt"])),
+  ],
+};
+
+oracleProperty({
+  id: "file-tool-path-ssh-resolve",
+  owns: ["src/node/runtime/RemoteRuntime.ts#RemoteRuntime.resolveFilePath"],
+  law: {
+    statement:
+      "For every file-tool request (file_read, file_edit_insert, file_edit_replace_string) on SSH whose path, as fileCommon resolves it, is absolute (every request whose first name is not `~`), the tool starts no remote command that resolves the path.",
+    authority: `${NUL_DECISION}. Runtime.ts readFile and writeFile: "Adapters canonicalize tilde and relative paths", so an absolute path needs no round trip to the host to name its file.`,
+    limits: `${LINUX_LIMITS} SSH only: Docker and devcontainer resolve in TypeScript. A resolve command is one that starts a login shell, where SSHRuntime expands \`~\` with the remote user's HOME (no other file-tool command starts one), so a resolver that stopped using a login shell would go uncounted. A request whose first name is \`~\` is not judged: how often the host resolves the home is not part of the law.`,
+  },
+  histories: {
+    arbitrary: historyArb(ALL_TOOLS, fc.constant<RuntimeKind>("ssh")),
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: SSH_RESOLVE_STATES,
+    constructed: [
+      {
+        name: "absolute reads, a create and a replace, then a read of ~/h.txt, on SSH",
+        enters: [...SSH_RESOLVE_STATES],
+        build: () => SSH_RESOLVE_OPS,
+      },
+    ],
+  },
+  reached: reachedOf(onPlanRuntime, SSH_RESOLVE_STATES),
+  model: (plan) => expectations(plan, plan.runtime),
+  driver: driveOn(onPlanRuntime, { countResolves: true }),
+  check: (_plan, trace, expected) => {
+    for (const owed of expected) {
+      const record = recordOf(trace, owed.checkpoint);
+      if (record === undefined) {
+        return violation(owed.checkpoint, "the driver recorded no result", SSH_RESOLVE_LAW);
+      }
+      if (startsFromHome(owed.text.trim())) continue;
+      if (record.resolves !== 0) {
+        return violation(
+          owed.checkpoint,
+          `${quote(owed.text)} asked the host to resolve its path`,
+          SSH_RESOLVE_LAW,
+          { actual: record.resolves, expected: 0 }
+        );
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      // What RemoteRuntime.ts M165 (every path through the host's resolver) does.
+      name: "the read of W/src/main.ts asks the host to resolve its path",
+      law: SSH_RESOLVE_LAW,
+      history: {
+        constructed: "absolute reads, a create and a replace, then a read of ~/h.txt, on SSH",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "ssh 0"
+            ? { ...observation, value: { ...(observation.value as OpRecord), resolves: 1 } }
             : observation
         ),
     },
