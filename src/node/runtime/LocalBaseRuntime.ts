@@ -59,6 +59,7 @@ import {
   linuxBirth,
   type HolderEvidence,
 } from "@/node/utils/concurrency/processLiveness";
+import { isErrnoWithCode } from "@/node/utils/fs";
 
 /**
  * Acquire a regular file for ReadFileOptions.requireRegularFile.
@@ -284,26 +285,27 @@ function killInitHook(proc: ChildProcess): void {
 
 /**
  * The folders a write must create to hold a file in `folder`, deepest first: `folder` and each
- * missing folder above it, up to the first entry that exists (the root always does).
+ * folder above it that is missing (ENOENT), up to the first entry that is not. The walk takes one
+ * step per name at most, and a path too long for the file system (ENAMETOOLONG) is not missing,
+ * so the walk keeps at most as many folders as a path of PATH_MAX holds: a request with thousands
+ * of names past that costs one lstat.
  */
 async function foldersToCreate(folder: string): Promise<string[]> {
-  const { root } = path.parse(folder);
-  const names = path.relative(root, folder).split(path.sep);
-  // `/a/b` holds the folders `/a` and `/a/b`.
-  const chain = names.map((_, depth) => path.join(root, ...names.slice(0, depth + 1)));
   const missing: string[] = [];
-  for (const each of chain.reverse()) {
-    if (await entryExists(each)) break;
+  let each = folder;
+  for (const _name of folder.split(path.sep)) {
+    if (!(await isMissing(each))) break;
     missing.push(each);
+    each = path.dirname(each);
   }
   return missing;
 }
 
-/** Whether anything (a file, a folder, a link) is at `entry`. */
-function entryExists(entry: string): Promise<boolean> {
+/** Whether nothing (no file, folder or link) is at `entry`, and a write may create it there. */
+function isMissing(entry: string): Promise<boolean> {
   return fsPromises.lstat(entry).then(
-    () => true,
-    () => false
+    () => false,
+    (error: unknown) => isErrnoWithCode(error, "ENOENT")
   );
 }
 
