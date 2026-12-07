@@ -477,7 +477,8 @@ export abstract class RemoteRuntime implements Runtime {
   /**
    * resolvePath has no signal path into its exec, so a canceled file operation
    * must not wait out the resolver (up to its 10s timeout): settle the caller
-   * immediately and let the orphaned resolver finish in the background.
+   * immediately and let the orphaned resolver finish in the background. The race observes the
+   * resolver's rejection, so an orphan that fails later is never unhandled.
    */
   private async resolveWithAbort(
     resolution: Promise<string>,
@@ -485,7 +486,6 @@ export abstract class RemoteRuntime implements Runtime {
   ): Promise<string> {
     const result = await raceWithAbortAndTimeout(resolution, { signal: abortSignal });
     if (result.kind !== "ok") {
-      resolution.catch(() => undefined);
       abortSignal?.throwIfAborted();
       throw new RuntimeError("Path resolution aborted", "file_io");
     }
