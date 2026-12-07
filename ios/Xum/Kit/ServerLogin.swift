@@ -73,9 +73,19 @@ final class ServerLoginClient: Sendable {
         return c
     }
 
-    init(baseURL: URL, configuration: URLSessionConfiguration = ServerLoginClient.configuration()) {
+    /// A server reached through Coder: its sign-in requests carry the Coder credential too.
+    private let coder: CoderGate?
+
+    init(baseURL: URL, configuration: URLSessionConfiguration = ServerLoginClient.configuration(), coder: CoderGate? = nil) {
         self.baseURL = baseURL
+        self.coder = coder
         session = URLSession(configuration: configuration)
+    }
+
+    private func data(_ r: URLRequest) async throws -> (Data, URLResponse) {
+        guard let coder else { return try await session.data(for: r) }
+        let session = session
+        return try await coder.send(r, via: { try await session.data(for: $0, delegate: NoRedirect.shared) })
     }
 
     deinit { session.finishTasksAndInvalidate() }
@@ -86,7 +96,7 @@ final class ServerLoginClient: Sendable {
     func githubEnabled() async -> Bool? {
         var r = URLRequest(url: url("options"))
         r.timeoutInterval = 15
-        guard let (data, response) = try? await session.data(for: r),
+        guard let (data, response) = try? await self.data(r),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return JSONValue.parse(data)?["githubDeviceFlowEnabled"]?.bool
     }
@@ -125,7 +135,7 @@ final class ServerLoginClient: Sendable {
 
     private func send(_ r: URLRequest) async throws(ServerLoginError) -> (Data, Int, HTTPURLResponse) {
         do {
-            let (data, response) = try await session.data(for: r)
+            let (data, response) = try await self.data(r)
             guard let http = response as? HTTPURLResponse else { throw ServerLoginError.invalidResponse }
             return (data, http.statusCode, http)
         } catch let e as ServerLoginError {

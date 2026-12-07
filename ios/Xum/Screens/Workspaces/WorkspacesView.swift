@@ -13,6 +13,8 @@ struct WorkspacesView: View {
             if let list = model.list {
                 if list.loaded {
                     if list.listSections.isEmpty { emptyView } else { listView(list) }
+                } else if let coder = coderStatus {
+                    CoderStatusPanel(server: coder.server, status: coder.status, card: false)
                 } else if let server = unauthorizedServer {
                     EmptyStateView(
                         "Sign in to \(server.name)",
@@ -45,6 +47,13 @@ struct WorkspacesView: View {
         model.servers.current.flatMap { model.servers.currentStatus?.signInReason != nil ? $0 : nil }
     }
 
+    /// The current server is reached through Coder, and Coder answered instead of the server.
+    private var coderStatus: (server: ServerRecord, status: ServerStatus)? {
+        guard let server = model.servers.current, let status = model.servers.currentStatus,
+              CoderStatusPanel.shows(status) else { return nil }
+        return (server, status)
+    }
+
     private var emptyView: some View {
         EmptyStateView("No workspaces", systemImage: "square.stack.3d.up", description: "Start a new chat to create one.") {
             Button("New Chat") { model.sheet = .newChat(projectPath: nil) }
@@ -55,7 +64,9 @@ struct WorkspacesView: View {
 
     /// Cards above the rows: sign-in needed, a failed refresh, and the Offline card.
     @ViewBuilder private func statusBanner(_ list: WorkspaceListStore) -> some View {
-        if let offline {
+        if let coder = coderStatus {
+            CoderStatusPanel(server: coder.server, status: coder.status)
+        } else if let offline {
             OfflineCard(server: offline.server, since: offline.since, plainHTTPOnly: offline.plainHTTPOnly)
         } else if let server = unauthorizedServer {
             HStack(alignment: .top, spacing: 8) {
@@ -85,7 +96,7 @@ struct WorkspacesView: View {
         }
     }
 
-    private var hasBanner: Bool { offline != nil || unauthorizedServer != nil || model.list?.error != nil }
+    private var hasBanner: Bool { coderStatus != nil || offline != nil || unauthorizedServer != nil || model.list?.error != nil }
 
     /// S5 (docs/01 §7.7): the current server went Offline with the list loaded. The rows stay,
     /// dimmed, under the Offline card; the navigation title and the filter keep full contrast.
