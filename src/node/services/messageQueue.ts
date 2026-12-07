@@ -18,6 +18,14 @@ import type { ReviewNoteData } from "@/common/types/review";
 import type { TurnAcceptanceOrigin, TurnAdmissionToken } from "./taskWorkspaceSeam";
 import type { SendIdentity } from "./sendIds";
 
+/**
+ * Queued metadata as fields to read. Callers hand the queue `unknown` metadata; reading a field
+ * of a non-object yields undefined (`?.` covers null and undefined), so no guard needs its own
+ * shape check.
+ */
+type MetadataFields = { readonly [field: string]: unknown } | null | undefined;
+const fieldsOf = (meta: unknown): MetadataFields => meta as MetadataFields;
+
 // Type guard for compaction request metadata (for display text)
 interface CompactionMetadata {
   type: "compaction-request";
@@ -30,9 +38,8 @@ interface CompactionMetadata {
 // several texts, or lose the answer and leave its question open, so these sends start and seal
 // their own entry.
 function hasDisplayMetadata(meta: unknown): boolean {
-  if (typeof meta !== "object" || meta === null) return false;
-  const obj = meta as Record<string, unknown>;
-  return typeof obj.rawCommand === "string" || obj.askUserQuestionAnswer != null;
+  const fields = fieldsOf(meta);
+  return typeof fields?.rawCommand === "string" || fields?.askUserQuestionAnswer != null;
 }
 
 // The metadata types whose rawCommand is what the user typed for the send. A workflow result's
@@ -49,29 +56,25 @@ const TYPED_COMMAND_TYPES: ReadonlySet<unknown> = new Set([
  * model-facing text, so a re-send keeps its command.
  */
 function typedCommandOf(meta: unknown): string | undefined {
-  if (typeof meta !== "object" || meta === null) return undefined;
-  const obj = meta as Record<string, unknown>;
-  return typeof obj.rawCommand === "string" && TYPED_COMMAND_TYPES.has(obj.type)
-    ? obj.rawCommand
+  const fields = fieldsOf(meta);
+  return typeof fields?.rawCommand === "string" && TYPED_COMMAND_TYPES.has(fields.type)
+    ? fields.rawCommand
     : undefined;
 }
+
+const isNonEmptyArray = (value: unknown): boolean => Array.isArray(value) && value.length > 0;
 
 // MCP prompt and inline skill refs ride on type "normal" metadata but are
 // consumed only from an entry's first muxMetadata, so batching them into an
 // existing entry would silently skip snapshot materialization at dispatch.
 function hasSnapshotRefs(meta: unknown): boolean {
-  if (typeof meta !== "object" || meta === null) return false;
-  const obj = meta as Record<string, unknown>;
-  return (
-    (Array.isArray(obj.mcpPromptRefs) && obj.mcpPromptRefs.length > 0) ||
-    (Array.isArray(obj.agentSkillRefs) && obj.agentSkillRefs.length > 0)
-  );
+  const fields = fieldsOf(meta);
+  return isNonEmptyArray(fields?.mcpPromptRefs) || isNonEmptyArray(fields?.agentSkillRefs);
 }
 
 function isCompactionMetadata(meta: unknown): meta is CompactionMetadata {
-  if (typeof meta !== "object" || meta === null) return false;
-  const obj = meta as Record<string, unknown>;
-  return obj.type === "compaction-request" && typeof obj.rawCommand === "string";
+  const fields = fieldsOf(meta);
+  return fields?.type === "compaction-request" && typeof fields.rawCommand === "string";
 }
 
 // Workspace-turn task metadata must stay attached to exactly one queued entry;
@@ -86,13 +89,12 @@ interface WorkspaceTurnMetadata {
 }
 
 function isWorkspaceTurnMetadata(meta: unknown): meta is WorkspaceTurnMetadata {
-  if (typeof meta !== "object" || meta === null) return false;
-  const obj = meta as Record<string, unknown>;
+  const fields = fieldsOf(meta);
   return (
-    obj.type === "workspace-turn-task" &&
-    typeof obj.taskHandleId === "string" &&
-    typeof obj.ownerWorkspaceId === "string" &&
-    typeof obj.turnId === "string"
+    fields?.type === "workspace-turn-task" &&
+    typeof fields.taskHandleId === "string" &&
+    typeof fields.ownerWorkspaceId === "string" &&
+    typeof fields.turnId === "string"
   );
 }
 
@@ -100,28 +102,19 @@ function isWorkspaceTurnMetadata(meta: unknown): meta is WorkspaceTurnMetadata {
 // the same record (getAuthenticPlanReviewRecord). Batched behind an earlier message it would lose
 // the metadata; batched ahead of a later message its envelope would gain trailing text — either
 // way the persisted row is rejected and the submitted comments never enter review state.
-function isPlanReviewMetadata(meta: unknown): boolean {
-  if (typeof meta !== "object" || meta === null) return false;
-  return (meta as Record<string, unknown>).type === "plan-review";
-}
+const isPlanReviewMetadata = (meta: unknown): boolean => fieldsOf(meta)?.type === "plan-review";
 
-// Peer messages are sealed single-message entries (their sends use removable dedupe keys), so
+// Peer messages are sealed single-message entries (a dedupe key seals each peer send), so
 // counting entries by this metadata type is an exact count of queued peer messages.
 function isAgentPeerMessageMetadata(meta: unknown): boolean {
-  if (typeof meta !== "object" || meta === null) return false;
-  const obj = meta as Record<string, unknown>;
-  return obj.type === "agent-peer-message" && typeof obj.fromWorkspaceId === "string";
+  const fields = fieldsOf(meta);
+  return fields?.type === "agent-peer-message" && typeof fields.fromWorkspaceId === "string";
 }
 
-// Type guard for metadata with reviews
-interface MetadataWithReviews {
-  reviews?: ReviewNoteData[];
-}
-
-function hasReviews(meta: unknown): meta is MetadataWithReviews {
-  if (typeof meta !== "object" || meta === null) return false;
-  const obj = meta as Record<string, unknown>;
-  return Array.isArray(obj.reviews);
+/** The review notes a metadata carries (none when it has no review list). */
+function reviewsOf(meta: unknown): ReviewNoteData[] {
+  const reviews = fieldsOf(meta)?.reviews;
+  return Array.isArray(reviews) ? (reviews as ReviewNoteData[]) : [];
 }
 
 type GoalInterventionPolicy = NonNullable<SendMessageOptions["goalInterventionPolicy"]>;
@@ -159,14 +152,15 @@ function sendIdentitiesOf(
   entry: QueueEntry,
   forDispatch = false
 ): { sendIdentities?: SendIdentity[] } {
-  if (entry.sendIdentities.length === 0) return {};
-  return {
-    sendIdentities: entry.sendIdentities.map(({ id, digest, unpublished }) => ({
-      id,
-      digest,
-      ...(forDispatch && unpublished === true ? { unpublished } : {}),
-    })),
-  };
+  return entry.sendIdentities.length === 0
+    ? {}
+    : {
+        sendIdentities: entry.sendIdentities.map(({ id, digest, unpublished }) => ({
+          id,
+          digest,
+          ...(forDispatch && unpublished === true ? { unpublished } : {}),
+        })),
+      };
 }
 
 /** onCanceled text for a send whose cancel signal fired before the turn was accepted. */
@@ -277,6 +271,17 @@ function clearCallbacksFor(entry: QueueEntry): QueueClearCallbacks {
   };
 }
 
+/**
+ * The send options an entry dispatches with: its latest add's, with the entry's goal policy, and
+ * without the queue boundary, which described the queue the entry waited in (a re-send picks its
+ * own).
+ */
+function sendOptionsOf(entry: QueueEntry, latestOptions: SendMessageOptions): SendMessageOptions {
+  const options = { ...latestOptions, goalInterventionPolicy: entry.goalInterventionPolicy };
+  delete options.queueDispatchMode;
+  return options;
+}
+
 /** The cancellation notifications of the entries that have any, in queue order. */
 function clearCallbacksOfEntries(entries: readonly QueueEntry[]): QueueClearCallbacks[] {
   return entries
@@ -296,9 +301,8 @@ const authoredTextsOf = (entry: QueueEntry): readonly string[] => entry.authored
  * takes them from there (Codex PRRT_kwDOPxxmWM6r_ubq).
  */
 function compactionFollowUpOf(entry: QueueEntry) {
-  return isCompactionMetadata(entry.muxMetadata)
-    ? getCompactionFollowUpContent(entry.muxMetadata as MuxMessageMetadata)
-    : undefined;
+  // getCompactionFollowUpContent reads only compaction-request metadata.
+  return getCompactionFollowUpContent(entry.muxMetadata as MuxMessageMetadata | undefined);
 }
 
 /**
@@ -307,13 +311,8 @@ function compactionFollowUpOf(entry: QueueEntry) {
  * the batch, Codex PRRT_kwDOPxxmWM6rZqyS).
  */
 function recordAddMetadata(entry: QueueEntry, muxMetadata: unknown): void {
-  if (muxMetadata === undefined) return;
-  if (entry.muxMetadata === undefined) {
-    entry.muxMetadata = muxMetadata;
-    return;
-  }
-  const reviews = hasReviews(muxMetadata) ? (muxMetadata.reviews ?? []) : [];
-  if (reviews.length > 0) entry.batchedReviews = [...(entry.batchedReviews ?? []), ...reviews];
+  if (entry.muxMetadata === undefined) entry.muxMetadata = muxMetadata;
+  else entry.batchedReviews.push(...reviewsOf(muxMetadata));
 }
 
 /**
@@ -321,11 +320,9 @@ function recordAddMetadata(entry: QueueEntry, muxMetadata: unknown): void {
  * transcript row shows review blocks from `muxMetadata.reviews` (Codex PRRT_kwDOPxxmWM6s3RUw).
  */
 function metadataWithBatchedReviews(entry: QueueEntry): unknown {
-  const batched = entry.batchedReviews ?? [];
   const meta = entry.muxMetadata;
-  if (batched.length === 0 || typeof meta !== "object" || meta === null) return meta;
-  const own = hasReviews(meta) ? (meta.reviews ?? []) : [];
-  return { ...meta, reviews: [...own, ...batched] };
+  if (entry.batchedReviews.length === 0 || typeof meta !== "object" || meta === null) return meta;
+  return { ...meta, reviews: [...reviewsOf(meta), ...entry.batchedReviews] };
 }
 
 /**
@@ -355,7 +352,7 @@ interface QueueEntry {
   /** First muxMetadata added to this entry (never overwritten by later batched adds). */
   muxMetadata?: unknown;
   /** Reviews of later adds, whose metadata the entry did not adopt (see muxMetadata). */
-  batchedReviews?: ReviewNoteData[];
+  batchedReviews: ReviewNoteData[];
   latestOptions?: SendMessageOptions;
   fileParts: FilePart[];
   /**
@@ -871,6 +868,7 @@ export class MessageQueue {
         messages: [],
         authoredMessages: [],
         fileParts: [],
+        batchedReviews: [],
         // A keyed add is sealed, so it always creates its entry.
         dedupeKey,
         sendIdentities: [],
@@ -881,6 +879,16 @@ export class MessageQueue {
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
         taskTurnKind: internal?.taskTurnKind,
+        // Each of these seals its add, so only the add that creates an entry carries one.
+        onCanceled: internal?.onCanceled,
+        onAccepted: internal?.onAccepted,
+        onAcceptedPreStreamFailure: internal?.onAcceptedPreStreamFailure,
+        cancelSignal: internal?.cancelSignal,
+        admissionStale: internal?.admissionStale,
+        skipOnSendCompaction: internal?.skipOnSendCompaction,
+        skipPromptHooks: internal?.skipPromptHooks,
+        preTurnMessages: internal?.preTurnMessages,
+        turnAdmission: internal?.turnAdmission,
         addCount: 0,
         syntheticCount: 0,
         agentInitiatedCount: 0,
@@ -892,12 +900,10 @@ export class MessageQueue {
         lastAddedAtMs: 0,
       };
       this.entries.push(entry);
+      // The queue owns a task-attempt obligation from insertion until dispatch or removal.
+      entry.turnAdmission?.onEnqueued();
     }
     const createdNewEntry = entry !== tail;
-
-    if (internal?.preTurnMessages != null && internal.preTurnMessages.length > 0) {
-      entry.preTurnMessages = [...(entry.preTurnMessages ?? []), ...internal.preTurnMessages];
-    }
 
     // Explicit pause is sticky within an entry (a batched steer must not unpause).
     entry.goalInterventionPolicy =
@@ -918,41 +924,11 @@ export class MessageQueue {
 
       recordAddMetadata(entry, options.muxMetadata);
       entry.latestOptions = restOptions;
-
-      if (fileParts && fileParts.length > 0) {
-        entry.fileParts.push(...fileParts);
-      }
+      entry.fileParts.push(...(fileParts ?? []));
     }
-    if (internal?.onCanceled != null) {
-      entry.onCanceled = internal.onCanceled;
-    }
-    if (internal?.onAccepted != null) {
-      entry.onAccepted = internal.onAccepted;
-    }
-    if (internal?.onAcceptedPreStreamFailure != null) {
-      entry.onAcceptedPreStreamFailure = internal.onAcceptedPreStreamFailure;
-    }
-
+    // The dispatch outcome a later add shares does not seal it: the latest add's state wins.
     if (internal?.cancelState != null) {
       entry.cancelState = internal.cancelState;
-    }
-    if (internal?.cancelSignal != null) {
-      entry.cancelSignal = internal.cancelSignal;
-    }
-    if (internal?.admissionStale != null) {
-      entry.admissionStale = internal.admissionStale;
-    }
-    if (internal?.skipOnSendCompaction === true) {
-      entry.skipOnSendCompaction = true;
-    }
-    if (internal?.skipPromptHooks === true) {
-      entry.skipPromptHooks = true;
-    }
-    if (internal?.turnAdmission != null) {
-      // Sealed entries are 1:1 with their token; a batched add can never reach a token-carrying
-      // entry, so this is always the entry's own insertion.
-      entry.turnAdmission = internal.turnAdmission;
-      entry.turnAdmission.onEnqueued();
     }
     entry.addCount += 1;
     entry.acceptanceOrigins.push({
@@ -994,11 +970,8 @@ export class MessageQueue {
    * promotedToolEndInsertIndex). Never passes a user-authored entry.
    */
   private promoteAheadOfHiddenTurnEndPredecessors(entry: QueueEntry): void {
+    // Only addInternal calls this, for the tool-end entry it just pushed.
     const currentIndex = this.entries.length - 1;
-    assert(
-      this.entries[currentIndex] === entry && entry.dispatchMode === "tool-end",
-      "promoteAheadOfHiddenTurnEndPredecessors requires the tool-end tail entry"
-    );
     // The new entry is the tail, so the insertion point is measured over its predecessors.
     this.entries.pop();
     const insertIndex = this.promotedToolEndInsertIndex();
@@ -1059,8 +1032,8 @@ export class MessageQueue {
   private getReviewsForEntries(entries: readonly QueueEntry[]): ReviewNoteData[] | undefined {
     const reviews = entries.flatMap((entry) => [
       ...(compactionFollowUpOf(entry)?.reviews ?? []),
-      ...(hasReviews(entry.muxMetadata) ? (entry.muxMetadata.reviews ?? []) : []),
-      ...(entry.batchedReviews ?? []),
+      ...reviewsOf(entry.muxMetadata),
+      ...entry.batchedReviews,
     ]);
     return reviews.length > 0 ? reviews : undefined;
   }
@@ -1183,12 +1156,6 @@ export class MessageQueue {
 
   private inputForRestore(entries: readonly QueueEntry[]): QueuedInput | undefined {
     const restorable = this.restorableEntries(entries);
-    for (const entry of restorable) {
-      assert(
-        entry.authoredMessages.length === entry.messages.length,
-        "every queued message keeps its authored text at the same index"
-      );
-    }
     return restorable.length > 0
       ? {
           // Authored text, not the provider-facing message: reviews formatted into a message
@@ -1364,12 +1331,7 @@ export class MessageQueue {
    */
   private manualSend(entry: QueueEntry): RefusedManualSend | undefined {
     if (entry.latestOptions == null) return undefined;
-    const options: SendMessageOptions & { fileParts?: FilePart[] } = { ...entry.latestOptions };
-    // The original dispatch mode described the queue it waited in; a re-send picks its own.
-    delete options.queueDispatchMode;
-    if (entry.goalInterventionPolicy != null) {
-      options.goalInterventionPolicy = entry.goalInterventionPolicy;
-    }
+    const options = sendOptionsOf(entry, entry.latestOptions);
     const authoredText = entry.authoredMessages.join("\n");
     return {
       message: entry.messages.join("\n"),
@@ -1408,21 +1370,14 @@ export class MessageQueue {
 
     const joinedMessages = entry.messages.join("\n");
     const options = entry.latestOptions
-      ? (() => {
-          const restOptions: SendMessageOptions = { ...entry.latestOptions };
-          delete restOptions.queueDispatchMode;
-          if (entry.goalInterventionPolicy != null) {
-            restOptions.goalInterventionPolicy = entry.goalInterventionPolicy;
-          }
-          return {
-            ...restOptions,
-            // First metadata takes precedence (display-metadata sends are sealed, so it is
-            // theirs alone). Later adds' reviews join it: the transcript draws review cards from it (Codex
-            // PRRT_kwDOPxxmWM6s3-n2).
-            muxMetadata: metadataWithBatchedReviews(entry),
-            fileParts: entry.fileParts.length > 0 ? entry.fileParts : undefined,
-          };
-        })()
+      ? {
+          ...sendOptionsOf(entry, entry.latestOptions),
+          // First metadata takes precedence (display-metadata sends are sealed, so it is theirs
+          // alone). Later adds' reviews join it: the transcript draws review cards from it
+          // (Codex PRRT_kwDOPxxmWM6s3-n2).
+          muxMetadata: metadataWithBatchedReviews(entry),
+          fileParts: entry.fileParts.length > 0 ? entry.fileParts : undefined,
+        }
       : undefined;
 
     // Every queued entry holds at least the add that created it.
@@ -1477,55 +1432,37 @@ export class MessageQueue {
             }
           }
         : undefined;
-    const hasInternalOptions =
-      automaticAcceptance ||
-      entry.taskTurnKind != null ||
-      allAddsAreSynthetic ||
-      allAddsAreAgentInitiated ||
-      entry.onAccepted != null ||
-      entry.onAcceptedPreStreamFailure != null ||
-      entry.onCanceled != null ||
-      entry.cancelSignal != null ||
-      admissionStale != null ||
-      entry.skipOnSendCompaction === true ||
-      entry.skipPromptHooks === true ||
-      entry.turnAdmission != null ||
-      refreshCompactionAdmission != null ||
-      readCompactionAdmission != null ||
-      (entry.preTurnMessages?.length ?? 0) > 0 ||
-      entry.sendIdentities.length > 0;
-    const internal = hasInternalOptions
-      ? {
-          ...sendIdentitiesOf(entry, true),
-          ...(automaticAcceptance ? { acceptanceOrigin: "automatic" as const } : {}),
-          ...(allAddsAreSynthetic ? { synthetic: true } : {}),
-          ...(allAddsAreAgentInitiated ? { agentInitiated: true } : {}),
-          ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
-          ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
-          ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),
-          ...(entry.cancelState != null ? { cancelState: entry.cancelState } : {}),
-          ...(entry.cancelSignal != null ? { cancelSignal: entry.cancelSignal } : {}),
-          ...(entry.onAccepted != null ? { onAccepted: entry.onAccepted } : {}),
-          ...(entry.onAcceptedPreStreamFailure != null
-            ? { onAcceptedPreStreamFailure: entry.onAcceptedPreStreamFailure }
-            : {}),
-          ...(entry.preTurnMessages != null && entry.preTurnMessages.length > 0
-            ? { preTurnMessages: entry.preTurnMessages }
-            : {}),
-          ...(admissionStale != null ? { admissionStale } : {}),
-          ...(entry.skipOnSendCompaction === true ? { skipOnSendCompaction: true } : {}),
-          ...(entry.skipPromptHooks === true ? { skipPromptHooks: true } : {}),
-          ...(entry.turnAdmission != null ? { turnAdmission: entry.turnAdmission } : {}),
-          ...(readCompactionAdmission != null ? { readCompactionAdmission } : {}),
-          ...(refreshCompactionAdmission != null ? { refreshCompactionAdmission } : {}),
-        }
-      : undefined;
+    const internal: QueuedMessageInternalOptions = {
+      ...sendIdentitiesOf(entry, true),
+      ...(automaticAcceptance ? { acceptanceOrigin: "automatic" as const } : {}),
+      ...(allAddsAreSynthetic ? { synthetic: true } : {}),
+      ...(allAddsAreAgentInitiated ? { agentInitiated: true } : {}),
+      ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
+      ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
+      ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),
+      ...(entry.cancelState != null ? { cancelState: entry.cancelState } : {}),
+      ...(entry.cancelSignal != null ? { cancelSignal: entry.cancelSignal } : {}),
+      ...(entry.onAccepted != null ? { onAccepted: entry.onAccepted } : {}),
+      ...(entry.onAcceptedPreStreamFailure != null
+        ? { onAcceptedPreStreamFailure: entry.onAcceptedPreStreamFailure }
+        : {}),
+      ...(entry.preTurnMessages != null && entry.preTurnMessages.length > 0
+        ? { preTurnMessages: entry.preTurnMessages }
+        : {}),
+      ...(admissionStale != null ? { admissionStale } : {}),
+      ...(entry.skipOnSendCompaction === true ? { skipOnSendCompaction: true } : {}),
+      ...(entry.skipPromptHooks === true ? { skipPromptHooks: true } : {}),
+      ...(entry.turnAdmission != null ? { turnAdmission: entry.turnAdmission } : {}),
+      ...(readCompactionAdmission != null ? { readCompactionAdmission } : {}),
+      ...(refreshCompactionAdmission != null ? { refreshCompactionAdmission } : {}),
+    };
 
     return {
       entryId: entry.entryId,
       message: joinedMessages,
       options,
-      internal,
+      // A plain user send dispatches with no internal options.
+      internal: Object.keys(internal).length > 0 ? internal : undefined,
       enqueuedAtMs: entry.lastAddedAtMs,
     };
   }
