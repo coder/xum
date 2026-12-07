@@ -750,9 +750,10 @@ describe("WorkflowRunStore", () => {
     const corrected = {
       source: "export default function workflow() { return { reportMarkdown: 'corrected' }; }\n",
       workflow: { ...definition, name: "corrected", description: "Corrected script" },
+      args: { topic: "as the corrected script reads it" },
     };
 
-    test("the lease owner replaces the source and descriptor and keeps the journal", async () => {
+    test("the lease owner replaces the source, descriptor and args and keeps the journal", async () => {
       using tmp = new DisposableTempDir("workflow-runs-replace-script");
       const store = await createStore(tmp.path);
       await store.appendStatus("wfr_123", "running", "2026-05-29T00:00:01.000Z");
@@ -774,7 +775,7 @@ describe("WorkflowRunStore", () => {
         source: corrected.source,
         workflow: { name: "corrected" },
         status: "failed",
-        args: before.args,
+        args: corrected.args,
       });
       expect(reread.sourceHash).not.toBe(before.sourceHash);
       expect(reread.events).toEqual(before.events);
@@ -789,6 +790,7 @@ describe("WorkflowRunStore", () => {
       const store = await createStore(tmp.path);
       await store.appendStatus("wfr_123", "running", "2026-05-29T00:00:01.000Z");
       await store.appendStatus("wfr_123", status, "2026-05-29T00:00:02.000Z");
+      const before = await store.getRun("wfr_123");
       await expect(store.acquireLease("wfr_123", "runner-a", 1000)).resolves.toBe(true);
 
       await expect(
@@ -798,6 +800,7 @@ describe("WorkflowRunStore", () => {
       expect(await store.getRun("wfr_123")).toMatchObject({
         source,
         workflow: { name: definition.name },
+        args: before.args,
       });
     });
   });

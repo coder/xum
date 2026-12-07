@@ -965,9 +965,14 @@ export class WorkflowService {
     if (script == null) {
       return undefined;
     }
-    parseDeclaredPhasesFromSource(continued.source);
-    normalizeWorkflowArgsForSource(continued.source, run.args);
-    return continued;
+    parseDeclaredPhasesFromSource(script.source);
+    // Stored with the script, as a new run stores them: the script then receives the values
+    // (its schema's defaults and coercions included) that this check accepted.
+    return {
+      workflow: continued.workflow,
+      source: script.source,
+      args: normalizeWorkflowArgsForSource(script.source, run.args).args,
+    };
   }
 
   /**

@@ -117,10 +117,11 @@ export interface WorkflowRunStoreOptions {
   locks?: SessionLocks;
 }
 
-/** The corrected script a resumed run continues from. */
+/** The corrected script a resumed run continues from, and the run's args as its schema reads them. */
 export interface WorkflowRunScriptReplacement {
   source: string;
   workflow: WorkflowScriptDescriptor;
+  args: unknown;
 }
 
 export interface CreateWorkflowRunInput {
@@ -707,6 +708,7 @@ export class WorkflowRunStore {
           workflow: script.workflow,
           source: script.source,
           sourceHash: hashSource(script.source),
+          args: script.args,
         });
         await this.writeRunFile(runId, replaced);
         return replaced;

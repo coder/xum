@@ -352,24 +352,53 @@ describe("WorkflowService: a failed run continues from a corrected script", () =
       );
     });
 
-    test("the script must accept the args the run was started with", async () => {
-      using tmp = new DisposableTempDir("workflow-corrected-script-args");
+    test.each([
+      [
+        "accept the args the run was started with",
+        'argsSchema: { type: "object", properties: { topic: { type: "string" } }, required: ["topic"] }',
+        "topic",
+      ],
+      ["declare valid phases", "phases: []", "meta.phases must declare at least one phase"],
+    ])("the script must %s", async (_rule, declaration, message) => {
+      using tmp = new DisposableTempDir("workflow-corrected-script-meta");
       const children = createChildren();
       const { runStore, service } = createService(tmp.path, children.adapter);
       await failOnScriptError(service, children);
-      const needsTopic = `export const meta = {
-  name: "Needs topic",
-  description: "Requires an arg the run never had",
-  argsSchema: { type: "object", properties: { topic: { type: "string" } }, required: ["topic"] }
-};
+      const declared = `export const meta = { name: "Declared", description: "Refused", ${declaration} };
 ${CORRECTED}`;
 
       await expectRefused(
         service,
         runStore,
-        { ...TARGET, script: createScript(needsTopic) },
-        "topic"
+        { ...TARGET, script: createScript(declared) },
+        message
       );
+    });
+
+    test("the script receives the run's args as its own schema normalises them", async () => {
+      using tmp = new DisposableTempDir("workflow-corrected-script-defaults");
+      const children = createChildren();
+      const { runStore, service } = createService(tmp.path, children.adapter);
+      await failOnScriptError(service, children);
+      const withDefault = `export const meta = {
+  name: "Topic default",
+  description: "Declares an arg the run never had, with a default",
+  argsSchema: { type: "object", properties: { topic: { type: "string", default: "nobody" } }, required: ["topic"] }
+};
+${CORRECTED.replace("({ agent, pipeline })", "({ agent, args, pipeline })").replace('"nobody"', "args.topic")}`;
+
+      const resumed = service.retryRunFromCheckpoint({
+        ...TARGET,
+        script: createScript(withDefault),
+      });
+      await children.until(() => children.waits.length === 3, resumed);
+      children.finish("task_find-b");
+
+      await expect(resumed).resolves.toMatchObject({
+        status: "completed",
+        result: CORRECTED_RESULT,
+      });
+      expect((await runStore.getRun(RUN_ID)).args).toEqual({ topic: "nobody" });
     });
   });
 });
