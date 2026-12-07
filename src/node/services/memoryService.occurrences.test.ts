@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 
-import { computeStrReplaceUpdate, findOccurrenceOffsets, lineNumbersOf } from "./memoryService";
+import { findOccurrenceOffsets } from "@/common/utils/occurrenceOffsets";
+
+import { computeStrReplaceUpdate, lineNumbersOf } from "./memoryService";
 
 // The two helpers that str_replace used before the linear matcher, copied as they were on main
 // (3cd7f5ce8). They are the oracle: slow on purpose, and plainly right.
@@ -29,30 +31,6 @@ function matchLines(content: string, needle: string): { count: number; lines: nu
   const offsets = findOccurrenceOffsets(content, needle);
   return { count: offsets.length, lines: lineNumbersOf(content, offsets) };
 }
-
-describe("findOccurrenceOffsets", () => {
-  it.each([
-    ["a single occurrence", "alpha beta gamma", "beta", [6]],
-    ["no occurrence", "alpha", "missing", []],
-    ["an occurrence that is the whole content", "abc", "abc", [0]],
-    ["a needle longer than the content", "abc", "abcd", []],
-    ["an empty content", "", "a", []],
-    ["occurrences that overlap by one unit", "aaaa", "aa", [0, 1, 2]],
-    ["a periodic needle that overlaps itself", "abababab", "abab", [0, 2, 4]],
-    ["a border shorter than the period", "aabaabaaab", "aabaaab", [3]],
-    ["a long run of one letter", "a".repeat(8), "a".repeat(5), [0, 1, 2, 3]],
-    ["a needle that holds a newline", "x\ny\nx\ny", "\ny", [1, 5]],
-    ["code units of a surrogate pair", "\u{1F642}\u{1F642}", "\uD83D", [0, 2]],
-  ])("finds %s", (_label, content, needle, expected) => {
-    expect(findOccurrenceOffsets(content, needle)).toEqual(expected);
-  });
-
-  // An empty needle would match at every offset, and the callers refuse it first.
-  it("refuses an empty needle", () => {
-    expect(() => findOccurrenceOffsets("abc", "")).toThrow("needle must not be empty");
-    expect(() => findOccurrenceOffsets("", "")).toThrow("needle must not be empty");
-  });
-});
 
 describe("lineNumbersOf", () => {
   it.each<[string, string, number[], number[]]>([
