@@ -1,6 +1,7 @@
 import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import { BASH_DEFAULT_TIMEOUT_SECS } from "../../src/common/constants/toolLimits";
 import { ToolRouter } from "../../src/node/acp/toolRouter";
+import { MAX_FILE_SIZE } from "../../src/node/services/tools/fileCommon";
 
 function createRouter(overrides?: {
   readTextFile?: (input: { sessionId: string; path: string }) => Promise<{ content: string }>;
@@ -356,6 +357,27 @@ describe("ACP ToolRouter", () => {
         content: "hello mux",
       },
     ]);
+  });
+
+  it("refuses file_edit_replace_string on editor text over the file size cap, writing nothing", async () => {
+    const replaceIn = async (content: string) => {
+      const { router, writeCalls } = createRouter({ readTextFile: async () => ({ content }) });
+      const result = await router.delegateToEditor("session-1", "file_edit_replace_string", {
+        path: "/repo/file.txt",
+        old_string: "x",
+        new_string: "y",
+      });
+      return { result, writes: writeCalls.length };
+    };
+
+    // The cap counts UTF-8 bytes, as the runtime's size check counts the file's.
+    expect(await replaceIn("x" + "\r".repeat(MAX_FILE_SIZE - 1))).toEqual({
+      result: { success: true, edits_applied: 1 },
+      writes: 1,
+    });
+    const over = await replaceIn("x" + "é".repeat(MAX_FILE_SIZE / 2));
+    expect(over.result).toMatchObject({ success: false });
+    expect(over.writes).toBe(0);
   });
 
   it("delegates file_edit_insert through editor fs read/write", async () => {
