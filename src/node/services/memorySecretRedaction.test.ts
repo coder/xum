@@ -1629,6 +1629,19 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(text)).toBe(expected);
     });
 
+    // And a header's value can take a key's name: it reads on past a quote that a value character
+    // follows (`"=`) and stops at the quote behind `password=`, which opens the key's value.
+    it.each([
+      ["a header in a quoted string", '"Cookie:="=password=" SEKRIT', '"Cookie:[redacted]'],
+      [
+        "a curl header argument",
+        'curl -H "Cookie: a"=token=" SEKRIT x',
+        'curl -H "Cookie: [redacted]',
+      ],
+    ])("redacts a key's value when %s takes its name", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+    });
+
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
     it.each([
       [

@@ -51,20 +51,29 @@ function followPositions(positions: number[], edits: Edit[]): number[] {
   return followed;
 }
 
-/** `text.replace(pattern, ...)` for a global pattern, and what each match became. */
-function replaceMatches(
+/**
+ * `text` with the marker over each span of `first` and `second` (each in order), and the edits that
+ * made it. Spans that overlap or touch take one marker.
+ */
+function writeMarkers(
   text: string,
-  pattern: RegExp,
-  replacer: (match: RegExpExecArray) => string
+  first: Edit[],
+  second: Edit[]
 ): { text: string; edits: Edit[] } {
-  const parts: string[] = [];
   const edits: Edit[] = [];
+  for (const span of [...first, ...second].sort((a, b) => a.at - b.at)) {
+    const last = edits.at(-1);
+    if (last !== undefined && span.at <= last.at + last.removed) {
+      last.removed = Math.max(last.removed, span.at + span.removed - last.at);
+    } else {
+      edits.push({ ...span });
+    }
+  }
+  const parts: string[] = [];
   let from = 0;
-  for (const match of text.matchAll(pattern)) {
-    const replacement = replacer(match);
-    parts.push(text.slice(from, match.index), replacement);
-    edits.push({ at: match.index, removed: match[0].length, added: replacement.length });
-    from = match.index + match[0].length;
+  for (const edit of edits) {
+    parts.push(text.slice(from, edit.at), REDACTED);
+    from = edit.at + edit.removed;
   }
   parts.push(text.slice(from));
   return { text: parts.join(""), edits };
@@ -256,6 +265,17 @@ const SECRET_KEY_VALUE_PATTERN = new RegExp(
     String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
+
+/** Where the marker goes over each key pair's value in `text`, in order; the key stays. */
+function keyValueEdits(text: string, onRemoved: (removed: string) => void): Edit[] {
+  const edits: Edit[] = [];
+  for (const match of text.matchAll(SECRET_KEY_VALUE_PATTERN)) {
+    const at = match.index + match[1].length;
+    onRemoved(match[0].slice(match[1].length));
+    edits.push({ at, removed: match[0].length - match[1].length, added: REDACTED.length });
+  }
+  return edits;
+}
 
 // Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme
 // right after the separator, without the rules above that leave a value out. Redaction does not
@@ -819,11 +839,8 @@ function advanceHint(text: string, at: number, state: HintState): number {
   return at + 1;
 }
 
-function redactCookieHeaders(
-  text: string,
-  onRemoved: (removed: string) => void,
-  onEdit?: (edit: Edit) => void
-): string {
+/** Where the marker goes over each cookie header's value in `text`, in order. */
+function cookieHeaderEdits(text: string, onRemoved: (removed: string) => void): Edit[] {
   const state: HintState = {
     frame: null,
     // mutation-equivalent: with no frame yet, markers count for nothing
@@ -832,8 +849,7 @@ function redactCookieHeaders(
     redactedEnd: -1,
     openQuotes: new Map(),
   };
-  const parts: string[] = [];
-  let copied = 0;
+  const edits: Edit[] = [];
   let at = 0;
   // mutation-equivalent: at the text's end no header matches and the step leaves the loop
   while (at < text.length) {
@@ -849,9 +865,7 @@ function redactCookieHeaders(
     while (end > value.start && BLANK.test(text.charAt(end - 1))) end--;
     const removed = text.slice(value.start, end);
     if (removed !== "" && removed !== REDACTED) {
-      parts.push(text.slice(copied, value.start), REDACTED);
-      onEdit?.({ at: value.start, removed: end - value.start, added: REDACTED.length });
-      copied = end;
+      edits.push({ at: value.start, removed: end - value.start, added: REDACTED.length });
       state.redactedEnd = end;
       onRemoved(removed);
     }
@@ -860,8 +874,7 @@ function redactCookieHeaders(
     // trimmed end and this one, which change no hint once it is cleared
     at = value.end;
   }
-  parts.push(text.slice(copied));
-  return parts.join("");
+  return edits;
 }
 
 /**
@@ -938,8 +951,8 @@ function runRedactionPasses(
       return `${kept}${REDACTED}`;
     }
   );
-  let { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
-  // On the text main's key pass read: after the standalone patterns, before the reader.
+  const { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
+  // On the text the key pass and the reader read, as main's key read read main's.
   if (readsMain) {
     for (const pattern of MAIN_READS) {
       for (const match of redacted.matchAll(pattern)) {
@@ -949,34 +962,18 @@ function runRedactionPasses(
       }
     }
   }
-  // Before the key pass, on what the passes above left: the reader finds a header by its name, and
-  // a key's value can take that name (`password="` over `curl -H "Cookie: ...` reads to the
-  // argument's quote and takes `Cookie:` glued behind it), which would leave the rest of the
-  // header's value readable. The reader only replaces spans of their output with the marker, so it
-  // never brings back a character they took out. It adds the rest of a value that the regex ended
-  // early (at a quote, a `]` or a marker inside it), and never redacts less.
-  const readerEdits: Edit[] = [];
-  redacted = redactCookieHeaders(
+  // The key pass and the reader both read what the passes above left, and the marker goes over
+  // every span that either takes. Run one on the other's output, the first would hide a name from
+  // the second: a key's value can take a header's name (`password="` over `curl -H "Cookie: ...`
+  // reads to the argument's quote and on through `Cookie:`), and a header's value can take a key's
+  // name (`"Cookie:="=password=" <value>` reads on to the quote behind `password=`). The reader
+  // adds the rest of a value that the regex ended early (at a quote, a `]` or a marker inside it).
+  const marked = writeMarkers(
     redacted,
-    (removed) => onRemoved(removed, "reader"),
-    artifacts.length === 0 ? undefined : (edit) => readerEdits.push(edit)
+    keyValueEdits(redacted, fromRegex),
+    cookieHeaderEdits(redacted, (removed) => onRemoved(removed, "reader"))
   );
-  artifacts = followPositions(artifacts, readerEdits);
-  const replaceKeyValue = (match: string, prefix: string): string => {
-    fromRegex(match.slice(prefix.length));
-    return `${prefix}${REDACTED}`;
-  };
-  if (artifacts.length === 0) {
-    redacted = redacted.replace(SECRET_KEY_VALUE_PATTERN, replaceKeyValue);
-  } else {
-    const keyValue = replaceMatches(redacted, SECRET_KEY_VALUE_PATTERN, (match) =>
-      replaceKeyValue(match[0], match[1])
-    );
-    redacted = keyValue.text;
-    // A key's prefix holds no marker, so the whole match counts as the span that was replaced.
-    artifacts = followPositions(artifacts, keyValue.edits);
-  }
-  return { text: redacted, artifacts };
+  return { text: marked.text, artifacts: followPositions(artifacts, marked.edits) };
 }
 
 /** Replaces common credential shapes with `[redacted]`. */
