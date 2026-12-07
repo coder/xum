@@ -43,7 +43,10 @@
  * included, to the host (decision by the oracle program lead under delegation from Thomas
  * Kosiewski, 2026-12-07). On SSH, an absolute path starts no remote command that resolves it
  * (Runtime.ts: "Adapters canonicalize tilde and relative paths"; the same decision, 2026-12-07).
- * Every runtime names the same file. A failed write leaves no folder of
+ * An aborted edit stops at once and changes nothing: on SSH and Docker, an insert or replace that the
+ * user's Stop aborts before it starts or while the host resolves its path fails saying so, changes
+ * no entry and does not wait for the resolve (ruling by the oracle program lead under delegation
+ * from Thomas Kosiewski, 2026-12-07). Every runtime names the same file. A failed write leaves no folder of
  * its own: a local write that failed on a name longer than the file system allows, or on a NUL in
  * the file's name, used to leave the missing folders it had created (decision by the oracle
  * program lead under delegation from Thomas Kosiewski, 2026-12-06).
@@ -381,9 +384,17 @@ const RUNTIMES = ["local", "ssh", "docker"] as const;
 type RuntimeKind = (typeof RUNTIMES)[number];
 type ToolName = "read" | "insert" | "replace";
 
+/**
+ * When an edit's call is aborted, as the user's Stop aborts it: before the call starts, or as soon
+ * as the call asks the host to resolve its path (SSH's login shell), while that resolve runs.
+ */
+type AbortPoint = "before" | "resolve";
+
 interface Op {
   tool: ToolName;
   request: RequestSpec;
+  /** Only the abort law's histories abort a call. */
+  abort?: AbortPoint;
 }
 
 interface PathHistory {
@@ -518,15 +529,96 @@ function startsLoginShell(command: string): boolean {
   return /(?:^|[\s;&|('"])bash\s+(?:-[a-zA-Z]*l[a-zA-Z]*|--login)\b/.test(command);
 }
 
-/** The remote host of SSH and Docker: a local bash. It counts each command it is asked to start. */
-function localShell(command: string, w: World): Promise<SpawnResult> {
-  commandsStarted.set(w.top, (commandsStarted.get(w.top) ?? 0) + 1);
-  if (startsLoginShell(command)) resolvesStarted.set(w.top, (resolvesStarted.get(w.top) ?? 0) + 1);
+/** How long the host holds a resolve back for an aborted call before it runs it anyway. */
+const RESOLVE_HOLD_MS = 2000;
+
+/**
+ * What the host sees of one aborted call: its abort, the resolves it holds back until the call
+ * returns (a slow host, as when the user stops a call during a slow SSH resolve), whether one ran
+ * before the call returned, and the other commands started once the abort fired.
+ */
+interface AbortWatch {
+  controller: AbortController;
+  held: (() => void)[];
+  ranEarly: boolean;
+  commandsAfterAbort: number;
+  exits: Promise<unknown>[];
+}
+const abortWatches = new Map<string, AbortWatch>();
+
+function spawnShell(command: string, w: World, watch?: AbortWatch): SpawnResult {
   const child = spawn("bash", ["-c", command], {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: w.home },
     stdio: ["pipe", "pipe", "pipe"],
   });
-  return Promise.resolve({ process: child });
+  watch?.exits.push(new Promise((settled) => child.once("close", settled)));
+  return { process: child };
+}
+
+/**
+ * The remote host of SSH and Docker: a local bash. It counts each command it is asked to start.
+ * During an aborted call, a resolve fires the abort (the "resolve" point) and waits until the call
+ * returns, or RESOLVE_HOLD_MS.
+ */
+function localShell(command: string, w: World): Promise<SpawnResult> {
+  commandsStarted.set(w.top, (commandsStarted.get(w.top) ?? 0) + 1);
+  const resolves = startsLoginShell(command);
+  if (resolves) resolvesStarted.set(w.top, (resolvesStarted.get(w.top) ?? 0) + 1);
+  const watch = abortWatches.get(w.top);
+  if (watch === undefined) return Promise.resolve(spawnShell(command, w));
+  if (!resolves) {
+    if (watch.controller.signal.aborted) watch.commandsAfterAbort += 1;
+    return Promise.resolve(spawnShell(command, w, watch));
+  }
+  watch.controller.abort();
+  return new Promise((resolve) => {
+    const run = () => {
+      clearTimeout(timer);
+      resolve(spawnShell(command, w, watch));
+    };
+    const timer = setTimeout(() => {
+      watch.held.splice(watch.held.indexOf(run), 1);
+      watch.ranEarly = true;
+      run();
+    }, RESOLVE_HOLD_MS);
+    watch.held.push(run);
+  });
+}
+
+/** Starts watching an aborted op: a "before" abort fires at once. */
+function watchAbort(w: World, point: AbortPoint): AbortWatch {
+  const watch: AbortWatch = {
+    controller: new AbortController(),
+    held: [],
+    ranEarly: false,
+    commandsAfterAbort: 0,
+    exits: [],
+  };
+  if (point === "before") watch.controller.abort();
+  abortWatches.set(w.top, watch);
+  return watch;
+}
+
+/** What an aborted op's record holds about its abort. */
+interface AbortRecord {
+  /** Whether the abort fired during the call. */
+  fired: boolean;
+  /** Whether a held resolve ran before the call returned: the call waited for it. */
+  waitedForResolve: boolean;
+  /** The commands, resolves aside, that started once the abort fired. */
+  commandsAfterAbort: number;
+}
+
+/** Ends the watch once the call returned: the held resolves run, and every command ends. */
+async function endWatch(w: World, watch: AbortWatch): Promise<AbortRecord> {
+  abortWatches.delete(w.top);
+  for (const run of watch.held.splice(0)) run();
+  await Promise.all(watch.exits);
+  return {
+    fired: watch.controller.signal.aborted,
+    waitedForResolve: watch.ranEarly,
+    commandsAfterAbort: watch.commandsAfterAbort,
+  };
 }
 
 /** An SSH transport whose host is this machine: no connection to wait for, none to lose. */
@@ -591,9 +683,13 @@ const CALL_OPTIONS: ToolExecutionOptions<unknown> = {
   context: undefined,
 };
 
-async function call(tool: Tool, input: Record<string, unknown>): Promise<unknown> {
+async function call(
+  tool: Tool,
+  input: Record<string, unknown>,
+  options: ToolExecutionOptions<unknown> = CALL_OPTIONS
+): Promise<unknown> {
   if (tool.execute === undefined) throw new Error("the tool has no execute");
-  return tool.execute(input, CALL_OPTIONS) as Promise<unknown>;
+  return tool.execute(input, options) as Promise<unknown>;
 }
 
 /**
@@ -602,11 +698,15 @@ async function call(tool: Tool, input: Record<string, unknown>): Promise<unknown
  * a file it may not have does just this, so an insert op still creates a missing file, as one
  * anchored insert did before. Its record holds both calls' changes and the last call's result.
  */
-async function callInsert(tool: Tool, input: Record<string, unknown>): Promise<unknown> {
-  const anchored = await call(tool, input);
+async function callInsert(
+  tool: Tool,
+  input: Record<string, unknown>,
+  options: ToolExecutionOptions<unknown> = CALL_OPTIONS
+): Promise<unknown> {
+  const anchored = await call(tool, input, options);
   if ((anchored as { success?: unknown }).success === true) return anchored;
   const { insert_after: _anchor, ...unanchored } = input;
-  return call(tool, unanchored);
+  return call(tool, unanchored, options);
 }
 
 /** What a tool result shows about paths. */
@@ -681,6 +781,8 @@ interface OpRecord {
   commands?: number;
   /** The remote commands the op started that resolve a path (the SSH resolve law only). */
   resolves?: number;
+  /** How an aborted op's abort went (the abort law only). */
+  aborted?: AbortRecord;
 }
 
 interface DriveOptions {
@@ -744,11 +846,17 @@ async function driveOne(
       insert: { path: request, content: `MARK${index}\n`, insert_after: "ANCHOR\n" },
       replace: { path: request, old_string: "ANCHOR", new_string: "REPLACED" },
     };
+    const watch = op.abort === undefined ? undefined : watchAbort(w, op.abort);
+    const callOptions =
+      watch === undefined
+        ? CALL_OPTIONS
+        : { ...CALL_OPTIONS, abortSignal: watch.controller.signal };
     const outcome = await attempt(() =>
       op.tool === "insert"
-        ? callInsert(tools.insert, input.insert)
-        : call(tools[op.tool], input[op.tool])
+        ? callInsert(tools.insert, input.insert, callOptions)
+        : call(tools[op.tool], input[op.tool], callOptions)
     );
+    const aborted = watch === undefined ? undefined : await endWatch(w, watch);
     const resolves = resolved() - resolvedBefore;
     const after = snapshot(w);
     const reported = "returned" in outcome ? outcome.returned.reported : null;
@@ -764,6 +872,7 @@ async function driveOne(
       fedBack,
       ...(options.countCommands === true && { commands }),
       ...(options.countResolves === true && { resolves }),
+      ...(aborted !== undefined && { aborted }),
     });
     before = after;
     startedBefore = started();
@@ -875,14 +984,20 @@ const runtimeArb: fc.Arbitrary<RuntimeKind> = fc.oneof(
 function historyArb(
   tools: readonly ToolName[],
   runtimes: fc.Arbitrary<RuntimeKind>,
-  { maxOps = 3, nul = someNul }: { maxOps?: number; nul?: fc.Arbitrary<boolean> } = {}
+  {
+    maxOps = 3,
+    nul = someNul,
+    abort,
+  }: { maxOps?: number; nul?: fc.Arbitrary<boolean>; abort?: fc.Arbitrary<AbortPoint> } = {}
 ): fc.Arbitrary<PathHistory> {
+  const tool = fc.constantFrom(...tools);
+  const request = requestArbWith(nul);
+  // Only the abort law asks for aborts, so every other law's ops keep their shape.
+  const opArb: fc.Arbitrary<Op> =
+    abort === undefined ? fc.record({ tool, request }) : fc.record({ tool, request, abort });
   return fc.record({
     runtime: runtimes,
-    ops: fc.array(fc.record({ tool: fc.constantFrom(...tools), request: requestArbWith(nul) }), {
-      minLength: 1,
-      maxLength: maxOps,
-    }),
+    ops: fc.array(opArb, { minLength: 1, maxLength: maxOps }),
   });
 }
 
@@ -899,7 +1014,15 @@ const req = (
   nul: false,
   ...more,
 });
-const op = (tool: ToolName, request: RequestSpec): Op => ({ tool, request });
+const op = (tool: ToolName, request: RequestSpec, abort?: AbortPoint): Op =>
+  abort === undefined ? { tool, request } : { tool, request, abort };
+
+/**
+ * Whether fileCommon hands the runtime a path that starts from the home: on SSH only a first name
+ * of `~` does (a backslash separates no names there), and every other request reaches the runtime
+ * as an absolute path, W's or the root's.
+ */
+const startsFromHome = (asked: string) => asked === "~" || asked.startsWith("~/");
 
 const STATES = {
   "a W-joined path whose rest starts with a slash": (s) => s.joinedRest?.startsWith("/") === true,
@@ -959,6 +1082,18 @@ const STATES = {
   "a write outside W": (s) => s.op.tool !== "read" && !s.naming.file.startsWith(`${s.w.ws}/`),
   "a read in the home folder": (s) =>
     s.op.tool === "read" && s.naming.file.startsWith(`${s.w.home}/`),
+  "an edit aborted before it starts": (s) => s.op.abort === "before",
+  "an edit aborted while its path resolves on SSH": (s) =>
+    s.op.abort === "resolve" &&
+    s.runtime === "ssh" &&
+    startsFromHome(s.asked) &&
+    !s.text.includes("\u0000"),
+  "an aborted edit of a ~ path on Docker": (s) =>
+    s.op.abort === "before" && s.runtime === "docker" && startsFromHome(s.asked),
+  "an aborted insert of a missing file": (s) =>
+    s.op.abort !== undefined &&
+    s.op.tool === "insert" &&
+    !plantedEntries(s.w).has(keyOf(s.naming.file, s.w) ?? ""),
 } satisfies Record<string, (s: OpSituation) => boolean>;
 type StateName = keyof typeof STATES;
 
@@ -2333,13 +2468,6 @@ const SSH_RESOLVE_STATES = [
   "a request that starts with ~\\",
 ] as const satisfies readonly StateName[];
 
-/**
- * Whether fileCommon hands the runtime a path that starts from the home: on SSH only a first name
- * of `~` does (a backslash separates no names there), and every other request reaches the runtime
- * as an absolute path, W's or the root's.
- */
-const startsFromHome = (asked: string) => asked === "~" || asked.startsWith("~/");
-
 /** An absolute read, a create and a replace through W/~/, on SSH. */
 const SSH_ABSOLUTE_OPS: PathHistory = {
   runtime: "ssh",
@@ -2552,6 +2680,206 @@ oracleProperty({
                   ...record,
                   outcome: {
                     returned: { ...record.outcome.returned, content: plantedContent("ws/x.txt") },
+                  },
+                },
+              }
+            : observation;
+        }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// An aborted edit stops at once and changes nothing.
+// ---------------------------------------------------------------------------------------------
+
+const ABORT_LAW = "an aborted edit stops at once and changes nothing";
+const ABORT_DECISION =
+  "Ruling by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07: a user reaches the abort arm of the path resolve with Stop during a slow SSH resolve";
+const ABORT_STATES = [
+  "an edit aborted before it starts",
+  "an edit aborted while its path resolves on SSH",
+  "an aborted edit of a ~ path on Docker",
+  "an aborted insert of a missing file",
+  "an SSH op",
+  "a Docker op",
+] as const satisfies readonly StateName[];
+
+/**
+ * Whether an op's abort fires during its call: an abort before the call always does, and one at
+ * the resolve does when the call asks the host to resolve its path, which on SSH a path that
+ * starts from the home does (Docker resolves in TypeScript).
+ */
+function abortFires(planned: Op, runtime: RuntimeKind, asked: string): boolean {
+  return (
+    planned.abort === "before" ||
+    (planned.abort === "resolve" && runtime === "ssh" && startsFromHome(asked))
+  );
+}
+
+/** One insert and one replace of a planted `~` file, and an insert of a missing one. */
+const abortedOps = (runtime: RuntimeKind, point: AbortPoint): PathHistory => ({
+  runtime,
+  ops: [
+    op("insert", req("~/", ["h.txt"]), point),
+    op("replace", req("~/", ["x.txt"]), point),
+    op("insert", req("~/", ["new.txt"]), point),
+  ],
+});
+
+oracleProperty({
+  id: "file-tool-path-abort",
+  owns: [
+    "src/node/runtime/RemoteRuntime.ts#RemoteRuntime.resolveFilePath",
+    "src/node/runtime/RemoteRuntime.ts#RemoteRuntime.resolveWithAbort",
+  ],
+  law: {
+    statement:
+      "For every file_edit_insert or file_edit_replace_string request on SSH or Docker whose call is aborted before it starts or while the host resolves its path, the call returns a failed result that says it was aborted, changes no entry, starts no command but resolves once the abort fired, and returns without waiting for a resolve to finish.",
+    authority: `${ABORT_DECISION}. RemoteRuntime.ts resolveWithAbort: a canceled file operation "must not wait out the resolver", it settles the caller "immediately and let[s] the orphaned resolver finish in the background"; RemoteRuntime.test.ts: "stat settles immediately when aborted instead of waiting out path resolution"; file_edit_operation.ts answers an aborted edit with "Failed to edit file: " and the abort's reason before it writes; RemoteRuntime.exec refuses an aborted signal ("Operation aborted before execution").`,
+    limits: `${LINUX_LIMITS} file_read takes no abort (file_read.ts: "abortSignal available but not used"), so no read is aborted. The local runtime is not judged: its file members ignore the signal (LocalBaseRuntime.ts writeFile and stat). Docker resolves in TypeScript, so its aborts fire before the call only. An abort after the path resolved is the edit's own (waitForFileEditOrAbort) and is not generated. The host holds a resolve back until the call returns, ${RESOLVE_HOLD_MS} ms at most; a resolve the host already started keeps running after the abort, by design.`,
+  },
+  histories: {
+    arbitrary: historyArb(["insert", "replace"], fc.constantFrom<RuntimeKind>("ssh", "docker"), {
+      nul: fc.constant(false),
+      abort: fc.constantFrom<AbortPoint>("before", "resolve"),
+    }),
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: ABORT_STATES,
+    constructed: [
+      {
+        name: "edits of ~ paths aborted while they resolve on SSH",
+        enters: [
+          "an edit aborted while its path resolves on SSH",
+          "an aborted insert of a missing file",
+          "an SSH op",
+        ],
+        build: () => abortedOps("ssh", "resolve"),
+      },
+      {
+        name: "edits aborted before they start on SSH",
+        enters: [
+          "an edit aborted before it starts",
+          "an aborted insert of a missing file",
+          "an SSH op",
+        ],
+        build: (): PathHistory => ({
+          runtime: "ssh",
+          ops: [
+            op("insert", req("~/", ["h.txt"]), "before"),
+            op("replace", req("W/", ["src", "main.ts"]), "before"),
+            op("insert", req("", ["new dir", "x.txt"]), "before"),
+          ],
+        }),
+      },
+      {
+        name: "edits of ~ paths aborted before they start on Docker",
+        enters: [
+          "an edit aborted before it starts",
+          "an aborted edit of a ~ path on Docker",
+          "an aborted insert of a missing file",
+          "a Docker op",
+        ],
+        build: () => abortedOps("docker", "before"),
+      },
+    ],
+  },
+  reached: reachedOf(onPlanRuntime, ABORT_STATES),
+  // The model: which ops' aborts fire. Every such op stops; an op whose abort never fires runs as
+  // any other and is another law's.
+  model: (plan) =>
+    expectations(plan, plan.runtime).map((owed, index) => ({
+      ...owed,
+      aborts: abortFires(plan.ops[index], plan.runtime, owed.text.trim()),
+    })),
+  driver: driveOn(onPlanRuntime),
+  check: (_plan, trace, expected) => {
+    for (const owed of expected) {
+      if (!owed.aborts) continue;
+      const result = returned(trace, owed.checkpoint, ABORT_LAW);
+      if ("verdict" in result) return result.verdict;
+      const { record, summary } = result;
+      const abort = record.aborted;
+      if (abort?.fired !== true) {
+        return violation(
+          owed.checkpoint,
+          `the abort of ${quote(owed.text)} never fired`,
+          ABORT_LAW
+        );
+      }
+      if (summary.success) {
+        return violation(owed.checkpoint, `the aborted ${quote(owed.text)} succeeded`, ABORT_LAW);
+      }
+      if (!/abort/i.test(summary.error ?? "")) {
+        return violation(
+          owed.checkpoint,
+          `the aborted ${quote(owed.text)} failed with ${quote(summary.error ?? "")}`,
+          ABORT_LAW
+        );
+      }
+      if (record.changes.length > 0) {
+        return violation(
+          owed.checkpoint,
+          `the aborted ${quote(owed.text)} changed ${record.changes[0].key}`,
+          ABORT_LAW
+        );
+      }
+      if (abort.commandsAfterAbort !== 0) {
+        return violation(
+          owed.checkpoint,
+          `the aborted ${quote(owed.text)} started commands after its abort`,
+          ABORT_LAW,
+          { actual: abort.commandsAfterAbort, expected: 0 }
+        );
+      }
+      if (abort.waitedForResolve) {
+        return violation(
+          owed.checkpoint,
+          `the aborted ${quote(owed.text)} waited for its path's resolve to finish`,
+          ABORT_LAW
+        );
+      }
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      // What RemoteRuntime.ts M188 (the resolve raced without the signal) does.
+      name: "the aborted insert of ~/h.txt on SSH waits for its resolve",
+      law: ABORT_LAW,
+      history: { constructed: "edits of ~ paths aborted while they resolve on SSH" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const record = observation.value as OpRecord;
+          return observation.checkpoint === "ssh 0" && record.aborted !== undefined
+            ? {
+                ...observation,
+                value: { ...record, aborted: { ...record.aborted, waitedForResolve: true } },
+              }
+            : observation;
+        }),
+    },
+    {
+      // What RemoteRuntime.ts M190 (an aborted race read as resolved) does.
+      name: "the aborted insert of ~/h.txt on Docker fails with a TypeError",
+      law: ABORT_LAW,
+      history: { constructed: "edits of ~ paths aborted before they start on Docker" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const record = observation.value as OpRecord;
+          return observation.checkpoint === "docker 0" && "returned" in record.outcome
+            ? {
+                ...observation,
+                value: {
+                  ...record,
+                  outcome: {
+                    returned: {
+                      ...record.outcome.returned,
+                      error:
+                        "Failed to insert content: Cannot read properties of undefined (reading 'startsWith')",
+                    },
                   },
                 },
               }
