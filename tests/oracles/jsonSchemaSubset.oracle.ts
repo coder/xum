@@ -81,6 +81,8 @@ const OPENAI_STRICT =
   'OpenAI structured outputs, "Supported schemas": "`additionalProperties: false` must always be set in objects", "All fields must be `required`", "Root objects must not be `anyOf` and must be an object", "Some type-specific keywords are not yet supported" (allOf, not, dependentRequired, dependentSchemas, if, then, else) and "Supported properties" (pattern, format, multipleOf, maximum, exclusiveMaximum, minimum, exclusiveMinimum, minItems, maxItems); function calling, Strict mode: "You can denote optional fields by adding `null` as a `type` option".';
 const DECISIONS =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06: the MCP path keeps the nine keywords OpenAI documents as supported; the gate reports a root anyOf/oneOf in workflow schemas and the sanitizer leaves alone a composition branch that declares no properties; an explicit null on an optional field is kept wherever the original schema accepts null; the gate admits draft-07 only and reports any other $schema and the 2019 keywords (dependentRequired, dependentSchemas, unevaluatedProperties, prefixItems), and minProperties/maxProperties are stripped from the workflow provider schema; the gate reports workflow schemas over 10 nesting levels, 5,000 properties or 1,000 enum values; $ref is rejected only in schema positions; the MCP sanitizer drops propertyNames.";
+const DECIDED_0712 =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
 const HOST_NULL =
   'workflowReportPayload.ts: "a `null` value for an optional non-nullable field means \\"the model omitted it\\""; mcpServerManager.ts sanitizeMCPToolArgs: "this null is our own artifact ... A null the schema does accept passes through" and "LLMs often fill optional parameters with \\"\\" instead of omitting them" (#2887).';
 const SANITIZER_DOCS =
@@ -754,10 +756,16 @@ function liftMcp(schema: Json, value: Json, root: boolean): Json {
     return isRecord(items) ? value.map((item) => liftMcp(items, item, false)) : value;
   }
   const properties = isRecord(schema.properties) ? schema.properties : root ? {} : undefined;
-  if (!isRecord(value) || properties === undefined) return value;
+  // An object-level oneOf is not lifted: OpenAI runs such a tool non-strict, and a null written
+  // for an omitted field would satisfy a branch's `required`.
+  if (!isRecord(value) || properties === undefined || schema.oneOf !== undefined) return value;
   const required = requiredNames(schema);
-  // mcpClient declares the server's root with additionalProperties: false when it sends none.
-  const strict = root && schema.additionalProperties === undefined;
+  // mcpClient declares the server's root with additionalProperties: false when it sends none,
+  // unless an allOf branch declares properties (false would forbid them).
+  const strict =
+    root &&
+    schema.additionalProperties === undefined &&
+    !(Array.isArray(schema.allOf) && schema.allOf.some(declares));
   const kept = Object.entries(value).flatMap(([name, inner]): [string, Json][] =>
     hasOwn(properties, name)
       ? [[name, liftMcp(properties[name], inner, false)]]
@@ -987,15 +995,35 @@ const isStrictObject = (schema: JsonObject): boolean =>
   isObjectType(schema.type) || isRecord(schema.properties);
 const sortedNames = (names: Iterable<Json>): string => canonical([...names].map(String).sort());
 
+/**
+ * The anyOf branches that declare no properties beside an object that does, and the property-less
+ * anyOf branches inside them: they constrain that object, so they stay as their author wrote them.
+ */
+function openBranches(provider: Json): Set<Json> {
+  const open = new Set<Json>();
+  const mark = (branches: Json | undefined): void => {
+    if (!Array.isArray(branches)) return;
+    for (const branch of branches)
+      if (isRecord(branch) && !isRecord(branch.properties)) {
+        open.add(branch);
+        mark(branch.anyOf);
+      }
+  };
+  for (const { schema } of positions(provider))
+    if (isRecord(schema) && isRecord(schema.properties)) mark(schema.anyOf);
+  return open;
+}
+
 /** The first way the provider schema breaks a strict rule, or undefined. */
 function strictShapeBreak(provider: Json, original: Json): string | undefined {
   if (!isRecord(provider) || provider.type !== "object") return "the root is not an object";
   if (provider.anyOf !== undefined) return "the root holds anyOf";
+  const open = openBranches(provider);
   for (const { schema, path } of positions(provider)) {
     if (!isRecord(schema)) continue;
     const keyword = STRICT_UNSUPPORTED.find((name) => schema[name] !== undefined);
     if (keyword !== undefined) return `${path} holds ${keyword}`;
-    if (!isStrictObject(schema)) continue;
+    if (!isStrictObject(schema) || open.has(schema)) continue;
     if (schema.additionalProperties !== false)
       return `${path} is an object without additionalProperties: false`;
     const names = Object.keys(isRecord(schema.properties) ? schema.properties : {});
@@ -1066,6 +1094,14 @@ function metaValid(schema: Json): boolean {
   }
 }
 
+/** Whether a node declares properties, itself or through allOf. */
+const declares = (node: Json): boolean =>
+  isRecord(node) &&
+  (isRecord(node.properties) || (Array.isArray(node.allOf) && node.allOf.some(declares)));
+/** Whether a composition branch declares properties, itself or in a nested anyOf/oneOf. */
+const branchDeclares = (branch: Json): boolean =>
+  declares(branch) || (isRecord(branch) && branchesOf(branch).some(branchDeclares));
+
 /** Why the gate must report a workflow output schema, or undefined when it must accept it. */
 function gateReport(schema: Json): string | undefined {
   if (!isRecord(schema)) return "not an object";
@@ -1086,6 +1122,8 @@ function gateReport(schema: Json): string | undefined {
       properties += Object.keys(node.properties).length;
     }
     if (Array.isArray(node.enum)) enumValues += node.enum.length;
+    if (declares(node) && branchesOf(node).some(branchDeclares))
+      return "a composition beside properties whose branch declares properties";
   }
   if (properties > MAX_PROPERTIES) return "over 5,000 properties";
   if (enumValues > MAX_ENUM_VALUES) return "over 1,000 enum values";
@@ -1639,7 +1677,7 @@ oracleProperty({
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
     limits:
-      "Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties (mcpClient.ts). No $ref or $defs on the MCP path.",
+      `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no allOf branch declares properties (mcpClient.ts declaredToolInputSchema). An object-level oneOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). No $ref or $defs on the MCP path.`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -1699,6 +1737,24 @@ const FAITHFUL_STATES = [
   "an optional prototype-named property",
 ];
 
+/** The schema as the host's Ajv reads it: a property named __proto__ is not declared. */
+function hostView(schema: Json): Json {
+  if (Array.isArray(schema)) return schema.map(hostView);
+  if (!isRecord(schema)) return schema;
+  return objectOf(
+    Object.entries(schema).map(([key, value]): [string, Json] => [
+      key,
+      key === "properties" && isRecord(value)
+        ? objectOf(
+            Object.entries(value)
+              .filter(([name]) => name !== "__proto__")
+              .map(([name, inner]) => [name, hostView(inner)])
+          )
+        : hostView(value),
+    ])
+  );
+}
+
 /** The first candidate whose host verdict, host value or received arguments break "faithful". */
 function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]): Verdict {
   for (const [index, candidate] of plan.candidates.entries()) {
@@ -1729,7 +1785,7 @@ function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]):
       continue;
     }
     const lowered = lowerWorkflow(plan.schema, candidate);
-    const owed = accepts(plan.schema, lowered);
+    const owed = accepts(hostView(plan.schema), lowered);
     if (record.workflow.accepted !== owed)
       return violation(
         "sent",
@@ -1783,7 +1839,7 @@ oracleProperty({
       'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
     limits:
-      "format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity; the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere.",
+      `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity; the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}).`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -1858,23 +1914,23 @@ oracleProperty({
  * property whose schema accepts null present as null (an explicit null and an omission look the
  * same in strict mode, and the null is kept wherever the original accepts it).
  */
-function roundTrip(schema: Json, value: Json): Json {
+function roundTrip(schema: Json, value: Json, nulls = true): Json {
   if (!isRecord(schema)) return value;
   const object = isRecord(value) ? workflowObject(schema) : undefined;
   if (object !== undefined && isRecord(value))
     return objectOf(
       Array.from(object.properties).flatMap(([name, propSchema]): [string, Json][] =>
         hasOwn(value, name)
-          ? [[name, roundTrip(propSchema, value[name])]]
-          : !object.required.has(name) && acceptsNull(propSchema)
+          ? [[name, roundTrip(propSchema, value[name], nulls)]]
+          : nulls && !object.required.has(name) && acceptsNull(propSchema)
             ? [[name, null]]
             : []
       )
     );
   if (Array.isArray(value) && schema.items !== undefined)
-    return mapItems(schema.items, value, roundTrip);
+    return mapItems(schema.items, value, (items, item) => roundTrip(items, item, nulls));
   const branch = branchesOf(schema).find((option) => accepts(option, value));
-  return branch === undefined ? value : roundTrip(branch, value);
+  return branch === undefined ? value : roundTrip(branch, value, nulls);
 }
 
 const workflowHistory: fc.Arbitrary<SchemaHistory> = fc.record({
@@ -1901,7 +1957,7 @@ oracleProperty({
       "For every workflow output schema S the gate accepts and every value v that S accepts, the host accepts lift(v) and returns v: undeclared keys dropped, every declared value kept, and an explicit null kept where S accepts it.",
     authority: `${HOST_NULL} agent_report.test.ts (strict-provider nulls for optional fields, nullable branch values kept). ${DECISIONS}`,
     limits:
-      "A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null.",
+      `A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null. A value that S accepts only because of undeclared keys (minProperties met by them) is outside the round trip (${DECIDED_0712}).`,
   },
   histories: {
     arbitrary: workflowHistory,
@@ -1915,11 +1971,17 @@ oracleProperty({
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
+  // A value that S accepts only because of keys a strict object does not declare is outside the
+  // round trip: the host rejects what remains once they are dropped.
   model: (plan) =>
-    plan.values.map((value, index) => [
-      canonical(roundTrip(plan.schema, value)),
-      canonical(lowerWorkflow(plan.schema, plan.lifted[index])),
-    ]),
+    plan.values.map((value, index) =>
+      accepts(hostView(plan.schema), roundTrip(plan.schema, value, false))
+        ? [
+            canonical(roundTrip(plan.schema, value)),
+            canonical(lowerWorkflow(plan.schema, plan.lifted[index])),
+          ]
+        : null
+    ),
   driver: async (plan, observe) => {
     const tool = await driveProvider(plan, observe);
     if (tool === undefined || !("host" in tool)) return;
@@ -1933,6 +1995,7 @@ oracleProperty({
     if ("skip" in provider) return pass;
     const sent = observed<HostRecord[]>(observations, "returned") ?? [];
     for (const [index, allowed] of owed.entries()) {
+      if (allowed === null) continue;
       const record = sent[index];
       const shown = canonical(plan.lifted[index]);
       if (record === undefined || !record.accepted)
@@ -2001,7 +2064,7 @@ oracleProperty({
       'For every workflow output schema S the gate accepts, every object in the provider schema P (type "object", a type list holding "object", or a properties map) has additionalProperties: false and requires exactly its property names; P holds no allOf, not, if, then, else, dependentRequired, dependentSchemas or oneOf; P\'s root is an object without anyOf; and every keyword on OpenAI\'s supported list that S puts on a property survives into P.',
     authority: `${OPENAI_STRICT} schemaSanitizer.ts sanitizeWorkflowAgentReportSchemaForOpenAI: "keeps supported constraints (pattern, numeric bounds, array bounds, enum, anyOf) but removes unsupported composition/annotation keys and makes object schemas strict". ${DECISIONS}`,
     limits:
-      "The workflow path only: the MCP path sends strict omitted and relies on OpenAI's own normalization. The size limits are the gate's (\"reported\").",
+      `The workflow path only: the MCP path sends strict omitted and relies on OpenAI's own normalization. The size limits are the gate's ("reported"). An anyOf branch that declares no properties, beside an object that does (and a property-less anyOf branch inside it), stays as its author wrote it, so OpenAI runs that tool non-strict (${DECIDED_0712}).`,
   },
   histories: {
     arbitrary: workflowHistory,
@@ -2088,6 +2151,9 @@ const GATE_FEATURES = [
   "1,001 enum values",
   "a root type list",
   "an untyped root",
+  "a branch declaring properties beside properties",
+  "a nested branch declaring properties beside properties",
+  "a property-less branch beside properties",
   "a JSON value",
 ] as const;
 type GateFeature = (typeof GATE_FEATURES)[number];
@@ -2204,6 +2270,24 @@ function gateSchemaOf(input: GateInput): Json {
     }
     case "a root type list":
       return { ...base, type: ["object", "null"] };
+    case "a branch declaring properties beside properties":
+      return withProperty("r", {
+        type: "object",
+        properties: { b: { type: "string" } },
+        anyOf: [{ type: "object", properties: { c: { type: "string" } } }],
+      });
+    case "a nested branch declaring properties beside properties":
+      return withProperty("r", {
+        type: "object",
+        allOf: [{ properties: { b: { type: "string" } } }],
+        oneOf: [{ anyOf: [{ properties: { c: { type: "string" } } }] }, { type: "object" }],
+      });
+    case "a property-less branch beside properties":
+      return withProperty("r", {
+        type: "object",
+        properties: { b: { type: "string" } },
+        anyOf: [{ type: "object" }, { required: ["b"] }],
+      });
     case "an untyped root":
       return objectOf(Object.entries(base).filter(([key]) => key !== "type"));
     case "a JSON value":
@@ -2232,6 +2316,7 @@ const GATE_STATES = [
   "$ref in data or a property name",
   "two schemas share an $id",
   "a size limit",
+  "a composition beside properties",
 ];
 function gateStates(plan: GateHistory): string[] {
   const states = new Set<string>();
@@ -2253,9 +2338,11 @@ function gateStates(plan: GateHistory): string[] {
     states.add("$ref in data or a property name");
   if (features.filter((feature) => feature === "a shared $id").length > 1)
     states.add("two schemas share an $id");
+  if (features.some((feature) => feature.endsWith("beside properties")))
+    states.add("a composition beside properties");
   if (
     features.some((feature) =>
-      /properties|enum values|nesting levels|subschemas deep/u.test(feature)
+      /^[\d,]+ (properties|enum values|nesting levels|subschemas deep)$/u.test(feature)
     )
   )
     states.add("a size limit");
@@ -2310,8 +2397,8 @@ oracleProperty({
   owns: ["src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema"],
   law: {
     statement:
-      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
-    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS}`,
+      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, an anyOf or oneOf beside properties whose branch declares properties (itself, through allOf or in a nested anyOf/oneOf) at any depth, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
+    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS} The composition beside properties: ${DECIDED_0712}.`,
     limits:
       "Nesting counts properties maps on a path, the root's own included. Enum values count every enum array in a schema position. $schema is read at the root only.",
   },
@@ -2370,6 +2457,16 @@ oracleProperty({
           value: (observation.value as GateCall[]).map(
             (): GateCall => ({ threw: "Error: no schema with key or ref" })
           ),
+        })),
+    },
+    {
+      name: "the gate accepts an anyOf branch that declares c beside properties { b }",
+      law: "reported",
+      history: { constructed: "the gate on a branch declaring properties beside properties" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: (observation.value as GateCall[]).map((): GateCall => ({ success: true })),
         })),
     },
     {
@@ -2494,7 +2591,7 @@ oracleProperty({
 // OpenAI SDK builds a request from every MCP provider schema.
 // ---------------------------------------------------------------------------------------------
 
-const SIZES = ["as drawn", "3,000 levels deep", "5,001 properties"] as const;
+const SIZES = ["as drawn", "2,000 levels deep", "5,001 properties"] as const;
 interface ThrowHistory {
   /** 0: an arbitrary JSON value as the schema, 1: a generated object schema. */
   kind: number;
@@ -2511,9 +2608,9 @@ interface ThrowPlan {
 }
 
 function sizedSchema(size: (typeof SIZES)[number], schema: Json): Json {
-  if (size === "3,000 levels deep") {
+  if (size === "2,000 levels deep") {
     let deep: JsonObject = { type: "object", properties: { leaf: { type: "string" } } };
-    for (let level = 1; level < 3000; level++)
+    for (let level = 1; level < 2000; level++)
       deep = { type: "object", properties: { next: deep } };
     return deep;
   }
@@ -2557,7 +2654,7 @@ oracleProperty({
     authority:
       'AGENTS.md: invalid persisted state is "never allowed to brick a workspace". The SDK rule is observed in installed code: node_modules/@ai-sdk/openai/dist/index.js normalizeOpenAIJsonSchema throws on a boolean or non-string propertyNames. ' +
       DECISIONS,
-    limits: "Cyclic and non-JSON values are outside the domain: schemas arrive as JSON.",
+    limits: `Cyclic and non-JSON values are outside the domain: schemas arrive as JSON. So is a schema deeper than this process's JSON.stringify can serialize (2,045 properties levels under Vitest): no request can carry it (${DECIDED_0712}).`,
   },
   histories: {
     arbitrary: throwHistory,

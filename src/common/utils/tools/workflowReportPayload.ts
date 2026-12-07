@@ -1,48 +1,8 @@
 import { validateJsonSchemaSubset } from "@/common/utils/jsonSchemaSubset";
+import { requiredPropertyNames, schemaAcceptsNull } from "@/common/utils/tools/schemaSanitizer";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
-}
-
-function getRequiredProperties(schema: Record<string, unknown>): Set<string> {
-  const required = new Set(
-    Array.isArray(schema.required)
-      ? schema.required.filter((key): key is string => typeof key === "string")
-      : []
-  );
-  if (Array.isArray(schema.allOf)) {
-    for (const subSchema of schema.allOf) {
-      if (!isRecord(subSchema)) {
-        continue;
-      }
-      for (const key of getRequiredProperties(subSchema)) {
-        required.add(key);
-      }
-    }
-  }
-  return required;
-}
-
-function schemaAllowsNull(schema: unknown): boolean {
-  if (!isRecord(schema)) {
-    return true;
-  }
-  if (schema.type === "null") {
-    return true;
-  }
-  if (Array.isArray(schema.type)) {
-    return schema.type.includes("null");
-  }
-  if (Array.isArray(schema.enum)) {
-    return schema.enum.includes(null);
-  }
-  for (const keyword of ["anyOf", "oneOf"] as const) {
-    const options = schema[keyword];
-    if (Array.isArray(options) && options.some((option) => schemaAllowsNull(option))) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function normalizeProperties(
@@ -52,13 +12,14 @@ function normalizeProperties(
 ): Record<string, unknown> {
   const normalized = { ...value };
   for (const [propertyName, propertySchema] of Object.entries(properties)) {
-    if (!(propertyName in normalized)) {
+    // Own keys only: `in` would find Object.prototype's `constructor` on an omitted field.
+    if (!Object.hasOwn(normalized, propertyName)) {
       continue;
     }
     if (
       normalized[propertyName] === null &&
       !required.has(propertyName) &&
-      !schemaAllowsNull(propertySchema)
+      !schemaAcceptsNull(propertySchema)
     ) {
       delete normalized[propertyName];
       continue;
@@ -71,10 +32,11 @@ function normalizeProperties(
   return normalized;
 }
 
+/** The value normalized by the first anyOf (then oneOf) branch that accepts it, if any. */
 function normalizeMatchingUnionBranch(
   schema: Record<string, unknown>,
-  value: Record<string, unknown>
-): Record<string, unknown> | null {
+  value: unknown
+): { value: unknown } | undefined {
   for (const keyword of ["anyOf", "oneOf"] as const) {
     const options = schema[keyword];
     if (!Array.isArray(options)) {
@@ -82,48 +44,32 @@ function normalizeMatchingUnionBranch(
     }
     for (const option of options) {
       const normalized = normalizeWorkflowAgentReportPayloadForHostSchema(option, value);
-      if (!isRecord(normalized)) {
-        continue;
-      }
       if (validateJsonSchemaSubset(option, normalized).success) {
-        return normalized;
+        return { value: normalized };
       }
     }
   }
-  return null;
+  return undefined;
 }
 
-/**
- * OpenAI strict tool schemas require every object property and represent originally-optional
- * properties as nullable. For host validation/persistence, a `null` value for an optional
- * non-nullable field means "the model omitted it", not an explicit workflow value.
- */
-export function normalizeWorkflowAgentReportPayloadForHostSchema(
-  schema: unknown,
-  value: unknown
-): unknown {
-  if (!isRecord(schema)) {
-    return value;
-  }
+function normalizeItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
   if (Array.isArray(value)) {
     const itemSchema = schema.items;
-    if (Array.isArray(itemSchema)) {
-      return value.map((item, index) =>
-        normalizeWorkflowAgentReportPayloadForHostSchema(itemSchema[index], item)
-      );
-    }
-    return value.map((item) => normalizeWorkflowAgentReportPayloadForHostSchema(itemSchema, item));
+    return value.map((item, index) =>
+      normalizeWorkflowAgentReportPayloadForHostSchema(
+        Array.isArray(itemSchema) ? itemSchema[index] : itemSchema,
+        item
+      )
+    );
   }
   if (!isRecord(value)) {
     return value;
   }
-
   let normalized: Record<string, unknown> = { ...value };
   const properties = isRecord(schema.properties) ? schema.properties : null;
   if (properties != null) {
-    normalized = normalizeProperties(normalized, properties, getRequiredProperties(schema));
+    normalized = normalizeProperties(normalized, properties, requiredPropertyNames(schema));
   }
-
   if (Array.isArray(schema.allOf)) {
     for (const subSchema of schema.allOf) {
       normalized = normalizeWorkflowAgentReportPayloadForHostSchema(
@@ -132,6 +78,24 @@ export function normalizeWorkflowAgentReportPayloadForHostSchema(
       ) as Record<string, unknown>;
     }
   }
+  return normalized;
+}
 
-  return normalizeMatchingUnionBranch(schema, normalized) ?? normalized;
+/**
+ * OpenAI strict tool schemas require every object property and represent originally-optional
+ * properties as nullable. For host validation/persistence, a `null` value for an optional
+ * non-nullable field means "the model omitted it", not an explicit workflow value. Where the
+ * field's schema accepts null, the null is a value and stays. A value inside anyOf/oneOf (an
+ * object, an array or a scalar) is normalized by the first branch that accepts the result.
+ */
+export function normalizeWorkflowAgentReportPayloadForHostSchema(
+  schema: unknown,
+  value: unknown
+): unknown {
+  if (!isRecord(schema)) {
+    return value;
+  }
+  const normalized = normalizeItemsAndProperties(schema, value);
+  const match = normalizeMatchingUnionBranch(schema, normalized);
+  return match === undefined ? normalized : match.value;
 }

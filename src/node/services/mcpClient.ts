@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai";
 import assert from "@/common/utils/assert";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   advertisedMCPSettingsToolNames,
   parseMCPSettingsCapability,
@@ -511,15 +512,27 @@ interface ListedCatalog {
  * data; the SDK types them as loose JSON values, so narrow to the AI SDK's JSONSchema7 shape.
  * Preserve a server-declared additionalProperties (map-style params like env vars or labels rely
  * on it); default to false only when absent, matching the previous @ai-sdk/mcp behavior for
- * strict providers. Provider-specific strictness stays in schemaSanitizer.
+ * strict providers. Provider-specific strictness stays in schemaSanitizer. No default when an
+ * allOf branch declares properties (zod's `.and()`): additionalProperties sees only the root's
+ * own properties, so false would forbid the keys the allOf requires and no call could pass.
  */
-export function declaredToolInputSchema(inputSchema: Record<string, unknown> | undefined): JSONSchema7 {
+export function declaredToolInputSchema(
+  inputSchema: Record<string, unknown> | undefined
+): JSONSchema7 {
   const schema = inputSchema ?? { type: "object" };
-  return {
-    ...schema,
-    properties: schema.properties ?? {},
-    additionalProperties: schema.additionalProperties ?? false,
-  } as JSONSchema7;
+  const allOfDeclaresProperties = (node: unknown): boolean =>
+    isPlainObject(node) &&
+    Array.isArray(node.allOf) &&
+    node.allOf.some(
+      (branch) =>
+        isPlainObject(branch) &&
+        (isPlainObject(branch.properties) || allOfDeclaresProperties(branch))
+    );
+  const declared: Record<string, unknown> = { ...schema, properties: schema.properties ?? {} };
+  if (schema.additionalProperties === undefined && !allOfDeclaresProperties(schema)) {
+    declared.additionalProperties = false;
+  }
+  return declared as JSONSchema7;
 }
 
 /**
