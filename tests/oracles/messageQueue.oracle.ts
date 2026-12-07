@@ -854,7 +854,9 @@ const MAX_OPS = 8;
 const MAX_REF = 7;
 /** The plain composer and backend kinds, drawn more often so batches form. */
 const isBlank = (kind: Kind): boolean => kind.name.startsWith("blank");
-const BATCHING_KINDS = KINDS.flatMap((kind, index) => (kind.turnBound || isBlank(kind) ? [] : [index]));
+const BATCHING_KINDS = KINDS.flatMap((kind, index) =>
+  kind.turnBound || isBlank(kind) ? [] : [index]
+);
 const addOp: fc.Arbitrary<AddOp> = fc.record({
   op: fc.constant("add" as const),
   kind: fc.oneof(
@@ -1050,7 +1052,7 @@ function refusal(groups: readonly Group[], send: Send): "empty" | "ids" | "key" 
 function correlationIdsOf(meta: Meta | undefined): string[] | undefined {
   if (meta?.type !== "workspace-turn-task") return undefined;
   const ids = CORRELATION_IDS.map((field) => meta[field]);
-  return ids.every((id) => typeof id === "string") ? (ids as string[]) : undefined;
+  return ids.every((id) => typeof id === "string") ? ids : undefined;
 }
 /** Workspace-turn metadata that names no full correlation (L11). */
 function isPartial(send: Send): boolean {
@@ -1534,7 +1536,7 @@ function predict(plan: Plan): Expected {
     }
   });
   const drain: Predicted[] = [];
-  while (groups.length > 0) drain.push(dispatch(drainCheckpoint(drain.length)) as Predicted);
+  while (groups.length > 0) drain.push(dispatch(drainCheckpoint(drain.length))!);
   return { steps, drain };
 }
 
@@ -1798,11 +1800,8 @@ const returnedAt = (observations: Observations, checkpoint: string): unknown =>
 function seenDispatches(plan: Plan, observations: Observations): Seen[] {
   const seen: Seen[] = [];
   const keep = (checkpoint: string) => {
-    const value = returnedAt(observations, checkpoint) as
-      | Omit<Seen, "checkpoint">
-      | undefined;
-    if (value !== undefined && value.dispatch.mode !== undefined)
-      seen.push({ checkpoint, ...value });
+    const value = returnedAt(observations, checkpoint) as Omit<Seen, "checkpoint"> | undefined;
+    if (value?.dispatch.mode !== undefined) seen.push({ checkpoint, ...value });
   };
   plan.steps.forEach((step, index) => {
     if (step.op === "dequeue") keep(stepCheckpoint(index, step));
@@ -1982,7 +1981,7 @@ function checkTranscript(plan: Plan, observations: Observations, expected: Expec
           const shown =
             observed.bubble?.hidden === false ? (observed.bubble.content ?? "") : undefined;
           for (const text of typed)
-            if (shown === undefined || !shown.includes(text))
+            if (!shown?.includes(text))
               yield violation(
                 observed.checkpoint,
                 `the transcript ${shown === undefined ? "hides the row" : `shows ${JSON.stringify(shown)}`}, not ${JSON.stringify(text)} that the user typed`,
@@ -2168,7 +2167,13 @@ function checkIdentity(plan: Plan, observations: Observations, expected: Expecte
         const read = returnedAt(observations, checkpoint);
         const holder = step.keyHolder;
         if (holder === undefined) {
-          yield differs(checkpoint, L10, read, undefined, "no entry holds the key, yet one is named");
+          yield differs(
+            checkpoint,
+            L10,
+            read,
+            undefined,
+            "no entry holds the key, yet one is named"
+          );
           continue;
         }
         const observed = holding(seen, holder);
@@ -2262,17 +2267,17 @@ function statesOf(expected: Expected): Set<string> {
       enter("a correlation with only its type tag", present.length === 0);
       for (const field of CORRELATION_IDS) {
         enter(`a correlation without ${field}`, present.length > 0 && !present.includes(field));
-        enter(`a correlation with a non-string ${field}`, present.includes(field) && typeof meta[field] !== "string");
+        enter(
+          `a correlation with a non-string ${field}`,
+          present.includes(field) && typeof meta[field] !== "string"
+        );
       }
     }
     // F7: a keyed send next to an unkeyed one of its author, later taken by prefix removal.
     const next = adds[at + 1];
     const besideUnkeyed =
       send.dedupeKey !== undefined &&
-      ((tail !== undefined &&
-        tail.author === authorOf(send) &&
-        !tail.sealed &&
-        tail.first.dedupeKey === undefined) ||
+      ((tail?.author === authorOf(send) && !tail.sealed && tail.first.dedupeKey === undefined) ||
         (next?.refused === undefined &&
           next?.tail?.first === send &&
           next.send.dedupeKey === undefined &&
@@ -2284,7 +2289,7 @@ function statesOf(expected: Expected): Set<string> {
           (removal) => removal.op === "remove prefix" && removal.removed.includes(send)
         )
     );
-    if (tail === undefined || tail.author !== authorOf(send)) continue;
+    if (tail?.author !== authorOf(send)) continue;
     const behind = tail.first;
     enter(
       "a user send behind a queued /compact",
@@ -3548,9 +3553,7 @@ oracleProperty({
       const meta = partialTurnMeta(slot);
       const enters = [
         ...PARTIAL_STATES.filter((state) =>
-          statesOf(predict(resolve({ ops: [addOf("a partial correlation", { slot })] }))).has(
-            state
-          )
+          statesOf(predict(resolve({ ops: [addOf("a partial correlation", { slot })] }))).has(state)
         ),
         "a partial correlation in a batch",
         ...(meta.taskHandleId === "h0"
@@ -3581,7 +3584,9 @@ oracleProperty({
     {
       name: "a partial correlation dispatches alone",
       law: L11,
-      history: { constructed: "a partial correlation (variant 1) between hidden sends, then remove turn" },
+      history: {
+        constructed: "a partial correlation (variant 1) between hidden sends, then remove turn",
+      },
       corrupt: (trace) =>
         corruptDispatch(trace, "step 4 dequeue", (dispatch) => ({
           ...dispatch,
@@ -3591,7 +3596,9 @@ oracleProperty({
     {
       name: "removeWorkspaceTurn takes the partial correlation",
       law: L11,
-      history: { constructed: "a partial correlation (variant 1) between hidden sends, then remove turn" },
+      history: {
+        constructed: "a partial correlation (variant 1) between hidden sends, then remove turn",
+      },
       corrupt: (trace) =>
         trace.map((observation) =>
           observation.checkpoint === "step 3 remove turn"

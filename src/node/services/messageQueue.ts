@@ -23,7 +23,7 @@ import type { SendIdentity } from "./sendIds";
  * of a non-object yields undefined (`?.` covers null and undefined), so no guard needs its own
  * shape check.
  */
-type MetadataFields = { readonly [field: string]: unknown } | null | undefined;
+type MetadataFields = Readonly<Record<string, unknown>> | null | undefined;
 const fieldsOf = (meta: unknown): MetadataFields => meta as MetadataFields;
 
 // Type guard for compaction request metadata (for display text)
