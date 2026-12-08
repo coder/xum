@@ -3606,12 +3606,14 @@ const referenceKinds = (plan: HostPlan): Set<number>[] =>
 const HOST_STATES = [
   "a value rejected with errors of several kinds",
   "a value rejected with an enum and a type error",
+  "a value rejected with errors of one kind only",
 ];
 function hostStates(plan: HostPlan): string[] {
   const states = new Set<string>();
   for (const kinds of referenceKinds(plan)) {
     if (kinds.size > 1) states.add("a value rejected with errors of several kinds");
     if (kinds.has(1) && kinds.has(2)) states.add("a value rejected with an enum and a type error");
+    if (kinds.size === 1) states.add("a value rejected with errors of one kind only");
   }
   return [...states];
 }
@@ -3626,7 +3628,7 @@ const EVERY_KIND_ROOT = object(
   ],
   { extra: EXTRAS.indexOf("false") }
 );
-const HOST_VALUES: readonly { name: string; values: Json[] }[] = [
+const HOST_VALUES: readonly { name: string; values: Json[]; enters?: string[] }[] = [
   {
     name: "a value that breaks every kind of rule",
     // The second value: Ajv finds the other kind (minLength on b) before the type error on c.
@@ -3644,10 +3646,25 @@ const HOST_VALUES: readonly { name: string; values: Json[] }[] = [
       { a: "a", c: "s", kind: { id: 9 }, x: 1 },
     ],
   },
+  {
+    // A rejection of one kind: its errors are the only ones that can name a path and a message.
+    name: "values that break one kind of rule each",
+    enters: ["a value rejected with errors of one kind only"],
+    values: [{ a: "z", c: "s" }, { a: "a", c: 5 }, { a: "a" }],
+  },
+  {
+    name: "values that break one other kind of rule each",
+    enters: ["a value rejected with errors of one kind only"],
+    values: [
+      { a: "a", b: "", c: "s" },
+      { a: "a", c: "s", x: 1 },
+      { a: 3, c: "s" },
+    ],
+  },
 ];
-const hostConstructed = HOST_VALUES.map(({ name, values }) => ({
+const hostConstructed = HOST_VALUES.map(({ name, values, enters }) => ({
   name,
-  enters: HOST_STATES,
+  enters: enters ?? HOST_STATES.slice(0, 2),
   build: (generated: HostHistory): HostHistory => ({
     root: EVERY_KIND_ROOT,
     seed: generated.seed,
