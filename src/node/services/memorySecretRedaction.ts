@@ -1002,78 +1002,41 @@ function readThroughKeys(
   }
 }
 
-const KEY_NAME = new RegExp(SECRET_NAME, "gi");
+const KEY_NAME = new RegExp(SECRET_NAME, "i");
 const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
 
-/** Where the last search for a key name started, and the first name it found (or the text's end). */
-interface NameSearch {
-  from: number;
-  found: number;
-}
-
 /**
- * The key values that the key pattern reads in `text` from `from` on, as the key pass would read
- * them in a text that starts there. A key's value that holds a header's name can take the names of
- * the keys inside the header's value: in `password='` over `curl -H "Cookie: a\"b'password="\nbar"
- * <value>"`, the first key's value runs to `b'` and takes `password=`, so the key pass reads no
- * key at the argument's close, and the header's value would stop there. A key that holds the name
- * is no key of the header's value (`password="Cookie: sid=<value>\nbar" and more` keeps ` and
- * more`).
- * The keys are read only as far as `keyAt` asks: a key whose name starts past a position starts
- * its value past it too. The search for a name goes on from where the last one found it (`names`,
- * shared by the headers of a text, which ask in order), so each character is searched once, and
- * each key is matched once, at its name.
+ * The key values that the key pattern reads in `text` from `from`, a header's value start, on, as
+ * the key pass would read them in a text that starts there. Elsewhere they are the key pass's own,
+ * but a key's value that holds the header's name can take the names of the keys inside the
+ * header's value: in `password='` over `curl -H "Cookie: a\"b'password="\nbar" <value>"`, the
+ * first key's value runs to `b'` and takes `password=`, so the key pass reads no key at the
+ * argument's close, and the header's value would stop there. The key that holds the name is no key
+ * of the header's value (`password="Cookie: sid=<value>\nbar" and more` keeps ` and more`).
+ * The keys are read only as far as `keyAt` asks: a key whose value starts at or before a position
+ * has its name before it, so the search for names reads only the text up to that position, and
+ * goes on from the last key's end. The header's value reads on past each position it asks for, so
+ * each character of the value is searched once, and each key is matched once, at its name.
  */
-function keysFrom(text: string, from: number, names: NameSearch): KeyAt {
-  const keys: Span[] = [];
+function keysFrom(text: string, from: number): KeyAt {
+  let last: Span | undefined;
   let pos = from;
   return (at) => {
-    while (pos <= at) {
-      const name = nextName(text, pos, names);
-      if (name > at) break;
-      KEY_VALUE_AT.lastIndex = name;
+    for (;;) {
+      const name = KEY_NAME.exec(text.slice(pos, at));
+      if (name === null) break;
+      KEY_VALUE_AT.lastIndex = pos + name.index;
       const match = KEY_VALUE_AT.exec(text);
       if (match === null) {
-        pos = name + 1;
+        pos += name.index + 1;
         continue;
       }
-      keys.push({ at: match.index + match[1].length, removed: match[0].length - match[1].length });
+      last = { at: match.index + match[1].length, removed: match[0].length - match[1].length };
       pos = match.index + match[0].length;
     }
-    return lastKeyAtOrBefore(keys, at);
+    // A key read before the last ends before the last one's name, so before `at`.
+    return last !== undefined && last.at <= at ? last : undefined;
   };
-}
-
-/** Where the first key name at or after `pos` starts, or the text's end (see `keysFrom`). */
-function nextName(text: string, pos: number, names: NameSearch): number {
-  if (pos < names.from || pos > names.found) {
-    KEY_NAME.lastIndex = pos;
-    names.from = pos;
-    names.found = KEY_NAME.exec(text)?.index ?? text.length;
-  }
-  return names.found;
-}
-
-/** The last of `keys` that starts at or before `at`: only the last one read can start past it. */
-function lastKeyAtOrBefore(keys: readonly Span[], at: number): Span | undefined {
-  const last = keys.at(-1);
-  return last !== undefined && last.at > at ? keys.at(-2) : last;
-}
-
-/**
- * The keys a header's value whose name starts at `name` reads through: the key pass's (`keyAt`),
- * or, when one of them holds the name, the keys read from the value's start (see `keysFrom`).
- */
-function keysForValue(
-  text: string,
-  keyAt: KeyAt,
-  name: number,
-  valueStart: number,
-  names: NameSearch
-): KeyAt {
-  const around = keyAt(name);
-  const inKey = around !== undefined && name < around.at + around.removed;
-  return inKey ? keysFrom(text, valueStart, names) : keyAt;
 }
 
 /** A cookie header the reader read: where its name starts, and the frame its value sits in. */
@@ -1087,10 +1050,9 @@ interface HeaderRead {
 }
 
 /**
- * Each cookie header in `text`, in order, and where the marker goes over its value. A value reads
- * on through the key pass's values in `text` (`keys`, see `readThroughKeys`), or through the keys
- * read from the value's start when one of them holds the header's name (see `keysFrom`); with none,
- * it is read as main's reader read it.
+ * Each cookie header in `text`, in order, and where the marker goes over its value. With
+ * `throughKeys`, a value reads on through the keys in it (see `readThroughKeys` and `keysFrom`);
+ * without, it is read as main's reader read it.
  *
  * A header name inside a value starts a value of its own. Read past, the name would hide that value
  * from the reader, and the marker over the value around it would hide the name from every other
@@ -1103,12 +1065,9 @@ interface HeaderRead {
  * inside the value or past it (finding where would cost a scan for each such name), and a list
  * behind a name inside a value, which ends with that line.
  */
-function readCookieHeaders(text: string, keys: readonly Span[] = []): HeaderRead[] {
+function readCookieHeaders(text: string, throughKeys = false): HeaderRead[] {
   const state = emptyHint();
   const reads: HeaderRead[] = [];
-  const starts = keys.map((key) => key.at);
-  const keyAt: KeyAt = (at) => keys[lastAtOrBefore(starts, at)];
-  const names: NameSearch = { from: 0, found: -1 };
   const take = (read: HeaderRead, start: number, valueEnd: number): void => {
     // Trailing blanks stay, so `Cookie: [redacted] ` reads back as the marker.
     const end = endBeforeBlanks(text, start, valueEnd);
@@ -1129,8 +1088,9 @@ function readCookieHeaders(text: string, keys: readonly Span[] = []): HeaderRead
       continue;
     }
     const value = readValue(text, header);
-    const keysOfValue = keysForValue(text, keyAt, at, value.start, names);
-    const end = readThroughKeys(text, keysOfValue, value, header.frame);
+    const end = throughKeys
+      ? readThroughKeys(text, keysFrom(text, value.start), value, header.frame)
+      : value.end;
     const read: HeaderRead = { at, frame: header.frame, edits: [], removed: [] };
     if (reach < end) {
       const inner = rawNameInside(text, header.valueStart, end);
@@ -1270,7 +1230,7 @@ function runRedactionPasses(
   // (see `readsBehindKeys`): in a JSON string, the value of `password=:'Cookie:\n<value>` stops at
   // the escaped line break in this text, and reads through it behind `password=[redacted]'`.
   const keyEdits = keyValueEdits(redacted, fromRegex);
-  const shared = readCookieHeaders(redacted, keyEdits);
+  const shared = readCookieHeaders(redacted, true);
   const reads = [...shared, ...readsBehindKeys(shared, writeMarkers(redacted, keyEdits, []))];
   for (const read of reads) for (const removed of read.removed) onRemoved(removed, "reader");
   const marked = writeMarkers(
