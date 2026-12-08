@@ -86,12 +86,12 @@ struct WorkspaceListTests {
     @Test func menuGroupsFollowTheWorkspaceKindAndSurface() {
         let plain = ws("w")
         #expect(WorkspaceAction.groups(plain, surface: .list, unread: true) == [
-            [.togglePinned], [.rename, .generateTitle], [.markRead, .copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureHeartbeat], [.markRead, .copyName], [.fork, .archive, .delete],
         ])
-        #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[2] == [.markUnread, .copyName])
+        #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[3] == [.markUnread, .copyName])
         // The open chat has no read state, but keeps the list's order.
         #expect(WorkspaceAction.groups(plain, surface: .chat) == [
-            [.togglePinned], [.rename, .generateTitle], [.copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureHeartbeat], [.copyName], [.fork, .archive, .delete],
         ])
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .chat).last == [.archive, .delete])
         // A sub-agent cannot be pinned: its menu starts at the title group.
