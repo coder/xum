@@ -272,8 +272,8 @@ struct TokenForm: View {
         guard !secret.isEmpty, !verifying else { return }
         // A whole link: its address must be one of this server's.
         if secret.contains("://"), let link = ServerAddressInput.parse(secret) {
-            let known = target.serverID.flatMap { model.servers.server($0)?.addresses.map(\.url) } ?? [target.url]
-            guard link.candidates.contains(where: known.contains), let t = link.token else {
+            let ours = target.serverID.flatMap(model.servers.server)?.owns(link) ?? link.candidates.contains(target.url)
+            guard ours, let t = link.token else {
                 otherServer = secret
                 return
             }

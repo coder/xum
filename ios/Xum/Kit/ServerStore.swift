@@ -111,6 +111,18 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
     func hash(into h: inout Hasher) { h.combine(id) }
 }
 
+extension ServerRecord {
+    /// Whether a pasted Xum link is for this server. In a Coder workspace `xum server` prints its
+    /// link with the workspace's own address (`http://localhost:4555/?token=...`), never the Coder
+    /// URL, so there a loopback link counts too.
+    func owns(_ link: ServerAddressInput) -> Bool {
+        let known = addresses.map(\.url)
+        return link.candidates.contains { url in
+            known.contains(url) || (coder != nil && url.scheme == "http" && ServerAddress.isProtected(url))
+        }
+    }
+}
+
 extension Array where Element == ServerRecord {
     /// The saved server an address (same scheme, host, port and path) or a Bonjour name belongs to.
     func match(url: URL, bonjourName: String? = nil) -> ServerRecord? {
@@ -249,11 +261,26 @@ final class ServerStore {
 
     /// Adds the Coder credential to a Coder server's requests; nil for any other server.
     func coderGate(for server: ServerRecord) -> CoderGate? {
-        guard let link = server.coder else { return nil }
+        server.coder.map(coderGate(for:))
+    }
+
+    func coderGate(for link: CoderLink) -> CoderGate {
         let accounts = coderAccounts
         return CoderGate(link: link, token: { await accounts.accessToken(for: link.deployment) },
                          refresh: { await accounts.renew(link.deployment, rejected: $0) })
     }
+
+    /// Whether a workspace app or port answers `/version` as a Xum server, for the Connect
+    /// with Coder picker. Only orders the list, so it gives up quickly.
+    func answersAsXum(_ link: CoderLink, timeout: TimeInterval = 3) async -> Bool {
+        if case .xum = await ServerProbe.version(at: link.appURL, timeout: timeout, transport: coderGate(for: link).wrap(coderTransport)) {
+            return true
+        }
+        return false
+    }
+
+    /// Requests that must see a redirect instead of following it (Coder deployment discovery).
+    var noRedirectTransport: HTTPTransport { coderTransport }
 
     /// What requests made for a server outside its APIClient (probes, sign-in checks) go over.
     func transport(for server: ServerRecord) -> HTTPTransport {
