@@ -2962,10 +2962,11 @@ function gateSchemaOf(input: GateInput): Json {
         ...withProperty("r", { $ref: "#/definitions/x" }),
         definitions: { x: { type: "string" } },
       };
+    // These two resolve too, so only the gate's own rule can report them.
     case "$ref under not":
-      return withProperty("r", { not: { $ref: "#" } });
+      return resolvable(withProperty("r", { not: REF }));
     case "$ref under dependencies":
-      return withProperty("r", { type: "object", dependencies: { a: { $ref: "#" }, b: ["a"] } });
+      return resolvable(withProperty("r", { type: "object", dependencies: { a: REF, b: ["a"] } }));
     case "$ref as a property name":
       return withProperty("$ref", { type: "string" });
     case "$ref in enum data":
