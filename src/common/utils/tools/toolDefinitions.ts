@@ -2490,7 +2490,6 @@ export const TOOL_DEFINITIONS = {
     description:
       `Run a bash script. Output over ${BASH_HARD_MAX_LINES} lines, ${BASH_MAX_LINE_BYTES} bytes per line, or ${BASH_MAX_TOTAL_BYTES} bytes total FAILS with no partial output, so filter it first (head, tail, grep). ` +
       `The result's note then names the limit and the file that holds the output: all of it, or, where reading stopped at a line over ${BASH_MAX_LINE_BYTES} bytes or past ${BASH_MAX_FILE_BYTES} bytes in all, the lines before that one. ` +
-      `In the background, each read returns at most ${BASH_MAX_TOTAL_BYTES} bytes, and its note says how to read the rest. ` +
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       (value, ctx) => {
