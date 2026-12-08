@@ -328,6 +328,7 @@ final class ChatStore {
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
         draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
+        draft.onSentAfterAll = { [weak self] sendId in self?.dropNotSent([sendId]) }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can

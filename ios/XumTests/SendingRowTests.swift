@@ -7,13 +7,14 @@ import Testing
 struct SendingRowTests {
     private struct Refused: Error {}
 
-    private func store(_ server: FakeServer, refuseBeginSend: @escaping () -> Bool = { false }) -> ChatStore {
+    private func store(_ server: FakeServer, ledger: GivenUpLedger = .memory(), refuseBeginSend: @escaping () -> Bool = { false }) -> ChatStore {
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
                           call: { p, b in
                               if p == "drafts/beginSend", refuseBeginSend() { throw Refused() }
                               return try await server.call(p, b)
                           })
         s.draft.retryDelay = { _ in .milliseconds(1) }
+        s.draft.givenUpLedger = ledger
         s.apply(["type": "caught-up"])
         return s
     }
@@ -216,8 +217,41 @@ struct SendingRowTests {
         #expect(s.notSent != nil)
         #expect(!s.isStreaming)
         #expect(s.draft.text == "hello")
-        #expect(s.draft.visibleAttachments.map(\.id) == [image.id])
+        #expect(s.draft.visibleAttachments.map(\.kind) == [image.kind])
         #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// The restored attachments are copies with their own ids: sending them again works while
+    /// the backend still holds the given-up send with the originals.
+    @Test func aGivenUpSendsAttachmentsCanBeSentAgain() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(s, "hello", attachments: [image]).value
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.notSent != nil)
+        try await send(s, s.draft.text, attachments: s.draft.visibleAttachments).value
+        let begun = server.bodies("drafts/beginSend").compactMap { $0["pendingSend"]?["attachmentIds"]?.array }
+        #expect(begun.count == 2)
+        #expect(Set(begun[0]).isDisjoint(with: begun[1]))
+        #expect(transcript(s).map(\.sending) == [true])
+        server.finishSend()
+    }
+
+    /// Sends given up together come back in the order they were sent, as refused ones do.
+    @Test func sendsGivenUpTogetherComeBackInTheirOrder() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "first").value
+        try await send(s, "second").value
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.draft.text == "first\n\nsecond")
     }
 
     /// A send whose row is in the chat landed: running out of lookups does not report it.
@@ -277,20 +311,74 @@ struct SendingRowTests {
         #expect(server.text == "hello")
     }
 
-    /// After a relaunch the draft loads a pending send whose text is already back in the
-    /// composer (an earlier store gave it up): the backend's refusal still shows it once.
+    /// The same for its attachments: once the backend returns the originals, the copies go.
+    @Test func aGivenUpSendTheServerReturnsLaterShowsItsAttachmentsOnce() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(s, "hello", attachments: [image]).value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        server.failures.removeValue(forKey: "drafts/resolveSends")
+        server.statuses[id] = "not-accepted"
+        s.draft.triggerResolution(afterStop: true)
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(s.draft.visibleAttachments.map(\.id) == [image.id])
+        #expect(server.attachments.compactMap { $0["id"]?.string } == [image.id])
+    }
+
+    /// After a relaunch (a new store) the draft loads a send an earlier store gave up, its text
+    /// already back in the composer: the backend's refusal still shows it once.
     @Test func aSendGivenUpBeforeARelaunchShowsItsTextOnceWhenRefused() async throws {
         let server = FakeServer()
-        server.text = "hello"
-        server.pendingSends = [["sendId": "s1", "receiverId": "r1", "text": "hello", "attachmentIds": [],
-                                "request": ["message": "hello", "options": [:]]]]
-        server.statuses["s1"] = "not-accepted"
-        let s = store(server)
+        let ledger = GivenUpLedger.memory()
+        let before = store(server, ledger: ledger)
+        try await send(before, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        before.draft.stop()
+        #expect(server.text == "hello")
+        server.failures.removeValue(forKey: "drafts/resolveSends")
+        server.statuses[id] = "not-accepted"
+        let s = store(server, ledger: ledger)
         await s.draft.load()
         try await runOutRetries()
         #expect(s.draft.text == "hello")
         try await Task.sleep(for: ComposerDraft.writeDelay * 2)
         #expect(server.text == "hello")
+    }
+
+    /// A send of attachments only, given up before a relaunch, is not sent again by the new
+    /// store when the backend's answer is unknown: nothing in the text marks it.
+    @Test func anAttachmentOnlySendGivenUpBeforeARelaunchIsNotSentAgain() async throws {
+        let server = FakeServer()
+        let ledger = GivenUpLedger.memory()
+        let before = store(server, ledger: ledger)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(before, "", attachments: [image]).value
+        let id = try sendId(server)
+        server.receiverId = "r2"
+        server.statuses[id] = "unknown"
+        server.failures["drafts/setSendReceiver"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(before.notSent != nil)
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        before.draft.stop()
+        server.failures.removeValue(forKey: "drafts/setSendReceiver")
+        let s = store(server, ledger: ledger)
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+        #expect(s.draft.visibleAttachments.map(\.kind) == [image.kind])
+        server.finishSend()
     }
 
     /// The backend answers at last that it took a given-up send: the copy in the composer goes.
@@ -308,6 +396,7 @@ struct SendingRowTests {
         s.draft.triggerResolution(afterStop: true)
         try await runOutRetries()
         #expect(s.draft.text.isEmpty)
+        #expect(s.notSent == nil)
     }
 
     /// A given-up send whose row arrives after all landed: its copy leaves the composer and the

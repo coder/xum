@@ -44,6 +44,11 @@ final class FakeServer {
             let known: [JSONValue] = asked.compactMap { id in statuses[id].map { ["sendId": .string(id), "status": .string($0)] } }
             return ["success": true, "data": ["receiverId": .string(receiverId), "statuses": .array(known)]]
         case "drafts/beginSend":
+            // draftService.beginSend: an attachment a pending send retains cannot go with another.
+            let retained = Set(pendingSends.flatMap { ($0["attachmentIds"]?.array ?? []).compactMap(\.string) })
+            if (body?["pendingSend"]?["attachmentIds"]?.array ?? []).contains(where: { retained.contains($0.string ?? "") }) {
+                throw APIError.transport("A pending send already holds one of these attachments")
+            }
             if let p = body?["pendingSend"] { pendingSends.append(p) }
             let have = Set(attachments.compactMap { $0["id"]?.string })
             attachments += (body?["attachments"]?.array ?? []).filter { !have.contains($0["id"]?.string ?? "") }
