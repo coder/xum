@@ -69,32 +69,41 @@ interface UnsafeCounts {
 
 /** One pass over UTF-16 units; it builds nothing, so a binary-like string costs only the count. */
 function countUnsafe(text: string): UnsafeCounts {
-  let pairs = 0;
-  let nul = 0;
-  let control = 0;
-  let replacement = 0;
-  let lone = 0;
+  const counts: UnsafeCounts = { length: text.length, nul: 0, control: 0, replacement: 0, lone: 0 };
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index);
     // Printable ASCII first: almost every unit of a tool output.
     if (code >= 0x20 && code < 0x7f) continue;
     if (isControl(code)) {
-      control += 1;
-      if (code === 0) nul += 1;
+      counts.control += 1;
+      if (code === 0) counts.nul += 1;
     } else if (code === 0xfffd) {
-      replacement += 1;
-    } else if (code >= 0xd800 && code <= 0xdfff) {
-      const next = text.charCodeAt(index + 1);
-      if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-        pairs += 1;
-        index += 1;
-      } else {
-        replacement += 1;
-        lone += 1;
-      }
+      counts.replacement += 1;
+    } else if (isSurrogate(code)) {
+      index += countSurrogate(text, index, counts);
     }
   }
-  return { length: text.length - pairs, nul, control, replacement, lone };
+  return counts;
+}
+
+function isSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdfff;
+}
+
+/**
+ * Counts the surrogate at `index`. A high one with its low half is one code point, so it returns
+ * 1 and the caller skips the low half; a lone one is a replacement, and it returns 0.
+ */
+function countSurrogate(text: string, index: number, counts: UnsafeCounts): number {
+  const code = text.charCodeAt(index);
+  const next = text.charCodeAt(index + 1);
+  if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    counts.length -= 1;
+    return 1;
+  }
+  counts.replacement += 1;
+  counts.lone += 1;
+  return 0;
 }
 
 // The units the readable text rewrites: controls (NUL, C0 other than tab, LF and CR, DEL, C1) and
@@ -189,16 +198,23 @@ function take(frame: Frame, child: unknown, value: unknown): void {
   frame.next += 1;
 }
 
+/** A record's keys sanitized; undefined while none changes, so a clean record copies none. */
+function sanitizeKeys(keys: string[]): string[] | undefined {
+  let sanitizedKeys: string[] | undefined;
+  for (let index = 0; index < keys.length; index += 1) {
+    const sanitized = sanitizeString(keys[index]);
+    if (sanitizedKeys === undefined && sanitized !== keys[index]) {
+      sanitizedKeys = keys.slice(0, index);
+    }
+    sanitizedKeys?.push(sanitized);
+  }
+  return sanitizedKeys;
+}
+
 function closeFrame(frame: Frame): unknown {
   const { keys, values } = frame;
   if (keys === undefined) return values ?? frame.container;
-  let sanitizedKeys: string[] | undefined;
-  for (let index = 0; index < keys.length; index += 1) {
-    const key = keys[index];
-    const sanitized = sanitizeString(key);
-    if (sanitizedKeys === undefined && sanitized !== key) sanitizedKeys = keys.slice(0, index);
-    sanitizedKeys?.push(sanitized);
-  }
+  const sanitizedKeys = sanitizeKeys(keys);
   if (values === undefined && sanitizedKeys === undefined) return frame.container;
   const outputKeys = sanitizedKeys ?? keys;
   // fromEntries defines own properties, so a `__proto__` key stays a key; two keys that sanitize
@@ -236,22 +252,19 @@ export function sanitizeUnknownForProviderOutput(value: unknown): unknown {
     if (frame.next === frame.size) {
       stack.pop();
       const output = closeFrame(frame);
-      if (output !== frame.container) outputs.set(frame.container, output);
+      outputs.set(frame.container, output);
       if (stack.length === 0) return output;
       take(stack[stack.length - 1], frame.container, output);
       continue;
     }
     const child = childAt(frame, frame.next);
-    if (typeof child === "string") {
-      take(frame, child, sanitizeString(child));
-    } else if (isContainer(child)) {
+    if (isContainer(child)) {
       // A container met again maps to its output; none maps to undefined.
       const output = outputs.get(child);
       if (output === undefined) stack.push(openFrame(child, outputs));
       else take(frame, child, output);
     } else {
-      frame.next += 1;
-      if (frame.values !== undefined) frame.values.push(child);
+      take(frame, child, typeof child === "string" ? sanitizeString(child) : child);
     }
   }
 }
