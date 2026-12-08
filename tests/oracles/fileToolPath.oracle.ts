@@ -67,9 +67,10 @@
  * Limits: Linux file systems only (case-sensitive, no Unicode normalization). Windows is not
  * generated, so its separator and %USERPROFILE% arms go unjudged, and Git Bash `/c/...` paths are a
  * follow-up. Devcontainer is not generated; its `~` is the container user's home, which
- * DevcontainerRuntime.test.ts checks. HOME is always set. Links are folder links before the last
- * name, never dangling or looping. Writes run one at a time: a folder a concurrent writer created
- * is not generated. File modes and the atomic write's temp siblings belong to other oracles.
+ * DevcontainerRuntime.test.ts checks. HOME is always set; a world without a home is not generated.
+ * Links are folder links before the last name, never dangling or looping. Writes run one at a
+ * time: a folder a concurrent writer created is not generated. File modes and the atomic write's
+ * temp siblings belong to other oracles.
  * The `~` arms of expandTildeForSSH serve SSH workspace management (projectDir, deletedPath,
  * baseRepoPath, transport workspacePath), are not reached by file tools, and are unowned here;
  * follow-up: an SSH workspace-path oracle. The oracle owns quoteForSSH, the arm file tools reach.
@@ -1178,7 +1179,7 @@ const TOOL_AUTHORITY =
   'toolDefinitions.ts: file_edit_* take "File path (absolute or workspace-relative)" and file_read "File path (absolute or relative)"; fileCommon.ts resolvePathWithinCwd: "bash reaches the same files, so file tools resolve the exact path asked for".';
 const NAMING_AUTHORITY = `${DECISION}: PR1 A (the redundant-prefix correction never changes which file opens: the path resolves as POSIX names it, and the token-saving hint is built from that result), PR4 B (blanks at either end of a request are dropped, and the warning says so), PR5 A (\`..\` after a folder link is text on every runtime), PR6 A (a backslash after \`~/\` is a separator only in the documented \`~\\.xum\` form) and F11 (\`~//.xum\` is the Xum home too). legacyMux.ts getLocalProductHomeTildeSuffix: \`~/.xum\`, \`~/.mux\` and \`~/.cmux\` name the local Xum home.`;
 const LINUX_LIMITS =
-  "Linux file systems only (case-sensitive, no Unicode normalization); devcontainer and Windows are not generated (devcontainer's `~` is the container user's home: decision PR2 A, checked by DevcontainerRuntime.test.ts). Folder links only: a link at the last name, and a dangling or looping link, are not generated. No name holds a `'` (the warning quotes spellings in single quotes) or a line break. At most two extra names and one `..` above R.";
+  "Linux file systems only (case-sensitive, no Unicode normalization); devcontainer and Windows are not generated (devcontainer's `~` is the container user's home: decision PR2 A, checked by DevcontainerRuntime.test.ts). HOME is always set; a world without a home is not generated. Folder links only: a link at the last name, and a dangling or looping link, are not generated. No name holds a `'` (the warning quotes spellings in single quotes) or a line break. At most two extra names and one `..` above R.";
 
 /** The model's view of each op on one runtime. */
 interface OpExpectation {
