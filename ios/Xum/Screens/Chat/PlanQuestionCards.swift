@@ -298,11 +298,21 @@ struct QuestionCard: View {
     }
 
     /// The card is at most 55% of the window (docs/04 §2); what does not fit scrolls.
-    private var scrollHeight: CGFloat {
-        guard windowHeight > 0 else { return bodyHeight }
+    private var scrollHeight: CGFloat { min(bodyHeight, scrollLimit ?? bodyHeight) }
+
+    private var scrollLimit: CGFloat? {
+        guard !panel, windowHeight > 0 else { return nil }
         var limit = max(120, windowHeight * Self.maxWindowFraction - chromeHeight - 26)
         if let maxHeight { limit = min(limit, max(60, maxHeight - chromeHeight - 26)) }
-        return min(bodyHeight, limit)
+        return limit
+    }
+
+    /// The typed answer grows up to five lines, fewer where the keyboard leaves the card less
+    /// room, so the whole field stays in view and scrolls its own text past that.
+    private var ownAnswerMaxLines: Int {
+        guard let scrollLimit else { return Self.ownAnswerMaxLines }
+        let fits = Int((scrollLimit - Self.ownAnswerPadding * 2) / ownAnswerLineHeight)
+        return min(Self.ownAnswerMaxLines, max(1, fits))
     }
 
     private struct QuestionChrome: ViewModifier {
@@ -347,7 +357,7 @@ struct QuestionCard: View {
                 .padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             ForEach(q.options.indices, id: \.self) { i in optionRow(i) }
-            otherRow
+            ownAnswerField
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -366,32 +376,25 @@ struct QuestionCard: View {
         .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
     }
 
-    private var otherRow: some View {
-        let selected = form.otherChosen(index)
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                form.toggleOther(index, multi: q.multiSelect)
-                otherFocused = form.otherChosen(index)
-            } label: {
-                QuestionOptionLabel(title: "Other", detail: "Type your own answer", recommended: false, selected: selected, multiSelect: q.multiSelect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
-            if selected {
-                TextField("Your answer", text: Binding(get: { form.otherText[index] ?? "" }, set: { form.setOther(index, $0) }), axis: .vertical)
-                    .textStyle(.callout, size: 15)
-                    .lineLimit(1...4)
-                    .focused($otherFocused)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                    .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(XumColor.borderControl))
-                    .id(Self.otherFieldID)
-            }
-        }
+    /// The own answer is typed straight into the card, below the options, with no row to pick first.
+    private var ownAnswerField: some View {
+        TextField("Type your own answer", text: Binding(get: { form.otherText[index] ?? "" },
+                                                        set: { form.setOther(index, $0, multi: q.multiSelect) }), axis: .vertical)
+            .textStyle(.callout, size: 15)
+            .lineLimit(1...ownAnswerMaxLines)
+            .focused($otherFocused)
+            .padding(.horizontal, 14)
+            .padding(.vertical, Self.ownAnswerPadding)
+            .frame(minHeight: 52)
+            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(XumColor.borderControl))
+            .id(Self.otherFieldID)
     }
+
+    private static let ownAnswerMaxLines = 5
+    private static let ownAnswerPadding: CGFloat = 10
+    /// The callout style's line height at the field's 15 pt.
+    @ScaledMetric(relativeTo: .subheadline) private var ownAnswerLineHeight: CGFloat = 21
 
     private var buttons: some View {
         HStack(spacing: 8) {
@@ -463,16 +466,14 @@ struct QuestionOptionLabel: View {
 struct QuestionForm: Equatable {
     var index = 0
     var chosen: [Int: Set<Int>] = [:]
-    var other: Set<Int> = []
     var otherText: [Int: String] = [:]
     var skipped: Set<Int> = []
 
     func isChosen(_ q: Int, _ option: Int) -> Bool { chosen[q]?.contains(option) == true }
-    func otherChosen(_ q: Int) -> Bool { other.contains(q) }
 
     private func typed(_ q: Int) -> String { (otherText[q] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    func hasAnswer(_ q: Int) -> Bool { !(chosen[q] ?? []).isEmpty || (other.contains(q) && !typed(q).isEmpty) }
+    func hasAnswer(_ q: Int) -> Bool { !(chosen[q] ?? []).isEmpty || !typed(q).isEmpty }
     func canAdvance(_ q: Int) -> Bool { hasAnswer(q) || skipped.contains(q) }
 
     mutating func toggle(_ q: Int, option: Int, multi: Bool) {
@@ -483,28 +484,21 @@ struct QuestionForm: Equatable {
             chosen[q] = set
         } else {
             chosen[q] = [option]
-            other.remove(q)
+            otherText[q] = nil
         }
     }
 
-    mutating func toggleOther(_ q: Int, multi: Bool) {
-        skipped.remove(q)
-        if other.contains(q) {
-            other.remove(q)
-        } else {
-            other.insert(q)
-            if !multi { chosen[q] = [] }
-        }
-    }
-
-    mutating func setOther(_ q: Int, _ text: String) {
+    /// In a single-select question the typed answer replaces the picked option, as on the web.
+    mutating func setOther(_ q: Int, _ text: String, multi: Bool) {
         otherText[q] = text
-        if !text.isEmpty { skipped.remove(q) }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        skipped.remove(q)
+        if !multi { chosen[q] = [] }
     }
 
     mutating func skip(_ q: Int) {
         chosen[q] = []
-        other.remove(q)
+        otherText[q] = nil
         skipped.insert(q)
     }
 
@@ -514,7 +508,7 @@ struct QuestionForm: Equatable {
         var out = QuestionAnswers()
         for (i, q) in questions.enumerated() {
             let picked = (chosen[i] ?? []).sorted().filter(q.options.indices.contains)
-            let typedText = other.contains(i) ? typed(i) : ""
+            let typedText = typed(i)
             var parts = picked.map { q.options[$0].label }
             if !typedText.isEmpty { parts.append(typedText) }
             out.answers[q.question] = parts.joined(separator: ", ")
