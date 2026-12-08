@@ -48,6 +48,10 @@ const CLEAN_32KB = cleanLog(32 * KB);
 const CLEAN_5MB = cleanLog(5 * MB);
 const BINARY_LIKE_5MB = binaryLike(5 * MB);
 const COLORED_DIFF_1MB = coloredDiff(MB);
+// One NUL in a clean log: the text stays readable, with the NUL escaped in place.
+const ONE_NUL_5MB = `${cleanLog(5 * MB - 1)}\u0000`;
+// Every unit a control: a marker whose count and preview find something at every unit.
+const ALL_CONTROLS_2MB = "\u0001".repeat(2 * MB);
 // One in-turn step over 300 clean tool results of 16 KB each.
 const CLEAN_STEP = Array.from({ length: 300 }, (_, index) => ({
   type: "text",
@@ -72,6 +76,12 @@ summary(() => {
   });
   bench("colored diff 1 MB", () => {
     do_not_optimize(sanitizeUnknownForProviderOutput(COLORED_DIFF_1MB));
+  });
+  bench("5 MB log with one NUL", () => {
+    do_not_optimize(sanitizeUnknownForProviderOutput(ONE_NUL_5MB));
+  });
+  bench("2 MB of U+0001", () => {
+    do_not_optimize(sanitizeUnknownForProviderOutput(ALL_CONTROLS_2MB));
   });
   bench("300 clean 16 KB results (one step)", () => {
     do_not_optimize(sanitizeUnknownForProviderOutput(CLEAN_STEP));
