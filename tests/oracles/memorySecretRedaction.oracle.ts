@@ -376,6 +376,14 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `x 'Cookie: a "cookie": "${s}" c' y`,
     kept: { before: "x 'Cookie: ", after: "' y" },
   },
+  // Behind a key's marker, the quote before a header opens the header's value, which reads through
+  // the escaped line break to the end of the tool result's JSON string (memorySecretRedaction.ts,
+  // runRedactionPasses: the reader reads the key pass's output too, as main's reader did). The line
+  // holds two values, the key's and the header's, so it takes two markers (see fitOrdinaryNote).
+  {
+    name: "cookie header behind a key's value of punctuation in a JSON string",
+    render: (s) => `{"output": "password=:'Cookie:\\n${s}"}`,
+  },
   // Punctuation alone behind a shell argument's close holds no value: the close stays.
   {
     name: "prose cookie with a comma behind its quote",
@@ -431,6 +439,8 @@ const shapeNamed = (name: string): number => SHAPES.findIndex((shape) => shape.n
 const KEY_IN_COOKIE_VALUE = shapeNamed("key pair behind a curl cookie whose value takes its name");
 const COOKIE_KEY_WITH_ESCAPES = "json cookie key with escaped quotes in its value";
 const COOKIE_KEY_WITH_ESCAPES_SHAPE = shapeNamed(COOKIE_KEY_WITH_ESCAPES);
+const COOKIE_BEHIND_KEY = "cookie header behind a key's value of punctuation in a JSON string";
+const COOKIE_BEHIND_KEY_SHAPE = shapeNamed(COOKIE_BEHIND_KEY);
 // Shapes whose cookie value holds another header's name: in raw text, where it starts a value of
 // its own, and behind a frame's quote or as a quoted key, where it is the value's text.
 const RAW_NAMES_IN_COOKIE_VALUES = [
@@ -618,12 +628,22 @@ function fitNote(lines: readonly PlanLine[], layers: number): PlanLine[] {
   });
 }
 
-/** fitNote, for the laws that need every line but credentials to stay. */
+/**
+ * fitNote, for the laws that need every line but credentials to stay. A cookie header behind a key's
+ * value of punctuation writes two markers on its line, which these laws' one slot for a credential's
+ * value does not describe, and in a JSON-escaped note the header's value reads on through the lines
+ * below, as on main: these laws write such a line as ORDINARY[0].
+ */
 const fitOrdinaryNote = (
   lines: readonly PlanLine[],
   layers: number,
   endsInBreak: boolean
-): PlanLine[] => keysWhereTheyStay(fitNote(lines, layers), layers, plainLine, endsInBreak);
+): PlanLine[] =>
+  keysWhereTheyStay(fitNote(lines, layers), layers, plainLine, endsInBreak).map((line) =>
+    line.kind === "credential" && line.shape === COOKIE_BEHIND_KEY_SHAPE
+      ? { kind: "ordinary", ...ORDINARY[0] }
+      : line
+  );
 
 // A note can quote a tool result, which memoryToolText.ts serializeToolValue writes as JSON, and a
 // string in it can hold JSON again: the note's text as JSON.stringify writes it `layers` times.
@@ -840,6 +860,7 @@ oracleProperty({
       "key name in a cookie header's value",
       "header name in a cookie header's value",
       "escaped quotes in a JSON cookie key's value",
+      "cookie header behind a key's value",
     ],
     constructed: [
       // Each shell word behind a cookie header's close, before an ordinary line it must not take.
@@ -930,6 +951,16 @@ oracleProperty({
           ...(layers > 0 ? ["JSON-escaped note"] : []),
         ],
         build: (): NoteHistory => linesOfShapes([COOKIE_KEY_WITH_ESCAPES], layers),
+      })),
+      // A cookie header that only the key pass's output shows the value of: raw, the line holds a tool
+      // result's JSON string; escaped, the note holds it.
+      ...[0, 1, 2].map((layers) => ({
+        name: `a cookie header behind a key's value of punctuation, escaped ${layers} times`,
+        enters: [
+          "cookie header behind a key's value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes([COOKIE_BEHIND_KEY], layers),
       })),
       {
         name: "a key pair whose name a cookie header's value takes",
@@ -1024,6 +1055,11 @@ oracleProperty({
       (line) => line.kind === "credential" && line.shape === COOKIE_KEY_WITH_ESCAPES_SHAPE
     )
       ? ["escaped quotes in a JSON cookie key's value"]
+      : []),
+    ...(plan.lines.some(
+      (line) => line.kind === "credential" && line.shape === COOKIE_BEHIND_KEY_SHAPE
+    )
+      ? ["cookie header behind a key's value"]
       : []),
   ],
   // The model: the secrets the note's credentials carry.

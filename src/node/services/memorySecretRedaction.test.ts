@@ -1681,6 +1681,19 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(text)).toBe(expected);
     });
 
+    // The reader also reads the key pass's output, as main's reader did: behind the key's marker, the
+    // quote before the header opens its value, which reads through the escaped line break to the end
+    // of the tool result's JSON string. In the text before the key pass the value ends at the escape.
+    it("redacts a header's value that only the key pass's output shows", () => {
+      const text = String.raw`{"success":true,"output":"password=:'Cookie:\nSEKRIT"}`;
+
+      expect(redactSecretLike(text)).toBe(
+        `{"success":true,"output":"password=[redacted]'Cookie:[redacted]`
+      );
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+    });
+
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
     it.each([
       [
