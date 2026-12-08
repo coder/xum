@@ -27,6 +27,7 @@ import {
   seedAutoCompactionThreshold,
 } from "./agentSession.testHarness";
 import { createMuxMessage } from "@/common/types/message";
+import { renderAgentSkillSnapshotText } from "@/common/utils/agentSkills/skillSnapshot";
 import { Err, Ok } from "@/common/types/result";
 import { eventSpine } from "./events/eventSpine";
 import * as contextLimit from "@/common/utils/compaction/contextLimit";
@@ -305,6 +306,45 @@ describe("pinned full-payload rollover admission", () => {
       }
     }
   );
+  // System instructions past the estimate's system floor: only the complete request shows that
+  // the carried skill no longer fits, so the copy is dropped and the send proceeds.
+  test("a carried skill the system instructions leave no room for is dropped", async () => {
+    const fixture = await setup("small");
+    const { h, historyService, config, assembly, start } = fixture;
+    try {
+      await config.updateUserPreferences([{ ai: { tokenBudgetCarrySkills: true } }]);
+      assembly.mockImplementation((ctx) => {
+        ctx.systemMessage += "漢".repeat(30_000);
+        return Promise.resolve();
+      });
+      const skill = { name: "wide-skill", scope: "project", body: "漢".repeat(30_000) } as const;
+      expect(
+        (
+          await historyService.appendManyToHistory(workspaceId, [
+            createMuxMessage("skill-copy", "user", renderAgentSkillSnapshotText(skill), {
+              synthetic: true,
+              agentSkillSnapshot: { skillName: skill.name, scope: skill.scope, sha256: "wide" },
+            }),
+            createMuxMessage("skill-user", "user", "Use the wide skill"),
+            createMuxMessage("skill-answer", "assistant", "Used it", {
+              model,
+              contextUsage: { inputTokens: 56000, outputTokens: 10, totalTokens: 56010 },
+            }),
+          ])
+        ).success
+      ).toBe(true);
+      const result = await h.session.sendMessage("Small follow-up", { model, agentId: "exec" });
+      expect(result).toEqual(Ok(undefined));
+      expect(start).toHaveBeenCalledTimes(1);
+      const after = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!after.success) throw new Error(after.error);
+      expect(after.data[0].metadata?.muxMetadata?.type).toBe("context-window-rollover");
+      expect(after.data.some((row) => row.metadata?.agentSkillSnapshot)).toBe(false);
+      expect(JSON.stringify(start.mock.calls[0][0].messages)).not.toContain(skill.body);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 60_000);
   test.each(["during-assembly", "after-preparation"] as const)(
     "%s cancellation owns the unstarted model and temp directory",
     async (phase) => {

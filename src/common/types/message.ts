@@ -433,6 +433,25 @@ export function sanitizeAgentSkillRefs(value: unknown): AgentSkillReference[] {
   return Array.isArray(value) ? value.filter(isAgentSkillReference) : [];
 }
 
+/** The skills a user row invokes: its skill refs, plus its slash command when the refs omit it. */
+export function extractAgentSkillRefs(
+  metadata: MuxMessageMetadata | undefined
+): AgentSkillReference[] {
+  if (!metadata) return [];
+
+  const refs = sanitizeAgentSkillRefs(metadata.agentSkillRefs);
+  if (metadata.type === "agent-skill") {
+    const hasLegacySlashRef = refs.some(
+      (ref) => ref.skillName === metadata.skillName && ref.source === "slash"
+    );
+    if (!hasLegacySlashRef) {
+      refs.push({ skillName: metadata.skillName, scope: metadata.scope, source: "slash" });
+    }
+  }
+
+  return dedupeAgentSkillRefs(refs);
+}
+
 /** Shared with the node-side ID factory so snapshot rows stay identifiable. */
 export const MCP_PROMPT_SNAPSHOT_MESSAGE_ID_PREFIX = "mcp-prompt-snapshot-";
 
