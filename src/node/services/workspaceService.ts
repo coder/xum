@@ -20067,10 +20067,8 @@ export class WorkspaceService
 
       if (beforeHistorySequence === undefined) {
         // Initial load-more request (no cursor) should page one epoch older than startup replay.
-        const latestBoundaryResult = await this.historyService.getHistoryFromLatestBoundary(
-          workspaceId,
-          0
-        );
+        const latestBoundaryResult =
+          await this.historyService.getHistoryFromLatestBoundary(workspaceId);
         if (!latestBoundaryResult.success) {
           throw new Error(
             `workspace.history.loadMore: failed to read latest boundary: ${latestBoundaryResult.error}`
