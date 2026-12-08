@@ -666,13 +666,19 @@ function draw(
       for (const name of required)
         if (typeof name === "string" && !entries.some(([key]) => key === name))
           entries.push([name, r.pick(JUNK)]);
-      if (r.chance(0.1))
+      if (r.chance(0.1)) {
+        // An undeclared key may be named after an Object.prototype member, and an open object
+        // takes its null: a lookup that is not by own key finds the member's schema there.
+        const extra = r.int(0, 9);
         entries.push([
-          `extra_${r.int(0, 9)}`,
+          extra === 0 ? "constructor" : extra === 1 ? "toString" : `extra_${extra}`,
           isRecord(schema.additionalProperties)
             ? draw(r, schema.additionalProperties, odds, depth + 1)
-            : "x",
+            : extra === 0
+              ? null
+              : "x",
         ]);
+      }
       return objectOf(entries);
     }
   }
