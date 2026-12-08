@@ -98,6 +98,30 @@ struct SendingRowTests {
         #expect(s.draft.text == "hello")
     }
 
+    /// After a backend restart the first answer is unknown and the send goes again: a refusal of
+    /// that second attempt ends the wait like a refusal of the first.
+    @Test func aRetriedSendTheServerDidNotTakeLeavesTheTranscriptAndReturnsItsText() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.receiverId = "r2"
+        server.statuses[id] = "unknown"
+        server.finishSend()
+        await settle()
+        try await Task.sleep(for: .milliseconds(20))
+        await settle()
+        #expect(server.bodies("workspace/sendMessage").count == 2)
+        server.statuses[id] = "not-accepted"
+        server.sendReply = .failure(APIError.rejected("Model not available"))
+        server.finishSend()
+        await settle()
+        #expect(transcript(s).isEmpty)
+        #expect(s.notSent?.reason == "Model not available")
+        #expect(!s.isStreaming)
+        #expect(s.draft.text == "hello")
+    }
+
     @Test func aSendWhileATurnRunsGoesToTheQueueNotTheTranscript() async throws {
         let server = FakeServer()
         let s = store(server)
