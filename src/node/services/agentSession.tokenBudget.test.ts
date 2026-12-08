@@ -1323,6 +1323,39 @@ describe("AgentSession token-budget lifecycle", () => {
       return { rows, window, labels };
     }
     const windowStart = ["context-window-rollover", "context-window-lead-in"];
+    /**
+     * Long system instructions and tool schemas: the complete request has room for `room`
+     * characters of rows, far less than the estimate's floor assumes. Requests within it are
+     * prepared as before.
+     */
+    function limitCompleteRequest(h: Awaited<ReturnType<typeof setup>>, room: number) {
+      const prepare = h.aiService.prepareStreamMessage.bind(h.aiService);
+      return spyOn(h.aiService, "prepareStreamMessage").mockImplementation((request) => {
+        const estimate = request.messages.reduce((sum, row) => sum + text(row).length, 0);
+        if (estimate <= room) return prepare(request);
+        return Promise.resolve(
+          Err({
+            type: "context_budget_exceeded",
+            model: request.modelString,
+            estimate,
+            hardCeiling: room,
+          })
+        );
+      });
+    }
+    /** Two invoked skills, the older one large: a fresh window can only fit the small one. */
+    async function invokeLargeThenSmall(h: Awaited<ReturnType<typeof setup>>, usage: number) {
+      await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
+      await writeSkill(h, "small-skill", "Small instructions.");
+      expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 0, 1_000);
+      expect((await h.session.sendMessage("Use small", slashSkill("small-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 1, usage);
+    }
 
     test("an on-send rollover carries a slash-invoked skill into the fresh request", async () => {
       const h = await setupCarryOn();
@@ -1408,16 +1441,7 @@ describe("AgentSession token-budget lifecycle", () => {
 
     test("carried skills that do not fit a fresh window are dropped oldest first, and the send proceeds", async () => {
       const h = await setupCarryOn();
-      await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
-      await writeSkill(h, "small-skill", "Small instructions.");
-      expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
-        true
-      );
-      await settleAt(h, 0, 1_000);
-      expect((await h.session.sendMessage("Use small", slashSkill("small-skill"))).success).toBe(
-        true
-      );
-      await settleAt(h, 1, 120_000);
+      await invokeLargeThenSmall(h, 120_000);
       // A smaller model: its fresh window holds the small skill, but not the large one too.
       spyOn(contextLimits, "getEffectiveContextLimit").mockReturnValue(10_000);
       expect((await h.session.sendMessage("Work on a small model", options)).success).toBe(true);
@@ -1429,16 +1453,7 @@ describe("AgentSession token-budget lifecycle", () => {
       const h = await setupCarryOn({
         failure: (attempt) => (attempt === 3 ? exceeded : undefined),
       });
-      await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
-      await writeSkill(h, "small-skill", "Small instructions.");
-      expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
-        true
-      );
-      await settleAt(h, 0, 1_000);
-      expect((await h.session.sendMessage("Use small", slashSkill("small-skill"))).success).toBe(
-        true
-      );
-      await settleAt(h, 1, 1_000);
+      await invokeLargeThenSmall(h, 1_000);
       spyOn(contextLimits, "getEffectiveContextLimit").mockReturnValue(10_000);
       expect((await h.session.sendMessage("Overflowing work", options)).success).toBe(true);
       expect(h.requests).toHaveLength(4);
@@ -1447,6 +1462,28 @@ describe("AgentSession token-budget lifecycle", () => {
       const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[3].messages);
       expect(sent.some((row) => row.id === window[2].id)).toBe(true);
     });
+
+    // The estimate admits both copies here; only the complete request shows that the system
+    // instructions and tool schemas leave room for the small one alone.
+    test.each([false, true])(
+      "carried skills the complete request has no room for are dropped oldest first (emergency=%s)",
+      async (emergency) => {
+        const h = await setupCarryOn({
+          failure: emergency ? (attempt) => (attempt === 3 ? exceeded : undefined) : undefined,
+        });
+        await invokeLargeThenSmall(h, emergency ? 1_000 : 120_000);
+        limitCompleteRequest(h, 3_000);
+        expect((await h.session.sendMessage("Long system prompt", options)).success).toBe(true);
+        const { window, labels } = await latestWindow(h);
+        expect(labels).toEqual([...windowStart, "skill:small-skill", "Long system prompt"]);
+        const [, leadIn, carried, user] = window;
+        // A rejected request quarantines exactly the rows it was sent with.
+        expect(user.metadata?.requestPreludeMessageIds).toEqual([carried.id]);
+        expect(h.requests).toHaveLength(emergency ? 4 : 3);
+        const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests.at(-1)!.messages);
+        expect(sent.map((row) => row.id)).toEqual([leadIn.id, carried.id, user.id]);
+      }
+    );
 
     describe("with the carry turned off", () => {
       const carryOff = (h: AgentSessionHarness) =>
