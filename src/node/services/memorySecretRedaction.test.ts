@@ -1694,6 +1694,17 @@ describe("redactSecretLike", () => {
       expect(addsSecretLike("", text)).toBe(true);
     });
 
+    // In a note escaped twice, the first header's `'` frame reads on through the escaped line break
+    // and ends at the close of the curl argument on the next line.
+    it("redacts the word glued behind a shell argument that a header's value reads on into", () => {
+      const note = `password=:'Cookie: a\ncurl -H 'Cookie: sid=prefix':SEKRIT https://example.com`;
+      const text = JSON.stringify(JSON.stringify(note));
+
+      expect(redactSecretLike(text)).toBe(
+        JSON.stringify(JSON.stringify("password=[redacted] https://example.com"))
+      );
+    });
+
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
     it.each([
       [

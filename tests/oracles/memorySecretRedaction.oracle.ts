@@ -324,6 +324,13 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H "Cookie: sid=prefix",${s}\thttps://example.com`,
     kept: { before: 'curl -H "Cookie: ', after: "\thttps://example.com" },
   },
+  // A quote that a value character follows is the value's own, so the value reads on past it, and
+  // the word glued behind the argument's close still goes.
+  {
+    name: "curl cookie with a quote in its value and a word glued behind its quote",
+    render: (s) => `curl -H "Cookie: sid=a"b",${s} https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: " https://example.com" },
+  },
   // An unclosed segment ends at the end of its line, as the header's value does.
   {
     name: "curl cookie with an unclosed quoted segment glued behind its quote",
@@ -462,6 +469,8 @@ const COOKIE_BEHIND_KEYS = [
   "cookie header behind a key's value of punctuation with a pair at the end of its line",
 ];
 const COOKIE_BEHIND_KEY: ReadonlySet<number> = new Set(COOKIE_BEHIND_KEYS.map(shapeNamed));
+const CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD =
+  "curl cookie in single quotes with a word glued behind its quote";
 // Shapes whose cookie value holds another header's name: in raw text, where it starts a value of
 // its own, and behind a frame's quote or as a quoted key, where it is the value's text.
 const RAW_NAMES_IN_COOKIE_VALUES = [
@@ -836,8 +845,12 @@ const SHELL_WORD_NOTES: readonly (readonly string[])[] = [
     "curl cookie with a word glued behind its quote",
   ],
 ];
+const CURL_COOKIE_WITH_A_QUOTE_IN_ITS_VALUE =
+  "curl cookie with a quote in its value and a word glued behind its quote";
 const SHELL_WORD_SHAPES: ReadonlySet<number> = new Set(
-  SHELL_WORD_NOTES.flat().map((name) => shapeNamed(name))
+  [...SHELL_WORD_NOTES.flat(), CURL_COOKIE_WITH_A_QUOTE_IN_ITS_VALUE].map((name) =>
+    shapeNamed(name)
+  )
 );
 const SHELL_BODIES = [
   "BCDFGHJKLMNPQRSTVWXYZ0123",
@@ -972,15 +985,25 @@ oracleProperty({
         ],
         build: (): NoteHistory => linesOfShapes([COOKIE_KEY_WITH_ESCAPES], layers),
       })),
+      // The value of a shell argument reads on past a quote of its own, and still takes its word.
+      ...[0, 1, 2].map((layers) => ({
+        name: `a curl cookie with a quote in its value, escaped ${layers} times`,
+        enters: ["shell word behind a cookie header", ...(layers > 0 ? ["JSON-escaped note"] : [])],
+        build: (): NoteHistory => linesOfShapes([CURL_COOKIE_WITH_A_QUOTE_IN_ITS_VALUE], layers),
+      })),
       // A cookie header that only the key pass's output shows the value of: raw, the line holds a tool
-      // result's JSON string, or ends in a pair; escaped, the note holds it.
+      // result's JSON string, or ends in a pair; escaped, the note holds it. Escaped, its value reads
+      // on through the lines below, into the curl cookie's argument, and ends at its close: the
+      // word glued behind it goes too.
       ...[0, 1, 2].map((layers) => ({
         name: `cookie headers behind a key's value of punctuation, escaped ${layers} times`,
         enters: [
           "cookie header behind a key's value",
+          "shell word behind a cookie header",
           ...(layers > 0 ? ["JSON-escaped note"] : []),
         ],
-        build: (): NoteHistory => linesOfShapes(COOKIE_BEHIND_KEYS, layers),
+        build: (): NoteHistory =>
+          linesOfShapes([...COOKIE_BEHIND_KEYS, CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD], layers),
       })),
       {
         name: "a key pair whose name a cookie header's value takes",
