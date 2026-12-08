@@ -34,6 +34,8 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     let topSafeArea: CGFloat
     let bottomSafeArea: CGFloat
     let onScrolledChange: (Bool) -> Void
+    /// Any tap in the transcript, alongside what the tapped row does with it.
+    let onTap: () -> Void
     let content: (String) -> AnyView
 
     func makeUIViewController(context: Context) -> TranscriptViewController {
@@ -46,6 +48,7 @@ struct TranscriptCollection: UIViewControllerRepresentable {
         controller.viewController = viewController
         viewController.content = content
         viewController.onScrolledChange = onScrolledChange
+        viewController.onTap = onTap
         viewController.topSafeArea = topSafeArea
         viewController.bottomSafeArea = bottomSafeArea
         viewController.apply(rows)
@@ -105,6 +108,7 @@ nonisolated enum DragKeyboardDismiss {
 final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
     var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
     var onScrolledChange: (Bool) -> Void = { _ in }
+    var onTap: () -> Void = {}
     var topSafeArea: CGFloat = 0 {
         didSet { if topSafeArea != oldValue { updateInsets() } }
     }
@@ -167,6 +171,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         collectionView.didLayout = { [weak self] in self?.handleLayout() }
         self.collectionView = collectionView
         scroller.viewport = self
+        let tap = TapObservingRecognizer()
+        tap.onTap = { [weak self] in self?.onTap() }
+        collectionView.addGestureRecognizer(tap)
 
         let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, id in
             cell.backgroundConfiguration = .clear()
