@@ -429,16 +429,32 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H 'Cookie: a"token: "foo\nbar" ${s}' https://example.com`,
     kept: { before: "curl -H 'Cookie: ", after: "' https://example.com" },
   },
-  // The key's value can open at the quote that closes the argument, an escaped line break behind
-  // it: the header's value ends at that close, the key pass reads `"\nbar"` whole, and the shell
-  // glues `\nbar` and the quoted text behind it onto the argument. Main's reader read on behind the
-  // key's marker. When the frame's quotes before the close are odd, the key's value is a quoted
-  // segment of the argument instead, and what follows its close stays (the shape whose value takes
-  // a key's name, above).
+  // A key quoted like the frame around it. Its value can open at the quote that closes the argument,
+  // an escaped line break behind it: the header's value ends at that close, the key pass reads
+  // `"\nbar"` whole, and the shell glues `\nbar` and the quoted text behind it onto the argument
+  // (`\"` before it is no quote of the argument's). Main's reader read on behind the key's marker.
+  // When the frame's quotes before the close are odd, the key's value is a quoted segment of the
+  // argument instead, and what follows its close stays (the shape whose value takes a key's name,
+  // above).
   {
     name: "curl cookie holding a key whose quoted value opens at its argument's close",
-    render: (s) => `curl -H "Cookie: a'password="\\nbar" ${s}" https://example.com`,
+    render: (s) => `curl -H "Cookie: a\\"b'password="\\nbar" ${s}" https://example.com`,
     kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
+  },
+  // The header's value reads on past `a"`, which a value character follows, and ends at the line
+  // break inside the key's value, so it goes on behind the key's close to the argument's.
+  {
+    name: "curl cookie holding a key quoted like its argument whose value spans a line break",
+    render: (s) => `curl -H "Cookie: a"token="foo\nbar" ${s}" https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
+  },
+  // A key's quoted value across a line break that holds a cookie header: the key pass takes the
+  // header with the key's value, so the header's value ends with it, and the text behind the key's
+  // close stays, as on main.
+  {
+    name: "key whose quoted value holds a cookie header across a line break",
+    render: (s) => `password="Cookie: sid=${s}\nbar" and more`,
+    kept: { before: "password=", after: " and more" },
   },
   // Punctuation alone behind a shell argument's close holds no value: the close stays.
   {
@@ -504,9 +520,15 @@ const KEYS_ACROSS_LINE_BREAKS = [
   "cookie header holding a key whose quoted value spans a line break",
   "curl cookie holding a key whose single-quoted value spans a line break",
   "single-quoted curl cookie holding a key whose quoted value spans a line break",
-  "curl cookie holding a key whose quoted value opens at its argument's close",
 ];
-const KEY_ACROSS_LINE_BREAK: ReadonlySet<number> = new Set(KEYS_ACROSS_LINE_BREAKS.map(shapeNamed));
+const KEYS_QUOTED_LIKE_THEIR_FRAMES = [
+  "curl cookie holding a key whose quoted value opens at its argument's close",
+  "curl cookie holding a key quoted like its argument whose value spans a line break",
+  "key whose quoted value holds a cookie header across a line break",
+];
+const KEY_ACROSS_LINE_BREAK: ReadonlySet<number> = new Set(
+  [...KEYS_ACROSS_LINE_BREAKS, ...KEYS_QUOTED_LIKE_THEIR_FRAMES].map(shapeNamed)
+);
 const CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD =
   "curl cookie in single quotes with a word glued behind its quote";
 // Shapes whose cookie value holds another header's name: in raw text, where it starts a value of
@@ -932,7 +954,7 @@ oracleProperty({
       "header name in a cookie header's value",
       "escaped quotes in a JSON cookie key's value",
       "cookie header behind a key's value",
-      "key's value across a line break in a cookie header",
+      "key's value across a line break in or around a cookie header",
     ],
     constructed: [
       // Each shell word behind a cookie header's close, before an ordinary line it must not take.
@@ -1045,14 +1067,25 @@ oracleProperty({
           linesOfShapes([...COOKIE_BEHIND_KEYS, CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD], layers),
       })),
       // A key's quoted value across a line break inside a cookie header's value, raw, in a curl
-      // argument and in a single-quoted one: the header's value goes on behind the key's close.
+      // argument and in a single-quoted one, and one that opens at the argument's close: the
+      // header's value goes on behind the key's close.
       ...[0, 1, 2].map((layers) => ({
         name: `keys whose quoted values span a line break in cookie headers, escaped ${layers} times`,
         enters: [
-          "key's value across a line break in a cookie header",
+          "key's value across a line break in or around a cookie header",
           ...(layers > 0 ? ["JSON-escaped note"] : []),
         ],
         build: (): NoteHistory => linesOfShapes(KEYS_ACROSS_LINE_BREAKS, layers),
+      })),
+      // The same with keys quoted like the frame around them: the frame's quotes decide whether the
+      // header's value goes on behind the key's close, and around a header the key's value ends it.
+      ...[0, 1, 2].map((layers) => ({
+        name: `keys quoted like their frames whose values span a line break, escaped ${layers} times`,
+        enters: [
+          "key's value across a line break in or around a cookie header",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes(KEYS_QUOTED_LIKE_THEIR_FRAMES, layers),
       })),
       {
         name: "a key pair whose name a cookie header's value takes",
@@ -1154,7 +1187,7 @@ oracleProperty({
     ...(plan.lines.some(
       (line) => line.kind === "credential" && KEY_ACROSS_LINE_BREAK.has(line.shape)
     )
-      ? ["key's value across a line break in a cookie header"]
+      ? ["key's value across a line break in or around a cookie header"]
       : []),
   ],
   // The model: the secrets the note's credentials carry.
@@ -1209,7 +1242,7 @@ oracleProperty({
       "JSON-escaped note",
       "header name in a cookie header's value",
       "cookie header behind a key's value",
-      "key's value across a line break in a cookie header",
+      "key's value across a line break in or around a cookie header",
     ],
     constructed: [
       {
@@ -1335,11 +1368,22 @@ oracleProperty({
       ...[0, 1, 2].map((layers) => ({
         name: `keys whose quoted values span a line break in cookie headers, before more lines, escaped ${layers} times`,
         enters: [
-          "key's value across a line break in a cookie header",
+          "key's value across a line break in or around a cookie header",
           "text kept around a value",
           ...(layers > 0 ? ["JSON-escaped note"] : []),
         ],
         build: (): NoteHistory => linesOfShapes(KEYS_ACROSS_LINE_BREAKS, layers),
+      })),
+      // The same with keys quoted like the frame around them: the text behind the argument's close
+      // stays, around a header so does the text behind the key's close, and so does the next line.
+      ...[0, 1, 2].map((layers) => ({
+        name: `keys quoted like their frames whose values span a line break, before more lines, escaped ${layers} times`,
+        enters: [
+          "key's value across a line break in or around a cookie header",
+          "text kept around a value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes(KEYS_QUOTED_LIKE_THEIR_FRAMES, layers),
       })),
       {
         name: "a credential between ordinary lines",
@@ -1382,7 +1426,7 @@ oracleProperty({
     if (
       plan.lines.some((line) => line.kind === "credential" && KEY_ACROSS_LINE_BREAK.has(line.shape))
     )
-      states.push("key's value across a line break in a cookie header");
+      states.push("key's value across a line break in or around a cookie header");
     return states;
   },
   // The model: the ordinary lines in order, and where a credential's value stood one marker with
