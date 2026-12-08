@@ -49,7 +49,9 @@ const MAX_PROPERTY_NESTING = 10;
 const MAX_PROPERTIES = 5000;
 const MAX_ENUM_VALUES = 1000;
 
-function schemaError(path: string, message: string): JsonSchemaSubsetValidationResult {
+type SchemaFailure = Extract<JsonSchemaSubsetValidationResult, { success: false }>;
+
+function schemaError(path: string, message: string): SchemaFailure {
   return { success: false, errors: [{ path, message }] };
 }
 
@@ -86,10 +88,34 @@ export function validateJsonSchemaSubsetSchema(
   schema: unknown,
   options?: { requireObjectSchema?: boolean }
 ): JsonSchemaSubsetValidationResult {
+  const checked = checkSchema(schema, options?.requireObjectSchema === true);
+  return "validate" in checked ? { success: true } : checked;
+}
+
+export function validateJsonSchemaSubset(
+  schema: unknown,
+  value: unknown
+): JsonSchemaSubsetValidationResult {
+  const checked = checkSchema(schema, false);
+  if (!("validate" in checked)) {
+    return checked;
+  }
+  const { validate } = checked;
+  if (validate(value)) {
+    return { success: true };
+  }
+
+  return { success: false, errors: normalizeAjvErrors(validate.errors ?? [], value, schema) };
+}
+
+/** The subset check of validateJsonSchemaSubsetSchema; a schema it accepts comes back compiled. */
+function checkSchema(
+  schema: unknown,
+  workflow: boolean
+): { validate: ValidateFunction } | SchemaFailure {
   if (!isPlainRecord(schema)) {
     return schemaError("$", "Schema must be an object");
   }
-  const workflow = options?.requireObjectSchema === true;
   const structureError =
     rootRuleError(schema, workflow) ?? findUnsupportedStructure(schema, workflow);
   if (structureError != null) {
@@ -103,28 +129,10 @@ export function validateJsonSchemaSubsetSchema(
         errors: normalizeAjvErrors(ajv.errors ?? [], undefined, schema),
       };
     }
-    compileSchema(schema);
-    return { success: true };
+    return { validate: compileSchema(schema) };
   } catch (error) {
     return schemaError("$", error instanceof Error ? error.message : "Invalid schema");
   }
-}
-
-export function validateJsonSchemaSubset(
-  schema: unknown,
-  value: unknown
-): JsonSchemaSubsetValidationResult {
-  const schemaValidation = validateJsonSchemaSubsetSchema(schema);
-  if (!schemaValidation.success) {
-    return schemaValidation;
-  }
-
-  const validate = compileSchema(schema);
-  if (validate(value)) {
-    return { success: true };
-  }
-
-  return { success: false, errors: normalizeAjvErrors(validate.errors ?? [], value, schema) };
 }
 
 function compileSchema(schema: unknown): ValidateFunction {
