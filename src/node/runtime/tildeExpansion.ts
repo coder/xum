@@ -83,7 +83,9 @@ export function quoteForSSH(path: string): string {
   return `"${escapeForDoubleQuotes(path)}"`;
 }
 
-/** Escapes what keeps a meaning inside bash double quotes: backslashes, `"`, `$` and backticks. */
+// Escapes what keeps a meaning inside bash double quotes: backslashes, `"`, `$` and backticks.
+// dry-duplicate-ok: escapeXmlAttribute shares only the shape (a chain of replaces); bash and XML
+// attribute escaping change apart.
 function escapeForDoubleQuotes(text: string): string {
   return text
     .replace(/\\/g, "\\\\")
