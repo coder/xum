@@ -68,6 +68,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var isPartial = false
     /// A machine-authored row's presentation (sub-agent report, wake, nudge, peer message).
     var special: SpecialMessage?
+    /// A local row for this send, shown until the server's row for it arrives.
+    var sendingId: String?
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -85,10 +87,15 @@ struct AttachedFile: Hashable, Sendable {
 extension AttachedFile {
     init?(part: JSONValue) {
         guard part["type"]?.string == "file" else { return nil }
-        mediaType = part["mediaType"]?.string ?? ""
-        name = part["filename"]?.string ?? (mediaType.hasPrefix("image/") ? "Image" : "File")
-        url = part["url"]?.string
+        let mediaType = part["mediaType"]?.string ?? ""
+        self.init(name: part["filename"]?.string ?? Self.unnamed(mediaType), mediaType: mediaType, url: part["url"]?.string)
     }
+
+    init(_ part: FilePart) {
+        self.init(name: part.filename ?? Self.unnamed(part.mediaType), mediaType: part.mediaType, url: part.url)
+    }
+
+    private static func unnamed(_ mediaType: String) -> String { mediaType.hasPrefix("image/") ? "Image" : "File" }
 
     var isImage: Bool { mediaType.hasPrefix("image/") && url != nil }
     var filePart: FilePart? { url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
@@ -263,6 +270,12 @@ final class ChatStore {
     }
     private(set) var heldTranscript: [ChatMessage]? { didSet { transcriptChanged() } }
     var messages: [ChatMessage] { heldTranscript ?? rows }
+    /// Sends that start a turn, shown after `messages` from the tap until their rows arrive: on a
+    /// slow link the row can come seconds after the composer clears.
+    private(set) var sendingMessages: [ChatMessage] = []
+    /// Sends whose rows a replay brought before it caught up: their local rows go at `caught-up`,
+    /// when the replay is on screen.
+    @ObservationIgnored private var replayedSendIds: Set<String> = []
 
     /// `messages` for readers that do not show streamed text (open questions, plans, todos, the
     /// inspected call): it changes with every event except text and reasoning deltas, so their
@@ -598,6 +611,7 @@ final class ChatStore {
 
     func apply(_ ev: JSONValue) {
         applyEvent(ev)
+        if caughtUp, ["caught-up", "stream-end", "stream-abort", "stream-error", "error"].contains(ev["type"]?.string) { settleSending() }
         updateTurnClock(start: ev["type"]?.string == "stream-start" ? date(ev["startTime"]) : nil)
     }
 
@@ -838,6 +852,7 @@ final class ChatStore {
             if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
             let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
             if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
+            dropSending(queuedIds)
             draft.onQueuedSends(queuedIds)
         default:
             break
@@ -850,6 +865,12 @@ final class ChatStore {
             let rowIds = ids.compactMap(\.string)
             if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
             if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
+            // In the step that adds the row, so the transcript swaps one for the other.
+            if !holdsRowUpdates {
+                dropSending(rowIds)
+            } else if !sendingMessages.isEmpty {
+                replayedSendIds.formUnion(rowIds)
+            }
         }
         guard let m = persistedMessage(ev) else { return }
         let i = position(of: m.id)
@@ -1062,12 +1083,21 @@ final class ChatStore {
             startingSendId = nil
             updateTurnClock()
         }
+        let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        var shownId: String?
         do {
-            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            // A send while a turn runs is queued: the queued dock shows it, not the transcript.
+            let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
+                guard startsTurn else { return }
+                shownId = sendId
+                sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
+                                                   timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId))
+            }
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
         } catch {
+            if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }
             reportNotSent(error.localizedDescription)
             throw error
@@ -1089,12 +1119,27 @@ final class ChatStore {
     /// the send that started the wait for a turn ends it: another may still be on its way.
     func reportNotSent(_ reason: String, sendId: String? = nil) {
         if let sendId, sendId == startingSendId { endStartingTurn() }
+        if let sendId { dropSending([sendId]) }
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
     }
 
     func dismissNotSent() { notSent = nil }
+
+    private func dropSending(_ sendIds: [String]) {
+        guard sendingMessages.contains(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }
+        sendingMessages.removeAll { $0.sendingId.map(sendIds.contains) ?? false }
+    }
+
+    /// A replay or a turn's end has brought every row the server holds: a local row whose send the
+    /// draft no longer retains will not get one.
+    private func settleSending() {
+        dropSending(Array(replayedSendIds))
+        replayedSendIds = []
+        let gone = sendingMessages.compactMap(\.sendingId).filter { !draft.retains($0) }
+        dropSending(gone)
+    }
 
     func report(_ error: String) { lastError = error }
     func dismissError() { lastError = nil }

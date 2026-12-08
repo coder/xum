@@ -452,10 +452,23 @@ struct ChatView: View {
         var tailPlanToolId: String?
     }
 
+    struct LatestUserRow: Equatable {
+        let id: String
+        let sending: Bool
+        init(_ m: ChatMessage) { id = m.id; sending = m.sendingId != nil }
+    }
+
+    /// The server's row taking a sending row's place is the same message: a reader who scrolled
+    /// up while it was confirmed stays where they are.
+    static func followsNewUserRow(from old: LatestUserRow?, to new: LatestUserRow?) -> Bool {
+        guard let new, new != old else { return false }
+        return !(old?.sending == true && !new.sending)
+    }
+
     /// The transcript follows the end while the reader is there (a streamed reply stays in
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        let messages = SpecialMessage.foldingPeerTriggers(store.messages)
+        let messages = SpecialMessage.foldingPeerTriggers(store.messages) + store.sendingMessages
         let context = RowContext(
             inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
@@ -528,9 +541,9 @@ struct ChatView: View {
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
             .scrollTopFade(isScrolled: transcriptScrolled)
-            .onChange(of: messages.last(where: { $0.role == .user })?.id) { old, new in
+            .onChange(of: messages.last(where: { $0.role == .user }).map(LatestUserRow.init)) { old, new in
                 // The user's own new message always brings the stream back into view.
-                if new != nil { transcript.scrollToEnd(animated: old != nil) }
+                if Self.followsNewUserRow(from: old, to: new) { transcript.scrollToEnd(animated: old != nil) }
             }
             // Replaying a long transcript lays out in several passes; showing it only once the
             // server has caught up avoids watching the list jump to the bottom.
@@ -629,7 +642,7 @@ struct ChatView: View {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             VStack(spacing: 6) {
-                if !shown.text.isEmpty { UserBubble(text: shown.text) }
+                if !shown.text.isEmpty { UserBubble(text: shown.text, sending: m.sendingId != nil) }
                 if !images.isEmpty {
                     ImageThumbnailRow(parts: images)
                         .frame(maxWidth: 300, alignment: .trailing)
