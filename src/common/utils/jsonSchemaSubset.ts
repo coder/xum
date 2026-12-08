@@ -100,7 +100,7 @@ export function validateJsonSchemaSubsetSchema(
     if (!ajv.validateSchema(schema)) {
       return {
         success: false,
-        errors: normalizeAjvErrors(ajv.errors ?? [], undefined, schema, { schemaErrors: true }),
+        errors: normalizeAjvErrors(ajv.errors ?? [], undefined, schema),
       };
     }
     compileSchema(schema);
@@ -141,12 +141,11 @@ function compileSchema(schema: unknown): ValidateFunction {
 function normalizeAjvErrors(
   errors: readonly ErrorObject[],
   rootValue?: unknown,
-  rootSchema?: unknown,
-  options?: { schemaErrors?: boolean }
+  rootSchema?: unknown
 ): JsonSchemaValidationError[] {
   return errors
     .map((error) => ({
-      path: getErrorPath(error, options),
+      path: getErrorPath(error),
       message: getErrorMessage(error, rootValue, rootSchema),
       keyword: error.keyword,
     }))
@@ -162,7 +161,7 @@ function getErrorSortWeight(keyword: string): number {
   return 10;
 }
 
-function getErrorPath(error: ErrorObject, options?: { schemaErrors?: boolean }): string {
+function getErrorPath(error: ErrorObject): string {
   if (error.keyword === "required" && typeof error.params.missingProperty === "string") {
     return `${toDollarPath(error.instancePath)}.${error.params.missingProperty}`;
   }
@@ -174,9 +173,6 @@ function getErrorPath(error: ErrorObject, options?: { schemaErrors?: boolean }):
   }
   if (error.instancePath.length > 0) {
     return toDollarPath(error.instancePath);
-  }
-  if (options?.schemaErrors === true && error.schemaPath.length > 0) {
-    return toDollarPath(error.schemaPath.replace(/^#\/?/u, "/"));
   }
   return "$";
 }
