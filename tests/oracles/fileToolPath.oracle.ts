@@ -70,6 +70,9 @@
  * DevcontainerRuntime.test.ts checks. HOME is always set. Links are folder links before the last
  * name, never dangling or looping. Writes run one at a time: a folder a concurrent writer created
  * is not generated. File modes and the atomic write's temp siblings belong to other oracles.
+ * The `~` arms of expandTildeForSSH serve SSH workspace management (projectDir, deletedPath,
+ * baseRepoPath, transport workspacePath), are not reached by file tools, and are unowned here;
+ * follow-up: an SSH workspace-path oracle. The oracle owns quoteForSSH, the arm file tools reach.
  */
 
 import { spawn } from "node:child_process";
@@ -1225,7 +1228,7 @@ oracleProperty({
     "src/node/runtime/RemoteRuntime.ts#RemoteRuntime.resolveFilePath",
     "src/node/runtime/DockerRuntime.ts#DockerRuntime.quoteForRemote",
     "src/node/runtime/tildeExpansion.ts#expandTilde",
-    "src/node/runtime/tildeExpansion.ts#expandTildeForSSH",
+    "src/node/runtime/tildeExpansion.ts#quoteForSSH",
     "src/node/utils/paths.main.ts#PlatformPaths.expandUserHome",
     "src/common/compat/legacyMux.ts#getLocalProductHomeTildeSuffix",
   ],
@@ -1498,7 +1501,7 @@ oracleProperty({
     "src/node/runtime/DockerRuntime.ts#DockerRuntime.newFileMode",
     "src/node/runtime/DockerRuntime.ts#DockerRuntime.quoteForRemote",
     "src/node/runtime/tildeExpansion.ts#expandTilde",
-    "src/node/runtime/tildeExpansion.ts#expandTildeForSSH",
+    "src/node/runtime/tildeExpansion.ts#quoteForSSH",
     "src/node/utils/paths.main.ts#PlatformPaths.expandUserHome",
     "src/common/compat/legacyMux.ts#getLocalProductHomeTildeSuffix",
   ],
@@ -2298,7 +2301,7 @@ oracleProperty({
     "src/node/runtime/RemoteRuntime.ts#RemoteRuntime.normalizePath",
     "src/node/runtime/RemoteRuntime.ts#RemoteRuntime.resolveFilePath",
     "src/node/runtime/tildeExpansion.ts#expandTilde",
-    "src/node/runtime/tildeExpansion.ts#expandTildeForSSH",
+    "src/node/runtime/tildeExpansion.ts#quoteForSSH",
     "src/node/utils/paths.main.ts#PlatformPaths.expandUserHome",
     "src/common/compat/legacyMux.ts#getLocalProductHomeTildeSuffix",
   ],
@@ -2590,7 +2593,7 @@ oracleProperty({
     "src/node/runtime/DockerRuntime.ts#DockerRuntime.newFileMode",
     "src/node/runtime/DockerRuntime.ts#DockerRuntime.quoteForRemote",
     "src/node/runtime/tildeExpansion.ts#expandTilde",
-    "src/node/runtime/tildeExpansion.ts#expandTildeForSSH",
+    "src/node/runtime/tildeExpansion.ts#quoteForSSH",
     "src/node/utils/paths.main.ts#PlatformPaths.expandUserHome",
     "src/common/compat/legacyMux.ts#getLocalProductHomeTildeSuffix",
   ],
