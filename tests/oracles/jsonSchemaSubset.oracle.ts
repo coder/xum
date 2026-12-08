@@ -816,11 +816,14 @@ function liftMcp(schema: Json, value: Json, root: boolean): Json {
   const properties = isRecord(schema.properties) ? schema.properties : root ? {} : undefined;
   if (!isRecord(value) || properties === undefined) return value;
   // mcpClient declares the server's root with additionalProperties: false when it sends none,
-  // unless an allOf branch declares properties (false would forbid them).
+  // unless an allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or
+  // oneOf (false would forbid them).
   const strict =
     root &&
     schema.additionalProperties === undefined &&
-    !(Array.isArray(schema.allOf) && schema.allOf.some(declares));
+    ![...(Array.isArray(schema.allOf) ? schema.allOf : []), ...branchesOf(schema)].some(
+      branchDeclares
+    );
   // An object-level oneOf or anyOf is not lifted: OpenAI runs such a tool non-strict, and a null
   // written for an omitted field can satisfy a branch's `required` or break its
   // additionalProperties. A strict root still forbids keys it does not declare.
@@ -1433,6 +1436,15 @@ const RAW_SCHEMAS: readonly { name: string; schema: JsonObject }[] = [
       definitions: { s: { type: "string", minLength: 1 } },
     },
   },
+  {
+    // An MCP root that must stay open: its allOf's anyOf branch declares the property it needs.
+    name: "a root allOf whose branch declares a property in a nested anyOf",
+    schema: {
+      type: "object",
+      properties: { b: { type: "string" } },
+      allOf: [{ anyOf: [{ properties: { a: { type: "string" } }, required: ["a"] }] }],
+    },
+  },
 ];
 const rawSchemaArb = fc.oneof(
   { weight: 49, arbitrary: fc.constant(null) },
@@ -1726,6 +1738,36 @@ const SHAPES: readonly Shape[] = [
       union: { keyword: 1, branches: [leaf("requires a"), leaf("requires b")] },
     }),
   },
+  // Root compositions whose branches declare the properties: an additionalProperties: false
+  // beside them would forbid every key a branch requires. MCP only: the default under test is
+  // mcpClient's.
+  {
+    name: "a root anyOf whose branches declare properties",
+    enters: [],
+    paths: ["mcp"],
+    root: object([], {
+      union: {
+        keyword: 0,
+        branches: [
+          object([required("a", leaf("string"))]),
+          object([required("b", leaf("bounded number"))]),
+        ],
+      },
+    }),
+  },
+  {
+    name: "a root oneOf whose branch declares properties in a nested anyOf",
+    enters: [],
+    paths: ["mcp"],
+    root: object([], {
+      union: {
+        keyword: 1,
+        branches: [
+          { kind: "union", keyword: 0, branches: [object([required("a", leaf("string"))])] },
+        ],
+      },
+    }),
+  },
   {
     name: "true and false subschemas",
     enters: ["an optional property that admits null"],
@@ -1942,7 +1984,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no allOf branch declares properties (mcpClient.ts declaredToolInputSchema). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
