@@ -322,11 +322,14 @@ function mergeAllOfBranch(schema: Record<string, unknown>, branch: Record<string
       ),
       enumerable: true,
       writable: true,
-      configurable: true,
     });
   }
 }
 
+/**
+ * Merge each allOf branch into the node. Required names are not merged: the caller reads them
+ * through requiredPropertyNames, which already walks allOf.
+ */
 function mergeAllOfObjectProperties(schema: Record<string, unknown>): void {
   if (!Array.isArray(schema.allOf)) {
     return;
@@ -335,10 +338,6 @@ function mergeAllOfObjectProperties(schema: Record<string, unknown>): void {
     if (isPlainObject(branch)) {
       mergeAllOfBranch(schema, branch);
     }
-  }
-  const required = requiredPropertyNames(schema);
-  if (required.size > 0) {
-    schema.required = [...required];
   }
 }
 
@@ -357,9 +356,7 @@ function sanitizeWorkflowAgentReportSchemaNode(schema: unknown, strict = true): 
   mergeAllOfObjectProperties(obj);
   const requiredBeforeSanitizing = requiredPropertyNames(obj);
   for (const prop of OPENAI_WORKFLOW_REPORT_UNSUPPORTED_SCHEMA_PROPERTIES) {
-    if (prop in obj) {
-      delete obj[prop];
-    }
+    delete obj[prop];
   }
 
   // Strict mode has no oneOf; the gate reports a node that also holds an anyOf.
@@ -382,18 +379,14 @@ function sanitizeWorkflowAgentReportSchemaNode(schema: unknown, strict = true): 
       }
     }
   } else if (strict && isObjectType(obj.type)) {
+    // No properties, so nothing to require: the gate reports a strict object that requires a
+    // name it does not declare.
     obj.additionalProperties = false;
-    if (!Array.isArray(obj.required)) {
-      obj.required = [];
-    }
+    obj.required = [];
   }
 
-  if (Array.isArray(obj.items)) {
-    for (const itemSchema of obj.items) {
-      sanitizeWorkflowAgentReportSchemaNode(itemSchema);
-    }
-  } else if (obj.items != null) {
-    sanitizeWorkflowAgentReportSchemaNode(obj.items);
+  for (const itemSchema of [obj.items].flat()) {
+    sanitizeWorkflowAgentReportSchemaNode(itemSchema);
   }
 
   if (Array.isArray(obj.anyOf)) {
