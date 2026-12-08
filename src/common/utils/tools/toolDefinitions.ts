@@ -2759,7 +2759,12 @@ export const TOOL_DEFINITIONS = {
           .positive()
           .nullish()
           .describe("view on a file: 1-based start line"),
-        limit: z.number().int().positive().nullish().describe("view on a file: number of lines"),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .nullish()
+          .describe("view on a file: lines (default one page)"),
         sources: z
           .array(z.string())
           .nullish()
