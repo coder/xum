@@ -139,12 +139,38 @@ extension DemoServer {
         case "workspace/executeBash": return executeBash(id, body)
         case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
         case "workspace/getAdditionalSystemContext": return id.map { .ok(state.systemContext[$0] ?? ["content": "", "enabled": true]) } ?? .badRequest
+        case "workspace/heartbeat/get": return id.flatMap(state.workspace).map { .ok($0["heartbeat"] ?? .null) } ?? Self.workspaceNotFound
+        case "workspace/heartbeat/set": return setHeartbeat(id, body)
         case "workspace/setAdditionalSystemContext":
             guard let id, let content = body?["content"]?.string, let enabled = body?["enabled"]?.bool else { return .badRequest }
             let saved: JSONValue = ["content": .string(content), "enabled": .bool(enabled)]
             state.systemContext[id] = saved
             return .ok(saved)
         default: return nil
+        }
+    }
+
+    /// workspaceOperations.ts setWorkspaceHeartbeat: a present null clears the interval, trigger
+    /// or when-busy and an absent key keeps it; an empty message clears the custom one. Saved
+    /// sparse, as `heartbeat.get` answers.
+    private func setHeartbeat(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let body = body?.object, let enabled = body["enabled"]?.bool else { return .badRequest }
+        if let ms = body["intervalMs"]?.double,
+           ms.rounded() != ms || !(Double(HeartbeatSettings.minMinutes * 60_000)...Double(HeartbeatSettings.maxMinutes * 60_000)).contains(ms) {
+            return .badRequest
+        }
+        return edit(id) { metadata in
+            var next = metadata["heartbeat"]?.object ?? [:]
+            next["enabled"] = .bool(enabled)
+            for key in ["intervalMs", "trigger", "whenBusy"] where body.keys.contains(key) {
+                next[key] = body[key].flatMap { $0.isNull ? nil : $0 }
+            }
+            if let message = body["message"]?.string {
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                next["message"] = trimmed.isEmpty ? nil : .string(trimmed)
+            }
+            if let mode = body["contextMode"], !mode.isNull { next["contextMode"] = mode }
+            return metadata.setting("heartbeat", .object(next))
         }
     }
 
