@@ -211,14 +211,15 @@ function canonical(value: unknown): string {
 }
 
 /** The driver's text of a value production returned: functions and `undefined` stay visible. */
+const UNDEFINED_TEXT = "[undefined]";
 const encode = (value: unknown): string =>
   JSON.stringify(value, (_key, inner: unknown) =>
     typeof inner === "function"
       ? `[function ${(inner as { name?: string }).name ?? ""}]`
       : inner === undefined
-        ? "[undefined]"
+        ? UNDEFINED_TEXT
         : inner
-  ) ?? "[undefined]";
+  ) ?? UNDEFINED_TEXT;
 const decode = (text: string): unknown => JSON.parse(text) as unknown;
 
 // ---------------------------------------------------------------------------------------------
@@ -3247,12 +3248,12 @@ const isGateResult = (value: unknown): value is { success: boolean; errors?: unk
   isRecord(value) &&
   typeof value.success === "boolean" &&
   (value.success || Array.isArray(value.errors));
+/** Whether an error, as the driver encoded it, names a path and a message (an undefined one is text). */
 const namesPathAndMessage = (error: unknown): boolean =>
   isRecord(error) &&
-  typeof error.path === "string" &&
-  error.path !== "" &&
-  typeof error.message === "string" &&
-  error.message !== "";
+  [error.path, error.message].every(
+    (part) => typeof part === "string" && part !== "" && part !== UNDEFINED_TEXT
+  );
 
 oracleProperty({
   id: "json-schema-subset-reported",
@@ -3699,6 +3700,29 @@ oracleProperty({
             : observation
         ),
     },
+    {
+      // The driver writes an undefined path as text; that text names no path.
+      name: "the host rejects without naming a path",
+      law: "host result",
+      history: { constructed: "a value that breaks every kind of rule" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "host results"
+            ? {
+                ...observation,
+                value: (observation.value as Outcome<HostCall>[]).map((call): Outcome<HostCall> => {
+                  if ("threw" in call) return call;
+                  const result = decode(call.returned.result) as { errors?: JsonObject[] };
+                  const errors = result.errors?.map((error) => ({
+                    ...error,
+                    path: UNDEFINED_TEXT,
+                  }));
+                  return { returned: { ...call.returned, result: encode({ ...result, errors }) } };
+                }),
+              }
+            : observation
+        ),
+    },
   ],
 });
 
@@ -3706,6 +3730,38 @@ oracleProperty({
 // "idempotent": a sanitizer normalizes, so a second pass changes nothing, and every entry point
 // gives the same provider schema.
 // ---------------------------------------------------------------------------------------------
+
+/** Each entry point's sanitization of the plan's schema, as the driver's text. */
+function sanitizations(plan: SchemaPlan): Record<string, string> {
+  if (plan.path === "workflow") {
+    const once = sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema));
+    return {
+      once: encode(once),
+      again: encode(sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema))),
+      twice: encode(sanitizeWorkflowAgentReportSchemaForOpenAI(once)),
+    };
+  }
+  const declared = declaredToolInputSchema(copy(plan.schema));
+  const once = sanitizeJsonSchemaForOpenAI(copy(declared));
+  const tool = dynamicTool({
+    description: "oracle",
+    inputSchema: jsonSchema(copy(declared) as never),
+    execute: () => Promise.resolve(null),
+  });
+  const first = sanitizeMCPToolsForOpenAI({ oracle: tool as Tool }).oracle;
+  const second = sanitizeMCPToolsForOpenAI({ oracle: first }).oracle;
+  const legacy = sanitizeMCPToolsForOpenAI({
+    oracle: { parameters: copy(declared) } as unknown as Tool,
+  }).oracle;
+  return {
+    once: encode(once),
+    again: encode(sanitizeJsonSchemaForOpenAI(copy(declared))),
+    twice: encode(sanitizeJsonSchemaForOpenAI(once)),
+    tool: encode((first.inputSchema as { jsonSchema: unknown }).jsonSchema),
+    "tool twice": encode((second.inputSchema as { jsonSchema: unknown }).jsonSchema),
+    parameters: encode((legacy as unknown as { parameters: unknown }).parameters),
+  };
+}
 
 const IDEMPOTENT_STATES = [
   "a workflow schema",
@@ -3740,40 +3796,16 @@ oracleProperty({
   reached: (plan) => schemaStates(plan),
   model: () => undefined,
   driver: (plan, observe) => {
-    if (plan.path === "workflow") {
-      const once = sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema));
-      observe("sanitized", {
-        once: encode(once),
-        again: encode(sanitizeWorkflowAgentReportSchemaForOpenAI(copy(plan.schema))),
-        twice: encode(sanitizeWorkflowAgentReportSchemaForOpenAI(once)),
-      });
-      return;
-    }
-    const declared = declaredToolInputSchema(copy(plan.schema));
-    const once = sanitizeJsonSchemaForOpenAI(copy(declared));
-    const tool = dynamicTool({
-      description: "oracle",
-      inputSchema: jsonSchema(copy(declared) as never),
-      execute: () => Promise.resolve(null),
-    });
-    const first = sanitizeMCPToolsForOpenAI({ oracle: tool as Tool }).oracle;
-    const second = sanitizeMCPToolsForOpenAI({ oracle: first }).oracle;
-    const legacy = sanitizeMCPToolsForOpenAI({
-      oracle: { parameters: copy(declared) } as unknown as Tool,
-    }).oracle;
-    observe("sanitized", {
-      once: encode(once),
-      again: encode(sanitizeJsonSchemaForOpenAI(copy(declared))),
-      twice: encode(sanitizeJsonSchemaForOpenAI(once)),
-      tool: encode((first.inputSchema as { jsonSchema: unknown }).jsonSchema),
-      "tool twice": encode((second.inputSchema as { jsonSchema: unknown }).jsonSchema),
-      parameters: encode((legacy as unknown as { parameters: unknown }).parameters),
-    });
+    // A throw is an observation too: an entry point that throws has no sanitization to compare.
+    const sanitized = attempt(() => sanitizations(plan));
+    observe("sanitized", "threw" in sanitized ? { threw: sanitized.threw } : sanitized.returned);
   },
   check: (_plan, observations) => {
     const sanitized = observed<Record<string, string>>(observations, "sanitized");
     if (sanitized === undefined)
       return violation("sanitized", "the driver recorded nothing", "idempotent");
+    if (sanitized.threw !== undefined)
+      return violation("sanitized", `a sanitization threw ${sanitized.threw}`, "idempotent");
     const once = decode(sanitized.once);
     for (const [entry, text] of Object.entries(sanitized)) {
       const differ = differs(
@@ -3788,6 +3820,16 @@ oracleProperty({
     return pass;
   },
   calibrations: [
+    {
+      name: "a sanitization throws",
+      law: "idempotent",
+      history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: { threw: "TypeError: Cannot read properties of undefined (reading 'jsonSchema')" },
+        })),
+    },
     {
       name: "a repeat run appends a second null branch",
       law: "idempotent",
