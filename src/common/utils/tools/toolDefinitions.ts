@@ -2763,9 +2763,7 @@ export const TOOL_DEFINITIONS = {
           .int()
           .positive()
           .nullish()
-          .describe(
-            "view on a file: number of lines. Without it a long file returns one page and a trailer naming the next offset"
-          ),
+          .describe("view on a file: lines (default one page)"),
         sources: z
           .array(z.string())
           .nullish()
