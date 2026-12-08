@@ -275,6 +275,8 @@ struct QuestionCard: View {
                 // field's last line, where the caret is, in view.
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in followOther(proxy) }
                 .onChange(of: otherFocused) { followOther(proxy) }
+                // A scroll during the keyboard's animation lands short of the field's bottom.
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in followOther(proxy) }
                 // Each question opens at its text, not at the offset the last one was left at.
                 .onChange(of: index) { proxy.scrollTo(Self.bodyID, anchor: .top) }
             }
