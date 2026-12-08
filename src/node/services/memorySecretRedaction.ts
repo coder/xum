@@ -944,56 +944,72 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
   return trimmed;
 }
 
-/** Whether a value holds an even number of quotes like its close before `pos` (see `closesAtKey`). */
-interface QuoteParity {
+/**
+ * Where a value's walk through its shell argument's quotes stands before `pos` (see
+ * `closesAtKey`): inside the argument's quotes, outside them, or in a single-quoted segment
+ * outside them.
+ */
+interface ArgumentQuoting {
   pos: number;
-  even: boolean;
+  quote: "inside" | "outside" | "segment";
 }
 
 /**
  * True when the quote at `at`, where a value ends at its frame's close and a key's quoted value
- * opens, closes the frame as a shell reads the quotes: behind an even number of quotes like it, at
- * its depth, since the value's start. The key's closing quote opens the frame again, and the shell
- * glues what follows onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader
- * takes `"\n` for a close and a line break). The reader reads on past a quote that a value
- * character follows (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: behind an
- * odd number, the quote at `at` opens a quoted segment of the argument, the key's value, and the
- * text behind its close stays. Between double-quoted parts of the argument (odd), a raw single
- * quote opens a segment that holds its double quotes as text, so the count skips to the segment's
- * close (`"Cookie: a"b'c"d'"password="\nbar" <value>"` closes the argument at the key's value),
- * and a segment that does not close before `at` holds the quote there. A double-quoted segment
- * does the same in a single-quoted argument, but JSON.stringify escapes `"` and never `'`, so a
- * `'` frame's quote does not tell at which depth a `"` opens a segment, and only double-quoted
- * frames skip. A value meets only its own frame's closes, so the quote is the same on each call,
- * and `parity` goes on from where the last call stopped: each quote counts once.
+ * opens, opens no quoted segment of the argument's word, as a shell reads the quotes from the
+ * value's start. Inside the argument's quotes (behind an even number of quotes like it, at its
+ * depth) it closes the argument, the key's closing quote opens it again, and the shell glues what
+ * follows onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader takes `"\n`
+ * for a close and a line break). The reader reads on past a quote that a value character follows
+ * (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: outside the argument's
+ * quotes, the quote at `at` opens a quoted segment of the word, the key's value, and the text
+ * behind its close stays. Outside them a raw single quote opens a segment that holds double quotes
+ * as text up to its close (`"Cookie: a"b'c"d'"password="\nbar" <value>"` closes the argument at the
+ * key's value). In a segment that holds the quote at `at`, the key's value and what follows it are
+ * the word's text, so the value reads on behind the key's value, as it does inside the argument's
+ * quotes. A double-quoted segment does the same in a single-quoted argument, but JSON.stringify
+ * escapes `"` and never `'`, so a `'` frame's quote does not tell at which depth a `"` opens a
+ * segment, and only double-quoted frames have segments. A value meets only its own frame's closes,
+ * so the quote is the same on each call, and `quoting` goes on from where the last call stopped:
+ * each character is read once.
  */
-function closesAtKey(text: string, at: number, parity: QuoteParity): boolean {
+function closesAtKey(text: string, at: number, quoting: ArgumentQuoting): boolean {
   const depthRun = runLength(text, at);
   const quote = text.charAt(at + depthRun);
   for (;;) {
-    const run = runLength(text, parity.pos);
+    const run = runLength(text, quoting.pos);
     // A run that reaches `at` is the close's own.
-    if (parity.pos + run >= at) return parity.even;
-    const char = text.charAt(parity.pos + run);
-    if (char === quote && isDepthRun(run, depthRun)) parity.even = !parity.even;
-    else if (opensSingleQuotedSegment(parity, quote, char, run)) {
-      const close = text.indexOf("'", parity.pos + 1);
-      if (close === -1 || close >= at) return parity.even;
-      // With no run, the step below goes on past the segment's close.
-      parity.pos = close;
-    }
-    parity.pos += run + 1;
+    if (quoting.pos + run >= at) return quoting.quote !== "outside";
+    const char = text.charAt(quoting.pos + run);
+    quoting.quote = quoteBehind(quoting.quote, char, run, quote, depthRun);
+    quoting.pos += run + 1;
   }
+}
+
+/** Where the walk stands behind `char`, which `run` backslashes precede (see `closesAtKey`). */
+function quoteBehind(
+  current: ArgumentQuoting["quote"],
+  char: string,
+  run: number,
+  quote: string,
+  depthRun: number
+): ArgumentQuoting["quote"] {
+  // Nothing escapes in a single-quoted segment, so its first `'` closes it.
+  if (current === "segment") return char === "'" ? "outside" : "segment";
+  if (char === quote && isDepthRun(run, depthRun)) {
+    return current === "inside" ? "outside" : "inside";
+  }
+  return opensSingleQuotedSegment(current, quote, char, run) ? "segment" : current;
 }
 
 /** Whether `char`, behind `run` backslashes, opens a single-quoted segment (see `closesAtKey`). */
 function opensSingleQuotedSegment(
-  parity: QuoteParity,
+  current: ArgumentQuoting["quote"],
   quote: string,
   char: string,
   run: number
 ): boolean {
-  return !parity.even && quote === '"' && char === "'" && run === 0;
+  return current === "outside" && quote === '"' && char === "'" && run === 0;
 }
 
 /** The last key value that starts at or before a position (`Span.at`), if any. */
@@ -1013,12 +1029,12 @@ function readThroughKeys(
   value: { start: number; end: number },
   frame: Frame
 ): number {
-  const parity: QuoteParity = { pos: value.start, even: true };
+  const quoting: ArgumentQuoting = { pos: value.start, quote: "inside" };
   let at = value.end;
   for (;;) {
     const key = keyAt(at);
     if (key === undefined || at >= key.at + key.removed) return at;
-    if (key.at === at && !closesAtKey(text, at, parity)) return at;
+    if (key.at === at && !closesAtKey(text, at, quoting)) return at;
     at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
   }
 }
