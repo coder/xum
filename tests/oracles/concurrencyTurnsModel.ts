@@ -1041,6 +1041,7 @@ export const RACE_STATES = [
   "a rejection after the race settled",
   "the default clock",
   "a timeout",
+  "an abort that nothing follows",
 ] as const;
 export function raceReach(plan: RaceHistory): string[] {
   const reached = new Set<string>();
@@ -1065,5 +1066,14 @@ export function raceReach(plan: RaceHistory): string[] {
     reached.add("a rejection after the race settled");
   if (plan.clock === "default") reached.add("the default clock");
   if (outcome.kind === "timeout") reached.add("a timeout");
+  // Only the abort's own cleanup can then remove the listener and cancel the timer: no later
+  // settlement or timer runs the cleanup a second time.
+  if (
+    outcome.kind === "aborted" &&
+    plan.signal === "live" &&
+    plan.before === "pending" &&
+    plan.events.every((event) => event.event === "abort")
+  )
+    reached.add("an abort that nothing follows");
   return [...reached];
 }

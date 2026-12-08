@@ -49,8 +49,9 @@
  * to 6 microtasks or a drain; race histories set a promise state, a signal and a timeout on a fake
  * HostClock, and order the events. Constructed histories put the handoff abort at every offset
  * from 0 to 6, the #5309 barging step, the semaphore's inversion, stale releases, a re-entrant
- * call, 10,000 keys and each rejection value into every campaign. The driver reads the private
- * maps through one cast, and counts unhandled rejections.
+ * call, 10,000 keys, each rejection value, an abort that nothing follows and a rejection after a
+ * pre-aborted call into every campaign. The driver reads the private maps through one cast, and
+ * counts unhandled rejections.
  *
  * Limits: a timeoutMs outside 0 to 2^31-1 is not generated. A semaphore waiter and a caller that
  * took a free slot may resume in either order: one release hands its slot to the waiter, a second
@@ -946,6 +947,18 @@ const RACES = [
       { event: "abort", gap: 0 },
       { event: "reject", gap: 1 },
     ],
+  }),
+  race({
+    name: "an abort that wins over a pending promise and an armed timer",
+    enters: ["an abort that nothing follows"],
+    timeout: 5,
+    events: [{ event: "abort", gap: 1 }],
+  }),
+  race({
+    name: "a pre-aborted signal over a promise that rejects later",
+    enters: ["a rejection after the race settled"],
+    signal: "aborted",
+    events: [{ event: "reject", gap: 1 }],
   }),
   race({
     name: "a pre-aborted signal over a resolved promise",
