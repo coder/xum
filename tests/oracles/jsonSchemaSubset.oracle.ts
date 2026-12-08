@@ -2387,6 +2387,23 @@ const GATE_FEATURES = [
   "a required name under not",
   "an invalid keyword value",
   "a pattern that does not compile",
+  "$ref under additionalItems",
+  "$ref under contains",
+  "$ref under additionalProperties",
+  "$ref under propertyNames",
+  "$ref under if",
+  "$ref under then",
+  "$ref under else",
+  "$ref under tuple items",
+  "$ref under patternProperties",
+  "$ref under definitions",
+  "$ref under $defs",
+  "null subschemas",
+  "an anyOf branch requiring a name it does not declare",
+  "a oneOf branch requiring a name it does not declare",
+  "an allOf property requiring a name it does not declare",
+  "an untyped object requiring a name it does not declare",
+  "a root requiring a name it does not declare",
   "a JSON value",
 ] as const;
 type GateFeature = (typeof GATE_FEATURES)[number];
@@ -2423,6 +2440,13 @@ const SCHEMA_URIS: Partial<Record<GateFeature, string>> = {
   "draft-04 $schema": "http://json-schema.org/draft-04/schema#",
   "garbage $schema": "not a schema",
 };
+
+/** A $ref into the root's definitions, which `resolvable` adds. */
+const REF: JsonObject = { $ref: "#/definitions/x" };
+const resolvable = (schema: JsonObject): JsonObject => ({
+  ...schema,
+  definitions: { x: { type: "string" } },
+});
 
 function gateSchemaOf(input: GateInput): Json {
   const feature = GATE_FEATURES[input.feature];
@@ -2559,6 +2583,45 @@ function gateSchemaOf(input: GateInput): Json {
       return withProperty("v", { type: "nope" });
     case "a pattern that does not compile":
       return withProperty("v", { type: "string", pattern: "(" });
+    // Each $ref below resolves, so only the gate's own rule can report it: Ajv compiles it.
+    case "$ref under additionalItems":
+      return resolvable(withProperty("r", { type: "array", items: [{}], additionalItems: REF }));
+    case "$ref under contains":
+      return resolvable(withProperty("r", { type: "array", contains: REF }));
+    case "$ref under additionalProperties":
+      return resolvable(withProperty("r", { type: "object", additionalProperties: REF }));
+    case "$ref under propertyNames":
+      return resolvable(withProperty("r", { type: "object", propertyNames: REF }));
+    case "$ref under if":
+      return resolvable(withProperty("r", { if: REF }));
+    case "$ref under then":
+      return resolvable(withProperty("r", { if: {}, then: REF }));
+    case "$ref under else":
+      return resolvable(withProperty("r", { if: {}, else: REF }));
+    case "$ref under tuple items":
+      return resolvable(withProperty("r", { type: "array", items: [REF] }));
+    case "$ref under patternProperties":
+      return resolvable(withProperty("r", { type: "object", patternProperties: { "^x": REF } }));
+    case "$ref under definitions":
+      return { ...base, definitions: { d: REF, x: { type: "string" } } };
+    case "$ref under $defs":
+      return resolvable({ ...base, $defs: { d: REF } });
+    case "null subschemas":
+      // Each helper that walks subschemas meets a null: the gate must still return a result.
+      return withProperty("r", { properties: { s: null }, allOf: [null], required: ["s"] });
+    case "an anyOf branch requiring a name it does not declare":
+      return withProperty("r", { anyOf: [{ type: "object", required: ["x"] }] });
+    case "a oneOf branch requiring a name it does not declare":
+      return withProperty("r", { oneOf: [{ type: "object", required: ["x"] }] });
+    case "an allOf property requiring a name it does not declare":
+      return withProperty("r", {
+        type: "object",
+        allOf: [{ properties: { s: { type: "object", required: ["x"] } } }],
+      });
+    case "an untyped object requiring a name it does not declare":
+      return withProperty("r", { properties: { s: {} }, required: ["x"] });
+    case "a root requiring a name it does not declare":
+      return { ...base, required: ["x"] };
     case "a JSON value":
       return input.value;
   }
@@ -2603,7 +2666,8 @@ function gateStates(plan: GateHistory): string[] {
     features.some(
       (feature) =>
         feature.startsWith("$ref") &&
-        !["$ref keyword", "$ref under not", "$ref under dependencies"].includes(feature)
+        feature !== "$ref keyword" &&
+        !feature.startsWith("$ref under")
     )
   )
     states.add("$ref in data or a property name");
