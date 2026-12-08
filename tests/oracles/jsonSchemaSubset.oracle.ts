@@ -3754,8 +3754,8 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
-// "no throw": the sanitizers and the normalizer return on any JSON value, and the installed
-// OpenAI SDK builds a request from every MCP provider schema.
+// "no throw": the sanitizers and the normalizer return on any JSON value, the installed OpenAI
+// SDK builds a request from every MCP provider schema, and the MCP tool takes any arguments.
 // ---------------------------------------------------------------------------------------------
 
 const SIZES = ["as drawn", "2,000 levels deep", "5,001 properties"] as const;
@@ -3829,13 +3829,13 @@ oracleProperty({
     "src/common/utils/tools/schemaSanitizer.ts#sanitizeJsonSchemaForOpenAI",
     "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
     "src/common/utils/tools/workflowReportPayload.ts#normalizeWorkflowAgentReportPayloadForHostSchema",
+    "src/node/services/mcpServerManager.ts#sanitizeMCPToolArgs",
+    "src/node/services/mcpServerManager.ts#rawInputSchema",
   ],
   law: {
     statement:
-      "For every JSON value used as a schema, sanitizeWorkflowAgentReportSchemaForOpenAI, sanitizeJsonSchemaForOpenAI and normalizeWorkflowAgentReportPayloadForHostSchema return. For every MCP server schema, the installed @ai-sdk/openai builds a Responses request from the provider schema without an UnsupportedFunctionalityError.",
-    authority:
-      'AGENTS.md: invalid persisted state is "never allowed to brick a workspace". The SDK rule is observed in installed code: node_modules/@ai-sdk/openai/dist/index.js normalizeOpenAIJsonSchema throws on a boolean or non-string propertyNames. ' +
-      DECISIONS,
+      "For every JSON value used as a schema, sanitizeWorkflowAgentReportSchemaForOpenAI, sanitizeJsonSchemaForOpenAI and normalizeWorkflowAgentReportPayloadForHostSchema return. For every MCP server schema, the installed @ai-sdk/openai builds a Responses request from the provider schema without an UnsupportedFunctionalityError, and for every JSON value as arguments, the MCP tool's execute, with its argument strip, returns.",
+    authority: `AGENTS.md: invalid persisted state is "never allowed to brick a workspace". The SDK rule is observed in installed code: node_modules/@ai-sdk/openai/dist/index.js normalizeOpenAIJsonSchema throws on a boolean or non-string propertyNames. MCP arguments: ${DECIDED_0812}; mcpClient builds the tool with jsonSchema() and no validate, so @ai-sdk/provider-utils safeValidateTypes passes any value through and the model's arguments reach sanitizeMCPToolArgs unchecked. ${DECISIONS}`,
     limits: `Cyclic and non-JSON values are outside the domain: schemas arrive as JSON. So is a schema deeper than this process's JSON.stringify can serialize (2,045 properties levels under Vitest): no request can carry it (${DECIDED_0712}). For the normalizer: ${METHOD_KEY_LIMIT}`,
   },
   histories: {
@@ -3972,6 +3972,13 @@ oracleProperty({
       "OpenAI request",
       "threw" in tool ? tool : outcome(await openAIRequest(tool.returned.provider))
     );
+    const sent: Outcome<null>[] = [];
+    if (!("threw" in tool))
+      for (const value of plan.values) {
+        const record = await tool.returned.send(value);
+        sent.push(record.threw === undefined ? { returned: null } : { threw: record.threw });
+      }
+    observe("MCP arguments", sent);
   },
   check: (plan, observations) => {
     for (const { checkpoint, value } of observations) {
@@ -3983,7 +3990,7 @@ oracleProperty({
         )
           return violation(checkpoint, `${checkpoint} threw ${result.threw}`, "no throw");
     }
-    return observations.length === 4
+    return observations.length === 5
       ? pass
       : violation("OpenAI request", "the driver recorded too few calls", "no throw");
   },
@@ -4001,6 +4008,25 @@ oracleProperty({
                   threw:
                     "AI_UnsupportedFunctionalityError: 'JSON Schema propertyNames that does not use a string schema' functionality not supported.",
                 },
+              }
+            : observation
+        ),
+    },
+    {
+      // The first value sent is null.
+      name: "the MCP tool throws on null arguments",
+      law: "no throw",
+      history: { constructed: "the JSON value null as a schema" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "MCP arguments"
+            ? {
+                ...observation,
+                value: (observation.value as Outcome<null>[]).map((result, index) =>
+                  index === 0
+                    ? { threw: "TypeError: Cannot convert undefined or null to object" }
+                    : result
+                ),
               }
             : observation
         ),
