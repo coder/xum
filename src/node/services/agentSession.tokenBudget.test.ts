@@ -1439,6 +1439,44 @@ describe("AgentSession token-budget lifecycle", () => {
       const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[3].messages);
       expect(sent.some((row) => row.id === window[2].id)).toBe(true);
     });
+
+    describe("with the carry turned off", () => {
+      const carryOff = (h: AgentSessionHarness) =>
+        h.config.updateUserPreferences([{ ai: { tokenBudgetCarrySkills: false } }]);
+      const named = "Skills loaded in the previous window: named-skill. Re-read the ones";
+
+      test("an on-send rollover names the invoked skill in the lead-in and carries no copy", async () => {
+        const h = await setup();
+        await carryOff(h);
+        await writeSkill(h, "named-skill", "Named instructions.");
+        expect(
+          (await h.session.sendMessage("Use the skill", slashSkill("named-skill"))).success
+        ).toBe(true);
+        await settleAt(h, 0, 120_000);
+        expect((await h.session.sendMessage("Unrelated work", options)).success).toBe(true);
+        const { window, labels } = await latestWindow(h);
+        expect(labels).toEqual([...windowStart, "Unrelated work"]);
+        const [, leadIn, user] = window;
+        expect(text(leadIn)).toContain(named);
+        const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[1].messages);
+        expect(sent.map((row) => row.id)).toEqual([leadIn.id, user.id]);
+      });
+
+      test("an emergency rollover names earlier turns' skills in the lead-in and carries none", async () => {
+        const h = await setup({ failure: (attempt) => (attempt === 2 ? exceeded : undefined) });
+        await carryOff(h);
+        await writeSkill(h, "named-skill", "Named instructions.");
+        expect(
+          (await h.session.sendMessage("Use the skill", slashSkill("named-skill"))).success
+        ).toBe(true);
+        await settleAt(h, 0, 1_000);
+        expect((await h.session.sendMessage("Overflowing work", options)).success).toBe(true);
+        expect(h.requests).toHaveLength(3);
+        const { window, labels } = await latestWindow(h);
+        expect(labels).toEqual([...windowStart, "Overflowing work"]);
+        expect(text(window[1])).toContain(named);
+      });
+    });
   });
 
   test.each([

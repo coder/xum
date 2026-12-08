@@ -26,6 +26,7 @@ import type { StreamContextSnapshot, ContextResetReason } from "./types";
 import { CompactionHandler } from "../compactionHandler";
 import { CompactionMonitor } from "../compactionMonitor";
 import { resolveAutoCompactionThreshold } from "@/common/utils/compaction/autoCompactionThreshold";
+import { resolveTokenBudgetCarrySkills } from "@/common/utils/compaction/tokenBudgetCarrySkills";
 import type { ContextManagementDependencies } from "./contextManagementService";
 import type { SessionContextHost } from "./sessionContextHost";
 
@@ -85,14 +86,15 @@ export class SessionContextController {
       (model) => this.autoCompactionThreshold(model)
     );
     this.summarize = new SummarizeStrategy(host, this.continuous);
-    // The threshold is persisted per model (config.json) and resolved once per decision; the
-    // strategy holds no cached copy, so a slider change lands on its next decision.
+    // The threshold (per model) and the skill carry are persisted in config.json and resolved
+    // once per decision; the strategy holds no cached copy, so a change lands on its next one.
     this.tokenBudget = new TokenBudgetStrategy(
       deps,
       host,
       (model) => this.autoCompactionThreshold(model),
       this.compactionHandler,
-      (options) => this.isTokenBudgetActive(options)
+      (options) => this.isTokenBudgetActive(options),
+      () => resolveTokenBudgetCarrySkills(this.deps.config.loadConfigOrDefault().userPreferences)
     );
   }
 

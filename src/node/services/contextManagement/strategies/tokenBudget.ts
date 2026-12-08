@@ -43,8 +43,6 @@ import {
   estimateToolResultTokensForModel,
 } from "../../contextBudgetCounting";
 import {
-  carryInvokedSkillSnapshots,
-  createRolloverPrefix,
   createContextBudgetWarning,
   currentContextWindowId,
   hasRolloverEligibleMessages,
@@ -52,6 +50,7 @@ import {
   estimateLastStepToolResults,
   getLastStepToolResults,
   invokedSkillNames,
+  openRolloverWindow,
   retrySkillSnapshots,
   type ContextWindowRollover,
 } from "../../contextWindowRollover";
@@ -147,7 +146,9 @@ export class TokenBudgetStrategy {
     /** Persisted per-model threshold (fraction, `1` = disabled); resolved once per decision. */
     private readonly resolveThreshold: (model: string) => number,
     private readonly compaction: CompactionHandler,
-    private readonly isActive: (options?: SendMessageOptions) => boolean
+    private readonly isActive: (options?: SendMessageOptions) => boolean,
+    /** Persisted `ai.tokenBudgetCarrySkills`, resolved fresh for each rollover. */
+    private readonly carrySkills: () => boolean
   ) {}
 
   discardFailedCarryover(
@@ -480,11 +481,20 @@ export class TokenBudgetStrategy {
       const access = await this.checkContextBudgetHistoryAccess(options);
       if (!access.success) return access;
     }
+    // This send loads its own skills fresh (materialization skips the sealed window).
+    const opening = rollover
+      ? openRolloverWindow(
+          rollover,
+          history.data,
+          invokedSkillNames(userMessage),
+          this.carrySkills()
+        )
+      : { prefix: [], carriedSkills: [] };
     const freshBudget = await this.checkFreshContextBudget(
       userMessage,
       options.model,
       options,
-      rollover ? createRolloverPrefix(rollover) : []
+      opening.prefix
     );
     if (!freshBudget.success) return freshBudget;
     if (rollover) {
@@ -503,13 +513,7 @@ export class TokenBudgetStrategy {
         userMessage.parts = [{ type: "text", text: "Continue" }];
         userMessage.metadata.muxMetadata = undefined;
       }
-      // This send loads its own skills fresh (materialization skips the sealed window).
-      const turnSkills = invokedSkillNames(userMessage);
-      return Ok({
-        prefix: createRolloverPrefix(rollover),
-        carriedSkills: carryInvokedSkillSnapshots(history.data, (name) => !turnSkills.has(name)),
-        requestAssemblySnapshot: captured.data,
-      });
+      return Ok({ ...opening, requestAssemblySnapshot: captured.data });
     }
     if (shouldRollover) {
       log.warn("Context-budget window is already fresh; skipping duplicate reset", {
@@ -779,9 +783,12 @@ export class TokenBudgetStrategy {
         muxMetadata: { ...muxMetadata, rolloverId: rollover.rolloverId },
       },
     };
+    const { dedupedSkills, requestSkills } = retrySkillSnapshots(input.history, user, preludeIds);
+    const opening = openRolloverWindow(rollover, input.history, requestSkills, this.carrySkills());
     return Ok({
-      prefixRows: createRolloverPrefix(rollover),
-      ...retrySkillSnapshots(input.history, user, preludeIds),
+      prefixRows: opening.prefix,
+      dedupedSkills,
+      carriedSkills: opening.carriedSkills,
       assemblySnapshot: captured.data,
       continuation,
       options: context.options,

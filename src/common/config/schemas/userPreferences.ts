@@ -159,6 +159,8 @@ export const UserPreferencesSchema = z.object({
           z.number().min(AUTO_COMPACTION_THRESHOLD_MIN).max(AUTO_COMPACTION_THRESHOLD_STORAGE_MAX)
         )
         .optional(),
+      /** Read through resolveTokenBudgetCarrySkills: missing means on. */
+      tokenBudgetCarrySkills: z.boolean().optional(),
     })
     .optional(),
   workspaceCreation: z
