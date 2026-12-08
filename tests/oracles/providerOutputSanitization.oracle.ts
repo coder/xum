@@ -1960,10 +1960,6 @@ const reachedAmong =
 // Calibrations' wrong answers: each rewrites one observation of a clean trace.
 // ---------------------------------------------------------------------------------------------
 
-const OWNS = [
-  "src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput",
-] as const;
-
 function rewrite(
   trace: readonly Observation[],
   checkpoint: string,
