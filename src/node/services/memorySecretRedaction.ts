@@ -944,6 +944,34 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
   return trimmed;
 }
 
+/** Whether an even number of a frame's quotes stand in a value before `pos` (see `closesAtKey`). */
+interface QuoteParity {
+  pos: number;
+  even: boolean;
+}
+
+/**
+ * True when the frame closes at `at`, where a value ends and a key's quoted value opens with the
+ * same quote, as a shell reads the quotes: behind an even number of the frame's quotes since the
+ * value's start. The key's closing quote opens the frame again, and the shell glues what follows
+ * onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader takes `"\n` for a
+ * close and a line break). The reader reads on past a quote that a value character follows
+ * (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: behind an odd number, the quote
+ * at `at` opens a quoted segment of the argument, the key's value, and the text behind its close
+ * stays. `parity` goes on from where the last call stopped, so each quote is counted once.
+ */
+function closesAtKey(text: string, at: number, frame: Frame, parity: QuoteParity): boolean {
+  for (;;) {
+    const run = runLength(text, parity.pos);
+    // A run that reaches `at` is the close's own.
+    if (parity.pos + run >= at) return parity.even;
+    if (text.charAt(parity.pos + run) === frame?.quote && isDepthRun(run, frame.run)) {
+      parity.even = !parity.even;
+    }
+    parity.pos += run + 1;
+  }
+}
+
 /** The key pass's values in a text, in order and apart, and where each starts. */
 interface KeyValues {
   spans: readonly Span[];
@@ -955,9 +983,10 @@ interface KeyValues {
  * key pass's values (`keys`). A value cannot end inside a key's value, which the key pass reads
  * whole (a quoted value across a line break, `Cookie: a"password="foo\nbar" <value>`): the value goes
  * on behind the key's value to its frame's end, as main's reader read it behind the key's marker.
- * Only the last key that starts before the end can hold it. A key that starts at the name or before
- * it holds the header (`password="Cookie: sid=<value>\nbar" and more`): the key pass takes the
- * header with the key's value, so the header's value ends there, and the text behind stays.
+ * Only the last key that starts before the end can hold it, or one that opens at the end, when the
+ * frame closes there (see `closesAtKey`). A key that starts at the name or before it holds the header
+ * (`password="Cookie: sid=<value>\nbar" and more`): the key pass takes the header with the key's
+ * value, so the header's value ends there, and the text behind stays.
  */
 function readThroughKeys(
   text: string,
@@ -967,11 +996,13 @@ function readThroughKeys(
   frame: Frame
 ): number {
   const first = lastAtOrBefore(keys.starts, name) + 1;
+  const parity: QuoteParity = { pos: value.start, even: true };
   let at = value.end;
   for (;;) {
-    const index = lastAtOrBefore(keys.starts, at - 1);
+    const index = lastAtOrBefore(keys.starts, at);
     const key = keys.spans[index];
     if (index < first || at >= key.at + key.removed) return at;
+    if (key.at === at && !closesAtKey(text, at, frame, parity)) return at;
     at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
   }
 }
@@ -1160,11 +1191,11 @@ function runRedactionPasses(
   // reads to the argument's quote and on through `Cookie:`), and a header's value can take a key's
   // name (`"Cookie:="=password=" <value>` reads on to the quote behind `password=`). The reader
   // adds the rest of a value that the regex ended early (at a quote, a `]` or a marker inside it).
-  // The reader reads on behind a key's value that a header's value would end inside (see
-  // `readCookieHeaders`), and it also reads the key pass's output, as main's reader did, for the
-  // headers whose frame the key's value changes (see `readsBehindKeys`): in a JSON string, the value of
-  // `password=:'Cookie:\n<value>` stops at the escaped line break in this text, and reads through it
-  // behind `password=[redacted]'`.
+  // The reader reads on behind a key's value that a header's value would end inside, or that opens
+  // at the frame's close the header's value ends at (see `readThroughKeys`), and it also reads the
+  // key pass's output, as main's reader did, for the headers whose frame the key's value changes
+  // (see `readsBehindKeys`): in a JSON string, the value of `password=:'Cookie:\n<value>` stops at
+  // the escaped line break in this text, and reads through it behind `password=[redacted]'`.
   const keyEdits = keyValueEdits(redacted, fromRegex);
   const shared = readCookieHeaders(redacted, keyEdits);
   const reads = [...shared, ...readsBehindKeys(shared, writeMarkers(redacted, keyEdits, []))];
