@@ -63,6 +63,28 @@ async function observe(
   }
 }
 
+/**
+ * The frozen locator's result, without the one field today's drops on purpose. The frozen copy
+ * gives a readable reset floor's start the floor row's publication id; today's gives it none
+ * (only the two-pass floor read reaches that start, and it keeps only the rows). That start is
+ * the frozen copy's only "unreadable-reset" start with its own `boundaryPublicationId` key: its
+ * start of an unreadable run has none. So the field leaves only that start of the reference, and
+ * production's result is compared as it is: today's floor start must carry no publication id, and
+ * every other start must match the frozen copy's exactly.
+ */
+function withoutFloorPublicationId(reference: Observation): Observation["result"] {
+  const result = reference.result;
+  if (
+    !("boundary" in result) ||
+    result.boundary.kind !== "unreadable-reset" ||
+    !("boundaryPublicationId" in result)
+  )
+    return result;
+  const floor = { ...result };
+  delete floor.boundaryPublicationId;
+  return floor;
+}
+
 /** The first difference between two observations, or null when they match. */
 function difference(production: Observation, reference: Observation): string | null {
   // The frozen locator reports a stop as a kind of its own. Today's reports it as "exhausted" (no
@@ -74,18 +96,7 @@ function difference(production: Observation, reference: Observation): string | n
     reference.result.kind === "stopped" &&
     "kind" in production.result &&
     production.result.kind === "exhausted";
-  // The frozen locator also gives a readable reset floor's start the floor row's publication id.
-  // Today's gives it none: only the two-pass floor read reaches that start, and it keeps only the
-  // rows. Every other field of that start, and every other start, must still match.
-  const expected =
-    "boundary" in reference.result && reference.result.boundary.kind === "unreadable-reset"
-      ? { ...reference.result, boundaryPublicationId: undefined }
-      : reference.result;
-  const actual =
-    "boundary" in production.result && production.result.boundary.kind === "unreadable-reset"
-      ? { ...production.result, boundaryPublicationId: undefined }
-      : production.result;
-  if (!stopped && !Bun.deepEquals(actual, expected, true))
+  if (!stopped && !Bun.deepEquals(production.result, withoutFloorPublicationId(reference), true))
     return `result ${JSON.stringify(production.result)} != ${JSON.stringify(reference.result)}`;
   const count = Math.max(production.rows.length, reference.rows.length);
   for (let i = 0; i < count; i++) {
