@@ -33,11 +33,10 @@ struct Composer: View {
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
     var onSendAfterTurn: (() -> Void)?
     var onStop: () -> Void
-    /// Each change focuses the field (the plan card's Revise).
-    var focusRequest = 0
-    /// A sheet covers the composer. Its focus must end with the sheet's arrival: SwiftUI keeps
-    /// it otherwise, and the keyboard comes back over the sheet when a menu there opens.
-    var covered = false
+    /// Focus asks for the field (the plan card's Revise), blur ends its focus: a tap elsewhere
+    /// in the chat, or a sheet's arrival. SwiftUI keeps a covered field's focus, and the
+    /// keyboard came back over the sheet when a menu there opened.
+    var focusRequester: ComposerFocusRequester?
     /// The context ring opens the workspace's Stats.
     var onContext: (() -> Void)?
 
@@ -97,8 +96,9 @@ struct Composer: View {
         }
         .padding(.init(top: 12, leading: 14, bottom: 8, trailing: 10))
         .glassRect(26)
-        .onChange(of: focusRequest) { focused = true }
-        .onChange(of: covered) { if covered { focused = false } }
+        .onChange(of: focusRequester?.requests ?? ComposerFocusRequests()) { old, new in
+            if let focus = ComposerFocusRequests.resolve(from: old, to: new) { focused = focus }
+        }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }

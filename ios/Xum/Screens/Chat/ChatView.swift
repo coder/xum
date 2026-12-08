@@ -60,7 +60,7 @@ struct ChatView: View {
     @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
-    @State private var composerFocus = 0
+    @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
     /// The reader's own toggles of hyper density's work bundles, by message id.
@@ -213,6 +213,7 @@ struct ChatView: View {
         }
         .frame(width: 360)
         .frame(maxHeight: .infinity)
+        .background { TapObserver { composerFocus.blur() } }
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
         .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
@@ -222,7 +223,7 @@ struct ChatView: View {
     private func askAbout(_ reference: String) {
         guard let store else { return }
         store.draft.setText(StepText.appending(reference, to: store.draft.text))
-        composerFocus += 1
+        composerFocus.focus()
     }
 
     private func steps(around tool: ToolCall) -> [ToolCall] {
@@ -257,6 +258,9 @@ struct ChatView: View {
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
+            .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo, sheet: sizeClass != .regular)) { old, new in
+                if new.takesFocus(from: old) { composerFocus.blur() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             // The window's height without the keyboard: the field is shorter on a short window (D1).
@@ -505,6 +509,7 @@ struct ChatView: View {
                 topSafeArea: topSafeArea,
                 bottomSafeArea: bottomSafeArea,
                 onScrolledChange: { transcriptScrolled = $0 },
+                onTap: { composerFocus.blur() },
                 onJumpToEndChange: { offersJumpToEnd = $0 }
             ) { id in
                 if id == TranscriptCollection.olderID {
@@ -768,7 +773,7 @@ struct ChatView: View {
                 },
                 onRevise: {
                     revisingPlan = true
-                    composerFocus += 1
+                    composerFocus.focus()
                 },
                 onStartHere: {
                     try await store.startHere(plan: tool, planFile: planFile?.toolId == tool.id ? planFile?.content : nil)
@@ -866,8 +871,7 @@ struct ChatView: View {
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
-                    focusRequest: composerFocus,
-                    covered: sizeClass != .regular && (showInfo || selectedTool != nil || openActivity != nil),
+                    focusRequester: composerFocus,
                     onContext: { openInfo() }
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
