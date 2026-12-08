@@ -2,9 +2,16 @@ import { tool } from "ai";
 import { nodeClock } from "@/node/utils/hostClock";
 
 import { getErrorMessage } from "@/common/utils/errors";
-import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
+import type {
+  ToolConfiguration,
+  ToolFactory,
+  WorkflowResumeServiceInput,
+} from "@/common/utils/tools/tools";
 import { isTerminalWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
-import { getWorkflowCheckpointRetryEligibility } from "@/common/utils/workflowRetryEligibility";
+import {
+  describeFailedWorkflowRunRecovery,
+  getWorkflowCheckpointRetryEligibility,
+} from "@/common/utils/workflowRetryEligibility";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import {
   WorkflowResumeToolResultSchema,
@@ -12,6 +19,7 @@ import {
 } from "@/common/utils/tools/toolDefinitions";
 import { isWorkflowRunAlreadyActiveError } from "@/node/services/workflows/WorkflowRunner";
 import { isWorkflowRunTaskId } from "./taskId";
+import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import {
   emitWorkflowRunAttachedEvent,
   parseToolResult,
@@ -21,31 +29,16 @@ import {
 
 type WorkflowResumeMode = "resume" | "retry_from_checkpoint";
 
-interface WorkflowResumeService {
-  getRun(input: { workspaceId: string; runId: string }): Promise<unknown>;
-  resumeRun(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-    abortSignal?: AbortSignal;
-  }): Promise<{ runId: string; status: string; result: unknown }>;
-  resumeRunInBackground(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-  }): Promise<{ runId: string; status: string; result: unknown }>;
-  retryRunFromCheckpoint(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-    abortSignal?: AbortSignal;
-  }): Promise<{ runId: string; status: string; result: unknown }>;
-  retryRunFromCheckpointInBackground(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-  }): Promise<{ runId: string; status: string; result: unknown }>;
-}
+type WorkflowResumeService = Required<
+  Pick<
+    NonNullable<ToolConfiguration["workflowService"]>,
+    | "getRun"
+    | "resumeRun"
+    | "resumeRunInBackground"
+    | "retryRunFromCheckpoint"
+    | "retryRunFromCheckpointInBackground"
+  >
+>;
 
 function requireWorkflowResumeService(config: ToolConfiguration): WorkflowResumeService {
   const workflowService = config.workflowService;
@@ -99,7 +92,11 @@ function getLatestWorkflowResult(run: WorkflowRunRecord): unknown {
  * followed the last durable event, so it must be requested explicitly — see the user rationale
  * captured in this tool's description.
  */
-function assertRunStatusAllowsMode(run: WorkflowRunRecord, mode: WorkflowResumeMode): void {
+function assertRunStatusAllowsMode(
+  run: WorkflowRunRecord,
+  mode: WorkflowResumeMode,
+  correctedScript: boolean
+): void {
   if (mode === "retry_from_checkpoint") {
     if (run.status !== "failed") {
       throw new Error(
@@ -107,24 +104,76 @@ function assertRunStatusAllowsMode(run: WorkflowRunRecord, mode: WorkflowResumeM
           "Use mode 'resume' (or omit mode) for interrupted or crash-orphaned runs."
       );
     }
-    const eligibility = getWorkflowCheckpointRetryEligibility(run);
+    const eligibility = getWorkflowCheckpointRetryEligibility(run, { correctedScript });
     if (!eligibility.canRetry) {
+      const recovery = describeFailedWorkflowRunRecovery(run);
+      // When no script can continue the run, the recovery text gives that reason itself.
       throw new Error(
-        `${eligibility.reason ?? "Workflow run cannot be retried from checkpoint"}. ` +
-          "Start a fresh run with workflow_run instead."
+        getWorkflowCheckpointRetryEligibility(run, { correctedScript: true }).canRetry
+          ? `${eligibility.reason ?? "Workflow run cannot be retried from checkpoint"}. ${recovery}`
+          : recovery
       );
     }
     return;
   }
 
   if (run.status === "failed") {
-    const eligibility = getWorkflowCheckpointRetryEligibility(run);
     throw new Error(
-      `Workflow run failed: ${run.id}. Resume only continues interrupted or crash-orphaned runs. ` +
-        (eligibility.canRetry
-          ? "Retry it from the last durable checkpoint with mode 'retry_from_checkpoint' (re-executes work after the checkpoint), or start a fresh run with workflow_run."
-          : `It cannot be retried from checkpoint (${eligibility.reason ?? "ineligible"}); start a fresh run with workflow_run.`)
+      `Workflow run failed: ${run.id}. Resume without a script only continues interrupted or crash-orphaned runs. ` +
+        describeFailedWorkflowRunRecovery(run)
     );
+  }
+}
+
+/**
+ * The error of a resumed run that failed again, with what is left of the run, as workflow_run
+ * says it for a first failure. A dispatch refused before its runner started appended no event
+ * and keeps its own error.
+ */
+async function describeResumeFailure(
+  service: WorkflowResumeService,
+  input: WorkflowResumeServiceInput,
+  eventsBefore: number,
+  error: unknown
+): Promise<unknown> {
+  const run = await getWorkflowRunForWorkspace(service, input.workspaceId, input.runId).catch(
+    () => null
+  );
+  if (run?.status !== "failed" || run.events.length === eventsBefore) {
+    return error;
+  }
+  return new Error(`${getErrorMessage(error)}. ${describeFailedWorkflowRunRecovery(run)}`, {
+    cause: error,
+  });
+}
+
+async function dispatchWorkflowResume(
+  service: WorkflowResumeService,
+  mode: WorkflowResumeMode,
+  input: WorkflowResumeServiceInput,
+  options: { background: boolean; abortSignal: AbortSignal | undefined; eventsBefore: number }
+): Promise<{ runId: string; status: string; result: unknown }> {
+  const foregroundInput = {
+    ...input,
+    ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
+  };
+  try {
+    if (mode === "retry_from_checkpoint") {
+      return options.background
+        ? await service.retryRunFromCheckpointInBackground(input)
+        : await service.retryRunFromCheckpoint(foregroundInput);
+    }
+    return options.background
+      ? await service.resumeRunInBackground(input)
+      : await service.resumeRun(foregroundInput);
+  } catch (error: unknown) {
+    if (isWorkflowRunAlreadyActiveError(error, input.runId)) {
+      // Keep the lease diagnostics (owner, freshness) the runner put in the message.
+      throw new Error(
+        `${getErrorMessage(error)}. It does not need resuming — await it with task_await.`
+      );
+    }
+    throw await describeResumeFailure(service, input, options.eventsBefore, error);
   }
 }
 
@@ -149,7 +198,10 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
         throw new Error(`Workflow run not found in this workspace: ${runId}`);
       }
 
-      const mode: WorkflowResumeMode = args.mode ?? "resume";
+      const hasScript = args.script_path != null || args.script_source != null;
+      // A corrected script is itself the explicit request to continue a failed run.
+      const mode: WorkflowResumeMode =
+        hasScript && run.status === "failed" ? "retry_from_checkpoint" : (args.mode ?? "resume");
       // Wall clock: the sidecar stores it as createdAtMs beside WorkflowService times (#7282).
       const invocationStartedAtMs = nodeClock.nowMs();
 
@@ -190,7 +242,8 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
         );
       }
 
-      assertRunStatusAllowsMode(run, mode);
+      assertRunStatusAllowsMode(run, mode, hasScript);
+      const script = hasScript ? await resolveToolWorkflowScript(config, args) : undefined;
 
       await emitWorkflowRunAttachedEvent({
         config,
@@ -200,39 +253,21 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
         run,
       });
 
-      const dispatchInput = {
-        workspaceId,
-        runId,
-        projectTrusted: config.trusted === true,
-      };
-      let dispatched: { runId: string; status: string; result: unknown };
-      try {
-        if (mode === "retry_from_checkpoint") {
-          dispatched =
-            args.run_in_background === true
-              ? await workflowService.retryRunFromCheckpointInBackground(dispatchInput)
-              : await workflowService.retryRunFromCheckpoint({
-                  ...dispatchInput,
-                  ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
-                });
-        } else {
-          dispatched =
-            args.run_in_background === true
-              ? await workflowService.resumeRunInBackground(dispatchInput)
-              : await workflowService.resumeRun({
-                  ...dispatchInput,
-                  ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
-                });
+      const dispatched = await dispatchWorkflowResume(
+        workflowService,
+        mode,
+        {
+          workspaceId,
+          runId,
+          projectTrusted: config.trusted === true,
+          ...(script != null ? { script } : {}),
+        },
+        {
+          background: args.run_in_background === true,
+          abortSignal: options.abortSignal,
+          eventsBefore: run.events.length,
         }
-      } catch (error: unknown) {
-        if (isWorkflowRunAlreadyActiveError(error, runId)) {
-          // Keep the lease diagnostics (owner, freshness) the runner put in the message.
-          throw new Error(
-            `${getErrorMessage(error)}. It does not need resuming — await it with task_await.`
-          );
-        }
-        throw error;
-      }
+      );
 
       // Background-style resumes outlive this turn; persist provenance so the run is
       // rediscoverable (task_await/task_list) and its terminal result re-engages the agent.

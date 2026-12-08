@@ -3421,7 +3421,7 @@ export class StreamingMessageAggregator {
    * When a new boundary arrives, existing messages still represent older epochs.
    * Prune every existing message with a lower sequence than the incoming boundary
    * so once the incoming boundary is appended, the transcript matches fresh loads
-   * from getHistoryFromLatestBoundary(skip=0). Older epochs remain accessible via
+   * from getHistoryFromLatestBoundary(). Older epochs remain accessible via
    * Load More.
    */
   private pruneBeforeLatestBoundary(incomingBoundary: MuxMessage): void {

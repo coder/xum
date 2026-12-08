@@ -45,10 +45,6 @@ interface Transaction {
 }
 const transactions = new AsyncLocalStorage<Transaction>();
 
-export function invalidateHistoryAppendProvenance(): void {
-  const transaction = transactions.getStore();
-  if (transaction?.active) transaction.certified = false;
-}
 /** Canonical string identity of a receipt: fixed key order, so equal receipts give equal keys. */
 export function historyAppendReceiptKey(receipt: HistoryAppendReceipt): string {
   const stamp = (s: HistoryFileStamps["chat"]) =>
@@ -64,10 +60,62 @@ function sameStamps(a: HistoryFileStamps, b: HistoryFileStamps): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+/**
+ * The append receipts of one session, apart from the history service that writes the files.
+ *
+ * A receipt lets a bounded scan or a cache trust that chat.jsonl and its archive changed only by
+ * cooperating appends since it was published. HistoryService writes history and holds the locks;
+ * the receipts stamp the files around each mutation, certify each append and publish the receipt.
+ * HistoryAppendProvenance is the file-backed implementation.
+ */
+export interface HistoryAppendReceipts {
+  readonly chatPath: string;
+  readonly archivePath: string;
+  /** Whether a mutation of this session's receipt is running in the caller's async context. */
+  inTransaction(): boolean;
+  stamps(): Promise<HistoryFileStamps>;
+  /** A fresh scan can reconcile; a resumed cursor can never bless missing evidence. */
+  forScan(epoch?: string): Promise<{ receipt: HistoryAppendReceipt; bytesRead: number }>;
+  validatePage(receipt: HistoryAppendReceipt): Promise<number>;
+  /** Run one history mutation; its receipt keeps its epoch only if every write was a clean append. */
+  runMutation<T>(operation: () => Promise<T>, assertStillOwned?: () => Promise<void>): Promise<T>;
+  /** Mark the running mutation as more than appends, so its receipt starts a new epoch. */
+  invalidate(): void;
+  /** Append `bytes` to chat.jsonl inside runMutation and certify the append. */
+  appendChat(
+    bytes: Buffer,
+    atomic?: boolean,
+    publishAtomic?: (filePath: string, bytes: Buffer) => Promise<void>,
+    publishAppend?: (filePath: string, bytes: Buffer, createsFile: boolean) => Promise<void>
+  ): Promise<void>;
+}
+
+/**
+ * The bytes that append `row` to a history file of `size` bytes as a line of its own: a newline
+ * first when a failed append left the file's last line unterminated, so its torn bytes stay as
+ * evidence and never merge with the row.
+ */
+export async function lineAppendBytes(
+  files: SessionFiles,
+  filePath: string,
+  size: number,
+  row: Buffer
+): Promise<Buffer> {
+  if (size === 0) return row;
+  const handle = await files.promises.open(filePath, "r");
+  try {
+    const tail = Buffer.alloc(1);
+    await handle.read(tail, 0, 1, size - 1);
+    return tail[0] === 10 ? row : Buffer.concat([Buffer.from("\n"), row]);
+  } finally {
+    await handle.close();
+  }
+}
+
 /** O(1) receipt, always accessed while the caller holds the history file lock.
  * It certifies cooperative append continuity, never arbitrary filesystem edits.
  */
-export class HistoryAppendProvenance {
+export class HistoryAppendProvenance implements HistoryAppendReceipts {
   readonly receiptPath: string;
   readonly chatPath: string;
   readonly archivePath: string;
@@ -84,6 +132,11 @@ export class HistoryAppendProvenance {
   inTransaction(): boolean {
     const transaction = transactions.getStore();
     return transaction?.active === true && transaction.chatPath === this.chatPath;
+  }
+
+  invalidate(): void {
+    const transaction = transactions.getStore();
+    if (transaction?.active) transaction.certified = false;
   }
 
   async stamps(): Promise<HistoryFileStamps> {
@@ -334,22 +387,11 @@ export class HistoryAppendProvenance {
       } else {
         const size = Number(before.chat?.size ?? 0);
         assert(Number.isSafeInteger(size), "chat tail offset must be representable");
-        if (size > 0) {
-          const tailHandle = await this.files.promises.open(this.chatPath, "r");
-          try {
-            const tail = Buffer.alloc(1);
-            const read = await tailHandle.read(tail, 0, 1, size - 1);
-            assert(read.bytesRead === 1, "chat tail must remain readable under the history lock");
-            // Failed ordinary appends can leave a partial row. Preserve its raw
-            // evidence, but do not certify a repair as uninterrupted append history.
-            if (tail[0] !== 10) {
-              transaction.certified = false;
-              bytes = Buffer.concat([Buffer.from("\n"), bytes]);
-            }
-          } finally {
-            await tailHandle.close();
-          }
-        }
+        const line = await lineAppendBytes(this.files, this.chatPath, size, bytes);
+        // Failed ordinary appends can leave a partial row. Preserve its raw
+        // evidence, but do not certify a repair as uninterrupted append history.
+        if (line.length !== bytes.length) transaction.certified = false;
+        bytes = line;
         if (publishAppend) await publishAppend(this.chatPath, bytes, before.chat == null);
         else await this.files.promises.appendFile(this.chatPath, bytes);
         published = true;

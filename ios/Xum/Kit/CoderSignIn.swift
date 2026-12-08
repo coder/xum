@@ -27,6 +27,19 @@ nonisolated enum CoderSignInError: Error, Equatable, LocalizedError {
     case keychain
     /// The deployment's app host is another host reached over plain HTTP.
     case plainHTTPApp(String)
+    /// The pasted URL is not a workspace app or port on this deployment.
+    case notAWorkspaceURL
+    /// No Coder deployment could be found for the pasted URL.
+    case deploymentNotFound
+    case noAgent(String)
+    case noApp(String)
+    /// A port on a deployment without a wildcard app host.
+    case portsNeedWildcard
+    case portOutOfRange
+    /// A port below 1000 in a workspace with more than one agent.
+    case portNeedsSingleAgent
+    /// The workspace is stopped, so its apps and agents are unknown.
+    case workspaceStopped(String)
 
     var errorDescription: String? {
         switch self {
@@ -37,7 +50,46 @@ nonisolated enum CoderSignInError: Error, Equatable, LocalizedError {
         case .api(let e): e.errorDescription
         case .keychain: ServerStore.SaveError.keychain.errorDescription
         case .plainHTTPApp(let host): "Coder serves this app at \(host) over plain HTTP, which would expose your Coder and Xum sign-ins. Ask the Coder admin for an HTTPS app host."
+        case .notAWorkspaceURL: "This is not the address of a workspace app or port on this Coder deployment."
+        case .deploymentNotFound: "Xum could not tell which Coder deployment this URL belongs to. Enter the deployment above; the URL is kept."
+        case .noAgent(let name): "The workspace has no agent named \(name)."
+        case .noApp(let slug): "The workspace has no app named \(slug)."
+        case .portsNeedWildcard: CoderSignInError.portsNeedWildcardReason
+        case .portOutOfRange: "Enter a port from \(CoderPort.range.lowerBound) to \(CoderPort.range.upperBound)."
+        case .portNeedsSingleAgent: "Coder reaches ports under 1000 only in a workspace with one agent."
+        case .workspaceStopped(let name): "\(name) is stopped. Start it, then paste the address again."
         }
+    }
+
+    static let portsNeedWildcardReason = "Coder serves workspace ports only on a wildcard app host, and this deployment has none."
+}
+
+extension CoderAccounts {
+    /// The deployment a pasted app URL belongs to: a signed-in account's wildcard app host or
+    /// origin, else the dashboard that Coder's app proxy sends a signed-out request to,
+    /// confirmed by its `buildinfo`. Nil: ask the user. `transport` must not follow redirects.
+    func discoverDeployment(for pasted: CoderPastedURL, via transport: HTTPTransport) async -> URL? {
+        if let known = signedInDeployment(for: pasted) { return known }
+        var candidate: URL?
+        var r = URLRequest(url: pasted.url)
+        r.timeoutInterval = 10
+        if let (_, response) = try? await transport.send(r), let http = response as? HTTPURLResponse,
+           (300..<400).contains(http.statusCode), let location = http.value(forHTTPHeaderField: "Location"),
+           let target = URL(string: location, relativeTo: pasted.url)?.absoluteURL,
+           ["/api/v2/applications/auth-redirect", "/login"].contains(target.path()) {
+            var c = URLComponents()
+            c.scheme = target.scheme
+            c.host = target.host()
+            c.port = target.port
+            c.path = "/"
+            candidate = c.url
+        } else if let origin = pasted.origin, CoderAppAddress(path: pasted.url.path(percentEncoded: true)) != nil {
+            candidate = origin
+        }
+        guard let candidate else { return nil }
+        let client = CoderClient(deployment: candidate, transport: self.transport, token: nil)
+        guard (try? await client.providerEnabled()) != nil else { return nil }
+        return candidate
     }
 }
 

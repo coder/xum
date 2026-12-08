@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import type { WorkflowRunRecord } from "@/common/types/workflow";
+import { describeFailedWorkflowRunRecovery } from "./workflowRetryEligibility";
 import {
+  buildWorkflowResultContextMessage,
   buildWorkflowRunToolPart,
   isTerminalWorkflowRunToolOutput,
   stripWorkflowRunRecordForModel,
@@ -59,6 +61,30 @@ describe("workflowRunMessages", () => {
         run.id
       )
     ).toBe(true);
+  });
+
+  test("the result message of a failed run says how to continue it, and no other does", () => {
+    const failedRun: WorkflowRunRecord = {
+      ...run,
+      status: "failed",
+      events: [
+        { sequence: 1, type: "error", at: run.updatedAt, message: "TypeError: x is undefined" },
+        { sequence: 2, type: "status", at: run.updatedAt, status: "failed" },
+      ],
+    };
+    const message = (subject: WorkflowRunRecord) =>
+      buildWorkflowResultContextMessage({
+        rawCommand: "workflow_run demo.js",
+        name: "demo.js",
+        runId: subject.id,
+        status: subject.status,
+        result: null,
+        run: subject,
+      });
+    const recovery = JSON.stringify(describeFailedWorkflowRunRecovery(failedRun));
+
+    expect(message(failedRun)).toContain(`"recovery": ${recovery}`);
+    expect(message(run)).not.toContain('"recovery"');
   });
 
   test("strips large run snapshots from model-bound workflow tool outputs", () => {
