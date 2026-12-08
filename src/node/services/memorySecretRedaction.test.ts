@@ -1642,6 +1642,45 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(text)).toBe(expected);
     });
 
+    // And a header's value can take another header's name: a quoted value reads on past a quote that
+    // a value character follows (`"C`) and ends at `\n`, the escape of a line break at its depth. The
+    // name stands in raw text behind that quote, so it starts a value of its own, which runs to the
+    // end of the line, and a key's value over both changes nothing.
+    it.each([
+      [
+        "a quoted value",
+        String.raw`x "Cookie: a"Cookie: \nSEKRIT` + "\nNext line.",
+        'x "Cookie: [redacted]\nNext line.',
+      ],
+      [
+        "a value behind a key's open quote",
+        String.raw`password="Cookie: ""Cookie: \nSEKRIT`,
+        "password=[redacted]",
+      ],
+      [
+        "a curl header argument",
+        String.raw`curl -H "Cookie: a"=x"Cookie: \nsid=SEKRIT x`,
+        'curl -H "Cookie: [redacted]',
+      ],
+    ])("redacts the value of a header whose name %s takes", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+    });
+
+    // A name behind a quote that opens a frame inside the value is the value's own text, and so is a
+    // quoted key: what follows the value's close stays.
+    it.each([
+      [
+        "behind a frame's quote",
+        String.raw`{"cmd": "curl -H \"Cookie: a\"; curl -H \"Cookie: sid=SEKRIT\" x", "ok": 1}`,
+        String.raw`{"cmd": "curl -H \"Cookie: [redacted]\" x", "ok": 1}`,
+      ],
+      ["as a quoted key", `x 'Cookie: a "cookie": "SEKRIT" c' y`, "x 'Cookie: [redacted]' y"],
+    ])("keeps what follows a value that holds a header name %s", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+    });
+
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
     it.each([
       [
@@ -2293,6 +2332,20 @@ describe("redactSecretLike", () => {
       repeated(`\\n${"\\".repeat(31)}nCookie`, 2_500),
     ],
     ["nested cookie list openers", repeated("Cookie: [", 10_000, { tail: "]" })],
+    // Each value takes the next header's name; reading each name's value would cost a scan apiece.
+    ["quoted cookie values that each take the next name", repeated(' "Cookie: a', 10_000)],
+    [
+      "raw names in quoted cookie values, line after line",
+      repeated('"Cookie: a"Cookie: b\n', 6_000),
+    ],
+    [
+      "raw names in quoted cookie values on one line",
+      repeated('x "Cookie: a"b Cookie: c" ', 4_000),
+    ],
+    [
+      "curl cookies in a JSON string that each take the next name",
+      repeated(String.raw`curl -H \"Cookie: a\"; `, 4_000, { head: '{"c": "', tail: '"}' }),
+    ],
     ["a key and a run of markers", repeated("[redacted]", 5_000, { head: "token=", tail: "x" })],
     ["a key and markers each with a tail", repeated("[redacted]x", 5_000, { head: "token=" })],
     ["keys that each hold a marker and a tail", repeated("token=[redacted]x ", 4_000)],
