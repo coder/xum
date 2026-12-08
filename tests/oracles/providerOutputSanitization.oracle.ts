@@ -2032,7 +2032,7 @@ const READABLE_STATES = [
 ];
 oracleProperty({
   id: "provider-output-readable-text-stays-readable",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       "For every tool output and every string in it, key or value, at any depth and any length, whose unsafe characters do not dominate, the output holds at the same path that string's text (every ECMA-48 CSI sequence removed in one left-to-right pass) with each lone surrogate replaced by U+FFFD and each NUL, other C0 control, DEL and C1 control written in place as `\\u{<lowercase hex>}`. Tab, LF, CR and U+FFFD stay as they are. A string with no CSI sequence, lone surrogate, NUL, C0, DEL or C1 control comes back as the same string.",
@@ -2118,7 +2118,7 @@ const MARKER_STATES = [
 ];
 oracleProperty({
   id: "provider-output-binary-like-strings-become-one-marker",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       'For every string of a tool output, key or value, whose unsafe characters dominate, the output at its path is exactly `[redacted binary-like provider-output; length=L, nul=N, control=C, replacement=R; preview="P"]`: L is the text\'s length in code points, N counts its NULs, C its NUL, other C0 controls, DEL and C1 controls, R its U+FFFD and lone surrogates (so C + R is the unsafe count), and P is the longest prefix of the text that fits in 64 code points with escapes counted, never cutting an escape, with tab, LF and CR written `\\t`, `\\n`, `\\r`, NUL, C0, DEL, C1, U+FFFD and lone surrogates written `\\u{<hex>}`, and every other character as itself. A string with 10 x (C + R) <= L is never replaced.',
@@ -2211,7 +2211,7 @@ const REST_STATES = [
 ];
 oracleProperty({
   id: "provider-output-the-rest-stays-as-it-was",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       "For every tool output, the output has the same keys (each sanitized like a value) in the same order, the same array lengths, and the same numbers, booleans, null, undefined, bigints, symbols, functions and non-plain objects at the same paths. Two keys that sanitize to the same key keep the first one's place and the last one's value. The input is never changed. An output with nothing to change comes back as the same object.",
@@ -2282,7 +2282,7 @@ oracleProperty({
 const MEDIA_STATES = ["supported media", "media over 12,000 chars", "media under 8 containers"];
 oracleProperty({
   id: "provider-output-supported-media-parts-pass",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       'For every record { type: "media", mediaType, data } with an image/* or application/pdf type, whose data is base64 and whose other strings hold nothing that "readable text stays readable" changes, the output holds the same record at its path.',
@@ -2330,7 +2330,7 @@ oracleProperty({
 const NUL_STATES = ["NUL in a key", "NUL in a string", "media with binary data"];
 oracleProperty({
   id: "provider-output-no-nul-reaches-the-request",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       "For every tool output, no key and no string in the output holds a NUL, so JSON.stringify of the output holds no \\u0000 escape.",
@@ -2381,7 +2381,7 @@ const TWICE_STATES = [
 ];
 oracleProperty({
   id: "provider-output-sanitizing-twice-changes-nothing",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement: "For every tool output, sanitizing the output again gives the same JSON.",
     authority: `${HEADER} Each in-turn step reruns the sanitizer over the request's tool results (StepPreparation via stripWorkflowRunRecordsFromModelMessages), and the next turn's rebuild runs it over the persisted result. ${LEAD_0608}: Q1 A keeps this law unrestricted; within one build, the in-turn and rebuild paths give the same bytes.`,
@@ -2451,7 +2451,7 @@ oracleProperty({
 const THROW_STATES = ["100,000 levels", "cycle", "odd leaf"];
 oracleProperty({
   id: "provider-output-no-throw",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       "For every value read from JSON, and every plain value with undefined, symbols, functions, bigints, shared containers or cycles in it, at any depth, the call returns.",
@@ -2507,7 +2507,7 @@ const WELL_FORMED_STATES = [
 ];
 oracleProperty({
   id: "provider-output-no-lone-surrogate-reaches-the-request",
-  owns: [...OWNS],
+  owns: ["src/common/utils/providerOutputSanitization.ts#sanitizeUnknownForProviderOutput"],
   law: {
     statement:
       "For every tool output, every key and every string in the output is well-formed UTF-16.",
