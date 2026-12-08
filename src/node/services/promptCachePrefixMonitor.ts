@@ -103,6 +103,10 @@ export interface PromptCacheRouteIdentity {
   endpoint: string;
 }
 
+function baselineKey(workspaceId: string, identity: PromptCacheRouteIdentity): string {
+  return [workspaceId, identity.route, identity.endpoint, identity.modelString].join("\0");
+}
+
 export class PromptCachePrefixMonitor {
   /**
    * Keyed by workspace and route/model identity: each identity has its own cache entry, so
@@ -122,7 +126,12 @@ export class PromptCachePrefixMonitor {
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  createTurnScope(workspaceId: string, recorder: TimelineRecorder): PromptCacheTurnScope {
+  /** `onCompaction` runs when the turn marks a compaction (prompt-cache keep-warm forgets). */
+  createTurnScope(
+    workspaceId: string,
+    recorder: TimelineRecorder,
+    onCompaction?: () => void
+  ): PromptCacheTurnScope {
     let skip = false;
     let contextEpoch: string | undefined;
     return {
@@ -143,8 +152,19 @@ export class PromptCachePrefixMonitor {
         for (const [key, entry] of this.latest) {
           if (entry.workspaceId === workspaceId) this.latest.delete(key);
         }
+        onCompaction?.();
       },
     };
+  }
+
+  /**
+   * A prompt-cache keep-warm refresh read the identity's entry, starting at `startedAtMs`: the
+   * baseline's entry lives from then, so a later request inside the TTL is still compared with
+   * it (a refresh carries the baseline's body, so it is no request to compare).
+   */
+  refreshed(workspaceId: string, identity: PromptCacheRouteIdentity, startedAtMs: number): void {
+    const baseline = this.latest.get(baselineKey(workspaceId, identity));
+    if (baseline !== undefined) baseline.observedAt = Math.max(baseline.observedAt, startedAtMs);
   }
 
   /**
@@ -159,7 +179,7 @@ export class PromptCachePrefixMonitor {
   ): void {
     try {
       const workspaceId = scope.workspaceId;
-      const key = [workspaceId, identity.route, identity.endpoint, identity.modelString].join("\0");
+      const key = baselineKey(workspaceId, identity);
       const previous = this.latest.get(key);
       // Re-inserting keeps Map order equal to recency, so eviction drops the oldest.
       this.latest.delete(key);
@@ -181,10 +201,12 @@ export class PromptCachePrefixMonitor {
       if (previous == null) return;
       // A new context (clear, start here, rollover) or an expired cache entry makes this
       // request cold on purpose or by time: start a new baseline without reporting a break.
-      // Only expiry records a cold start; a new context is cold by the user's choice.
+      // Only expiry records a cold start; a new context is cold by the user's choice. An entry
+      // lives less than its TTL (Anthropic's lifetime, and keep-warm's), so at exactly the TTL it
+      // is gone.
       if (previous.scope.contextEpoch !== scope.contextEpoch) return;
       const gapMs = observedAt - previous.observedAt;
-      if (gapMs > previous.ttlMs) {
+      if (gapMs >= previous.ttlMs) {
         const promptChars = blocks.reduce((sum, block) => sum + block.length, 0);
         scope.recorder.record(workspaceId, {
           kind: "cache.cold_start",

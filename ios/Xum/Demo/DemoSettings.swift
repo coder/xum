@@ -20,7 +20,7 @@ extension DemoServer {
     /// kept: only that one is set.
     nonisolated private static let providerFields: Set<String> = [
         "displayName", "apiKeyFile", "sessionHeader", "deploymentUrl", "providerType", "codexOauthDefaultAuth", "serviceTier", "wireFormat",
-        "webSocketTransportEnabled", "cyberModelEnabled", "store", "cacheTtl", "disableBetaFeatures",
+        "webSocketTransportEnabled", "cyberModelEnabled", "store", "cacheTtl", "cacheKeepWarm", "disableBetaFeatures",
     ]
 
     func settingsReply(_ procedure: String, _ body: JSONValue?) -> Reply? {

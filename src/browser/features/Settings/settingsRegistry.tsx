@@ -650,6 +650,12 @@ export const SETTING_DEFINITIONS = {
     "How long Anthropic keeps cached prompts.",
     ["1 hour", "5 minutes"]
   ),
+  "anthropic-keep-warm": providerField(
+    "anthropic",
+    "Keep prompt cache warm",
+    "Refresh a waiting chat's prompt cache before it expires.",
+    ["keep-warm", "refresh", "cache read"]
+  ),
   "anthropic-beta": providerField(
     "anthropic",
     "Anthropic beta features",
