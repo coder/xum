@@ -32,6 +32,14 @@ function normalizeProperties(
   return normalized;
 }
 
+/**
+ * Whether a branch accepts a value. A boolean branch is its own verdict: the subset validator
+ * refuses a schema that is no object, which would make a `true` branch match nothing.
+ */
+function branchAccepts(option: unknown, value: unknown): boolean {
+  return typeof option === "boolean" ? option : validateJsonSchemaSubset(option, value).success;
+}
+
 /** The value normalized by the first anyOf (then oneOf) branch that accepts it, if any. */
 function normalizeMatchingUnionBranch(
   schema: Record<string, unknown>,
@@ -44,7 +52,7 @@ function normalizeMatchingUnionBranch(
     }
     for (const option of options) {
       const normalized = normalizeWorkflowAgentReportPayloadForHostSchema(option, value);
-      if (validateJsonSchemaSubset(option, normalized).success) {
+      if (branchAccepts(option, normalized)) {
         return { value: normalized };
       }
     }

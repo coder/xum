@@ -350,6 +350,31 @@ describe("agent_report tool", () => {
     });
   });
 
+  it("keeps a null that a true union branch accepts", async () => {
+    using tempDir = new TestTempDir("test-agent-report-tool-true-union-branch");
+    const reportAgentProgress = mock(
+      (_workspaceId: string, _toolCallId: string, _report: { structuredOutput?: unknown }) =>
+        Promise.resolve()
+    );
+    const tool = createAgentReportTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
+      taskService: { reportAgentProgress } as unknown as TaskService,
+      workflowAgentOutputSchema: {
+        type: "object",
+        properties: {
+          payload: { anyOf: [true, { properties: { note: { type: "string" } } }] },
+        },
+      },
+    });
+
+    await Promise.resolve(tool.execute!({ payload: { note: null } }, mockToolCallOptions));
+
+    // `true` is the first branch that accepts the value, so its null is a value, not an omission.
+    expect(reportAgentProgress.mock.calls[0]?.[2].structuredOutput).toEqual({
+      payload: { note: null },
+    });
+  });
+
   it("accepts schema-shaped workflow output without markdown wrapper", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-direct-structured");
     const tool = createAgentReportTool({
