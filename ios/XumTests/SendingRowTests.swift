@@ -7,10 +7,12 @@ import Testing
 struct SendingRowTests {
     private struct Refused: Error {}
 
-    private func store(_ server: FakeServer, ledger: GivenUpLedger = .memory(), refuseBeginSend: @escaping () -> Bool = { false }) -> ChatStore {
+    private func store(_ server: FakeServer, ledger: GivenUpLedger = .memory(), refuseBeginSend: @escaping () -> Bool = { false },
+                       failUpdates: @escaping () -> Bool = { false }) -> ChatStore {
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
                           call: { p, b in
                               if p == "drafts/beginSend", refuseBeginSend() { throw Refused() }
+                              if p == "drafts/update", failUpdates() { throw Refused() }
                               return try await server.call(p, b)
                           })
         s.draft.retryDelay = { _ in .milliseconds(1) }
@@ -401,6 +403,78 @@ struct SendingRowTests {
         #expect(server.bodies("workspace/sendMessage").count == 1)
         #expect(s.draft.visibleAttachments.map(\.kind) == [image.kind])
         server.finishSend()
+    }
+
+    /// The app quits before the restored copy is saved: the next store puts it back, and the
+    /// send still goes only once.
+    @Test func aRestoreWhoseWriteNeverLandedComesBackAfterARelaunch() async throws {
+        let server = FakeServer()
+        let ledger = GivenUpLedger.memory()
+        let before = store(server, ledger: ledger, failUpdates: { true })
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(before, "hello", attachments: [image]).value
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(before.draft.text == "hello")
+        before.draft.stop()
+        #expect(server.text.isEmpty)
+        let s = store(server, ledger: ledger)
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        #expect(s.draft.visibleAttachments.map(\.kind) == [image.kind])
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "hello")
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// An edit of the restored copy that was saved sticks: the next store does not put it back.
+    @Test func aSavedEditOfARestoredSendSticksAfterARelaunch() async throws {
+        let server = FakeServer()
+        let ledger = GivenUpLedger.memory()
+        let before = store(server, ledger: ledger)
+        try await send(before, "hello").value
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        before.draft.setText("")
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        before.draft.stop()
+        #expect(server.text.isEmpty)
+        let s = store(server, ledger: ledger)
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(s.draft.text.isEmpty)
+    }
+
+    /// Another client's refusal while this chat was closed put the text and attachments back
+    /// next to the restored copies: the next store shows each once.
+    @Test func aGivenUpSendRefusedWhileClosedShowsOnce() async throws {
+        let server = FakeServer()
+        let ledger = GivenUpLedger.memory()
+        let before = store(server, ledger: ledger)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(before, "hello", attachments: [image]).value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        before.draft.stop()
+        server.failures.removeValue(forKey: "drafts/resolveSends")
+        server.statuses[id] = "not-accepted"
+        _ = try await server.call("drafts/resolveSends", ["scope": ["kind": "workspace", "workspaceId": "ws"]])
+        #expect(server.text == "hello\n\nhello")
+        let s = store(server, ledger: ledger)
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        #expect(s.draft.visibleAttachments.map(\.id) == [image.id])
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "hello")
+        #expect(ledger.load().isEmpty)
     }
 
     /// The backend answers at last that it took a given-up send: the copy in the composer goes.

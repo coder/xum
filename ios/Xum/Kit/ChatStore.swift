@@ -695,6 +695,7 @@ final class ChatStore {
             }
             // A reconnect: pending sends may have settled while the stream was down.
             draft.triggerResolution(afterStop: true)
+            draft.replayCaughtUp()
             // Servers send hasOlderHistory only to windowed clients; otherwise the replay holds
             // the active epoch, and rows before a compaction boundary are older pages.
             if let older = ev["hasOlderHistory"]?.bool {

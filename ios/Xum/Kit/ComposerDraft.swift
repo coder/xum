@@ -108,7 +108,18 @@ final class ComposerDraft {
     /// and a copy of their attachments (new ids: the backend refuses a send of retained ones)
     /// back in the composer, never sent again. The backend may still hold one, so it is looked up
     /// as before, and the copy here goes once the backend says it took it.
-    private var givenUp: [String: (send: PendingSend, copies: [String])] = [:]
+    private var givenUp: [String: GivenUp] = [:]
+    private struct GivenUp {
+        var send: PendingSend
+        /// Original attachment id: id of its copy in the composer.
+        var copies: [String: String]
+        /// The edits that put it back, until a write saves them (nil: saved).
+        var restoredAt: (text: Int, attachments: Int)? = (0, 0)
+    }
+    /// Send ids a chat row or the queue showed, this draft's or not.
+    private var seen: Set<String> = []
+    /// A replay reached `caught-up`: a row it did not show is not coming.
+    private var replayed = false
     /// Sends of this draft a chat row or the queue showed: their request reached a receiver.
     private var arrived: Set<String> = []
     private var resolving: Task<Void, Never>?
@@ -240,20 +251,85 @@ final class ComposerDraft {
         dropReturnedDiscards()
         if first { adoptGivenUp() }
         settleGivenUp()
+        if first { dropUnsettledGivenUp() }
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
         arrived = arrived.filter(retains)
     }
 
     /// Sends an earlier draft of this chat gave up (a reopened chat or a relaunch): still not
-    /// sent again, and their copies still go once the backend takes them.
+    /// sent again, and their copies still go once the backend takes or returns them, including
+    /// sends another client resolved meanwhile. A restore whose write never landed is put back.
     private func adoptGivenUp() {
         let ledger = givenUpLedger.load()
         guard !ledger.isEmpty else { return }
-        for p in pendingSends { if let copies = ledger[p.sendId] { givenUp[p.sendId] = (p, copies) } }
-        if givenUp.count != ledger.count { saveGivenUp() }
+        for (id, e) in ledger {
+            let send = pendingSends.first { $0.sendId == id }
+                ?? PendingSend(sendId: id, receiverId: "", text: e.text, request: .null, attachmentIds: e.attachmentIds)
+            givenUp[id] = GivenUp(send: send, copies: e.copies, restoredAt: e.saved ? nil : (0, 0))
+        }
+        restore(pendingSends.map(\.sendId).filter { ledger[$0]?.saved == false }, onlyMissing: true)
+        for id in ledger.keys where seen.contains(id) { takeBack(id) }
+        noteSaved()
+        saveGivenUp()
     }
 
-    private func saveGivenUp() { givenUpLedger.save(givenUp.mapValues(\.copies)) }
+    /// Puts given-up sends back in front of the composer, in send order: their texts and copies
+    /// of their attachments. `onlyMissing`: what the composer already shows stays as it is.
+    private func restore(_ ids: [String], onlyMissing: Bool) {
+        guard !ids.isEmpty else { return }
+        var texts: [String] = []
+        var files: [DraftAttachment] = []
+        let shown = Set(visibleAttachments.map(\.id))
+        for id in ids {
+            guard var g = givenUp[id] else { continue }
+            if !onlyMissing || !Self.holdsBlocks(text, g.send.text) { texts.append(g.send.text) }
+            for original in g.send.attachmentIds {
+                guard let a = attachments.first(where: { $0.id == original }) else { continue }
+                let copyId = g.copies[original] ?? DraftAttachment.newId()
+                g.copies[original] = copyId
+                if !shown.contains(copyId) { var copy = a; copy.id = copyId; files.append(copy) }
+            }
+            givenUp[id] = g
+        }
+        // Recorded before the copies show: a relaunch in between must not send them again.
+        saveGivenUp()
+        setText(texts.reversed().reduce(text) { Self.join($1, $0) })
+        addAttachmentsInFront(files)
+        for id in ids { givenUp[id]?.restoredAt = (edit, attachEdit) }
+    }
+
+    /// Restores a write has saved: from now on the stored draft is the truth (an edit of the
+    /// restored text sticks).
+    private func noteSaved() {
+        var changed = false
+        for (id, g) in givenUp {
+            guard let r = g.restoredAt, savedEdit >= r.text, savedAttachEdit >= r.attachments else { continue }
+            givenUp[id]?.restoredAt = nil
+            changed = true
+        }
+        if changed { saveGivenUp() }
+    }
+
+    private func saveGivenUp() {
+        givenUpLedger.save(givenUp.mapValues {
+            GivenUpLedger.Entry(text: $0.send.text, attachmentIds: $0.send.attachmentIds, copies: $0.copies, saved: $0.restoredAt == nil)
+        })
+    }
+
+    /// After a replay, a given-up send the backend no longer holds that neither came back nor
+    /// showed a row: its copy stays, as nothing tells which way it went.
+    private func dropUnsettledGivenUp() {
+        guard replayed, loaded else { return }
+        let before = givenUp.count
+        givenUp = givenUp.filter { id, _ in pendingSends.contains { $0.sendId == id } }
+        if givenUp.count != before { saveGivenUp() }
+    }
+
+    /// The chat's replay reached `caught-up`.
+    func replayCaughtUp() {
+        replayed = true
+        dropUnsettledGivenUp()
+    }
 
     /// A given-up send the backend no longer holds. Taken: its copy here goes. Returned: the
     /// backend put its text and attachments back next to the copy here (the text in front,
@@ -274,7 +350,7 @@ final class ComposerDraft {
             guard doubled || filesBack || lastStatus[id] == "not-accepted" else { continue }
             givenUp.removeValue(forKey: id)
             if doubled, let once { setText(once) }
-            if filesBack { updateAttachments { $0.filter { !g.copies.contains($0.id) } } }
+            if filesBack { removeCopies(g) }
         }
         if givenUp.count != before { saveGivenUp() }
     }
@@ -284,8 +360,14 @@ final class ComposerDraft {
         guard let g = givenUp.removeValue(forKey: sendId) else { return }
         saveGivenUp()
         setText(Self.removingFirstBlocks(text, g.send.text) ?? Self.removeSentText(text, g.send.text))
-        if !g.copies.isEmpty { updateAttachments { $0.filter { !g.copies.contains($0.id) } } }
+        removeCopies(g)
         onSentAfterAll?(sendId)
+    }
+
+    private func removeCopies(_ g: GivenUp) {
+        let copies = Set(g.copies.values)
+        guard !copies.isEmpty else { return }
+        updateAttachments { $0.filter { !copies.contains($0.id) } }
     }
 
     private func dropReturnedDiscards() {
@@ -567,6 +649,7 @@ final class ComposerDraft {
             let v = try await call("drafts/update", .object(body))
             if wroteText, edit == written { savedEdit = written }
             if wroteAttach, attachEdit == writtenAttach { savedAttachEdit = writtenAttach }
+            noteSaved()
             applyReply(v)
         } catch {
             // Keep the change and try again, as the web store does.
@@ -779,6 +862,7 @@ final class ComposerDraft {
     }
 
     private func arrive(_ ids: [String]) {
+        seen.formUnion(ids)
         for id in ids {
             unconfirmed.removeValue(forKey: id)
             if retains(id) { arrived.insert(id) }
@@ -851,19 +935,8 @@ final class ComposerDraft {
             isUnresolved(send.sendId) && givenUp[send.sendId] == nil && undone[send.sendId] == nil
                 && !arrived.contains(send.sendId) && !discardedIds.contains(send.sendId)
         }
-        guard !sends.isEmpty else { return }
-        var copies: [DraftAttachment] = []
-        for send in sends {
-            let files = send.attachmentIds.compactMap { id in attachments.first { $0.id == id } }
-                .map { var copy = $0; copy.id = DraftAttachment.newId(); return copy }
-            givenUp[send.sendId] = (send, files.map(\.id))
-            copies += files
-        }
-        // Kept before the copies show: a relaunch in between must not send them again.
-        saveGivenUp()
-        // In send order, in front, as the backend returns refused sends.
-        setText(sends.reversed().reduce(text) { Self.join($1.text, $0) })
-        addAttachmentsInFront(copies)
+        for send in sends { givenUp[send.sendId] = GivenUp(send: send, copies: [:]) }
+        restore(sends.map(\.sendId), onlyMissing: false)
         for send in sends { onNotAccepted?("The server did not confirm the message.", send.sendId) }
     }
 
@@ -921,21 +994,31 @@ final class ComposerDraft {
     }
 }
 
-/// Given-up sends of one chat (send id: ids of the attachment copies put back for it), kept past
-/// the draft that gave them up: a reopened chat or a relaunched app must not send them again.
+/// Given-up sends of one chat by send id, kept past the draft that gave them up: a reopened chat
+/// or a relaunched app must not send them again, and still settles their copies.
 struct GivenUpLedger {
-    var load: () -> [String: [String]]
-    var save: ([String: [String]]) -> Void
+    struct Entry: Codable, Equatable {
+        var text: String
+        var attachmentIds: [String]
+        /// Original attachment id: id of its copy in the composer.
+        var copies: [String: String]
+        /// A write saved the restored copy.
+        var saved: Bool
+    }
+
+    var load: () -> [String: Entry]
+    var save: ([String: Entry]) -> Void
 
     static func memory() -> GivenUpLedger {
-        final class Box { var value: [String: [String]] = [:] }
+        final class Box { var value: [String: Entry] = [:] }
         let box = Box()
         return GivenUpLedger(load: { box.value }, save: { box.value = $0 })
     }
 
     static func defaults(_ workspaceId: String, _ store: UserDefaults = .standard) -> GivenUpLedger {
         let key = "givenUpSends.\(workspaceId)"
-        return GivenUpLedger(load: { store.dictionary(forKey: key) as? [String: [String]] ?? [:] },
-                             save: { $0.isEmpty ? store.removeObject(forKey: key) : store.set($0, forKey: key) })
+        return GivenUpLedger(
+            load: { store.data(forKey: key).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:] },
+            save: { $0.isEmpty ? store.removeObject(forKey: key) : store.set(try? JSONEncoder().encode($0), forKey: key) })
     }
 }
