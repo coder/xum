@@ -2624,6 +2624,21 @@ const gateConstructed = [
       ],
     }),
   },
+  {
+    // A strict object one step below the root, a depth the items history above skips. The
+    // provider schema keeps items under any node and makes it strict.
+    name: "the gate on root items that require a name they do not declare",
+    enters: ["a schema the gate reports"],
+    build: (): GateHistory => ({
+      inputs: [
+        {
+          root: GATE_ROOT,
+          feature: featureNamed("a JSON value"),
+          value: { type: "object", items: { type: "object", required: ["x"] } },
+        },
+      ],
+    }),
+  },
   ...[true, false, null, [], 0, "object"].map((value) => ({
     name: `the gate on the JSON value ${JSON.stringify(value)}`,
     enters: ["a schema the gate reports"],
