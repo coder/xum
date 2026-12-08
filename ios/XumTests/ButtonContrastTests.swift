@@ -17,6 +17,17 @@ struct ButtonContrastTests {
         }
     }
 
+    /// Disabled is the same button at half opacity. The system style's disabled fill was black
+    /// under the black label in the dark theme, so a disabled Continue showed no text.
+    @Test(arguments: [UIUserInterfaceStyle.dark, .light])
+    func disabledPrimaryActionStillShowsItsLabel(style: UIUserInterfaceStyle) throws {
+        for size in [ControlSize.small, .regular, .large] {
+            let image = try render(Button("Continue") {}.primaryActionStyle(controlSize: size).disabled(true), style: style)
+            let contrast = try #require(labelContrast(image))
+            #expect(contrast >= 1.8, "\(size) in \(style == .dark ? "dark" : "light"): \(contrast)")
+        }
+    }
+
     private func render(_ button: some View, style: UIUserInterfaceStyle) throws -> CGImage {
         let scene = try #require(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)

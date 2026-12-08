@@ -82,6 +82,9 @@ describe("historySequence floor", () => {
     ["not JSON", "{oops"],
     ["a negative floor", JSON.stringify({ next: -5 })],
     ["a fractional floor", JSON.stringify({ next: 1.5 })],
+    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: only safe integers count.
+    ["an unsafe floor", JSON.stringify({ next: 2 ** 53 })],
+    ["a huge floor", JSON.stringify({ next: 1e300 })],
     ["a missing field", JSON.stringify({})],
     ["an oversized file", JSON.stringify({ next: 1, pad: "x".repeat(1024) })],
   ])(
@@ -96,6 +99,34 @@ describe("historySequence floor", () => {
       expect(await nextSequence(restart())).toBe(4);
     }
   );
+
+  // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: allocation counts only safe
+  // non-negative sequences, so a row holding 1e300 (where n + 1 === n) never repeats one.
+  test.each([
+    ["2^53", 2 ** 53],
+    ["1e300", 1e300],
+  ])("a row holding the unsafe sequence %s counts for nothing", async (_, unsafe) => {
+    await seed();
+    const chatPath = path.join(store.config.sessionsDir, ws, "chat.jsonl");
+    const row = createMuxMessage("huge", "user", "huge", { historySequence: unsafe });
+    await fs.appendFile(chatPath, JSON.stringify({ ...row, workspaceId: ws }) + "\n");
+    const service = restart();
+    expect(await nextSequence(service)).toBe(3);
+    expect(await nextSequence(service)).toBe(4);
+  });
+
+  test.each([
+    ["2^53", 2 ** 53],
+    ["1e300", 1e300],
+  ])("an explicit unsafe sequence %s is refused with the files unchanged", async (_, unsafe) => {
+    await seed();
+    const chatPath = path.join(store.config.sessionsDir, ws, "chat.jsonl");
+    const before = await fs.readFile(chatPath);
+    const message = createMuxMessage("unsafe", "user", "unsafe", { historySequence: unsafe });
+    expect((await store.historyService.appendToHistory(ws, message)).success).toBe(false);
+    expect(await fs.readFile(chatPath)).toEqual(before);
+    expect(await nextSequence(store.historyService)).toBe(3);
+  });
 
   test("a floor directory in place of the file does not break allocation", async () => {
     await seed();

@@ -397,6 +397,34 @@ describe("task_stop tool", () => {
     });
   });
 
+  // A failed run keeps its running agents for a resume, so Stop must reach them.
+  it("stops the agents of a failed workflow run", async () => {
+    using tempDir = new TestTempDir("test-task-terminate-workflow-failed");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });
+
+    const interruptRun = mock(() => Promise.resolve(buildWorkflowRun("failed")));
+    const tool = createTaskStopTool({
+      ...baseConfig,
+      taskService: {} as unknown as TaskService,
+      workflowService: {
+        getRun: mock(() => Promise.resolve(buildWorkflowRun("failed"))),
+        interruptRun,
+      },
+    });
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!({ task_ids: ["wfr_run_1"] }, mockToolCallOptions)
+    );
+
+    expect(interruptRun).toHaveBeenCalledWith({
+      workspaceId: "root-workspace",
+      runId: "wfr_run_1",
+    });
+    expect(result).toEqual({
+      results: [{ status: "stopped", taskId: "wfr_run_1", note: expect.any(String) }],
+    });
+  });
+
   it("reports workflow runs outside this workspace as not found", async () => {
     using tempDir = new TestTempDir("test-task-terminate-workflow-not-found");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });

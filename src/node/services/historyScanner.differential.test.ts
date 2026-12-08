@@ -27,8 +27,8 @@ import { referenceFindProviderHistoryStart } from "./historyScanner.referenceLoc
 // Until the fast path lands, production equals the copy and this passes trivially; its value is
 // shown by mutating the production locator and watching this test fail.
 
-type Locate = typeof findProviderHistoryStart;
-// Derived from the signature so historyScanner.ts exports only the locator itself.
+type Locate = typeof findProviderHistoryStart | typeof referenceFindProviderHistoryStart;
+// Derived from the signatures so historyScanner.ts exports only the locator itself.
 type ProviderHistoryStart = Awaited<ReturnType<Locate>>;
 type ScannedHistoryRow = Parameters<NonNullable<Parameters<Locate>[4]>>[0];
 interface Observation {
@@ -63,9 +63,40 @@ async function observe(
   }
 }
 
+/**
+ * The frozen locator's result, without the one field today's drops on purpose. The frozen copy
+ * gives a readable reset floor's start the floor row's publication id; today's gives it none
+ * (only the two-pass floor read reaches that start, and it keeps only the rows). That start is
+ * the frozen copy's only "unreadable-reset" start with its own `boundaryPublicationId` key: its
+ * start of an unreadable run has none. So the field leaves only that start of the reference, and
+ * production's result is compared as it is: today's floor start must carry no publication id, and
+ * every other start must match the frozen copy's exactly.
+ */
+function withoutFloorPublicationId(reference: Observation): Observation["result"] {
+  const result = reference.result;
+  if (
+    !("boundary" in result) ||
+    result.boundary.kind !== "unreadable-reset" ||
+    !("boundaryPublicationId" in result)
+  )
+    return result;
+  const floor = { ...result };
+  delete floor.boundaryPublicationId;
+  return floor;
+}
+
 /** The first difference between two observations, or null when they match. */
 function difference(production: Observation, reference: Observation): string | null {
-  if (!Bun.deepEquals(production.result, reference.result, true))
+  // The frozen locator reports a stop as a kind of its own. Today's reports it as "exhausted" (no
+  // start among the rows visited) and its caller ends the read; the boundary fields of a stopped
+  // scan go unread (only the two-pass reader reads them, and it never stops). The visited rows
+  // below still pin where the scan stopped.
+  const stopped =
+    "kind" in reference.result &&
+    reference.result.kind === "stopped" &&
+    "kind" in production.result &&
+    production.result.kind === "exhausted";
+  if (!stopped && !Bun.deepEquals(production.result, withoutFloorPublicationId(reference), true))
     return `result ${JSON.stringify(production.result)} != ${JSON.stringify(reference.result)}`;
   const count = Math.max(production.rows.length, reference.rows.length);
   for (let i = 0; i < count; i++) {

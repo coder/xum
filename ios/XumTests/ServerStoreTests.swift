@@ -454,6 +454,9 @@ struct AddressInputTests {
         ("http://100.100.16.68:3000", false),
         ("http://192.168.1.20:3000", false),
         ("http://127.attacker.example:3000", false),
+        ("http://4555--main--dev--alice.localhost:3000", true),
+        ("http://localhost.attacker.example:3000", false),
+        ("http://evillocalhost:3000", false),
     ])
     func protectedTransport(raw: String, protected: Bool) {
         #expect(ServerAddress.isProtected(URL(string: raw)!) == protected)
