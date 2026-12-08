@@ -266,6 +266,13 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `{"set-cookie": ["sid=${s}", "theme=dark"]}`,
     kept: { before: '{"set-cookie": ', after: "}" },
   },
+  // A quoted key's value ends at its JSON string's close (memorySecretRedaction.ts, matchHeader's
+  // key form), past the escaped quotes inside it, where the cookie regex stops.
+  {
+    name: "json cookie key with escaped quotes in its value",
+    render: (s) => `{"cookie": "theme=\\"dark\\"; sid=${s}", "host": "h"}`,
+    kept: { before: '{"cookie": ', after: ', "host": "h"}' },
+  },
   // A header in a shell argument (its quote opens after a blank behind a word, `-H "..."`): what the
   // shell joins onto it, a word or a quoted segment glued behind its closing quote, is more value,
   // up to the end of the shell word.
@@ -422,6 +429,8 @@ const VALUE_ON_NEXT_LINE = SHAPES.findIndex(
 );
 const shapeNamed = (name: string): number => SHAPES.findIndex((shape) => shape.name === name);
 const KEY_IN_COOKIE_VALUE = shapeNamed("key pair behind a curl cookie whose value takes its name");
+const COOKIE_KEY_WITH_ESCAPES = "json cookie key with escaped quotes in its value";
+const COOKIE_KEY_WITH_ESCAPES_SHAPE = shapeNamed(COOKIE_KEY_WITH_ESCAPES);
 // Shapes whose cookie value holds another header's name: in raw text, where it starts a value of
 // its own, and behind a frame's quote or as a quoted key, where it is the value's text.
 const RAW_NAMES_IN_COOKIE_VALUES = [
@@ -448,7 +457,7 @@ const holdsNameInCookieValue = (plan: { lines: readonly PlanLine[]; layers: numb
         (plan.layers === 0 && RAW_NAME_IN_COOKIE_VALUE.has(line.shape)))
   );
 /** A line of each shape, an ordinary line after each, as a note writes them `layers` times. */
-const namesInCookieValues = (names: readonly string[], layers: number): NoteHistory => ({
+const linesOfShapes = (names: readonly string[], layers: number): NoteHistory => ({
   lines: names.flatMap((name, index): NoteLine[] => [
     { kind: "credential", shape: shapeNamed(name), body: SHELL_BODIES[index], lead: 0 },
     { kind: "ordinary", form: 0 },
@@ -830,6 +839,7 @@ oracleProperty({
       "shell word behind a cookie header",
       "key name in a cookie header's value",
       "header name in a cookie header's value",
+      "escaped quotes in a JSON cookie key's value",
     ],
     constructed: [
       // Each shell word behind a cookie header's close, before an ordinary line it must not take.
@@ -909,8 +919,18 @@ oracleProperty({
       {
         name: "cookie headers whose names other cookie values take",
         enters: ["header name in a cookie header's value"],
-        build: (): NoteHistory => namesInCookieValues(RAW_NAMES_IN_COOKIE_VALUES, 0),
+        build: (): NoteHistory => linesOfShapes(RAW_NAMES_IN_COOKIE_VALUES, 0),
       },
+      // A quoted key's value past the escaped quotes inside it: in raw text, and escaped, where the
+      // key's own quotes are escaped too.
+      ...[0, 1, 2].map((layers) => ({
+        name: `a JSON cookie key with escaped quotes in its value, escaped ${layers} times`,
+        enters: [
+          "escaped quotes in a JSON cookie key's value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes([COOKIE_KEY_WITH_ESCAPES], layers),
+      })),
       {
         name: "a key pair whose name a cookie header's value takes",
         enters: ["key name in a cookie header's value"],
@@ -1000,6 +1020,11 @@ oracleProperty({
       ? ["key name in a cookie header's value"]
       : []),
     ...(holdsNameInCookieValue(plan) ? ["header name in a cookie header's value"] : []),
+    ...(plan.lines.some(
+      (line) => line.kind === "credential" && line.shape === COOKIE_KEY_WITH_ESCAPES_SHAPE
+    )
+      ? ["escaped quotes in a JSON cookie key's value"]
+      : []),
   ],
   // The model: the secrets the note's credentials carry.
   model: (plan) => plan.lines.flatMap((line) => (line.kind === "credential" ? [line.secret] : [])),
@@ -1153,7 +1178,7 @@ oracleProperty({
       {
         name: "cookie headers whose names other cookie values take, before more lines",
         enters: ["header name in a cookie header's value"],
-        build: (): NoteHistory => namesInCookieValues(RAW_NAMES_IN_COOKIE_VALUES, 0),
+        build: (): NoteHistory => linesOfShapes(RAW_NAMES_IN_COOKIE_VALUES, 0),
       },
       ...[0, 1, 2].map((layers) => ({
         name: `header names inside cookie values that keep the text after them, escaped ${layers} times`,
@@ -1162,7 +1187,7 @@ oracleProperty({
           "text kept around a value",
           ...(layers > 0 ? ["JSON-escaped note"] : []),
         ],
-        build: (): NoteHistory => namesInCookieValues(FRAMED_NAMES_IN_COOKIE_VALUES, layers),
+        build: (): NoteHistory => linesOfShapes(FRAMED_NAMES_IN_COOKIE_VALUES, layers),
       })),
       {
         name: "a credential between ordinary lines",
