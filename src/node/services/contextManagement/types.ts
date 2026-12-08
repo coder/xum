@@ -55,32 +55,15 @@ export type ContextResetReason =
   | "disabled"
   | "legacy-fallback";
 
-export type BeforeSendInput =
-  | (Parameters<typeof buildAutoCompactionFollowUp>[0] & {
-      stage: "pressure";
-      replacement: boolean;
-      /** Request-owned cancellation performs the original queue/admission bookkeeping. */
-      cancelBeforeAcceptance(): Promise<boolean>;
-    })
-  | {
-      stage: "request";
-      userMessage: MuxMessage;
-      options: SendMessageOptions;
-    }
-  | {
-      stage: "prelude";
-      userMessage: MuxMessage;
-      options: SendMessageOptions;
-      prefixRows: readonly MuxMessage[];
-    };
+export type BeforeSendInput = Parameters<typeof buildAutoCompactionFollowUp>[0] & {
+  replacement: boolean;
+  /** Request-owned cancellation performs the original queue/admission bookkeeping. */
+  cancelBeforeAcceptance(): Promise<boolean>;
+};
 
 export type BeforeSendOutcome =
   | {
       kind: "proceed";
-      prefixRows?: MuxMessage[];
-      /** A rollover's carried skill copies, the first rows of the request prelude. */
-      carriedSkills?: MuxMessage[];
-      assemblySnapshot?: RequestAssemblySnapshot;
       receipt?: PreparationReceipt;
     }
   | { kind: "reject"; error: SendMessageError }

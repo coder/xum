@@ -4,6 +4,7 @@ import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import {
   createMuxMessage,
+  extractAgentSkillRefs,
   isSyntheticSnapshotUserMessage,
   isTokenBudgetInternalMessage,
 } from "@/common/types/message";
@@ -40,33 +41,62 @@ export function hasRolloverEligibleMessages(messages: MuxMessage[]): boolean {
   );
 }
 
+/** The skills a user row invokes: its request loads them, or dedupes them against a snapshot. */
+export function invokedSkillNames(user: MuxMessage): Set<string> {
+  return new Set(extractAgentSkillRefs(user.metadata?.muxMetadata).map((ref) => ref.skillName));
+}
+
 /**
  * Skills the user invoked in a sealed window, carried into the first request of the next one
- * (the newest snapshot per skill). Copies, not re-reads: they keep the arguments the user typed
- * and never rerun the skill's `!` commands. Skills the request loads itself stay out.
+ * (the newest snapshot of each skill that `carries` names). Copies, not re-reads: they keep the
+ * arguments the user typed and never rerun the skill's `!` commands.
  */
 export function carryInvokedSkillSnapshots(
   windowRows: readonly MuxMessage[],
-  requestSkillNames: ReadonlySet<string>
+  carries: (skillName: string) => boolean
 ): MuxMessage[] {
   const newestBySkill = new Map<string, MuxMessage>();
-  for (const row of windowRows) {
+  // A quarantined snapshot is an assistant row, so this also skips rejected requests.
+  for (const row of windowRows.filter(isSyntheticSnapshotUserMessage)) {
     const skillName = row.metadata?.agentSkillSnapshot?.skillName;
-    if (
-      skillName == null ||
-      !isSyntheticSnapshotUserMessage(row) ||
-      row.metadata?.contextBudgetRejected ||
-      requestSkillNames.has(skillName)
-    )
-      continue;
+    if (skillName == null || !carries(skillName)) continue;
     // Re-insert so the map stays ordered by each skill's newest snapshot.
     newestBySkill.delete(skillName);
     newestBySkill.set(skillName, row);
   }
-  return [...newestBySkill.values()].slice(-MAX_POST_COMPACTION_LOADED_SKILLS).map((row) => {
-    const { historySequence: _sequence, ...metadata } = row.metadata ?? {};
-    return { ...row, id: createAgentSkillSnapshotMessageId(), metadata };
-  });
+  return [...newestBySkill.values()].slice(-MAX_POST_COMPACTION_LOADED_SKILLS).map((row) => ({
+    ...row,
+    id: createAgentSkillSnapshotMessageId(),
+    metadata: { ...row.metadata, historySequence: undefined },
+  }));
+}
+
+/**
+ * An emergency retry's skills from the window it seals. The retry copies its own prelude
+ * snapshots. A skill its turn invoked but deduped against an earlier snapshot belongs to the
+ * request, so it must fit; the skills of earlier turns are carried best effort.
+ */
+export function retrySkillSnapshots(
+  windowRows: readonly MuxMessage[],
+  user: MuxMessage,
+  preludeIds: ReadonlySet<string>
+): { dedupedSkills: MuxMessage[]; carriedSkills: MuxMessage[] } {
+  const turnSkills = invokedSkillNames(user);
+  const preludeSkills = new Set(
+    windowRows.flatMap((row) =>
+      preludeIds.has(row.id) ? (row.metadata?.agentSkillSnapshot?.skillName ?? []) : []
+    )
+  );
+  return {
+    dedupedSkills: carryInvokedSkillSnapshots(
+      windowRows,
+      (skillName) => turnSkills.has(skillName) && !preludeSkills.has(skillName)
+    ),
+    carriedSkills: carryInvokedSkillSnapshots(
+      windowRows,
+      (skillName) => !turnSkills.has(skillName)
+    ),
+  };
 }
 
 /**

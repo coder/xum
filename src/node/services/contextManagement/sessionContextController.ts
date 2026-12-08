@@ -132,6 +132,11 @@ export class SessionContextController {
   prepareRecovery(input: Parameters<TokenBudgetStrategy["prepareRecovery"]>[0]) {
     return this.tokenBudget.prepareRecovery(input);
   }
+  prepareContextBudgetSend(
+    ...args: Parameters<TokenBudgetStrategy["prepareContextBudgetSend"]>
+  ): ReturnType<TokenBudgetStrategy["prepareContextBudgetSend"]> {
+    return this.tokenBudget.prepareContextBudgetSend(...args);
+  }
   checkFreshRequest(...args: Parameters<TokenBudgetStrategy["checkFreshContextBudget"]>) {
     return this.tokenBudget.checkFreshContextBudget(...args);
   }
@@ -386,29 +391,6 @@ export class SessionContextController {
   }
 
   async beforeSend(input: BeforeSendInput): Promise<BeforeSendOutcome> {
-    if (input.stage === "request") {
-      const prepared = await this.tokenBudget.prepareContextBudgetSend(
-        input.userMessage,
-        input.options
-      );
-      return prepared.success
-        ? {
-            kind: "proceed",
-            prefixRows: prepared.data.prefix,
-            carriedSkills: prepared.data.carriedSkills,
-            assemblySnapshot: prepared.data.requestAssemblySnapshot,
-          }
-        : { kind: "reject", error: prepared.error };
-    }
-    if (input.stage === "prelude") {
-      const checked = await this.tokenBudget.checkFreshContextBudget(
-        input.userMessage,
-        input.options.model,
-        input.options,
-        input.prefixRows
-      );
-      return checked.success ? { kind: "proceed" } : { kind: "reject", error: checked.error };
-    }
     const modelForStream = input.modelForStream;
     const optionsForStream = input.options;
     const providersConfigForCompaction = this.host.state.providersConfig;

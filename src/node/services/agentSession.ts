@@ -5903,18 +5903,14 @@ export class AgentSession {
       const committed = await this.historyService.commitPartial(this.workspaceId);
       if (!committed.success) return Err(createUnknownSendMessageError(committed.error));
       await this.seedUsageStateFromHistory();
-      const prepared = await this.contextController.beforeSend({
-        stage: "request",
+      const prepared = await this.contextController.prepareContextBudgetSend(
         userMessage,
-        options: optionsForStream,
-      });
-      if (prepared.kind === "reject") {
-        return await rejectBudgetSend(prepared.error);
-      }
-      assert(prepared.kind === "proceed", "Request preparation must proceed or reject");
-      contextBudgetPrefix = prepared.prefixRows ?? [];
-      carriedSkills = prepared.carriedSkills ?? [];
-      requestAssemblySnapshot = prepared.assemblySnapshot;
+        optionsForStream
+      );
+      if (!prepared.success) return await rejectBudgetSend(prepared.error);
+      contextBudgetPrefix = prepared.data.prefix;
+      carriedSkills = prepared.data.carriedSkills;
+      requestAssemblySnapshot = prepared.data.requestAssemblySnapshot;
     }
     const contextRollover =
       contextBudgetPrefix[0]?.metadata?.muxMetadata?.type === "context-window-rollover";
@@ -5945,7 +5941,6 @@ export class AgentSession {
       }
 
       const preparation = await this.contextController.beforeSend({
-        stage: "pressure",
         messageText: message,
         options: optionsForStream,
         modelForStream,
@@ -6161,16 +6156,15 @@ export class AgentSession {
       // Admit the exact materialized snapshots, not their short invocation text,
       // before clearing context state or publishing a reset. Reuse these rows below:
       // skill directives and MCP prompt expansion must not execute a second time.
-      if (carriedSkills.length > 0 || turnPrelude.length > 0) {
-        const fitted = await fitCarriedSkillSnapshots(carriedSkills, async (carried) => {
-          const checked = await this.contextController.beforeSend({
-            stage: "prelude",
+      if (carriedSkills.length + turnPrelude.length > 0) {
+        const fitted = await fitCarriedSkillSnapshots(carriedSkills, (carried) =>
+          this.contextController.checkFreshRequest(
             userMessage,
-            options: optionsForStream,
-            prefixRows: [...contextBudgetPrefix, ...carried, ...turnPrelude],
-          });
-          return checked.kind === "reject" ? Err(checked.error) : Ok(undefined);
-        });
+            optionsForStream.model,
+            optionsForStream,
+            [...contextBudgetPrefix, ...carried, ...turnPrelude]
+          )
+        );
         if (await cancelBeforeAcceptance()) return Ok(undefined);
         if (
           isAdmissionStale() ||

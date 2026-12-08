@@ -13,6 +13,7 @@ import {
   hasRolloverEligibleMessages,
   hasUnconsumedNewContextRequest,
   resolveContextWindowIds,
+  retrySkillSnapshots,
   type ContextWindowRollover,
 } from "./contextWindowRollover";
 
@@ -25,6 +26,18 @@ const rollover: ContextWindowRollover = {
   contextTokens: 90_000,
   maxTokens: 128_000,
 };
+
+function skillSnapshot(id: string, skillName: string, body = `${skillName} instructions`) {
+  return createMuxMessage(id, "user", body, {
+    historySequence: Number(id.slice(1)),
+    synthetic: true,
+    agentSkillSnapshot: { skillName, scope: "project", sha256: `sha-${body}` },
+  });
+}
+
+const skillNames = (rows: MuxMessage[]) =>
+  rows.map((row) => row.metadata?.agentSkillSnapshot?.skillName);
+const all = () => true;
 
 describe("context budget warnings", () => {
   const options = {
@@ -120,7 +133,7 @@ describe("context window rollover recovery", () => {
   test("carried skill snapshots alone cannot make a fresh window eligible for another rollover", () => {
     const old = createMuxMessage("old", "user", "Previous window work");
     const [boundary, leadIn] = createRolloverPrefix(rollover);
-    const [carried] = carryInvokedSkillSnapshots([skillSnapshot("s1", "carried-skill")], new Set());
+    const [carried] = carryInvokedSkillSnapshots([skillSnapshot("s1", "carried-skill")], all);
     const continuation = createMuxMessage("continue", "user", "Continue", {
       synthetic: true,
       muxMetadata: { type: "normal", contextBudgetContinuation: true },
@@ -273,17 +286,6 @@ describe("context window rollover recovery", () => {
   });
 });
 
-function skillSnapshot(id: string, skillName: string, body = `${skillName} instructions`) {
-  return createMuxMessage(id, "user", body, {
-    historySequence: Number(id.slice(1)),
-    synthetic: true,
-    agentSkillSnapshot: { skillName, scope: "project", sha256: `sha-${body}` },
-  });
-}
-
-const skillNames = (rows: MuxMessage[]) =>
-  rows.map((row) => row.metadata?.agentSkillSnapshot?.skillName);
-
 describe("invoked skills carried across a rollover", () => {
   test("carries the newest snapshot of each skill, oldest first, except the request's own", () => {
     const window = [
@@ -293,7 +295,7 @@ describe("invoked skills carried across a rollover", () => {
       skillSnapshot("s3", "alpha", "alpha v2"),
       skillSnapshot("s4", "gamma"),
     ];
-    const carried = carryInvokedSkillSnapshots(window, new Set(["gamma"]));
+    const carried = carryInvokedSkillSnapshots(window, (name) => name !== "gamma");
     expect(skillNames(carried)).toEqual(["beta", "alpha"]);
     expect(carried.map((row) => row.parts)).toEqual([window[2].parts, window[3].parts]);
     // Copies join a new window: they need their own identity and a fresh sequence.
@@ -303,31 +305,52 @@ describe("invoked skills carried across a rollover", () => {
       expect(row.metadata).toMatchObject({ synthetic: true });
     }
     // A carried copy is itself carried by the next rollover.
-    expect(skillNames(carryInvokedSkillSnapshots(carried, new Set()))).toEqual(["beta", "alpha"]);
+    expect(skillNames(carryInvokedSkillSnapshots(carried, all))).toEqual(["beta", "alpha"]);
   });
 
   test("never carries a quarantined or user-typed snapshot row", () => {
     const quarantined = createContextBudgetRejectedMessage(skillSnapshot("s1", "rejected"));
-    const visible = skillSnapshot("s2", "displayed");
-    visible.metadata!.contextBudgetRejected = true;
-    const notSynthetic = skillSnapshot("s3", "typed");
+    const notSynthetic = skillSnapshot("s2", "typed");
     delete notSynthetic.metadata!.synthetic;
-    expect(carryInvokedSkillSnapshots([quarantined, visible, notSynthetic], new Set())).toEqual([]);
+    expect(carryInvokedSkillSnapshots([quarantined, notSynthetic], all)).toEqual([]);
   });
 
   test("keeps only the most recently loaded skills", () => {
     const window = Array.from({ length: MAX_POST_COMPACTION_LOADED_SKILLS + 2 }, (_, index) =>
       skillSnapshot(`s${index}`, `skill-${index}`)
     );
-    expect(skillNames(carryInvokedSkillSnapshots(window, new Set()))).toEqual(
+    expect(skillNames(carryInvokedSkillSnapshots(window, all))).toEqual(
       skillNames(window.slice(2))
     );
+  });
+
+  test("an emergency retry requires the skills its turn deduped and carries the rest", () => {
+    const window = [
+      skillSnapshot("s1", "earlier"),
+      skillSnapshot("s2", "deduped"),
+      createMuxMessage("u1", "user", "Earlier turn"),
+      skillSnapshot("s3", "loaded"),
+    ];
+    const user = createMuxMessage("u2", "user", "Use them again", {
+      muxMetadata: {
+        type: "normal",
+        agentSkillRefs: ["deduped", "loaded"].map((skillName) => ({
+          skillName,
+          scope: "project" as const,
+          source: "inline" as const,
+        })),
+      },
+    });
+    // The turn loaded `loaded` itself (its prelude) and deduped `deduped` against s2.
+    const { dedupedSkills, carriedSkills } = retrySkillSnapshots(window, user, new Set(["s3"]));
+    expect(skillNames(dedupedSkills)).toEqual(["deduped"]);
+    expect(skillNames(carriedSkills)).toEqual(["earlier"]);
   });
 
   test("drops the oldest carried skill until the request fits, and fails only without any", async () => {
     const carried = carryInvokedSkillSnapshots(
       [skillSnapshot("s1", "old"), skillSnapshot("s2", "mid"), skillSnapshot("s3", "new")],
-      new Set()
+      all
     );
     const fitsAtMost = (count: number) => (rows: readonly MuxMessage[]) =>
       Promise.resolve(rows.length <= count ? Ok(undefined) : Err(`${rows.length} rows`));

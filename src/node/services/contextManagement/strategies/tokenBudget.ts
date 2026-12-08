@@ -3,7 +3,7 @@ import { nodeClock } from "@/node/utils/hostClock";
 import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import { providerVisibleUserText } from "@/common/utils/messages/pluginHookContext";
 import { getRequestPreludeMessageIds } from "@/common/utils/messages/requestPrelude";
-import { extractAgentSkillRefs, isSyntheticSnapshotUserMessage } from "@/common/types/message";
+import { isSyntheticSnapshotUserMessage } from "@/common/types/message";
 import { createUserMessageId } from "../../utils/messageIds";
 import type {
   StreamContextSnapshot,
@@ -51,6 +51,8 @@ import {
   hasUnconsumedNewContextRequest,
   estimateLastStepToolResults,
   getLastStepToolResults,
+  invokedSkillNames,
+  retrySkillSnapshots,
   type ContextWindowRollover,
 } from "../../contextWindowRollover";
 import { resolveAgentForStream, type AgentResolutionResult } from "../../agentResolution";
@@ -317,7 +319,8 @@ export class TokenBudgetStrategy {
     Result<
       {
         prefix: MuxMessage[];
-        carriedSkills?: MuxMessage[];
+        /** A rollover's skill copies from the sealed window, the first rows of the prelude. */
+        carriedSkills: MuxMessage[];
         requestAssemblySnapshot?: RequestAssemblySnapshot;
       },
       SendMessageError
@@ -500,15 +503,11 @@ export class TokenBudgetStrategy {
         userMessage.parts = [{ type: "text", text: "Continue" }];
         userMessage.metadata.muxMetadata = undefined;
       }
+      // This send loads its own skills fresh (materialization skips the sealed window).
+      const turnSkills = invokedSkillNames(userMessage);
       return Ok({
         prefix: createRolloverPrefix(rollover),
-        // This send loads its own skills fresh (materialization skips the sealed window).
-        carriedSkills: carryInvokedSkillSnapshots(
-          history.data,
-          new Set(
-            extractAgentSkillRefs(userMessage.metadata?.muxMetadata).map((ref) => ref.skillName)
-          )
-        ),
+        carriedSkills: carryInvokedSkillSnapshots(history.data, (name) => !turnSkills.has(name)),
         requestAssemblySnapshot: captured.data,
       });
     }
@@ -519,7 +518,7 @@ export class TokenBudgetStrategy {
       this.pendingRollover = undefined;
     }
     // Stage prompts are decided on the built request, at turn start (prepareTurnStartStage).
-    return Ok({ prefix: [] });
+    return Ok({ prefix: [], carriedSkills: [] });
   }
 
   /**
@@ -780,28 +779,9 @@ export class TokenBudgetStrategy {
         muxMetadata: { ...muxMetadata, rolloverId: rollover.rolloverId },
       },
     };
-    // The retry copies the request's own snapshots (its prelude). A skill the turn invoked but
-    // deduped against an earlier snapshot belongs to the request too, so it must fit; skills of
-    // earlier turns are carried best effort.
-    const windowSkills = carryInvokedSkillSnapshots(
-      input.history,
-      new Set(
-        input.history.flatMap((row) => {
-          const skillName = row.metadata?.agentSkillSnapshot?.skillName;
-          return preludeIds.has(row.id) && skillName != null ? [skillName] : [];
-        })
-      )
-    );
-    const turnSkills = new Set(
-      extractAgentSkillRefs(user.metadata?.muxMetadata).map((ref) => ref.skillName)
-    );
-    const isTurnSkill = (row: MuxMessage) =>
-      row.metadata?.agentSkillSnapshot != null &&
-      turnSkills.has(row.metadata.agentSkillSnapshot.skillName);
     return Ok({
       prefixRows: createRolloverPrefix(rollover),
-      dedupedSkills: windowSkills.filter(isTurnSkill),
-      carriedSkills: windowSkills.filter((row) => !isTurnSkill(row)),
+      ...retrySkillSnapshots(input.history, user, preludeIds),
       assemblySnapshot: captured.data,
       continuation,
       options: context.options,
