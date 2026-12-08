@@ -92,9 +92,11 @@ export function retrySkillSnapshots(
       windowRows,
       (skillName) => turnSkills.has(skillName) && !preludeSkills.has(skillName)
     ),
+    // A prelude can hold skills its turn did not invoke (an earlier rollover's carry): the
+    // retry copies those with its prelude, so carrying them again would duplicate them.
     carriedSkills: carryInvokedSkillSnapshots(
       windowRows,
-      (skillName) => !turnSkills.has(skillName)
+      (skillName) => !turnSkills.has(skillName) && !preludeSkills.has(skillName)
     ),
   };
 }

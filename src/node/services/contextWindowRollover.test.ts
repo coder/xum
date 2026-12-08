@@ -345,6 +345,9 @@ describe("invoked skills carried across a rollover", () => {
     const { dedupedSkills, carriedSkills } = retrySkillSnapshots(window, user, new Set(["s3"]));
     expect(skillNames(dedupedSkills)).toEqual(["deduped"]);
     expect(skillNames(carriedSkills)).toEqual(["earlier"]);
+    // A prelude row the turn did not invoke (an earlier carry) is copied with the prelude only.
+    const carriedPrelude = retrySkillSnapshots(window, user, new Set(["s1", "s3"]));
+    expect(skillNames(carriedPrelude.carriedSkills)).toEqual([]);
   });
 
   test("drops the oldest carried skill until the request fits, and fails only without any", async () => {
