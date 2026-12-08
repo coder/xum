@@ -399,8 +399,10 @@ final class AppModel {
         reschedule()
     }
 
-    /// App launch and every return to the foreground probe all servers.
+    /// App launch and every return to the foreground probe all servers, and reconnect an open
+    /// chat whose stream went silent while the app was away.
     func appBecameActive() {
+        chatStores.values.forEach { $0.checkStream() }
         lastAllChecked = Date()
         Task {
             await servers.refreshAll()
