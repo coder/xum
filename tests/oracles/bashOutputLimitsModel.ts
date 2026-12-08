@@ -59,7 +59,7 @@ export const ascii = (text: string): Bytes => Array.from(text, (char) => char.ch
  * The byte pieces a line is built from. Each one is a case the safe text must get right: plain
  * and multi-byte text, a tab, SGR color (which goes), a CSI that is not SGR and an SGR cut short
  * (whose ESC shows as an escape), NUL and other controls, U+FFFD written as UTF-8, bytes outside
- * UTF-8 (a lone 0xFF, a Latin-1 é, a truncated emoji), a C1 control (which the sanitizer allows),
+ * UTF-8 (a lone 0xFF, a Latin-1 é, a truncated emoji), a C1 control (which the sanitizer counts),
  * backticks and a space (for the task report's fence and trim).
  */
 export const PIECES: readonly Bytes[] = [
@@ -199,12 +199,12 @@ export function unitsOf(bytes: Bytes): Unit[] {
   return units;
 }
 
-/** Characters the provider sanitizer counts against a string: C0 but tab, LF and CR, DEL, U+FFFD. */
+/** Characters the provider sanitizer counts against a string: C0 but tab, LF and CR, DEL, C1, U+FFFD. */
 export function isUnsafe(char: string): boolean {
   const code = char.codePointAt(0) ?? 0;
   return (
     (code < 0x20 && char !== "\t" && char !== "\n" && char !== "\r") ||
-    code === 0x7f ||
+    (code >= 0x7f && code <= 0x9f) ||
     code === 0xfffd
   );
 }

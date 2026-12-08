@@ -21,11 +21,11 @@
  *
  * Three parts make the behavior. The splitter cuts each stream's bytes into lines at LF, CRLF or
  * a lone CR, and shows each line as safe text: ANSI SGR sequences go, and every other C0 control
- * but tab, DEL, U+FFFD and every byte outside UTF-8 shows as `\xHH` escapes of its bytes. The
- * limit handler counts raw bytes as written: past 300 lines or 16384 bytes (the display limits)
- * the output goes to a file instead; past 1024 bytes on one line or 102400 bytes in all (the hard
- * limits) it stops reading. The page cutter cuts a background read at 16384 bytes and says how the
- * next part joins.
+ * but tab, DEL, every C1 control, U+FFFD and every byte outside UTF-8 shows as `\xHH` escapes of
+ * its bytes. The limit handler counts raw bytes as written: past 300 lines or 16384 bytes (the
+ * display limits) the output goes to a file instead; past 1024 bytes on one line or 102400 bytes
+ * in all (the hard limits) it stops reading. The page cutter cuts a background read at 16384 bytes
+ * and says how the next part joins.
  *
  * For every output within the limits, `output` is its safe text with LF line ends and one final
  * line end dropped, the result has no overflow note, and the provider sanitizer passes `output`
@@ -147,7 +147,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every foreground output within the limits (at most 300 lines, each at most 1024 bytes, at most 16384 bytes in all, counted as written, a CRLF being one line end), the result's output is the output's safe text (ANSI SGR stripped, every C0 control but tab, DEL, U+FFFD and byte outside UTF-8 shown as \\xHH escapes of its bytes) with LF line ends and one final line end dropped, the result has no overflow note, and sanitizeUnknownForProviderOutput leaves that output unchanged.",
+      "For every foreground output within the limits (at most 300 lines, each at most 1024 bytes, at most 16384 bytes in all, counted as written, a CRLF being one line end), the result's output is the output's safe text (ANSI SGR stripped, every C0 control but tab, DEL, C1 control, U+FFFD and byte outside UTF-8 shown as \\xHH escapes of its bytes) with LF line ends and one final line end dropped, the result has no overflow note, and sanitizeUnknownForProviderOutput leaves that output unchanged.",
     authority: `${DESCRIPTION}, read for its converse; bash.ts's splitter comment ("support both \\n and \\r\\n"); providerOutputSanitization.ts ("any other string keeps its full length"). ${DECISION}: exactly 300 lines and exactly 16384 bytes pass, bytes counted as written (DQ1 A); a CRLF is one line end shown as LF, a lone CR stays a line end (DQ2 A); bash makes its text safe character by character and counts the limits on raw bytes (DQ4 B). ${ORACLE_LEAD}: the truncate policy of IPC executeBash keeps the decoded text.`,
     limits:
       "The time order of lines across stdout and stderr is not checked: streams switch only after the tool read the previous write, and a line left open at a switch is not generated. Safe text is promised for the result the model sees; the truncate policy of IPC executeBash keeps the decoded text, because its callers parse the output.",
