@@ -10,6 +10,16 @@ extension View {
             .listRowSeparatorTint(XumColor.border)
     }
 
+    /// A text input's box inside a surface row, like the web's `Input` (`border-border-medium`,
+    /// rounded). Without it an empty field shows only its placeholder and does not read as editable.
+    func inputFieldChrome() -> some View {
+        self
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius))
+            .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius).strokeBorder(XumColor.borderSecondary))
+    }
+
     /// The one primary action on a screen: the web's filled `surface-invert-primary` button with
     /// `content-invert` text.
     func primaryActionStyle(controlSize: ControlSize = .extraLarge) -> some View {

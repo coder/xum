@@ -16864,6 +16864,17 @@ export class TaskService implements AgentTaskIntegration {
     return this.listDescendantAgentTaskIdsFromIndex(index, workspaceId).length > 0;
   }
 
+  /**
+   * Whether the workspace owns live work that will report back: a child task, a workspace turn
+   * or a workflow run (prompt-cache keep-warm treats it as a pending wake).
+   */
+  async hasPendingTaskOwnedWork(workspaceId: string): Promise<boolean> {
+    return this.hasActiveTaskOwnedWork(
+      workspaceId,
+      this.buildAgentTaskIndex(this.config.loadConfigOrDefault())
+    );
+  }
+
   hasActiveDescendantAgentTasksForWorkspace(workspaceId: string): boolean {
     assert(
       workspaceId.length > 0,

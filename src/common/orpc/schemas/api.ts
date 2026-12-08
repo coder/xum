@@ -428,6 +428,8 @@ export const ProviderConfigInfoSchema = z.object({
   cyberModelEnabled: z.boolean().optional(),
   /** Anthropic-specific fields */
   cacheTtl: CacheTtlSchema.optional(),
+  /** Anthropic prompt-cache keep-warm: present only as false (turned off); absent = on. */
+  cacheKeepWarm: z.boolean().optional(),
   /** Anthropic Fast mode preference ("fast" sends `speed: "fast"` on supported routes). */
   speed: AnthropicSpeedSchema.optional(),
   disableBetaFeatures: z.boolean().optional(),

@@ -3029,7 +3029,7 @@ export class MemoryService extends EventEmitter {
   async view(
     ctx: MemoryScopeContext,
     virtualPath: string,
-    options?: { offset?: number; limit?: number }
+    options?: MemoryViewOptions
   ): Promise<MemoryCommandResult> {
     return this.runCommand(ctx, async () => {
       const parsed = parseMemoryPath(virtualPath);
@@ -3914,6 +3914,13 @@ function computeInsertUpdate(
   return { updated: lines.join("\n"), insertedLineCount: insertedLines.length };
 }
 
+export interface MemoryViewOptions {
+  offset?: number;
+  limit?: number;
+  /** Without `limit`, return whole lines up to this many bytes (at least one) and a trailer. */
+  maxBytes?: number;
+}
+
 /** Opt-in rails for a mutating command (create, str_replace, insert, delete, rename). */
 export interface MemoryWriteOptions {
   /**
@@ -4100,9 +4107,21 @@ function renderTree(files: string[], maxDepth: number, baseIndent: string): stri
   return lines;
 }
 
-function renderFileView(content: string, options?: { offset?: number; limit?: number }): string {
+function renderFileView(content: string, options?: MemoryViewOptions): string {
   const lines = content === "" ? [] : content.split("\n");
-  const offset = options?.offset ?? 1;
+  const startIndex = viewStartIndex(lines, options?.offset);
+  const maxBytes = options?.limit == null ? options?.maxBytes : undefined;
+  if (maxBytes != null) {
+    return renderFileViewPage(content, lines, startIndex, maxBytes);
+  }
+  const endIndex = options?.limit != null ? startIndex + options.limit : lines.length;
+  return lines
+    .slice(startIndex, endIndex)
+    .map((line, i) => `${startIndex + i + 1}\t${line}`)
+    .join("\n");
+}
+
+function viewStartIndex(lines: readonly string[], offset = 1): number {
   if (offset < 1) {
     throw new MemoryCommandError(`offset must be positive (got ${offset})`);
   }
@@ -4111,10 +4130,31 @@ function renderFileView(content: string, options?: { offset?: number; limit?: nu
       `offset ${offset} is beyond the end of the file (${lines.length} lines)`
     );
   }
-  const startIndex = offset - 1;
-  const endIndex = options?.limit != null ? startIndex + options.limit : lines.length;
-  return lines
-    .slice(startIndex, endIndex)
-    .map((line, i) => `${startIndex + i + 1}\t${line}`)
-    .join("\n");
+  return offset - 1;
+}
+
+/** Whole lines from `startIndex` up to `maxBytes` (at least one), then a trailer if any remain. */
+function renderFileViewPage(
+  content: string,
+  lines: readonly string[],
+  startIndex: number,
+  maxBytes: number
+): string {
+  const page: string[] = [];
+  let pageBytes = 0;
+  for (let index = startIndex; index < lines.length; index++) {
+    const rendered = `${index + 1}\t${lines[index]}`;
+    const renderedBytes = Buffer.byteLength(rendered, "utf8") + (page.length > 0 ? 1 : 0);
+    if (page.length > 0 && pageBytes + renderedBytes > maxBytes) break;
+    page.push(rendered);
+    pageBytes += renderedBytes;
+  }
+  const lastLine = startIndex + page.length;
+  if (lastLine < lines.length) {
+    const fileBytes = Buffer.byteLength(content, "utf8");
+    page.push(
+      `[lines ${startIndex + 1}-${lastLine} of ${lines.length}; file is ${fileBytes} bytes. Continue with offset: ${lastLine + 1}, or pass limit.]`
+    );
+  }
+  return page.join("\n");
 }

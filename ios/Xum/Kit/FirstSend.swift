@@ -8,8 +8,8 @@ enum FirstSend {
     /// Why the first message did not send, with its text for the chat to restore through its own
     /// draft (a write from here would race the open chat's writes); nil when it went in.
     static func run(_ call: Call, workspaceId id: String, message: String, options: [String: JSONValue],
+                    sendId: String = UUID().uuidString.lowercased(),
                     lookupDelay: @escaping (Int) -> Duration = { .seconds(1 << $0) }) async -> (reason: String, text: String)? {
-        let sendId = UUID().uuidString.lowercased()
         var opts = options
         opts["sendId"] = .string(sendId)
         do {

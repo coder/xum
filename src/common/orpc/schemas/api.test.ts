@@ -106,6 +106,7 @@ describe("ProviderConfigInfoSchema conformance", () => {
       store: false,
       webSocketTransportEnabled: true,
       cacheTtl: "1h",
+      cacheKeepWarm: false,
       disableBetaFeatures: true,
       codexOauthSet: true,
       codexOauthDefaultAuth: "apiKey",

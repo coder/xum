@@ -460,6 +460,13 @@ struct ProviderDetailView: View {
                           selection: info?["cacheTtl"]?.string == "1h" ? "1h" : "default") { v in
                 await providers.set("anthropic", ["cacheTtl"], v == "1h" ? "1h" : "", patch: ["cacheTtl": v == "1h" ? "1h" : .null], s)
             }
+            // On unless cacheKeepWarm is false; persist before publish (ProvidersSection.tsx
+            // persistPromptCacheKeepWarm): no optimistic patch.
+            SettingSwitch(title: "Keep prompt cache warm",
+                          detail: "While a chat waits for a running tool, a sub-agent, a monitor or a heartbeat, Xum refreshes its prompt cache shortly before it expires, and each refresh bills a cache read.",
+                          isOn: info?["cacheKeepWarm"]?.bool != false) { on in
+                await providers.set("anthropic", ["cacheKeepWarm"], on ? "" : false, s)
+            }
             SettingPicker(title: "Beta features",
                           detail: "Controls Anthropic beta features such as the older Sonnet 1M context beta and prompt caching. Disable for zero data retention (ZDR) environments where beta features are not eligible.",
                           options: [SettingOption(value: "enabled", label: "enabled"), SettingOption(value: "disabled", label: "disabled")],
@@ -633,6 +640,7 @@ struct ProviderFieldRow: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .onSubmit(commit)
+                .inputFieldChrome()
                 if let error = ProviderSettings.fieldError(field.key, d) {
                     SettingsFooter(error).foregroundStyle(XumColor.destructive)
                 }
@@ -725,6 +733,7 @@ struct CustomProviderForm: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
             TextField(placeholder, text: text).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .inputFieldChrome()
             if let error { Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive) }
         }
     }

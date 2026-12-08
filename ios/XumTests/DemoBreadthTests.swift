@@ -306,7 +306,7 @@ struct DemoBreadthTests {
                 let host = String(match.1)
                 #expect(host == DemoServer.host || host == "example.com" || host.hasSuffix(".example.com"), "\(name): \(host)")
             }
-            for match in text.matches(of: #/"(\/[A-Za-z0-9_.-]+\/[^"]*)"/#) where !String(match.1).hasPrefix("/v1/") && !String(match.1).hasPrefix("/dev/") {
+            for match in text.matches(of: #/"(\/[A-Za-z0-9_.-]+\/[^"]*)"/#) where !["/v1/", "/dev/", "/memories/"].contains(where: String(match.1).hasPrefix) {
                 #expect(String(match.1).hasPrefix("/home/demo/"), "\(name): \(match.1)")
             }
         }
