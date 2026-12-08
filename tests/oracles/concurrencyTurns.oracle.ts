@@ -1,7 +1,7 @@
 /**
  * This oracle owns the promise that turns are taken one at a time, in call order, per key, and
  * that a cancelled waiter never gets a turn, checked on what `KeyedTurnQueue.run`,
- * `MutexMap.withLock`, `AsyncMutex` and `AsyncSemaphore` give their callers, and on the outcome of
+ * `MutexMap.withLock`, `AsyncMutex` and `AsyncSemaphore` give their callers and on the outcome of
  * `raceWithAbortAndTimeout`, the race the queue waits with. It owns those four primitives
  * (`src/node/utils/concurrency/`) and `withTimeout.ts#raceWithAbortAndTimeout`.
  *
@@ -16,55 +16,48 @@
  *
  * Why does a waiter whose signal aborts after the job ahead of it has ended still get null? The
  * job ahead ending only opens the waiter's turn; the turn begins when the waiter's job is called,
- * a few microtasks later, and an abort in between cancels it. And why may a semaphore caller that
- * arrives after a waiter resume first? A release that hands its slot to the waiter, and a second
- * release that frees a slot the caller takes, leave both holding: FIFO is the order of slots.
+ * a few microtasks later, and an abort in between cancels it.
  *
  * Three parts make the behavior. The turnstile: each key is a line with a capacity (1, or the
  * semaphore's limit); a caller takes a free place when nobody waits, or joins the end of the
- * line. The handoff: when a holder leaves, the first waiter takes its place at that moment, so
- * nobody barges past it. The race: the first of value, rejection, abort and timer to be observed
- * wins, and an abort before the call wins outright.
+ * line. The handoff: a leaving holder's place goes to the first waiter at that moment, so nobody
+ * barges past it. The race: the first of value, rejection, abort and timer to be observed wins,
+ * and an abort before the call wins outright.
  *
- * The laws: one at a time (for every history, no more than the capacity hold at once, and a
+ * The laws, for every history: one at a time (no more than the capacity hold at once, and a
  * nested same-key call waits for the outer one); call order and progress (a key's jobs start in
- * call order, skipping cancelled waiters, no semaphore waiter resumes after a later waiter, and at
- * each drain the holders are exactly the earliest uncancelled callers); keys don't wait on each
- * other (a key beside others sees what it sees alone); a cancelled waiter never starts (a queue
- * call whose signal aborts before its job is called gets null, its job is never called, and the
- * calls behind it still wait for the running job); a started job's outcome is the call's outcome
- * (its value or the same rejection, and a failing job passes the turn on); an idle key leaves
- * nothing behind (no map entry, an unlocked mutex, a semaphore that admits its limit at once);
- * handles and peeking (tryAcquire and isLocked read the turnstile, a second mutex dispose changes
- * nothing, a second slot release throws AssertionError and changes nothing); no throw on valid
- * input (and a semaphore limit must be a positive integer); and the race's outcome (a non-Error
- * rejection comes back as `Error(String(x), { cause: x })`, and the race leaves no listener, timer
- * or unhandled rejection behind).
+ * call order, skipping cancelled waiters, semaphore waiters resume in arrival order, and at each
+ * drain the holders are exactly the earliest uncancelled callers); keys don't wait on each other
+ * (a key beside others sees what it sees alone); a cancelled waiter never starts (a queue call
+ * whose signal aborts before its job is called gets null, its job is never called, and the calls
+ * behind it still wait for the running job); a started job's outcome is the call's outcome (its
+ * value or the same rejection, and a failing job passes the turn on); an idle key leaves nothing
+ * behind (no map entry, an unlocked mutex, a semaphore that admits its limit at once); handles and
+ * peeking (tryAcquire and isLocked read the turnstile, a second mutex dispose changes nothing, a
+ * second slot release throws AssertionError and changes nothing); no throw on valid input (a
+ * semaphore limit must be a positive integer); and the race's outcome (a non-Error rejection comes
+ * back as `Error(String(x), { cause: x })`, and no listener, timer or unhandled rejection stays).
  *
- * The driver records every call it makes into production (arrive, end, abort, release again,
- * tryAcquire, isLocked) as an `input`, and every drain; the models replay those inputs, so a
- * release the driver can make only once its handle has arrived is judged where it was made. The
- * lock turnstile is exact. The keyed one cannot know how many microtasks pass between the end of
- * a job and the call of the next, which no doc fixes, so until a drain that caller is eligible,
- * and an abort on it is a free choice: the check takes the choice production made (whether the
- * job started) and holds the rest of the history to it, while the cancelled-waiter law demands
- * that no job is called with its signal aborted. An enumerated allowed set would state the same
- * law; the choice function keeps it linear. Keys-don't-wait is a relation: each key runs again
- * alone, its steps at the same moments. Histories are up to 24 operations on up to 3 keys (with
- * `__proto__`; the mutex map's keys include NaN, an object, 0 and -0), each followed by 0 to 6
- * microtasks or a drain, then a close and an idle probe; race histories set a promise state, a
- * signal and a timeout on a fake HostClock, and order settle, abort and timer events. Constructed
- * histories put the handoff abort at every offset from 0 to 6 microtasks, the #5309 barging step,
- * the semaphore's inversion, stale releases, a re-entrant call, 10,000 keys and each rejection
- * value into every campaign. The driver reads the private maps' keys at each drain through one
- * cast, and counts unhandled rejections.
+ * The driver records every call it makes (arrive, end, abort, release again, tryAcquire,
+ * isLocked) and every drain, and the models replay them. The lock turnstile is exact. The keyed
+ * one cannot know how many microtasks pass between a job's end and the next call, which no doc
+ * fixes, so until a drain that caller is eligible and an abort on it is a free choice: the check
+ * takes the choice production made and holds the rest of the history to it, while the
+ * cancelled-waiter law demands that no job is called with its signal aborted. Keys-don't-wait runs
+ * each key again alone, its steps at the same moments. Histories are up to 24 operations on up to
+ * 3 keys (with `__proto__`; mutex map keys include NaN, an object, 0 and -0), each followed by 0
+ * to 6 microtasks or a drain; race histories set a promise state, a signal and a timeout on a fake
+ * HostClock, and order the events. Constructed histories put the handoff abort at every offset
+ * from 0 to 6, the #5309 barging step, the semaphore's inversion, stale releases, a re-entrant
+ * call, 10,000 keys and each rejection value into every campaign. The driver reads the private
+ * maps through one cast, and counts unhandled rejections.
  *
- * Limits: a timeoutMs outside 0 to 2^31-1 is not generated. The resume order between a semaphore
- * waiter and a caller that took a free slot is not promised. A nested call is not awaited (that
- * deadlocks both calls, as the docs say). A cancelled waiter keeps its link until the job ahead of
- * it ends. Mutex map keys compare as a Map compares them, which is observed, not stated. Jobs
- * resolve strings and reject with Errors or strings; a rejection value whose String() throws is
- * not generated.
+ * Limits: a timeoutMs outside 0 to 2^31-1 is not generated. A semaphore waiter and a caller that
+ * took a free slot may resume in either order: one release hands its slot to the waiter, a second
+ * frees one that the caller takes. A nested call is not awaited (it deadlocks, as the docs say). A
+ * cancelled waiter keeps its link until the job ahead of it ends. Mutex map keys compare as a Map
+ * compares them, which is observed, not stated. Jobs resolve strings and reject with Errors or
+ * strings; a rejection value whose String() throws is not generated.
  */
 
 import fc from "fast-check";
@@ -273,6 +266,11 @@ const STALE_RELEASE = (primitive: "mutex" | "semaphore") => ({
       at(end(0), 0),
       at(again(0)),
       at(again(0), 0),
+      // A stale dispose that freed the lock shows here: isLocked false, a handle to a second
+      // holder, or the lock handed to the waiter while call 1 still holds it.
+      ...(primitive === "mutex" ? [at({ op: "peek" }, 0), at({ op: "try" })] : []),
+      at(arrive()),
+      at(again(0)),
       at(end(1))
     ),
 });

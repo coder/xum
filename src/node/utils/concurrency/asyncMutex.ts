@@ -91,11 +91,11 @@ export class AsyncMutexLock implements AsyncDisposable {
    * scope exit is legitimate, and throwing from a dispose would mask the
    * error that unwound the scope.
    */
-  [Symbol.asyncDispose](): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/require-await -- AsyncDisposable returns a Promise; the release itself is synchronous
+  async [Symbol.asyncDispose](): Promise<void> {
     if (!this.released) {
       this.released = true;
       this.releaseLock();
     }
-    return Promise.resolve();
   }
 }
