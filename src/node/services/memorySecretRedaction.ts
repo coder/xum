@@ -706,12 +706,26 @@ function readSegment(
 }
 
 /**
+ * True when the close at `end` is that of a shell argument that the value read on into: the last
+ * quote like it before it stands after blanks behind a word (`-H '`). In a JSON-escaped note a `'`
+ * frame's value reads on through the lines below, and it can end at the close of a later line's
+ * `curl -H 'Cookie: sid=x':<value>`, whose glued word is value too. The scans back for one quote
+ * end at the close before, so they never overlap and the reader stays linear.
+ */
+function closesShellArgument(text: string, end: number, frame: QuotedFrame): boolean {
+  const open = text.lastIndexOf(frame.quote, end - 1) - frame.run;
+  return BLANK.test(text.charAt(open - 1)) && opensShellArgument(text, open);
+}
+
+/**
  * The end of a value read to `end`, its frame's close: a shell argument goes on through its word
- * when the glued text holds a letter or a digit. Punctuation alone (`"Cookie: sid=x", then ...` in
- * prose) holds no value, and taking it would leave the quote open, so a second pass would read on.
+ * when the glued text holds a letter or a digit, and so does one that the value read on into (see
+ * `closesShellArgument`). Punctuation alone (`"Cookie: sid=x", then ...` in prose) holds no value,
+ * and taking it would leave the quote open, so a second pass would read on.
  */
 function shellValueEnd(text: string, end: number, frame: Frame): number {
-  if (frame?.shell !== true || !closesFrame(text, end, frame.run, frame)) return end;
+  if (frame === null || !closesFrame(text, end, frame.run, frame)) return end;
+  if (frame.shell !== true && !closesShellArgument(text, end, frame)) return end;
   const after = end + frame.run + 1;
   if (!GLUED_AFTER_CLOSE.test(text.charAt(after))) return end;
   const wordEnd = readShellWord(text, after, frame);
@@ -842,9 +856,11 @@ function noteQuote(text: string, runStart: number, quote: string, run: number, s
 }
 
 /**
- * True when blanks behind a word stand right before `at`: a quote there opens a shell argument. The
- * caller's quote opens a string, so no word character stands right before it. Each blank is read
- * for the one quote after it, so the scan stays linear without a bound.
+ * True when blanks behind a word stand right before `at`: a quote there opens a shell argument. No
+ * word character stands right before it: the reader's quote opens a string, and
+ * `closesShellArgument` tests for a blank. Each blank is read for the quote after it, once as the
+ * reader passes it and once at most for the close after it, so the scan stays linear without a
+ * bound.
  */
 function opensShellArgument(text: string, at: number): boolean {
   let pos = at - 1;
