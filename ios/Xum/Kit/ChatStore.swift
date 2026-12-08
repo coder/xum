@@ -356,6 +356,8 @@ final class ChatStore {
     /// A refused send's reason, shown as the Not sent dock (the text is back in the field).
     private(set) var notSent: (id: Int, reason: String)?
     private var notSentSeq = 0
+    /// The send `notSent` reports: a row or queue entry of it later means it was sent after all.
+    private var notSentSendId: String?
 
     /// The subscription is down: 0 while connected, else the attempt about to run.
     private(set) var reconnectAttempt = 0
@@ -853,6 +855,7 @@ final class ChatStore {
             let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
             if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
             dropSending(queuedIds)
+            dropNotSent(queuedIds)
             draft.onQueuedSends(queuedIds)
         default:
             break
@@ -864,7 +867,8 @@ final class ChatStore {
         if ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
             let rowIds = ids.compactMap(\.string)
             if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
-            if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
+            draft.onSendEvent(rowSendIds: rowIds, lookUp: caughtUp)
+            dropNotSent(rowIds)
             // In the step that adds the row, so the transcript swaps one for the other.
             if !holdsRowUpdates {
                 dropSending(rowIds)
@@ -1123,9 +1127,16 @@ final class ChatStore {
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
+        notSentSendId = sendId
     }
 
     func dismissNotSent() { notSent = nil }
+
+    private func dropNotSent(_ arrivedSendIds: [String]) {
+        guard let id = notSentSendId, arrivedSendIds.contains(id) else { return }
+        notSent = nil
+        notSentSendId = nil
+    }
 
     private func dropSending(_ sendIds: [String]) {
         guard sendingMessages.contains(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }

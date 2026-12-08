@@ -13,7 +13,8 @@ import Observation
 /// - An id is never looked up while its request is in flight: a lookup that reaches the receiver
 ///   first makes it refuse that send for good.
 /// - An unknown answer (another backend process) moves the entry to the current receiver and
-///   re-sends the same id with the same request; a failed lookup is retried. Bounded backoff.
+///   re-sends the same id with the same request; a failed lookup is retried. Bounded backoff;
+///   once it runs out, a send that never showed in the chat is reported as not sent.
 @Observable
 final class ComposerDraft {
     struct PendingSend: Hashable, Sendable {
@@ -39,7 +40,7 @@ final class ComposerDraft {
     private(set) var attachments: [DraftAttachment] = []
     /// The composer's attachments: those no pending send retains.
     var visibleAttachments: [DraftAttachment] {
-        let hidden = Set(pendingSends.flatMap(\.attachmentIds)).union(taken)
+        let hidden = Set(pendingSends.filter { givenUp[$0.sendId] == nil }.flatMap(\.attachmentIds)).union(taken)
         return hidden.isEmpty ? attachments : attachments.filter { !hidden.contains($0.id) }
     }
     /// Sends whose last answer was unknown or a failed lookup: still being resolved.
@@ -99,6 +100,12 @@ final class ComposerDraft {
     /// gives them back to the draft, and their refusal is not reported.
     private var discarded: [String: PendingSend] = [:]
     private var discardedIds: Set<String> = []
+    /// Sends whose lookups ran out without an answer (#8338): reported as not sent, their text
+    /// and attachments back in the composer, never sent again. The backend may still hold one,
+    /// so it is looked up as before, and the copy here goes once the backend says it took it.
+    private var givenUp: [String: PendingSend] = [:]
+    /// Sends of this draft a chat row or the queue showed: their request reached a receiver.
+    private var arrived: Set<String> = []
     private var resolving: Task<Void, Never>?
     private var rerun = false
     private var retryTask: Task<Void, Never>?
@@ -225,7 +232,33 @@ final class ComposerDraft {
         // A handed-over attachment list replaces the stored one, like handed-over text.
         if first, !dirty, attachmentsDirty { scheduleWrite() }
         dropReturnedDiscards()
+        settleGivenUp()
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
+        arrived = arrived.filter(retains)
+    }
+
+    /// A given-up send the backend no longer holds. Taken: its copy here goes. Returned: the
+    /// backend put its text in front of the copy here unless a write of that copy came after,
+    /// so a second copy goes. With no answer seen here (another client resolved it), a doubled
+    /// text is the return, and a row of it the take.
+    private func settleGivenUp() {
+        for (id, send) in givenUp where !pendingSends.contains(where: { $0.sendId == id }) {
+            let once = Self.removeSentText(text, send.text)
+            if lastStatus[id] == "accepted" {
+                takeBack(id)
+            } else if once != text, Self.removeSentText(once, send.text) != once {
+                givenUp.removeValue(forKey: id)
+                setText(once)
+            } else if lastStatus[id] == "not-accepted" {
+                givenUp.removeValue(forKey: id)
+            }
+        }
+    }
+
+    /// A given-up send that reached the chat after all: its copy leaves the composer.
+    private func takeBack(_ sendId: String) {
+        guard let send = givenUp.removeValue(forKey: sendId) else { return }
+        setText(Self.removeSentText(text, send.text))
     }
 
     private func dropReturnedDiscards() {
@@ -694,21 +727,28 @@ final class ComposerDraft {
         Task { await resolve() }
     }
 
-    /// A chat event that can change a send's status. A user row triggers only for a send pending here.
-    func onSendEvent(rowSendIds: [String]? = nil) {
-        for id in rowSendIds ?? [] { unconfirmed.removeValue(forKey: id) }
-        guard !pendingSends.isEmpty || !undone.isEmpty else { return }
+    /// A chat event that can change a send's status. A user row triggers only for a send pending
+    /// here; a replayed one (`lookUp` false) only records that the send arrived.
+    func onSendEvent(rowSendIds: [String]? = nil, lookUp: Bool = true) {
+        arrive(rowSendIds ?? [])
+        guard lookUp, !pendingSends.isEmpty || !undone.isEmpty else { return }
         if let rowSendIds, !pendingSends.contains(where: { rowSendIds.contains($0.sendId) }) { return }
         triggerResolution()
     }
 
     /// The queue holds these ids, so their requests arrived: a lookup can no longer get ahead of them.
     func onQueuedSends(_ ids: [String]) {
-        for id in ids {
-            issuing.remove(id)
-            unconfirmed.removeValue(forKey: id)
-        }
+        arrive(ids)
+        for id in ids { issuing.remove(id) }
         onSendEvent()
+    }
+
+    private func arrive(_ ids: [String]) {
+        for id in ids {
+            unconfirmed.removeValue(forKey: id)
+            if retains(id) { arrived.insert(id) }
+            takeBack(id)
+        }
     }
 
     /// One resolution at a time; a trigger during one runs another right after.
@@ -755,7 +795,8 @@ final class ComposerDraft {
     }
 
     private func scheduleRetry() {
-        guard retryTask == nil, !retriesStopped, retryAttempt < Self.retryLimit else { return }
+        guard retryTask == nil, !retriesStopped else { return }
+        guard retryAttempt < Self.retryLimit else { return giveUp() }
         guard pendingSends.contains(where: { isUnresolved($0.sendId) }) else { return }
         let delay = retryDelay(retryAttempt)
         retryAttempt += 1
@@ -764,6 +805,18 @@ final class ComposerDraft {
             guard let self, !Task.isCancelled else { return }
             retryTask = nil
             await retrySends()
+        }
+    }
+
+    /// The retries ran out: a send still without an answer that never showed in the chat is not
+    /// sent, so the chat does not wait for it with nothing in flight. A lost draft-write reply
+    /// (`undone`) was already reported.
+    private func giveUp() {
+        for send in pendingSends where isUnresolved(send.sendId) && givenUp[send.sendId] == nil && undone[send.sendId] == nil
+            && !arrived.contains(send.sendId) && !discardedIds.contains(send.sendId) {
+            givenUp[send.sendId] = send
+            setText(Self.join(send.text, text))
+            onNotAccepted?("The server did not confirm the message.", send.sendId)
         }
     }
 
@@ -779,8 +832,9 @@ final class ComposerDraft {
                     let moved = try await call("drafts/setSendReceiver", ["scope": scope, "sendId": .string(send.sendId), "receiverId": .string(receiver)])
                     if moved["present"]?.bool == false { continue }
                 }
-                // Never sent (lost draft-write reply): moving it is enough, the lookup refuses it.
-                if undone[send.sendId] != nil { continue }
+                // Never sent (lost draft-write reply) or reported as not sent: moving it is
+                // enough, the lookup refuses it if it never arrived.
+                if undone[send.sendId] != nil || givenUp[send.sendId] != nil { continue }
                 // Stop can land during the awaits above.
                 if retriesStopped { break }
                 issuing.insert(send.sendId)

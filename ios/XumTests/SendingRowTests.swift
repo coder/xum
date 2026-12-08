@@ -173,6 +173,145 @@ struct SendingRowTests {
         #expect(s.sendingMessages.isEmpty)
     }
 
+    /// Lets every automatic lookup retry run (1 ms apart in these tests).
+    private func runOutRetries() async throws {
+        for _ in 0..<(ComposerDraft.retryLimit + 3) {
+            await settle()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await settle()
+    }
+
+    /// A send whose reply was lost and whose lookups all fail: once the retries run out it is
+    /// not sent, rather than "sending" with nothing in flight (#8338).
+    @Test func aSendWhoseLookupsAllFailEndsAsNotSent() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        try await runOutRetries()
+        #expect(transcript(s).isEmpty)
+        #expect(s.notSent != nil)
+        #expect(!s.isStreaming)
+        #expect(s.draft.text == "hello")
+    }
+
+    /// The same when every answer is unknown: the entry cannot move to this receiver, so it is
+    /// never sent again and never resolved.
+    @Test func aSendThatStaysUnknownEndsAsNotSent() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(s, "hello", attachments: [image]).value
+        #expect(s.draft.visibleAttachments.isEmpty)
+        let id = try sendId(server)
+        server.receiverId = "r2"
+        server.statuses[id] = "unknown"
+        server.failures["drafts/setSendReceiver"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(transcript(s).isEmpty)
+        #expect(s.notSent != nil)
+        #expect(!s.isStreaming)
+        #expect(s.draft.text == "hello")
+        #expect(s.draft.visibleAttachments.map(\.id) == [image.id])
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// A send whose row is in the chat landed: running out of lookups does not report it.
+    @Test func aSendWhoseRowArrivedIsNotReportedWhenItsLookupsRunOut() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        s.apply(userRow("u1", "hello", sendIds: [id]))
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.notSent == nil)
+        #expect(s.draft.text.isEmpty)
+        #expect(transcript(s).map(\.sending) == [false])
+    }
+
+    /// A given-up send is never sent again, even once the retries are re-armed (a reconnect).
+    @Test func aGivenUpSendIsNotSentAgain() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.receiverId = "r2"
+        server.statuses[id] = "unknown"
+        server.failures["drafts/setSendReceiver"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.notSent != nil)
+        server.failures.removeValue(forKey: "drafts/setSendReceiver")
+        s.draft.triggerResolution(afterStop: true)
+        try await runOutRetries()
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+        #expect(server.bodies("drafts/setSendReceiver").last?["receiverId"]?.string == "r2")
+    }
+
+    /// The backend refuses a given-up send once it answers again and puts its text in front of
+    /// the copy already back in the composer: the text shows once.
+    @Test func aGivenUpSendTheServerReturnsLaterShowsItsTextOnce() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        let report = try #require(s.notSent)
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "hello")
+        server.failures.removeValue(forKey: "drafts/resolveSends")
+        server.statuses[id] = "not-accepted"
+        s.draft.triggerResolution(afterStop: true)
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        #expect(s.notSent?.id == report.id)
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "hello")
+    }
+
+    /// The backend answers at last that it took a given-up send: the copy in the composer goes.
+    @Test func aGivenUpSendTheServerTookTakesItsTextBack() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        server.failures.removeValue(forKey: "drafts/resolveSends")
+        server.statuses[id] = "accepted"
+        s.draft.triggerResolution(afterStop: true)
+        try await runOutRetries()
+        #expect(s.draft.text.isEmpty)
+    }
+
+    /// A given-up send whose row arrives after all landed: its copy leaves the composer and the
+    /// Not sent report goes.
+    @Test func aGivenUpSendThatLandsAfterAllTakesItsTextBack() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        #expect(s.notSent != nil)
+        s.apply(userRow("u1", "hello", sendIds: [id]))
+        #expect(s.draft.text.isEmpty)
+        #expect(s.notSent == nil)
+        #expect(transcript(s).map(\.sending) == [false])
+    }
+
     /// Only a new message brings the transcript back to its end; its confirmation does not.
     @Test func confirmingASendingRowDoesNotScrollToTheEnd() {
         let sending = ChatView.LatestUserRow(ChatMessage(id: "sending.s1", role: .user, parts: [], sendingId: "s1"))
