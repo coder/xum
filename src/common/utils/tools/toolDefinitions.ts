@@ -68,6 +68,7 @@ import {
 import {
   BASH_DEFAULT_TIMEOUT_SECS,
   BASH_HARD_MAX_LINES,
+  BASH_MAX_FILE_BYTES,
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
   MAX_TODOS,
@@ -2488,7 +2489,7 @@ export const TOOL_DEFINITIONS = {
     resultSchema: BashToolResultSchema,
     description:
       `Run a bash script. Output over ${BASH_HARD_MAX_LINES} lines, ${BASH_MAX_LINE_BYTES} bytes per line, or ${BASH_MAX_TOTAL_BYTES} bytes total FAILS with no partial output, so filter it first (head, tail, grep). ` +
-      "Large outputs may be auto-filtered; the result's note says what was kept and where the full output was saved. " +
+      `The result's note then names the limit and the file that holds the output: all of it, or, where reading stopped at a line over ${BASH_MAX_LINE_BYTES} bytes or past ${BASH_MAX_FILE_BYTES} bytes in all, the lines before that one. ` +
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       (value, ctx) => {
@@ -3161,7 +3162,7 @@ export const TOOL_DEFINITIONS = {
       "Wait for tasks or workflow runs and return their results. Call it only when your answer or next step depends on a task's output; for unrelated messages, answer directly and let tasks run. " +
       "Await the listed IDs when a system follow-up says they block your turn. When a wake-up says a report is already in context, use it without awaiting; when one asks you to retrieve a workspace turn's output, call with those IDs and timeout_secs 0. " +
       "\n\nNever call it in the same parallel tool batch as the task, bash or workflow_run call that creates the ID. Awaiting a completed ID re-fetches its persisted report (it survives compaction) without re-running the work. Bash tasks return new output while running and a final report on exit. Wait with this tool; do not poll task_list. " +
-      "\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. Filtered bash output: each result's note says where the full output was saved.",
+      `\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. A bash task's read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; its note says how to read the rest.`,
     schema: TaskAwaitToolArgsSchema,
   },
   task_send_message: {
@@ -3449,7 +3450,7 @@ export const TOOL_DEFINITIONS = {
     description:
       'DEPRECATED: use task_await (taskId "bash:<processId>"). ' +
       "Returns stdout, stderr, and status, with only output new since the last check. Wait with timeout_secs instead of polling. " +
-      "Large outputs may be auto-filtered; the result's note says what was kept and where the full output was saved.",
+      `Each read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; when more is unread, its note says how to read the next part and whether that part continues the current line.`,
     schema: z.object({
       process_id: z.string().describe("Background process ID"),
       filter: z

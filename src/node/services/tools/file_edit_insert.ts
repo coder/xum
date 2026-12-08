@@ -51,9 +51,9 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
     ): Promise<FileEditInsertToolResult> => {
       try {
         const {
-          correctedPath,
           warning: pathWarning,
           resolvedPath,
+          reportedPath,
         } = await resolvePathWithinCwd(
           path,
           config.cwd,
@@ -61,9 +61,8 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
           "write",
           fileToolSandboxContext(config)
         );
-        path = correctedPath;
 
-        // Validate plan mode access restrictions
+        // Validate plan mode access restrictions: the plan lock compares the path as asked.
         const planModeError = await validatePlanModeAccess(path, config);
         if (planModeError) {
           return planModeError;
@@ -74,13 +73,14 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
         if (!exists) {
           return await insertIntoMissingFile(
             config,
-            { resolvedPath, pathWarning },
+            { resolvedPath, reportedPath, pathWarning },
             content,
             { insert_before, insert_after },
             abortSignal
           );
         }
 
+        // The path as asked, so the edit resolves it again and keeps its warning.
         return executeFileEditOperation({
           config,
           filePath: path,
@@ -112,7 +112,7 @@ export const createFileEditInsertTool: ToolFactory = (config: ToolConfiguration)
 /** The tool's result for an insert into a missing file, the created file recorded. */
 async function insertIntoMissingFile(
   config: ToolConfiguration,
-  file: { resolvedPath: string; pathWarning?: string },
+  file: { resolvedPath: string; reportedPath: string; pathWarning?: string },
   content: string,
   anchors: InsertContentOptions,
   abortSignal?: AbortSignal
@@ -152,7 +152,7 @@ async function insertIntoMissingFile(
     }
   }
 
-  const diff = generateDiff(file.resolvedPath, "", created.newContent);
+  const diff = generateDiff(file.reportedPath, "", created.newContent);
   return {
     success: true,
     diff: FILE_EDIT_DIFF_OMITTED_MESSAGE,
