@@ -49,7 +49,7 @@ import { skillFileBashHint } from "./skillFileHint";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 
 const CAT_FILE_READ_NOTICE =
-  "Use the `file_read` tool to read files instead of `cat`, `rg`, or `grep`: bash output may be truncated or auto-filtered, which can hide parts of the file, and file_read supports offset/limit paging.";
+  "Use the `file_read` tool to read files instead of `cat`, `rg`, or `grep`: bash shows no output past its limits, and file_read supports offset/limit paging.";
 
 /**
  * Built at module level so the closure captures only the controller, not the tool's execute
@@ -739,67 +739,186 @@ function rewriteWindowsNullRedirects(script: string): { script: string; didRewri
 }
 
 /**
- * Creates a line handler that enforces truncation limits
- * Processes lines for both stdout and stderr with identical logic
+ * A line ends at CRLF, LF or a lone CR (a progress bar redraws with CR). A CR that ends the text
+ * is no line end yet: it may be the first half of a CRLF whose LF opens the next chunk.
+ */
+const LINE_END = /\r\n|\n|\r(?!$)/g;
+
+/**
+ * Unicode Table 3-7, the well-formed UTF-8 byte sequences, over a line's bytes as Latin-1
+ * characters, or else one byte that starts none of them (captured).
+ */
+const UTF8_SEQUENCE_OR_STRAY_BYTE =
+  /[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2}|([\x80-\xff])/g;
+
+/** An ANSI SGR (color and style) sequence: ESC [ parameters m. */
+// eslint-disable-next-line no-control-regex -- the sequence starts with the ESC control character
+const SGR_SEQUENCE = /\x1b\[[0-9;:]*m/g;
+
+/**
+ * What the provider sanitizer counts against a string, but tab: C0 controls, DEL and U+FFFD (a
+ * line holds no LF or CR).
+ */
+// eslint-disable-next-line no-control-regex -- it matches control characters on purpose
+const UNSAFE_CHARACTER = /[\u0000-\u0008\u000a-\u001f\u007f\ufffd]/g;
+
+const escapeBytes = (text: string, encoding: BufferEncoding): string =>
+  Array.from(
+    Buffer.from(text, encoding),
+    (byte) => `\\x${byte.toString(16).padStart(2, "0")}`
+  ).join("");
+
+/**
+ * A line's text as the model sees it, from its bytes (one Latin-1 character per byte). Each
+ * well-formed UTF-8 sequence becomes its character and every other byte its `\xHH` escape; then
+ * ANSI SGR sequences go, and every C0 control but tab, DEL and U+FFFD shows as the escapes of its
+ * bytes. The provider sanitizer replaces a string that holds too many of those, so it passes the
+ * line unchanged instead of dropping the whole output.
+ */
+function safeOutputText(line: string): string {
+  return line
+    .replace(UTF8_SEQUENCE_OR_STRAY_BYTE, (sequence: string, stray: string | undefined) =>
+      stray === undefined
+        ? Buffer.from(sequence, "latin1").toString("utf8")
+        : escapeBytes(stray, "latin1")
+    )
+    .replace(SGR_SEQUENCE, "")
+    .replace(UNSAFE_CHARACTER, (char) => escapeBytes(char, "utf8"));
+}
+
+/** A line's bytes (one Latin-1 character per byte) decoded as UTF-8, for the truncate policy. */
+const decodedOutputText = (line: string): string => Buffer.from(line, "latin1").toString("utf8");
+
+/** The output limits that passed: the first one, and the hard limit that stopped reading. */
+interface OutputOverflow {
+  reason: string;
+  /** When set, the kept lines are only the ones before the line that passed this limit. */
+  stopReason: string | undefined;
+}
+
+/** What the stream readers hand their lines to. */
+interface LineHandler {
+  /**
+   * Takes one line, as its bytes (one Latin-1 character per byte), and the byte count of its line
+   * end (0 when its stream ended without one).
+   */
+  add: (line: string, endBytes: number) => void;
+  /** Whether a line of this many bytes, before its line end, passes a hard limit. */
+  passesHardLimit: (lineBytes: number) => boolean;
+  /** Aborted when a hard limit stops reading, so the reader of every stream stops. */
+  stopSignal: AbortSignal;
+  overflow: () => OutputOverflow | undefined;
+}
+
+/**
+ * Creates the line handler that enforces the output limits for both stdout and stderr. It counts
+ * raw bytes as written, line ends included, and a limit passes only when exceeded: exactly
+ * maxLines lines or maxTotalBytes bytes fit, as the tool description says ("over"). Past a display
+ * limit the output goes to a file instead, so the handler keeps collecting. A line over
+ * maxLineBytes, or one that takes the total over maxFileBytes, is a hard limit: reading stops
+ * before that line is kept.
  */
 function createLineHandler(
   lines: string[],
-  totalBytesRef: { current: number },
+  lineText: (line: string) => string,
   limits: {
     maxLineBytes: number;
     maxFileBytes: number;
     maxTotalBytes: number;
     maxLines: number;
   },
-  state: {
-    displayTruncated: boolean;
-    fileTruncated: boolean;
-  },
-  triggerDisplayTruncation: (reason: string) => void,
-  triggerFileTruncation: (reason: string) => void
-): (line: string) => void {
-  return (line: string) => {
-    if (state.fileTruncated) return;
-
-    const lineBytes = Buffer.byteLength(line, "utf-8");
-
-    // Check if line exceeds per-line limit (hard stop - likely corrupt data)
+  onHardLimit: () => void
+): LineHandler {
+  let totalBytes = 0;
+  let reason: string | undefined;
+  let stopReason: string | undefined;
+  const stop = new AbortController();
+  const hardLimitReason = (lineBytes: number, bytesAfterLine: number): string | undefined => {
     if (lineBytes > limits.maxLineBytes) {
-      triggerFileTruncation(
-        `Line ${lines.length + 1} exceeded per-line limit: ${lineBytes} bytes > ${limits.maxLineBytes} bytes`
-      );
-      return;
+      return `Line ${lines.length + 1} exceeded per-line limit: ${lineBytes} bytes > ${limits.maxLineBytes} bytes`;
     }
-
-    // Check file limit BEFORE adding line
-    const bytesAfterLine = totalBytesRef.current + lineBytes + 1; // +1 for newline
     if (bytesAfterLine > limits.maxFileBytes) {
-      triggerFileTruncation(
-        `Total output would exceed file preservation limit: ${bytesAfterLine} bytes > ${limits.maxFileBytes} bytes (at line ${lines.length + 1})`
-      );
-      return;
+      return `Total output would exceed file preservation limit: ${bytesAfterLine} bytes > ${limits.maxFileBytes} bytes (at line ${lines.length + 1})`;
     }
-
-    // Collect line (even if display is truncated, keep for file)
-    lines.push(line);
-    totalBytesRef.current = bytesAfterLine;
-
-    // Check display limits (soft stop - keep collecting for file)
-    if (!state.displayTruncated) {
-      if (totalBytesRef.current > limits.maxTotalBytes) {
-        triggerDisplayTruncation(
-          `Total output exceeded display limit: ${totalBytesRef.current} bytes > ${limits.maxTotalBytes} bytes (at line ${lines.length})`
-        );
+    return undefined;
+  };
+  const displayLimitReason = (): string | undefined => {
+    if (totalBytes > limits.maxTotalBytes) {
+      return `Total output exceeded display limit: ${totalBytes} bytes > ${limits.maxTotalBytes} bytes (at line ${lines.length})`;
+    }
+    if (lines.length > limits.maxLines) {
+      return `Line count exceeded display limit: ${lines.length} lines > ${limits.maxLines} lines`;
+    }
+    return undefined;
+  };
+  return {
+    add: (line, endBytes) => {
+      // After a hard stop the readers still hand over the rest of the chunks they read and their
+      // open lines; none of it is kept.
+      if (stopReason !== undefined) return;
+      const bytesAfterLine = totalBytes + line.length + endBytes;
+      stopReason = hardLimitReason(line.length, bytesAfterLine);
+      if (stopReason !== undefined) {
+        reason ??= stopReason;
+        stop.abort();
+        onHardLimit();
         return;
       }
-
-      if (lines.length >= limits.maxLines) {
-        triggerDisplayTruncation(
-          `Line count exceeded display limit: ${lines.length} lines >= ${limits.maxLines} lines (${totalBytesRef.current} bytes read)`
-        );
-      }
-    }
+      lines.push(lineText(line));
+      totalBytes = bytesAfterLine;
+      reason ??= displayLimitReason();
+    },
+    passesHardLimit: (lineBytes) =>
+      hardLimitReason(lineBytes, totalBytes + lineBytes) !== undefined,
+    stopSignal: stop.signal,
+    overflow: () => (reason === undefined ? undefined : { reason, stopReason }),
   };
+}
+
+/** Hands each ended line of `text` to the handler, and returns the open rest. */
+function takeEndedLines(text: string, handler: LineHandler): string {
+  let start = 0;
+  for (const end of text.matchAll(LINE_END)) {
+    handler.add(text.slice(start, end.index), end[0].length);
+    start = end.index + end[0].length;
+  }
+  return text.slice(start);
+}
+
+/** The reads consumeOutputStream makes of one output stream. */
+interface ChunkReader {
+  read: () => Promise<{ done: true; value?: undefined } | { done: false; value: Uint8Array }>;
+  cancel: () => Promise<void>;
+}
+
+/**
+ * Reads one output stream into lines for the handler. An open line that already passes a hard
+ * limit stops reading at once, so output that never ends a line cannot grow without bound.
+ */
+async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): Promise<void> {
+  // A hard limit on either stream cancels this reader, even while its read waits on the
+  // command's next write, and a cancelled reader's next read is the end: reading stops where the
+  // note says, and the closed stream stops the command at its next write.
+  handler.stopSignal.addEventListener("abort", () => {
+    reader.cancel().catch(() => undefined);
+  });
+  // The bytes of the line not ended yet, one Latin-1 character per byte.
+  let open = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) {
+      // At the end, a CR that a next chunk could have joined to an LF ends the last line.
+      if (open.endsWith("\r")) handler.add(open.slice(0, -1), 1);
+      else if (open !== "") handler.add(open, 0);
+      return;
+    }
+    open = takeEndedLines(
+      open + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"),
+      handler
+    );
+    const content = open.endsWith("\r") ? open.slice(0, -1) : open;
+    if (handler.passesHardLimit(content.length)) handler.add(content, 0);
+  }
 }
 
 /**
@@ -809,8 +928,9 @@ function createLineHandler(
  * (#6732). Cancelling the output streams alone does not stop it reliably: the child's stdout is a
  * Unix socket, and closing one that still holds unread data gives the writer ECONNRESET, not
  * SIGPIPE. The command then exits with its own error status (perl: 1), which says nothing about
- * the command, so the old code reported that cut as a failure. The tmpfile policy reports the
- * overflow without the exit status, and keeps its old behavior.
+ * the command, so the old code reported that cut as a failure. The tmpfile policy keeps the
+ * command's status, whatever the closed streams make it, and its note says the command may have
+ * been cut short.
  */
 const AT_FILE_LIMIT: Record<
   "tmpfile" | "truncate",
@@ -824,6 +944,24 @@ const AT_FILE_LIMIT: Record<
 };
 
 /**
+ * The result when the truncate policy stopped the command at the file limit: the lines it kept,
+ * as a success, since the status is ours (#6732).
+ */
+function stoppedAtFileLimitResult(
+  lines: readonly string[],
+  overflow: OutputOverflow | undefined,
+  wall_duration_ms: number
+): BashToolResult {
+  return {
+    success: true,
+    output: lines.join("\n"),
+    exitCode: 0,
+    wall_duration_ms,
+    truncated: { reason: overflow?.stopReason ?? "unknown reason", totalLines: lines.length },
+  };
+}
+
+/**
  * The result when waiting for the command failed (a stream read or the exit status rejected).
  * A user abort wins. Then our own stop at the file limit: it can make a read or the exit status
  * fail (a RemoteRuntime child that errors after the kill), which says nothing about the command,
@@ -835,9 +973,7 @@ function failedWaitResult(
     aborted: boolean;
     stoppedAtFileLimit: boolean;
     lines: string[];
-    overflowReason: string | null;
-    overflowPolicy: "tmpfile" | "truncate";
-    effectiveTimeout: number;
+    overflow: OutputOverflow | undefined;
     wall_duration_ms: number;
   }
 ): BashToolResult {
@@ -850,16 +986,7 @@ function failedWaitResult(
     };
   }
   if (state.stoppedAtFileLimit) {
-    return formatResult(
-      EXIT_CODE_ABORTED,
-      state.lines,
-      true,
-      state.overflowReason,
-      state.wall_duration_ms,
-      state.overflowPolicy,
-      state.effectiveTimeout,
-      true
-    );
+    return stoppedAtFileLimitResult(state.lines, state.overflow, state.wall_duration_ms);
   }
   return {
     success: false,
@@ -869,33 +996,31 @@ function failedWaitResult(
   };
 }
 
-/**
- * Formats the final bash tool result based on exit code and truncation state
- */
+/** The result of a command that exited: its status decides success. */
 function formatResult(
   exitCode: number,
-  lines: string[],
-  truncated: boolean,
-  overflowReason: string | null,
-  wall_duration_ms: number,
-  overflowPolicy: "tmpfile" | "truncate",
-  effectiveTimeout: number,
-  stoppedAtFileLimit = false
-): BashToolResult {
-  const output = lines.join("\n");
-
-  // The truncate policy stopped this command at the file limit, so its status is ours (#6732).
-  if (stoppedAtFileLimit) {
-    return {
-      success: true,
-      output,
-      exitCode: 0,
-      wall_duration_ms,
-      truncated: { reason: overflowReason ?? "unknown reason", totalLines: lines.length },
-    };
+  output: string,
+  wall_duration_ms: number
+): BashToolForegroundResult {
+  if (exitCode === 0) {
+    return { success: true, output, exitCode: 0, wall_duration_ms };
   }
+  return {
+    success: false,
+    output,
+    exitCode,
+    error: `Command exited with code ${exitCode}`,
+    wall_duration_ms,
+  };
+}
 
-  // Check for special error codes from runtime
+/** The result of a run that ended: the runtime's abort or timeout, else the command's status. */
+function formatRunResult(
+  exitCode: number,
+  output: string,
+  wall_duration_ms: number,
+  effectiveTimeout: number
+): BashToolForegroundResult {
   if (exitCode === EXIT_CODE_ABORTED) {
     return {
       success: false,
@@ -904,7 +1029,6 @@ function formatResult(
       wall_duration_ms,
     };
   }
-
   if (exitCode === EXIT_CODE_TIMEOUT) {
     return {
       success: false,
@@ -913,54 +1037,106 @@ function formatResult(
       wall_duration_ms,
     };
   }
+  return formatResult(exitCode, output, wall_duration_ms);
+}
 
-  // Handle truncation
-  if (truncated) {
-    const truncationInfo = {
-      reason: overflowReason ?? "unknown reason",
-      totalLines: lines.length,
-    };
+/**
+ * The tmpfile policy's result for an output over a limit: the run's result, its output moved to
+ * a file in the runtime's temp dir. The note names the first limit passed and the file; when a
+ * hard limit stopped reading, it says at which line and that the command may have been cut short,
+ * and the file holds the lines before that one.
+ */
+async function overflowToTempFile(
+  config: ToolConfiguration,
+  abortSignal: AbortSignal | undefined,
+  lines: readonly string[],
+  overflow: OutputOverflow,
+  result: BashToolForegroundResult,
+  skillFileHint: string
+): Promise<BashToolForegroundResult> {
+  // Use 8 hex characters for short, memorable temp file IDs
+  const fileId = Math.random().toString(16).substring(2, 10);
+  // Use path.posix.join to preserve forward slashes:
+  // - SSH runtime needs POSIX-style paths
+  // - Windows local runtime uses drive-qualified paths like C:/Users/... (also with /)
+  const overflowPath = path.posix.join(config.runtimeTempDir, `bash-${fileId}.txt`);
+  // Use runtime.writeFile() for SSH support
+  const writer = config.runtime.writeFile(overflowPath, abortSignal).getWriter();
+  await writer.write(new TextEncoder().encode(lines.join("\n")));
+  await writer.close();
 
-    if (overflowPolicy === "truncate") {
-      // Return all collected lines with truncation marker
-      if (exitCode === 0) {
-        return {
-          success: true,
-          output,
-          exitCode: 0,
-          wall_duration_ms,
-          truncated: truncationInfo,
-        };
-      } else {
-        return {
-          success: false,
-          output,
-          exitCode,
-          error: `Command exited with code ${exitCode}`,
-          wall_duration_ms,
-          truncated: truncationInfo,
-        };
-      }
+  const saved =
+    overflow.stopReason === undefined
+      ? `Full output (${lines.length} lines) saved to ${overflowPath}`
+      : `Output stopped at line ${lines.length + 1} (${overflow.stopReason}); the command may have been cut short.\nThe first ${lines.length} lines are saved to ${overflowPath}`;
+  return {
+    ...result,
+    output: "",
+    note: `[OUTPUT OVERFLOW - ${overflow.reason}]
+
+${saved}
+
+${skillFileHint}Use selective filtering tools (e.g. grep) to extract relevant information and continue your task
+
+File will be automatically cleaned up when stream ends.`,
+    truncated: { reason: overflow.reason, totalLines: lines.length },
+  };
+}
+
+/**
+ * The result of a foreground run that ended. The truncate policy (IPC) returns every line it read,
+ * marked truncated past a limit; a stop at its file limit is a success, since that status is ours
+ * (#6732). The tmpfile policy moves an output over a limit to a file.
+ */
+async function finishedRunResult(
+  config: ToolConfiguration,
+  script: string,
+  abortSignal: AbortSignal | undefined,
+  run: {
+    exitCode: number;
+    lines: string[];
+    overflow: OutputOverflow | undefined;
+    stoppedAtFileLimit: boolean;
+    wall_duration_ms: number;
+    effectiveTimeout: number;
+  }
+): Promise<BashToolResult> {
+  if (run.stoppedAtFileLimit) {
+    return stoppedAtFileLimitResult(run.lines, run.overflow, run.wall_duration_ms);
+  }
+  const result = formatRunResult(
+    run.exitCode,
+    run.lines.join("\n"),
+    run.wall_duration_ms,
+    run.effectiveTimeout
+  );
+  if (run.overflow === undefined) return result;
+  if ((config.overflow_policy ?? "tmpfile") === "tmpfile") {
+    try {
+      return await overflowToTempFile(
+        config,
+        abortSignal,
+        run.lines,
+        run.overflow,
+        result,
+        // A script that reads a skill file by path gets the call that returns it whole.
+        await skillFileBashHint(config, script)
+      );
+    } catch (err) {
+      // If temp file creation fails, fall back to original error
+      return {
+        success: false,
+        error: `Command output overflow: ${run.overflow.reason}. Failed to save overflow to temp file: ${String(err)}`,
+        exitCode: -1,
+        wall_duration_ms: run.wall_duration_ms,
+      };
     }
   }
-
-  // Normal exit
-  if (exitCode === 0) {
-    return {
-      success: true,
-      output,
-      exitCode: 0,
-      wall_duration_ms,
-    };
-  } else {
-    return {
-      success: false,
-      output,
-      exitCode,
-      error: `Command exited with code ${exitCode}`,
-      wall_duration_ms,
-    };
-  }
+  const truncated = {
+    reason: run.overflow.stopReason ?? run.overflow.reason,
+    totalLines: run.lines.length,
+  };
+  return "output" in result ? { ...result, truncated } : result;
 }
 
 /**
@@ -1073,7 +1249,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       if (validationError) return validationError;
 
       // Warn when the model appears to be reading files via bash output (cat/rg/grep).
-      // Reading files via bash output is fragile (may be truncated or auto-filtered);
+      // Reading files via bash output is fragile (past the limits it shows none of it);
       // file_read supports paging and avoids silent context loss.
       const fileReadNotice =
         detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script)
@@ -1273,9 +1449,6 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       // Setup execution parameters
       const effectiveTimeout = foregroundTimeoutSecs(timeout_secs);
       const startTime = performance.now();
-      const totalBytesRef = { current: 0 }; // Use ref for shared access in line handler
-      let overflowReason: string | null = null;
-      const truncationState = { displayTruncated: false, fileTruncated: false };
 
       // Track backgrounding state
       const backgroundedRef: { current: boolean } = { current: false };
@@ -1364,51 +1537,27 @@ ${scriptWithEnv}`;
 
       // Collect output concurrently from Web Streams to avoid readline race conditions.
       const lines: string[] = [];
-      let truncated = false;
       // Set when the truncate policy stopped the command at the file limit (#6732).
       let stoppedAtFileLimit = false;
-
-      // Helper to trigger display truncation (stop showing to agent, keep collecting)
-      const triggerDisplayTruncation = (reason: string) => {
-        truncationState.displayTruncated = true;
-        truncated = true;
-        overflowReason = reason;
-        // Don't kill process yet - keep collecting up to file limit
-      };
-
-      // Helper to trigger file truncation (stop collecting, close streams)
-      const triggerFileTruncation = (reason: string) => {
-        // Runs once: the line handler stops calling it after the file limit is hit.
-        stoppedAtFileLimit = AT_FILE_LIMIT[overflowPolicy](!exitCodeResolved, () =>
-          wrappedAbortController.abort()
-        );
-        truncationState.fileTruncated = true;
-        truncationState.displayTruncated = true;
-        truncated = true;
-        overflowReason = reason;
-        // Cancel all stream branches to stop the process and unblock readers
-        stdoutForUI.cancel().catch(() => {
-          /* ignore */ return;
-        });
-        stderrForUI.cancel().catch(() => {
-          /* ignore */ return;
-        });
-        stdoutForMigration.cancel().catch(() => {
-          /* ignore */ return;
-        });
-        stderrForMigration.cancel().catch(() => {
-          /* ignore */ return;
-        });
-      };
-
-      // Create unified line handler for both stdout and stderr
       const lineHandler = createLineHandler(
         lines,
-        totalBytesRef,
+        // The truncate policy serves IPC callers that parse the output, so it keeps it as decoded.
+        overflowPolicy === "truncate" ? decodedOutputText : safeOutputText,
         { maxLineBytes, maxFileBytes, maxTotalBytes, maxLines },
-        truncationState,
-        triggerDisplayTruncation,
-        triggerFileTruncation
+        () => {
+          // Runs once: the line handler keeps no line after a hard limit.
+          stoppedAtFileLimit = AT_FILE_LIMIT[overflowPolicy](!exitCodeResolved, () =>
+            wrappedAbortController.abort()
+          );
+          // Each reader cancels its own branch; cancelling the unread branches too closes the
+          // streams, so the command stops at its next write.
+          stdoutForMigration.cancel().catch(() => {
+            /* ignore */ return;
+          });
+          stderrForMigration.cancel().catch(() => {
+            /* ignore */ return;
+          });
+        }
       );
 
       // UI-only incremental output streaming over workspace.onChat (not sent to the model).
@@ -1500,96 +1649,36 @@ ${scriptWithEnv}`;
         }
       };
 
-      // Consume a ReadableStream<Uint8Array> and emit lines to lineHandler.
-      // Uses TextDecoder streaming to preserve multibyte boundaries.
+      // Reads one stream into the line handler, and shows each chunk as live UI output, decoded as
+      // it streams so a character split across chunks stays whole.
       const consumeStream = async (
         stream: ReadableStream<Uint8Array>,
         isError: boolean
       ): Promise<void> => {
         const reader = stream.getReader();
         const decoder = new TextDecoder("utf-8");
-        let carry = "";
-
-        // Set up abort handler to cancel reader when abort signal fires
-        // This interrupts reader.read() if it's blocked, preventing hangs
-        const abortHandler = () => {
-          reader.cancel().catch(() => {
-            /* ignore - reader may already be closed */
-          });
+        // Cancelling the reader interrupts a read() that waits on a command that writes nothing.
+        const cancel = () => {
+          reader.cancel().catch(() => undefined);
         };
-        abortSignal?.addEventListener("abort", abortHandler);
-
+        abortSignal?.addEventListener("abort", cancel);
         try {
-          while (true) {
-            if (truncationState.fileTruncated) {
-              // Stop early if we already hit hard limits
-              await reader.cancel().catch(() => {
-                /* ignore */ return;
-              });
-              break;
-            }
-            const { value, done } = await reader.read();
-            if (done) break;
-            // Decode chunk (streaming keeps partial code points)
-            const text = decoder.decode(value, { stream: true });
-            appendLiveOutput(isError, text);
-            carry += text;
-
-            // Split into lines; support both \n and \r\n
-            let start = 0;
-            while (true) {
-              const idxN = carry.indexOf("\n", start);
-              const idxR = carry.indexOf("\r", start);
-              let nextIdx = -1;
-              if (idxN === -1 && idxR === -1) break;
-              nextIdx = idxN === -1 ? idxR : idxR === -1 ? idxN : Math.min(idxN, idxR);
-              const line = carry.slice(0, nextIdx).replace(/\r$/, "");
-              lineHandler(line);
-              carry = carry.slice(nextIdx + 1);
-              start = 0;
-              if (truncationState.fileTruncated) {
-                await reader.cancel().catch(() => {
-                  /* ignore */ return;
-                });
-                break;
-              }
-            }
-
-            // Defensive: if output never emits newlines, carry can grow without bound.
-            // If the incomplete line already violates hard limits, stop early.
-            if (carry.length > 0 && !truncationState.fileTruncated) {
-              const carryBytes = Buffer.byteLength(carry, "utf-8");
-              const bytesAfterCarry = totalBytesRef.current + carryBytes + 1; // +1 for newline
-              if (carryBytes > maxLineBytes || bytesAfterCarry > maxFileBytes) {
-                // Delegate to lineHandler to keep truncation reasons consistent.
-                lineHandler(carry);
-                if (truncationState.fileTruncated) {
-                  await reader.cancel().catch(() => {
-                    /* ignore */ return;
-                  });
-                  break;
-                }
-              }
-            }
-            if (truncationState.fileTruncated) break;
-          }
+          await consumeOutputStream(
+            {
+              read: async () => {
+                const chunk = await reader.read();
+                appendLiveOutput(
+                  isError,
+                  chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true })
+                );
+                return chunk;
+              },
+              cancel: () => reader.cancel(),
+            },
+            lineHandler
+          );
         } finally {
-          // Clean up abort listener
-          abortSignal?.removeEventListener("abort", abortHandler);
-
-          // Flush decoder for any trailing bytes and emit the last line (if any)
-          try {
-            const tail = decoder.decode();
-            if (tail) {
-              appendLiveOutput(isError, tail);
-              carry += tail;
-            }
-            if (carry.length > 0 && !truncationState.fileTruncated) {
-              lineHandler(carry);
-            }
-          } catch {
-            // ignore decoder errors on flush
-          }
+          abortSignal?.removeEventListener("abort", cancel);
         }
       };
 
@@ -1826,9 +1915,7 @@ ${scriptWithEnv}`;
             aborted: abortSignal?.aborted === true,
             stoppedAtFileLimit,
             lines,
-            overflowReason,
-            overflowPolicy,
-            effectiveTimeout,
+            overflow: lineHandler.overflow(),
             wall_duration_ms: Math.round(performance.now() - startTime),
           })
         );
@@ -1853,74 +1940,16 @@ ${scriptWithEnv}`;
       // Round to integer to preserve tokens
       const wall_duration_ms = Math.round(performance.now() - startTime);
 
-      // Handle tmpfile overflow policy separately (writes to file)
-      if (truncated && (config.overflow_policy ?? "tmpfile") === "tmpfile") {
-        // tmpfile policy: Save overflow output to temp file and return a successful response.
-        // We don't show ANY of the actual output to avoid overwhelming context.
-        // Instead, save it to a temp file and encourage the agent to use filtering tools.
-        const truncationInfo = {
-          reason: overflowReason ?? "unknown reason",
-          totalLines: lines.length,
-        };
-        try {
-          // Use 8 hex characters for short, memorable temp file IDs
-          const fileId = Math.random().toString(16).substring(2, 10);
-          // Write to runtime temp directory (managed by StreamManager).
-          // Use path.posix.join to preserve forward slashes:
-          // - SSH runtime needs POSIX-style paths
-          // - Windows local runtime uses drive-qualified paths like C:/Users/... (also with /)
-          const overflowPath = path.posix.join(config.runtimeTempDir, `bash-${fileId}.txt`);
-          const fullOutput = lines.join("\n");
-
-          // Use runtime.writeFile() for SSH support
-          const writer = config.runtime.writeFile(overflowPath, abortSignal);
-          const encoder = new TextEncoder();
-          const writerInstance = writer.getWriter();
-          await writerInstance.write(encoder.encode(fullOutput));
-          await writerInstance.close();
-
-          // A script that reads a skill file by path gets the call that returns it whole.
-          const skillFileHint = await skillFileBashHint(config, script);
-          const noticeBase = `[OUTPUT OVERFLOW - ${overflowReason ?? "unknown reason"}]
-
-Full output (${lines.length} lines) saved to ${overflowPath}
-
-${skillFileHint}Use selective filtering tools (e.g. grep) to extract relevant information and continue your task
-
-File will be automatically cleaned up when stream ends.`;
-
-          return withNotice({
-            success: true,
-            output: "",
-            note: noticeBase,
-            exitCode: 0,
-            wall_duration_ms,
-            truncated: truncationInfo,
-          });
-        } catch (err) {
-          // If temp file creation fails, fall back to original error
-          return withNotice({
-            success: false,
-            error: `Command output overflow: ${overflowReason ?? "unknown reason"}. Failed to save overflow to temp file: ${String(err)}`,
-            exitCode: -1,
-            wall_duration_ms,
-          });
-        }
-      }
-
-      // Format result based on exit code and truncation state
       return withNotice(
         await withSandboxDenials(
-          formatResult(
+          await finishedRunResult(config, script, abortSignal, {
             exitCode,
             lines,
-            truncated,
-            overflowReason,
+            overflow: lineHandler.overflow(),
+            stoppedAtFileLimit,
             wall_duration_ms,
-            config.overflow_policy ?? "tmpfile",
             effectiveTimeout,
-            stoppedAtFileLimit
-          ),
+          }),
           execStream,
           exitCode !== 0
         )
