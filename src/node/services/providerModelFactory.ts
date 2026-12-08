@@ -2045,6 +2045,22 @@ export class ProviderModelFactory {
     ) {
       return baseFetch;
     }
+    return binding.service.wrapFetch(baseFetch, {
+      workspaceId: scope.workspaceId,
+      route: identity.route,
+      modelString: identity.modelString,
+      scope,
+      ttl: () => wireCacheTtl(cacheTtl),
+      refreshFetch: this.refreshFetch(baseFetch, scope.workspaceId, identity),
+    });
+  }
+
+  /** The wire's fetch for refreshes: an accepted one moves the monitor's baseline to its start. */
+  private refreshFetch(
+    baseFetch: typeof fetch,
+    workspaceId: string,
+    identity: Omit<PromptCacheRouteIdentity, "endpoint">
+  ): typeof fetch {
     const monitor = this.promptCachePrefixMonitor;
     const refreshFn = async (
       input: Parameters<typeof fetch>[0],
@@ -2054,21 +2070,14 @@ export class ProviderModelFactory {
       const response = await baseFetch(input, init);
       if (response.ok) {
         monitor.refreshed(
-          scope.workspaceId,
+          workspaceId,
           { ...identity, endpoint: requestEndpoint(requestUrlOf(input)) },
           startedAt
         );
       }
       return response;
     };
-    return binding.service.wrapFetch(baseFetch, {
-      workspaceId: scope.workspaceId,
-      route: identity.route,
-      modelString: identity.modelString,
-      scope,
-      ttl: () => wireCacheTtl(cacheTtl),
-      refreshFetch: Object.assign(refreshFn, baseFetch) as typeof fetch,
-    });
+    return Object.assign(refreshFn, baseFetch) as typeof fetch;
   }
 
   /**
