@@ -6156,56 +6156,57 @@ export class AgentSession {
       // Admit the exact materialized snapshots, not their short invocation text,
       // before clearing context state or publishing a reset. Reuse these rows below:
       // skill directives and MCP prompt expansion must not execute a second time.
-      if (carriedSkills.length + turnPrelude.length > 0) {
-        const fitted = await fitCarriedSkillSnapshots(carriedSkills, (carried) =>
-          this.contextController.checkFreshRequest(
-            userMessage,
+      const estimatesPrelude = carriedSkills.length + turnPrelude.length > 0;
+      if (estimatesPrelude || contextRollover) {
+        const receipt = this.contextController.capturePreparation();
+        // A rollover prepares each candidate's complete request too: system instructions and
+        // tool schemas can leave less room for carried skills than the estimate assumes.
+        const fitted = await fitCarriedSkillSnapshots(carriedSkills, async (carried) => {
+          const prelude = [...carried, ...turnPrelude];
+          if (estimatesPrelude) {
+            // Carried skills join the prelude, so a terminal rejection quarantines them too.
+            // The search stops at the admitted candidate, so these IDs end as its rows.
+            userMessage.metadata = {
+              ...userMessage.metadata,
+              requestPreludeMessageIds: prelude.map((row) => row.id),
+            };
+            const fits = await this.contextController.checkFreshRequest(
+              userMessage,
+              optionsForStream.model,
+              optionsForStream,
+              [...contextBudgetPrefix, ...prelude]
+            );
+            if (!fits.success) return fits;
+          }
+          if (!contextRollover) return Ok(undefined);
+          assert(requestAssemblySnapshot != null, "Rollover must pin request assembly");
+          return await this.prepareRolloverRequest(
+            [...contextBudgetPrefix, ...prelude, userMessage],
             optionsForStream.model,
             optionsForStream,
-            [...contextBudgetPrefix, ...carried, ...turnPrelude]
-          )
-        );
+            requestAssemblySnapshot,
+            agentInitiated,
+            goalKind,
+            internal?.goalId,
+            taskTurnKind,
+            cancelSignal
+          );
+        });
+        // Only the admitted candidate was left alive; the attempt owns it from here.
+        if (fitted.success) attempt.preparedRequest = fitted.data.value;
         if (await cancelBeforeAcceptance()) return Ok(undefined);
         if (
           isAdmissionStale() ||
           this.coordinator.admissionBlocked ||
-          shutdownRefusesBeforePersist()
+          shutdownRefusesBeforePersist() ||
+          (contextRollover && !this.contextController.validatePreparation(receipt))
         ) {
           return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
         }
         if (!fitted.success) return await rejectBudgetSend(fitted.error);
-        // Carried skills join the prelude, so a terminal rejection quarantines them too.
-        requestPrelude = [...fitted.data, ...turnPrelude];
-        userMessage.metadata = {
-          ...userMessage.metadata,
-          requestPreludeMessageIds: requestPrelude.map((row) => row.id),
-        };
+        requestPrelude = [...fitted.data.carried, ...turnPrelude];
       }
       const batch = [...contextBudgetPrefix, ...requestPrelude, userMessage];
-      if (contextRollover) {
-        assert(requestAssemblySnapshot != null, "Rollover must pin request assembly");
-        const receipt = this.contextController.capturePreparation();
-        const candidate = await this.prepareRolloverRequest(
-          batch,
-          optionsForStream.model,
-          optionsForStream,
-          requestAssemblySnapshot,
-          agentInitiated,
-          goalKind,
-          internal?.goalId,
-          taskTurnKind,
-          cancelSignal
-        );
-        if (candidate.success) attempt.preparedRequest = candidate.data;
-        if (await cancelBeforeAcceptance()) return Ok(undefined);
-        if (
-          isAdmissionStale() ||
-          this.coordinator.closing ||
-          !this.contextController.validatePreparation(receipt)
-        )
-          return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
-        if (!candidate.success) return await rejectBudgetSend(candidate.error);
-      }
       try {
         if (contextRollover) {
           if (await cancelBeforeAcceptance()) return Ok(undefined);
@@ -7227,15 +7228,34 @@ export class AgentSession {
       // A smaller fallback can reject snapshots that fit the primary. Admit the
       // complete copied payload before clearing state or sealing the old window;
       // neither dynamic skill commands nor other accepted inputs may be rerun.
-      const fitted = await fitCarriedSkillSnapshots(carriedSkills, (carried) =>
-        this.contextController.checkFreshRequest(
+      const fitted = await fitCarriedSkillSnapshots(carriedSkills, async (carried) => {
+        const prelude = [...prefixRows, ...carried, ...acceptedPrelude];
+        const fits = await this.contextController.checkFreshRequest(
           continuation,
           model,
           retryOptions,
-          [...prefixRows, ...carried, ...acceptedPrelude],
+          prelude,
           context.providersConfig
-        )
-      );
+        );
+        if (!fits.success) return fits;
+        return await this.prepareRolloverRequest(
+          [...prelude, continuation],
+          model,
+          retryOptions,
+          assemblySnapshot,
+          context.agentInitiated,
+          context.goalKind,
+          context.goalId,
+          context.taskTurnKind
+        );
+      });
+      // Only the admitted candidate was left alive: dispose it unless it is handed off.
+      let transferred = false;
+      await using _candidateOwner = {
+        [Symbol.asyncDispose]: async () => {
+          if (fitted.success && !transferred) await fitted.data.value[Symbol.asyncDispose]();
+        },
+      };
       if (
         !this.coordinator.isCurrentTurn(turn) ||
         !this.coordinator.isCurrentOperation(operation) ||
@@ -7248,38 +7268,13 @@ export class AgentSession {
       )
         return Ok(undefined);
       if (!fitted.success) return fitted;
-      const retryRequestPrelude = [...fitted.data, ...acceptedPrelude];
+      const retryRequestPrelude = [...fitted.data.carried, ...acceptedPrelude];
       // The retry owns its skill copies too: a terminal rejection must quarantine them.
       continuation.metadata = {
         ...continuation.metadata,
         requestPreludeMessageIds: retryRequestPrelude.map((row) => row.id),
       };
       const rows = [...prefixRows, ...retryRequestPrelude, continuation];
-      const candidate = await this.prepareRolloverRequest(
-        rows,
-        model,
-        retryOptions,
-        assemblySnapshot,
-        context.agentInitiated,
-        context.goalKind,
-        context.goalId,
-        context.taskTurnKind
-      );
-      if (!candidate.success) return candidate;
-      let transferred = false;
-      await using _candidateOwner = {
-        [Symbol.asyncDispose]: async () => {
-          if (!transferred) await candidate.data[Symbol.asyncDispose]();
-        },
-      };
-      if (
-        !this.coordinator.isCurrentTurn(turn) ||
-        !this.coordinator.isCurrentOperation(operation) ||
-        this.coordinator.closing ||
-        this.coordinator.admissionBlocked ||
-        !this.contextController.validatePreparation(receipt)
-      )
-        return Ok(undefined);
       await this.applyContextResetSideEffects({ deferCarryoverDiscard: true });
       if (
         !this.coordinator.isCurrentTurn(turn) ||
@@ -7311,7 +7306,7 @@ export class AgentSession {
         return Ok(undefined);
       for (const row of rows) this.emitChatEvent({ ...row, type: "message" });
       transferred = true;
-      return Ok({ snapshot: assemblySnapshot, request: candidate.data, options: retryOptions });
+      return Ok({ snapshot: assemblySnapshot, request: fitted.data.value, options: retryOptions });
     } catch (error) {
       return Err(createUnknownSendMessageError(getErrorMessage(error)));
     }

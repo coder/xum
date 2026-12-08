@@ -88,6 +88,14 @@ function step(inputTokens: number, overrides?: Partial<SettledStepBudget>): Sett
   };
 }
 
+/** A request the full preparation admits, as the harness prepares it; `dispose` sees its release. */
+function preparedRequest(h: AgentSessionHarness, dispose = () => Promise.resolve()) {
+  return Ok({
+    start: (startOptions: Request) => h.aiService.streamMessage(startOptions),
+    [Symbol.asyncDispose]: dispose,
+  });
+}
+
 function rolloverRows(rows: MuxMessage[]): MuxMessage[] {
   return rows.filter((row) => row.metadata?.muxMetadata?.type === "context-window-rollover");
 }
@@ -1338,10 +1346,7 @@ describe("AgentSession token-budget lifecycle", () => {
                 estimate,
                 hardCeiling: room,
               })
-            : Ok({
-                start: (startOptions: Request) => h.aiService.streamMessage(startOptions),
-                [Symbol.asyncDispose]: () => Promise.resolve(),
-              })
+            : preparedRequest(h)
         );
       });
     }
@@ -3567,8 +3572,9 @@ describe("AgentSession token-budget lifecycle", () => {
         microtaskAfter: true,
       });
     }
-    // The earlier fence checks yield to awaited work; only the final checkpoints are no-await.
-    expect(witness.order.slice(0, 2)).toEqual(["validate:1", "microtask:1"]);
+    // Calibration: the witness sees a yield. The last fence check is followed by awaited work.
+    const last = witness.order.findLast((item) => item.startsWith("validate:"))!;
+    expect(witness.order.slice(-2)).toEqual([last, last.replace("validate", "microtask")]);
   });
 
   test("budget invalidation before the fence check aborts recovery without replacement", async () => {
@@ -3577,16 +3583,27 @@ describe("AgentSession token-budget lifecycle", () => {
     expect((await h.session.sendMessage("Continue my task", options)).success).toBe(true);
     const before = await allRows(h);
     const witness = armRecoveryFenceWitness(h);
-    // Invalidate right before the checkpoint that guards cleanup: the prepared candidate is
-    // complete, but the fence must reject it instead of sealing the old window.
-    let checks = 0;
+    // Invalidate right before the first checkpoint after the complete request is prepared: it
+    // guards cleanup, so the fence must reject and release the candidate instead of sealing
+    // the old window.
+    let prepared = false;
+    const dispose = mock(() => Promise.resolve());
+    spyOn(h.aiService, "prepareStreamMessage").mockImplementation(() => {
+      prepared = true;
+      return Promise.resolve(preparedRequest(h, dispose));
+    });
+    let invalidated = false;
     const validate = witness.validateSpy.getMockImplementation()!;
     witness.validateSpy.mockImplementation((receipt) => {
-      if (++checks === 2) witness.controller.clearBudgetState();
+      if (prepared && !invalidated) {
+        invalidated = true;
+        witness.controller.clearBudgetState();
+      }
       return validate(receipt);
     });
     expect(await witness.failFirstRequest()).toBe("terminal");
-    expect(checks).toBeGreaterThanOrEqual(2);
+    expect(invalidated).toBe(true);
+    expect(dispose).toHaveBeenCalledTimes(1);
     expect(witness.applySpy).not.toHaveBeenCalled();
     expect(witness.appendSpy).not.toHaveBeenCalled();
     expect(h.requests).toHaveLength(1);

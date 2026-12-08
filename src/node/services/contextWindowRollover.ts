@@ -1,6 +1,7 @@
 import { MAX_POST_COMPACTION_LOADED_SKILLS } from "@/common/constants/attachments";
 import { SESSION_MEMORY_VIRTUAL_DIR } from "@/common/constants/memory";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
+import type { SendMessageError } from "@/common/types/errors";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import {
   createMuxMessage,
@@ -131,19 +132,19 @@ export function openRolloverWindow(
 }
 
 /**
- * Carried skills never make a send fail: drop the oldest until the fresh request fits. Only the
- * check without any carried skill reports its error.
+ * Carried skills never make a send fail: drop the oldest until `admit` accepts the request, and
+ * return what it built for the rows kept. Only the request without any carried skill reports a
+ * budget error. Fewer copies cannot fix any other error, so it ends the search at once.
  */
-export async function fitCarriedSkillSnapshots<E>(
+export async function fitCarriedSkillSnapshots<T>(
   carried: readonly MuxMessage[],
-  check: (carried: readonly MuxMessage[]) => Promise<Result<void, E>>
-): Promise<Result<MuxMessage[], E>> {
-  for (let dropped = 0; dropped < carried.length; dropped += 1) {
-    const kept = carried.slice(dropped);
-    if ((await check(kept)).success) return Ok(kept);
+  admit: (carried: MuxMessage[]) => Promise<Result<T, SendMessageError>>
+): Promise<Result<{ carried: MuxMessage[]; value: T }, SendMessageError>> {
+  for (let kept = [...carried]; ; kept = kept.slice(1)) {
+    const admitted = await admit(kept);
+    if (admitted.success) return Ok({ carried: kept, value: admitted.data });
+    if (kept.length === 0 || admitted.error.type !== "context_budget_blocked") return admitted;
   }
-  const bare = await check([]);
-  return bare.success ? Ok([]) : bare;
 }
 
 export function currentContextWindowId(messages: MuxMessage[]): string {

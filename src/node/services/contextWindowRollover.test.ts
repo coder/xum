@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_POST_COMPACTION_LOADED_SKILLS } from "@/common/constants/attachments";
+import type { SendMessageError } from "@/common/types/errors";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Err, Ok } from "@/common/types/result";
 import { renderAgentSkillSnapshotText } from "@/common/utils/agentSkills/skillSnapshot";
@@ -416,20 +417,47 @@ describe("invoked skills carried across a rollover", () => {
     });
   });
 
-  test("drops the oldest carried skill until the request fits, and fails only without any", async () => {
+  describe("fitting carried skills into the fresh request", () => {
     const carried = carryInvokedSkillSnapshots(
       [skillSnapshot("s1", "old"), skillSnapshot("s2", "mid"), skillSnapshot("s3", "new")],
       all
     );
-    const fitsAtMost = (count: number) => (rows: readonly MuxMessage[]) =>
-      Promise.resolve(rows.length <= count ? Ok(undefined) : Err(`${rows.length} rows`));
-    const fitted = await fitCarriedSkillSnapshots(carried, fitsAtMost(2));
-    expect(fitted.success && skillNames(fitted.data)).toEqual(["mid", "new"]);
-    expect(await fitCarriedSkillSnapshots(carried, fitsAtMost(0))).toEqual(Ok([]));
-    // Only the request without carried skills may report its failure.
-    const neverFits = (rows: readonly MuxMessage[]) => Promise.resolve(Err(`${rows.length} rows`));
-    expect(await fitCarriedSkillSnapshots(carried, neverFits)).toEqual(Err("0 rows"));
-    expect(await fitCarriedSkillSnapshots([], fitsAtMost(0))).toEqual(Ok([]));
+    const blocked = (rows: readonly MuxMessage[]): SendMessageError => ({
+      type: "context_budget_blocked",
+      message: `${rows.length} rows`,
+    });
+    /** Admits a request with at most `count` carried rows, and builds a value for each it admits. */
+    const admitsAtMost = (count: number) => (rows: MuxMessage[]) =>
+      Promise.resolve(rows.length <= count ? Ok(skillNames(rows).join("+")) : Err(blocked(rows)));
+
+    test("drops the oldest carried skill until the request is admitted, and returns what it built", async () => {
+      expect(await fitCarriedSkillSnapshots(carried, admitsAtMost(2))).toEqual(
+        Ok({ carried: carried.slice(1), value: "mid+new" })
+      );
+      expect(await fitCarriedSkillSnapshots(carried, admitsAtMost(0))).toEqual(
+        Ok({ carried: [], value: "" })
+      );
+      expect(await fitCarriedSkillSnapshots([], admitsAtMost(0))).toEqual(
+        Ok({ carried: [], value: "" })
+      );
+    });
+
+    test("only the request without carried skills reports a budget error", async () => {
+      const neverFits = (rows: MuxMessage[]) => Promise.resolve(Err(blocked(rows)));
+      expect(await fitCarriedSkillSnapshots(carried, neverFits)).toEqual(Err(blocked([])));
+    });
+
+    test("an error that fewer copies cannot fix ends the search at once", async () => {
+      const missingKey: SendMessageError = { type: "api_key_not_found", provider: "openai" };
+      const tried: number[] = [];
+      const misconfigured = (rows: MuxMessage[]) => {
+        tried.push(rows.length);
+        return Promise.resolve(Err(rows.length > 1 ? blocked(rows) : missingKey));
+      };
+      expect(await fitCarriedSkillSnapshots(carried, misconfigured)).toEqual(Err(missingKey));
+      // Each try can prepare a complete request: none runs after the error.
+      expect(tried).toEqual([3, 2, 1]);
+    });
   });
 });
 
