@@ -887,6 +887,19 @@ const WORKFLOW_DEGRADED = new Set([
   "maxProperties",
 ]);
 
+/**
+ * The type an allOf merge gives a node that states none: that of its first allOf branch whose
+ * type, or else whose own merged type, admits objects.
+ */
+function mergedObjectType(node: JsonObject): Json | undefined {
+  for (const branch of Array.isArray(node.allOf) ? node.allOf : []) {
+    if (!isRecord(branch)) continue;
+    const type = branch.type ?? mergedObjectType(branch);
+    if (isObjectType(type)) return type;
+  }
+  return undefined;
+}
+
 /** The workflow original with its stated degradations: allOf merged, oneOf read as anyOf. */
 function degradeWorkflow(schema: Json): Json {
   if (!isRecord(schema)) return schema;
@@ -902,8 +915,8 @@ function degradeWorkflow(schema: Json): Json {
       Array.from(object.properties, ([name, propSchema]) => [name, degradeWorkflow(propSchema)])
     );
     if (object.required.size > 0) degraded.required = [...object.required];
-    if (degraded.type === undefined && schema.allOf.some((b) => isRecord(b) && b.type === "object"))
-      degraded.type = "object";
+    const merged = degraded.type === undefined ? mergedObjectType(schema) : undefined;
+    if (merged !== undefined) degraded.type = merged;
   }
   // oneOf's exclusivity goes: its branches are sent as an anyOf (the gate reports a node that
   // holds both).
@@ -1590,6 +1603,23 @@ const RAW_SCHEMAS: readonly { name: string; schema: JsonObject; enters?: string[
         b: { type: "object", maxProperties: 2 },
       },
       $defs: { s: { type: "string", minLength: 1, deprecated: true } },
+    },
+  },
+  {
+    // An untyped object whose allOf branch is typed object: the merge gives it that type.
+    name: "object properties whose allOf branch states an object type",
+    schema: {
+      type: "object",
+      properties: {
+        a: {
+          properties: { b: { type: "string" } },
+          allOf: [{ type: ["object", "null"], properties: { c: { type: "string" } } }],
+        },
+        id: { properties: { b: { type: "string" } }, allOf: [{ allOf: [{ type: "object" }] }] },
+        // A stated type stays: the branch's wider one must not replace it.
+        kind: { type: "object", allOf: [{ type: ["object", "null"] }] },
+      },
+      required: ["kind"],
     },
   },
   {
@@ -2335,7 +2365,7 @@ oracleProperty({
     statement:
       'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
-    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object properties and required, not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${TOOL_SHAPE_LIMIT} ${METHOD_KEY_LIMIT}`,
+    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${TOOL_SHAPE_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
