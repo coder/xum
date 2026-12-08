@@ -90,35 +90,29 @@ export function normalizeProjectMetadataIdentityPath(relativePath: string): stri
   return relativePath.replace(new RegExp(`^\\${canonicalDirName}(?=$|[\\\\/])`), legacyDirName);
 }
 
-function tildePrefixesForHomeDirName(dirName: string): readonly [string, string] {
-  return [`~/${dirName}`, `~\\${dirName}`];
-}
-
-/** Tilde prefixes that should expand through the active local home (`getXumHome` / `*_ROOT`). */
-export const LOCAL_PRODUCT_HOME_TILDE_PREFIXES = LOCAL_PRODUCT_HOME_DIR_NAMES.flatMap(
-  tildePrefixesForHomeDirName
-);
-
 /**
- * If `filePath` is a recognized local product-home tilde path, return the suffix after that
- * home (empty string when the path is exactly the home). Windows-style `~\.xum` forms are
- * accepted so older configs stay portable. Unrelated `~` paths return undefined.
+ * If `filePath` names a local product home after `~`, return the rest of the path after that
+ * home, its names joined by `/` (empty when the path is the home itself). The home is the first
+ * name after `~/` (empty and `.` names skipped, as a path resolver skips them, so `~//.xum` is the
+ * home too). `\` separates names only where the platform says so (`backslashSeparates`, Windows)
+ * and in the Windows-style `~\.xum` form, which is accepted everywhere so older configs stay
+ * portable; elsewhere a backslash belongs to a name. Unrelated `~` paths return undefined.
  */
-export function getLocalProductHomeTildeSuffix(filePath: string): string | undefined {
-  for (const prefix of LOCAL_PRODUCT_HOME_TILDE_PREFIXES) {
-    if (!filePath.startsWith(prefix)) {
-      continue;
-    }
-
-    const nextChar = filePath.at(prefix.length);
-    if (nextChar !== undefined && nextChar !== "/" && nextChar !== "\\") {
-      continue;
-    }
-
-    return filePath.slice(prefix.length).replace(/^[/\\]+/, "");
+export function getLocalProductHomeTildeSuffix(
+  filePath: string,
+  backslashSeparates: boolean
+): string | undefined {
+  const windowsForm = filePath.startsWith("~\\");
+  if (!windowsForm && !filePath.startsWith("~/")) {
+    return undefined;
   }
-
-  return undefined;
+  const names = filePath
+    .slice(2)
+    .split(windowsForm || backslashSeparates ? /[/\\]/ : "/")
+    .filter((name) => name !== "" && name !== ".");
+  return (LOCAL_PRODUCT_HOME_DIR_NAMES as readonly string[]).includes(names[0])
+    ? names.slice(1).join("/")
+    : undefined;
 }
 
 export const SUPPORTED_XUM_PROTOCOL_SCHEMES = [

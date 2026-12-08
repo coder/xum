@@ -59,6 +59,7 @@ import {
   linuxBirth,
   type HolderEvidence,
 } from "@/node/utils/concurrency/processLiveness";
+import { isErrnoWithCode } from "@/node/utils/fs";
 
 /**
  * Acquire a regular file for ReadFileOptions.requireRegularFile.
@@ -279,6 +280,43 @@ function killInitHook(proc: ChildProcess): void {
     proc.kill("SIGKILL");
   } catch {
     // ignore
+  }
+}
+
+/**
+ * The folders a write must create to hold a file in `folder`, deepest first: `folder` and each
+ * folder above it that is missing (ENOENT), up to the first entry that is not. The walk takes one
+ * step per name at most, and a path too long for the file system (ENAMETOOLONG) is not missing,
+ * so the walk keeps at most as many folders as a path of PATH_MAX holds: a request with thousands
+ * of names past that costs one lstat.
+ */
+async function foldersToCreate(folder: string): Promise<string[]> {
+  const missing: string[] = [];
+  let each = folder;
+  for (const _name of folder.split(path.sep)) {
+    if (!(await isMissing(each))) break;
+    missing.push(each);
+    each = path.dirname(each);
+  }
+  return missing;
+}
+
+/** Whether nothing (no file, folder or link) is at `entry`, and a write may create it there. */
+function isMissing(entry: string): Promise<boolean> {
+  return fsPromises.lstat(entry).then(
+    () => false,
+    (error: unknown) => isErrnoWithCode(error, "ENOENT")
+  );
+}
+
+/**
+ * Removes the folders a failed write created (foldersToCreate's list, deepest first). Each goes
+ * with rmdir, never a recursive rm, so a folder that a concurrent writer filled stays, and so do
+ * the folders above it; a folder the write never reached is skipped.
+ */
+async function removeCreatedFolders(created: readonly string[]): Promise<void> {
+  for (const folder of created) {
+    await fsPromises.rmdir(folder).catch(() => undefined);
   }
 }
 
@@ -650,6 +688,14 @@ export abstract class LocalBaseRuntime implements Runtime {
     let writer: WritableStreamDefaultWriter<Uint8Array>;
     let resolvedPath: string;
     let originalMode: number | undefined;
+    // A write that fails leaves no folder of its own: its temp file goes, then the folders it
+    // created (the file-tool path oracle's failed-write law).
+    let createdFolders: string[] = [];
+    const failWrite = async (error: unknown): Promise<never> => {
+      await fsPromises.unlink(tempPath).catch(() => undefined);
+      await removeCreatedFolders(createdFolders);
+      throw error;
+    };
 
     return new WritableStream<Uint8Array>({
       async start() {
@@ -664,23 +710,29 @@ export abstract class LocalBaseRuntime implements Runtime {
           originalMode = undefined;
         }
 
-        // Create parent directories if they don't exist
+        // Create parent directories if they don't exist, then open the temp file. Node refuses
+        // a NUL in the file's name only here, after the folders exist, so a failure removes them.
         const parentDir = path.dirname(resolvedPath);
-        await fsPromises.mkdir(parentDir, { recursive: true });
-
-        // Use a unique temp path so parallel writers never race on the same
-        // intermediate file before the final atomic rename.
-        tempPath = getAtomicWriteTempPath(resolvedPath);
-        const nodeStream = fs.createWriteStream(tempPath);
-        const webStream = Writable.toWeb(nodeStream) as WritableStream<Uint8Array>;
-        writer = webStream.getWriter();
+        createdFolders = await foldersToCreate(parentDir);
+        try {
+          await fsPromises.mkdir(parentDir, { recursive: true });
+          // Use a unique temp path so parallel writers never race on the same
+          // intermediate file before the final atomic rename.
+          tempPath = getAtomicWriteTempPath(resolvedPath);
+          const nodeStream = fs.createWriteStream(tempPath);
+          const webStream = Writable.toWeb(nodeStream) as WritableStream<Uint8Array>;
+          writer = webStream.getWriter();
+        } catch (error) {
+          await removeCreatedFolders(createdFolders);
+          throw error;
+        }
       },
       async write(chunk: Uint8Array) {
-        await writer.write(chunk);
+        await writer.write(chunk).catch(failWrite);
       },
       async close() {
         // Close the writer and rename to final location
-        await writer.close();
+        await writer.close().catch(failWrite);
         try {
           // If we have original permissions, apply them to temp file before rename
           if (originalMode !== undefined) {
@@ -688,10 +740,12 @@ export abstract class LocalBaseRuntime implements Runtime {
           }
           await fsPromises.rename(tempPath, resolvedPath);
         } catch (err) {
-          throw new RuntimeErrorClass(
-            `Failed to write file ${filePath}: ${getErrorMessage(err)}`,
-            "file_io",
-            err
+          await failWrite(
+            new RuntimeErrorClass(
+              `Failed to write file ${filePath}: ${getErrorMessage(err)}`,
+              "file_io",
+              err
+            )
           );
         }
       },
@@ -703,6 +757,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         } catch {
           // Ignore errors cleaning up temp file
         }
+        await removeCreatedFolders(createdFolders);
         throw new RuntimeErrorClass(
           `Failed to write file ${filePath}: ${String(reason)}`,
           "file_io"
@@ -755,14 +810,9 @@ export abstract class LocalBaseRuntime implements Runtime {
   }
 
   normalizePath(targetPath: string, basePath: string): string {
-    // For local runtime, use Node.js path resolution
-    // Handle special case: current directory
-    const target = targetPath.trim();
-    if (target === ".") {
-      return path.resolve(basePath);
-    }
+    // For local runtime, use Node.js path resolution (`.` resolves to basePath itself).
     // Expand tildes before resolving (~ is not expanded by path.resolve)
-    const expanded = expandTilde(target);
+    const expanded = expandTilde(targetPath.trim());
     return path.resolve(basePath, expanded);
   }
 

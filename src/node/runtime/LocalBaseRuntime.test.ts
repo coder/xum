@@ -4,6 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import { EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
+import { writeFileString } from "@/node/utils/runtime/helpers";
 import * as bashPath from "@/node/utils/main/bashPath";
 import { LocalBaseRuntime } from "./LocalBaseRuntime";
 import { LocalRuntime } from "./LocalRuntime";
@@ -538,5 +539,39 @@ describe("LocalBaseRuntime.exec timeout", () => {
         .then(({ done }) => done),
     ]);
     expect(exitCode).toBe(EXIT_CODE_TIMEOUT);
+  });
+});
+
+describe("LocalBaseRuntime.writeFile when the write fails", () => {
+  // Longer than a name may be (255 bytes on Linux and macOS).
+  const tooLong = "n".repeat(300);
+
+  it("leaves no folder it created and keeps the folders that existed", async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "local-write-fail-")));
+    try {
+      await fs.mkdir(path.join(root, "kept"));
+      const runtime = new LocalRuntime(root);
+      // The first fails while creating its folders, the second when it opens its temp file, the
+      // third when Node refuses the NUL in its name, and the fourth creates no folder: the empty
+      // folder it writes into stays. The fifth names more folders than a path may hold.
+      for (const target of [
+        path.join(root, "kept", "a", tooLong, "file.txt"),
+        path.join(root, "kept", "a", "b", tooLong),
+        path.join(root, "kept", "a", "b", "file.txt\u0000"),
+        path.join(root, "kept", tooLong),
+        path.join(root, "kept", "a/".repeat(10_000), "file.txt"),
+      ]) {
+        const failed = await writeFileString(runtime, target, "x").then(
+          () => false,
+          () => true
+        );
+        expect({ failed, left: await fs.readdir(path.join(root, "kept")) }).toEqual({
+          failed: true,
+          left: [],
+        });
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -18,18 +18,15 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.file_read.description,
     inputSchema: TOOL_DEFINITIONS.file_read.schema,
-    execute: async (
-      { path, offset, limit },
-      { abortSignal: _abortSignal }
-    ): Promise<FileReadToolResult> => {
-      // Note: abortSignal available but not used - file reads are fast and complete quickly
-
-      let filePath = path;
+    execute: async ({ path, offset, limit }, { abortSignal }): Promise<FileReadToolResult> => {
+      // The call's signal reaches the runtime: a stopped read neither waits out a slow host
+      // (SSH resolves a `~` path in a login shell) nor returns the file after the abort.
+      const filePath = path;
       try {
         const {
-          correctedPath: validatedPath,
           warning: pathWarning,
           resolvedPath,
+          reportedPath,
         } = await resolvePathWithinCwd(
           filePath,
           config.cwd,
@@ -37,12 +34,11 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
           "read",
           fileToolSandboxContext(config)
         );
-        filePath = validatedPath;
 
         // Check if file exists using runtime
         let fileStat;
         try {
-          fileStat = await config.runtime.stat(resolvedPath);
+          fileStat = await config.runtime.stat(resolvedPath, abortSignal);
         } catch (err) {
           if (err instanceof RuntimeError) {
             return {
@@ -56,7 +52,7 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
         if (fileStat.isDirectory) {
           return {
             success: false,
-            error: `Path is a directory, not a file: ${resolvedPath}`,
+            error: `Path is a directory, not a file: ${reportedPath}`,
           };
         }
 
@@ -71,7 +67,7 @@ export const createFileReadTool: ToolFactory = (config: ToolConfiguration) => {
         // Read full file content using runtime helper
         let fullContent: string;
         try {
-          fullContent = await readFileString(config.runtime, resolvedPath);
+          fullContent = await readFileString(config.runtime, resolvedPath, abortSignal);
         } catch (err) {
           if (err instanceof RuntimeError) {
             return {

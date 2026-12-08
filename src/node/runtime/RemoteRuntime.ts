@@ -66,6 +66,20 @@ import {
 // on stderr-flooding commands.
 const STDERR_ERROR_REPORTING_CAP_BYTES = 16 * 1024;
 
+// PATH_MAX on Linux, counting the closing NUL. The write command refuses a longer path before it
+// creates a folder, so its folder walks stay short and a hostile path costs no fork per name.
+const REMOTE_PATH_MAX = 4096;
+
+/**
+ * A shell condition that sets UP to the folder above the one in variable `name`, with parameter
+ * expansion (a builtin, no fork), and fails at the root or at a name with no slash. A walk takes
+ * its step in its condition, so each pass shortens the string, and a step that fails ends the walk
+ * instead of repeating forever.
+ */
+function shellFolderAbove(name: string): string {
+  return `UP=\${${name}%/*} && UP=\${UP:-/} && [ "$UP" != "$${name}" ]`;
+}
+
 /**
  * Result from spawning a remote process.
  */
@@ -435,16 +449,20 @@ export abstract class RemoteRuntime implements Runtime {
 
   private async resolveFilePath(filePath: string, abortSignal?: AbortSignal): Promise<string> {
     if (filePath === "~" || filePath.startsWith("~/")) {
-      return this.resolveWithAbort(this.resolvePathOnce(filePath), abortSignal);
+      // `..` is text on every runtime, so `~/link/..` is the home, not the link target's parent.
+      return path.posix.normalize(
+        await this.resolveWithAbort(this.resolvePathOnce(filePath), abortSignal)
+      );
     }
     if (path.posix.isAbsolute(filePath)) {
       return path.posix.normalize(filePath);
     }
+    // A relative path names a file in the base folder.
     const basePath = await this.resolveWithAbort(
       this.resolvePathOnce(this.getBasePath()),
       abortSignal
     );
-    return path.posix.resolve(basePath, filePath);
+    return path.posix.resolve(path.posix.join(basePath, filePath));
   }
 
   /**
@@ -459,7 +477,8 @@ export abstract class RemoteRuntime implements Runtime {
   /**
    * resolvePath has no signal path into its exec, so a canceled file operation
    * must not wait out the resolver (up to its 10s timeout): settle the caller
-   * immediately and let the orphaned resolver finish in the background.
+   * immediately and let the orphaned resolver finish in the background. The race observes the
+   * resolver's rejection, so an orphan that fails later is never unhandled.
    */
   private async resolveWithAbort(
     resolution: Promise<string>,
@@ -467,7 +486,6 @@ export abstract class RemoteRuntime implements Runtime {
   ): Promise<string> {
     const result = await raceWithAbortAndTimeout(resolution, { signal: abortSignal });
     if (result.kind !== "ok") {
-      resolution.catch(() => undefined);
       abortSignal?.throwIfAborted();
       throw new RuntimeError("Path resolution aborted", "file_io");
     }
@@ -534,11 +552,44 @@ export abstract class RemoteRuntime implements Runtime {
   }
 
   /**
-   * Build the write command for atomic file writes.
-   * Can be overridden by subclasses for special handling (e.g., SSH symlink preservation).
+   * The atomic write command. It writes through a symlink to its target and keeps the link, keeps
+   * an existing file's mode (a new file gets newFileMode()), creates the missing parent folders,
+   * and renames the temp file into place. The folder is quoted, so a blank in a name does not
+   * split it into other folders. A write that fails leaves no folder of its own: it removes its
+   * temp file, then the folders below KEEP, the deepest entry that existed before, and keeps the
+   * failure's status. One `rmdir -p` (never a recursive rm, so a folder a concurrent writer
+   * filled stays, and so do the folders above it) removes them from the deepest one that exists.
+   *
+   * The command costs the same few forks for any path: a path of REMOTE_PATH_MAX or more is
+   * refused before anything is created, and both folder walks step with parameter expansion.
+   * The path and the temp path are quoted once each, into FILE and TEMP, so the command holds a
+   * long path twice, not six times.
    */
   protected buildWriteCommand(quotedPath: string, quotedTempPath: string): string {
-    return `mkdir -p $(dirname ${quotedPath}) && cat > ${quotedTempPath} && mv ${quotedTempPath} ${quotedPath}`;
+    const write = `mkdir -p "$DIR" && cat > "$TEMP" && chmod "$PERMS" "$TEMP" && mv "$TEMP" "$RESOLVED"`;
+    const undo = [
+      `STATUS=$?; rm -f "$TEMP" 2>/dev/null`,
+      `P=$DIR; while [ "$P" != "$KEEP" ] && [ ! -d "$P" ] && ${shellFolderAbove("P")}; do P=$UP; done`,
+      `REL=\${P#"$KEEP"}; REL=\${REL#/}`,
+      `[ -z "$REL" ] || { cd -- "$KEEP" && rmdir -p -- "$REL"; } 2>/dev/null`,
+      `(exit $STATUS)`,
+    ].join("; ");
+    return [
+      `FILE=${quotedPath}`,
+      `TEMP=${quotedTempPath}`,
+      `{ [ \${#FILE} -lt ${REMOTE_PATH_MAX} ] || { echo "File path has ${REMOTE_PATH_MAX} characters or more" >&2; false; }; }`,
+      `RESOLVED=$(readlink -f "$FILE" 2>/dev/null || echo "$FILE")`,
+      `PERMS=$(stat -c '%a' "$RESOLVED" 2>/dev/null || echo ${this.newFileMode()})`,
+      `DIR=$(dirname "$RESOLVED")`,
+      `KEEP=$DIR`,
+      `while [ ! -e "$KEEP" ] && [ ! -L "$KEEP" ] && ${shellFolderAbove("KEEP")}; do KEEP=$UP; done`,
+      `{ { ${write}; } || { ${undo}; }; }`,
+    ].join(" && ");
+  }
+
+  /** The mode of a file the write command creates. */
+  protected newFileMode(): string {
+    return "600";
   }
 
   /**
@@ -580,37 +631,19 @@ export abstract class RemoteRuntime implements Runtime {
    */
   normalizePath(targetPath: string, basePath: string): string {
     const target = targetPath.trim();
-    let base = basePath.trim();
-
-    // Normalize base path - remove trailing slash (except for root "/")
-    if (base.length > 1 && base.endsWith("/")) {
-      base = base.slice(0, -1);
-    }
+    // The base without its trailing slashes: "" for the root.
+    const base = basePath.trim().replace(/\/+$/, "");
 
     // Handle special case: current directory
     if (target === ".") {
-      return base;
+      return base || "/";
     }
 
-    // Handle absolute paths and tilde
-    if (target.startsWith("/") || target === "~" || target.startsWith("~/")) {
-      let normalizedTarget = target;
-      // Remove trailing slash for comparison (except for root "/")
-      if (normalizedTarget.length > 1 && normalizedTarget.endsWith("/")) {
-        normalizedTarget = normalizedTarget.slice(0, -1);
-      }
-      return normalizedTarget;
-    }
-
-    // Relative path - resolve against base
-    const normalizedTarget = base.endsWith("/") ? base + target : base + "/" + target;
-
-    // Remove trailing slash
-    if (normalizedTarget.length > 1 && normalizedTarget.endsWith("/")) {
-      return normalizedTarget.slice(0, -1);
-    }
-
-    return normalizedTarget;
+    // An absolute path and a `~` path stand alone; any other is relative to the base.
+    const standsAlone = target.startsWith("/") || target === "~" || target.startsWith("~/");
+    // Every trailing slash drops (the root stays `/`), as path.resolve drops them locally, so
+    // `x.txt//` names the file x.txt on every runtime.
+    return (standsAlone ? target : `${base}/${target}`).replace(/(?<=.)\/+$/, "");
   }
 
   /**
