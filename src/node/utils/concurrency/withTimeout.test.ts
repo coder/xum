@@ -71,15 +71,19 @@ describe("raceWithAbortAndTimeout", () => {
     expect(await result.catch((error: unknown) => error)).toBe(reason);
   });
 
-  it.each([["read failed"], [{ code: "EPIPE" }], [undefined]])(
+  it.each<[unknown, string]>([
+    ["read failed", "read failed"],
+    [{ code: "EPIPE" }, "[object Object]"],
+    [undefined, "undefined"],
+  ])(
     "wraps a rejection that is not an Error, keeping it as the cause (%p)",
-    async (reason) => {
+    async (reason, message) => {
       const read = Promise.withResolvers<never>();
       const result = raceWithAbortAndTimeout(read.promise, {});
       read.reject(reason);
       const error = await result.catch((error: unknown) => error);
       expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toBe(String(reason));
+      expect((error as Error).message).toBe(message);
       expect(error).toHaveProperty("cause");
       expect((error as Error).cause).toBe(reason);
     }

@@ -19,7 +19,7 @@ export class KeyedTurnQueue {
    */
   private readonly tails = new Map<string, Promise<void>>();
 
-  async run<T extends NonNullable<unknown> | undefined>(
+  async run<T extends NonNullable<unknown> | void>(
     key: string,
     signal: AbortSignal,
     job: () => Promise<T>
