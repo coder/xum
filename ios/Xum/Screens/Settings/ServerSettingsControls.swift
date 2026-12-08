@@ -146,6 +146,7 @@ struct SettingTextField: View {
                 .submitLabel(.done)
                 .onSubmit(save)
                 .lineLimit(axis == .vertical ? 3...12 : 1...1)
+                .inputFieldChrome()
         }
         .padding(.vertical, 6)
         .surfaceListRow(minHeight: 64)
