@@ -207,7 +207,7 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     expect(events.map((event) => event.kind)).toEqual(["cache.cold_start", "cache.prefix_break"]);
   });
 
-  test("an entry lives less than its TTL: a difference 1 ms before it is a break, at it expiry", async () => {
+  test("an entry lives less than its TTL: a difference 1 ms before it is a break, at it a cold start", async () => {
     const events: TimelineEventDraft[] = [];
     let now = 0;
     const monitor = new PromptCachePrefixMonitor(() => now);
@@ -215,10 +215,10 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     await send(monitor, [{ scope: scope(), body: requestBody("first") }]);
     now = FIVE_MINUTES - 1;
     await send(monitor, [{ scope: scope(), body: requestBody("second") }]);
-    expect(events).toHaveLength(1);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break"]);
     now += FIVE_MINUTES;
     await send(monitor, [{ scope: scope(), body: requestBody("third") }]);
-    expect(events).toHaveLength(1);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break", "cache.cold_start"]);
   });
 
   test("a keep-warm refresh renews the baseline's entry from its start, never backwards", async () => {
