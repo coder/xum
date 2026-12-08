@@ -27,6 +27,9 @@ const ajv = new Ajv({
   strict: false,
   addUsedSchema: false,
   ownProperties: true,
+  // checkSchema runs the one meta-schema check and reports each error it finds; compiling a
+  // schema that passed it does not check it again.
+  validateSchema: false,
 });
 const validatorCache = new Map<string, ValidateFunction>();
 
@@ -104,7 +107,7 @@ export function validateJsonSchemaSubset(
     return { success: true };
   }
 
-  return { success: false, errors: normalizeAjvErrors(validate.errors ?? [], value, schema) };
+  return { success: false, errors: normalizeAjvErrors(validate.errors ?? [], value) };
 }
 
 /** The subset check of validateJsonSchemaSubsetSchema; a schema it accepts comes back compiled. */
@@ -123,10 +126,8 @@ function checkSchema(
 
   try {
     if (!ajv.validateSchema(schema)) {
-      return {
-        success: false,
-        errors: normalizeAjvErrors(ajv.errors ?? [], undefined, schema),
-      };
+      // The meta-schema validated the schema itself, so the schema is the value its errors read.
+      return { success: false, errors: normalizeAjvErrors(ajv.errors ?? [], schema) };
     }
     return { validate: compileSchema(schema) };
   } catch (error) {
@@ -147,13 +148,12 @@ function compileSchema(schema: unknown): ValidateFunction {
 
 function normalizeAjvErrors(
   errors: readonly ErrorObject[],
-  rootValue?: unknown,
-  rootSchema?: unknown
+  rootValue: unknown
 ): JsonSchemaValidationError[] {
   return errors
     .map((error) => ({
       path: getErrorPath(error),
-      message: getErrorMessage(error, rootValue, rootSchema),
+      message: getErrorMessage(error, rootValue),
       keyword: error.keyword,
     }))
     .sort((a, b) => getErrorSortWeight(a.keyword) - getErrorSortWeight(b.keyword))
@@ -184,7 +184,7 @@ function getErrorPath(error: ErrorObject): string {
   return "$";
 }
 
-function getErrorMessage(error: ErrorObject, rootValue?: unknown, rootSchema?: unknown): string {
+function getErrorMessage(error: ErrorObject, rootValue: unknown): string {
   switch (error.keyword) {
     case "required":
       return "Required property is missing";
@@ -194,16 +194,9 @@ function getErrorMessage(error: ErrorObject, rootValue?: unknown, rootSchema?: u
         : String(error.params.type);
       return `Expected ${expected}, got ${getJsonType(getValueAtPointer(rootValue, error.instancePath))}`;
     }
-    case "enum": {
-      const enumSchema =
-        (error as ErrorObject & { schema?: unknown; parentSchema?: { enum?: unknown } }).schema ??
-        (error as ErrorObject & { parentSchema?: { enum?: unknown } }).parentSchema?.enum ??
-        getValueAtPointer(rootSchema, error.schemaPath.replace(/^#\/?/u, "/"));
-      const allowedValues = Array.isArray(enumSchema)
-        ? enumSchema.map(String).join(", ")
-        : "the allowed values";
-      return `Expected one of: ${allowedValues}`;
-    }
+    case "enum":
+      // Ajv's enum error carries the enum it checked, an array the meta-schema already required.
+      return `Expected one of: ${(error.params.allowedValues as unknown[]).map(String).join(", ")}`;
     case "additionalProperties":
       return "Additional property is not allowed";
     default:
@@ -211,20 +204,16 @@ function getErrorMessage(error: ErrorObject, rootValue?: unknown, rootSchema?: u
   }
 }
 
+/**
+ * The value at an Ajv instancePath. Each segment names a key or an index of an object or array
+ * the validator walked into, so every step reads a container (an array index reads as its key).
+ */
 function getValueAtPointer(rootValue: unknown, pointer: string): unknown {
-  let current = rootValue;
-  for (const part of pointer.split("/").filter(Boolean).map(unescapePointer)) {
-    if (Array.isArray(current) && /^\d+$/u.test(part)) {
-      current = current[Number(part)];
-      continue;
-    }
-    if (current != null && typeof current === "object") {
-      current = (current as Record<string, unknown>)[part];
-      continue;
-    }
-    return undefined;
-  }
-  return current;
+  return pointer
+    .split("/")
+    .slice(1)
+    .map(unescapePointer)
+    .reduce<unknown>((current, part) => (current as Record<string, unknown>)[part], rootValue);
 }
 
 function toDollarPath(pointer: string): string {

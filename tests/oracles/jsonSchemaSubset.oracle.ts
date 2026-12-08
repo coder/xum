@@ -3004,6 +3004,7 @@ const GATE_FEATURES = [
   "a typed branch requiring a name beside properties",
   "a required name under not",
   "an invalid keyword value",
+  "an invalid keyword value that still compiles",
   "a pattern that does not compile",
   "$ref under additionalItems",
   "$ref under contains",
@@ -3200,6 +3201,9 @@ function gateSchemaOf(input: GateInput): Json {
       return objectOf(Object.entries(base).filter(([key]) => key !== "type"));
     case "an invalid keyword value":
       return withProperty("v", { type: "nope" });
+    case "an invalid keyword value that still compiles":
+      // The meta-schema rejects a negative minLength; Ajv compiles it without that check.
+      return withProperty("v", { type: "string", minLength: -1 });
     case "a pattern that does not compile":
       return withProperty("v", { type: "string", pattern: "(" });
     // Each $ref below resolves, so only the gate's own rule can report it: Ajv compiles it.
