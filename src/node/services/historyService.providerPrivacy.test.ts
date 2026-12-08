@@ -36,6 +36,11 @@ const rollover = {
 
 describe("HistoryService provider-only raw privacy floors", () => {
   let h: Awaited<ReturnType<typeof createTestHistoryService>>;
+  /** The provider read `skip` boundaries back; skip 0 is the latest-boundary read. */
+  const historyAt = (skip: number) =>
+    skip === 0
+      ? h.historyService.getHistoryFromLatestBoundary(workspaceId)
+      : h.historyService.getHistoryFromEarlierBoundary(workspaceId, skip);
   let chatPath: string;
   let archivePath: string;
   beforeEach(async () => {
@@ -51,7 +56,7 @@ describe("HistoryService provider-only raw privacy floors", () => {
   });
 
   async function providerIds(skip = 0): Promise<string[]> {
-    const history = await h.historyService.getHistoryFromLatestBoundary(workspaceId, skip);
+    const history = await historyAt(skip);
     expect(history.success).toBe(true);
     if (!history.success) throw new Error(history.error);
     return prepareProviderRequestMessages(
@@ -95,7 +100,7 @@ describe("HistoryService provider-only raw privacy floors", () => {
         const beforeChat = await fs.readFile(chatPath);
         const beforeArchive = await fs.readFile(archivePath);
         for (const skip of [0, 1, 20]) {
-          const history = await h.historyService.getHistoryFromLatestBoundary(workspaceId, skip);
+          const history = await historyAt(skip);
           expect(history.success).toBe(true);
           if (!history.success) throw new Error(history.error);
           const expected =
@@ -193,7 +198,7 @@ describe("HistoryService provider-only raw privacy floors", () => {
       );
       await fs.writeFile(chatPath, (artifact === "chat" ? resetTail : "") + line(publicChat));
       for (const skip of [0, 1, 2, 99]) {
-        const history = await h.historyService.getHistoryFromLatestBoundary(workspaceId, skip);
+        const history = await historyAt(skip);
         expect(history.success).toBe(true);
         if (!history.success) throw new Error(history.error);
         expect(history.data.map((message) => message.id)).toEqual([
@@ -229,7 +234,7 @@ describe("HistoryService provider-only raw privacy floors", () => {
       [2, [reset.id, publicArchive.id, "automatic-rollover", "new-summary", publicChat.id]],
       [99, [reset.id, publicArchive.id, "automatic-rollover", "new-summary", publicChat.id]],
     ] as const) {
-      const history = await h.historyService.getHistoryFromLatestBoundary(workspaceId, skip);
+      const history = await historyAt(skip);
       expect(history.success).toBe(true);
       if (!history.success) throw new Error(history.error);
       expect(history.data.map((message) => message.id)).toEqual([...expected]);
@@ -246,7 +251,7 @@ describe("HistoryService provider-only raw privacy floors", () => {
     );
     expect(await providerIds()).toEqual(["new-summary", publicChat.id]);
     for (const skip of [1, 30]) {
-      const history = await h.historyService.getHistoryFromLatestBoundary(workspaceId, skip);
+      const history = await historyAt(skip);
       expect(history.success).toBe(true);
       if (!history.success) throw new Error(history.error);
       expect(history.data.map((message) => message.id)).toEqual([
@@ -415,7 +420,7 @@ describe("HistoryService provider-only raw privacy floors", () => {
     await fs.writeFile(chatPath, line({ ...boundary, id: "new-summary" }) + line(publicChat));
     expect(await providerIds()).toEqual(["new-summary", publicChat.id]);
     for (const skip of [1, 99]) {
-      const history = await h.historyService.getHistoryFromLatestBoundary(workspaceId, skip);
+      const history = await historyAt(skip);
       expect(history.success).toBe(true);
       if (!history.success) throw new Error(history.error);
       expect(history.data.map((message) => message.id)).toEqual([

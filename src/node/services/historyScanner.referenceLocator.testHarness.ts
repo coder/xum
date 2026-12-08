@@ -5,7 +5,9 @@
 // Re-frozen once, deliberately, with the F1-F3 privacy fixes (historyScanner.reference.test.ts):
 // the reset token window strips separators, and oversized rows stream through the raw probe for
 // their own reset evidence and for any JSON spelling of the compaction boundary. Those rules
-// changed on both sides; the fast-path comparison is unchanged.
+// changed on both sides; the fast-path comparison is unchanged. Re-frozen again with the row
+// rule of historyScanner.ts parseHistoryRow (whitespace around a row follows trim(); Decision by
+// Thomas Kosiewski (GitHub ThomasK33), 2026-12-05): the classifier trims before JSON.parse.
 // historyScanner.differential.test.ts compares production against this copy, so a change in
 // historyScanner.ts to which rows the locator parses, probes, floors at or delivers shows up as a
 // divergence. Blind spot: helpers and constants imported from other modules below
@@ -382,7 +384,7 @@ function classifyHistoryScanRow(text: string, probe: HistoryResetProbe): MuxMess
   let rowReset = hasRawResetMarker(text);
   probe.possibleReset ||= rowReset;
   try {
-    const raw: unknown = JSON.parse(text);
+    const raw: unknown = JSON.parse(text.trim());
     try {
       rowReset ||= JSON.stringify(raw).includes(SESSION_HISTORY_RESET_NEEDLE);
       probe.possibleReset ||= rowReset;
