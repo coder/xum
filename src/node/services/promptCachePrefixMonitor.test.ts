@@ -171,7 +171,7 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     expect(events).toEqual([]);
   });
 
-  test("a new context or an expired cache entry starts a new baseline without an event", async () => {
+  test("a new context or an expired cache entry starts a new baseline without a break", async () => {
     const events: TimelineEventDraft[] = [];
     let now = 0;
     const monitor = new PromptCachePrefixMonitor(() => now);
@@ -189,11 +189,21 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     // Past the 5-minute TTL the old entry is gone: a later difference is expiry, not a break.
     now = 6 * 60 * 1000;
     await send(monitor, [{ scope: scope("row-9"), body: requestBody("changed after expiry") }]);
-    expect(events).toEqual([]);
+    expect(events).toHaveLength(1);
+    expect(TimelineEventDraftSchema.safeParse(events[0]).success).toBe(true);
+    expect(events[0]).toMatchObject({
+      kind: "cache.cold_start",
+      source: { system: "chat" },
+      data: { model: ANTHROPIC.modelString },
+    });
+    expect(events[0].data?.description).toStartWith(
+      "Prompt cache expired: 6 min since the previous request, past its 5 min cache lifetime; "
+    );
+    expect(JSON.stringify(events[0])).not.toMatch(/SECRET|README|changed/);
     // Within the TTL and in the same context, the same difference is still reported.
     now += 60 * 1000;
     await send(monitor, [{ scope: scope("row-9"), body: requestBody("changed again") }]);
-    expect(events).toHaveLength(1);
+    expect(events.map((event) => event.kind)).toEqual(["cache.cold_start", "cache.prefix_break"]);
   });
 
   test("the TTL comes from cache markers, not from a ttl field in a tool schema", async () => {
@@ -215,7 +225,8 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     await send(monitor, [{ scope: scope(), body: withSchemaTtl(SECRET_OUTPUT) }]);
     now = 6 * 60 * 1000;
     await send(monitor, [{ scope: scope(), body: withSchemaTtl("changed after expiry") }]);
-    expect(events).toEqual([]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.cold_start"]);
+    events.length = 0;
     // A real 1h marker keeps the entry: the same gap still reports the difference.
     const hourMonitor = new PromptCachePrefixMonitor(() => now);
     const hourScope = () => hourMonitor.createTurnScope("ws-1", recorderFor(events));
@@ -224,7 +235,12 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     ]);
     now += 6 * 60 * 1000;
     await send(hourMonitor, [{ scope: hourScope(), body: requestBody("changed"), cacheTtl: "1h" }]);
-    expect(events).toHaveLength(1);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break"]);
+    // Past the hour the entry is gone, and the cold start names the 1h lifetime.
+    now += 61 * 60 * 1000;
+    await send(hourMonitor, [{ scope: hourScope(), body: requestBody("later"), cacheTtl: "1h" }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break", "cache.cold_start"]);
+    expect(events[1].data?.description).toContain("past its 60 min cache lifetime");
   });
 
   test("a context-editing request records nothing and replaces the baseline", async () => {
