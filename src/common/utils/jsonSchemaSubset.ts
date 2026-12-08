@@ -324,7 +324,7 @@ function subschemaEntries(node: Record<string, unknown>): SchemaChild[] {
 }
 
 /** Whether a node declares properties, itself or through allOf. */
-export function declaresProperties(node: unknown): boolean {
+function declaresProperties(node: unknown): boolean {
   return (
     isPlainRecord(node) &&
     (isPlainRecord(node.properties) ||
@@ -337,7 +337,7 @@ function unionBranches(node: Record<string, unknown>): unknown[] {
 }
 
 /** Whether a composition branch declares properties, itself or in a nested anyOf/oneOf. */
-function branchDeclaresProperties(branch: unknown): boolean {
+export function branchDeclaresProperties(branch: unknown): boolean {
   return (
     declaresProperties(branch) ||
     (isPlainRecord(branch) && unionBranches(branch).some(branchDeclaresProperties))

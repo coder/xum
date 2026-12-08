@@ -36,4 +36,42 @@ describe("declaredToolInputSchema", () => {
 
     expect(accepts(schema, { a: "x", b: "y" })).toBe(true);
   });
+
+  it.each([
+    [
+      "a root anyOf branch (a zod discriminated union)",
+      {
+        anyOf: [
+          { properties: { kind: { const: "a" }, a: { type: "string" } }, required: ["kind", "a"] },
+          { properties: { kind: { const: "b" } }, required: ["kind"] },
+        ],
+      },
+      { kind: "a", a: "x" },
+    ],
+    [
+      "a nested anyOf in a root oneOf branch",
+      { oneOf: [{ anyOf: [{ properties: { a: { type: "string" } }, required: ["a"] }] }] },
+      { a: "x" },
+    ],
+    [
+      "a nested anyOf in a root allOf branch",
+      { allOf: [{ anyOf: [{ properties: { a: { type: "string" } }, required: ["a"] }] }] },
+      { a: "x" },
+    ],
+  ])("accepts the keys %s declares", (_name, composition, value) => {
+    const schema = declaredToolInputSchema({ type: "object", ...composition });
+
+    expect(accepts(schema, value)).toBe(true);
+  });
+
+  it("still forbids undeclared arguments beside a root anyOf of required lists", () => {
+    const schema = declaredToolInputSchema({
+      type: "object",
+      properties: { a: { type: "string" }, b: { type: "string" } },
+      anyOf: [{ required: ["a"] }, { required: ["b"] }],
+    });
+
+    expect(accepts(schema, { a: "x" })).toBe(true);
+    expect(accepts(schema, { a: "x", c: 1 })).toBe(false);
+  });
 });

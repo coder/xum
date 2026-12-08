@@ -9,7 +9,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai";
 import assert from "@/common/utils/assert";
-import { declaresProperties } from "@/common/utils/jsonSchemaSubset";
+import { branchDeclaresProperties } from "@/common/utils/jsonSchemaSubset";
 import {
   advertisedMCPSettingsToolNames,
   parseMCPSettingsCapability,
@@ -27,6 +27,7 @@ import {
   type MCPAppEntrypointType,
   type MCPToolUi,
 } from "@/common/utils/mcpApps";
+import { listOf } from "@/common/utils/tools/schemaSanitizer";
 import { log } from "@/node/services/log";
 import {
   MCP_APP_CATALOG_CHANGE_MIN_INTERVAL_MS,
@@ -512,18 +513,18 @@ interface ListedCatalog {
  * data; the SDK types them as loose JSON values, so narrow to the AI SDK's JSONSchema7 shape.
  * Preserve a server-declared additionalProperties (map-style params like env vars or labels rely
  * on it); default to false only when absent, matching the previous @ai-sdk/mcp behavior for
- * strict providers. Provider-specific strictness stays in schemaSanitizer. No default when an
- * allOf branch declares properties (zod's `.and()`): additionalProperties sees only the root's
- * own properties, so false would forbid the keys the allOf requires and no call could pass.
+ * strict providers. Provider-specific strictness stays in schemaSanitizer. No default when a root
+ * allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf/oneOf (zod's
+ * `.and()` and discriminated unions): additionalProperties sees only the root's own properties,
+ * so false would forbid the keys a branch requires and no call could pass.
  */
 export function declaredToolInputSchema(
   inputSchema: Record<string, unknown> | undefined
 ): JSONSchema7 {
   const schema = inputSchema ?? { type: "object" };
   const declared: Record<string, unknown> = { ...schema, properties: schema.properties ?? {} };
-  const allOfDeclaresProperties =
-    Array.isArray(schema.allOf) && schema.allOf.some(declaresProperties);
-  if (schema.additionalProperties === undefined && !allOfDeclaresProperties) {
+  const branches = [...listOf(schema.allOf), ...listOf(schema.anyOf), ...listOf(schema.oneOf)];
+  if (schema.additionalProperties === undefined && !branches.some(branchDeclaresProperties)) {
     declared.additionalProperties = false;
   }
   return declared as JSONSchema7;
