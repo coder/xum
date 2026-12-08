@@ -161,11 +161,11 @@ interface Frame {
   next: number;
   /** Every value from the first one that is not its child itself; undefined while all are. */
   values: unknown[] | undefined;
+  /** The container maps to itself in outputs (markOpen). */
+  open: boolean;
 }
 
-function openFrame(container: Container, outputs: Map<object, unknown>): Frame {
-  // While the walk is inside a container, the container maps to itself: a cycle's back edge.
-  outputs.set(container, container);
+function openFrame(container: Container): Frame {
   const keys = Array.isArray(container) ? undefined : Object.keys(container);
   return {
     container,
@@ -173,6 +173,7 @@ function openFrame(container: Container, outputs: Map<object, unknown>): Frame {
     size: keys === undefined ? (container as unknown[]).length : keys.length,
     next: 0,
     values: undefined,
+    open: false,
   };
 }
 
@@ -181,6 +182,18 @@ function childAt(frame: Frame, index: number): unknown {
   return frame.keys === undefined
     ? (frame.container as unknown[])[index]
     : (frame.container as Record<string, unknown>)[frame.keys[index]];
+}
+
+/**
+ * While the walk is inside a container, the container maps to itself: a cycle's back edge. Only a
+ * container with a container child can be on a cycle, so it maps to itself from the first one
+ * the walk meets (before that child is looked up, which ends a self-reference), and a container
+ * of leaves enters outputs only when it changes.
+ */
+function markOpen(frame: Frame, outputs: Map<object, unknown>): void {
+  if (frame.open) return;
+  outputs.set(frame.container, frame.container);
+  frame.open = true;
 }
 
 /** Records the value of the frame's next child; a frame copies only once a value differs. */
@@ -240,28 +253,32 @@ function closeFrame(frame: Frame): unknown {
  * next turn, and a cap dropped clean data. The walk keeps its own stack, so a deep tree cannot
  * overflow the call stack. Plain records and arrays are copied only when something in them
  * changes; other objects pass as they are, because persisted history is JSON. A container met
- * again maps to its output, so shared ones stay shared and a cycle ends.
+ * again maps to its output, so shared ones stay shared and a cycle ends. A container of leaves
+ * that does not change is not recorded, so a clean tree costs no map entry per record; meeting
+ * it again walks it again, which gives the container itself.
  */
 export function sanitizeUnknownForProviderOutput(value: unknown): unknown {
   if (typeof value === "string") return sanitizeString(value);
   if (!isContainer(value)) return value;
   const outputs = new Map<object, unknown>();
-  const stack: Frame[] = [openFrame(value, outputs)];
+  const stack: Frame[] = [openFrame(value)];
   for (;;) {
     const frame = stack[stack.length - 1];
     if (frame.next === frame.size) {
       stack.pop();
       const output = closeFrame(frame);
-      outputs.set(frame.container, output);
+      if (output !== frame.container) outputs.set(frame.container, output);
       if (stack.length === 0) return output;
       take(stack[stack.length - 1], frame.container, output);
       continue;
     }
     const child = childAt(frame, frame.next);
     if (isContainer(child)) {
-      // A container met again maps to its output; none maps to undefined.
+      markOpen(frame, outputs);
+      // A container met again maps to its output; one met first, or a clean container of leaves
+      // met again, maps to undefined and is walked.
       const output = outputs.get(child);
-      if (output === undefined) stack.push(openFrame(child, outputs));
+      if (output === undefined) stack.push(openFrame(child));
       else take(frame, child, output);
     } else {
       take(frame, child, typeof child === "string" ? sanitizeString(child) : child);
