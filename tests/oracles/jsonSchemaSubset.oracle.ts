@@ -43,9 +43,9 @@
  * root composition, a node holding both anyOf and oneOf, a composition beside properties whose
  * branch declares properties, a strict object that requires a property it does not declare, a
  * draft other than draft-07, the 2019 keywords and OpenAI's size limits ("reported"). The host
- * check compiles each schema text once per process, returns a result, and lists a rejection's
- * errors by kind: missing required property, enum, type, any other kind, additional property
- * ("host check"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned
+ * check compiles each schema text once per process, validates the value's lowering, returns a
+ * result, and lists a rejection's errors by kind: missing required property, enum, type, any
+ * other kind, additional property ("host check"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned
  * function throws on a JSON value, the installed OpenAI SDK builds a request from every MCP
  * provider schema, and an MCP tool takes any JSON value as arguments ("no throw").
  *
@@ -68,8 +68,10 @@
  * `valueOf` or `toString` key that const, enum or uniqueItems compares is outside the domain
  * (coder/xum#8294); a schema deeper than JSON.stringify can serialize is outside the domain; the
  * gate's and the host's error wording and paths, and the order within a kind, are not checked; an
- * MCP tool without an object inputSchema, which no MCP server can produce, is outside the domain; a
- * nullable form that states neither a type nor an enum only has to admit null.
+ * MCP tool without an object inputSchema, which no MCP server can produce, is outside the domain,
+ * and so are an inputSchema the MCP specification rules out (a properties that is not an object),
+ * MCP arguments that are not an object, and a workflow schema the gate reports; a nullable form
+ * that states neither a type nor an enum only has to admit null.
  */
 
 import fc from "fast-check";
@@ -107,6 +109,11 @@ const DECIDED_0712 =
 const DECIDED_0812 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema, a legacy parameters tool, and a declaredToolInputSchema call without an inputSchema are outside the domain (${DECIDED_0712}).`;
+const MCP_SPEC =
+  'MCP specification 2025-11-25 (schema.ts): Tool.inputSchema is "A JSON Schema object defining the expected parameters for the tool", with `properties?: { [key: string]: object }`, and CallToolRequestParams.arguments is `{ [key: string]: unknown }`';
+// The MCP SDK's ToolSchema checks only `type: "object"`, so a server can still send either shape.
+const MCP_SPEC_LIMIT = `An inputSchema the MCP specification rules out (a properties that is not an object) is outside the domain, and so are arguments that are not an object: what the server receives for them is not checked (${MCP_SPEC}; ${DECIDED_0812}).`;
+const GATE_DOMAIN_LIMIT = `The host is promised only schemas the gate accepts: one with a properties map or a schema position that is an array is reported by the gate (the draft-07 meta-schema), and agent_report never builds a tool for it (${DECIDED_0812}).`;
 const HOST_NULL =
   'workflowReportPayload.ts: "a `null` value for an optional non-nullable field means \\"the model omitted it\\""; mcpServerManager.ts sanitizeMCPToolArgs: "this null is our own artifact ... A null the schema does accept passes through" and "LLMs often fill optional parameters with \\"\\" instead of omitting them" (#2887).';
 const SANITIZER_DOCS =
@@ -2473,7 +2480,7 @@ oracleProperty({
     statement:
       'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
-    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${TOOL_SHAPE_LIMIT} ${METHOD_KEY_LIMIT}`,
+    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${TOOL_SHAPE_LIMIT} ${MCP_SPEC_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2589,7 +2596,7 @@ oracleProperty({
     statement:
       "For every workflow output schema S the gate accepts and every value v that S accepts, the host accepts lift(v) and returns v: undeclared keys dropped, every declared value kept, and an explicit null kept where S accepts it.",
     authority: `${HOST_NULL} agent_report.test.ts (strict-provider nulls for optional fields, nullable branch values kept). ${DECISIONS}`,
-    limits: `A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null. A value that S accepts only because of undeclared keys (minProperties met by them) is outside the round trip (${DECIDED_0712}). So is a value whose lowering keeps an own __proto__ key where its object forbids undeclared keys: the host's Ajv drops that name from properties and reads the key as undeclared (${DECIDED_0712}). ${METHOD_KEY_LIMIT}`,
+    limits: `A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null. A value that S accepts only because of undeclared keys (minProperties met by them) is outside the round trip (${DECIDED_0712}). So is a value whose lowering keeps an own __proto__ key where its object forbids undeclared keys: the host's Ajv drops that name from properties and reads the key as undeclared (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: workflowHistory,
@@ -3657,6 +3664,14 @@ const HOST_VALUES: readonly { name: string; values: Json[]; enters?: string[] }[
     values: [{ a: "z", c: "s" }, { a: "a", c: 5 }, { a: "a" }],
   },
   {
+    // The model sent null for a required property: the host must validate it as sent.
+    name: "a null on a required property",
+    values: [
+      { a: null, c: "s" },
+      { a: "a", c: null, kind: { id: null } },
+    ],
+  },
+  {
     name: "values that break one other kind of rule each",
     enters: ["a value rejected with errors of one kind only"],
     values: [
@@ -3694,6 +3709,15 @@ function hostCheckBreak(plan: HostPlan, calls: readonly Outcome<HostCall>[]): Ve
         "host results",
         `the host check returned ${call.returned.result} for ${shown}, not a result`,
         "host result"
+      );
+    const value = plan.values[index];
+    const lowered = canonical(lowerWorkflow(plan.schema, value));
+    const validated = canonical(decode(call.returned.normalized));
+    if (validated !== lowered && !comparesMethodKey(plan.schema, value))
+      return violation(
+        "host results",
+        `the host validated ${validated} for ${shown}, not its lowering ${lowered}`,
+        "host lowering"
       );
     if (result.success) continue;
     const errors = result.errors ?? [];
@@ -3746,14 +3770,40 @@ function reorderedErrors(trace: readonly { checkpoint: string; value: unknown }[
   );
 }
 
+/** Each host call's validated value without the root's required nulls; a calibration's corruption. */
+function droppedRequiredNulls(
+  trace: readonly { checkpoint: string; value: unknown }[],
+  required: ReadonlySet<string>
+) {
+  return trace.map((observation) =>
+    observation.checkpoint === "host results"
+      ? {
+          ...observation,
+          value: (observation.value as Outcome<HostCall>[]).map((call): Outcome<HostCall> => {
+            if ("threw" in call) return call;
+            const validated = decode(call.returned.normalized);
+            if (!isRecord(validated)) return call;
+            const kept = Object.entries(validated).filter(
+              ([name, inner]) => inner !== null || !required.has(name)
+            );
+            return { returned: { ...call.returned, normalized: encode(objectOf(kept)) } };
+          }),
+        }
+      : observation
+  );
+}
+
 oracleProperty({
   id: "json-schema-subset-host-check",
-  owns: ["src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset"],
+  owns: [
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset",
+    "src/common/utils/tools/workflowReportPayload.ts#normalizeWorkflowAgentReportPayloadForHostSchema",
+  ],
   law: {
     statement:
-      'For every workflow schema S the gate accepts and every value w, the host check (normalizeWorkflowAgentReportPayloadForHostSchema, then validateJsonSchemaSubset, as taskService.ts and agent_report.ts call them) compiles each schema text at most once per process ("compiled once"). It returns a result: { success: true }, or { success: false } with at least one error that names a path and a message ("host result"). For every value it rejects with more than one error, the errors are ordered by kind: missing required property, then enum, then type, then any other kind, then additional property ("error order").',
-    authority: `Compiled once: the compile cache's purpose, since the host check runs on every agent_report call (${DECIDED_0812}). Error order: ${DECIDED_0812}, and the recovery prompt's cut, which makes the order decide what the model reads when it retries: taskService.ts formatStructuredOutputValidationMessage shows the first five errors (formatJsonSchemaValidationErrors maxErrors: 5) and the completion prompt cuts that line to TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS. Host result: the result type JsonSchemaSubsetValidationResult, read as the reported law reads the gate's.`,
-    limits: `The order within a kind is not checked, nor the wording or paths (${DECIDED_0712}). An error's kind is read from its message: the host's own wording for the missing required property, enum, type and additional property errors, and the reference's message for any other keyword on the value the host validated; an error whose message says neither is left out of the order. Compile calls are counted on every Ajv instance but the reference's, while the driver runs; a schema text compiled by an earlier history counts zero. ${METHOD_KEY_LIMIT}`,
+      'For every workflow schema S the gate accepts and every value w, the host check (normalizeWorkflowAgentReportPayloadForHostSchema, then validateJsonSchemaSubset, as taskService.ts and agent_report.ts call them) compiles each schema text at most once per process ("compiled once"). It validates the lowering of w: normalizeWorkflowAgentReportPayloadForHostSchema(S, w) equals lower(w), w without the null of each optional property whose schema rejects null, so the errors of a rejection are about what the model sent ("host lowering"). It returns a result: { success: true }, or { success: false } with at least one error that names a path and a message ("host result"). For every value it rejects with more than one error, the errors are ordered by kind: missing required property, then enum, then type, then any other kind, then additional property ("error order").',
+    authority: `Compiled once: the compile cache's purpose, since the host check runs on every agent_report call (${DECIDED_0812}). Error order: ${DECIDED_0812}, and the recovery prompt's cut, which makes the order decide what the model reads when it retries: taskService.ts formatStructuredOutputValidationMessage shows the first five errors (formatJsonSchemaValidationErrors maxErrors: 5) and the completion prompt cuts that line to TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS. Host result: the result type JsonSchemaSubsetValidationResult, read as the reported law reads the gate's. Host lowering: ${HOST_NULL} The recovery prompt shows the model the errors of the value the host validated, so a null sent on a required property is reported as sent, not as missing (${DECIDED_0812}).`,
+    limits: `The order within a kind is not checked, nor the wording or paths (${DECIDED_0712}). lower matches a value inside a composition to the first branch that validates, as the host does. ${GATE_DOMAIN_LIMIT} An error's kind is read from its message: the host's own wording for the missing required property, enum, type and additional property errors, and the reference's message for any other keyword on the value the host validated; an error whose message says neither is left out of the order. Compile calls are counted on every Ajv instance but the reference's, while the driver runs; a schema text compiled by an earlier history counts zero. ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: hostHistory,
@@ -3831,6 +3881,12 @@ oracleProperty({
       law: "error order",
       history: { constructed: "a value that breaks every kind of rule" },
       corrupt: (trace) => reorderedErrors(trace, [0, 2, 1, 3, 4]),
+    },
+    {
+      name: "the host drops a null on a required property",
+      law: "host lowering",
+      history: { constructed: "a null on a required property" },
+      corrupt: (trace, plan) => droppedRequiredNulls(trace, requiredNames(plan.schema)),
     },
     {
       name: "the host compiles the schema on every check",
