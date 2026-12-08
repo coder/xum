@@ -1,17 +1,23 @@
 name: Release
+run-name: Release ${{ inputs.tag }}
 
+# Runs only as a dispatch on main. Publishing a GitHub release starts it
+# (release-published.yml).
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
         description: "Tag to release (e.g., v1.2.3). Dispatch from main: the release builds the tag's commit, which must be on main."
-        required: false
+        required: true
         type: string
+      announce:
+        description: "Announce the release on Discord once it is built. release-published.yml sets this."
+        required: false
+        type: boolean
+        default: false
 
 env:
-  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
   # NOTE: npm publishing is handled by publish-npm.yml (triggered by tag push),
@@ -29,28 +35,16 @@ jobs:
       - name: Ensure release tag context
         id: target
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$RELEASE_TAG" ]; then
-            echo "::error::RELEASE_TAG is empty. Ensure this workflow runs on a release event or refs/tags/* ref."
+          # The macOS release key (coder/gcp, xum_macos.tf) answers a dispatch only on main.
+          # Refuse anything else here, before any job signs or uploads, instead of failing in
+          # the macOS signing job after Windows has shipped.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Dispatch this workflow from main. Current ref: $GITHUB_REF"
             exit 1
           fi
-
-          # The macOS release key (coder/gcp, xum_macos.tf) answers a dispatch only on main, and
-          # a release only for a vX.Y.Z tag. Refuse anything else here, before any job signs or
-          # uploads, instead of failing in the macOS signing job after Windows has shipped.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$GITHUB_REF" != "refs/heads/main" ] || [ -z "$INPUT_TAG" ]; then
-              echo "::error::Dispatch this workflow from main with the 'tag' input. Current ref: $GITHUB_REF"
-              exit 1
-            fi
-            echo "workflow_dispatch with explicit tag input: $INPUT_TAG"
-            tag_ref="refs/tags/$INPUT_TAG"
-          else
-            tag_ref="$GITHUB_REF"
-          fi
+          tag_ref="refs/tags/$RELEASE_TAG"
           if [[ ! "${tag_ref#refs/tags/}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::only a release tag like v1.2.3 can be released, got '${tag_ref#refs/tags/}'"
             exit 1
@@ -82,7 +76,7 @@ jobs:
     uses: ./.github/workflows/_desktop-release.yml
     with:
       ref: ${{ needs.preflight.outputs.ref }}
-      release_tag: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+      release_tag: ${{ inputs.tag }}
     secrets: inherit # zizmor: ignore[secrets-inherit] -- reusable workflow needs platform signing secrets
 
   docker-publish:
@@ -95,7 +89,7 @@ jobs:
     uses: ./.github/workflows/_docker-release.yml
     with:
       ref: ${{ needs.preflight.outputs.ref }}
-      version: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+      version: ${{ inputs.tag }}
       is_latest: true
 
   build-vscode-extension:
@@ -200,17 +194,21 @@ jobs:
     runs-on: ubuntu-latest
     needs: [desktop-builds, docker-publish, build-vscode-extension]
     # Only notify on actual releases, not manual workflow runs
-    if: github.event_name == 'release'
+    if: inputs.announce
+    permissions:
+      contents: read # Read the release
     steps:
       - name: Send release notification to Discord
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_NAME: ${{ github.event.release.name }}
-          RELEASE_URL: ${{ github.event.release.html_url }}
-          RELEASE_BODY: ${{ github.event.release.body }}
+          GH_TOKEN: ${{ github.token }}
           REPO_NAME: ${{ github.repository }}
         run: |
+          release=$(gh release view "$RELEASE_TAG" --repo "$REPO_NAME" --json name,url,body)
+          RELEASE_NAME=$(jq -r .name <<<"$release")
+          RELEASE_URL=$(jq -r .url <<<"$release")
+          RELEASE_BODY=$(jq -r .body <<<"$release")
+
           # Truncate body so we don't blow up Discord
           BODY="${RELEASE_BODY}"
           if [ ${#BODY} -gt 1500 ]; then

@@ -1,0 +1,25 @@
+name: Release (published)
+
+# Publishing a GitHub release starts the release build as a run of release.yml on main. This
+# run's ref is the release tag, and the code-signing environment is granted from a run's ref.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  start-build:
+    name: Start the release build on main
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # Dispatch release.yml
+    steps:
+      - name: Dispatch release.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref refs/heads/main \
+            -f tag="$RELEASE_TAG" -f announce=true
+          echo "Started the build of $RELEASE_TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/release.yml" >> "$GITHUB_STEP_SUMMARY"
