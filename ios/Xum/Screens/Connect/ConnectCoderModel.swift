@@ -183,7 +183,8 @@ final class ConnectCoderModel {
             for i in groups.indices {
                 let g = groups[i]
                 groups[i].ports = (found[g.id] ?? []).sorted { $0.port < $1.port }.compactMap { p in
-                    CoderPort(number: p.port).map { CoderCandidate(workspace: g.workspace, agent: g.agent?.name ?? "", target: .port($0, process: p.process)) }
+                    guard let port = CoderPort(number: p.port), !port.needsSingleAgent || g.workspace.agents.count == 1 else { return nil }
+                    return CoderCandidate(workspace: g.workspace, agent: g.agent?.name ?? "", target: .port(port, process: p.process))
                 }
             }
         }
@@ -266,6 +267,7 @@ final class ConnectCoderModel {
             }
             (url, subdomain) = (built.url, built.subdomain)
         case .port(let port, _):
+            if port.needsSingleAgent, c.workspace.agents.count > 1 { throw .portNeedsSingleAgent }
             guard let built = CoderAppURL.build(deployment: deployment, host: host, workspace: c.workspace, agent: c.agent, port: port) else {
                 throw .portsNeedWildcard
             }
@@ -345,13 +347,14 @@ final class ConnectCoderModel {
         } else if w.agents.isEmpty {
             throw .workspaceStopped(w.name)
         } else {
+            // Coder drops the agent from a port under 1000, and this workspace has several.
+            if address.port != nil { throw .portNeedsSingleAgent }
             guard let owner = w.agents.first(where: { $0.apps.contains { $0.slug.lowercased() == address.slugOrPort.lowercased() } }) else {
                 throw .noApp(address.slugOrPort)
             }
             agent = owner.name
         }
         if let port = address.port {
-            if port.needsSingleAgent, w.agents.count > 1 { throw .portNeedsSingleAgent }
             return CoderCandidate(workspace: w, agent: agent, target: .port(port, process: ""))
         }
         guard !w.agents.isEmpty else { throw .workspaceStopped(w.name) }
@@ -370,7 +373,15 @@ final class ConnectCoderModel {
             // The user closed the sign-in page.
         } catch {
             self.error = error.localizedDescription
+            await signInAgainIfRejected(error)
         }
+    }
+
+    /// A saved sign-in Coder no longer accepts: back to the sign-in step, so it can be replaced.
+    private func signInAgainIfRejected(_ error: Error) async {
+        guard let deployment, (error as? CoderClient.Failure) == .unauthorized else { return }
+        if case .signIn = step { return }
+        if let option = try? await accounts.signInOption(deployment) { step = .signIn(option) }
     }
 
     private func openBrowser(_ url: URL) async throws -> URL {

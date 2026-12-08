@@ -917,3 +917,53 @@ struct CoderSignedInTests {
         guard case .signIn = flow.step else { Issue.record("no sign-in step: \(flow.step)"); return }
     }
 }
+
+/// Two agents, `main` (id `a1`, listening on 80 and 4555) and `two`.
+nonisolated private let twoAgentWorkspace = #"{"id":"w1","name":"dev","owner_name":"alice","latest_build":{"status":"running","transition":"start","resources":[{"agents":[{"id":"a1","name":"main","status":"connected","apps":[]},{"id":"a2","name":"two","status":"connected","apps":[]}]}]}}"#
+
+@MainActor
+struct CoderReviewFixTests {
+    private func twoAgents() -> HTTPTransport {
+        HTTPTransport { req in
+            switch req.url?.path() {
+            case "/api/v2/applications/host": return answer(req, 200, #"{"host":"\#(wildcard)"}"#)
+            case "/api/v2/workspaces": return answer(req, 200, #"{"workspaces":[\#(twoAgentWorkspace)],"count":1}"#)
+            case "/api/v2/users/alice/workspace/dev": return answer(req, 200, twoAgentWorkspace)
+            case "/api/v2/workspaceagents/a1/listening-ports":
+                return answer(req, 200, #"{"ports":[{"process_name":"nginx","network":"tcp","port":80},{"process_name":"node","network":"tcp","port":4555}]}"#)
+            default: return answer(req, 200, #"{"ports":[]}"#)
+            }
+        }
+    }
+
+    /// Coder drops the agent from a port under 1000, so with two agents it cannot be reached.
+    @Test func aShortPortIsNotOfferedInAWorkspaceWithTwoAgents() async throws {
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(twoAgents()), deployment: deployment)
+        await flow.loadWorkspaces()
+        let main = try #require(flow.groups.first { $0.agent?.name == "main" })
+        #expect(main.ports.map(\.slug) == ["4555"])
+        let short = CoderCandidate(workspace: main.workspace, agent: "main", target: .port(try #require(CoderPort(number: 80)), process: ""))
+        #expect(await flow.link(for: short) == nil)
+        #expect(flow.error == CoderSignInError.portNeedsSingleAgent.errorDescription)
+    }
+
+    @Test func aPastedShortPortInAWorkspaceWithTwoAgentsSaysWhy() async throws {
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(twoAgents(), appHost: wildcard))
+        flow.pasteText = "https://80--two--dev--alice.apps.example.com/"
+        #expect(await flow.continueWithPaste())
+        #expect(await flow.resolvePasted() == nil)
+        #expect(flow.error == CoderSignInError.portNeedsSingleAgent.errorDescription)
+    }
+
+    /// A saved sign-in that Coder rejects and cannot renew leads back to signing in.
+    @Test func aRejectedSavedSignInAsksToSignInAgain() async throws {
+        let rejecting = HTTPTransport { req in
+            req.url?.path() == "/api/v2/buildinfo" ? answer(req, 200, #"{"version":"v2.40.0","oauth2_provider":false}"#) : answer(req, 401)
+        }
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(rejecting))
+        flow.deploymentText = deployment.absoluteString
+        #expect(await flow.continueWithDeployment())
+        await flow.loadWorkspaces()
+        guard case .signIn = flow.step else { Issue.record("no sign-in step: \(flow.step)"); return }
+    }
+}
