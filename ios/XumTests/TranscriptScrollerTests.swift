@@ -118,6 +118,30 @@ struct TranscriptScrollerTests {
         #expect(scroller.mode != .following)
     }
 
+    @Test func jumpToEndIsOfferedOnlyWhileOffTheEnd() {
+        let (scroller, viewport) = make(Array(repeating: 300, count: 10))
+        #expect(!scroller.offersJumpToEnd)
+        let end = viewport.offset
+        viewport.offset -= 600
+        scroller.userDidScroll(from: end, isDragging: true)
+        #expect(scroller.offersJumpToEnd)
+        scroller.scrollToEnd(animated: true)
+        #expect(!scroller.offersJumpToEnd)
+        #expect(viewport.animatedTo == viewport.geometry.maxOffset)
+    }
+
+    /// A toggle at the end stops following without leaving the end; output arriving below the
+    /// held row then puts the end out of sight.
+    @Test func jumpToEndIsOfferedOnceContentGrowsBelowAHeldRow() {
+        let (scroller, viewport) = make(Array(repeating: 300, count: 10))
+        scroller.userToggled("r9", revealEnd: false)
+        #expect(scroller.mode != .following)
+        #expect(!scroller.offersJumpToEnd)
+        viewport.rows.append(("r10", 500))
+        scroller.layoutDidChange()
+        #expect(scroller.offersJumpToEnd)
+    }
+
     @Test func reachingTheEndByHandResumesFollowing() {
         let (scroller, viewport) = make(Array(repeating: 300, count: 10))
         let end = viewport.offset

@@ -12,6 +12,52 @@ struct WorkspaceListTests {
         WorkspaceActivity(json: ["recency": .number(recency), "streaming": .bool(streaming)])
     }
 
+    // MARK: Pins and sections
+
+    @Test func aPinnedRowIsMarkedExceptOnTheFlatListsAvatarRows() {
+        let pinned = Workspace(json: workspaceJSON("p", pinnedAt: "2026-12-01T00:00:00.000Z"))!
+        let row = WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false)
+        #expect(row.showsPin)
+        #expect(row.accessibilityText.hasSuffix(", Pinned"))
+        #expect(!WorkspaceRow(workspace: ws("u"), activity: nil, attention: nil, selected: false).showsPin)
+        let badge = ProjectBadge(name: "app", color: "#808080")
+        #expect(!WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false, badge: badge).showsPin)
+    }
+
+    @Test func aCollapsedSectionDrawsOnlyItsHeaderAndStaysCollapsedForItsServer() throws {
+        let defaults = UserDefaults(suiteName: "test.\(UUID().uuidString)")!
+        func list(_ serverID: String) -> WorkspaceListStore {
+            let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://10.0.0.1:3000")!, token: "t"), serverID: serverID, defaults: defaults)
+            [workspaceJSON("new", createdAt: ISO8601DateFormatter.xum.string(from: Date())),
+             workspaceJSON("old", createdAt: "2020-01-01T00:00:00.000Z"),
+             workspaceJSON("other", project: "/p/other", createdAt: "2020-01-01T00:00:00.000Z")]
+                .compactMap(Workspace.init(json:)).forEach(s.upsert)
+            return s
+        }
+        let s = list("s1")
+        let app = try #require(s.sections.first { $0.projectPath == "/p/app" })
+        let other = try #require(s.sections.first { $0.projectPath == "/p/other" })
+        #expect(s.visibleItems(app).map(\.id) == ["new"])
+        #expect(s.tierHeaders(app).count == 1)
+
+        s.toggleExpanded(WorkspaceListStore.tierKey(app.id, 2), showing: false)
+        s.toggleExpanded(WorkspaceListStore.sectionKey(app.id), showing: s.isSectionExpanded(app.id))
+        #expect(!s.isSectionExpanded(app.id))
+        #expect(s.visibleItems(app).isEmpty)
+        #expect(s.tierHeaders(app).isEmpty)
+        #expect(s.isSectionExpanded(other.id))
+        #expect(s.tierHeaders(other).count == 1)
+
+        // A relaunch builds a new store: the collapse and the open tier under it are remembered.
+        let relaunched = list("s1")
+        #expect(!relaunched.isSectionExpanded(app.id))
+        #expect(relaunched.tierHeaders(app).isEmpty)
+        relaunched.toggleExpanded(WorkspaceListStore.sectionKey(app.id), showing: false)
+        #expect(relaunched.visibleItems(app).map(\.id) == ["new"])
+        #expect(relaunched.tierHeaders(app).map(\.open) == [true])
+        #expect(list("s2").isSectionExpanded(app.id))
+    }
+
     // MARK: Delete
 
     @Test func removeSendsOptionsOnlyWhenSomethingIsAcknowledged() async throws {
@@ -86,12 +132,12 @@ struct WorkspaceListTests {
     @Test func menuGroupsFollowTheWorkspaceKindAndSurface() {
         let plain = ws("w")
         #expect(WorkspaceAction.groups(plain, surface: .list, unread: true) == [
-            [.togglePinned], [.rename, .generateTitle], [.markRead, .copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureHeartbeat], [.markRead, .copyName], [.fork, .archive, .delete],
         ])
-        #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[2] == [.markUnread, .copyName])
+        #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[3] == [.markUnread, .copyName])
         // The open chat has no read state, but keeps the list's order.
         #expect(WorkspaceAction.groups(plain, surface: .chat) == [
-            [.togglePinned], [.rename, .generateTitle], [.copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureHeartbeat], [.copyName], [.fork, .archive, .delete],
         ])
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .chat).last == [.archive, .delete])
         // A sub-agent cannot be pinned: its menu starts at the title group.

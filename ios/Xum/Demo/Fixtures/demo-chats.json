@@ -72,6 +72,53 @@
           }
         },
         {
+          "type": "dynamic-tool",
+          "toolCallId": "toolu_demo_rate_mem",
+          "toolName": "memory",
+          "input": {
+            "command": "str_replace",
+            "path": "/memories/project/api-limits.md",
+            "old_str": "- Public API: no rate limit",
+            "new_str": "- Public API: 60 requests a minute per API key (token bucket, 429 + Retry-After)"
+          },
+          "timestamp": 1796295731200,
+          "state": "output-available",
+          "output": {
+            "success": true,
+            "output": "The memory file has been edited."
+          }
+        },
+        {
+          "type": "dynamic-tool",
+          "toolCallId": "toolu_demo_rate_artlist",
+          "toolName": "artifact_list",
+          "input": {},
+          "timestamp": 1796295732000,
+          "state": "output-available",
+          "output": {
+            "success": true,
+            "artifacts": []
+          }
+        },
+        {
+          "type": "dynamic-tool",
+          "toolCallId": "toolu_demo_rate_art",
+          "toolName": "artifact",
+          "input": {
+            "path": "rate-limit-report.html",
+            "title": "Rate limit report",
+            "kind": "html"
+          },
+          "timestamp": 1796295734500,
+          "state": "output-available",
+          "output": {
+            "success": true,
+            "path": "rate-limit-report.html",
+            "title": "Rate limit report",
+            "kind": "html"
+          }
+        },
+        {
           "type": "text",
           "text": "The limiter is in and the tests pass.\n\n**What changed**\n\n- `src/server/rateLimit.ts`: a token bucket per API key, 60 tokens, one refilled each second.\n- `src/server/routes.ts`: the limiter runs right after `requireApiKey`, so it covers every public route.\n- `test/rate-limit.test.ts`: four tests for the limit, the 429, the header and key isolation.\n\n```ts\nrouter.use(requireApiKey);\nrouter.use(rateLimit({ perMinute: 60 }));\n```\n\nA request over the limit gets:\n\n| Status | Header | Body |\n| --- | --- | --- |\n| 429 | `Retry-After: 1` | `{ \"error\": \"rate_limited\" }` |\n\nThe buckets live in memory, so each server instance counts on its own. Say so if you want them shared through the cache."
         }

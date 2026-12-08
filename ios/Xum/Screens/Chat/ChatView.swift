@@ -38,6 +38,7 @@ struct ChatView: View {
     @State private var seeded = false
     @State private var transcript = TranscriptController()
     @State private var transcriptScrolled = false
+    @State private var offersJumpToEnd = false
     @State private var topSafeArea: CGFloat = 0
     @State private var bottomSafeArea: CGFloat = 0
     @State private var showInfo = false
@@ -508,7 +509,8 @@ struct ChatView: View {
                 topSafeArea: topSafeArea,
                 bottomSafeArea: bottomSafeArea,
                 onScrolledChange: { transcriptScrolled = $0 },
-                onTap: { composerFocus.blur() }
+                onTap: { composerFocus.blur() },
+                onJumpToEndChange: { offersJumpToEnd = $0 }
             ) { id in
                 if id == TranscriptCollection.olderID {
                     AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
@@ -538,6 +540,11 @@ struct ChatView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { transcriptHeight = $0 }
             if !store.hasLoaded, !store.replayFailed {
                 ProgressView().controlSize(.regular)
+            }
+            if offersJumpToEnd, store.hasLoaded {
+                JumpToEndButton { transcript.scrollToEnd(animated: true) }
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, 8)
             }
         }
     }

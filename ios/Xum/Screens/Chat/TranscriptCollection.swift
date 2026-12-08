@@ -36,6 +36,7 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     let onScrolledChange: (Bool) -> Void
     /// Any tap in the transcript, alongside what the tapped row does with it.
     let onTap: () -> Void
+    var onJumpToEndChange: (Bool) -> Void = { _ in }
     let content: (String) -> AnyView
 
     func makeUIViewController(context: Context) -> TranscriptViewController {
@@ -49,6 +50,7 @@ struct TranscriptCollection: UIViewControllerRepresentable {
         viewController.content = content
         viewController.onScrolledChange = onScrolledChange
         viewController.onTap = onTap
+        viewController.onJumpToEndChange = onJumpToEndChange
         viewController.topSafeArea = topSafeArea
         viewController.bottomSafeArea = bottomSafeArea
         viewController.apply(rows)
@@ -109,6 +111,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
     var onScrolledChange: (Bool) -> Void = { _ in }
     var onTap: () -> Void = {}
+    var onJumpToEndChange: (Bool) -> Void = { _ in }
     var topSafeArea: CGFloat = 0 {
         didSet { if topSafeArea != oldValue { updateInsets() } }
     }
@@ -141,6 +144,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var awaitsCorrection = false
     private var isApplying = false
     private var isScrolled = false
+    private var offersJumpToEnd = false
     private var endSlack: CGFloat = 0
     private var slackRelease: DispatchWorkItem?
 
@@ -257,11 +261,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         // Stops a fling, so the jump does not race the deceleration.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         scroller.scrollToEnd(animated: animated)
+        reportScrolled()
     }
 
     func holdPlace() {
         isAnimatingToEnd = false
         scroller.holdPlace()
+        reportScrolled()
     }
 
     private func userToggled(_ id: String, revealEnd: Bool) {
@@ -310,6 +316,11 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     private func reportScrolled() {
+        let offers = scroller.offersJumpToEnd
+        if offers != offersJumpToEnd {
+            offersJumpToEnd = offers
+            onJumpToEndChange(offers)
+        }
         let scrolled = collectionView.contentOffset.y + collectionView.adjustedContentInset.top > 1
         guard scrolled != isScrolled else { return }
         isScrolled = scrolled
@@ -419,6 +430,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         guard isAnimatingToEnd else { return }
         isAnimatingToEnd = false
         scroller.settle()
+        reportScrolled()
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
@@ -432,5 +444,6 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
         isScrollingToTop = false
         scroller.holdPlace()
+        reportScrolled()
     }
 }
