@@ -20,6 +20,9 @@ nonisolated struct CoderAccount: Codable, Hashable, Sendable {
     var clientID: String?
     var tokenEndpoint: URL?
     var revocationEndpoint: URL?
+    /// The deployment's wildcard app host as last read (empty: none), so a pasted app URL can
+    /// be matched to this account without asking anyone.
+    var appHost: String?
 
     var label: String { ServerAddress.label(deployment) }
 }
@@ -130,6 +133,28 @@ nonisolated struct CoderClient: Sendable {
     /// The wildcard app host (`*.apps.example.com`); empty when the deployment has none.
     func appHost() async throws(Failure) -> String {
         try await get("api/v2/applications/host")["host"]?.string ?? ""
+    }
+
+    func workspace(owner: String, name: String) async throws(Failure) -> CoderWorkspace {
+        let path = "api/v2/users/\(Self.segment(owner))/workspace/\(Self.segment(name))"
+        guard let w = CoderWorkspace(json: try await get(path)) else { throw .decoding }
+        return w
+    }
+
+    /// The TCP ports a running agent sees listening, apart from the template's own apps.
+    func listeningPorts(agentID: String) async throws(Failure) -> [(port: Int, process: String)] {
+        var r = request("api/v2/workspaceagents/\(Self.segment(agentID))/listening-ports")
+        // Coder waits up to 30 s for an agent it cannot reach.
+        r.timeoutInterval = 5
+        let list = try await send(r)
+        return (list["ports"]?.array ?? []).compactMap { p in
+            guard let port = p["port"]?.int, p["network"]?.string ?? "tcp" == "tcp" else { return nil }
+            return (port, p["process_name"]?.string ?? "")
+        }
+    }
+
+    private static func segment(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? s
     }
 
     func start(_ id: String) async throws(Failure) {
@@ -260,6 +285,25 @@ final class CoderAccounts {
             guard case .token(let t) = await renew(deployment, rejected: client.token) else { throw .unauthorized }
             return try await call(CoderClient(deployment: deployment, transport: transport, token: t))
         }
+    }
+
+    /// Reads the deployment's wildcard app host and keeps it on the account.
+    func appHost(_ deployment: URL) async throws(CoderClient.Failure) -> String {
+        let host = try await withClient(deployment) { c throws(CoderClient.Failure) in try await c.appHost() }
+        if let i = accounts.firstIndex(where: { $0.deployment == deployment }), accounts[i].appHost != host {
+            accounts[i].appHost = host
+            persist()
+        }
+        return host
+    }
+
+    /// The signed-in deployment a pasted app URL belongs to: its wildcard app host matches the
+    /// URL's host, or the URL is on the deployment itself (a path app).
+    func signedInDeployment(for pasted: CoderPastedURL) -> URL? {
+        accounts.first { a in
+            if let host = a.appHost, let pattern = CoderHostPattern(host), pattern.match(pasted.url.host() ?? "") != nil { return true }
+            return pasted.address(appHost: "", deployment: a.deployment) != nil
+        }?.deployment
     }
 
     /// Signs out: revokes an OAuth sign-in on the deployment, then forgets it here either way.

@@ -460,6 +460,46 @@ export default function workflow() { return { reportMarkdown: "done" }; }
     await expect(terminal.promise).resolves.toBe("interrupted");
   });
 
+  // A failed run keeps its running children so a resume can re-attach them. Stop ends them and
+  // leaves the run failed: it has no runner to abort, and it can still be resumed.
+  test("interrupting a failed run stops its children and leaves it failed", async () => {
+    using tmp = new DisposableTempDir("workflow-service-interrupt-failed");
+    const runStore = new WorkflowRunStore({ sessionDir: tmp.path });
+    const stoppedRunIds: string[] = [];
+    const service = new WorkflowService({
+      archiveAdmission: ADMIT_ALL,
+      runStore,
+      runtimeFactory: new QuickJSRuntimeFactory(),
+      taskAdapterFactory: (adapterRunId) => ({
+        async runAgent() {
+          throw new Error("No agent steps expected");
+        },
+        async interruptRun() {
+          stoppedRunIds.push(adapterRunId);
+        },
+      }),
+      generateRunId: () => "wfr_failed_stop",
+      runnerId: "runner-a",
+    });
+    const runId = "wfr_failed_stop";
+    await expect(
+      service.startWorkflow({
+        script: createScript(`export default function workflow() { throw new Error("boom"); }\n`),
+        workspaceId: "workspace-1",
+        projectTrusted: true,
+        args: {},
+      })
+    ).rejects.toThrow("boom");
+    expect(stoppedRunIds).toEqual([]);
+
+    await expect(
+      service.interruptRun({ workspaceId: "workspace-1", runId })
+    ).resolves.toMatchObject({ status: "failed" });
+
+    expect(stoppedRunIds).toEqual([runId]);
+    expect((await runStore.getRun(runId)).status).toBe("failed");
+  });
+
   // The children are terminated while the run still reads running and the aborted runner still
   // holds its lease; "interrupted" is written last, even when stopping a child fails.
   describe("interrupting a run with an active runner", () => {

@@ -76,7 +76,7 @@ private func coderStore(_ net: HTTPTransport, secrets: MemorySecrets = MemorySec
 
 struct CoderAppURLTests {
     private func app(slug: String = "xum", subdomain: Bool, name: String = "") -> CoderWorkspace.App {
-        CoderWorkspace.App(slug: slug, displayName: "", icon: "", subdomain: subdomain, subdomainName: name, external: false,
+        CoderWorkspace.App(slug: slug, displayName: "", subdomain: subdomain, subdomainName: name, external: false,
                            command: nil, url: "", health: "healthy")
     }
 
@@ -582,7 +582,7 @@ struct CoderSignInTests {
     }
 
     /// The user allowed plain HTTP for the deployment's own host, not for a wildcard app host.
-    @Test(arguments: [("*.apps.evil.example", false), ("", true)])
+    @Test(arguments: [("*.apps.evil.example", false), ("", true), ("*.localhost:3000", true)])
     func aPlainHTTPDeploymentKeepsTheSignInsOnItsOwnHost(host: String, links: Bool) async throws {
         let local = URL(string: "http://127.0.0.1:3000/")!
         let a = accounts(HTTPTransport { req in
@@ -592,10 +592,10 @@ struct CoderSignInTests {
                                 tokenEndpoint: nil, revocationEndpoint: nil),
                    tokens: CoderOAuth.Tokens(access: "t", refresh: nil, expiresAt: nil))
         let flow = ConnectCoderModel(start: .new, accounts: a, deployment: local)
-        let app = CoderWorkspace.App(slug: "xum", displayName: "", icon: "", subdomain: true, subdomainName: "xum--main--dev--alice",
+        let app = CoderWorkspace.App(slug: "xum", displayName: "", subdomain: true, subdomainName: "xum--main--dev--alice",
                                      external: false, command: nil, url: "", health: "healthy")
         let candidate = CoderCandidate(workspace: CoderWorkspace(id: "w1", name: "dev", ownerName: "alice", status: "running", agents: []),
-                                       agent: "main", app: app)
+                                       agent: "main", target: .app(app))
         let result = await flow.link(for: candidate)
         #expect((result != nil) == links)
         #expect((flow.error != nil) == !links)
@@ -643,5 +643,327 @@ struct CoderRecordTests {
         let decoded = try JSONDecoder().decode(ServerRecord.self, from: JSONSerialization.data(withJSONObject: object))
         #expect(decoded.id == rec.id)
         #expect(decoded.coder == nil)
+    }
+}
+
+// MARK: Any app, any port, a pasted URL
+
+nonisolated private let wildcard = "*.apps.example.com"
+nonisolated private let portURL = URL(string: "https://4555--main--dev--alice.apps.example.com/")!
+nonisolated private let portLink = CoderLink(deployment: deployment, workspaceID: "w1", workspaceName: "dev", ownerName: "alice",
+                                             agentName: "main", appSlug: "4555", subdomain: true, appURL: portURL)
+
+/// A running workspace `dev` of alice with agent `main` (id `a1`) and one app, `code` on 13337.
+nonisolated private let runningWorkspace = #"{"id":"w1","name":"dev","owner_name":"alice","latest_build":{"status":"running","transition":"start","resources":[{"agents":[{"id":"a1","name":"main","status":"connected","apps":[{"slug":"code","display_name":"VS Code","subdomain":true,"subdomain_name":"code--main--dev--alice","external":false,"url":"http://localhost:13337","health":"healthy"}]}]}]}}"#
+
+/// A signed-in deployment whose API answers by path: its app host, alice's workspace, and the
+/// agent's listening ports.
+nonisolated private func deploymentAPI(host: String = wildcard, log: Log = Log(),
+                                       ports: String = #"{"ports":[{"process_name":"node","network":"tcp","port":4555},{"process_name":"sshd","network":"tcp","port":22}]}"#) -> HTTPTransport {
+    HTTPTransport { req in
+        log.add(req)
+        switch req.url?.path() {
+        case "/api/v2/applications/host": return answer(req, 200, #"{"host":"\#(host)"}"#)
+        case "/api/v2/workspaces": return answer(req, 200, #"{"workspaces":[\#(runningWorkspace)],"count":1}"#)
+        case "/api/v2/users/alice/workspace/dev": return answer(req, 200, runningWorkspace)
+        case "/api/v2/workspaceagents/a1/listening-ports": log.bump("ports"); return answer(req, 200, ports)
+        case "/api/v2/buildinfo": return answer(req, 200, #"{"version":"v2.30.0","oauth2_provider":true}"#)
+        default: return answer(req, 404)
+        }
+    }
+}
+
+@MainActor
+private func signedInAccounts(_ net: HTTPTransport, appHost: String? = nil) throws -> CoderAccounts {
+    let a = CoderAccounts(fileURL: FileManager.default.temporaryDirectory.appending(path: "coder-\(UUID().uuidString).json"),
+                          secrets: MemorySecrets(), transport: net)
+    try a.save(CoderAccount(deployment: deployment, userID: "u1", username: "alice", method: .pastedToken, clientID: nil,
+                            tokenEndpoint: nil, revocationEndpoint: nil, appHost: appHost),
+               tokens: CoderOAuth.Tokens(access: "coder-tok", refresh: nil, expiresAt: nil))
+    return a
+}
+
+struct CoderAddressTests {
+    @Test(arguments: [
+        ("8080--agent--workspace--user", "8080", "agent", "workspace", "user"),
+        ("12412--agent--workspace--user", "12412", "agent", "workspace", "user"),
+        ("8080s--agent--workspace--user", "8080s", "agent", "workspace", "user"),
+        ("app--workspace--user", "app", nil, "workspace", "user"),
+        ("app--agent--workspace--user", "app", nil, "workspace", "user"),
+        ("app-slug--agent-name--workspace-name--user-name", "app-slug", nil, "workspace-name", "user-name"),
+        ("dean---was---here---app--agent--workspace--user", "app", nil, "workspace", "user"),
+        ("123--workspace--user", "123", nil, "workspace", "user"),
+    ] as [(String, String, String?, String, String)])
+    func aSubdomainLabelNamesItsAppOrPort(label: String, slug: String, agent: String?, workspace: String, owner: String) throws {
+        let a = try #require(CoderAppAddress(subdomainLabel: label))
+        #expect(a == CoderAppAddress(slugOrPort: slug, agent: agent, workspace: workspace, owner: owner))
+    }
+
+    /// From Coder's appurl_test.go: a 4 or 5 digit port needs its agent.
+    @Test(arguments: ["8080--workspace--user", "1234--workspace--user", "1--2--3--4--5", "workspace--app", "test", "workspace.agent--app"])
+    func aLabelCoderRejectsIsRejected(label: String) {
+        #expect(CoderAppAddress(subdomainLabel: label) == nil)
+    }
+
+    @Test func anHTTPSPortKeepsItsSuffix() throws {
+        let port = try #require(CoderAppAddress(subdomainLabel: "8080s--main--dev--alice")?.port)
+        #expect(port.number == 8080 && port.https)
+    }
+
+    @Test(arguments: [
+        ("*.apps.x.com", "abc.apps.x.com", "abc"),
+        ("*.apps.x.com", "ABC.Apps.X.com.", "abc"),
+        ("*.apps.x.com:8443", "abc.apps.x.com", "abc"),
+        ("*--apps.x.com", "abc--apps.x.com", "abc"),
+        ("*.apps.x.com", "apps.x.com", nil),
+        ("*.apps.x.com", "a.b.apps.x.com", nil),
+        ("*.apps.x.com", "abc.apps.x.com.evil.net", nil),
+        ("*--apps.x.com", "abc.apps.x.com", nil),
+    ] as [(String, String, String?)])
+    func aWildcardHostMatchesOneLabel(pattern: String, host: String, label: String?) throws {
+        #expect(try #require(CoderHostPattern(pattern)).match(host) == label)
+    }
+
+    @Test(arguments: ["", "hi.com", "**.hi.com", "hi.*.com", "*"])
+    func anInvalidWildcardHostIsNone(pattern: String) {
+        #expect(CoderHostPattern(pattern) == nil)
+    }
+
+    @Test(arguments: [
+        ("/@alice/dev.main/apps/xum/", "xum", "main"),
+        ("/@alice/dev/apps/xum/version", "xum", nil),
+    ] as [(String, String, String?)])
+    func aPathURLNamesItsApp(path: String, slug: String, agent: String?) throws {
+        #expect(try #require(CoderAppAddress(path: path)) == CoderAppAddress(slugOrPort: slug, agent: agent, workspace: "dev", owner: "alice"))
+    }
+
+    /// Coder has no path form for ports.
+    @Test(arguments: ["/@alice/dev.main/apps/8080/", "/api/v2/users/me", "/@alice/dev.main/apps/"])
+    func aPathThatIsNoAppIsRejected(path: String) {
+        #expect(CoderAppAddress(path: path) == nil)
+    }
+
+    @Test(arguments: [
+        ("*.apps.example.com", false, "https://4555--main--dev--alice.apps.example.com/"),
+        ("*--apps.example.com:8443", true, "https://4555s--main--dev--alice--apps.example.com:8443/"),
+    ])
+    func aPortURLReplacesTheWildcard(host: String, https: Bool, expected: String) throws {
+        let w = CoderWorkspace(id: "w1", name: "Dev", ownerName: "Alice", status: "running", agents: [])
+        let port = try #require(CoderPort(number: 4555, https: https))
+        #expect(CoderAppURL.build(deployment: deployment, host: host, workspace: w, agent: "main", port: port)?.absoluteString == expected)
+    }
+
+    @Test func aPortHasNoURLWithoutAWildcardHost() throws {
+        let w = CoderWorkspace(id: "w1", name: "dev", ownerName: "alice", status: "running", agents: [])
+        #expect(CoderAppURL.build(deployment: deployment, host: "", workspace: w, agent: "main", port: try #require(CoderPort(number: 4555))) == nil)
+    }
+
+    @Test(arguments: [(8, false), (9, true), (65535, true), (65536, false), (0, false)])
+    func aPortIsInCodersRange(number: Int, valid: Bool) {
+        #expect((CoderPort(number: number) != nil) == valid)
+    }
+
+    /// The port's other addresses never get the Coder token, nor do other ports or hosts.
+    @Test(arguments: [
+        ("https://4555--main--dev--alice.apps.example.com/version", true),
+        ("https://4555--main--dev--alice.apps.example.com/api/projects/list", true),
+        ("https://4556--main--dev--alice.apps.example.com/version", false),
+        ("https://x4555--main--dev--alice.apps.example.com/version", false),
+        ("https://coder.example.com/api/v2/users/me", false),
+        ("http://4555--main--dev--alice.apps.example.com/version", false),
+        ("https://4555--main--dev--alice.apps.example.com.evil.net/version", false),
+    ])
+    func aPortServerSendsTheCoderTokenOnlyToItsPort(url: String, carries: Bool) async throws {
+        let log = Log()
+        let gate = CoderGate(link: portLink, token: { "coder-tok" }, refresh: { _ in .failed })
+        _ = try await gate.wrap(HTTPTransport { req in log.add(req); return answer(req, 200) }).send(URLRequest(url: URL(string: url)!))
+        #expect((try #require(log.requests.first).value(forHTTPHeaderField: CoderGate.header) == "coder-tok") == carries)
+    }
+
+    /// `xum server` in a workspace prints a localhost link: its token is this Coder server's.
+    @Test(arguments: [
+        ("http://localhost:4555/?token=t", true, true),
+        ("http://127.0.0.1:4555/?token=t", true, true),
+        ("https://4555--main--dev--alice.apps.example.com/?token=t", true, true),
+        ("https://other.example.com/?token=t", true, false),
+        ("http://localhost:4555/?token=t", false, false),
+    ])
+    func aWorkspaceLocalLinkIsTheCoderServers(raw: String, coder: Bool, owned: Bool) throws {
+        let rec = ServerRecord(name: "dev", addresses: [ServerAddress(url: portURL)], credentialKind: .token, coder: coder ? portLink : nil)
+        #expect(rec.owns(try #require(ServerAddressInput.parse(raw))) == owned)
+    }
+}
+
+@MainActor
+struct CoderPasteTests {
+    @Test func aSignedOutAppURLRedirectsToItsDeployment() async throws {
+        let a = CoderAccounts(fileURL: FileManager.default.temporaryDirectory.appending(path: "coder-\(UUID().uuidString).json"),
+                              secrets: MemorySecrets(), transport: deploymentAPI())
+        let proxy = HTTPTransport { req in answer(req, 303, "", ["Location": authRedirect]) }
+        let found = await a.discoverDeployment(for: try #require(CoderPastedURL(portURL.absoluteString)), via: proxy)
+        #expect(found == deployment)
+    }
+
+    @Test func aSignedInDeploymentsWildcardWinsWithoutAsking() async throws {
+        let log = Log()
+        let a = try signedInAccounts(deploymentAPI(log: log), appHost: wildcard)
+        let proxy = HTTPTransport { req in log.add(req); return answer(req, 404) }
+        #expect(await a.discoverDeployment(for: try #require(CoderPastedURL(portURL.absoluteString)), via: proxy) == deployment)
+        #expect(log.requests.isEmpty)
+    }
+
+    @Test(arguments: [
+        (200, [String: String]()),
+        (303, ["Location": "https://elsewhere.example.com/somewhere"]),
+        (303, ["Location": "https://elsewhere.example.com/login"]),
+    ])
+    func aURLThatIsNotCodersAsksForTheDeployment(code: Int, headers: [String: String]) async throws {
+        let notCoder = HTTPTransport { req in answer(req, req.url?.host() == "elsewhere.example.com" ? 404 : 200, "<html>") }
+        let a = CoderAccounts(fileURL: FileManager.default.temporaryDirectory.appending(path: "coder-\(UUID().uuidString).json"),
+                              secrets: MemorySecrets(), transport: notCoder)
+        let proxy = HTTPTransport { req in answer(req, code, "", headers) }
+        #expect(await a.discoverDeployment(for: try #require(CoderPastedURL("https://app.example.net/x")), via: proxy) == nil)
+    }
+
+    /// The saved address is rebuilt from what Coder says, never the pasted text.
+    @Test func aPastedPortURLIsSavedInItsCanonicalForm() async throws {
+        let a = try signedInAccounts(deploymentAPI(), appHost: wildcard)
+        let flow = ConnectCoderModel(start: .new, accounts: a)
+        flow.pasteText = "  HTTPS://4555--Main--Dev--Alice.Apps.Example.com/some/junk?x=1&token=xt \n"
+        #expect(await flow.continueWithPaste())
+        let saved = try #require(await flow.resolvePasted())
+        #expect(saved.link == portLink)
+        #expect(saved.token == "xt")
+        #expect(saved.link.covers(try #require(URL(string: "https://4555--main--dev--alice.apps.example.com/version"))))
+    }
+
+    @Test func aPastedURLFromAnUnknownDeploymentAsksFirst() async throws {
+        let a = CoderAccounts(fileURL: FileManager.default.temporaryDirectory.appending(path: "coder-\(UUID().uuidString).json"),
+                              secrets: MemorySecrets(), transport: deploymentAPI())
+        let flow = ConnectCoderModel(start: .new, accounts: a,
+                                     noRedirect: HTTPTransport { req in answer(req, 303, "", ["Location": authRedirect]) })
+        flow.pasteText = portURL.absoluteString
+        #expect(await !flow.continueWithPaste())
+        #expect(flow.step == .confirm(deployment))
+    }
+}
+
+@MainActor
+struct CoderPickerTests {
+    @Test func listeningPortsAreListedAndAXumPortIsPinned() async throws {
+        let a = try signedInAccounts(deploymentAPI())
+        let flow = ConnectCoderModel(start: .new, accounts: a, deployment: deployment, probe: { $0.appSlug == "4555" })
+        await flow.loadWorkspaces()
+        let group = try #require(flow.groups.first)
+        #expect(group.apps.map(\.slug) == ["code"])
+        #expect(group.ports.map(\.slug) == ["22", "4555"])
+        #expect(flow.xumFound.map(\.slug) == ["4555"])
+    }
+
+    @Test func withoutAWildcardHostNoPortIsOffered() async throws {
+        let log = Log()
+        let a = try signedInAccounts(deploymentAPI(host: "", log: log))
+        let flow = ConnectCoderModel(start: .new, accounts: a, deployment: deployment)
+        await flow.loadWorkspaces()
+        let group = try #require(flow.groups.first)
+        #expect(!flow.portsAvailable)
+        #expect(group.ports.isEmpty)
+        #expect(log.count("ports") == 0)
+        flow.portText[group.id] = "4555"
+        #expect(flow.typedPort(in: group) == .failure(.portsNeedWildcard))
+    }
+
+    @Test(arguments: [
+        ("4555", false, "4555"),
+        ("4555", true, "4555s"),
+        (" 9 ", false, "9"),
+    ])
+    func aTypedPortBecomesACandidate(text: String, https: Bool, slug: String) async throws {
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(deploymentAPI()), deployment: deployment)
+        await flow.loadWorkspaces()
+        let group = try #require(flow.groups.first)
+        flow.portText[group.id] = text
+        if https { flow.httpsPorts.insert(group.id) }
+        guard case .success(let c) = flow.typedPort(in: group) else { Issue.record("no candidate"); return }
+        #expect(c.slug == slug)
+        let saved = try #require(await flow.link(for: c))
+        #expect(saved.link.appURL.host() == "\(slug)--main--dev--alice.apps.example.com")
+        #expect(saved.token == nil)
+    }
+
+    @Test(arguments: ["8", "65536", "80a", "-1"])
+    func aTypedPortOutsideCodersRangeIsRejected(text: String) async throws {
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(deploymentAPI()), deployment: deployment)
+        await flow.loadWorkspaces()
+        let group = try #require(flow.groups.first)
+        flow.portText[group.id] = text
+        #expect(flow.typedPort(in: group) == .failure(.portOutOfRange))
+    }
+}
+
+@MainActor
+struct CoderSignedInTests {
+    @Test func aDeploymentThisDeviceIsSignedInToSkipsTheSignIn() async throws {
+        let log = Log()
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(HTTPTransport { req in log.add(req); return answer(req, 404) }))
+        flow.deploymentText = deployment.absoluteString
+        #expect(await flow.continueWithDeployment())
+        #expect(log.requests.isEmpty)
+    }
+
+    @Test func signingInAgainAlwaysAsks() async throws {
+        let flow = ConnectCoderModel(start: .reauth(serverID: "s1"), accounts: try signedInAccounts(deploymentAPI()), deployment: deployment)
+        #expect(await !flow.continueWithDeployment())
+        guard case .signIn = flow.step else { Issue.record("no sign-in step: \(flow.step)"); return }
+    }
+}
+
+/// Two agents, `main` (id `a1`, listening on 80 and 4555) and `two`.
+nonisolated private let twoAgentWorkspace = #"{"id":"w1","name":"dev","owner_name":"alice","latest_build":{"status":"running","transition":"start","resources":[{"agents":[{"id":"a1","name":"main","status":"connected","apps":[]},{"id":"a2","name":"two","status":"connected","apps":[]}]}]}}"#
+
+@MainActor
+struct CoderReviewFixTests {
+    private func twoAgents() -> HTTPTransport {
+        HTTPTransport { req in
+            switch req.url?.path() {
+            case "/api/v2/applications/host": return answer(req, 200, #"{"host":"\#(wildcard)"}"#)
+            case "/api/v2/workspaces": return answer(req, 200, #"{"workspaces":[\#(twoAgentWorkspace)],"count":1}"#)
+            case "/api/v2/users/alice/workspace/dev": return answer(req, 200, twoAgentWorkspace)
+            case "/api/v2/workspaceagents/a1/listening-ports":
+                return answer(req, 200, #"{"ports":[{"process_name":"nginx","network":"tcp","port":80},{"process_name":"node","network":"tcp","port":4555}]}"#)
+            default: return answer(req, 200, #"{"ports":[]}"#)
+            }
+        }
+    }
+
+    /// Coder drops the agent from a port under 1000, so with two agents it cannot be reached.
+    @Test func aShortPortIsNotOfferedInAWorkspaceWithTwoAgents() async throws {
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(twoAgents()), deployment: deployment)
+        await flow.loadWorkspaces()
+        let main = try #require(flow.groups.first { $0.agent?.name == "main" })
+        #expect(main.ports.map(\.slug) == ["4555"])
+        let short = CoderCandidate(workspace: main.workspace, agent: "main", target: .port(try #require(CoderPort(number: 80)), process: ""))
+        #expect(await flow.link(for: short) == nil)
+        #expect(flow.error == CoderSignInError.portNeedsSingleAgent.errorDescription)
+    }
+
+    @Test func aPastedShortPortInAWorkspaceWithTwoAgentsSaysWhy() async throws {
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(twoAgents(), appHost: wildcard))
+        flow.pasteText = "https://80--two--dev--alice.apps.example.com/"
+        #expect(await flow.continueWithPaste())
+        #expect(await flow.resolvePasted() == nil)
+        #expect(flow.error == CoderSignInError.portNeedsSingleAgent.errorDescription)
+    }
+
+    /// A saved sign-in that Coder rejects and cannot renew leads back to signing in.
+    @Test func aRejectedSavedSignInAsksToSignInAgain() async throws {
+        let rejecting = HTTPTransport { req in
+            req.url?.path() == "/api/v2/buildinfo" ? answer(req, 200, #"{"version":"v2.40.0","oauth2_provider":false}"#) : answer(req, 401)
+        }
+        let flow = ConnectCoderModel(start: .new, accounts: try signedInAccounts(rejecting))
+        flow.deploymentText = deployment.absoluteString
+        #expect(await flow.continueWithDeployment())
+        await flow.loadWorkspaces()
+        guard case .signIn = flow.step else { Issue.record("no sign-in step: \(flow.step)"); return }
     }
 }

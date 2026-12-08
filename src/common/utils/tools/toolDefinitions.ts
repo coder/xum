@@ -1678,8 +1678,27 @@ export const WorkflowResumeToolArgsSchema = z
     mode: WorkflowResumeModeSchema.nullish().describe(
       "Default 'resume'; 'retry_from_checkpoint' only for failed runs."
     ),
+    script_source: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Corrected inline workflow source that replaces the run's stored script."),
+    script_path: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Or the corrected script's path, as in workflow_run."),
   })
-  .strict();
+  .strict()
+  .superRefine((args, ctx) => {
+    if (args.script_path != null && args.script_source != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Provide at most one of script_path or script_source.",
+        path: ["script_path"],
+      });
+    }
+  });
 
 export const WorkflowResumeToolResultSchema = z
   .object({
@@ -3210,13 +3229,14 @@ export const TOOL_DEFINITIONS = {
       "When a skill, instruction or plan describes a multi-phase, looping or multi-agent process in prose and ships no workflow script, prefer codifying it as a script_source workflow over running every phase in-context. " +
       "Prefer foreground. If the result status is running or backgrounded, task_await the runId before using or reporting its output. " +
       "After a workflow_run error, abort, timeout or uncertain result, rediscover runs before starting a fresh one (task_list without statuses, or with pending/running/backgrounded/interrupted/failed/completed together): " +
-      "task_await running/backgrounded runs, workflow_resume pending/interrupted ones (mode 'retry_from_checkpoint' only for eligible failed runs), and refetch completed results instead of rerunning.",
+      "task_await running/backgrounded runs, workflow_resume pending/interrupted ones, continue failed ones as their error says, and refetch completed results instead of rerunning.",
     schema: WorkflowRunToolArgsSchema,
   },
   workflow_resume: {
     description:
       "Continue a pending or interrupted workflow run from its last checkpoint; completed steps never re-run. " +
       "Running/backgrounded runs need task_await, not resume; a completed run returns its stored result. " +
+      "A failed run keeps its finished steps and running agents: to continue it, pass the fixed script (same step ids) as script_source or script_path. " +
       "For a failed run, mode 'retry_from_checkpoint' re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
       "Prefer foreground; if the result status is running or backgrounded, task_await the runId before using it.",
     schema: WorkflowResumeToolArgsSchema,

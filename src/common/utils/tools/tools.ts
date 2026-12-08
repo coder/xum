@@ -152,6 +152,14 @@ export interface WorkflowServiceScriptInput {
   sourceKind: "skill" | "workspace-file" | "inline" | "plugin";
 }
 
+export interface WorkflowResumeServiceInput {
+  workspaceId: string;
+  runId: string;
+  projectTrusted: boolean;
+  /** A corrected script the run continues from in place of its stored one. */
+  script?: WorkflowServiceScriptInput;
+}
+
 export interface ToolConfiguration {
   /** Working directory for command execution - actual path in runtime's context (local or remote) */
   cwd: string;
@@ -302,28 +310,18 @@ export interface ToolConfiguration {
       }) => Promise<void> | void;
     }): Promise<{ runId: string; status: string; result: unknown }>;
     interruptRun?(input: { workspaceId: string; runId: string }): Promise<unknown>;
-    resumeRun?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-      abortSignal?: AbortSignal;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
-    resumeRunInBackground?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
-    retryRunFromCheckpoint?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-      abortSignal?: AbortSignal;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
-    retryRunFromCheckpointInBackground?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
+    resumeRun?(
+      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+    ): Promise<{ runId: string; status: string; result: unknown }>;
+    resumeRunInBackground?(
+      input: WorkflowResumeServiceInput
+    ): Promise<{ runId: string; status: string; result: unknown }>;
+    retryRunFromCheckpoint?(
+      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+    ): Promise<{ runId: string; status: string; result: unknown }>;
+    retryRunFromCheckpointInBackground?(
+      input: WorkflowResumeServiceInput
+    ): Promise<{ runId: string; status: string; result: unknown }>;
   };
   /** Workspace heartbeat settings service for model-facing heartbeat configuration. */
   workspaceHeartbeatService?: WorkspaceHeartbeatToolService;

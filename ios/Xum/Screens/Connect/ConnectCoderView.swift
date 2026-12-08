@@ -19,9 +19,11 @@ struct ConnectCoderView: View {
             guard flow == nil else { return }
             var deployment: URL?
             if case .reauth(let id) = start { deployment = model.servers.server(id)?.coder?.deployment }
-            let f = ConnectCoderModel(start: start, accounts: model.servers.coderAccounts, deployment: deployment)
+            let servers = model.servers
+            let f = ConnectCoderModel(start: start, accounts: servers.coderAccounts, deployment: deployment,
+                                      probe: { await servers.answersAsXum($0) }, noRedirect: servers.noRedirectTransport)
             flow = f
-            if deployment != nil { Task { await f.continueWithDeployment() } }
+            if deployment != nil { Task { if await f.continueWithDeployment() { await signedIn(f) } } }
         }
     }
 
@@ -41,20 +43,24 @@ struct ConnectCoderView: View {
                         .textContentType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onSubmit { Task { await flow.continueWithDeployment() } }
+                        .onSubmit { Task { if await flow.continueWithDeployment() { await signedIn(flow) } } }
                 } header: {
                     Text("Coder deployment")
                 } footer: {
-                    Text("The address you open Coder at. Xum signs in to it, then lists your workspaces that run a Xum server.")
+                    Text("The address you open Coder at. Xum signs in to it, then lists your workspaces, their apps and their ports.")
                 }
-                if flow.needsPlainHTTPConsent {
-                    Section {
-                        Label("This address uses plain HTTP", systemImage: "lock.open")
-                            .foregroundStyle(XumColor.warning)
-                        Toggle("Connect over plain HTTP", isOn: $flow.allowPlainHTTP)
-                    } footer: {
-                        Text("Anyone on the network path can read your Coder and Xum sign-ins and use them.")
-                    }
+                plainHTTPConsent(flow)
+                if case .new = start { pasteSection(flow) }
+            case .confirm(let found):
+                Section {
+                    Text("Sign in to \(ServerAddress.label(found))?").textStyle(.rowTitle)
+                    Text("The pasted URL belongs to this Coder deployment. Sign in only if it is one you use.")
+                        .textStyle(.caption)
+                        .foregroundStyle(XumColor.contentSecondary)
+                }
+                plainHTTPConsent(flow)
+                Section {
+                    Button("Use Another Deployment") { flow.useAnotherDeployment() }
                 }
             case .signIn(let option):
                 signInSections(flow, option: option)
@@ -77,8 +83,8 @@ struct ConnectCoderView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if flow.step == .deployment {
-                Button { Task { await flow.continueWithDeployment() } } label: {
+            if flow.step == .deployment || { if case .confirm = flow.step { true } else { false } }() {
+                Button { Task { if await flow.continueWithDeployment() { await signedIn(flow) } } } label: {
                     HStack {
                         if flow.busy { ProgressView() }
                         Text("Continue")
@@ -152,42 +158,150 @@ struct ConnectCoderView: View {
     }
 
     @ViewBuilder
-    private func workspaceSections(_ flow: ConnectCoderModel) -> some View {
-        if flow.xumApps.isEmpty {
+    private func plainHTTPConsent(_ flow: ConnectCoderModel) -> some View {
+        @Bindable var flow = flow
+        if flow.needsPlainHTTPConsent {
             Section {
-                Text("No workspace runs Xum").textStyle(.rowTitle)
-                Text(flow.otherApps.isEmpty ? "Add the coder/xum module to a template and create a workspace from it."
-                    : "Add the coder/xum module to a template and create a workspace from it, or pick another app below.")
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
-            }
-        } else {
-            Section("Xum") {
-                ForEach(flow.xumApps) { candidateRow(flow, $0) }
-            }
-        }
-        if !flow.otherApps.isEmpty {
-            Section {
-                ForEach(flow.otherApps) { candidateRow(flow, $0) }
-            } header: {
-                Text("Other apps")
+                Label("This address uses plain HTTP", systemImage: "lock.open")
+                    .foregroundStyle(XumColor.warning)
+                Toggle("Connect over plain HTTP", isOn: $flow.allowPlainHTTP)
             } footer: {
-                Text("For a template that runs Xum under another app name.")
+                Text("Anyone on the network path can read your Coder and Xum sign-ins and use them.")
             }
         }
     }
 
-    private func candidateRow(_ flow: ConnectCoderModel, _ c: CoderCandidate) -> some View {
-        Button {
-            Task {
-                guard let picked = await flow.link(for: c) else { return }
-                flow.error = model.finishCoderAdd(link: picked.link, token: picked.token, name: c.workspace.name)?.localizedDescription
+    @ViewBuilder
+    private func pasteSection(_ flow: ConnectCoderModel) -> some View {
+        @Bindable var flow = flow
+        Section {
+            TextField("https://8080--main--dev--you.apps.example.com", text: $flow.pasteText)
+                .keyboardType(.URL)
+                .textContentType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit { Task { await paste(flow) } }
+            Button {
+                Task { await paste(flow) }
+            } label: {
+                HStack {
+                    if flow.busy, flow.pasted != nil { ProgressView() }
+                    Text("Connect to This URL")
+                }
             }
+            .disabled(flow.parsedPaste == nil || flow.busy)
+        } header: {
+            Text("Or paste a workspace URL")
+        } footer: {
+            Text("An app or port address from the Coder dashboard. Add ?token= with the Xum server token to sign in to Xum too.")
+        }
+    }
+
+    private func paste(_ flow: ConnectCoderModel) async {
+        if await flow.continueWithPaste() { await finishPasted(flow) }
+    }
+
+    private func finishPasted(_ flow: ConnectCoderModel) async {
+        guard let picked = await flow.resolvePasted() else { return }
+        flow.error = model.finishCoderAdd(link: picked.link, token: picked.token, name: picked.name)?.localizedDescription
+    }
+
+    @ViewBuilder
+    private func workspaceSections(_ flow: ConnectCoderModel) -> some View {
+        let pinned = Set(flow.xumFound.map(\.id))
+        if !flow.xumFound.isEmpty {
+            Section {
+                ForEach(flow.xumFound) { c in
+                    candidateRow(flow, c, title: c.workspace.name, subtitle: targetLabel(c))
+                }
+            } header: {
+                Text("Xum found")
+            } footer: {
+                Text("These answered as a Xum server. You can still pick anything below.")
+            }
+        }
+        if flow.groups.isEmpty {
+            Section {
+                Text("No workspaces").textStyle(.rowTitle)
+                Text("Create a workspace in Coder, then reload.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+        ForEach(flow.groups) { g in
+            Section {
+                groupRows(flow, g, pinned: pinned)
+            } header: {
+                Text(groupTitle(g))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupRows(_ flow: ConnectCoderModel, _ g: CoderAgentGroup, pinned: Set<String>) -> some View {
+        @Bindable var flow = flow
+        if g.agent == nil {
+            HStack {
+                Text("Start it to see its apps and ports.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                Spacer()
+                if flow.startingWorkspace == g.workspace.id {
+                    ProgressView()
+                } else {
+                    Button("Start") { Task { await flow.startWorkspace(g.workspace) } }
+                        .disabled(flow.startingWorkspace != nil)
+                }
+            }
+        }
+        ForEach(g.apps.filter { !pinned.contains($0.id) }) { c in
+            candidateRow(flow, c, title: targetLabel(c), subtitle: appSubtitle(c))
+        }
+        if g.agent != nil {
+            if !flow.portsAvailable {
+                Text(CoderSignInError.portsNeedWildcardReason).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            } else {
+                ForEach(g.ports.filter { !pinned.contains($0.id) }) { c in
+                    let picked = flow.withScheme(c, in: g)
+                    candidateRow(flow, picked, title: targetLabel(picked), subtitle: portSubtitle(picked))
+                }
+                Toggle("Coder Talks HTTPS to Ports", isOn: Binding(
+                    get: { flow.httpsPorts.contains(g.id) },
+                    set: { if $0 { flow.httpsPorts.insert(g.id) } else { flow.httpsPorts.remove(g.id) } }))
+                portEntry(flow, g)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func portEntry(_ flow: ConnectCoderModel, _ g: CoderAgentGroup) -> some View {
+        let typed = flow.typedPort(in: g)
+        HStack {
+            TextField("Other port", text: Binding(get: { flow.portText[g.id] ?? "" }, set: { flow.portText[g.id] = $0 }))
+                .keyboardType(.numberPad)
+            if case .success(let c) = typed, flow.connecting == c.id {
+                ProgressView()
+            } else {
+                Button("Connect") {
+                    guard case .success(let c) = typed else { return }
+                    Task { await connect(flow, c) }
+                }
+                .disabled({ if case .success = typed { false } else { true } }() || flow.connecting != nil)
+            }
+        }
+        if case .failure(let e) = typed {
+            Text(e.localizedDescription)
+                .textStyle(.caption)
+                .foregroundStyle(XumColor.destructive)
+        }
+    }
+
+    private func candidateRow(_ flow: ConnectCoderModel, _ c: CoderCandidate, title: String, subtitle: String) -> some View {
+        Button {
+            Task { await connect(flow, c) }
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(c.workspace.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                    Text(subtitle(c, flow)).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                    Text(title).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                    if !subtitle.isEmpty {
+                        Text(subtitle).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                    }
                 }
                 Spacer()
                 if flow.connecting == c.id { ProgressView() } else {
@@ -197,19 +311,43 @@ struct ConnectCoderView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(flow.connecting != nil)
     }
 
-    private func subtitle(_ c: CoderCandidate, _ flow: ConnectCoderModel) -> String {
-        let agents = Set((flow.xumApps + flow.otherApps).filter { $0.workspace.id == c.workspace.id }.map(\.agent))
-        var parts: [String] = [c.workspace.stateLabel]
-        if agents.count > 1 { parts.append(c.agent) }
-        if !c.app.isXum { parts.append(c.app.displayName.isEmpty ? c.app.slug : c.app.displayName) }
+    private func connect(_ flow: ConnectCoderModel, _ c: CoderCandidate) async {
+        guard let picked = await flow.link(for: c) else { return }
+        flow.error = model.finishCoderAdd(link: picked.link, token: picked.token, name: c.workspace.name)?.localizedDescription
+    }
+
+    private func groupTitle(_ g: CoderAgentGroup) -> String {
+        var parts = [g.workspace.name]
+        if g.workspace.agents.count > 1, let agent = g.agent { parts.append(agent.name) }
+        parts.append(g.workspace.stateLabel)
         return parts.joined(separator: " · ")
+    }
+
+    private func targetLabel(_ c: CoderCandidate) -> String {
+        switch c.target {
+        case .app(let app): app.displayName.isEmpty ? app.slug : app.displayName
+        case .port(let port, _): port.https ? "Port \(port.number) (HTTPS)" : "Port \(port.number)"
+        }
+    }
+
+    private func appSubtitle(_ c: CoderCandidate) -> String {
+        guard case .app(let app) = c.target else { return "" }
+        return app.displayName.isEmpty || app.displayName == app.slug ? "" : app.slug
+    }
+
+    private func portSubtitle(_ c: CoderCandidate) -> String {
+        guard case .port(_, let process) = c.target else { return "" }
+        return process
     }
 
     private func signedIn(_ flow: ConnectCoderModel) async {
         if case .reauth(let id) = start {
             model.coderSignedIn(id)
+        } else if flow.pasted != nil {
+            await finishPasted(flow)
         } else {
             await flow.loadWorkspaces()
         }
