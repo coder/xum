@@ -3,22 +3,22 @@ import { describe, expect, it } from "bun:test";
 import { sanitizeUnknownForProviderOutput } from "./providerOutputSanitization";
 
 describe("provider output sanitization", () => {
-  it("keeps long tool output strings at full length and still redacts binary-like ones", () => {
+  it("keeps long tool output strings at full length and escapes a stray control in place", () => {
     // Persisted history replays tool results at the length the in-turn step sent them.
     const longText = "line\twith tab\r\n".repeat(2_000);
     const output = { success: true, content: longText };
     expect(sanitizeUnknownForProviderOutput(output)).toBe(output);
 
+    // One NUL in 32,000 characters does not make the output binary-like: the model still reads it.
     const sanitized = sanitizeUnknownForProviderOutput({
       content: `${longText}\u0000`,
     }) as { content: string };
-    expect(sanitized.content).toStartWith("[redacted binary-like provider-output;");
-    expect(sanitized.content).toContain(`length=${longText.length + 1}, nul=1`);
+    expect(sanitized.content).toBe(`${longText}\\u{0}`);
   });
 
-  it("keeps text with sparse control characters and redacts dense ones", () => {
-    const sparse = `${"a".repeat(100)}\u001b[0m`;
-    expect(sanitizeUnknownForProviderOutput(sparse)).toBe(sparse);
+  it("strips color sequences from text and redacts dense control characters", () => {
+    const colored = `\u001b[31m${"a".repeat(100)}\u001b[0m`;
+    expect(sanitizeUnknownForProviderOutput(colored)).toBe("a".repeat(100));
 
     const dense = "\u001b\u007f\u000b".repeat(10);
     expect(sanitizeUnknownForProviderOutput(dense)).toStartWith(
