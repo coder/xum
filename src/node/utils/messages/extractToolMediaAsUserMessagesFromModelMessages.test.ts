@@ -5,6 +5,7 @@ import sharp from "sharp";
 import type { MuxMessage } from "@/common/types/message";
 import {
   MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
+  TOOL_MEDIA_EVICTION_BLOCK,
   MAX_IMAGE_DIMENSION,
 } from "@/common/constants/imageAttachments";
 import { expectContentOutputValue } from "./testToolOutputHelpers";
@@ -38,6 +39,47 @@ function mcpImageCall(index: number, images: string[]): ModelMessage[] {
       ],
     },
   ];
+}
+
+function pdfAttachCall(index: number): ModelMessage[] {
+  return [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: `call-${index}`, toolName: "t", input: {} }],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: `call-${index}`,
+          toolName: "t",
+          output: {
+            type: "content",
+            value: [{ type: "media", data: `JVBERi${index}AAA`, mediaType: "application/pdf" }],
+          },
+        } as unknown as ToolResultPart,
+      ],
+    },
+  ];
+}
+
+/** Indexes of the `count` extracted PDFs that one request keeps, after `uploads` user images. */
+async function keptPdfAttachments(count: number, uploads = 0): Promise<number[]> {
+  const userUploads = Array.from(
+    { length: uploads },
+    (_, i) => ({ type: "file", mediaType: "image/png", data: `QUJD${i}` }) as const
+  );
+  const messages: ModelMessage[] = [
+    { role: "user", content: [{ type: "text", text: "uploads" }, ...userUploads] },
+    ...Array.from({ length: count }, (_, i) => pdfAttachCall(i)).flat(),
+  ];
+  const serialized = JSON.stringify(
+    await extractToolMediaAsUserMessagesFromModelMessages(messages)
+  );
+  return Array.from({ length: count }, (_, i) => i).filter((i) =>
+    serialized.includes(`JVBERi${i}AAA`)
+  );
 }
 
 /** A real PNG: the extraction replaces unreadable image bytes with a note. */
@@ -427,12 +469,14 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
 
     const rewritten = await extractToolMediaAsUserMessagesFromModelMessages(stepMessages);
     const rewrittenJson = JSON.stringify(rewritten);
-    // The fresh attachment survives; the OLDEST synthetic part is evicted
-    // behind a bounded note, keeping total media at the cap.
+    // The fresh attachment survives; one block of the OLDEST synthetic parts
+    // is evicted behind a bounded note, leaving room under the cap.
     expect(rewrittenJson).toContain(Buffer.from("fresh-shot").toString("base64"));
-    expect(rewrittenJson).not.toContain(oldPayload(0));
-    expect(rewrittenJson).toContain(oldPayload(1));
-    expect(rewrittenJson).toContain("1 extracted media attachment(s) omitted");
+    expect(rewrittenJson).not.toContain(oldPayload(TOOL_MEDIA_EVICTION_BLOCK - 1));
+    expect(rewrittenJson).toContain(oldPayload(TOOL_MEDIA_EVICTION_BLOCK));
+    expect(rewrittenJson).toContain(
+      `${TOOL_MEDIA_EVICTION_BLOCK} extracted media attachment(s) omitted`
+    );
     const mediaParts = rewritten
       .flatMap((message): unknown[] => (Array.isArray(message.content) ? message.content : []))
       .filter(
@@ -440,7 +484,9 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
           (part as { type?: unknown }).type === "file" ||
           (part as { type?: unknown }).type === "image"
       );
-    expect(mediaParts).toHaveLength(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST);
+    expect(mediaParts).toHaveLength(
+      MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST + 1 - TOOL_MEDIA_EVICTION_BLOCK
+    );
   });
 
   it("never evicts genuine user uploads at saturation", async () => {
@@ -602,9 +648,10 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
         const serialized = JSON.stringify(
           await extractToolMediaAsUserMessagesFromModelMessages(messages)
         );
-        // Both drop the oldest item, the inlined screenshot, and keep every newer one.
+        // Both drop one block of the oldest items, starting with the inlined screenshot.
         expect(serialized).not.toContain(shot);
-        expect(serialized).toContain("JVBERi0AAA");
+        expect(serialized).not.toContain(`JVBERi${TOOL_MEDIA_EVICTION_BLOCK - 2}AAA`);
+        expect(serialized).toContain(`JVBERi${TOOL_MEDIA_EVICTION_BLOCK - 1}AAA`);
         expect(serialized).toContain(createOmittedToolAttachmentText(1));
       }
     });
@@ -662,15 +709,15 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
       .filter((message) => message.role === "tool")
       .map((message) => JSON.stringify(message.content));
     expect(values.filter((value) => value.includes('"type":"file"'))).toHaveLength(
-      MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST
+      total - TOOL_MEDIA_EVICTION_BLOCK
     );
-    // The two oldest images are gone, with the cap note in their place.
-    for (const index of [0, 1]) {
+    // One block of the oldest images is gone, with the cap note in their place.
+    for (let index = 0; index < TOOL_MEDIA_EVICTION_BLOCK; index++) {
       expect(values[index]).not.toContain(pngs[index]);
       expect(values[index]).toContain(createOmittedToolAttachmentText(1));
       expect(values[index]).toContain(`shot ${index}`);
     }
-    expect(values[2]).toContain(pngs[2]);
+    expect(values[TOOL_MEDIA_EVICTION_BLOCK]).toContain(pngs[TOOL_MEDIA_EVICTION_BLOCK]);
     // A request at the cap is a fixed point, so every later step keeps the same prefix.
     expect(await extractToolMediaAsUserMessagesFromModelMessages(result)).toEqual(result);
   });
@@ -702,7 +749,7 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
     const prepare = jest.spyOn(toolResultAttachments, "prepareExtractedToolAttachmentForProvider");
     try {
       await extractToolMediaAsUserMessagesFromModelMessages(messages);
-      expect(prepare).toHaveBeenCalledTimes(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST);
+      expect(prepare).toHaveBeenCalledTimes(total - TOOL_MEDIA_EVICTION_BLOCK);
     } finally {
       prepare.mockRestore();
     }
@@ -830,10 +877,48 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
       await extractToolMediaAsUserMessagesFromModelMessages([...older, ...latestMcp])
     );
 
-    // The newest image (the MCP screenshot) stays; the oldest extraction is omitted instead.
+    // The newest image (the MCP screenshot) stays; the oldest extractions are omitted instead.
     expect(serialized).toContain(latestPng);
-    expect(serialized).not.toContain("JVBERi0AAA");
-    expect(serialized).toContain("JVBERi1AAA");
+    expect(serialized).not.toContain(`JVBERi${TOOL_MEDIA_EVICTION_BLOCK - 1}AAA`);
+    expect(serialized).toContain(`JVBERi${TOOL_MEDIA_EVICTION_BLOCK}AAA`);
+  });
+
+  // Each eviction rewrites the prompt-cache prefix, so one eviction must serve a whole block
+  // of newer images.
+  it("evicts the same oldest block while the next images arrive", async () => {
+    const cap = MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST;
+    for (let count = cap + 1; count <= cap + TOOL_MEDIA_EVICTION_BLOCK; count++) {
+      expect(await keptPdfAttachments(count)).toEqual(
+        Array.from(
+          { length: count - TOOL_MEDIA_EVICTION_BLOCK },
+          (_, i) => i + TOOL_MEDIA_EVICTION_BLOCK
+        )
+      );
+    }
+  });
+
+  // A block larger than what user uploads leave would evict the screenshot just taken.
+  it("keeps the newest tool image when user uploads leave a small budget", async () => {
+    const uploads = 60;
+    const budget = MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - uploads;
+    for (let count = budget + 1; count <= budget + 4; count++) {
+      expect(await keptPdfAttachments(count, uploads)).toEqual(
+        Array.from({ length: budget }, (_, i) => count - budget + i)
+      );
+    }
+  });
+
+  // An evicted image that came back would rewrite the cache prefix again.
+  it("never brings an evicted image back as more images arrive", async () => {
+    const cap = MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST;
+    let previous = new Set(await keptPdfAttachments(cap - 1));
+    for (let count = cap; count <= cap + 3 * TOOL_MEDIA_EVICTION_BLOCK; count++) {
+      const kept = new Set(await keptPdfAttachments(count));
+      for (let index = 0; index < count - 1; index++) {
+        if (!previous.has(index)) expect(kept.has(index)).toBe(false);
+      }
+      previous = kept;
+    }
   });
 
   it("dropToolMedia drops every tool attachment but keeps the user's uploads", async () => {
