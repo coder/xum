@@ -93,11 +93,22 @@ final class WorkspaceListStore {
     }
 
     /// A section's "Older than" headers; tiers start closed like the web's `expandedOldWorkspaces`.
+    /// A collapsed section draws none.
     func tierHeaders(_ section: WorkspaceSection) -> [AgeTierHeader] {
-        WorkspaceListLayout.tierHeaders(section.tiers) { expanded[Self.tierKey(section.id, $0.index)] ?? false }
+        guard isSectionExpanded(section.id) else { return [] }
+        return WorkspaceListLayout.tierHeaders(section.tiers) { expanded[Self.tierKey(section.id, $0.index)] ?? false }
     }
 
     static func tierKey(_ sectionId: String, _ index: Int) -> String { "tier:\(sectionId):\(index)" }
+
+    /// Whether a section shows its rows or only its header. Sections start expanded like the
+    /// web's flat sections (`useSectionExpansion`), so an update collapses nothing.
+    func isSectionExpanded(_ sectionId: String) -> Bool { expanded[Self.sectionKey(sectionId)] ?? true }
+
+    /// The rows a section draws above its "Older than" headers: none while collapsed.
+    func visibleItems(_ section: WorkspaceSection) -> [Workspace] { isSectionExpanded(section.id) ? section.items : [] }
+
+    static func sectionKey(_ sectionId: String) -> String { "section:\(sectionId)" }
 
     /// The flat list's project avatar for a root row; nil in project sections.
     func badge(_ w: Workspace) -> ProjectBadge? {
