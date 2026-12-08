@@ -638,9 +638,14 @@ final class ComposerDraft {
         unconfirmed.removeValue(forKey: send.sendId)
         settling[send.sendId] = .some(nil)
         await resolve()
-        let status = settling.removeValue(forKey: send.sendId) ?? nil
-        if status == "not-accepted", !discardedIds.contains(send.sendId) {
-            onNotAccepted?(reply ?? "The server did not take the message.", send.sendId)
+        reportRefusal(send.sendId, reply: reply)
+    }
+
+    /// Reads the answer the lookup after an attempt recorded, and reports a refusal once.
+    private func reportRefusal(_ sendId: String, reply: String?) {
+        let status = settling.removeValue(forKey: sendId) ?? nil
+        if status == "not-accepted", !discardedIds.contains(sendId) {
+            onNotAccepted?(reply ?? "The server did not take the message.", sendId)
         }
     }
 
@@ -763,8 +768,10 @@ final class ComposerDraft {
     }
 
     private func retrySends() async {
+        // A refusal of a re-sent message is reported like one of its first attempt.
+        var replies: [(sendId: String, reply: String?)] = []
         for send in pendingSends where isUnresolved(send.sendId) && lastStatus[send.sendId] == "unknown" {
-            if retriesStopped { return }
+            if retriesStopped { break }
             do {
                 let receiver = try await currentReceiver()
                 if send.receiverId != receiver {
@@ -775,19 +782,27 @@ final class ComposerDraft {
                 // Never sent (lost draft-write reply): moving it is enough, the lookup refuses it.
                 if undone[send.sendId] != nil { continue }
                 // Stop can land during the awaits above.
-                if retriesStopped { return }
+                if retriesStopped { break }
                 issuing.insert(send.sendId)
                 resending[send.sendId] = receiver
                 defer {
                     issuing.remove(send.sendId)
                     resending.removeValue(forKey: send.sendId)
                 }
-                _ = try? await call("workspace/sendMessage", await sendMessageBody(send))
+                var reply: String?
+                do {
+                    _ = try await call("workspace/sendMessage", await sendMessageBody(send))
+                } catch {
+                    reply = error.localizedDescription
+                }
+                settling[send.sendId] = .some(nil)
+                replies.append((send.sendId, reply))
             } catch {
                 // The lookup below decides what happened to it.
             }
         }
         if !retriesStopped { await resolve() }
+        for r in replies { reportRefusal(r.sendId, reply: r.reply) }
     }
 
     /// Stop: no automatic re-send or lookup until the next load, reconnect or send. A send or
