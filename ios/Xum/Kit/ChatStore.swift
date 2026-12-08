@@ -229,6 +229,7 @@ final class ChatStore {
             return rowStorage
         }
         set {
+            if !keepsRowPositions { rowPositions = nil }
             if holdsRowUpdates {
                 rowStorage = newValue
             } else {
@@ -238,6 +239,7 @@ final class ChatStore {
         }
         _modify {
             access(keyPath: \.rows)
+            if !keepsRowPositions { rowPositions = nil }
             if holdsRowUpdates {
                 yield &rowStorage
             } else {
@@ -249,6 +251,11 @@ final class ChatStore {
         }
     }
     @ObservationIgnored private var rowStorage: [ChatMessage] = []
+    /// Where each message ID sits in `rows`. A replay looks every row up, and scanning `rows` for
+    /// it made opening a long chat quadratic. Any change to `rows` but `upsert` and `mutate`
+    /// drops it, and the next lookup rebuilds it.
+    @ObservationIgnored private var rowPositions: [String: Int]?
+    @ObservationIgnored private var keepsRowPositions = false
     private var holdsRowUpdates: Bool { !caughtUp && !replayFailed }
     private func publishReplay() {
         withMutation(keyPath: \.rows) {}
@@ -262,14 +269,14 @@ final class ChatStore {
     /// views do not re-render on each delta.
     var structuralMessages: [ChatMessage] {
         _ = structureVersion
-        return untrackedMessages
+        // Read untracked, and never kept: a kept copy shared the rows' buffer, so the next change
+        // to `rows` copied every row, once per replayed event.
+        return heldTranscript ?? rowStorage
     }
     private(set) var structureVersion = 0
-    @ObservationIgnored private var untrackedMessages: [ChatMessage] = []
     @ObservationIgnored private var applyingTextDelta = false
 
     private func transcriptChanged() {
-        untrackedMessages = heldTranscript ?? rows
         if !applyingTextDelta, !holdsRowUpdates { structureVersion &+= 1 }
     }
     /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
@@ -797,7 +804,7 @@ final class ChatStore {
         case "stream-error", "error":
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
-                if !caughtUp, !rows.contains(where: { $0.id == id }) {
+                if !caughtUp, position(of: id) == nil {
                     // A replay sends the turn's error before the history: its row comes later.
                     replayedFailures[id] = failure
                 } else {
@@ -845,9 +852,11 @@ final class ChatStore {
             if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
         }
         guard let m = persistedMessage(ev) else { return }
-        if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
+        let i = position(of: m.id)
+        if m.parts.isEmpty, m.role == .assistant, i != nil { return }
         var merged = m
-        if let existing = rows.first(where: { $0.id == m.id }) {
+        if let i {
+            let existing = rows[i]
             merged.isStreaming = existing.isStreaming && streamingMessageId == m.id
             merged.reasoningStartedAt = existing.reasoningStartedAt
             merged.reasoningEndedAt = existing.reasoningEndedAt
@@ -914,19 +923,39 @@ final class ChatStore {
         }
     }
 
+    private func position(of id: String) -> Int? {
+        if rowPositions == nil {
+            rowPositions = Dictionary(rowStorage.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        return rowPositions?[id]
+    }
+
+    /// Changes `rows` without dropping `rowPositions`: the change keeps or updates them itself.
+    private func keepingRowPositions(_ change: () -> Void) {
+        keepsRowPositions = true
+        defer { keepsRowPositions = false }
+        change()
+    }
+
     private func upsert(_ m: ChatMessage) {
-        if let i = rows.firstIndex(where: { $0.id == m.id }) { rows[i] = m } else { rows.append(m) }
+        if let i = position(of: m.id) {
+            keepingRowPositions { rows[i] = m }
+        } else {
+            keepingRowPositions { rows.append(m) }
+            rowPositions?[m.id] = rowStorage.count - 1
+        }
     }
 
     private func mutate(_ id: String?, _ f: (inout ChatMessage) -> Void) {
         guard let id else { return }
-        if rows.firstIndex(where: { $0.id == id }) == nil {
+        if position(of: id) == nil {
             var m = ChatMessage(id: id, role: .assistant, parts: [])
             m.isStreaming = true
-            rows.append(m)
+            upsert(m)
         }
-        guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
-        f(&rows[i])
+        guard let i = position(of: id) else { return }
+        keepingRowPositions { f(&rows[i]) }
+        if rowStorage[i].id != id { rowPositions = nil }
     }
 
     private func date(_ v: JSONValue?) -> Date? { Self.date(v) }
