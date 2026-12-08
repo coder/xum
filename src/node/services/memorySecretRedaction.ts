@@ -338,7 +338,9 @@ const COOKIE_HEADER_PATTERN = new RegExp(
 // end of its frame. A value of only blanks, or only the marker, is left as it is.
 // Linear: the index only moves forward, a failed header costs its name, key quote and gap (which
 // holds no name, so no other candidate reads it), and every backslash run is read once and
-// classified by arithmetic. No regex runs over a value; the ones below test a single character.
+// classified by arithmetic. A value is read once more for the names inside it, and the rest of a
+// line once more at most (see `cookieHeaderEdits`). No regex runs over a value; the ones below test
+// a single character.
 // Not covered (each needs another name, or a value on the next line): curl `-b` / `--cookie`,
 // `document.cookie = "..."`, a YAML list under a `cookie:` key, obs-fold continuation lines,
 // `cookies={'sid': ...}` and Python header tuples (`[('Cookie', 'sid=...')]`).
@@ -839,9 +841,8 @@ function advanceHint(text: string, at: number, state: HintState): number {
   return at + 1;
 }
 
-/** Where the marker goes over each cookie header's value in `text`, in order. */
-function cookieHeaderEdits(text: string, onRemoved: (removed: string) => void): Edit[] {
-  const state: HintState = {
+function emptyHint(): HintState {
+  return {
     frame: null,
     // mutation-equivalent: with no frame yet, markers count for nothing
     markers: 0,
@@ -849,7 +850,60 @@ function cookieHeaderEdits(text: string, onRemoved: (removed: string) => void): 
     redactedEnd: -1,
     openQuotes: new Map(),
   };
+}
+
+/**
+ * Where the value of the first header name in raw text inside the value `[start, end)` starts, or
+ * -1. The scan reads the value's text as the reader reads any text, so a name that no quote opens a
+ * frame right before, and that is no quoted key, is in raw text. A name behind such a quote, or a
+ * quoted key (`"cookie": "a", ...`), has a value that can end before its line does.
+ */
+function rawNameInside(text: string, start: number, end: number): number {
+  const state = emptyHint();
+  for (let at = start; at < end; at = advanceHint(text, at, state)) {
+    const header = matchHeader(text, at, state);
+    if (header !== null && header.frame === null && !header.keyForm) return header.valueStart;
+  }
+  return -1;
+}
+
+/** Where the raw line that `at` is on ends: at its line break, or at the end of the text. */
+function lineEndFrom(text: string, at: number): number {
+  let end = at;
+  while (end < text.length && !LINE_BREAK.test(text.charAt(end))) end++;
+  return end;
+}
+
+/**
+ * Where the marker goes over each cookie header's value in `text`, in order.
+ *
+ * A header name inside a value starts a value of its own. Read past, the name would hide that value
+ * from the reader, and the marker over the value around it would hide the name from every other
+ * pass: in `password="Cookie: ""Cookie: \nsid=<value>` the first value ends at `\n`, the escape of
+ * a line break, and the second runs on past it. A name in raw text has a raw header's value, which
+ * runs to the end of its line, so the marker goes on to the end of the line that the value around it
+ * ends on. Where that marker already reaches past a value, the value's names add nothing and are
+ * not read, so each line is read once more at most.
+ * Not covered: a name behind a quote that opens a frame inside the value, whose own value can end
+ * inside the value or past it (finding where would cost a scan for each such name), and a list
+ * behind a name inside a value, which ends with that line.
+ */
+function cookieHeaderEdits(text: string, onRemoved: (removed: string) => void): Edit[] {
+  const state = emptyHint();
   const edits: Edit[] = [];
+  const take = (start: number, valueEnd: number): void => {
+    let end = valueEnd;
+    // Trailing blanks stay, so `Cookie: [redacted] ` reads back as the marker.
+    // mutation-equivalent: an end before the start slices to "", as an empty value does
+    while (end > start && BLANK.test(text.charAt(end - 1))) end--;
+    const removed = text.slice(start, end);
+    if (removed === "" || removed === REDACTED) return;
+    edits.push({ at: start, removed: end - start, added: REDACTED.length });
+    state.redactedEnd = end;
+    onRemoved(removed);
+  };
+  // The end of the line that the last value a name inside a value started runs to.
+  let reach = 0;
   let at = 0;
   // mutation-equivalent: at the text's end no header matches and the step leaves the loop
   while (at < text.length) {
@@ -859,16 +913,15 @@ function cookieHeaderEdits(text: string, onRemoved: (removed: string) => void): 
       continue;
     }
     const value = readValue(text, header);
-    let end = value.end;
-    // Trailing blanks stay, so `Cookie: [redacted] ` reads back as the marker.
-    // mutation-equivalent: an end before the start slices to "", as an empty value does
-    while (end > value.start && BLANK.test(text.charAt(end - 1))) end--;
-    const removed = text.slice(value.start, end);
-    if (removed !== "" && removed !== REDACTED) {
-      edits.push({ at: value.start, removed: end - value.start, added: REDACTED.length });
-      state.redactedEnd = end;
-      onRemoved(removed);
+    if (reach < value.end) {
+      const inner = rawNameInside(text, header.valueStart, value.end);
+      if (inner !== -1) {
+        reach = lineEndFrom(text, value.end);
+        take(inner, reach);
+      }
     }
+    // Last, so that the reader goes on behind this value's marker (`redactedEnd`).
+    take(value.start, value.end);
     setHint(state, null);
     // mutation-equivalent: the value ends after the header's name, and only blanks lie between the
     // trimmed end and this one, which change no hint once it is cleared
