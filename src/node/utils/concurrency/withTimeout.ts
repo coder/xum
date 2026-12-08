@@ -39,7 +39,7 @@ export async function raceWithAbortAndTimeout<T>(
         }
         settled = true;
         cleanup();
-        reject(error instanceof Error ? error : new Error(String(error)));
+        reject(error instanceof Error ? error : new Error(String(error), { cause: error }));
       }
     );
     if (options.signal?.aborted) {
