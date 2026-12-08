@@ -232,11 +232,11 @@ struct BehaviorSettingsView: View {
                     guard let next = CompactionStrategy(rawValue: v) else { return }
                     await s.send(SettingsCalls.compactionStrategy(next))
                 }
-                // CompactionStrategySetting.tsx TokenBudgetCarrySkillsSetting; missing means on.
+                // CompactionStrategySetting.tsx TokenBudgetCarrySkillsSetting; missing means off.
                 if strategy == .tokenBudget {
                     SettingSwitch(title: "Re-attach invoked skills after a rollover",
                                   detail: "On: the new context window starts with copies of the skills you invoked with /skill or $skill. Off: it only lists the skills the last window loaded, and the agent re-reads the ones it needs.",
-                                  isOn: s.preference(["ai", "tokenBudgetCarrySkills"])?.bool ?? true) {
+                                  isOn: s.preference(["ai", "tokenBudgetCarrySkills"])?.bool ?? false) {
                         await s.setPreference(["ai", "tokenBudgetCarrySkills"], .bool($0))
                     }
                 }

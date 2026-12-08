@@ -91,20 +91,20 @@ async function selectStrategy(trigger: HTMLElement, name: string) {
   await waitFor(() => expect(trigger).toHaveTextContent(name));
 }
 
-/** Token Budget's skill re-attach switch: on by default, saved off, and inside a phone viewport. */
+/** Token Budget's skill re-attach switch: off by default, saved on, and inside a phone viewport. */
 async function toggleCarrySkills() {
   const canvas = within(getSettingsDialog());
   const toggle = await canvas.findByRole("switch", {
     name: "Toggle re-attaching invoked skills after a rollover",
   });
-  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
   await userEvent.click(toggle);
   await waitFor(() =>
     expect(getAppConfigStore().getSnapshot()?.userPreferences?.ai?.tokenBudgetCarrySkills).toBe(
-      false
+      true
     )
   );
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
   if (window.innerWidth < 768) {
     await expect(toggle.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
     await expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);

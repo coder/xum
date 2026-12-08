@@ -1288,6 +1288,12 @@ describe("AgentSession token-budget lifecycle", () => {
         `---\nname: ${skillName}\ndescription: Carried skill\n---\n${body}\n`
       );
     }
+    // The carry is off by default; these tests cover it turned on.
+    async function setupCarryOn(...args: Parameters<typeof setup>) {
+      const h = await setup(...args);
+      await h.config.updateUserPreferences([{ ai: { tokenBudgetCarrySkills: true } }]);
+      return h;
+    }
     const slashSkill = (skillName: string): SendMessageOptions => ({
       ...options,
       muxMetadata: {
@@ -1319,7 +1325,7 @@ describe("AgentSession token-budget lifecycle", () => {
     const windowStart = ["context-window-rollover", "context-window-lead-in"];
 
     test("an on-send rollover carries a slash-invoked skill into the fresh request", async () => {
-      const h = await setup();
+      const h = await setupCarryOn();
       await writeSkill(h, "carry-skill", "Keep following these instructions.");
       expect(
         (await h.session.sendMessage("Use the skill", slashSkill("carry-skill"))).success
@@ -1338,7 +1344,7 @@ describe("AgentSession token-budget lifecycle", () => {
     });
 
     test("a model-requested rollover carries an inline skill reference", async () => {
-      const h = await setup();
+      const h = await setupCarryOn();
       await writeSkill(h, "inline-skill", "Inline skill instructions.");
       const inline: SendMessageOptions = {
         ...options,
@@ -1359,7 +1365,7 @@ describe("AgentSession token-budget lifecycle", () => {
     });
 
     test("carried skills survive successive rollovers", async () => {
-      const h = await setup();
+      const h = await setupCarryOn();
       await writeSkill(h, "chained-skill", "Chained instructions.");
       expect(
         (await h.session.sendMessage("Use the skill", slashSkill("chained-skill"))).success
@@ -1377,7 +1383,7 @@ describe("AgentSession token-budget lifecycle", () => {
     });
 
     test("a skill invoked again in the rollover send is loaded once, beside the carried ones", async () => {
-      const h = await setup();
+      const h = await setupCarryOn();
       await writeSkill(h, "kept-skill", "Kept instructions.");
       await writeSkill(h, "again-skill", "Repeated instructions.");
       expect((await h.session.sendMessage("Use kept", slashSkill("kept-skill"))).success).toBe(
@@ -1401,7 +1407,7 @@ describe("AgentSession token-budget lifecycle", () => {
     });
 
     test("carried skills that do not fit a fresh window are dropped oldest first, and the send proceeds", async () => {
-      const h = await setup();
+      const h = await setupCarryOn();
       await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
       await writeSkill(h, "small-skill", "Small instructions.");
       expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
@@ -1420,7 +1426,9 @@ describe("AgentSession token-budget lifecycle", () => {
     });
 
     test("an emergency rollover carries earlier turns' skills that fit its fresh window", async () => {
-      const h = await setup({ failure: (attempt) => (attempt === 3 ? exceeded : undefined) });
+      const h = await setupCarryOn({
+        failure: (attempt) => (attempt === 3 ? exceeded : undefined),
+      });
       await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
       await writeSkill(h, "small-skill", "Small instructions.");
       expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
