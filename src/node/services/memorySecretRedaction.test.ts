@@ -1742,6 +1742,31 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // Behind an odd number of the argument's quotes the key's value is a quoted segment of the word,
+    // and the text glued behind its close up to a blank is more of the word, quoted or not: the
+    // value goes on to the word's end, and the text behind the blank stays.
+    it.each(
+      [
+        `"SEKRITSEKRIT"`,
+        `'SEKRITSEKRIT'`,
+        `"x"SEKRITSEKRIT`,
+        `""SEKRITSEKRIT`,
+        `\\"SEKRITSEKRIT`,
+      ].flatMap((glue) => [0, 1, 2].map((layers) => [glue, layers] as const))
+    )(
+      "redacts the word glued as %s behind a key's value outside its argument, escaped %i times",
+      (glue, layers) => {
+        let text = `curl -H "Cookie: a"password="\\nbar"${glue} -o out.txt\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        let redacted = redactSecretLike(text);
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+
+        expect(redacted).not.toContain("SEKRIT");
+        // The word's closing quote may stay beside the marker.
+        expect(redacted).toMatch(/^curl -H "Cookie: \[redacted\]["']? -o out\.txt\nnext line$/);
+      }
+    );
+
     // A single-quoted segment outside the argument's quotes holds its quotes as text: one that holds
     // the quote the key's value opens at makes the key's value and what follows it the argument's
     // word, and one that closes before it leaves the count as it was, so behind an odd number the

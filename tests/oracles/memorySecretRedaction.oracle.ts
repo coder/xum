@@ -474,6 +474,25 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H "Cookie: a'b"c'd'password="\\n${s}" -o out.txt`,
     kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
   },
+  // Behind an odd number the key's value is a quoted segment of the word, and what is glued behind
+  // its close up to a blank is more of the word, quoted or not: a double-quoted segment, a
+  // single-quoted one, or a quoted segment and a word. The value goes on to the word's end (the
+  // verifier's case on 24162af4a), and the text behind the blank after it stays.
+  {
+    name: "curl cookie holding a key whose quoted value closes behind its argument's close before a double-quoted segment",
+    render: (s) => `curl -H "Cookie: a"password="\\nbar""${s}" -o out.txt`,
+    kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
+  },
+  {
+    name: "curl cookie holding a key whose quoted value closes behind its argument's close before a single-quoted segment",
+    render: (s) => `curl -H "Cookie: a"password="\\nbar"'${s}' -o out.txt`,
+    kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
+  },
+  {
+    name: "curl cookie holding a key whose quoted value closes behind its argument's close before a quoted segment and a word",
+    render: (s) => `curl -H "Cookie: a"password="\\nbar""x"${s} -o out.txt`,
+    kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
+  },
   // The header's value reads on past `a"`, which a value character follows, and ends at the line
   // break inside the key's value, so it goes on behind the key's close to the argument's.
   {
@@ -579,6 +598,14 @@ const KEYS_AT_ARGUMENT_QUOTES = [
     shapes: [
       "curl cookie holding a key whose quoted value opens inside a single-quoted segment behind its argument's close",
       "curl cookie holding a key whose quoted value opens behind its argument's close and single quotes",
+    ],
+  },
+  {
+    where: "behind an odd number, with quoted text glued behind the key's value",
+    shapes: [
+      "curl cookie holding a key whose quoted value closes behind its argument's close before a double-quoted segment",
+      "curl cookie holding a key whose quoted value closes behind its argument's close before a single-quoted segment",
+      "curl cookie holding a key whose quoted value closes behind its argument's close before a quoted segment and a word",
     ],
   },
 ];
@@ -2856,6 +2883,23 @@ oracleProperty({
           },
           tail: [],
           cap: 44,
+          cut: generated.cut,
+        }),
+      },
+      // A key's value that closes outside the curl argument's quotes, a quoted segment glued behind
+      // it that holds the secret: the cookie's value runs on to the end of the word, across the cap.
+      {
+        name: "a curl cookie holding a key with a quoted segment glued behind its value that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: [],
+          credential: {
+            shape: shapeNamed(KEYS_AT_ARGUMENT_QUOTES[2].shapes[0]),
+            body: "BBBBBBBBBBBBBBBBBBBBBBBB",
+            lead: 0,
+          },
+          tail: [],
+          cap: 48,
           cut: generated.cut,
         }),
       },
