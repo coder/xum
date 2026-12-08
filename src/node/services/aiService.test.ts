@@ -5629,7 +5629,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "exec sub-agent",
         agentId: "exec",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "exec" },
-        toolChars: 42_000,
+        // The task_await wake-cost sentence plus the memory view page note (about 42065 in CI).
+        toolChars: 42_100,
         systemChars: 8_300,
       },
       {
