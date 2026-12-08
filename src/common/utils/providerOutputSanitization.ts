@@ -93,44 +93,59 @@ function sanitizeString(value: string): string {
 
 type Container = unknown[] | Record<string, unknown>;
 
+/** An array, or a record whose prototype is Object.prototype or null. */
 function isContainer(value: unknown): value is Container {
-  if (value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) return true;
-  const prototype: unknown = Object.getPrototypeOf(value);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (Array.isArray(value) || isPlainPrototype(Object.getPrototypeOf(value)))
+  );
+}
+
+function isPlainPrototype(prototype: unknown): boolean {
   return prototype === Object.prototype || prototype === null;
 }
 
-/** A container being walked: its entries, how far the walk got, and what it sanitized so far. */
+/** A container being walked: its children, how far the walk got, and what it made of them. */
 interface Frame {
   container: Container;
-  entries: Array<[string, unknown]>;
+  /** A record's own enumerable keys, in order; an array has none. */
+  keys: string[] | undefined;
+  children: unknown[];
   next: number;
-  keys: string[];
   values: unknown[];
-  changed: boolean;
+  /** Every value so far is its child itself. */
+  same: boolean;
 }
 
 function openFrame(container: Container, outputs: Map<object, unknown>): Frame {
   // While the walk is inside a container, the container maps to itself: a cycle's back edge.
   outputs.set(container, container);
+  const keys = Array.isArray(container) ? undefined : Object.keys(container);
   return {
     container,
-    entries: Array.isArray(container)
-      ? Array.from(container, (item, index): [string, unknown] => [String(index), item])
-      : Object.entries(container),
+    keys,
+    // Array.from keeps every position of an array; a hole reads as undefined.
+    children:
+      keys === undefined
+        ? Array.from(container as unknown[])
+        : keys.map((key) => (container as Record<string, unknown>)[key]),
     next: 0,
-    keys: [],
     values: [],
-    changed: false,
+    same: true,
   };
 }
 
 function closeFrame(frame: Frame): unknown {
-  if (!frame.changed) return frame.container;
-  if (Array.isArray(frame.container)) return frame.values;
+  const { keys } = frame;
+  if (keys === undefined) return frame.same ? frame.container : frame.values;
+  const sanitizedKeys = keys.map(sanitizeString);
+  if (frame.same && sanitizedKeys.every((key, index) => key === keys[index])) {
+    return frame.container;
+  }
   // fromEntries defines own properties, so a `__proto__` key stays a key; two keys that sanitize
   // alike keep the first one's place and the last one's value.
-  return Object.fromEntries(frame.keys.map((key, index) => [key, frame.values[index]]));
+  return Object.fromEntries(sanitizedKeys.map((key, index) => [key, frame.values[index]]));
 }
 
 /**
@@ -153,33 +168,30 @@ export function sanitizeUnknownForProviderOutput(value: unknown): unknown {
   if (!isContainer(value)) return value;
   const outputs = new Map<object, unknown>();
   const stack: Frame[] = [openFrame(value, outputs)];
-  let output: unknown = value;
-  while (stack.length > 0) {
+  for (;;) {
     const frame = stack[stack.length - 1];
-    if (frame.next === frame.entries.length) {
+    if (frame.next === frame.children.length) {
       stack.pop();
-      output = closeFrame(frame);
+      const output = closeFrame(frame);
+      if (stack.length === 0) return output;
       outputs.set(frame.container, output);
       continue;
     }
-    const [key, child] = frame.entries[frame.next];
+    const child = frame.children[frame.next];
     if (isContainer(child) && !outputs.has(child)) {
-      // Walk the child first; this entry is read again once it is done.
+      // Walk the child first; this child is read again once it is done.
       stack.push(openFrame(child, outputs));
       continue;
     }
     frame.next += 1;
-    const sanitizedKey = Array.isArray(frame.container) ? key : sanitizeString(key);
-    const sanitizedChild =
+    const sanitized =
       typeof child === "string"
         ? sanitizeString(child)
         : isContainer(child)
           ? outputs.get(child)
           : child;
-    frame.keys.push(sanitizedKey);
-    frame.values.push(sanitizedChild);
+    frame.values.push(sanitized);
     // Object.is, because NaN is a leaf that never changes.
-    frame.changed ||= sanitizedKey !== key || !Object.is(sanitizedChild, child);
+    frame.same &&= Object.is(sanitized, child);
   }
-  return output;
 }
