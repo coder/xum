@@ -276,6 +276,8 @@ final class ChatStore {
     /// Sends whose rows a replay brought before it caught up: their local rows go at `caught-up`,
     /// when the replay is on screen.
     @ObservationIgnored private var replayedSendIds: Set<String> = []
+    /// New-chat first messages still being sent outside the draft (AppModel.startFirstSend).
+    @ObservationIgnored private var firstSendIds: Set<String> = []
 
     /// `messages` for readers that do not show streamed text (open questions, plans, todos, the
     /// inspected call): it changes with every event except text and reasoning deltas, so their
@@ -1137,8 +1139,23 @@ final class ChatStore {
     private func settleSending() {
         dropSending(Array(replayedSendIds))
         replayedSendIds = []
-        let gone = sendingMessages.compactMap(\.sendingId).filter { !draft.retains($0) }
+        let gone = sendingMessages.compactMap(\.sendingId).filter { !draft.retains($0) && !firstSendIds.contains($0) }
         dropSending(gone)
+    }
+
+    /// A new chat's first message, which AppModel sends without the draft: shown as sending
+    /// from the moment the chat opens until its row arrives.
+    func showFirstSend(_ sendId: String, text: String) {
+        firstSendIds.insert(sendId)
+        sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", text)],
+                                           timestamp: Date(), sendingId: sendId))
+    }
+
+    /// The first send's request ended. A refused one's row goes (its text goes back to the
+    /// composer); an accepted one's stays until its row arrives, as a draft send's does.
+    func endFirstSend(_ sendId: String, accepted: Bool) {
+        firstSendIds.remove(sendId)
+        if !accepted { dropSending([sendId]) }
     }
 
     func report(_ error: String) { lastError = error }
