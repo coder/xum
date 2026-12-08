@@ -1347,16 +1347,14 @@ jobs:
     needs: [build-macos]
     permissions:
       contents: read
-      id-token: write # Google Cloud workload identity, for the release key
+      id-token: write # _sign-macos.yml's sign job declares it; only the release certificate uses it
     uses: ./.github/workflows/_sign-macos.yml
     with:
-      # Pushes to main sign with the release certificate and notarize. PR and merge queue
-      # builds run code that is not on main yet, so they sign with a throwaway certificate:
-      # the same steps run, and no credential is in reach.
-      certificate: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'developer-id' || 'throwaway' }}
+      # Only releases and nightlies sign with the release certificate. Every build here signs
+      # with a throwaway certificate: the same steps run, and no credential is in reach.
+      certificate: throwaway
       sha256-x64: ${{ needs.build-macos.outputs.sha256-x64 }}
       sha256-arm64: ${{ needs.build-macos.outputs.sha256-arm64 }}
-    secrets: inherit # zizmor: ignore[secrets-inherit] -- the sign job reads the secrets of its environment
 
   package-macos:
     name: Package / macOS (${{ matrix.arch }})
@@ -1370,7 +1368,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       # PRs only need the DMG they upload; merge-queue and main runs keep the full target list.
       MAC_TARGETS: ${{ github.event_name == 'pull_request' && 'dmg' || '' }}
-      MAC_CERTIFICATE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'developer-id' || 'throwaway' }}
+      MAC_CERTIFICATE: throwaway
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -1407,13 +1405,6 @@ jobs:
     # Windows builds are slow - only run in merge queue and main pushes, not on every PR push
     if: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (needs.changes.outputs.src == 'true' || needs.changes.outputs.config == 'true') }}
     runs-on: windows-latest
-    # Pushes to main sign with the EV key, whose service account (coder-ci)
-    # only trusts jobs in code-signing. Merge queue builds run the queued PR's
-    # code, so they get no environment and stay unsigned.
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'code-signing' || '' }}
-    permissions:
-      contents: read
-      id-token: write # GCP workload identity for Windows code signing
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -1438,22 +1429,8 @@ jobs:
           bun --version
           magick --version | head -1
       - run: bun run build
-      - name: Setup code signing
-        id: signing
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: ./.github/actions/setup-windows-signing
-        with:
-          ev_signing_cert: ${{ secrets.EV_SIGNING_CERT }}
-          gcp_workload_id_provider: ${{ vars.GCP_WORKLOAD_ID_PROVIDER }}
-          gcp_service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
       - name: Package for Windows
         run: make dist-win
-        env:
-          # EV signing environment variables (used by custom sign script if configured)
-          EV_KEYSTORE: ${{ vars.EV_KEYSTORE }}
-          EV_KEY: ${{ vars.EV_KEY }}
-          EV_TSA_URL: ${{ vars.EV_TSA_URL }}
-          GCLOUD_ACCESS_TOKEN: ${{ steps.signing.outputs.gcloud_access_token }}
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: build-windows
