@@ -340,6 +340,7 @@ struct BackupSettingsView: View {
                             .textStyle(.code, size: 14)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .inputFieldChrome()
                     }
                 }
                 .disabled(busy)
@@ -387,6 +388,7 @@ struct BackupSettingsView: View {
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
                 .disabled(busy)
+                .inputFieldChrome()
         }
         .padding(.vertical, 6)
     }

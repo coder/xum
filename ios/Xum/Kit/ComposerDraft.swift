@@ -46,6 +46,18 @@ final class ComposerDraft {
     var unresolvedCount: Int { pendingSends.filter { isUnresolved($0.sendId) }.count }
     /// A send the backend did not accept, with its reason (its text is back in the composer).
     var onNotAccepted: ((_ reason: String, _ sendId: String) -> Void)?
+    /// Sends still unresolved when the retries ran out, until their receiver answers. They stay
+    /// pending: the backend holds them and removes one only on that answer, so the next lookup
+    /// (Retry, a reconnect, a reload, a new send) still settles them. Giving up locally could
+    /// send the text twice or lose it (#8338).
+    private var unconfirmedSendIds: Set<String> = []
+    private var retriesRanOut = false
+    var onUnconfirmed: ((_ sendIds: Set<String>) -> Void)?
+
+    /// The lookups for this send ran out and none is running: "Couldn't confirm", with Retry.
+    func isUnconfirmed(_ sendId: String) -> Bool {
+        retriesRanOut && unconfirmedSendIds.contains(sendId) && retains(sendId)
+    }
 
     static let retryLimit = 5
     static let writeDelay: Duration = .milliseconds(400)
@@ -535,9 +547,11 @@ final class ComposerDraft {
     /// staged-file notice or a skill invocation overrides it) with the attachments' file parts.
     /// Returns once the draft holds the send (the composer is usable again at once); throws only
     /// when nothing was taken. Whether the backend accepted it arrives later through the draft, and
-    /// `onNotAccepted` says why it did not.
+    /// `onNotAccepted` says why it did not. `taken` runs with the send's id in the step that clears
+    /// the composer.
     @discardableResult
-    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue]) async throws -> String? {
+    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue],
+              taken onTaken: (String) -> Void = { _ in }) async throws -> String? {
         // The receiver lookup comes before the text leaves the composer, so a second tap while it
         // runs would send the same text again under another id.
         guard !lookingUpReceiver else { return nil }
@@ -582,6 +596,7 @@ final class ComposerDraft {
         // The composer shows what the user types from here on; the draft write takes the sent text.
         let after = typedAfter ? String(visible.dropFirst(sentText.count)) : edited ? visible : ""
         text = after
+        onTaken(sendId)
         edit += 1
         let taken = edit
         let missing = sent.filter { a in !attachments.contains { $0.id == a.id } }
@@ -635,9 +650,14 @@ final class ComposerDraft {
         unconfirmed.removeValue(forKey: send.sendId)
         settling[send.sendId] = .some(nil)
         await resolve()
-        let status = settling.removeValue(forKey: send.sendId) ?? nil
-        if status == "not-accepted", !discardedIds.contains(send.sendId) {
-            onNotAccepted?(reply ?? "The server did not take the message.", send.sendId)
+        reportRefusal(send.sendId, reply: reply)
+    }
+
+    /// Reads the answer the lookup after an attempt recorded, and reports a refusal once.
+    private func reportRefusal(_ sendId: String, reply: String?) {
+        let status = settling.removeValue(forKey: sendId) ?? nil
+        if status == "not-accepted", !discardedIds.contains(sendId) {
+            onNotAccepted?(reply ?? "The server did not take the message.", sendId)
         }
     }
 
@@ -682,6 +702,7 @@ final class ComposerDraft {
         if !retriesStopped || afterStop {
             retriesStopped = false
             retryAttempt = 0
+            retriesRanOut = false
         }
         Task { await resolve() }
     }
@@ -729,6 +750,8 @@ final class ComposerDraft {
         let candidates = pendingSends.filter { !issuing.contains($0.sendId) }
         let undoneIds = undone.keys.filter { !issuing.contains($0) }
         guard !candidates.isEmpty || !undoneIds.isEmpty else { return }
+        // Unconfirmed sends refused now: no attempt is left to report them (reportRefusal).
+        var refused: [String] = []
         do {
             let v = try await call("drafts/resolveSends", ["scope": scope, "exceptSendIds": .array(issuing.map { .string($0) })])
             if let r = v["receiverId"]?.string { receiverId = r }
@@ -737,18 +760,30 @@ final class ComposerDraft {
                 lastStatus[id] = status
                 if settling[id] != nil { settling[id] = .some(status) }
                 if status != "unknown" { undone.removeValue(forKey: id) }
+                if status != "unknown", unconfirmedSendIds.remove(id) != nil, status == "not-accepted",
+                   settling[id] == nil, !discardedIds.contains(id) {
+                    refused.append(id)
+                }
             }
         } catch {
             for c in candidates { lastStatus[c.sendId] = "failed" }
         }
         // The backend applied the answers to the draft: read it (the subscription may lag).
         if let v = try? await call("drafts/get", ["scope": scope]) { applyView(v) }
+        for id in refused { onNotAccepted?("The server did not take the message.", id) }
         scheduleRetry()
     }
 
     private func scheduleRetry() {
-        guard retryTask == nil, !retriesStopped, retryAttempt < Self.retryLimit else { return }
-        guard pendingSends.contains(where: { isUnresolved($0.sendId) }) else { return }
+        guard retryTask == nil, !retriesStopped else { return }
+        let unresolved = Set(pendingSends.map(\.sendId).filter(isUnresolved))
+        guard !unresolved.isEmpty else { return }
+        guard retryAttempt < Self.retryLimit else {
+            retriesRanOut = true
+            unconfirmedSendIds.formUnion(unresolved)
+            onUnconfirmed?(unresolved)
+            return
+        }
         let delay = retryDelay(retryAttempt)
         retryAttempt += 1
         retryTask = Task { [weak self] in
@@ -760,8 +795,10 @@ final class ComposerDraft {
     }
 
     private func retrySends() async {
+        // A refusal of a re-sent message is reported like one of its first attempt.
+        var replies: [(sendId: String, reply: String?)] = []
         for send in pendingSends where isUnresolved(send.sendId) && lastStatus[send.sendId] == "unknown" {
-            if retriesStopped { return }
+            if retriesStopped { break }
             do {
                 let receiver = try await currentReceiver()
                 if send.receiverId != receiver {
@@ -772,19 +809,27 @@ final class ComposerDraft {
                 // Never sent (lost draft-write reply): moving it is enough, the lookup refuses it.
                 if undone[send.sendId] != nil { continue }
                 // Stop can land during the awaits above.
-                if retriesStopped { return }
+                if retriesStopped { break }
                 issuing.insert(send.sendId)
                 resending[send.sendId] = receiver
                 defer {
                     issuing.remove(send.sendId)
                     resending.removeValue(forKey: send.sendId)
                 }
-                _ = try? await call("workspace/sendMessage", await sendMessageBody(send))
+                var reply: String?
+                do {
+                    _ = try await call("workspace/sendMessage", await sendMessageBody(send))
+                } catch {
+                    reply = error.localizedDescription
+                }
+                settling[send.sendId] = .some(nil)
+                replies.append((send.sendId, reply))
             } catch {
                 // The lookup below decides what happened to it.
             }
         }
         if !retriesStopped { await resolve() }
+        for r in replies { reportRefusal(r.sendId, reply: r.reply) }
     }
 
     /// Stop: no automatic re-send or lookup until the next load, reconnect or send. A send or

@@ -3386,6 +3386,8 @@ export class WorkspaceService
   };
   /** Cancels running /refine passes before removal deletes the session dir; wired post-construction (RefineService is built later). */
   private refinePassCanceller?: { cancelInFlightRefinePass(workspaceId: string): Promise<void> };
+  /** Prompt-cache keep-warm: a history change that replaces the prompt drops its prefix. */
+  private promptCacheKeepWarm?: { forget(workspaceId: string): void };
   /** Aborts a running status page agent pass before removal deletes the session dir; wired post-construction. */
   private statusPageAgentCanceller: { cancelInFlightPass(workspaceId: string): Promise<void> } = {
     cancelInFlightPass: () => Promise.resolve(),
@@ -4165,6 +4167,19 @@ export class WorkspaceService
     cancelInFlightPass(workspaceId: string): Promise<void>;
   }): void {
     this.statusPageAgentCanceller = service;
+  }
+
+  setPromptCacheKeepWarm(service: { forget(workspaceId: string): void }): void {
+    this.promptCacheKeepWarm = service;
+  }
+
+  /**
+   * The workspace's prompt is no longer the one its last request sent (clear, reset, start
+   * here, rollover, a replaced history) or the workspace goes away: its cached prefix must not
+   * be refreshed again.
+   */
+  private forgetPromptCachePrefix(workspaceId: string): void {
+    this.promptCacheKeepWarm?.forget(workspaceId);
   }
 
   /**
@@ -5332,8 +5347,10 @@ export class WorkspaceService
           args.workspacePath,
           args.runtimeConfig
         ),
-      onContextWindowRollover: () =>
-        this.contextMutationGate.advanceContextMutationEpoch(workspaceId),
+      onContextWindowRollover: () => {
+        this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+        this.forgetPromptCachePrefix(workspaceId);
+      },
       onCompactionComplete: (metadata) => {
         this.schedulePostCompactionMetadataRefresh(workspaceId);
         // Compaction marks a long session with accumulated learnings: harvest
@@ -5479,6 +5496,8 @@ export class WorkspaceService
 
   public disposeSession(workspaceId: string): Promise<void> {
     const trimmed = workspaceId.trim();
+    // Archive and removal end here: the workspace's cached prefix is never refreshed again.
+    this.forgetPromptCachePrefix(trimmed);
     const transientSession = this.transientStartupRecoverySessions.get(trimmed);
     const session = this.sessions.get(trimmed);
     const subscriptions = this.sessionSubscriptions.get(trimmed);
@@ -16524,6 +16543,7 @@ export class WorkspaceService
         onTurnAdmissionCommitted: () => sessionInvisiblePreflight.release(),
         onContextWindowRollover: () => {
           this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+          this.forgetPromptCachePrefix(workspaceId);
           admissionEpoch = this.contextMutationGate.epoch(workspaceId);
         },
         synthetic: internal?.synthetic,
@@ -18386,6 +18406,8 @@ export class WorkspaceService
       await clearPendingBranchSummary(workspaceId);
     }
 
+    // The first rows of the prompt changed (or all of it went): the old prefix is stale.
+    this.forgetPromptCachePrefix(workspaceId);
     const deletedSequences = truncateResult.data;
     if (deletedSequences.length > 0) {
       const deleteMessage: DeleteMessage = {
@@ -18529,6 +18551,7 @@ export class WorkspaceService
       // be admitted afterwards (their content references the discarded
       // context).
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+      this.forgetPromptCachePrefix(workspaceId);
       // r43: drop any settled-but-unconsumed branch-summary registration —
       // its row now sits behind the new boundary, and the next send would
       // otherwise re-emit that pre-reset summary into the live transcript.
@@ -18790,6 +18813,7 @@ export class WorkspaceService
         if (!clearResult.success) {
           return Err(`Failed to clear history: ${clearResult.error}`);
         }
+        this.forgetPromptCachePrefix(workspaceId);
         if (!isCompaction) {
           // r41: the destructive replacement is durable — refuse sends that
           // entered before it (see ContextMutationGate.contextMutationEpochs).
@@ -18869,6 +18893,7 @@ export class WorkspaceService
         return Err("History append refused: its precondition no longer holds.");
       }
 
+      this.forgetPromptCachePrefix(workspaceId);
       this.sessions.get(workspaceId)?.clearUsageState();
 
       // Emit through the session so ORPC subscriptions receive the events

@@ -848,6 +848,7 @@ struct AddPluginView: View {
                 .submitLabel(.go)
                 .onSubmit { Task { await add.preview(nil, s) } }
                 .disabled(add.busy)
+                .inputFieldChrome()
         }
         .padding(.vertical, 4)
     }

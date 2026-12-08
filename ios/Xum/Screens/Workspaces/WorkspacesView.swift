@@ -118,7 +118,7 @@ struct WorkspacesView: View {
             }
             ForEach(sections) { section in
                 Section {
-                    ForEach(section.items) { w in rootRow(w, list: list) }
+                    ForEach(list.visibleItems(section)) { w in rootRow(w, list: list) }
                     ForEach(list.tierHeaders(section)) { header in
                         AgeTierRow(header: header, sidebar: sidebar) {
                             list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
@@ -129,7 +129,7 @@ struct WorkspacesView: View {
                         }
                     }
                 } header: {
-                    sectionHeader(section, first: section.id == sections.first?.id)
+                    sectionHeader(section, first: section.id == sections.first?.id, list: list)
                 }
             }
             if filter == .all {
@@ -182,8 +182,30 @@ struct WorkspacesView: View {
         }
     }
 
+    /// Tapping a header collapses or expands its section (the web sidebar's project toggle).
+    private func sectionHeader(_ section: WorkspaceSection, first: Bool, list: WorkspaceListStore) -> some View {
+        let open = list.isSectionExpanded(section.id)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.2)) { list.toggleExpanded(WorkspaceListStore.sectionKey(section.id), showing: open) }
+        } label: {
+            HStack(spacing: XumMetrics.space4) {
+                sectionLabel(section, first: first)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .foregroundStyle(XumColor.contentSecondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(section.title), \(section.allItems.count)")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityAddTraits(.isHeader)
+    }
+
     /// The first header ends "As of <relative>" while offline: the rows are what the server last sent.
-    @ViewBuilder private func sectionHeader(_ section: WorkspaceSection, first: Bool) -> some View {
+    @ViewBuilder private func sectionLabel(_ section: WorkspaceSection, first: Bool) -> some View {
         let base = "\(section.title) · \(section.allItems.count)"
         if first, let offline {
             // Ticks with the Offline card's "Last answered" line so the two never disagree.
@@ -366,9 +388,13 @@ struct WorkspaceRow: View {
 
     private var time: String { RelativeTime.short(activity?.recency ?? workspace.createdAt) }
 
+    /// AgentListItem's pin mark; the flat list's avatar rows show pinning by their section instead.
+    var showsPin: Bool { workspace.isPinned && badge == nil && !compact }
+
     /// "<title>, <status>, <project>, <time>" (docs/03 §1).
     var accessibilityText: String {
         var parts = [workspace.displayName, mark.label, badge?.name ?? (workspace.isScratch ? "Chats" : workspace.projectName), time]
+        if showsPin { parts.append("Pinned") }
         if unread { parts.append("Unread") }
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
     }
@@ -392,10 +418,17 @@ struct WorkspaceRow: View {
                 if unread { StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread") }
             } else {
                 VStack(alignment: .trailing, spacing: 5) {
-                    Text(time)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .monospacedDigit()
+                    HStack(spacing: XumMetrics.space4) {
+                        if showsPin {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        Text(time)
+                            .textStyle(.caption)
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(XumColor.contentSecondary)
                     if unread {
                         StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
                     } else if let diff, diff.added + diff.removed > 0 {

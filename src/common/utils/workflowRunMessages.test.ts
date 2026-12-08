@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import { describeFailedWorkflowRunRecovery } from "./workflowRetryEligibility";
 import {
@@ -7,6 +8,8 @@ import {
   buildWorkflowRunToolPart,
   isTerminalWorkflowRunToolOutput,
   stripWorkflowRunRecordForModel,
+  textContainsWorkflowResultPayload,
+  WORKFLOW_RESULT_XML_TAG,
 } from "./workflowRunMessages";
 
 const run: WorkflowRunRecord = {
@@ -28,7 +31,65 @@ const run: WorkflowRunRecord = {
   steps: [],
 };
 
+function resultMessage(result: unknown): string {
+  return buildWorkflowResultContextMessage({
+    rawCommand: "workflow_run demo.js",
+    name: "demo.js",
+    runId: run.id,
+    status: "completed",
+    result,
+    run,
+  });
+}
+
+function parsePayload(message: string): Record<string, unknown> {
+  const open = `<${WORKFLOW_RESULT_XML_TAG}>\n`;
+  const start = message.indexOf(open) + open.length;
+  const end = message.indexOf(`\n</${WORKFLOW_RESULT_XML_TAG}>`);
+  return JSON.parse(message.slice(start, end)) as Record<string, unknown>;
+}
+
 describe("workflowRunMessages", () => {
+  test("a small result is inlined whole", () => {
+    const result = { reportMarkdown: "done", structuredOutput: { ok: true }, extra: [1, 2] };
+    expect(parsePayload(resultMessage(result))).toEqual({
+      workflow: { name: "demo.js", runId: run.id, status: "completed" },
+      reportMarkdown: "done",
+      structuredOutput: { ok: true },
+      result: { extra: [1, 2] },
+    });
+  });
+
+  test("a long report is paged with the task_await call for the next page", () => {
+    const report = "r".repeat(TOOL_TEXT_PAGE_MAX_CHARS + 10);
+    const payload = parsePayload(resultMessage({ reportMarkdown: report }));
+
+    expect(payload.reportMarkdown).toBe(report.slice(0, TOOL_TEXT_PAGE_MAX_CHARS));
+    expect(payload.nextCharOffset).toBe(TOOL_TEXT_PAGE_MAX_CHARS);
+    expect(payload.note).toContain(
+      `task_await(task_ids: ["${run.id}"], timeout_secs: 0, offset_chars: ${TOOL_TEXT_PAGE_MAX_CHARS})`
+    );
+  });
+
+  test("an oversized structuredOutput or result is replaced by its size and fetch call", () => {
+    const big = { rows: "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS) };
+    const message = resultMessage({ reportMarkdown: "done", structuredOutput: big, extra: big });
+    const payload = parsePayload(message);
+    const chars = JSON.stringify(big).length;
+
+    expect(message.length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS);
+    expect(payload.reportMarkdown).toBe("done");
+    expect(payload.structuredOutput).toMatchObject({ omitted: true, chars });
+    expect(payload.result).toMatchObject({
+      omitted: true,
+      chars: JSON.stringify({ extra: big }).length,
+    });
+    const notes = [payload.structuredOutput, payload.result] as Array<{ note: string }>;
+    expect(notes[0].note).toContain(`task_await(task_ids: ["${run.id}"], timeout_secs: 0)`);
+    expect(notes[1].note).toContain(`workflow_resume(run_id: "${run.id}")`);
+    expect(textContainsWorkflowResultPayload(message, run.id)).toBe(true);
+  });
+
   test.each(["workflow_run", "workflow_resume"])("recognizes terminal %s output", (toolName) => {
     expect(
       isTerminalWorkflowRunToolOutput(

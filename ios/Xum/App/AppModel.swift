@@ -399,8 +399,10 @@ final class AppModel {
         reschedule()
     }
 
-    /// App launch and every return to the foreground probe all servers.
+    /// App launch and every return to the foreground probe all servers, and reconnect an open
+    /// chat whose stream went silent while the app was away.
     func appBecameActive() {
+        chatStores.values.forEach { $0.checkStream() }
         lastAllChecked = Date()
         Task {
             await servers.refreshAll()
@@ -761,6 +763,7 @@ final class AppModel {
             unsavedDrafts[workspaceId] = nil
             s.draft.carryOver(u.draft)
         }
+        if let f = sendingFirstMessages[workspaceId], f.serverID == servers.currentID { s.showFirstSend(f.sendId, text: f.text) }
         s.start()
         return s
     }
@@ -891,6 +894,15 @@ final class AppModel {
         var serverID: String?
     }
 
+    /// A first message while its send runs: the chat shows it as sending from the moment it
+    /// opens, as the web's pending initial message, instead of nothing until the server's row.
+    private struct SendingFirstMessage {
+        var sendId: String
+        var text: String
+        var serverID: String?
+    }
+    private var sendingFirstMessages: [String: SendingFirstMessage] = [:]
+
     /// The unsent first message of each workspace, until its chat takes it.
     private(set) var unsentFirstMessages: [String: UnsentFirstMessage] = [:]
     func takeUnsentFirstMessage(_ workspaceId: String) -> UnsentFirstMessage? {
@@ -908,8 +920,13 @@ final class AppModel {
                                 selection: [String: JSONValue]) {
         // `selection`: the reasoning, speed and Auto options (AgentDefaults.Selection.sendOptions).
         let opts = selection.merging(["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]) { _, new in new }
+        let sendId = UUID().uuidString.lowercased()
+        sendingFirstMessages[id] = SendingFirstMessage(sendId: sendId, text: message, serverID: serverID)
         Task {
-            if let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts) {
+            let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts, sendId: sendId)
+            sendingFirstMessages[id] = nil
+            if chatsServerID == serverID { chatStores[id]?.endFirstSend(sendId, accepted: unsent == nil) }
+            if let unsent {
                 unsentFirstMessages[id] = UnsentFirstMessage(reason: unsent.reason, text: unsent.text, serverID: serverID)
             }
         }

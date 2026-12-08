@@ -34,6 +34,7 @@ export const TIMELINE_EVENT_KINDS = [
   "agent.plan_proposed",
   "agent.notified",
   "cache.prefix_break",
+  "cache.cold_start",
 ] as const;
 
 export const TimelineEventKindSchema = z.enum(TIMELINE_EVENT_KINDS);
