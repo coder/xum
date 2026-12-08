@@ -86,6 +86,40 @@ describe("KeyedTurnQueue", () => {
     expect(events).toEqual(["start-first", "end-first", "start-last"]);
   });
 
+  it("never starts a waiter whose signal aborts after the job ahead ended but before its own job is called", async () => {
+    // Each offset aborts the waiter a different number of microtasks after the job ahead ends,
+    // so some offset lands in the handoff between the wait ending and the job being called.
+    const outcomes = new Set<string>();
+    for (let offset = 0; offset <= 8; offset++) {
+      const queue = new KeyedTurnQueue();
+      const ahead = deferred();
+      const waiter = new AbortController();
+      const abortedWhenStarted: boolean[] = [];
+      const first = queue.run("owner", new AbortController().signal, () => ahead.opened);
+      const second = queue.run("owner", waiter.signal, () => {
+        abortedWhenStarted.push(waiter.signal.aborted);
+        return Promise.resolve("ran");
+      });
+      await settle();
+
+      ahead.open();
+      for (let tick = 0; tick < offset; tick++) await Promise.resolve();
+      waiter.abort();
+      await first;
+      const result = await second;
+
+      const ran = abortedWhenStarted.length > 0;
+      outcomes.add(ran ? "ran" : "cancelled");
+      expect({ offset, abortedWhenStarted, result }).toEqual(
+        ran
+          ? { offset, abortedWhenStarted: [false], result: "ran" }
+          : { offset, abortedWhenStarted: [], result: null }
+      );
+    }
+    // The offsets cross the handoff: early aborts cancel the waiter and late ones find it running.
+    expect([...outcomes].sort()).toEqual(["cancelled", "ran"]);
+  });
+
   it("does not start a job whose signal had already aborted, even on an idle key", async () => {
     const queue = new KeyedTurnQueue();
     const aborted = AbortSignal.abort();
