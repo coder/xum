@@ -477,6 +477,71 @@ struct SendingRowTests {
         #expect(ledger.load().isEmpty)
     }
 
+    /// The same when the draft's first view lists attachment metadata only: the copies come
+    /// once the payloads load.
+    @Test func aRestoreWhoseWriteNeverLandedWaitsForThePayloads() async throws {
+        let server = FakeServer()
+        let ledger = GivenUpLedger.memory()
+        let before = store(server, ledger: ledger, failUpdates: { true })
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(before, "hello", attachments: [image]).value
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        before.draft.stop()
+        let s = store(server, ledger: ledger)
+        let metadata: [JSONValue] = [["id": .string(image.id), "kind": "provider", "mediaType": "image/png"]]
+        s.draft.applyEvent(["type": "snapshot", "drafts": [["scope": ["kind": "workspace", "workspaceId": "ws"], "revision": 1, "text": "",
+                                                            "attachments": .array(metadata), "pendingSends": .array(server.pendingSends)]]])
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        #expect(s.draft.visibleAttachments.map(\.kind) == [image.kind])
+    }
+
+    /// A late row takes a given-up send's copy back, but the app quits before that is saved:
+    /// the next store takes it back again.
+    @Test func aTakeBackWhoseWriteNeverLandedIsDoneAgainAfterARelaunch() async throws {
+        let server = FakeServer()
+        let ledger = GivenUpLedger.memory()
+        var offline = false
+        let before = store(server, ledger: ledger, failUpdates: { offline })
+        try await send(before, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "hello")
+        offline = true
+        before.apply(userRow("u1", "hello", sendIds: [id]))
+        #expect(before.draft.text.isEmpty)
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        before.draft.stop()
+        #expect(server.text == "hello")
+        let s = store(server, ledger: ledger)
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(s.draft.text.isEmpty)
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text.isEmpty)
+        #expect(ledger.load().isEmpty)
+    }
+
+    /// The replay shows a pending send's row before the draft loads: the send landed, so running
+    /// out of lookups does not report it.
+    @Test func aRowSeenBeforeTheDraftLoadsCountsAsLanded() async throws {
+        let server = FakeServer()
+        server.pendingSends = [["sendId": "s1", "receiverId": "r1", "text": "hello", "attachmentIds": [],
+                                "request": ["message": "hello", "options": [:]]]]
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        let s = store(server)
+        s.apply(userRow("u1", "hello", sendIds: ["s1"]))
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(s.notSent == nil)
+        #expect(s.draft.text.isEmpty)
+    }
+
     /// The backend answers at last that it took a given-up send: the copy in the composer goes.
     @Test func aGivenUpSendTheServerTookTakesItsTextBack() async throws {
         let server = FakeServer()

@@ -113,15 +113,20 @@ final class ComposerDraft {
         var send: PendingSend
         /// Original attachment id: id of its copy in the composer.
         var copies: [String: String]
-        /// The edits that put it back, until a write saves them (nil: saved).
-        var restoredAt: (text: Int, attachments: Int)? = (0, 0)
+        var phase: GivenUpLedger.Phase = .given
+        /// The edits a write has to save: the restore (given) or the removal of the copy (taken,
+        /// returned), whose record goes once saved. Nil: saved.
+        var unsavedAt: (text: Int, attachments: Int)? = (.max, .max)
+        /// Adopted with its restore or removal not saved: done again once the attachment
+        /// payloads are there.
+        var redoPending = false
     }
-    /// Send ids a chat row or the queue showed, this draft's or not.
+    /// Send ids a chat row or the queue showed, before this draft loaded too: their requests
+    /// reached a receiver.
     private var seen: Set<String> = []
+    private var savedLedger: [String: GivenUpLedger.Entry]?
     /// A replay reached `caught-up`: a row it did not show is not coming.
     private var replayed = false
-    /// Sends of this draft a chat row or the queue showed: their request reached a receiver.
-    private var arrived: Set<String> = []
     private var resolving: Task<Void, Never>?
     private var rerun = false
     private var retryTask: Task<Void, Never>?
@@ -251,26 +256,43 @@ final class ComposerDraft {
         dropReturnedDiscards()
         if first { adoptGivenUp() }
         settleGivenUp()
+        redoPendingGivenUp()
         if first { dropUnsettledGivenUp() }
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
-        arrived = arrived.filter(retains)
     }
 
     /// Sends an earlier draft of this chat gave up (a reopened chat or a relaunch): still not
     /// sent again, and their copies still go once the backend takes or returns them, including
-    /// sends another client resolved meanwhile. A restore whose write never landed is put back.
+    /// sends another client resolved meanwhile. A restore or a removal of a copy whose write
+    /// never landed is done again.
     private func adoptGivenUp() {
         let ledger = givenUpLedger.load()
+        savedLedger = ledger
         guard !ledger.isEmpty else { return }
         for (id, e) in ledger {
-            let send = pendingSends.first { $0.sendId == id }
-                ?? PendingSend(sendId: id, receiverId: "", text: e.text, request: .null, attachmentIds: e.attachmentIds)
-            givenUp[id] = GivenUp(send: send, copies: e.copies, restoredAt: e.saved ? nil : (0, 0))
+            let pending = pendingSends.first { $0.sendId == id }
+            var g = GivenUp(send: pending ?? PendingSend(sendId: id, receiverId: "", text: e.text, request: .null, attachmentIds: e.attachmentIds),
+                            copies: e.copies, phase: e.phase, unsavedAt: e.saved ? nil : (.max, .max))
+            g.redoPending = !e.saved && (g.phase != .given || pending != nil)
+            givenUp[id] = g
         }
-        restore(pendingSends.map(\.sendId).filter { ledger[$0]?.saved == false }, onlyMissing: true)
         for id in ledger.keys where seen.contains(id) { takeBack(id) }
-        noteSaved()
-        saveGivenUp()
+        syncLedger()
+    }
+
+    /// Adopted work a write never saved, once the attachment payloads are there: restores and
+    /// removals of copies.
+    private func redoPendingGivenUp() {
+        guard !payloadsPending, givenUp.values.contains(where: \.redoPending) else { return }
+        for (id, g) in givenUp where g.redoPending && g.phase != .given {
+            givenUp[id]?.redoPending = false
+            if g.phase == .taken { removeCopy(g) } else { removeReturnedCopy(g) }
+            givenUp[id]?.unsavedAt = (edit, attachEdit)
+        }
+        let ids = pendingSends.map(\.sendId).filter { givenUp[$0]?.redoPending == true }
+        for id in ids { givenUp[id]?.redoPending = false }
+        restore(ids, onlyMissing: true)
+        syncLedger()
     }
 
     /// Puts given-up sends back in front of the composer, in send order: their texts and copies
@@ -292,37 +314,34 @@ final class ComposerDraft {
             givenUp[id] = g
         }
         // Recorded before the copies show: a relaunch in between must not send them again.
-        saveGivenUp()
+        syncLedger()
         setText(texts.reversed().reduce(text) { Self.join($1, $0) })
         addAttachmentsInFront(files)
-        for id in ids { givenUp[id]?.restoredAt = (edit, attachEdit) }
+        for id in ids { givenUp[id]?.unsavedAt = (edit, attachEdit) }
+        syncLedger()
     }
 
-    /// Restores a write has saved: from now on the stored draft is the truth (an edit of the
-    /// restored text sticks).
-    private func noteSaved() {
-        var changed = false
-        for (id, g) in givenUp {
-            guard let r = g.restoredAt, savedEdit >= r.text, savedAttachEdit >= r.attachments else { continue }
-            givenUp[id]?.restoredAt = nil
-            changed = true
+    /// Marks the edits a write saved and keeps the ledger in step: a saved restore makes the
+    /// stored draft the truth (an edit of the restored text sticks), a saved removal ends the record.
+    private func syncLedger() {
+        for (id, g) in givenUp where !g.redoPending {
+            guard let r = g.unsavedAt, savedEdit >= r.text, savedAttachEdit >= r.attachments else { continue }
+            if g.phase == .given { givenUp[id]?.unsavedAt = nil } else { givenUp.removeValue(forKey: id) }
         }
-        if changed { saveGivenUp() }
-    }
-
-    private func saveGivenUp() {
-        givenUpLedger.save(givenUp.mapValues {
-            GivenUpLedger.Entry(text: $0.send.text, attachmentIds: $0.send.attachmentIds, copies: $0.copies, saved: $0.restoredAt == nil)
-        })
+        let ledger = givenUp.mapValues {
+            GivenUpLedger.Entry(text: $0.send.text, attachmentIds: $0.send.attachmentIds, copies: $0.copies, phase: $0.phase, saved: $0.unsavedAt == nil)
+        }
+        guard ledger != savedLedger else { return }
+        savedLedger = ledger
+        givenUpLedger.save(ledger)
     }
 
     /// After a replay, a given-up send the backend no longer holds that neither came back nor
     /// showed a row: its copy stays, as nothing tells which way it went.
     private func dropUnsettledGivenUp() {
         guard replayed, loaded else { return }
-        let before = givenUp.count
-        givenUp = givenUp.filter { id, _ in pendingSends.contains { $0.sendId == id } }
-        if givenUp.count != before { saveGivenUp() }
+        givenUp = givenUp.filter { id, g in g.phase != .given || pendingSends.contains { $0.sendId == id } }
+        syncLedger()
     }
 
     /// The chat's replay reached `caught-up`.
@@ -336,32 +355,48 @@ final class ComposerDraft {
     /// unless a write of that copy came after), so the copy goes where both show. With no answer
     /// seen here (another client resolved it), a doubled copy is the return, and a row the take.
     private func settleGivenUp() {
-        let before = givenUp.count
-        for (id, g) in givenUp where !pendingSends.contains(where: { $0.sendId == id }) {
+        for (id, g) in givenUp where g.phase == .given && !pendingSends.contains(where: { $0.sendId == id }) {
             if lastStatus[id] == "accepted" {
                 takeBack(id)
-                continue
+            } else if removeReturnedCopy(g) || lastStatus[id] == "not-accepted" {
+                ended(id, as: .returned)
             }
-            // Block by block: the backend puts a batch of refused texts in front of the copies.
-            let once = Self.removingFirstBlocks(text, g.send.text)
-            let doubled = once.map { Self.holdsBlocks($0, g.send.text) } ?? false
-            let shown = Set(visibleAttachments.map(\.id))
-            let filesBack = g.send.attachmentIds.contains(where: shown.contains)
-            guard doubled || filesBack || lastStatus[id] == "not-accepted" else { continue }
-            givenUp.removeValue(forKey: id)
-            if doubled, let once { setText(once) }
-            if filesBack { removeCopies(g) }
         }
-        if givenUp.count != before { saveGivenUp() }
+        syncLedger()
     }
 
     /// A given-up send that reached the chat after all: its copy leaves the composer.
     private func takeBack(_ sendId: String) {
-        guard let g = givenUp.removeValue(forKey: sendId) else { return }
-        saveGivenUp()
+        guard let g = givenUp[sendId], g.phase == .given else { return }
+        removeCopy(g)
+        ended(sendId, as: .taken)
+        syncLedger()
+        onSentAfterAll?(sendId)
+    }
+
+    /// The record stays until a write saves the removal of the copy.
+    private func ended(_ id: String, as phase: GivenUpLedger.Phase) {
+        givenUp[id]?.phase = phase
+        givenUp[id]?.redoPending = false
+        givenUp[id]?.unsavedAt = (edit, attachEdit)
+    }
+
+    private func removeCopy(_ g: GivenUp) {
         setText(Self.removingFirstBlocks(text, g.send.text) ?? Self.removeSentText(text, g.send.text))
         removeCopies(g)
-        onSentAfterAll?(sendId)
+    }
+
+    /// Where the backend's text or attachments show next to the copy, the copy goes (block by
+    /// block: the backend puts a batch of refused texts in front of the copies). Whether they did.
+    @discardableResult
+    private func removeReturnedCopy(_ g: GivenUp) -> Bool {
+        let once = Self.removingFirstBlocks(text, g.send.text)
+        let doubled = once.map { Self.holdsBlocks($0, g.send.text) } ?? false
+        let shown = Set(visibleAttachments.map(\.id))
+        let filesBack = g.send.attachmentIds.contains(where: shown.contains)
+        if doubled, let once { setText(once) }
+        if filesBack { removeCopies(g) }
+        return doubled || filesBack
     }
 
     private func removeCopies(_ g: GivenUp) {
@@ -649,7 +684,7 @@ final class ComposerDraft {
             let v = try await call("drafts/update", .object(body))
             if wroteText, edit == written { savedEdit = written }
             if wroteAttach, attachEdit == writtenAttach { savedAttachEdit = writtenAttach }
-            noteSaved()
+            syncLedger()
             applyReply(v)
         } catch {
             // Keep the change and try again, as the web store does.
@@ -865,7 +900,6 @@ final class ComposerDraft {
         seen.formUnion(ids)
         for id in ids {
             unconfirmed.removeValue(forKey: id)
-            if retains(id) { arrived.insert(id) }
             takeBack(id)
         }
     }
@@ -933,7 +967,7 @@ final class ComposerDraft {
     private func giveUp() {
         let sends = pendingSends.filter { send in
             isUnresolved(send.sendId) && givenUp[send.sendId] == nil && undone[send.sendId] == nil
-                && !arrived.contains(send.sendId) && !discardedIds.contains(send.sendId)
+                && !seen.contains(send.sendId) && !discardedIds.contains(send.sendId)
         }
         for send in sends { givenUp[send.sendId] = GivenUp(send: send, copies: [:]) }
         restore(sends.map(\.sendId), onlyMissing: false)
@@ -997,12 +1031,16 @@ final class ComposerDraft {
 /// Given-up sends of one chat by send id, kept past the draft that gave them up: a reopened chat
 /// or a relaunched app must not send them again, and still settles their copies.
 struct GivenUpLedger {
+    /// Given up with its copy in the composer, or settled with the copy's removal not saved yet.
+    enum Phase: String, Codable { case given, taken, returned }
+
     struct Entry: Codable, Equatable {
         var text: String
         var attachmentIds: [String]
         /// Original attachment id: id of its copy in the composer.
         var copies: [String: String]
-        /// A write saved the restored copy.
+        var phase: Phase
+        /// A write saved the restore (given) or the removal of the copy (taken, returned).
         var saved: Bool
     }
 
