@@ -36,9 +36,11 @@
  * support, and it keeps every one OpenAI does ("strict shape"). The gate returns a verdict for any
  * JSON value, the same on every call, and reports `$ref` in a schema position, a root
  * composition, a node holding both anyOf and oneOf, a composition beside properties whose branch
- * declares properties, a strict object
- * that requires a property it does not declare, a draft other than draft-07, the 2019 keywords
- * and OpenAI's size limits ("reported"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned function
+ * declares properties, a strict object that requires a property it does not declare, a draft
+ * other than draft-07, the 2019 keywords and OpenAI's size limits ("reported"). The host check
+ * compiles each schema text once per process, returns a result, and lists a rejection's errors by
+ * kind: missing required property, enum, type, any other kind, additional property ("host
+ * check"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned function
  * throws on a JSON value, and the installed OpenAI SDK builds a request from every MCP provider
  * schema ("no throw").
  *
@@ -60,17 +62,20 @@
  * that S accepts only through undeclared keys is outside the round trip; a value with an own
  * `valueOf` or `toString` key that const, enum or uniqueItems compares is outside the domain
  * (coder/xum#8294); a schema deeper than JSON.stringify can serialize is outside the domain; the
- * gate's error wording and paths are not checked; an MCP tool without an object inputSchema, which
- * no MCP server can produce, is outside the domain.
+ * gate's and the host's error wording and paths, and the order within a kind, are not checked; an
+ * MCP tool without an object inputSchema, which no MCP server can produce, is outside the domain.
  */
 
 import fc from "fast-check";
-import Ajv from "ajv";
+import Ajv, { type ValidateFunction } from "ajv";
 import { createOpenAI } from "@ai-sdk/openai";
 import { safeValidateTypes } from "@ai-sdk/provider-utils";
 import { dynamicTool, jsonSchema, type Tool } from "ai";
 import { differs, oracleProperty, pass, violation, type Verdict } from "@tanstack/oracles";
-import { validateJsonSchemaSubsetSchema } from "@/common/utils/jsonSchemaSubset";
+import {
+  validateJsonSchemaSubset,
+  validateJsonSchemaSubsetSchema,
+} from "@/common/utils/jsonSchemaSubset";
 import {
   sanitizeJsonSchemaForOpenAI,
   sanitizeMCPToolsForOpenAI,
@@ -92,6 +97,8 @@ const DECISIONS =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06: the MCP path keeps the nine keywords OpenAI documents as supported; the gate reports a root anyOf/oneOf in workflow schemas and the sanitizer leaves alone a composition branch that declares no properties; an explicit null on an optional field is kept wherever the original schema accepts null; the gate admits draft-07 only and reports any other $schema and the 2019 keywords (dependentRequired, dependentSchemas, unevaluatedProperties, prefixItems), and minProperties/maxProperties are stripped from the workflow provider schema; the gate reports workflow schemas over 10 nesting levels, 5,000 properties or 1,000 enum values; $ref is rejected only in schema positions; the MCP sanitizer drops propertyNames.";
 const DECIDED_0712 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
+const DECIDED_0812 =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema, a legacy parameters tool, and a declaredToolInputSchema call without an inputSchema are outside the domain (${DECIDED_0712}).`;
 const HOST_NULL =
   'workflowReportPayload.ts: "a `null` value for an optional non-nullable field means \\"the model omitted it\\""; mcpServerManager.ts sanitizeMCPToolArgs: "this null is our own artifact ... A null the schema does accept passes through" and "LLMs often fill optional parameters with \\"\\" instead of omitting them" (#2887).';
@@ -123,7 +130,7 @@ const reference = new Ajv({
   validateFormats: false,
   logger: false,
 });
-const referenceCache = new Map<string, ((value: unknown) => boolean) | null>();
+const referenceCache = new Map<string, ValidateFunction | null>();
 
 const RENAMED = new Map([
   ["__proto__", "\u0000proto"],
@@ -146,13 +153,12 @@ function renamed(value: unknown, key?: string): unknown {
 const plain = (value: unknown): unknown =>
   RENAMED_TEXT.test(JSON.stringify(value) ?? "") ? renamed(value) : value;
 
-function compiled(schema: unknown): ((value: unknown) => boolean) | null {
+function compiled(schema: unknown): ValidateFunction | null {
   const key = JSON.stringify(schema);
   if (!referenceCache.has(key)) {
-    let validate: ((value: unknown) => boolean) | null = null;
+    let validate: ValidateFunction | null = null;
     try {
-      const fn = reference.compile(plain(schema) as object | boolean);
-      validate = (value) => fn(plain(value)) === true;
+      validate = reference.compile(plain(schema) as object | boolean);
     } catch {
       validate = null;
     }
@@ -163,7 +169,17 @@ function compiled(schema: unknown): ((value: unknown) => boolean) | null {
 
 /** Whether draft-07 JSON Schema accepts `value`; a schema that does not compile accepts nothing. */
 function accepts(schema: unknown, value: unknown): boolean {
-  return compiled(schema)?.(value) ?? false;
+  return compiled(schema)?.(plain(value)) === true;
+}
+
+/** The keyword and message of each error draft-07 JSON Schema finds in `value`. */
+function referenceErrors(schema: unknown, value: unknown): { keyword: string; message: string }[] {
+  const validate = compiled(schema);
+  if (validate === null || validate(plain(value)) === true) return [];
+  return (validate.errors ?? []).map((error) => ({
+    keyword: error.keyword,
+    message: error.message ?? "",
+  }));
 }
 
 const acceptsNull = (schema: unknown): boolean => accepts(schema, null);
@@ -2825,6 +2841,308 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
+// "host check": the host compiles each schema text once, and lists a rejection's errors by kind.
+// ---------------------------------------------------------------------------------------------
+
+/** The error kinds, in the order the host must list them. */
+const ERROR_KINDS = [
+  "missing required property",
+  "enum",
+  "type",
+  "any other kind",
+  "additional property",
+] as const;
+const OTHER_KIND = ERROR_KINDS.indexOf("any other kind");
+const KEYWORD_KINDS: Record<string, number> = {
+  required: 0,
+  enum: 1,
+  type: 2,
+  additionalProperties: 4,
+};
+const keywordKind = (keyword: string): number =>
+  hasOwn(KEYWORD_KINDS, keyword) ? KEYWORD_KINDS[keyword] : OTHER_KIND;
+
+/**
+ * The kind of a host error, read from its message: the four kinds the host words itself, or a
+ * message the reference gives for another keyword on the same value. Undefined for a message
+ * that says neither, so a reworded error drops out of the order instead of being misread.
+ */
+function hostErrorKind(message: string, others: ReadonlySet<string>): number | undefined {
+  if (message === "Required property is missing") return 0;
+  if (message.startsWith("Expected one of: ")) return 1;
+  if (/^Expected [a-z ]+, got [a-z]+$/u.test(message)) return 2;
+  if (message === "Additional property is not allowed") return 4;
+  return others.has(message) ? OTHER_KIND : undefined;
+}
+
+interface HostHistory {
+  root: ObjectSpec;
+  seed: number;
+  /** Values to check besides the drawn ones: a constructed history names them. */
+  values: Json[];
+}
+interface HostPlan {
+  schema: JsonObject;
+  /** Values the host check sees: none when the gate reports the schema (agent_report refuses it). */
+  values: Json[];
+}
+/** What the host check returned for one value, both as the driver's text. */
+interface HostCall {
+  normalized: string;
+  result: string;
+}
+
+const hostHistory: fc.Arbitrary<HostHistory> = fc.record({
+  root: objectArb,
+  seed: fc.nat(),
+  values: fc.array(fc.jsonValue({ maxDepth: 3 }) as fc.Arbitrary<Json>, { maxLength: 3 }),
+});
+
+function resolveHost(history: HostHistory): HostPlan {
+  const schema: JsonObject = { ...objectSchemaOf(history.root), type: "object" };
+  if (gateReport(schema) !== undefined) return { schema, values: [] };
+  // Junk, nulls and omissions everywhere: a value the host rejects with several errors.
+  const r = random(history.seed ^ 0x2c1b3c6d);
+  const drawn = Array.from({ length: SCHEMA_VALUES }, () =>
+    draw(r, schema, { omit: 0.3, nulls: 0.3, junk: 0.3 })
+  );
+  return { schema, values: [...history.values, ...drawn] };
+}
+
+/** The kinds of the errors the reference finds in each value, as the host would normalize it. */
+const referenceKinds = (plan: HostPlan): Set<number>[] =>
+  plan.values.map(
+    (value) =>
+      new Set(
+        referenceErrors(plan.schema, lowerWorkflow(plan.schema, value)).map((error) =>
+          keywordKind(error.keyword)
+        )
+      )
+  );
+
+const HOST_STATES = [
+  "a value rejected with errors of several kinds",
+  "a value rejected with an enum and a type error",
+];
+function hostStates(plan: HostPlan): string[] {
+  const states = new Set<string>();
+  for (const kinds of referenceKinds(plan)) {
+    if (kinds.size > 1) states.add("a value rejected with errors of several kinds");
+    if (kinds.has(1) && kinds.has(2)) states.add("a value rejected with an enum and a type error");
+  }
+  return [...states];
+}
+
+/** A strict object with one property per error kind: a value can break all five at once. */
+const EVERY_KIND_ROOT = object(
+  [
+    required("a", leaf("string enum")),
+    optional("b", leaf("string with minLength")),
+    required("c", leaf("string")),
+    optional("kind", object([required("id", leaf("bounded number"))])),
+  ],
+  { extra: EXTRAS.indexOf("false") }
+);
+const HOST_VALUES: readonly { name: string; values: Json[] }[] = [
+  {
+    name: "a value that breaks every kind of rule",
+    // The second value: Ajv finds the other kind (minLength on b) before the type error on c.
+    values: [
+      { a: 3, b: "", x: 1 },
+      { a: "a", b: "", c: 5 },
+    ],
+  },
+  {
+    // Ajv finds a nested object's missing property after the errors of earlier properties.
+    name: "a nested missing property after errors of other kinds",
+    values: [
+      { a: 3, c: "s", kind: {} },
+      { a: "a", b: "", c: "s", kind: {} },
+      { a: "a", c: "s", kind: { id: 9 }, x: 1 },
+    ],
+  },
+];
+const hostConstructed = HOST_VALUES.map(({ name, values }) => ({
+  name,
+  enters: HOST_STATES,
+  build: (generated: HostHistory): HostHistory => ({
+    root: EVERY_KIND_ROOT,
+    seed: generated.seed,
+    values,
+  }),
+}));
+
+/** The first rejection the host check returned that is no result, or that lists a kind late. */
+function hostCheckBreak(plan: HostPlan, calls: readonly Outcome<HostCall>[]): Verdict {
+  for (const [index, call] of calls.entries()) {
+    const shown = canonical(plan.values[index]);
+    if ("threw" in call) {
+      if (comparesMethodKey(plan.schema, plan.values[index])) continue;
+      return violation(
+        "host results",
+        `the host check threw ${call.threw} on ${shown}`,
+        "no throw"
+      );
+    }
+    const result = decode(call.returned.result);
+    if (!isGateResult(result))
+      return violation(
+        "host results",
+        `the host check returned ${call.returned.result} for ${shown}, not a result`,
+        "host result"
+      );
+    if (result.success) continue;
+    const errors = result.errors ?? [];
+    if (!errors.some(namesPathAndMessage))
+      return violation(
+        "host results",
+        `the host check rejected ${shown} without an error that names a path and a message`,
+        "host result"
+      );
+    const others = new Set(
+      referenceErrors(plan.schema, decode(call.returned.normalized))
+        .filter((error) => keywordKind(error.keyword) === OTHER_KIND)
+        .map((error) => error.message)
+    );
+    let latest: { kind: number; message: string } | undefined;
+    for (const error of errors) {
+      const message = isRecord(error) && typeof error.message === "string" ? error.message : "";
+      const kind = hostErrorKind(message, others);
+      if (kind === undefined) continue;
+      if (latest !== undefined && kind < latest.kind)
+        return violation(
+          "host results",
+          `the host check listed "${message}" (${ERROR_KINDS[kind]}) after "${latest.message}" (${ERROR_KINDS[latest.kind]}) for ${shown}`,
+          "error order"
+        );
+      latest = { kind, message };
+    }
+  }
+  return calls.length === plan.values.length
+    ? pass
+    : violation("host results", "the driver recorded too few calls", "host result");
+}
+
+/** Each host result's errors reordered by `rank` (a kind's place); a calibration's corruption. */
+function reorderedErrors(trace: readonly { checkpoint: string; value: unknown }[], rank: number[]) {
+  return trace.map((observation) =>
+    observation.checkpoint === "host results"
+      ? {
+          ...observation,
+          value: (observation.value as Outcome<HostCall>[]).map((call): Outcome<HostCall> => {
+            if ("threw" in call) return call;
+            const result = decode(call.returned.result) as { errors?: { message: string }[] };
+            const kind = (error: { message: string }): number =>
+              rank[hostErrorKind(error.message, new Set()) ?? OTHER_KIND];
+            const errors = result.errors && [...result.errors].sort((a, b) => kind(a) - kind(b));
+            return { returned: { ...call.returned, result: encode({ ...result, errors }) } };
+          }),
+        }
+      : observation
+  );
+}
+
+oracleProperty({
+  id: "json-schema-subset-host-check",
+  owns: ["src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset"],
+  law: {
+    statement:
+      'For every workflow schema S the gate accepts and every value w, the host check (normalizeWorkflowAgentReportPayloadForHostSchema, then validateJsonSchemaSubset, as taskService.ts and agent_report.ts call them) compiles each schema text at most once per process ("compiled once"). It returns a result: { success: true }, or { success: false } with at least one error that names a path and a message ("host result"). For every value it rejects with more than one error, the errors are ordered by kind: missing required property, then enum, then type, then any other kind, then additional property ("error order").',
+    authority: `Compiled once: the compile cache's purpose, since the host check runs on every agent_report call (${DECIDED_0812}). Error order: ${DECIDED_0812}, and the recovery prompt's cut, which makes the order decide what the model reads when it retries: taskService.ts formatStructuredOutputValidationMessage shows the first five errors (formatJsonSchemaValidationErrors maxErrors: 5) and the completion prompt cuts that line to TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS. Host result: the result type JsonSchemaSubsetValidationResult, read as the reported law reads the gate's.`,
+    limits: `The order within a kind is not checked, nor the wording or paths (${DECIDED_0712}). An error's kind is read from its message: the host's own wording for the missing required property, enum, type and additional property errors, and the reference's message for any other keyword on the value the host validated; an error whose message says neither is left out of the order. Compile calls are counted on every Ajv instance but the reference's, while the driver runs; a schema text compiled by an earlier history counts zero. ${METHOD_KEY_LIMIT}`,
+  },
+  histories: {
+    arbitrary: hostHistory,
+    runs: 40,
+    fixedSeeds: [1],
+    states: HOST_STATES,
+    constructed: hostConstructed,
+  },
+  resolve: resolveHost,
+  reached: hostStates,
+  model: (plan) => referenceKinds(plan).map((kinds) => [...kinds].sort((a, b) => a - b)),
+  driver: (plan, observe) => {
+    const compiles = new Map<string, number>();
+    // Every Ajv instance compiles through the prototype; the reference's calls are not the host's.
+    const prototype = Ajv.prototype as unknown as {
+      compile: (this: Ajv, ...args: unknown[]) => unknown;
+    };
+    const compile = prototype.compile;
+    prototype.compile = function (this: Ajv, ...args: unknown[]) {
+      if (this !== reference) {
+        const text = encode(args[0]);
+        compiles.set(text, (compiles.get(text) ?? 0) + 1);
+      }
+      return compile.apply(this, args);
+    };
+    try {
+      // agent_report checks the schema before it builds the tool, then each report.
+      attempt(() =>
+        validateJsonSchemaSubsetSchema(copy(plan.schema), { requireObjectSchema: true })
+      );
+      observe(
+        "host results",
+        plan.values.map((value) =>
+          attempt((): HostCall => {
+            const normalized = normalizeWorkflowAgentReportPayloadForHostSchema(
+              copy(plan.schema),
+              copy(value)
+            );
+            return {
+              normalized: encode(normalized),
+              result: encode(validateJsonSchemaSubset(copy(plan.schema), normalized)),
+            };
+          })
+        )
+      );
+    } finally {
+      prototype.compile = compile;
+    }
+    observe(
+      "compiles",
+      [...compiles].flatMap(([text, count]) => (count > 1 ? [{ text, count }] : []))
+    );
+  },
+  check: (plan, observations) => {
+    const twice = observed<{ text: string; count: number }[]>(observations, "compiles");
+    if (twice === undefined)
+      return violation("compiles", "the driver recorded no compile count", "compiled once");
+    if (twice.length > 0)
+      return violation(
+        "compiles",
+        `the host compiled ${twice[0].text.slice(0, 200)} ${twice[0].count} times`,
+        "compiled once"
+      );
+    return hostCheckBreak(plan, observed<Outcome<HostCall>[]>(observations, "host results") ?? []);
+  },
+  calibrations: [
+    {
+      name: "the host lists its errors in reverse",
+      law: "error order",
+      history: { constructed: "a value that breaks every kind of rule" },
+      corrupt: (trace) => reorderedErrors(trace, [4, 3, 2, 1, 0]),
+    },
+    {
+      name: "the host lists a type error before an enum error",
+      law: "error order",
+      history: { constructed: "a value that breaks every kind of rule" },
+      corrupt: (trace) => reorderedErrors(trace, [0, 2, 1, 3, 4]),
+    },
+    {
+      name: "the host compiles the schema on every check",
+      law: "compiled once",
+      history: { constructed: "a value that breaks every kind of rule" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "compiles"
+            ? { ...observation, value: [{ text: JSON.stringify(plan.schema), count: 2 }] }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
 // "idempotent": a sanitizer normalizes, so a second pass changes nothing, and every entry point
 // gives the same provider schema.
 // ---------------------------------------------------------------------------------------------
@@ -2969,6 +3287,8 @@ function sizedSchema(size: (typeof SIZES)[number], schema: Json): Json {
 const DEEP_THROW_VALUES: readonly Json[] = [
   // properties that are no object, beside an allOf branch that declares one.
   { type: "object", properties: 5, allOf: [{ properties: { a: {} } }] },
+  // A branch the meta-schema rejects: the normalizer still tests every value against it.
+  { anyOf: [{ type: "nope" }] },
 ];
 const throwHistory: fc.Arbitrary<ThrowHistory> = fc.record({
   kind: fc.nat({ max: 1 }),
@@ -3047,6 +3367,16 @@ oracleProperty({
           kind: 0,
           size: 0,
           value: DEEP_THROW_VALUES[0],
+        }),
+      },
+      {
+        name: "an anyOf branch the meta-schema rejects",
+        enters: ["a JSON value as the schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({
+          ...generated,
+          kind: 0,
+          size: 0,
+          value: DEEP_THROW_VALUES[1],
         }),
       },
       {
