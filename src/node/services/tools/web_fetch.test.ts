@@ -4,9 +4,9 @@ import type { ExecResult } from "@/node/utils/runtime/helpers";
 import * as runtimeHelpers from "@/node/utils/runtime/helpers";
 import { createWebFetchTool, parseHtmlDocument, stripHeavyTags } from "./web_fetch";
 import type { WebFetchToolResult } from "@/common/types/tools";
-import { TestTempDir, createTestToolConfig } from "./testHelpers";
+import { TestTempDir, createTestToolConfig, expectPairSafeCut } from "./testHelpers";
 import type { ToolExecutionOptions } from "ai";
-import { WEB_FETCH_TIMEOUT_SECS } from "@/common/constants/toolLimits";
+import { WEB_FETCH_MAX_OUTPUT_BYTES, WEB_FETCH_TIMEOUT_SECS } from "@/common/constants/toolLimits";
 
 const toolCallOptions: ToolExecutionOptions<unknown> = {
   toolCallId: "test-call-id",
@@ -81,6 +81,16 @@ function getCurlMaxTime(command: string): number {
   return Number.parseFloat(match[1]);
 }
 
+const TRUNCATED_NOTE = "\n\n[Content truncated]";
+/** Emoji pairs past the output cap. A one-unit prefix puts the cut inside a pair. */
+const EMOJI_RUN = "\u{1F600}".repeat(WEB_FETCH_MAX_OUTPUT_BYTES / 2 + 1000);
+/** Both parities of a run's start, so one of them puts the cut inside a pair. */
+const EMOJI_PREFIXES = ["", "a"];
+
+function emojiArticleHtml(prefix: string): string {
+  return `<!DOCTYPE html><html><head><title>Emoji</title></head><body><article><p>${prefix}${EMOJI_RUN}</p></article></body></html>`;
+}
+
 afterEach(() => {
   // Restore all spies so they never leak across test files: a global spy leaks
   // process-wide and breaks downstream suites in the same `bun test` run. Do not
@@ -107,6 +117,75 @@ describe("web_fetch tool", () => {
     const result = (await testEnv.tool.execute!({ url }, toolCallOptions)) as WebFetchToolResult;
 
     expect(result).toEqual({ success: true, title: url, content: body, url, length: body.length });
+  });
+
+  it("cuts a long plain text response without splitting a surrogate pair", async () => {
+    using testEnv = createTestWebFetchTool();
+    const body = "a" + EMOJI_RUN;
+    mockRuntimeExec(() =>
+      Promise.resolve(
+        createExecResult({
+          stdout: "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + body,
+        })
+      )
+    );
+
+    const result = (await testEnv.tool.execute!(
+      { url: "https://93.184.216.34/emoji.txt" },
+      toolCallOptions
+    )) as WebFetchToolResult;
+
+    expect(result.success).toBe(true);
+    if (result.success) expectPairSafeCut(result.content, body, TRUNCATED_NOTE);
+  });
+
+  it("cuts a long HTML article without splitting a surrogate pair", async () => {
+    using testEnv = createTestWebFetchTool();
+    for (const prefix of EMOJI_PREFIXES) {
+      mockRuntimeExec(() =>
+        Promise.resolve(
+          createExecResult({
+            stdout:
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+              emojiArticleHtml(prefix),
+          })
+        )
+      );
+
+      const result = (await testEnv.tool.execute!(
+        { url: "https://93.184.216.34/emoji" },
+        toolCallOptions
+      )) as WebFetchToolResult;
+
+      expect(result.success).toBe(true);
+      if (result.success) expectPairSafeCut(result.content, prefix + EMOJI_RUN, TRUNCATED_NOTE);
+      mock.restore();
+    }
+  });
+
+  it("cuts a long HTTP error page without splitting a surrogate pair", async () => {
+    using testEnv = createTestWebFetchTool();
+    for (const prefix of EMOJI_PREFIXES) {
+      mockRuntimeExec(() =>
+        Promise.resolve(
+          createExecResult({
+            exitCode: 22,
+            stdout:
+              "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/html\r\n\r\n" +
+              emojiArticleHtml(prefix),
+          })
+        )
+      );
+
+      const result = (await testEnv.tool.execute!(
+        { url: "https://93.184.216.34/emoji-error" },
+        toolCallOptions
+      )) as WebFetchToolResult;
+
+      expect(result).toMatchObject({ success: false, error: "HTTP 500" });
+      if (!result.success) expectPairSafeCut(result.content, prefix + EMOJI_RUN, TRUNCATED_NOTE);
+      mock.restore();
+    }
   });
 
   it.each([

@@ -1111,6 +1111,23 @@ describe("bash tool", () => {
     expect(isForegroundSuccess(result) && result.output).toBe("red \\x00\\x1b[K \\xffé");
   });
 
+  it("shows C1 controls as the escapes of their UTF-8 bytes", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      {
+        run_in_background: false,
+        // U+0085 (NEL) and U+009B (CSI) in UTF-8.
+        script: "printf 'a\\302\\205b\\302\\233c\\n'",
+        timeout_secs: 5,
+        display_name: "t",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    // The provider sanitizer counts C1 controls against a string, so bash escapes them too.
+    expect(isForegroundSuccess(result) && result.output).toBe("a\\xc2\\x85b\\xc2\\x9bc");
+  });
+
   it("should interleave stdout and stderr", async () => {
     using testEnv = createTestBashTool();
     const tool = testEnv.tool;

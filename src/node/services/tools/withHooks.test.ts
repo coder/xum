@@ -10,6 +10,7 @@ import { MCP_TOOL_ORIGIN } from "@/node/services/agentPlugins/codexToolNames";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { sanitizeMCPToolsForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHookRunner";
+import { expectPairSafeCut } from "./testHelpers";
 
 describe("withHooks", () => {
   let tempDir: string;
@@ -333,6 +334,29 @@ exit 0
     };
     expect(result.output).toBe("edit done");
     expect(result.hook_output).toContain("Linting passed");
+  });
+
+  test("cuts long hook output without splitting a surrogate pair", async () => {
+    // A one-unit prefix before the emoji pairs puts the 64K-unit cut inside a pair.
+    const hookText = "a" + "\u{1F600}".repeat(40_000);
+    const textPath = path.join(tempDir, "hook-output.txt");
+    await fs.writeFile(textPath, hookText);
+    const hookDir = path.join(tempDir, ".mux");
+    const postHookPath = path.join(hookDir, "tool_post");
+    await fs.mkdir(hookDir, { recursive: true });
+    await fs.writeFile(postHookPath, `#!/bin/bash\ncat "${textPath}"\nexit 0\n`);
+    await fs.chmod(postHookPath, 0o755);
+
+    const wrappedTool = withHooks(
+      "file_edit",
+      createTestTool(() => Promise.resolve({ output: "edit done" })),
+      { runtime, cwd: tempDir, runtimeTempDir: tempDir, workspaceId: "test-ws" }
+    );
+
+    const result = (await wrappedTool.execute!({ input: "test" }, {} as never)) as {
+      hook_output?: string;
+    };
+    expectPairSafeCut(result.hook_output, hookText, "\n\n[hook_output truncated]");
   });
 
   test("tool_pre takes priority over tool_hook", async () => {
