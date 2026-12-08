@@ -429,6 +429,17 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H 'Cookie: a"token: "foo\nbar" ${s}' https://example.com`,
     kept: { before: "curl -H 'Cookie: ", after: "' https://example.com" },
   },
+  // The key's value can open at the quote that closes the argument, an escaped line break behind
+  // it: the header's value ends at that close, the key pass reads `"\nbar"` whole, and the shell
+  // glues `\nbar` and the quoted text behind it onto the argument. Main's reader read on behind the
+  // key's marker. When the frame's quotes before the close are odd, the key's value is a quoted
+  // segment of the argument instead, and what follows its close stays (the shape whose value takes
+  // a key's name, above).
+  {
+    name: "curl cookie holding a key whose quoted value opens at its argument's close",
+    render: (s) => `curl -H "Cookie: a'password="\\nbar" ${s}" https://example.com`,
+    kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
+  },
   // Punctuation alone behind a shell argument's close holds no value: the close stays.
   {
     name: "prose cookie with a comma behind its quote",
@@ -493,6 +504,7 @@ const KEYS_ACROSS_LINE_BREAKS = [
   "cookie header holding a key whose quoted value spans a line break",
   "curl cookie holding a key whose single-quoted value spans a line break",
   "single-quoted curl cookie holding a key whose quoted value spans a line break",
+  "curl cookie holding a key whose quoted value opens at its argument's close",
 ];
 const KEY_ACROSS_LINE_BREAK: ReadonlySet<number> = new Set(KEYS_ACROSS_LINE_BREAKS.map(shapeNamed));
 const CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD =
