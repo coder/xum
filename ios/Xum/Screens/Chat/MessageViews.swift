@@ -66,6 +66,8 @@ struct UserBubble: View {
     /// Not on the server yet: muted, with a clock beside it that takes no space, so the server's
     /// row replaces it in place.
     var sending = false
+    /// Sending, but the status lookups ran out without an answer (#8338).
+    var unconfirmed = false
 
     var body: some View {
         Text(text)
@@ -76,9 +78,9 @@ struct UserBubble: View {
             .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(alignment: .bottomLeading) {
                 if sending {
-                    Image(systemName: "clock")
+                    Image(systemName: unconfirmed ? "exclamationmark.circle" : "clock")
                         .font(.system(size: 12))
-                        .foregroundStyle(XumColor.contentSecondary)
+                        .foregroundStyle(unconfirmed ? XumColor.warning : XumColor.contentSecondary)
                         .padding(.trailing, 6)
                         .padding(.bottom, 12)
                         .frame(width: 0, alignment: .trailing)
@@ -89,9 +91,35 @@ struct UserBubble: View {
             .contextMenu {
                 Button { UIPasteboard.general.string = text } label: { Label("Copy", systemImage: "doc.on.doc") }
             }
-            .accessibilityValue(sending ? "Sending" : "")
+            .accessibilityValue(unconfirmed ? "Not confirmed" : sending ? "Sending" : "")
             .frame(maxWidth: 300, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+/// Under a sending row whose lookups ran out. The backend still holds the send; Retry looks it
+/// up again, and an unknown one goes out again under the same send id, which the server never
+/// accepts twice.
+struct UnconfirmedSendFooter: View {
+    var onRetry: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Couldn't confirm it was sent")
+                .textStyle(.caption)
+                .foregroundStyle(XumColor.warning)
+            Button(action: onRetry) {
+                Text("Retry")
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(XumColor.surfaceQuaternary, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Checks again whether the server got this message")
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
 
