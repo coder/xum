@@ -1723,11 +1723,15 @@ describe("redactSecretLike", () => {
     );
 
     // The key's value can open at the quote that closes a curl argument, an escaped line break
-    // behind it: the shell glues what follows onto the argument, up to the next close.
-    it.each([0, 1, 2])(
-      "redacts a curl cookie's value behind a key's value that opens at its close, escaped %i times",
-      (layers) => {
-        let text = `curl -H "Cookie: a'password="\\nbar" SEKRIT" https://example.com\nnext line`;
+    // behind it: the shell glues what follows onto the argument, up to the next close. Outside the
+    // argument's double quotes, a single-quoted segment holds its `"` as text: behind `a"b'c"d'`,
+    // the quote after the segment opens the argument again, and the key's value opens at its close.
+    it.each(
+      [`a'`, `a"b'c"d'"`].flatMap((lead) => [0, 1, 2].map((layers) => [lead, layers] as const))
+    )(
+      "redacts a curl cookie's value behind a key's value that opens at its close after %s, escaped %i times",
+      (lead, layers) => {
+        let text = `curl -H "Cookie: ${lead}password="\\nbar" SEKRIT" https://example.com\nnext line`;
         let redacted = `curl -H "Cookie: [redacted]" https://example.com\nnext line`;
         for (let i = 0; i < layers; i++) {
           text = JSON.stringify(text);

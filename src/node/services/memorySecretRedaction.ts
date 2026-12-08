@@ -958,8 +958,14 @@ interface QuoteParity {
  * takes `"\n` for a close and a line break). The reader reads on past a quote that a value
  * character follows (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: behind an
  * odd number, the quote at `at` opens a quoted segment of the argument, the key's value, and the
- * text behind its close stays. A value meets only its own frame's closes, so the quote is the same
- * on each call, and `parity` goes on from where the last call stopped: each quote counts once.
+ * text behind its close stays. Between double-quoted parts of the argument (odd), a raw single
+ * quote opens a segment that holds its double quotes as text, so the count skips to the segment's
+ * close (`"Cookie: a"b'c"d'"password="\nbar" <value>"` closes the argument at the key's value),
+ * and a segment that does not close before `at` holds the quote there. A double-quoted segment
+ * does the same in a single-quoted argument, but JSON.stringify escapes `"` and never `'`, so a
+ * `'` frame's quote does not tell at which depth a `"` opens a segment, and only double-quoted
+ * frames skip. A value meets only its own frame's closes, so the quote is the same on each call,
+ * and `parity` goes on from where the last call stopped: each quote counts once.
  */
 function closesAtKey(text: string, at: number, parity: QuoteParity): boolean {
   const depthRun = runLength(text, at);
@@ -968,11 +974,26 @@ function closesAtKey(text: string, at: number, parity: QuoteParity): boolean {
     const run = runLength(text, parity.pos);
     // A run that reaches `at` is the close's own.
     if (parity.pos + run >= at) return parity.even;
-    if (text.charAt(parity.pos + run) === quote && isDepthRun(run, depthRun)) {
-      parity.even = !parity.even;
+    const char = text.charAt(parity.pos + run);
+    if (char === quote && isDepthRun(run, depthRun)) parity.even = !parity.even;
+    else if (opensSingleQuotedSegment(parity, quote, char, run)) {
+      const close = text.indexOf("'", parity.pos + 1);
+      if (close === -1 || close >= at) return parity.even;
+      // With no run, the step below goes on past the segment's close.
+      parity.pos = close;
     }
     parity.pos += run + 1;
   }
+}
+
+/** Whether `char`, behind `run` backslashes, opens a single-quoted segment (see `closesAtKey`). */
+function opensSingleQuotedSegment(
+  parity: QuoteParity,
+  quote: string,
+  char: string,
+  run: number
+): boolean {
+  return !parity.even && quote === '"' && char === "'" && run === 0;
 }
 
 /** The last key value that starts at or before a position (`Span.at`), if any. */
