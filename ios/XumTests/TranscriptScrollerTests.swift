@@ -348,17 +348,35 @@ struct TranscriptToggleTests {
         #expect(viewport.animatedTo == nil)
     }
 
-    @Test func collapsingNearTheEndStaysWhereTheEndLeavesIt() {
+    /// A collapse near the end cannot hold its row, and the end it leaves is followed again: the
+    /// keyboard coming up and new output keep the last row above the composer.
+    @Test func collapsingNearTheEndFollowsTheEndAgain() {
         let (scroller, viewport) = make([900, 60, 400, 100])
         scroller.userToggled("r2", revealEnd: false)
         viewport.resize("r2", to: 60)
         scroller.layoutDidChange()
         #expect(viewport.offset == viewport.geometry.maxOffset)
-        let settled = viewport.screenY("r2")
-        // New output below does not pull the collapsed row back up to where it was.
+
+        viewport.insetBottom = 420
+        scroller.layoutDidChange()
+        #expect(viewport.geometry.distanceToEnd == 0)
         viewport.rows.append((id: "more", height: 300))
         scroller.layoutDidChange()
-        #expect(viewport.screenY("r2") == settled)
+        #expect(viewport.geometry.distanceToEnd == 0)
+        #expect(!scroller.offersJumpToEnd)
+    }
+
+    /// Away from the end, a collapse still holds the tapped header in place.
+    @Test func collapsingAboveTheEndKeepsItsHeaderUnderTheFinger() {
+        let (scroller, viewport) = make([900, 60, 400, 900, 900])
+        viewport.offset = 800
+        scroller.userDidScroll(from: 900, isDragging: true)
+        let header = viewport.screenY("r2")
+        scroller.userToggled("r2", revealEnd: false)
+        viewport.resize("r2", to: 60)
+        scroller.layoutDidChange()
+        #expect(viewport.screenY("r2") == header)
+        #expect(scroller.mode != .following)
     }
 
     /// An expand that runs past the composer scrolls the opened content into view.
