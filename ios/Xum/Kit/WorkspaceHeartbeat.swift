@@ -160,6 +160,9 @@ final class WorkspaceHeartbeatEditor {
     let workspaceId: String
     var form = WorkspaceHeartbeatForm()
     private(set) var loading = true
+    /// Saving writes every field, so it waits for a successful read: saving a draft the server
+    /// never filled would wipe the workspace's real settings.
+    private(set) var loaded = false
     private(set) var saving = false
     var error: String?
     /// The configured global interval (else the built-in one); nil when the config did not load,
@@ -174,7 +177,7 @@ final class WorkspaceHeartbeatEditor {
         self.call = call
     }
 
-    var canSave: Bool { !loading && !saving && form.validationError == nil }
+    var canSave: Bool { loaded && !loading && !saving && form.validationError == nil }
 
     func load() async {
         loading = true
@@ -188,6 +191,7 @@ final class WorkspaceHeartbeatEditor {
         do {
             let saved = try await call("workspace/heartbeat/get", ["workspaceId": .string(workspaceId)])
             form = WorkspaceHeartbeatForm(saved: saved, defaultIntervalMs: defaultIntervalMs)
+            loaded = true
             error = nil
         } catch {
             self.error = error.localizedDescription

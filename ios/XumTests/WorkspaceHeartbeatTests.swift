@@ -151,4 +151,28 @@ struct WorkspaceHeartbeatTests {
         await editor.load()
         #expect(!editor.loading && editor.error == "offline" && editor.defaultIntervalMs == nil)
     }
+
+    @Test func aFailedReadNeverSavesTheUnreadDefaults() async {
+        var reads = 0
+        var writes = 0
+        let editor = WorkspaceHeartbeatEditor(workspaceId: "w") { procedure, _ in
+            switch procedure {
+            case "workspace/heartbeat/get":
+                reads += 1
+                if reads == 1 { throw APIError.rejected("offline") }
+                return ["enabled": .bool(true), "intervalMs": .number(600_000)]
+            case "workspace/heartbeat/set":
+                writes += 1
+                return .null
+            default:
+                return .null
+            }
+        }
+        await editor.load()
+        #expect(!editor.canSave)
+        #expect(!(await editor.save()) && writes == 0)
+        await editor.load()
+        #expect(editor.canSave && editor.form.enabled)
+        #expect(await editor.save() && writes == 1)
+    }
 }
