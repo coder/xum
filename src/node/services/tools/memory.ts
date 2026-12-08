@@ -10,6 +10,7 @@ import {
 } from "@/node/services/agentSandbox/fileToolSandbox";
 import {
   MEMORY_SCOPES,
+  MEMORY_VIEW_DEFAULT_PAGE_BYTES,
   MEMORY_VIRTUAL_ROOT,
   SHARED_MEMORY_SCOPES,
   type MemoryScope,
@@ -157,6 +158,7 @@ export const createMemoryTool: ToolFactory = (config: ToolConfiguration) => {
         abortSignal,
         rejectSecretLike: true,
         checkSources: toolSourceCheck(config),
+        viewPageBytes: MEMORY_VIEW_DEFAULT_PAGE_BYTES,
       }),
   });
 };
@@ -246,6 +248,8 @@ export async function executeMemoryCommand(
      * MemoryService.assertNotPinnedForRemoval. Ignored by other commands.
      */
     rejectPinned?: boolean;
+    /** Page size of a `view` on a file without `limit`; absent returns the whole file. */
+    viewPageBytes?: number;
   }
 ): Promise<MemoryToolResult> {
   // Every text write hands the `sources` input to MemoryService, which checks it with the rest.
@@ -260,6 +264,7 @@ export async function executeMemoryCommand(
         return await memoryService.view(ctx, input.path, {
           offset: input.offset ?? undefined,
           limit: input.limit ?? undefined,
+          maxBytes: options?.viewPageBytes,
         });
       }
       case "create": {

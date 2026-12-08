@@ -2758,7 +2758,14 @@ export const TOOL_DEFINITIONS = {
           .positive()
           .nullish()
           .describe("view on a file: 1-based start line"),
-        limit: z.number().int().positive().nullish().describe("view on a file: number of lines"),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .nullish()
+          .describe(
+            "view on a file: number of lines. Without it a long file returns one page and a trailer naming the next offset"
+          ),
         sources: z
           .array(z.string())
           .nullish()

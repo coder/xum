@@ -413,6 +413,60 @@ describe("MemoryService", () => {
       expect(viewed).toEqual({ success: true, output: "2\tb\n3\tc" });
     });
 
+    it("pages a file by maxBytes when limit is absent", async () => {
+      using fixture = await createFixture();
+      const filePath = "/memories/global/paged.md";
+      const fileLines = Array.from({ length: 300 }, (_, i) => `line ${i} ${"x".repeat(40)}`);
+      await fixture.service.create(fixture.ctx, filePath, fileLines.join("\n"), "agent");
+
+      await fixture.service.create(fixture.ctx, "/memories/global/small.md", "a\nb", "agent");
+      expect(
+        await fixture.service.view(fixture.ctx, "/memories/global/small.md", { maxBytes: 1024 })
+      ).toEqual({ success: true, output: "1\ta\n2\tb" });
+
+      const seen: string[] = [];
+      let offset = 1;
+      for (let pages = 0; pages < 100; pages++) {
+        const viewed = await fixture.service.view(fixture.ctx, filePath, {
+          offset,
+          maxBytes: 2048,
+        });
+        if (!viewed.success) throw new Error(viewed.error);
+        const outputLines = viewed.output.split("\n");
+        const trailer =
+          /^\[lines \d+-(\d+) of 300; file is \d+ bytes\. Continue with offset: (\d+), or pass limit\.\]$/.exec(
+            outputLines.at(-1)!
+          );
+        const body = trailer ? outputLines.slice(0, -1) : outputLines;
+        expect(Buffer.byteLength(body.join("\n"))).toBeLessThanOrEqual(2048);
+        seen.push(...body.map((line) => line.slice(line.indexOf("\t") + 1)));
+        if (!trailer) break;
+        expect(Number(trailer[2])).toBe(Number(trailer[1]) + 1);
+        offset = Number(trailer[2]);
+      }
+      expect(seen).toEqual(fileLines);
+
+      const unpaged = await fixture.service.view(fixture.ctx, filePath, {
+        limit: 300,
+        maxBytes: 2048,
+      });
+      expect(unpaged.success && unpaged.output.split("\n")).toHaveLength(300);
+
+      await fixture.service.create(
+        fixture.ctx,
+        "/memories/global/long.md",
+        `${"y".repeat(5000)}\nz`,
+        "agent"
+      );
+      const long = await fixture.service.view(fixture.ctx, "/memories/global/long.md", {
+        maxBytes: 1024,
+      });
+      expect(long).toEqual({
+        success: true,
+        output: `1\t${"y".repeat(5000)}\n[lines 1-1 of 2; file is 5002 bytes. Continue with offset: 2, or pass limit.]`,
+      });
+    });
+
     it("errors when viewing a missing path", async () => {
       using fixture = await createFixture();
       const viewed = await fixture.service.view(fixture.ctx, "/memories/global/missing.md");
