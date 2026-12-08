@@ -6,7 +6,6 @@ import type { FileStat, Runtime } from "@/node/runtime/Runtime";
 import {
   validatePlanModeAccess,
   validateFileSize,
-  validateNoRedundantPrefix,
   resolveFileToolPath,
   resolvePathWithinCwd,
   MAX_FILE_SIZE,
@@ -87,7 +86,6 @@ describe("fileCommon", () => {
       const planFilePath = "/home/user/.mux/plans/plan.md";
       const result = resolveFileToolPath(planFilePath, cwd, runtime);
 
-      expect(result.correctedPath).toBe(planFilePath);
       expect(result.resolvedPath).toBe(planFilePath);
     });
 
@@ -95,14 +93,12 @@ describe("fileCommon", () => {
       const otherPath = "/home/user/.mux/plans/other.md";
       const result = resolveFileToolPath(otherPath, cwd, runtime);
 
-      expect(result.correctedPath).toBe(otherPath);
       expect(result.resolvedPath).toBe(otherPath);
     });
 
     it("resolves relative paths that traverse outside cwd", () => {
       const result = resolveFileToolPath("../plans/ancestor.md", cwd, runtime);
 
-      expect(result.correctedPath).toBe("../plans/ancestor.md");
       expect(result.resolvedPath).toBe("/workspace/plans/ancestor.md");
     });
   });
@@ -345,81 +341,57 @@ describe("fileCommon", () => {
     });
   });
 
-  describe("validateNoRedundantPrefix", () => {
+  describe("resolveFileToolPath spellings", () => {
     const cwd = "/workspace/project";
     const runtime = createRuntime({ type: "local", srcBaseDir: cwd });
+    // The spelling a warning offers or used: it quotes that spelling first.
+    const offered = (warning: string | undefined) => /'([^']*)'/.exec(warning ?? "")?.[1];
 
-    it("should allow relative paths", () => {
-      expect(validateNoRedundantPrefix("src/file.ts", cwd, runtime)).toBeNull();
-      expect(validateNoRedundantPrefix("./src/file.ts", cwd, runtime)).toBeNull();
-      expect(validateNoRedundantPrefix("file.ts", cwd, runtime)).toBeNull();
+    it("resolves an absolute path inside cwd as written, and offers a relative spelling of that file", () => {
+      for (const [asked, file] of [
+        ["/workspace/project/src/file.ts", "/workspace/project/src/file.ts"],
+        ["/workspace/project//src/file.ts", "/workspace/project/src/file.ts"],
+        ["/workspace/project/~/notes.md", "/workspace/project/~/notes.md"],
+        ["/workspace/project/ notes.md", "/workspace/project/ notes.md"],
+        ["/workspace/project/workspace/project/x.ts", "/workspace/project/workspace/project/x.ts"],
+      ]) {
+        const result = resolveFileToolPath(asked, cwd, runtime);
+        expect(result.resolvedPath).toBe(file);
+        const spelling = offered(result.warning);
+        expect(spelling).toBeDefined();
+        expect(resolveFileToolPath(spelling ?? "", cwd, runtime).resolvedPath).toBe(file);
+      }
     });
 
-    it("should auto-correct absolute paths that contain the cwd prefix", () => {
-      const result = validateNoRedundantPrefix("/workspace/project/src/file.ts", cwd, runtime);
-      expect(result).not.toBeNull();
-      expect(result?.correctedPath).toBe("src/file.ts");
-      expect(result?.warning).toContain("Using relative paths");
-      expect(result?.warning).toContain("saves tokens");
-      expect(result?.warning).toContain("auto-corrected");
+    it("gives no warning for a path it uses as asked", () => {
+      for (const asked of [
+        "src/file.ts",
+        "./src/file.ts",
+        "../outside.ts",
+        "/etc/passwd",
+        "/workspace/project",
+        "/workspace/project2/file.ts",
+      ]) {
+        expect(resolveFileToolPath(asked, cwd, runtime).warning).toBeUndefined();
+      }
     });
 
-    it("should auto-correct absolute paths at the cwd root", () => {
-      const result = validateNoRedundantPrefix("/workspace/project/file.ts", cwd, runtime);
-      expect(result).not.toBeNull();
-      expect(result?.correctedPath).toBe("file.ts");
-      expect(result?.warning).toContain("auto-corrected");
+    it("drops blanks at either end, and its warning names the spelling it used", () => {
+      const result = resolveFileToolPath("  src/file.ts\n", cwd, runtime);
+      expect(result.resolvedPath).toBe("/workspace/project/src/file.ts");
+      expect(offered(result.warning)).toBe("src/file.ts");
     });
 
-    it("should allow absolute paths outside cwd", () => {
-      // This validation only catches redundant prefixes, not paths outside cwd
-      expect(validateNoRedundantPrefix("/etc/passwd", cwd, runtime)).toBeNull();
-      expect(validateNoRedundantPrefix("/home/user/file.ts", cwd, runtime)).toBeNull();
-    });
-
-    it("should handle paths with ..", () => {
-      // Relative paths with .. are fine for this check
-      expect(validateNoRedundantPrefix("../outside.ts", cwd, runtime)).toBeNull();
-      expect(validateNoRedundantPrefix("src/../../outside.ts", cwd, runtime)).toBeNull();
-    });
-
-    it("should work with cwd that has trailing slash", () => {
-      const cwdWithSlash = "/workspace/project/";
-      const result = validateNoRedundantPrefix(
-        "/workspace/project/src/file.ts",
-        cwdWithSlash,
-        runtime
+    it("reports a path that names the same file when a tool is given it back", () => {
+      // A name that ends in a blank: the reported path must survive the trim.
+      const result = resolveFileToolPath("src/file.ts /", cwd, runtime);
+      expect(result.resolvedPath).toBe("/workspace/project/src/file.ts ");
+      expect(resolveFileToolPath(result.reportedPath, cwd, runtime).resolvedPath).toBe(
+        result.resolvedPath
       );
-      expect(result).not.toBeNull();
-      expect(result?.correctedPath).toBe("src/file.ts");
-      expect(result?.warning).toContain("auto-corrected");
     });
 
-    it("should handle nested paths correctly", () => {
-      const result = validateNoRedundantPrefix(
-        "/workspace/project/src/components/Button/index.ts",
-        cwd,
-        runtime
-      );
-      expect(result).not.toBeNull();
-      expect(result?.correctedPath).toBe("src/components/Button/index.ts");
-      expect(result?.warning).toContain("auto-corrected");
-    });
-
-    it("should auto-correct path that equals cwd exactly", () => {
-      const result = validateNoRedundantPrefix("/workspace/project", cwd, runtime);
-      expect(result).not.toBeNull();
-      expect(result?.correctedPath).toBe(".");
-      expect(result?.warning).toContain("auto-corrected");
-    });
-
-    it("should not match partial directory names", () => {
-      // /workspace/project2 should NOT match /workspace/project
-      expect(validateNoRedundantPrefix("/workspace/project2/file.ts", cwd, runtime)).toBeNull();
-      expect(validateNoRedundantPrefix("/workspace/project-old/file.ts", cwd, runtime)).toBeNull();
-    });
-
-    it("should work with SSH runtime", () => {
+    it("offers a relative spelling of the file on SSH too", () => {
       const sshRuntime = createRuntime({
         type: "ssh",
         host: "user@localhost",
@@ -427,19 +399,17 @@ describe("fileCommon", () => {
         identityFile: "/tmp/fake-key",
       });
       const sshCwd = "/home/user/mux/project/branch";
-
-      // Should auto-correct absolute paths with redundant prefix on SSH too
-      const result = validateNoRedundantPrefix(
-        "/home/user/mux/project/branch/src/file.ts",
+      const result = resolveFileToolPath(
+        "/home/user/mux/project/branch//src/file.ts",
         sshCwd,
         sshRuntime
       );
-      expect(result).not.toBeNull();
-      expect(result?.correctedPath).toBe("src/file.ts");
-      expect(result?.warning).toContain("auto-corrected");
-
-      // Should allow relative paths on SSH
-      expect(validateNoRedundantPrefix("src/file.ts", sshCwd, sshRuntime)).toBeNull();
+      expect(path.posix.normalize(result.resolvedPath)).toBe(`${sshCwd}/src/file.ts`);
+      const spelling = offered(result.warning) ?? "";
+      expect(
+        path.posix.normalize(resolveFileToolPath(spelling, sshCwd, sshRuntime).resolvedPath)
+      ).toBe(`${sshCwd}/src/file.ts`);
+      expect(resolveFileToolPath("src/file.ts", sshCwd, sshRuntime).warning).toBeUndefined();
     });
   });
 

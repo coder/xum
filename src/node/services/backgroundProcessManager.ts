@@ -512,8 +512,11 @@ interface BackgroundOutputPage {
   shownLines: number;
   /** Raw output this read leaves for the next one; it starts at the first line not returned. */
   unread: string;
-  /** True when the read stopped at the cap with complete lines still unread. */
-  capped: boolean;
+  /**
+   * True when the read stopped at the cap with complete lines still unread. A read whose window
+   * ends inside output.log is capped whatever this says.
+   */
+  capped?: boolean;
   /** Set when `unread` starts with the tail of a line split by this read or an earlier one. */
   unreadLineDecision: SplitLineDecision | undefined;
   /** True when this read decided a line longer than the window on its head. */
@@ -530,8 +533,8 @@ interface BackgroundOutputPage {
  *
  * `raw` ends at the read cursor; `reachedEnd` is false when output.log goes on past it. The last
  * element of the split is an incomplete fragment (or "" after a trailing newline), which stays
- * unread, except on exit at the end of the file: then every line counts and, as before, empty
- * lines are not returned.
+ * unread, except on exit at the end of the file: then it is the last line, unless it is that "".
+ * Blank lines are returned whenever the read happens.
  */
 function takeBackgroundOutputPage(
   raw: string,
@@ -542,15 +545,17 @@ function takeBackgroundOutputPage(
 ): BackgroundOutputPage {
   if (!reachedEnd && !raw.includes("\n")) return takeLinePastWindow(raw, decision, keepLine);
   const lines = raw.split("\n");
-  const fragment = exited && reachedEnd ? null : (lines.pop() ?? "");
+  const last = lines.pop() ?? "";
+  const complete = exited && reachedEnd;
+  if (complete && last !== "") lines.push(last);
   const lineCount = lines.length;
   const { shown, rest, splitLine } = takeLinesWithinByteCap(
     lines,
-    pageLineFilter(exited, decision, keepLine)
+    pageLineFilter(decision, keepLine)
   );
   const capped = rest.length > 0;
   const unreadLineDecision = nextLineDecision(splitLine, rest.length === lineCount, decision);
-  if (fragment != null) rest.push(fragment);
+  if (!complete) rest.push(last);
   return {
     output: shown.join("\n"),
     shownLines: shown.length,
@@ -565,7 +570,7 @@ function takeBackgroundOutputPage(
  * one when the page took no line (the split line is still the first unread line); else none.
  */
 function nextLineDecision(
-  splitLine: boolean,
+  splitLine: true | undefined,
   tookNoLine: boolean,
   decision: SplitLineDecision | undefined
 ): SplitLineDecision | undefined {
@@ -589,7 +594,6 @@ function takeLinePastWindow(
     output: kept ? head : "",
     shownLines: kept ? 1 : 0,
     unread: line.slice(head.length),
-    capped: true,
     unreadLineDecision: kept ? "kept" : "dropped",
     decidedOnHead: decision == null,
   };
@@ -597,14 +601,12 @@ function takeLinePastWindow(
 
 /** Which lines a page keeps: the tail of a split line as decided, then the filter's picks. */
 function pageLineFilter(
-  exited: boolean,
   decision: SplitLineDecision | undefined,
   keepLine: (line: string) => boolean
 ): (line: string, index: number) => boolean {
   return (line, index) => {
     if (index === 0 && decision != null) return decision === "kept";
-    // On exit, empty lines are not returned (the trailing "" of a final newline included).
-    return (!exited || line.length > 0) && keepLine(line);
+    return keepLine(line);
   };
 }
 
@@ -616,7 +618,7 @@ function pageLineFilter(
 function takeLinesWithinByteCap(
   lines: string[],
   keepLine: (line: string, index: number) => boolean
-): { shown: string[]; rest: string[]; splitLine: boolean } {
+): { shown: string[]; rest: string[]; splitLine?: true } {
   const shown: string[] = [];
   let bytes = 0;
   for (let index = 0; index < lines.length; index++) {
@@ -628,12 +630,12 @@ function takeLinesWithinByteCap(
       bytes += lineBytes;
       continue;
     }
-    if (shown.length > 0) return { shown, rest: lines.slice(index), splitLine: false };
+    if (shown.length > 0) return { shown, rest: lines.slice(index) };
     const head = truncateUtf8Prefix(line, BASH_MAX_TOTAL_BYTES);
     const tail = [line.slice(head.length), ...lines.slice(index + 1)];
     return { shown: [head], rest: tail, splitLine: true };
   }
-  return { shown, rest: [], splitLine: false };
+  return { shown, rest: [] };
 }
 
 /** Identifies a read's filter mode, so a split line's decision is reused only under it. */
@@ -829,10 +831,13 @@ function dropRejectedLines(
   const complete = exited && reachedEnd;
   if (!complete && !raw.includes("\n")) return decideFragment(raw, reachedEnd, decision, keepLine);
   const lines = raw.split("\n");
-  // On exit at the end of the file the last element is a line too; "" stands in as the fragment.
-  const fragment = complete ? "" : (lines.pop() ?? "");
+  const last = lines.pop() ?? "";
+  // On exit at the end of the file the last element is a line too, unless it is the "" after a
+  // final newline; "" then stands in as the fragment.
+  if (complete && last !== "") lines.push(last);
+  const fragment = complete ? "" : last;
   const headFilter = onWindowHead(keepLine);
-  const kept = lines.filter(pageLineFilter(exited, decision, headFilter.keepLine));
+  const kept = lines.filter(pageLineFilter(decision, headFilter.keepLine));
   return {
     pending: [...kept, fragment].join("\n"),
     // A kept split line stays the first line; any other decision belonged to a dropped line.
@@ -2925,7 +2930,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       keepLine
     );
     // Capped too when output.log goes on past the window.
-    const capped = page.capped || !window.reachedEnd;
+    const capped = page.capped === true || !window.reachedEnd;
     proc.incompleteLineBuffer = page.unread;
     proc.unreadLineDecision = page.unreadLineDecision;
     proc.lastReadCapped = capped;

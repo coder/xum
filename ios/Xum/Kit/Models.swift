@@ -72,6 +72,9 @@ struct Workspace: Identifiable, Hashable, Sendable {
 
     /// The workspace has its own scheduled heartbeat (`heartbeat.enabled` in its metadata).
     var heartbeatEnabled: Bool { raw["heartbeat"]?["enabled"]?.bool == true }
+    /// Heartbeats never fire for sub-agents (WorkspaceMenuBar canConfigureHeartbeat); a side chat
+    /// has no `parentWorkspaceId`, so it keeps the row as on the web.
+    var canConfigureHeartbeat: Bool { raw["parentWorkspaceId"]?.string == nil }
 
     /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
     static func ms(_ iso: String?) -> Double {

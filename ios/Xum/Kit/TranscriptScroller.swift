@@ -84,6 +84,12 @@ final class TranscriptScroller {
     /// The end within this distance counts as reaching it.
     static let endTolerance: CGFloat = 2
 
+    /// Off the end and not following it, the web's condition for its Jump to bottom button.
+    var offersJumpToEnd: Bool {
+        guard case .reading = mode, let geometry = viewport?.geometry else { return false }
+        return geometry.distanceToEnd > Self.endTolerance
+    }
+
     /// The reader moved the content. Only a drag that moves up leaves following; reaching the
     /// end by hand enters it.
     func userDidScroll(from previousOffset: CGFloat, isDragging: Bool) {
