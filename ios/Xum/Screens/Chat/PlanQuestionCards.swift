@@ -265,6 +265,7 @@ struct QuestionCard: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     questionBody
+                        .id(Self.bodyID)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0; followOther(proxy) }
                 }
                 .scrollBounceBehavior(.basedOnSize)
@@ -274,6 +275,8 @@ struct QuestionCard: View {
                 // field's last line, where the caret is, in view.
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in followOther(proxy) }
                 .onChange(of: otherFocused) { followOther(proxy) }
+                // Each question opens at its text, not at the offset the last one was left at.
+                .onChange(of: index) { proxy.scrollTo(Self.bodyID, anchor: .top) }
             }
             buttons
                 .padding(.top, 10)
@@ -287,6 +290,7 @@ struct QuestionCard: View {
 
     @State private var buttonsHeight: CGFloat = 0
     private static let otherFieldID = "other-answer"
+    private static let bodyID = "question-body"
 
     private func followOther(_ proxy: ScrollViewProxy) {
         guard otherFocused else { return }
