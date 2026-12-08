@@ -642,15 +642,21 @@ function keyValueEnds(text: string, at: number, frame: Frame): boolean {
  * text's end, a line break (escaped at the frame's depth or a shallower one), or the close of a JSON
  * string around the frame, which holds an escaped command (a `'` is content there).
  */
-function endsLine(text: string, pos: number, run: number, frame: QuotedFrame): boolean {
+function endsLine(text: string, pos: number, run: number, frame: FrameDepth): boolean {
   const char = text.charAt(pos + run);
   if (char === "" || LINE_BREAK.test(char)) return true;
   if (char === '"') return run < frame.run;
   return ESCAPED_BREAK.test(char) && escapedBreakEnd(pos, run, frame.run) !== -1;
 }
 
+/**
+ * What the shell word readers read of a frame: its depth run. Behind a key's value (see
+ * `wordEndBehindKey`) that is the run of the key's quote.
+ */
+type FrameDepth = Pick<QuotedFrame, "run">;
+
 /** True when the shell word inside `frame` ends at `pos`, at the character behind its run. */
-function endsShellWord(text: string, pos: number, frame: QuotedFrame): boolean {
+function endsShellWord(text: string, pos: number, frame: FrameDepth): boolean {
   const run = runLength(text, pos);
   if (endsLine(text, pos, run, frame)) return true;
   // A blank, an operator or a backtick, or an escaped tab.
@@ -659,7 +665,7 @@ function endsShellWord(text: string, pos: number, frame: QuotedFrame): boolean {
 }
 
 /** True when `char` behind a run of `run` backslashes opens a quoted segment of the shell word. */
-function opensSegment(char: string, run: number, frame: QuotedFrame): boolean {
+function opensSegment(char: string, run: number, frame: FrameDepth): boolean {
   return QUOTE.test(char) && (run === frame.run || (char === "'" && run === 0));
 }
 
@@ -667,7 +673,7 @@ function opensSegment(char: string, run: number, frame: QuotedFrame): boolean {
  * Where the shell word that goes on at `at`, behind a shell argument's close, ends. A quoted segment
  * in it is read whole; when the word ends right after one, its closing quote stays.
  */
-function readShellWord(text: string, at: number, frame: QuotedFrame): number {
+function readShellWord(text: string, at: number, frame: FrameDepth): number {
   let pos = at;
   while (!endsShellWord(text, pos, frame)) {
     const run = runLength(text, pos);
@@ -695,7 +701,7 @@ function readSegment(
   at: number,
   quote: string,
   quoteRun: number,
-  frame: QuotedFrame
+  frame: FrameDepth
 ): number {
   for (let pos = at; ; ) {
     const run = runLength(text, pos);
@@ -962,8 +968,9 @@ interface ArgumentQuoting {
  * follows onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader takes `"\n`
  * for a close and a line break). The reader reads on past a quote that a value character follows
  * (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: outside the argument's
- * quotes, the quote at `at` opens a quoted segment of the word, the key's value, and the text
- * behind its close stays. Outside them a raw single quote opens a segment that holds double quotes
+ * quotes, the quote at `at` opens a quoted segment of the word, the key's value, and the value
+ * goes on only through the word's text glued behind its close (see `wordEndBehindKey`). Outside
+ * them a raw single quote opens a segment that holds double quotes
  * as text up to its close (`"Cookie: a"b'c"d'"password="\nbar" <value>"` closes the argument at the
  * key's value). In a segment that holds the quote at `at`, the key's value and what follows it are
  * the word's text, so the value reads on behind the key's value, as it does inside the argument's
@@ -1034,9 +1041,24 @@ function readThroughKeys(
   for (;;) {
     const key = keyAt(at);
     if (key === undefined || at >= key.at + key.removed) return at;
-    if (key.at === at && !closesAtKey(text, at, quoting)) return at;
+    if (key.at === at && !closesAtKey(text, at, quoting)) {
+      return wordEndBehindKey(text, at, key.at + key.removed);
+    }
     at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
   }
+}
+
+/**
+ * Where a header's value that ends at `at`, where a key's quoted value opens a quoted segment of
+ * its shell word (see `closesAtKey`), ends once read through the word. The text glued behind the
+ * key's close up to a blank is more of the word, quoted or not, so the value goes on to the word's
+ * end when that text holds a letter or a digit, as behind an argument's close (see
+ * `shellValueEnd`): `curl -H "Cookie: a"password="\nbar"'<value>' -o out.txt` keeps ` -o out.txt`.
+ * The key's quote at `at` is the frame's close, so its run is the frame's depth.
+ */
+function wordEndBehindKey(text: string, at: number, keyEnd: number): number {
+  const wordEnd = readShellWord(text, keyEnd, { run: runLength(text, at) });
+  return LETTER_OR_DIGIT.test(text.slice(keyEnd, wordEnd)) ? wordEnd : at;
 }
 
 const KEY_NAME = new RegExp(SECRET_NAME, "i");
