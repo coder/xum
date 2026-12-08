@@ -20,11 +20,17 @@ struct ChatPanelContent: Equatable {
     var toolId: String?
     var activity: ActivityChipKind?
     var info = false
+    /// Compact width shows the panel as a sheet.
+    var sheet = false
+
+    var isOpen: Bool { toolId != nil || activity != nil || info }
 
     /// Opening a panel or sheet, or swapping its content, ends the composer's focus: a sheet
-    /// keeps the keyboard otherwise, and on regular width the panel sits beside it.
+    /// keeps the keyboard otherwise, and on regular width the panel sits beside it. An open
+    /// panel that becomes a sheet when the window narrows ends it too.
     func takesFocus(from old: ChatPanelContent) -> Bool {
         (toolId != nil && toolId != old.toolId) || (activity != nil && activity != old.activity) || (info && !old.info)
+            || (isOpen && sheet && !old.sheet)
     }
 }
 

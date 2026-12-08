@@ -257,7 +257,7 @@ struct ChatView: View {
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
-            .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo)) { old, new in
+            .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo, sheet: sizeClass != .regular)) { old, new in
                 if new.takesFocus(from: old) { composerFocus.blur() }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }

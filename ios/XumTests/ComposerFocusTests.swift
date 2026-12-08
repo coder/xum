@@ -45,6 +45,13 @@ struct ChatPanelContentTests {
         #expect(!ChatPanelContent().takesFocus(from: ChatPanelContent(activity: .todo, info: true)))
         #expect(!ChatPanelContent(toolId: "a").takesFocus(from: ChatPanelContent(toolId: "a", info: true)))
     }
+
+    @Test func anOpenPanelBecomingASheetTakesTheFocus() {
+        #expect(ChatPanelContent(toolId: "a", sheet: true).takesFocus(from: ChatPanelContent(toolId: "a")))
+        #expect(ChatPanelContent(info: true, sheet: true).takesFocus(from: ChatPanelContent(info: true)))
+        #expect(!ChatPanelContent(sheet: true).takesFocus(from: ChatPanelContent()))
+        #expect(!ChatPanelContent(toolId: "a").takesFocus(from: ChatPanelContent(toolId: "a", sheet: true)))
+    }
 }
 
 @MainActor
