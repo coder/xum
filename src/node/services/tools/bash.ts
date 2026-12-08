@@ -756,11 +756,11 @@ const UTF8_SEQUENCE_OR_STRAY_BYTE =
 const SGR_SEQUENCE = /\x1b\[[0-9;:]*m/g;
 
 /**
- * What the provider sanitizer counts against a string, but tab: C0 controls, DEL and U+FFFD (a
- * line holds no LF or CR).
+ * What the provider sanitizer counts against a string, but tab: C0 controls, DEL, C1 controls and
+ * U+FFFD (a line holds no LF or CR).
  */
 // eslint-disable-next-line no-control-regex -- it matches control characters on purpose
-const UNSAFE_CHARACTER = /[\u0000-\u0008\u000a-\u001f\u007f\ufffd]/g;
+const UNSAFE_CHARACTER = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\ufffd]/g;
 
 const escapeBytes = (text: string, encoding: BufferEncoding): string =>
   Array.from(
@@ -771,9 +771,9 @@ const escapeBytes = (text: string, encoding: BufferEncoding): string =>
 /**
  * A line's text as the model sees it, from its bytes (one Latin-1 character per byte). Each
  * well-formed UTF-8 sequence becomes its character and every other byte its `\xHH` escape; then
- * ANSI SGR sequences go, and every C0 control but tab, DEL and U+FFFD shows as the escapes of its
- * bytes. The provider sanitizer replaces a string that holds too many of those, so it passes the
- * line unchanged instead of dropping the whole output.
+ * ANSI SGR sequences go, and every C0 control but tab, DEL, C1 control and U+FFFD shows as the
+ * escapes of its bytes. The provider sanitizer replaces a string that holds too many of those, so it
+ * passes the line unchanged instead of dropping the whole output.
  */
 function safeOutputText(line: string): string {
   return line

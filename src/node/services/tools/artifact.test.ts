@@ -16,9 +16,9 @@ import {
 } from "@/node/services/layoutAudit/fakeAgentBrowser.testHarness";
 import { createArtifactTool } from "./artifact";
 import { createArtifactListTool } from "./artifact_list";
-import { createArtifactReadTool } from "./artifact_read";
+import { ARTIFACT_READ_MAX_CHARS, createArtifactReadTool } from "./artifact_read";
 import { PROJECT_SHELF_MULTI_PROJECT_ERROR } from "@/node/services/artifactShelf";
-import { createTestToolConfig, getTestDeps } from "./testHelpers";
+import { createTestToolConfig, expectPairSafeCut, getTestDeps } from "./testHelpers";
 
 const options: ToolExecutionOptions<unknown> = {
   toolCallId: "t1",
@@ -432,6 +432,20 @@ describe("artifact tool shelf pin (M5c)", () => {
         options
       )
     ).toMatchObject({ success: false });
+  });
+
+  test("artifact_read cuts a long entry without splitting a surrogate pair", async () => {
+    // A one-unit prefix before the emoji pairs puts the cut inside a pair.
+    const text = "a" + "\u{1F600}".repeat(ARTIFACT_READ_MAX_CHARS / 2 + 1000);
+    await fs.writeFile(path.join(scratchDir, "artifacts", "emoji.md"), text);
+    const config = configFor();
+    await createArtifactTool(config).execute!({ path: "emoji.md", pin: "global" }, options);
+    const read = (await createArtifactReadTool(config).execute!(
+      { scope: "global", path: "emoji.md" },
+      options
+    )) as { success: boolean; truncated?: boolean; content?: string };
+    expect(read).toMatchObject({ success: true, truncated: true });
+    expectPairSafeCut(read.content, text, "");
   });
 
   test("artifact_read refuses a text-kind entry whose bytes are binary", async () => {
