@@ -171,6 +171,7 @@ import {
   createAgentSkillSnapshotMessageId,
   createMcpPromptSnapshotMessageId,
 } from "@/node/services/utils/messageIds";
+import { fitCarriedSkillSnapshots } from "@/node/services/contextWindowRollover";
 import {
   FileChangeTracker,
   createFileChangeNotificationMessage,
@@ -200,17 +201,15 @@ import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/pro
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
 import {
   createMuxMessage,
-  dedupeAgentSkillRefs,
+  extractAgentSkillRefs,
   getCompactionFollowUpContent,
   dedupeMcpPromptRefs,
   filterOrphanedMcpPromptSnapshots,
-  sanitizeAgentSkillRefs,
   sanitizeMcpPromptRefs,
   isCompactionSummaryMetadata,
   parseWorkspaceTurnTaskCorrelation,
   pickStartupRetrySendOptions,
   prepareUserMessageForSend,
-  type AgentSkillReference,
   isContextBudgetWarningMessage,
   isSyntheticSnapshotUserMessage,
   type CompactionFollowUpRequest,
@@ -758,22 +757,6 @@ interface StopContinuationProvenance {
   admissionStopEpoch: number;
   /** A message the user sent started the turn (see AgentSession.turnStartedByUserMessage). */
   startedByUserMessage: boolean;
-}
-
-function extractAgentSkillRefs(metadata: MuxMessageMetadata | undefined): AgentSkillReference[] {
-  if (!metadata) return [];
-
-  const refs = sanitizeAgentSkillRefs(metadata.agentSkillRefs);
-  if (metadata.type === "agent-skill") {
-    const hasLegacySlashRef = refs.some(
-      (ref) => ref.skillName === metadata.skillName && ref.source === "slash"
-    );
-    if (!hasLegacySlashRef) {
-      refs.push({ skillName: metadata.skillName, scope: metadata.scope, source: "slash" });
-    }
-  }
-
-  return dedupeAgentSkillRefs(refs);
 }
 
 function normalizeMediaType(mediaType: string): string {
@@ -5913,6 +5896,7 @@ export class AgentSession {
       return Err(error);
     };
     let contextBudgetPrefix: MuxMessage[] = [];
+    let carriedSkills: MuxMessage[] = [];
     let requestAssemblySnapshot: RequestAssemblySnapshot | undefined;
     if (tokenBudgetActive && !editMessageId) {
       // A stopped turn's partial belongs to the old window, never after its reset.
@@ -5929,6 +5913,7 @@ export class AgentSession {
       }
       assert(prepared.kind === "proceed", "Request preparation must proceed or reject");
       contextBudgetPrefix = prepared.prefixRows ?? [];
+      carriedSkills = prepared.carriedSkills ?? [];
       requestAssemblySnapshot = prepared.assemblySnapshot;
     }
     const contextRollover =
@@ -6166,21 +6151,25 @@ export class AgentSession {
       );
     }
     if (tokenBudgetActive) {
-      const requestPrelude = [
+      const turnPrelude = [
         ...(snapshotResult?.snapshotMessage ? [snapshotResult.snapshotMessage] : []),
         ...skillSnapshotMessages,
         ...mcpPromptSnapshotMessages,
         ...(internal?.preTurnMessages ?? []),
       ];
+      let requestPrelude = turnPrelude;
       // Admit the exact materialized snapshots, not their short invocation text,
       // before clearing context state or publishing a reset. Reuse these rows below:
       // skill directives and MCP prompt expansion must not execute a second time.
-      if (requestPrelude.length > 0) {
-        const freshBudget = await this.contextController.beforeSend({
-          stage: "prelude",
-          userMessage,
-          options: optionsForStream,
-          prefixRows: [...contextBudgetPrefix, ...requestPrelude],
+      if (carriedSkills.length > 0 || turnPrelude.length > 0) {
+        const fitted = await fitCarriedSkillSnapshots(carriedSkills, async (carried) => {
+          const checked = await this.contextController.beforeSend({
+            stage: "prelude",
+            userMessage,
+            options: optionsForStream,
+            prefixRows: [...contextBudgetPrefix, ...carried, ...turnPrelude],
+          });
+          return checked.kind === "reject" ? Err(checked.error) : Ok(undefined);
         });
         if (await cancelBeforeAcceptance()) return Ok(undefined);
         if (
@@ -6190,7 +6179,9 @@ export class AgentSession {
         ) {
           return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
         }
-        if (freshBudget.kind === "reject") return await rejectBudgetSend(freshBudget.error);
+        if (!fitted.success) return await rejectBudgetSend(fitted.error);
+        // Carried skills join the prelude, so a terminal rejection quarantines them too.
+        requestPrelude = [...fitted.data, ...turnPrelude];
         userMessage.metadata = {
           ...userMessage.metadata,
           requestPreludeMessageIds: requestPrelude.map((row) => row.id),
@@ -7182,7 +7173,15 @@ export class AgentSession {
       });
       if (!recovery.success) return recovery;
       if (!recovery.data) return Ok(undefined);
-      const { continuation, options: retryOptions, preludeIds, assemblySnapshot } = recovery.data;
+      const {
+        prefixRows,
+        dedupedSkills,
+        carriedSkills,
+        continuation,
+        options: retryOptions,
+        preludeIds,
+        assemblySnapshot,
+      } = recovery.data;
       // Snapshot/payload rows are part of the accepted request, not just its
       // fixed trigger. Preserve their roles and rebind server-owned ID references.
       let copiedFileBaseline: AgentSession["acceptedFileSnapshotBaseline"];
@@ -7229,36 +7228,19 @@ export class AgentSession {
           },
         };
       });
-      // Retry the accepted skill instructions, not their dynamic commands. They
-      // may have been deduped against a snapshot elsewhere in the sealed window.
-      const skillSnapshots = extractAgentSkillRefs(user.metadata?.muxMetadata).flatMap((ref) => {
-        const snapshot = history.data.findLast(
-          (row) =>
-            !row.metadata?.contextBudgetRejected &&
-            row.metadata?.agentSkillSnapshot?.skillName === ref.skillName
-        );
-        if (!snapshot || preludeIds.has(snapshot.id)) return [];
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-        const { historySequence: _snapshotSequence, ...snapshotMetadata } = snapshot.metadata!;
-        return [
-          { ...snapshot, id: createAgentSkillSnapshotMessageId(), metadata: snapshotMetadata },
-        ];
-      });
-      // The retry owns deduped skill copies too: a terminal rejection must quarantine them.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      continuation.metadata!.requestPreludeMessageIds = [...skillSnapshots, ...requestPrelude].map(
-        (row) => row.id
-      );
-      const retryPrelude = [...recovery.data.prefixRows, ...skillSnapshots, ...requestPrelude];
+      // Retry the accepted skill instructions, not their dynamic commands.
+      const acceptedPrelude = [...dedupedSkills, ...requestPrelude];
       // A smaller fallback can reject snapshots that fit the primary. Admit the
       // complete copied payload before clearing state or sealing the old window;
       // neither dynamic skill commands nor other accepted inputs may be rerun.
-      const freshBudget = await this.contextController.checkFreshRequest(
-        continuation,
-        model,
-        retryOptions,
-        retryPrelude,
-        context.providersConfig
+      const fitted = await fitCarriedSkillSnapshots(carriedSkills, (carried) =>
+        this.contextController.checkFreshRequest(
+          continuation,
+          model,
+          retryOptions,
+          [...prefixRows, ...carried, ...acceptedPrelude],
+          context.providersConfig
+        )
       );
       if (
         !this.coordinator.isCurrentTurn(turn) ||
@@ -7271,8 +7253,14 @@ export class AgentSession {
         this.coordinator.closing
       )
         return Ok(undefined);
-      if (!freshBudget.success) return freshBudget;
-      const rows = [...retryPrelude, continuation];
+      if (!fitted.success) return fitted;
+      const retryRequestPrelude = [...fitted.data, ...acceptedPrelude];
+      // The retry owns its skill copies too: a terminal rejection must quarantine them.
+      continuation.metadata = {
+        ...continuation.metadata,
+        requestPreludeMessageIds: retryRequestPrelude.map((row) => row.id),
+      };
+      const rows = [...prefixRows, ...retryRequestPrelude, continuation];
       const candidate = await this.prepareRolloverRequest(
         rows,
         model,

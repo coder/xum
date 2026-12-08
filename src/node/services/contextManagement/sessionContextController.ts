@@ -395,6 +395,7 @@ export class SessionContextController {
         ? {
             kind: "proceed",
             prefixRows: prepared.data.prefix,
+            carriedSkills: prepared.data.carriedSkills,
             assemblySnapshot: prepared.data.requestAssemblySnapshot,
           }
         : { kind: "reject", error: prepared.error };

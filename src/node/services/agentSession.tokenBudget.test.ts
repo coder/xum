@@ -1279,6 +1279,168 @@ describe("AgentSession token-budget lifecycle", () => {
     );
   });
 
+  describe("skills invoked in a sealed window", () => {
+    async function writeSkill(h: AgentSessionHarness, skillName: string, body: string) {
+      const skillDir = path.join(h.config.rootDir, ".xum", "skills", skillName);
+      await fs.mkdir(skillDir, { recursive: true });
+      await fs.writeFile(
+        path.join(skillDir, "SKILL.md"),
+        `---\nname: ${skillName}\ndescription: Carried skill\n---\n${body}\n`
+      );
+    }
+    const slashSkill = (skillName: string): SendMessageOptions => ({
+      ...options,
+      muxMetadata: {
+        type: "agent-skill",
+        rawCommand: `/${skillName}`,
+        skillName,
+        scope: "project",
+      },
+    });
+    /** The next send reads this provider usage, as after a completed reply. */
+    async function settleAt(h: Awaited<ReturnType<typeof setup>>, index: number, tokens: number) {
+      h.settleStream(index, { finishReason: "stop", contextUsage: { inputTokens: tokens } });
+      await h.session.waitForIdle();
+    }
+    /** The newest window's rows: its markers by type, skill snapshots by name, the rest by text. */
+    async function latestWindow(h: AgentSessionHarness) {
+      const rows = await allRows(h);
+      const window = rows.slice(rows.findLastIndex((row) => rolloverRows([row]).length > 0));
+      const labels = window.map((row) => {
+        const skillName = row.metadata?.agentSkillSnapshot?.skillName;
+        if (skillName != null) return `skill:${skillName}`;
+        const type = row.metadata?.muxMetadata?.type;
+        return type === "context-window-rollover" || type === "context-window-lead-in"
+          ? type
+          : text(row);
+      });
+      return { rows, window, labels };
+    }
+    const windowStart = ["context-window-rollover", "context-window-lead-in"];
+
+    test("an on-send rollover carries a slash-invoked skill into the fresh request", async () => {
+      const h = await setup();
+      await writeSkill(h, "carry-skill", "Keep following these instructions.");
+      expect(
+        (await h.session.sendMessage("Use the skill", slashSkill("carry-skill"))).success
+      ).toBe(true);
+      await settleAt(h, 0, 120_000);
+      expect((await h.session.sendMessage("Unrelated work", options)).success).toBe(true);
+      const { rows, window, labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:carry-skill", "Unrelated work"]);
+      const original = rows.find((row) => row.metadata?.agentSkillSnapshot)!;
+      const [, leadIn, carried, user] = window;
+      expect(carried.id).not.toBe(original.id);
+      expect(carried.parts).toEqual(original.parts);
+      expect(carried.metadata?.agentSkillSnapshot).toEqual(original.metadata?.agentSkillSnapshot);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[1].messages);
+      expect(sent.map((row) => row.id)).toEqual([leadIn.id, carried.id, user.id]);
+    });
+
+    test("a model-requested rollover carries an inline skill reference", async () => {
+      const h = await setup();
+      await writeSkill(h, "inline-skill", "Inline skill instructions.");
+      const inline: SendMessageOptions = {
+        ...options,
+        muxMetadata: {
+          type: "normal",
+          agentSkillRefs: [{ skillName: "inline-skill", scope: "project", source: "inline" }],
+        },
+      };
+      expect((await h.session.sendMessage("Work with $inline-skill", inline)).success).toBe(true);
+      expect(
+        (await h.requests[0].onStepSettled?.(step(20_000, { newContextRequested: true })))?.decision
+      ).toBe("rollover");
+      await h.finishAndDispatch();
+      const { window, labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:inline-skill", "Continue"]);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[1].messages);
+      expect(sent.some((row) => row.id === window[2].id)).toBe(true);
+    });
+
+    test("carried skills survive successive rollovers", async () => {
+      const h = await setup();
+      await writeSkill(h, "chained-skill", "Chained instructions.");
+      expect(
+        (await h.session.sendMessage("Use the skill", slashSkill("chained-skill"))).success
+      ).toBe(true);
+      await settleAt(h, 0, 120_000);
+      expect((await h.session.sendMessage("Second window", options)).success).toBe(true);
+      await settleAt(h, 1, 120_000);
+      expect((await h.session.sendMessage("Third window", options)).success).toBe(true);
+      const { rows, window, labels } = await latestWindow(h);
+      expect(rolloverRows(rows)).toHaveLength(2);
+      expect(labels).toEqual([...windowStart, "skill:chained-skill", "Third window"]);
+      expect(window[2].parts).toEqual(rows.find((row) => row.metadata?.agentSkillSnapshot)!.parts);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[2].messages);
+      expect(sent.some((row) => row.id === window[2].id)).toBe(true);
+    });
+
+    test("a skill invoked again in the rollover send is loaded once, beside the carried ones", async () => {
+      const h = await setup();
+      await writeSkill(h, "kept-skill", "Kept instructions.");
+      await writeSkill(h, "again-skill", "Repeated instructions.");
+      expect((await h.session.sendMessage("Use kept", slashSkill("kept-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 0, 1_000);
+      expect((await h.session.sendMessage("Use again", slashSkill("again-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 1, 120_000);
+      expect(
+        (await h.session.sendMessage("Use it once more", slashSkill("again-skill"))).success
+      ).toBe(true);
+      const { labels } = await latestWindow(h);
+      expect(labels).toEqual([
+        ...windowStart,
+        "skill:kept-skill",
+        "skill:again-skill",
+        "Use it once more",
+      ]);
+    });
+
+    test("carried skills that do not fit a fresh window are dropped oldest first, and the send proceeds", async () => {
+      const h = await setup();
+      await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
+      await writeSkill(h, "small-skill", "Small instructions.");
+      expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 0, 1_000);
+      expect((await h.session.sendMessage("Use small", slashSkill("small-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 1, 120_000);
+      // A smaller model: its fresh window holds the small skill, but not the large one too.
+      spyOn(contextLimits, "getEffectiveContextLimit").mockReturnValue(10_000);
+      expect((await h.session.sendMessage("Work on a small model", options)).success).toBe(true);
+      const { labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:small-skill", "Work on a small model"]);
+    });
+
+    test("an emergency rollover carries earlier turns' skills that fit its fresh window", async () => {
+      const h = await setup({ failure: (attempt) => (attempt === 3 ? exceeded : undefined) });
+      await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
+      await writeSkill(h, "small-skill", "Small instructions.");
+      expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 0, 1_000);
+      expect((await h.session.sendMessage("Use small", slashSkill("small-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 1, 1_000);
+      spyOn(contextLimits, "getEffectiveContextLimit").mockReturnValue(10_000);
+      expect((await h.session.sendMessage("Overflowing work", options)).success).toBe(true);
+      expect(h.requests).toHaveLength(4);
+      const { window, labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:small-skill", "Overflowing work"]);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[3].messages);
+      expect(sent.some((row) => row.id === window[2].id)).toBe(true);
+    });
+  });
+
   test.each([
     { name: "input only", usage: { inputTokens: 120_000 }, cacheWrite: 0, rollover: true },
     {

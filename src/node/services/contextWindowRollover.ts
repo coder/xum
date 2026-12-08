@@ -1,7 +1,13 @@
+import { MAX_POST_COMPACTION_LOADED_SKILLS } from "@/common/constants/attachments";
 import { SESSION_MEMORY_VIRTUAL_DIR } from "@/common/constants/memory";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
-import { createMuxMessage, isTokenBudgetInternalMessage } from "@/common/types/message";
+import {
+  createMuxMessage,
+  isSyntheticSnapshotUserMessage,
+  isTokenBudgetInternalMessage,
+} from "@/common/types/message";
+import { Ok, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { estimateToolResultSize } from "@/common/utils/compaction/contextBudget";
 import {
@@ -10,7 +16,11 @@ import {
   sliceMessagesForProviderFromLatestContextBoundary,
 } from "@/common/utils/messages/compactionBoundary";
 import { isManualHistoryReset } from "@/common/utils/messages/contextWindows";
-import { createContextResetBoundaryMessageId, createUserMessageId } from "./utils/messageIds";
+import {
+  createAgentSkillSnapshotMessageId,
+  createContextResetBoundaryMessageId,
+  createUserMessageId,
+} from "./utils/messageIds";
 
 export type ContextWindowRollover = Extract<
   MuxMessageMetadata,
@@ -22,9 +32,57 @@ export function hasRolloverEligibleMessages(messages: MuxMessage[]): boolean {
     (message) =>
       isProviderEligibleMessage(message) &&
       !isTokenBudgetInternalMessage(message) &&
+      // Snapshots ride with a request, and a fresh window opens with carried skill copies:
+      // they alone must not make that window eligible for another rollover.
+      !isSyntheticSnapshotUserMessage(message) &&
       message.metadata?.muxMetadata?.type !== "compaction-request" &&
       !message.metadata?.rlmPreservedTailCopy
   );
+}
+
+/**
+ * Skills the user invoked in a sealed window, carried into the first request of the next one
+ * (the newest snapshot per skill). Copies, not re-reads: they keep the arguments the user typed
+ * and never rerun the skill's `!` commands. Skills the request loads itself stay out.
+ */
+export function carryInvokedSkillSnapshots(
+  windowRows: readonly MuxMessage[],
+  requestSkillNames: ReadonlySet<string>
+): MuxMessage[] {
+  const newestBySkill = new Map<string, MuxMessage>();
+  for (const row of windowRows) {
+    const skillName = row.metadata?.agentSkillSnapshot?.skillName;
+    if (
+      skillName == null ||
+      !isSyntheticSnapshotUserMessage(row) ||
+      row.metadata?.contextBudgetRejected ||
+      requestSkillNames.has(skillName)
+    )
+      continue;
+    // Re-insert so the map stays ordered by each skill's newest snapshot.
+    newestBySkill.delete(skillName);
+    newestBySkill.set(skillName, row);
+  }
+  return [...newestBySkill.values()].slice(-MAX_POST_COMPACTION_LOADED_SKILLS).map((row) => {
+    const { historySequence: _sequence, ...metadata } = row.metadata ?? {};
+    return { ...row, id: createAgentSkillSnapshotMessageId(), metadata };
+  });
+}
+
+/**
+ * Carried skills never make a send fail: drop the oldest until the fresh request fits. Only the
+ * check without any carried skill reports its error.
+ */
+export async function fitCarriedSkillSnapshots<E>(
+  carried: readonly MuxMessage[],
+  check: (carried: readonly MuxMessage[]) => Promise<Result<void, E>>
+): Promise<Result<MuxMessage[], E>> {
+  for (let dropped = 0; dropped < carried.length; dropped += 1) {
+    const kept = carried.slice(dropped);
+    if ((await check(kept)).success) return Ok(kept);
+  }
+  const bare = await check([]);
+  return bare.success ? Ok([]) : bare;
 }
 
 export function currentContextWindowId(messages: MuxMessage[]): string {

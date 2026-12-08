@@ -78,6 +78,8 @@ export type BeforeSendOutcome =
   | {
       kind: "proceed";
       prefixRows?: MuxMessage[];
+      /** A rollover's carried skill copies, the first rows of the request prelude. */
+      carriedSkills?: MuxMessage[];
       assemblySnapshot?: RequestAssemblySnapshot;
       receipt?: PreparationReceipt;
     }
@@ -124,6 +126,10 @@ export interface ContextRecoveryInput {
 }
 export interface ContextRecovery {
   prefixRows: MuxMessage[];
+  /** Copies of the skills the turn invoked but deduped against an earlier snapshot. */
+  dedupedSkills: MuxMessage[];
+  /** Copies of earlier turns' skills, best effort: the first rows of the retry's prelude. */
+  carriedSkills: MuxMessage[];
   assemblySnapshot: RequestAssemblySnapshot;
   continuation: MuxMessage;
   options?: SendMessageOptions;
