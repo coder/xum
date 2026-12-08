@@ -112,8 +112,16 @@ function manualClock() {
   };
 }
 
+interface FactorySetup {
+  enabled: boolean;
+  /** "absent": no OAuth bindings at all; "unbound": bindings without keep-warm. */
+  oauth?: "absent" | "unbound";
+  /** False: the model is built outside a chat turn (no prompt-cache scope). */
+  scoped?: boolean;
+}
+
 async function withFactory(
-  enabled: boolean,
+  setup: FactorySetup,
   run: (args: {
     factory: ProviderModelFactory;
     timers: ReturnType<typeof manualClock>;
@@ -126,7 +134,7 @@ async function withFactory(
   try {
     const config = new Config(tmpDir);
     const store = new ProvidersConfigStore(config.rootDir);
-    const oauth: OauthServiceBindings = {};
+    const oauth: OauthServiceBindings | undefined = setup.oauth === "absent" ? undefined : {};
     const factory = new ProviderModelFactory(
       config,
       new ProviderService(config, store),
@@ -138,7 +146,7 @@ async function withFactory(
     const spend: unknown[] = [];
     const service = createPromptCacheKeepWarm({
       clock: timers.clock,
-      isEnabled: () => enabled,
+      isEnabled: () => setup.enabled,
       isTurnInProgress: () => true,
       hasTaskOwnedWork: () => Promise.resolve(false),
       armedMonitorCount: () => 0,
@@ -149,7 +157,9 @@ async function withFactory(
         return Promise.resolve();
       },
     });
-    oauth.promptCacheKeepWarm = { service, isEnabled: () => enabled };
+    if (oauth != null && setup.oauth !== "unbound") {
+      oauth.promptCacheKeepWarm = { service, isEnabled: () => setup.enabled };
+    }
     const recorded: TimelineEventDraft[] = [];
     const recorder = {
       record: (_workspaceId: string, draft: TimelineEventDraft) => void recorded.push(draft),
@@ -167,7 +177,7 @@ async function withFactory(
           OPUS,
           {},
           {
-            promptCacheScope: scope,
+            ...(setup.scoped === false ? {} : { promptCacheScope: scope }),
             providersConfig: {
               anthropic: {
                 apiKey: "test-key",
@@ -196,7 +206,7 @@ describe("prompt-cache keep-warm wiring", () => {
 
   it("refreshes the streamed chat request through the same fetch, as sent but max_tokens 0 and stream false", async () => {
     setSystemTime(new Date(T0));
-    await withFactory(true, async ({ timers, spend, model }) => {
+    await withFactory({ enabled: true }, async ({ timers, spend, model }) => {
       const sent: Sent[] = [];
       await chat((await model(sent)).model, "hello");
       expect(sent).toHaveLength(1);
@@ -213,7 +223,7 @@ describe("prompt-cache keep-warm wiring", () => {
 
   it("captures nothing while the experiment is off", async () => {
     setSystemTime(new Date(T0));
-    await withFactory(false, async ({ timers, model }) => {
+    await withFactory({ enabled: false }, async ({ timers, model }) => {
       const sent: Sent[] = [];
       await chat((await model(sent)).model, "hello");
       expect(sent).toHaveLength(1);
@@ -221,9 +231,33 @@ describe("prompt-cache keep-warm wiring", () => {
     });
   });
 
+  it("a request outside a chat turn is never captured", async () => {
+    setSystemTime(new Date(T0));
+    await withFactory({ enabled: true, scoped: false }, async ({ timers, model }) => {
+      const sent: Sent[] = [];
+      await chat((await model(sent)).model, "a title for this chat");
+      expect(sent).toHaveLength(1);
+      expect(timers.live()).toEqual([]);
+    });
+  });
+
+  for (const oauth of ["absent", "unbound"] as const) {
+    it(`with ${oauth} keep-warm bindings, chat and compaction work and nothing is captured`, async () => {
+      setSystemTime(new Date(T0));
+      await withFactory({ enabled: true, oauth }, async ({ timers, model }) => {
+        const sent: Sent[] = [];
+        const built = await model(sent);
+        await chat(built.model, "hello");
+        built.markCompaction();
+        expect(sent).toHaveLength(1);
+        expect(timers.live()).toEqual([]);
+      });
+    });
+  }
+
   it("a compaction drops the prefix before its refresh is due", async () => {
     setSystemTime(new Date(T0));
-    await withFactory(true, async ({ timers, model }) => {
+    await withFactory({ enabled: true }, async ({ timers, model }) => {
       const sent: Sent[] = [];
       const first = await model(sent);
       await chat(first.model, "hello");
@@ -235,7 +269,7 @@ describe("prompt-cache keep-warm wiring", () => {
 
   it("a refresh moves the prefix monitor's baseline, so a break after the first TTL is still reported", async () => {
     setSystemTime(new Date(T0));
-    await withFactory(true, async ({ timers, recorded, model }) => {
+    await withFactory({ enabled: true }, async ({ timers, recorded, model }) => {
       const sent: Sent[] = [];
       await chat((await model(sent)).model, "hello");
       await timers.fireNext();

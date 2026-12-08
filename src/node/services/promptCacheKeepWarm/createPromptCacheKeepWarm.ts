@@ -7,6 +7,7 @@
 import type { AiSdkUsageLike } from "@/common/utils/tokens/usageHelpers";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import { getModelStats } from "@/common/utils/tokens/modelStats";
+import { getTotalCost } from "@/common/utils/tokens/usageAggregator";
 import { log } from "@/node/services/log";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { HeartbeatContextMode, WakeSignals } from "./policy";
@@ -61,6 +62,7 @@ export async function readWakeSignals(
           ? null
           : {
               atMs: nowMs + msUntilHeartbeat,
+              // mutation-equivalent: a context mode is a non-empty string, so ?? and || agree
               contextMode: host.heartbeatContextMode(workspaceId) ?? "normal",
             },
     };
@@ -108,21 +110,8 @@ export function canPricePromptCache(modelString: string): boolean {
  */
 export function priceCacheUsage(modelString: string, usage: CacheUsage): number {
   const sdk = aiSdkUsageOf(usage);
-  const display = createDisplayUsage(sdk.usage, modelString, sdk.providerMetadata);
-  if (display === undefined) return Number.NaN;
-  const parts = [
-    display.input,
-    display.cached,
-    display.cacheCreate,
-    display.output,
-    display.reasoning,
-  ];
-  let usd = 0;
-  for (const part of parts) {
-    if (part.tokens > 0 && part.cost_usd === undefined) return Number.NaN;
-    usd += part.cost_usd ?? 0;
-  }
-  return Math.round(usd * 1e9);
+  const usd = getTotalCost(createDisplayUsage(sdk.usage, modelString, sdk.providerMetadata));
+  return usd === undefined ? Number.NaN : Math.round(usd * 1e9);
 }
 
 /** The host clock whose timers never keep the process alive: a refresh is never worth that. */
@@ -133,6 +122,7 @@ export const UNREF_CLOCK: HostClock = {
 
 export function createPromptCacheKeepWarm(host: PromptCacheKeepWarmHost): PromptCacheKeepWarm {
   return new PromptCacheKeepWarm({
+    // mutation-equivalent: a clock is an object, so ?? and || agree
     clock: host.clock ?? UNREF_CLOCK,
     wakeSignals: (workspaceId, nowMs) => readWakeSignals(host, workspaceId, nowMs),
     priceUsage: priceCacheUsage,

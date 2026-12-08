@@ -1836,6 +1836,7 @@ export interface PromptCacheKeepWarmBinding {
 
 /** The TTL an Anthropic wire's markers carry when the request leaves (5m unless one is set). */
 function wireCacheTtl(source: AnthropicCacheTtlSource): AnthropicCacheTtl {
+  // mutation-equivalent: a TTL is "5m", "1h" or nullish, so ?? and || agree
   return (typeof source === "function" ? source() : source) ?? "5m";
 }
 

@@ -201,10 +201,12 @@ export class PromptCachePrefixMonitor {
       if (previous == null) return;
       // A new context (clear, start here, rollover) or an expired cache entry makes this
       // request cold on purpose or by time: start a new baseline without reporting a break.
-      // Only expiry records a cold start; a new context is cold by the user's choice.
+      // Only expiry records a cold start; a new context is cold by the user's choice. An entry
+      // lives less than its TTL (Anthropic's lifetime, and keep-warm's), so at exactly the TTL it
+      // is gone.
       if (previous.scope.contextEpoch !== scope.contextEpoch) return;
       const gapMs = observedAt - previous.observedAt;
-      if (gapMs > previous.ttlMs) {
+      if (gapMs >= previous.ttlMs) {
         const promptChars = blocks.reduce((sum, block) => sum + block.length, 0);
         scope.recorder.record(workspaceId, {
           kind: "cache.cold_start",

@@ -131,7 +131,7 @@ describe("readWakeSignals", () => {
 });
 
 describe("createPromptCacheKeepWarm", () => {
-  test("a refresh's usage reaches recordUsage in the AI SDK shape, and a failed write is not thrown", async () => {
+  test("a refresh's usage reaches recordUsage in the AI SDK shape, cache reads and writes counted as input, and a failed write is not thrown", async () => {
     const recorded: unknown[] = [];
     let timer: (() => void) | undefined;
     let now = 0;
@@ -158,7 +158,12 @@ describe("createPromptCacheKeepWarm", () => {
       ),
       new Response(
         JSON.stringify({
-          usage: { input_tokens: 4, cache_read_input_tokens: 100, output_tokens: 0 },
+          usage: {
+            input_tokens: 4,
+            cache_read_input_tokens: 100,
+            cache_creation_input_tokens: 7,
+            output_tokens: 0,
+          },
         }),
         {
           status: 200,
@@ -195,11 +200,11 @@ describe("createPromptCacheKeepWarm", () => {
         "ws",
         OPUS,
         {
-          inputTokens: 104,
+          inputTokens: 111,
           outputTokens: 0,
-          inputTokenDetails: { noCacheTokens: 4, cacheReadTokens: 100, cacheWriteTokens: 0 },
+          inputTokenDetails: { noCacheTokens: 4, cacheReadTokens: 100, cacheWriteTokens: 7 },
         },
-        { anthropic: { cacheCreationInputTokens: 0, cacheCreation1hInputTokens: 0 } },
+        { anthropic: { cacheCreationInputTokens: 7, cacheCreation1hInputTokens: 0 } },
       ],
     ]);
   });
