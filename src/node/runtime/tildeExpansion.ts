@@ -63,19 +63,33 @@ export function expandTildeForSSH(path: string): string {
   if (path === "~") {
     return '"$HOME"';
   } else if (path.startsWith("~/")) {
-    const pathAfterTilde = path.slice(2);
-    // Escape special chars for use inside double quotes
-    const escaped = pathAfterTilde
-      .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"')
-      .replace(/\$/g, "\\$")
-      .replace(/`/g, "\\`");
-    return `"$HOME/${escaped}"`;
+    return `"$HOME/${escapeForDoubleQuotes(path.slice(2))}"`;
   } else {
     // No tilde - quote the path as-is
-    // Note: We use double quotes to allow variable expansion if needed
-    return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`")}"`;
+    return quoteForSSH(path);
   }
+}
+
+/**
+ * Quote a path for a bash command as the path itself: one double-quoted word in which bash
+ * expands nothing, so the command reads back the exact path. A leading `~` stays a name here;
+ * expandTildeForSSH is the form that expands it.
+ *
+ * @example
+ * quoteForSSH("/abs/my dir")  // => '"/abs/my dir"'
+ * quoteForSSH("/abs/$x")      // => '"/abs/\\$x"'
+ */
+export function quoteForSSH(path: string): string {
+  return `"${escapeForDoubleQuotes(path)}"`;
+}
+
+/** Escapes what keeps a meaning inside bash double quotes: backslashes, `"`, `$` and backticks. */
+function escapeForDoubleQuotes(text: string): string {
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, "\\$")
+    .replace(/`/g, "\\`");
 }
 
 /**
