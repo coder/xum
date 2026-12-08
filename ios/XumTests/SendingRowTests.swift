@@ -148,4 +148,15 @@ struct SendingRowTests {
         s.apply(["type": "stream-abort", "messageId": "a1"])
         #expect(s.sendingMessages.isEmpty)
     }
+
+    /// Only a new message brings the transcript back to its end; its confirmation does not.
+    @Test func confirmingASendingRowDoesNotScrollToTheEnd() {
+        let sending = ChatView.LatestUserRow(ChatMessage(id: "sending.s1", role: .user, parts: [], sendingId: "s1"))
+        let confirmed = ChatView.LatestUserRow(ChatMessage(id: "u1", role: .user, parts: []))
+        let next = ChatView.LatestUserRow(ChatMessage(id: "sending.s2", role: .user, parts: [], sendingId: "s2"))
+        #expect(ChatView.followsNewUserRow(from: confirmed, to: next))
+        #expect(ChatView.followsNewUserRow(from: nil, to: sending))
+        #expect(!ChatView.followsNewUserRow(from: sending, to: confirmed))
+        #expect(ChatView.followsNewUserRow(from: confirmed, to: ChatView.LatestUserRow(ChatMessage(id: "u2", role: .user, parts: []))))
+    }
 }
