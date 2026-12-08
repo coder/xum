@@ -723,23 +723,23 @@ describe("runMemoryHarvest", () => {
       });
     });
 
-    // The provider projection cuts a value at its own depth limit before the harvest's (30, tested
-    // in memoryToolText.test.ts) is reached: the harvest model reads what a chat model reads.
-    it("keeps nested tool data down to the provider projection's depth and omits what lies beyond it", async () => {
+    // The provider projection keeps clean data at any depth, so only the harvest's own depth limit
+    // (30, tested in memoryToolText.test.ts) omits a deep value.
+    it("keeps nested tool data past the old provider depth cap and omits what lies beyond the harvest's limit", async () => {
       using fixture = createFixture();
       const nest = (depth: number, leaf: string): unknown =>
         depth === 0 ? leaf : { inner: nest(depth - 1, leaf) };
 
       const prompt = await harvestPrompt(fixture, [
         createMuxMessage("a1", "assistant", "", { historySequence: 0 }, [
-          toolPart("bash", { script: "shallow" }, { output: nest(5, "SHALLOW-LEAF") }),
-          toolPart("bash", { script: "deep" }, { output: nest(20, "DEEP-LEAF") }),
+          toolPart("bash", { script: "nested" }, { output: nest(20, "NESTED-LEAF") }),
+          toolPart("bash", { script: "deep" }, { output: nest(40, "DEEP-LEAF") }),
         ]),
       ]);
 
-      expect(prompt).toContain("SHALLOW-LEAF");
+      expect(prompt).toContain("NESTED-LEAF");
       expect(prompt).not.toContain("DEEP-LEAF");
-      expect(prompt).toContain("[redacted deeply nested provider output]");
+      expect(prompt).toContain("[nested data omitted]");
     });
   });
 

@@ -1,183 +1,185 @@
-import assert from "@/common/utils/assert";
-import { isSupportedAttachmentMediaType } from "@/common/utils/attachments/supportedAttachmentMediaTypes";
+const PREVIEW_MAX_CODE_POINTS = 64;
+const MARKER_PREFIX = "[redacted binary-like provider-output; ";
 
-const DEFAULT_PROVIDER_PREVIEW_CHARS = 64;
-const MAX_RECURSION_DEPTH = 8;
+// Anything that sends a string down the slow path: a C0 control other than tab, LF and CR (ESC,
+// which opens every CSI sequence, included), DEL, a C1 control, U+FFFD, or a lone surrogate. A
+// regex scan, because in-turn steps run this over every tool result of the request on every step.
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const NEEDS_WORK = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ufffd]|\p{Cs}/u;
+// An ECMA-48 CSI sequence: ESC [, parameter bytes, intermediate bytes, one final byte. SGR colors
+// and erase-line sequences are the common ones in tool output.
+// eslint-disable-next-line no-control-regex -- matching ESC is the point
+const CSI_SEQUENCE = /\u001b\[[\u0030-\u003f]*[\u0020-\u002f]*[\u0040-\u007e]/g;
 
-interface TextSafetyStats {
-  length: number;
-  nulCount: number;
-  controlCount: number;
-  replacementCount: number;
+/** NUL, the C0 controls other than tab, LF and CR, DEL, and the C1 controls. */
+function isControl(code: number): boolean {
+  return (
+    (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+    (code >= 0x7f && code <= 0x9f)
+  );
 }
 
-// eslint-disable-next-line local/no-object-parameters -- grandfathered when the rule was introduced; fix the underlying type instead of copying this pattern
-function isPlainRecord(value: object): value is Record<string, unknown> {
+/** U+FFFD, or a lone surrogate: iterating by code point yields a pair as one two-unit character. */
+function isReplacement(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return code === 0xfffd || (char.length === 1 && code >= 0xd800 && code <= 0xdfff);
+}
+
+function escapeCode(code: number): string {
+  return `\\u{${code.toString(16)}}`;
+}
+
+/** One code point as the marker's preview writes it: everything outside printable text escaped. */
+function previewOf(char: string): string {
+  if (char === "\t") return "\\t";
+  if (char === "\n") return "\\n";
+  if (char === "\r") return "\\r";
+  // Controls, U+FFFD and lone surrogates are single UTF-16 units.
+  return isControl(char.charCodeAt(0)) || isReplacement(char)
+    ? escapeCode(char.charCodeAt(0))
+    : char;
+}
+
+/** The marker's preview: the longest prefix of `text` that fits, escapes counted, none cut. */
+function formatPreview(text: string): string {
+  let preview = "";
+  let used = 0;
+  for (const char of text) {
+    const piece = previewOf(char);
+    // A printable character is one code point; an escape is ASCII, one per UTF-16 unit.
+    const size = piece === char ? 1 : piece.length;
+    if (used + size > PREVIEW_MAX_CODE_POINTS) break;
+    preview += piece;
+    used += size;
+  }
+  return preview;
+}
+
+/**
+ * One tool output string, readable or as one marker. Every CSI sequence goes first; the rest is
+ * the text. Its controls (NUL, C0 other than tab, LF and CR, DEL, C1) and replacements (U+FFFD and
+ * lone surrogates) are its unsafe characters. When they are more than a tenth of the text's code
+ * points, the string is binary-like and becomes the marker. Otherwise each control is written
+ * `\u{hex}` and each lone surrogate becomes U+FFFD, in place. A lone surrogate counts because a
+ * second pass cannot tell the U+FFFD it became from one the tool wrote, and both passes must
+ * agree.
+ */
+function sanitizeString(value: string): string {
+  if (!NEEDS_WORK.test(value)) return value;
+  const text = value.replace(CSI_SEQUENCE, "");
+  let length = 0;
+  let nul = 0;
+  let control = 0;
+  let replacement = 0;
+  let readable = "";
+  for (const char of text) {
+    // An astral character's first unit is a high surrogate, never a control.
+    const code = char.charCodeAt(0);
+    length += 1;
+    if (isControl(code)) {
+      control += 1;
+      if (code === 0) nul += 1;
+      readable += escapeCode(code);
+    } else if (isReplacement(char)) {
+      replacement += 1;
+      readable += "\ufffd";
+    } else {
+      readable += char;
+    }
+  }
+  if (10 * (control + replacement) <= length) return readable;
+  return `${MARKER_PREFIX}length=${length}, nul=${nul}, control=${control}, replacement=${replacement}; preview="${formatPreview(text)}"]`;
+}
+
+type Container = unknown[] | Record<string, unknown>;
+
+function isContainer(value: unknown): value is Container {
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return true;
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 
-// C0 controls except tab, LF and CR, plus DEL and U+FFFD. A regex scan, because in-turn steps
-// now run this over every tool result of the request on every step (see
-// sanitizeUnknownForProviderOutput).
-// eslint-disable-next-line no-control-regex -- matching control characters is the point
-const UNSAFE_TEXT_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ufffd]/;
-
-function hasUnsafeText(value: string): boolean {
-  return UNSAFE_TEXT_PATTERN.test(value);
+/** A container being walked: its entries, how far the walk got, and what it sanitized so far. */
+interface Frame {
+  container: Container;
+  entries: Array<[string, unknown]>;
+  next: number;
+  keys: string[];
+  values: unknown[];
+  changed: boolean;
 }
 
-function isSupportedMediaPart(value: Record<string, unknown>): boolean {
-  return (
-    value.type === "media" &&
-    typeof value.data === "string" &&
-    typeof value.mediaType === "string" &&
-    isSupportedAttachmentMediaType(value.mediaType)
-  );
-}
-
-function getTextSafetyStats(value: string): TextSafetyStats {
-  let nulCount = 0;
-  let controlCount = 0;
-  let replacementCount = 0;
-
-  for (const char of value) {
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-    const code = char.codePointAt(0)!;
-    if (code === 0) {
-      nulCount += 1;
-    }
-    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) {
-      controlCount += 1;
-    }
-    if (code === 0xfffd) {
-      replacementCount += 1;
-    }
-  }
-
+function openFrame(container: Container, outputs: Map<object, unknown>): Frame {
+  // While the walk is inside a container, the container maps to itself: a cycle's back edge.
+  outputs.set(container, container);
   return {
-    length: value.length,
-    nulCount,
-    controlCount,
-    replacementCount,
+    container,
+    entries: Array.isArray(container)
+      ? Array.from(container, (item, index): [string, unknown] => [String(index), item])
+      : Object.entries(container),
+    next: 0,
+    keys: [],
+    values: [],
+    changed: false,
   };
 }
 
-function isBinaryLikeText(value: string, stats: TextSafetyStats): boolean {
-  if (stats.nulCount > 0 || stats.replacementCount > 0) {
-    return true;
-  }
-
-  if (value.length === 0) {
-    return false;
-  }
-
-  return stats.controlCount / value.length > 0.02;
-}
-
-function escapePreview(value: string, maxChars: number): string {
-  assert(Number.isInteger(maxChars) && maxChars > 0, "preview maxChars must be positive");
-
-  let escaped = "";
-  for (const char of value) {
-    if (escaped.length >= maxChars) {
-      break;
-    }
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-    const code = char.codePointAt(0)!;
-    if (char === "\n") {
-      escaped += "\\n";
-    } else if (char === "\r") {
-      escaped += "\\r";
-    } else if (char === "\t") {
-      escaped += "\\t";
-    } else if (code >= 32 && code !== 127 && code !== 0xfffd) {
-      escaped += char;
-    } else {
-      escaped += `\\u{${code.toString(16)}}`;
-    }
-  }
-  return escaped;
-}
-
-function formatCounts(stats: TextSafetyStats): string {
-  return `length=${stats.length}, nul=${stats.nulCount}, control=${stats.controlCount}, replacement=${stats.replacementCount}`;
-}
-
-function formatBinaryRedaction(value: string, stats: TextSafetyStats): string {
-  const preview = escapePreview(value, DEFAULT_PROVIDER_PREVIEW_CHARS);
-  return `[redacted binary-like provider-output; ${formatCounts(stats)}; preview="${preview}"]`;
-}
-
-/** Redact a binary-like tool output string; any other string keeps its full length. */
-function redactBinaryLikeString(value: string): string {
-  if (!hasUnsafeText(value)) {
-    return value;
-  }
-  const stats = getTextSafetyStats(value);
-  return isBinaryLikeText(value, stats) ? formatBinaryRedaction(value, stats) : value;
+function closeFrame(frame: Frame): unknown {
+  if (!frame.changed) return frame.container;
+  if (Array.isArray(frame.container)) return frame.values;
+  // fromEntries defines own properties, so a `__proto__` key stays a key; two keys that sanitize
+  // alike keep the first one's place and the last one's value.
+  return Object.fromEntries(frame.keys.map((key, index) => [key, frame.values[index]]));
 }
 
 /**
- * Provider-bound tool output: redact binary-like strings, keep every other string at its full
- * length. Both paths that send a tool result call this, with the same input (the tool's output
- * value, unwrapped from the SDK's { type, value } container): applyToolOutputRedaction when the
- * next turn rebuilds history, and StreamManager's in-turn steps
+ * Provider-bound tool output: every string, key or value, at any depth, is readable or one
+ * marker (see sanitizeString). Both paths that send a tool result call this, with the same input
+ * (the tool's output value, unwrapped from the SDK's { type, value } container):
+ * applyToolOutputRedaction when the next turn rebuilds history, and StreamManager's in-turn steps
  * (stripWorkflowRunRecordsFromModelMessages). The next turn must repeat the exact bytes the
- * previous turn's steps sent, or the Anthropic prompt cache misses from that tool result on.
+ * previous turn's steps sent, or the Anthropic prompt cache misses from that tool result on, so a
+ * second pass changes nothing.
  *
- * No length cut here: the 12,000-char cut ran on the rebuild only, so every long result
- * (file_read, bash, web_fetch, memory, skill reads) broke the cache prefix at the next turn,
- * and it took away text the model had already read in full. Most tools cap their own output
- * (bash_output and task_await reports do not), and the request-time context-budget preflight
- * bounds the whole request in both paths.
+ * No length cut and no depth cap: a cut ran on the rebuild only and broke the cache prefix at the
+ * next turn, and a cap dropped clean data. The walk keeps its own stack, so a deep tree cannot
+ * overflow the call stack. Plain records and arrays are copied only when something in them
+ * changes; other objects pass as they are, because persisted history is JSON. A container met
+ * again maps to its output, so shared ones stay shared and a cycle ends.
  */
-export function sanitizeUnknownForProviderOutput(value: unknown, depth = 0): unknown {
-  if (typeof value === "string") {
-    return redactBinaryLikeString(value);
-  }
-
-  if (value == null || typeof value !== "object") {
-    return value;
-  }
-
-  if (depth >= MAX_RECURSION_DEPTH) {
-    return "[redacted deeply nested provider output]";
-  }
-
-  if (Array.isArray(value)) {
-    const arrayValue = value as readonly unknown[];
-    let sanitizedItems: unknown[] | undefined;
-    for (let index = 0; index < arrayValue.length; index += 1) {
-      const item = arrayValue[index];
-      const sanitizedItem = sanitizeUnknownForProviderOutput(item, depth + 1);
-      if (sanitizedItems) {
-        sanitizedItems[index] = sanitizedItem;
-      } else if (sanitizedItem !== item) {
-        sanitizedItems = arrayValue.slice(0, index);
-        sanitizedItems[index] = sanitizedItem;
-      }
+export function sanitizeUnknownForProviderOutput(value: unknown): unknown {
+  if (typeof value === "string") return sanitizeString(value);
+  if (!isContainer(value)) return value;
+  const outputs = new Map<object, unknown>();
+  const stack: Frame[] = [openFrame(value, outputs)];
+  let output: unknown = value;
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.next === frame.entries.length) {
+      stack.pop();
+      output = closeFrame(frame);
+      outputs.set(frame.container, output);
+      continue;
     }
-    return sanitizedItems ?? value;
-  }
-
-  if (!isPlainRecord(value)) {
-    return value;
-  }
-
-  if (isSupportedMediaPart(value)) {
-    return value;
-  }
-
-  let sanitizedRecord: Record<string, unknown> | undefined;
-  for (const [key, nestedValue] of Object.entries(value)) {
-    const sanitizedValue = sanitizeUnknownForProviderOutput(nestedValue, depth + 1);
-    if (sanitizedRecord) {
-      sanitizedRecord[key] = sanitizedValue;
-    } else if (sanitizedValue !== nestedValue) {
-      sanitizedRecord = { ...value };
-      sanitizedRecord[key] = sanitizedValue;
+    const [key, child] = frame.entries[frame.next];
+    if (isContainer(child) && !outputs.has(child)) {
+      // Walk the child first; this entry is read again once it is done.
+      stack.push(openFrame(child, outputs));
+      continue;
     }
+    frame.next += 1;
+    const sanitizedKey = Array.isArray(frame.container) ? key : sanitizeString(key);
+    const sanitizedChild =
+      typeof child === "string"
+        ? sanitizeString(child)
+        : isContainer(child)
+          ? outputs.get(child)
+          : child;
+    frame.keys.push(sanitizedKey);
+    frame.values.push(sanitizedChild);
+    // Object.is, because NaN is a leaf that never changes.
+    frame.changed ||= sanitizedKey !== key || !Object.is(sanitizedChild, child);
   }
-  return sanitizedRecord ?? value;
+  return output;
 }
