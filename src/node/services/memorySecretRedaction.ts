@@ -79,6 +79,47 @@ function writeMarkers(
   return { text: parts.join(""), edits };
 }
 
+/** The index of the last of the ascending `values` at or before `value`, or -1. */
+function lastAtOrBefore(values: readonly number[], value: number): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (values[middle] <= value) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+/**
+ * Where spans of the text that `edits` wrote (in order and apart, as `writeMarkers` returns them)
+ * were before them. An edge inside a marker that the edits wrote moves out to the edge of what the
+ * marker replaced, so a span over part of a marker covers all that the marker stands for.
+ */
+function spansBefore(spans: readonly Edit[], edits: readonly Edit[]): Edit[] {
+  // Where each marker starts in the edited text.
+  const starts: number[] = [];
+  let shift = 0;
+  for (const edit of edits) {
+    starts.push(edit.at + shift);
+    shift += edit.added - edit.removed;
+  }
+  // A span's start is in the marker that starts at or before it, and its end in the one before it.
+  const positionBefore = (position: number, end: boolean): number => {
+    const index = lastAtOrBefore(starts, end ? position - 1 : position);
+    if (index === -1) return position;
+    const edit = edits[index];
+    const past = position - starts[index] - edit.added;
+    if (past < (end ? 1 : 0)) return end ? edit.at + edit.removed : edit.at;
+    return edit.at + edit.removed + past;
+  };
+  return spans.map((span) => {
+    const at = positionBefore(span.at, false);
+    const end = positionBefore(span.at + span.removed, true);
+    return { at, removed: end - at, added: REDACTED.length };
+  });
+}
+
 /**
  * `text` without the character at each position. The assertion guarantees one thing: every position
  * holds a `]` with a `]` behind it, so a deletion never takes a lone `]` out of a text and a marker
@@ -1022,16 +1063,22 @@ function runRedactionPasses(
     }
   }
   // The key pass and the reader both read what the passes above left, and the marker goes over
-  // every span that either takes. Run one on the other's output, the first would hide a name from
-  // the second: a key's value can take a header's name (`password="` over `curl -H "Cookie: ...`
+  // every span that either takes. Run only one on the other's output, the first would hide a name
+  // from the second: a key's value can take a header's name (`password="` over `curl -H "Cookie: ...`
   // reads to the argument's quote and on through `Cookie:`), and a header's value can take a key's
   // name (`"Cookie:="=password=" <value>` reads on to the quote behind `password=`). The reader
   // adds the rest of a value that the regex ended early (at a quote, a `]` or a marker inside it).
-  const marked = writeMarkers(
-    redacted,
-    keyValueEdits(redacted, fromRegex),
-    cookieHeaderEdits(redacted, (removed) => onRemoved(removed, "reader"))
-  );
+  // The reader reads the key pass's output as well, as main's reader did, and its spans there map
+  // back onto this text, so the markers cover all that main's order covers. Behind a key's marker a quote can open
+  // a header's value that this text ends early: in a JSON string, `password=:'Cookie:\n<value>`
+  // reads through the escaped line break behind `password=[redacted]'`, and stops at it behind `=:'`.
+  const fromReader = (removed: string): void => onRemoved(removed, "reader");
+  const keyEdits = keyValueEdits(redacted, fromRegex);
+  const afterKeys = writeMarkers(redacted, keyEdits, []);
+  const marked = writeMarkers(redacted, keyEdits, [
+    ...cookieHeaderEdits(redacted, fromReader),
+    ...spansBefore(cookieHeaderEdits(afterKeys.text, fromReader), afterKeys.edits),
+  ]);
   return { text: marked.text, artifacts: followPositions(artifacts, marked.edits) };
 }
 
