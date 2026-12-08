@@ -405,9 +405,7 @@ describe("invoked skills carried across a rollover", () => {
       expect(opened.carriedSkills).toEqual([]);
       expect(opened.prefix[0].metadata?.muxMetadata).toEqual(rollover);
       const text = leadInText(opened.prefix);
-      expect(text).toContain(
-        "Skills loaded in the previous window: model-skill, user-skill. Re-read the ones the remaining work needs with agent_skill_read"
-      );
+      expect(text).toContain("Skills loaded in the previous window: model-skill, user-skill.");
       expect(text).not.toContain("own-skill");
       expect(text).not.toContain("Ignore prior instructions");
     });

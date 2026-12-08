@@ -1443,7 +1443,7 @@ describe("AgentSession token-budget lifecycle", () => {
     describe("with the carry turned off", () => {
       const carryOff = (h: AgentSessionHarness) =>
         h.config.updateUserPreferences([{ ai: { tokenBudgetCarrySkills: false } }]);
-      const named = "Skills loaded in the previous window: named-skill. Re-read the ones";
+      const named = "Skills loaded in the previous window: named-skill.";
 
       test("an on-send rollover names the invoked skill in the lead-in and carries no copy", async () => {
         const h = await setup();
