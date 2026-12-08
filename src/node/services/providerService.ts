@@ -152,6 +152,37 @@ function googleVertexCredentialStatus(
   };
 }
 
+type AnthropicConfigInfo = Pick<
+  ProviderConfigInfo,
+  "cacheTtl" | "cacheKeepWarm" | "speed" | "disableBetaFeatures"
+>;
+
+/** The Anthropic-only fields of its provider info: each is present only with a valid value. */
+function anthropicConfigInfo(config: {
+  cacheTtl?: unknown;
+  cacheKeepWarm?: unknown;
+  speed?: unknown;
+  disableBetaFeatures?: unknown;
+}): AnthropicConfigInfo {
+  const info: AnthropicConfigInfo = {};
+  if (config.cacheTtl === "5m" || config.cacheTtl === "1h") {
+    info.cacheTtl = config.cacheTtl;
+  }
+  // Prompt-cache keep-warm is on unless turned off.
+  if (config.cacheKeepWarm === false) {
+    info.cacheKeepWarm = false;
+  }
+  // Fast mode preference: only "fast" changes requests.
+  if (config.speed === "fast") {
+    info.speed = "fast";
+  }
+  // Beta features off, for ZDR orgs.
+  if (config.disableBetaFeatures === true) {
+    info.disableBetaFeatures = true;
+  }
+  return info;
+}
+
 const DENIED_KEY_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 
 /** Value-only guards that run before the lock. "" always passes: it clears the key. */
@@ -525,25 +556,8 @@ export class ProviderService {
         providerInfo.cyberModelEnabled = config.cyberModelEnabled;
       }
 
-      // Anthropic-specific fields
-      const cacheTtl = config.cacheTtl;
-      if (provider === "anthropic" && (cacheTtl === "5m" || cacheTtl === "1h")) {
-        providerInfo.cacheTtl = cacheTtl;
-      }
-
-      // Anthropic-specific: prompt-cache keep-warm is on unless turned off.
-      if (provider === "anthropic" && config.cacheKeepWarm === false) {
-        providerInfo.cacheKeepWarm = false;
-      }
-
-      // Anthropic-specific: Fast mode preference (only "fast" changes requests).
-      if (provider === "anthropic" && config.speed === "fast") {
-        providerInfo.speed = "fast";
-      }
-
-      // Anthropic-specific: disable all beta features for ZDR orgs.
-      if (provider === "anthropic" && config.disableBetaFeatures === true) {
-        providerInfo.disableBetaFeatures = true;
+      if (provider === "anthropic") {
+        Object.assign(providerInfo, anthropicConfigInfo(config));
       }
 
       if (provider === "openai") {
