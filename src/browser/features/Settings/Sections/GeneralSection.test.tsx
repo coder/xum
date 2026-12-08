@@ -683,6 +683,26 @@ describe("GeneralSection", () => {
     expect(setup.setMock).not.toHaveBeenCalled();
   });
 
+  test("offers re-attaching invoked skills only under Token Budget, on by default, and saves it", async () => {
+    const setup = renderGeneralSection({ backendOverrides: { [EXPERIMENT_IDS.MEMORY]: true } });
+    await hydrateExperiments();
+    const name = "Toggle re-attaching invoked skills after a rollover";
+    expect(setup.view.queryByRole("switch", { name })).toBeNull();
+
+    await chooseSelectOption(setup.view, "Compaction strategy", "Token Budget");
+    const toggle = await waitFor(() => setup.view.getByRole("switch", { name }));
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(toggle);
+    await act(() => flushUserPreferences());
+    expect(setup.config.userPreferences?.ai?.tokenBudgetCarrySkills).toBe(false);
+    await waitFor(() =>
+      expect(setup.view.getByRole("switch", { name }).getAttribute("aria-checked")).toBe("false")
+    );
+
+    await chooseSelectOption(setup.view, "Compaction strategy", "Continuous");
+    await waitFor(() => expect(setup.view.queryByRole("switch", { name })).toBeNull());
+  });
+
   test("persists flat chat list mode from the Sidebar group", async () => {
     const setup = renderGeneralSection();
     const sidebarHeading = setup.view.getByRole("heading", { name: "Sidebar" });

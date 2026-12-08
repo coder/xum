@@ -500,6 +500,14 @@ export const SETTING_DEFINITIONS = {
     description: "How to manage context as conversations grow.",
     keywords: ["context", "summarize", "continuous", "token budget", "compact"],
   },
+  "token-budget-carry-skills": {
+    section: "behavior",
+    parent: "compaction-strategy",
+    label: "Re-attach invoked skills after a rollover",
+    description:
+      "On: the new context window starts with copies of the skills you invoked with /skill or $skill. Off: it only lists the skills the last window loaded, and the agent re-reads the ones it needs.",
+    keywords: ["token budget", "skills", "rollover", "context window"],
+  },
   "keep-screen-awake": {
     section: "behavior",
     platform: "desktop",
