@@ -1700,6 +1700,20 @@ const SHAPES: readonly Shape[] = [
     ]),
   },
   {
+    // `true` accepts every value, so it is the branch that matches: a null inside stays.
+    name: "a true branch before an object branch",
+    enters: ["an optional property that admits null"],
+    root: object(
+      (["a", "b", "c"] as const).map((name) =>
+        optional(name, {
+          kind: "union",
+          keyword: 0,
+          branches: [leaf("true schema"), object([optional("b", leaf("string"))])],
+        })
+      )
+    ),
+  },
+  {
     name: "propertyNames false and integer-typed",
     enters: ["an optional property that rejects null"],
     root: object([
