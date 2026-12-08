@@ -1103,12 +1103,14 @@ oracleProperty({
             KEYS_ACROSS_LINE_BREAKS[1],
             COOKIE_BEHIND_KEYS[0],
             KEYS_QUOTED_LIKE_THEIR_FRAMES[0],
-          ].map((name, index): NoteLine => ({
-            kind: "credential",
-            shape: shapeNamed(name),
-            body: SHELL_BODIES[index],
-            lead: 0,
-          })),
+          ].map(
+            (name, index): NoteLine => ({
+              kind: "credential",
+              shape: shapeNamed(name),
+              body: SHELL_BODIES[index],
+              lead: 0,
+            })
+          ),
           layers,
         }),
       })),
