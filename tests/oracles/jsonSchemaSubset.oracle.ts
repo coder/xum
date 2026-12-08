@@ -267,6 +267,13 @@ const LEAVES: readonly { name: string; schema: Json }[] = [
     schema: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 3 },
   },
   { name: "unique items", schema: { type: "array", uniqueItems: true } },
+  // Keywords whose verdict alone decides whether null passes.
+  { name: "not null", schema: { not: { type: "null" } } },
+  { name: "if any, then string", schema: { if: {}, then: { type: "string" } } },
+  { name: "if string, else number", schema: { if: { type: "string" }, else: { type: "number" } } },
+  { name: "if string, then minLength", schema: { if: { type: "string" }, then: { minLength: 1 } } },
+  // Data, not a subschema: no rewrite may touch the key.
+  { name: "const object with a propertyNames key", schema: { const: { a: { propertyNames: 1 } } } },
   // Branches that only constrain the object their parent describes.
   { name: "requires a", schema: { required: ["a"] } },
   { name: "requires b", schema: { required: ["b"] } },
@@ -1315,8 +1322,8 @@ async function workflowTool(schema: JsonObject): Promise<Outcome<WorkflowTool>> 
 
 interface McpTool {
   provider: Json;
-  /** What the MCP server receives when the model sends `args`. */
-  send: (args: Json) => Promise<string>;
+  /** What the MCP server receives when the model sends `args`, or what the tool threw. */
+  send: (args: Json) => Promise<{ mcp: string; threw?: string }>;
 }
 
 /** An MCP tool built as mcpClient.ts builds it, wrapped by wrapMCPTools, sanitized for OpenAI. */
@@ -1347,8 +1354,11 @@ function mcpTool(schema: JsonObject): Outcome<McpTool> {
       provider,
       send: async (args) => {
         received = NOTHING;
-        await execute(copy(args), { toolCallId: "oracle-call", messages: [], context: undefined });
-        return received === NOTHING ? NOTHING : encode(received);
+        const run = await attemptAsync(async () =>
+          execute(copy(args), { toolCallId: "oracle-call", messages: [], context: undefined })
+        );
+        const mcp = received === NOTHING ? NOTHING : encode(received);
+        return "threw" in run ? { mcp, threw: run.threw } : { mcp };
       },
     },
   };
@@ -1404,6 +1414,15 @@ interface SchemaPlan {
 
 /** Schemas the grammar cannot write. A constructed history names one; so does one history in 50. */
 const RAW_SCHEMAS: readonly { name: string; schema: JsonObject }[] = [
+  {
+    // The inner allOf's property and required name belong to the root too.
+    name: "an allOf branch that holds an allOf",
+    schema: {
+      type: "object",
+      properties: { a: { type: "string" } },
+      allOf: [{ allOf: [{ properties: { m: { type: "string" } }, required: ["m"] }] }],
+    },
+  },
   {
     // MCP only in effect: the gate reports $ref on the workflow path.
     name: "an optional $ref to a definition",
@@ -1805,6 +1824,59 @@ const SHAPES: readonly Shape[] = [
     raw: index,
   })),
   {
+    // The sanitizer widens an optional property at every depth, not only at the root.
+    name: "nested objects and items with optional properties",
+    enters: ["an optional property that rejects null", "a lifted value differs from its original"],
+    root: object([
+      optional("a", object([optional("b", leaf("string")), required("c", leaf("boolean"))])),
+      required("id", object([optional("b", leaf("bounded number"))])),
+      required("c", { kind: "array", items: object([optional("b", leaf("string"))]), bound: 0 }),
+      required("kind", {
+        kind: "array",
+        items: object([optional("b", leaf("string"))]),
+        bound: ARRAY_BOUNDS.indexOf("tuple"),
+      }),
+    ]),
+  },
+  {
+    name: "optional properties whose null a type list, not or if decides",
+    enters: ["an optional property that rejects null"],
+    root: object([
+      optional("a", leaf("string or number")),
+      optional("b", leaf("not null")),
+      optional("c", leaf("if any, then string")),
+      optional("id", leaf("if string, else number")),
+    ]),
+  },
+  {
+    name: "an optional if without else, and const data that holds propertyNames",
+    enters: ["an optional property that admits null", "an optional const"],
+    root: object([
+      optional("a", leaf("if string, then minLength")),
+      optional("b", leaf("const object with a propertyNames key")),
+    ]),
+  },
+  {
+    // The first branch keeps the null and still fails: the second one decides, and drops it.
+    name: "union branches that read the same null differently",
+    enters: ["an optional property that rejects null"],
+    root: object(
+      (["a", "b", "c"] as const).map((name) =>
+        optional(name, {
+          kind: "union",
+          keyword: 0,
+          branches: [
+            object([
+              required("a", leaf("const string")),
+              optional("b", nullable("type list", leaf("string"))),
+            ]),
+            object([optional("b", leaf("string"))]),
+          ],
+        })
+      )
+    ),
+  },
+  {
     name: "a nullable array of objects with optional properties",
     enters: ["an optional property that admits null"],
     root: object([
@@ -1919,7 +1991,7 @@ oracleProperty({
 // lowering by the original, and only a degraded keyword lets a sendable value fail there.
 // ---------------------------------------------------------------------------------------------
 
-type Sent = { workflow: HostRecord } | { mcp: string };
+type Sent = { workflow: HostRecord } | { mcp: string; threw?: string };
 
 const FAITHFUL_STATES = [
   "a workflow schema",
@@ -1984,6 +2056,8 @@ function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]):
       return violation("sent", `the driver did not send ${shown}`, "faithful");
     if ("mcp" in record) {
       const lowered = lowerMcp(plan.schema, candidate);
+      if (record.threw !== undefined)
+        return violation("sent", `the MCP tool threw ${record.threw} for ${shown}`, "faithful");
       if (record.mcp === NOTHING)
         return violation("sent", `the server received nothing for ${shown}`, "faithful");
       const received = decode(record.mcp) as Json;
@@ -2080,9 +2154,7 @@ oracleProperty({
     const sent: Sent[] = [];
     for (const candidate of plan.candidates)
       sent.push(
-        "host" in tool
-          ? { workflow: await tool.host(candidate) }
-          : { mcp: await tool.send(candidate) }
+        "host" in tool ? { workflow: await tool.host(candidate) } : await tool.send(candidate)
       );
     observe("sent", sent);
   },
@@ -3353,6 +3425,8 @@ const DEEP_THROW_VALUES: readonly Json[] = [
   { type: "object", properties: 5, allOf: [{ properties: { a: {} } }] },
   // A branch the meta-schema rejects: the normalizer still tests every value against it.
   { anyOf: [{ type: "nope" }] },
+  // An allOf branch that is null, beside properties: each allOf walk meets it.
+  { type: "object", allOf: [null], properties: { a: {} } },
 ];
 const throwHistory: fc.Arbitrary<ThrowHistory> = fc.record({
   kind: fc.nat({ max: 1 }),
@@ -3441,6 +3515,16 @@ oracleProperty({
           kind: 0,
           size: 0,
           value: DEEP_THROW_VALUES[1],
+        }),
+      },
+      {
+        name: "an allOf branch that is null",
+        enters: ["an object schema"],
+        build: (generated: ThrowHistory): ThrowHistory => ({
+          ...generated,
+          kind: 0,
+          size: 0,
+          value: DEEP_THROW_VALUES[2],
         }),
       },
       {
