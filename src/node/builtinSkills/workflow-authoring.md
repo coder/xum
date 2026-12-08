@@ -306,7 +306,7 @@ The soft budget starts when the child task begins running; queued/starting time 
 
 ### `parallel(thunks, options?)`
 
-Runs independent workflow agent branches concurrently and returns results in input order. Each thunk should call `agent(...)` once. `options.maxParallel` may cap live child tasks.
+Runs independent workflow agent branches concurrently and returns results in input order. Inside a thunk, `agent(...)` only schedules the agent: the thunk must return that one call itself and cannot read or wrap its result, so `() => ({ lane, review: agent(...) })` fails the run before any agent starts. Combine results after `parallel()` returns. A thunk that calls no agent returns a plain value. `options.maxParallel` may cap live child tasks.
 
 ```js
 const reviews = parallel(
@@ -323,14 +323,20 @@ const reviews = parallel(
 
 ### `pipeline(items, ...stages)`
 
-Runs items through stage functions without a full-stage barrier. An item can advance to the next stage as soon as its current stage finishes, even while other items are still in earlier stages. Each stage may return a value or call `agent(...)` once.
+Runs items through stage functions without a full-stage barrier. An item can advance to the next stage as soon as its current stage finishes, even while other items are still in earlier stages.
+
+Each stage is called with `(value, index, item)`: the previous stage's result (the item itself for the first stage), the item's index, and the original item. A stage returns a plain value or one `agent(...)` call itself. As in `parallel()`, that call only schedules the agent, so a stage cannot read or wrap its result; a stage that tries fails the run before any agent starts. Combine a result with its item in the next stage.
 
 ```js
 const results = pipeline(
   lanes,
   (lane) => agent(`Review ${lane}`, { id: `review-${lane}`, schema: reviewSchema }),
-  (review) =>
-    agent(`Verify ${JSON.stringify(review)}`, { id: `verify-${review.id}`, schema: verifySchema })
+  (review, index, lane) =>
+    agent(`Verify the ${lane} review: ${JSON.stringify(review)}`, {
+      id: `verify-${lane}`,
+      schema: verifySchema,
+    }),
+  (verdict, index, lane) => ({ lane, verdict })
 );
 ```
 
@@ -475,7 +481,9 @@ function issueListSchema() {
 
 ## Replay rules and gotchas
 
-- Every `agent(...)`, `evaluate(...)`, nested `workflow(...)`, and `applyPatch(...)` call must have a stable `id`; every `parallel(...)` thunk should call one `agent(...)` with a stable `id`.
+- Every `agent(...)`, `evaluate(...)`, nested `workflow(...)`, and `applyPatch(...)` call must have a stable `id`.
+- A `parallel(...)` thunk or `pipeline(...)` stage that calls `agent(...)` must return that one call itself; read and combine agent results outside the thunk, or in the next stage.
+- An error raised by script code ends with its script line, for example `(workflow script line 12)`; `near line 12` means a function written on one line raised it, and line 12 is where the nearest enclosing call ends.
 - The replay key includes the step ID and normalized spec, so changing prompts, schemas, script paths, args, patch options, or an evaluation's `state`/`questions`/`providerOptions` creates new work.
 - The workflow conductor cannot call general tools, import modules, access Node, run shell, read files, use timers, or rely on `Date`/`Math.random`; put that work in delegated sub-agent prompts.
 - Put open-ended shell/filesystem/web investigation inside delegated sub-agent prompts.
