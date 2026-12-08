@@ -27,6 +27,7 @@ import {
   Scale,
   Send,
   Settings2,
+  Snowflake,
   Sparkles,
   Target,
   Timer,
@@ -103,6 +104,7 @@ const TIMELINE_PRESENTATION: Record<TimelineEventKind, TimelinePresentation> = {
   "agent.plan_proposed": { label: "Plan proposed", icon: Map, category: "agent" },
   "agent.notified": { label: "Notification sent", icon: Bell, category: "agent" },
   "cache.prefix_break": { label: "Prompt cache prefix break", icon: Unlink, category: "context" },
+  "cache.cold_start": { label: "Prompt cache cold start", icon: Snowflake, category: "context" },
 };
 
 /**

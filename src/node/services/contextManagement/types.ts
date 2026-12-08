@@ -55,30 +55,15 @@ export type ContextResetReason =
   | "disabled"
   | "legacy-fallback";
 
-export type BeforeSendInput =
-  | (Parameters<typeof buildAutoCompactionFollowUp>[0] & {
-      stage: "pressure";
-      replacement: boolean;
-      /** Request-owned cancellation performs the original queue/admission bookkeeping. */
-      cancelBeforeAcceptance(): Promise<boolean>;
-    })
-  | {
-      stage: "request";
-      userMessage: MuxMessage;
-      options: SendMessageOptions;
-    }
-  | {
-      stage: "prelude";
-      userMessage: MuxMessage;
-      options: SendMessageOptions;
-      prefixRows: readonly MuxMessage[];
-    };
+export type BeforeSendInput = Parameters<typeof buildAutoCompactionFollowUp>[0] & {
+  replacement: boolean;
+  /** Request-owned cancellation performs the original queue/admission bookkeeping. */
+  cancelBeforeAcceptance(): Promise<boolean>;
+};
 
 export type BeforeSendOutcome =
   | {
       kind: "proceed";
-      prefixRows?: MuxMessage[];
-      assemblySnapshot?: RequestAssemblySnapshot;
       receipt?: PreparationReceipt;
     }
   | { kind: "reject"; error: SendMessageError }
@@ -124,6 +109,10 @@ export interface ContextRecoveryInput {
 }
 export interface ContextRecovery {
   prefixRows: MuxMessage[];
+  /** Copies of the skills the turn invoked but deduped against an earlier snapshot. */
+  dedupedSkills: MuxMessage[];
+  /** Copies of earlier turns' skills, best effort: the first rows of the retry's prelude. */
+  carriedSkills: MuxMessage[];
   assemblySnapshot: RequestAssemblySnapshot;
   continuation: MuxMessage;
   options?: SendMessageOptions;

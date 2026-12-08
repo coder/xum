@@ -14,7 +14,7 @@ export const MAX_AGENT_SKILL_SNAPSHOT_CHARS = 50_000;
 /** Maximum number of edited files to include in attachments */
 export const MAX_EDITED_FILES = 10;
 
-/** Maximum number of loaded skills to preserve in post-compaction context */
+/** Maximum number of loaded skills a fresh context keeps, after compaction or a window rollover */
 export const MAX_POST_COMPACTION_LOADED_SKILLS = 10;
 
 /**

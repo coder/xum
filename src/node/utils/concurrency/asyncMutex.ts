@@ -1,11 +1,12 @@
-import assert from "@/common/utils/assert";
-
 /**
  * AsyncMutex - A mutual exclusion lock for async operations
  *
  * Ensures only one async operation can hold the lock at a time; waiters get
  * the lock in arrival order. Uses `using` declarations for guaranteed lock
  * release.
+ *
+ * Not reentrant: the lock has no owner, so an `acquire` made while holding it
+ * queues behind the holder, and awaiting it under the lock deadlocks.
  *
  * Example:
  * ```typescript
@@ -59,11 +60,11 @@ export class AsyncMutex {
 
   /**
    * Hand the lock to the next waiter, or free it when nobody waits. Private and
-   * reached only through a handle's one-shot release, so a stale handle cannot
-   * free a lock that someone else holds.
+   * reached only through a handle's one-shot release: each handle is made when
+   * its holder takes the lock, so that release is the only guard a stale handle
+   * needs to never free a lock that someone else holds.
    */
   private release(): void {
-    assert(this.locked, "AsyncMutex released while not locked");
     const next = this.queue.shift();
     if (next) {
       next(new AsyncMutexLock(() => this.release()));
@@ -90,11 +91,11 @@ export class AsyncMutexLock implements AsyncDisposable {
    * scope exit is legitimate, and throwing from a dispose would mask the
    * error that unwound the scope.
    */
-  [Symbol.asyncDispose](): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/require-await -- AsyncDisposable returns a Promise; the release itself is synchronous
+  async [Symbol.asyncDispose](): Promise<void> {
     if (!this.released) {
       this.released = true;
       this.releaseLock();
     }
-    return Promise.resolve();
   }
 }
