@@ -874,6 +874,14 @@ function lineEndFrom(text: string, at: number): number {
   return end;
 }
 
+/** Where `[start, end)` of `text` ends without its trailing blanks. */
+function endBeforeBlanks(text: string, start: number, end: number): number {
+  let trimmed = end;
+  // mutation-equivalent: an end before the start slices to "", as an empty value does
+  while (trimmed > start && BLANK.test(text.charAt(trimmed - 1))) trimmed--;
+  return trimmed;
+}
+
 /**
  * Where the marker goes over each cookie header's value in `text`, in order.
  *
@@ -892,10 +900,8 @@ function cookieHeaderEdits(text: string, onRemoved: (removed: string) => void): 
   const state = emptyHint();
   const edits: Edit[] = [];
   const take = (start: number, valueEnd: number): void => {
-    let end = valueEnd;
     // Trailing blanks stay, so `Cookie: [redacted] ` reads back as the marker.
-    // mutation-equivalent: an end before the start slices to "", as an empty value does
-    while (end > start && BLANK.test(text.charAt(end - 1))) end--;
+    const end = endBeforeBlanks(text, start, valueEnd);
     const removed = text.slice(start, end);
     if (removed === "" || removed === REDACTED) return;
     edits.push({ at: start, removed: end - start, added: REDACTED.length });
