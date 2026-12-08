@@ -1041,6 +1041,10 @@ const STATES = {
   "the Xum home behind an empty name": (s) =>
     s.naming.productHome && !/^~[/\\]\.(?:xum|mux|cmux)(?:[/\\]|$)/.test(s.asked),
   "a folder link before ..": (s) => /(?:^|[/\\])link[/\\]+\.\.(?:[/\\]|$)/.test(s.asked),
+  // A project's own `.xum` folder (project metadata, tool_env, skills) is a folder in W, not the
+  // Xum home: only `~/` names the home.
+  "a relative request into a folder named .xum, .mux or .cmux": (s) =>
+    s.runtime === "local" && /^\.{1,2}\/\.(?:xum|mux|cmux)(?:\/|$)/.test(s.asked),
   "an SSH op": (s) => s.runtime === "ssh",
   "a Docker op": (s) => s.runtime === "docker",
   "a remote ~/.xum request": (s) =>
@@ -1212,6 +1216,7 @@ const READ_STATES = [
   "a Docker op",
   "a remote ~/.xum request",
   "a request that ends in two slashes",
+  "a relative request into a folder named .xum, .mux or .cmux",
 ] as const satisfies readonly StateName[];
 const READ_MEASURED = [
   "a request with a NUL",
@@ -1314,6 +1319,14 @@ oracleProperty({
             op("read", req("~/", [".xum", "x.md"], { extras: [{ at: 0, extra: "" }] })),
             op("read", req("~/", [".xum", "x.md"], { extras: [{ at: 0, extra: "." }] })),
           ],
+        }),
+      },
+      {
+        name: "a read of ./.xum/x.md and of ../.mux/x.md",
+        enters: ["a relative request into a folder named .xum, .mux or .cmux"],
+        build: (): PathHistory => ({
+          runtime: "local",
+          ops: [op("read", req("./", [".xum", "x.md"])), op("read", req("../", [".mux", "x.md"]))],
         }),
       },
       {
