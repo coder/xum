@@ -277,6 +277,22 @@ struct SendingRowTests {
         #expect(server.text == "hello")
     }
 
+    /// After a relaunch the draft loads a pending send whose text is already back in the
+    /// composer (an earlier store gave it up): the backend's refusal still shows it once.
+    @Test func aSendGivenUpBeforeARelaunchShowsItsTextOnceWhenRefused() async throws {
+        let server = FakeServer()
+        server.text = "hello"
+        server.pendingSends = [["sendId": "s1", "receiverId": "r1", "text": "hello", "attachmentIds": [],
+                                "request": ["message": "hello", "options": [:]]]]
+        server.statuses["s1"] = "not-accepted"
+        let s = store(server)
+        await s.draft.load()
+        try await runOutRetries()
+        #expect(s.draft.text == "hello")
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "hello")
+    }
+
     /// The backend answers at last that it took a given-up send: the copy in the composer goes.
     @Test func aGivenUpSendTheServerTookTakesItsTextBack() async throws {
         let server = FakeServer()

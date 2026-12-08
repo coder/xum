@@ -232,6 +232,13 @@ final class ComposerDraft {
         // A handed-over attachment list replaces the stored one, like handed-over text.
         if first, !dirty, attachmentsDirty { scheduleWrite() }
         dropReturnedDiscards()
+        if first {
+            // A pending send whose text the stored draft shows was given up by an earlier draft
+            // (a relaunch or a reopened chat): its copy is the one back in the composer.
+            for p in pendingSends where !p.text.isEmpty && !issuing.contains(p.sendId) && Self.holdsBlocks(remote, p.text) {
+                givenUp[p.sendId] = p
+            }
+        }
         settleGivenUp()
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
         arrived = arrived.filter(retains)
