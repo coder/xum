@@ -85,9 +85,9 @@ function rootRuleError(
  */
 export function validateJsonSchemaSubsetSchema(
   schema: unknown,
-  options?: { requireObjectSchema?: boolean }
+  options: { requireObjectSchema?: boolean }
 ): JsonSchemaSubsetValidationResult {
-  const checked = checkSchema(schema, options?.requireObjectSchema === true);
+  const checked = checkSchema(schema, options.requireObjectSchema === true);
   return "validate" in checked ? { success: true } : checked;
 }
 

@@ -4,15 +4,18 @@ import { validateJsonSchemaSubset, validateJsonSchemaSubsetSchema } from "./json
 describe("validateJsonSchemaSubset", () => {
   test("validates schemas without requiring an example value", () => {
     expect(
-      validateJsonSchemaSubsetSchema({
-        type: "object",
-        required: ["summary"],
-        properties: { summary: { type: "string" } },
-        additionalProperties: false,
-      })
+      validateJsonSchemaSubsetSchema(
+        {
+          type: "object",
+          required: ["summary"],
+          properties: { summary: { type: "string" } },
+          additionalProperties: false,
+        },
+        {}
+      )
     ).toEqual({ success: true });
 
-    expect(validateJsonSchemaSubsetSchema({ type: ["string", "null"] })).toEqual({
+    expect(validateJsonSchemaSubsetSchema({ type: ["string", "null"] }, {})).toEqual({
       success: true,
     });
   });
@@ -191,7 +194,7 @@ describe("validateJsonSchemaSubset", () => {
   });
 
   test("rejects $ref and overly deep schemas", () => {
-    expect(validateJsonSchemaSubsetSchema({ $ref: "#/defs/value" })).toEqual({
+    expect(validateJsonSchemaSubsetSchema({ $ref: "#/defs/value" }, {})).toEqual({
       success: false,
       errors: [{ path: "$", message: "$ref is not supported in workflow schemas" }],
     });
@@ -201,7 +204,7 @@ describe("validateJsonSchemaSubset", () => {
       schema = { type: "object", properties: { nested: schema } };
     }
 
-    const result = validateJsonSchemaSubsetSchema(schema);
+    const result = validateJsonSchemaSubsetSchema(schema, {});
     expect(result.success).toBe(false);
     if (!result.success) {
       expect(result.errors[0]?.message).toBe("Schema is too deeply nested");
@@ -284,9 +287,9 @@ describe("validateJsonSchemaSubset", () => {
     expect(verdict({ type: "object", properties: { value: { anyOf: value.anyOf } } })).toBe(true);
     expect(verdict({ type: "object", properties: { value: { oneOf: value.oneOf } } })).toBe(true);
     // The MCP gate has no strict provider schema to keep, so it does not report the pair.
-    expect(validateJsonSchemaSubsetSchema({ type: "object", properties: { value } }).success).toBe(
-      true
-    );
+    expect(
+      validateJsonSchemaSubsetSchema({ type: "object", properties: { value } }, {}).success
+    ).toBe(true);
   });
 
   test("accepts required names declared through allOf or meant for the parent", () => {
