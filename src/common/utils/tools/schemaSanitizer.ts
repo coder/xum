@@ -39,7 +39,7 @@ const OPENAI_UNSUPPORTED_SCHEMA_PROPERTIES = new Set([
  * This mutates the schema in place for efficiency.
  *
  * Only positions where deleting a keyword widens the schema are walked: properties, items,
- * additionalProperties, anyOf, allOf and definitions. Inside oneOf, not or if/then/else a
+ * additionalProperties, anyOf, allOf, definitions and $defs. Inside oneOf, not or if/then/else a
  * deletion can narrow it instead (two oneOf branches that differ only by a bound become equal,
  * and then accept nothing), so those stay as the server wrote them.
  */

@@ -815,15 +815,7 @@ function liftMcp(schema: Json, value: Json, root: boolean): Json {
   }
   const properties = isRecord(schema.properties) ? schema.properties : root ? {} : undefined;
   if (!isRecord(value) || properties === undefined) return value;
-  // mcpClient declares the server's root with additionalProperties: false when it sends none,
-  // unless an allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or
-  // oneOf (false would forbid them).
-  const strict =
-    root &&
-    schema.additionalProperties === undefined &&
-    ![...(Array.isArray(schema.allOf) ? schema.allOf : []), ...branchesOf(schema)].some(
-      branchDeclares
-    );
+  const strict = root && mcpRootClosed(schema);
   // An object-level oneOf or anyOf is not lifted: OpenAI runs such a tool non-strict, and a null
   // written for an omitted field can satisfy a branch's `required` or break its
   // additionalProperties. A strict root still forbids keys it does not declare.
@@ -1130,6 +1122,144 @@ function keptKeywordLoss(original: Json, provider: Json, path: string): string |
   return undefined;
 }
 
+// Nullable forms: how makeNullable widens an optional property, on both paths.
+
+/** The inner schema of makeNullable's wrapper, `{ anyOf: [inner, { type: "null" }] }`. */
+const wrappedInner = (node: Json): Json | undefined =>
+  isRecord(node) &&
+  Object.keys(node).length === 1 &&
+  Array.isArray(node.anyOf) &&
+  node.anyOf.length === 2 &&
+  canonical(node.anyOf[1]) === canonical({ type: "null" })
+    ? node.anyOf[0]
+    : undefined;
+
+/** A schema with null added once to the type and the enum it states, as OpenAI documents. */
+function nullableInPlace(schema: JsonObject): JsonObject {
+  const widened: JsonObject = { ...schema };
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!types.includes("null")) widened.type = [...types, "null"];
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(null))
+    widened.enum = [...schema.enum, null];
+  return widened;
+}
+
+/** How the provider node of one optional property breaks the nullable forms, or undefined. */
+function nullableNodeBreak(original: Json, node: Json, path: string): string | undefined {
+  if (!isRecord(original) || (original.type === undefined && original.enum === undefined))
+    return undefined;
+  const inner = wrappedInner(node);
+  if (inner !== undefined) {
+    if (acceptsNull(original)) return `${path} admits null, yet the provider schema wraps it`;
+    return isRecord(inner) && acceptsNull(nullableInPlace(inner))
+      ? `${path} is wrapped, though null fits in its type and enum`
+      : undefined;
+  }
+  if (!isRecord(node)) return `${path} is gone`;
+  const expected = acceptsNull(original) ? original : nullableInPlace(original);
+  for (const keyword of ["type", "enum"])
+    if (
+      original[keyword] !== undefined &&
+      canonical(node[keyword]) !== canonical(expected[keyword])
+    )
+      return `${path} has ${keyword} ${canonical(node[keyword])}, not ${canonical(expected[keyword])}`;
+  return undefined;
+}
+
+/**
+ * The first optional property, reached through properties and single items, whose provider
+ * node breaks the nullable forms, or undefined.
+ */
+function nullableFormBreak(original: Json, provider: Json, path = "$"): string | undefined {
+  if (!isRecord(original) || !isRecord(provider)) return undefined;
+  if (isRecord(original.items)) {
+    const broken = nullableFormBreak(original.items, provider.items ?? null, `${path}[]`);
+    if (broken !== undefined) return broken;
+  }
+  if (!isRecord(original.properties) || !isRecord(provider.properties)) return undefined;
+  const required = requiredNames(original);
+  // The workflow sanitizer merges a name an allOf branch declares again; sound reads it.
+  const redeclared = new Set(
+    (Array.isArray(original.allOf) ? original.allOf : []).flatMap((branch) =>
+      isRecord(branch) && isRecord(branch.properties) ? Object.keys(branch.properties) : []
+    )
+  );
+  for (const [name, inner] of Object.entries(original.properties)) {
+    if (!hasOwn(provider.properties, name)) continue;
+    const node = provider.properties[name];
+    const optional = !required.has(name) && !redeclared.has(name);
+    const broken =
+      (optional ? nullableNodeBreak(inner, node, `${path}.${name}`) : undefined) ??
+      nullableFormBreak(
+        inner,
+        (optional ? wrappedInner(node) : undefined) ?? node,
+        `${path}.${name}`
+      );
+    if (broken !== undefined) return broken;
+  }
+  return undefined;
+}
+
+// MCP shape: what the MCP sanitizer strips and the root mcpClient declares.
+
+/**
+ * Whether mcpClient closes the server's root with additionalProperties: false: the server sends
+ * none, and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested
+ * anyOf or oneOf (false would forbid them).
+ */
+const mcpRootClosed = (schema: JsonObject): boolean =>
+  schema.additionalProperties === undefined &&
+  ![...(Array.isArray(schema.allOf) ? schema.allOf : []), ...branchesOf(schema)].some(
+    branchDeclares
+  );
+
+/**
+ * The nodes the MCP sanitizer strips: the root, and every node reached from it through
+ * properties, items, additionalProperties, anyOf, allOf, definitions and $defs only.
+ */
+function* strippedNodes(schema: Json, path = "$"): Generator<{ node: JsonObject; path: string }> {
+  if (!isRecord(schema)) return;
+  yield { node: schema, path };
+  for (const [key, value] of Object.entries(schema)) {
+    if (!WIDENING.has(key)) continue;
+    const inner: [string, Json][] = MAP_SUBSCHEMAS.includes(key)
+      ? isRecord(value)
+        ? Object.entries(value).map(([name, node]) => [`${path}.${key}.${name}`, node])
+        : []
+      : LIST_SUBSCHEMAS.includes(key) && (key !== "items" || Array.isArray(value))
+        ? (Array.isArray(value) ? value : []).map((node, index) => [
+            `${path}.${key}[${index}]`,
+            node,
+          ])
+        : [[`${path}.${key}`, value]];
+    for (const [at, node] of inner) yield* strippedNodes(node, at);
+  }
+}
+
+/** The first keyword the MCP sanitizer strips that the provider schema still holds, or undefined. */
+function keptStrippedKeyword(provider: Json): string | undefined {
+  for (const { node, path } of strippedNodes(provider)) {
+    const kept = [...MCP_DEGRADED].find((keyword) => hasOwn(node, keyword));
+    if (kept !== undefined) return `${path} keeps ${kept}, which the MCP sanitizer strips`;
+  }
+  return undefined;
+}
+
+/** The first way the MCP provider schema breaks "MCP shape", or undefined. */
+function mcpShapeBreak(provider: Json, server: JsonObject): string | undefined {
+  const kept = keptStrippedKeyword(provider);
+  if (kept !== undefined) return kept;
+  for (const { schema, path } of positions(provider))
+    if (isRecord(schema) && hasOwn(schema, "propertyNames")) return `${path} keeps propertyNames`;
+  if (!isRecord(provider) || !isRecord(provider.properties))
+    return "the root has no properties map";
+  if (mcpRootClosed(server) && provider.additionalProperties !== false)
+    return "the root is open, though the server sends no additionalProperties and no root branch declares properties";
+  return nullableFormBreak(server, provider);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The gate's verdict: what the decisions report, and otherwise the draft-07 meta-schema's.
 // ---------------------------------------------------------------------------------------------
@@ -1417,7 +1547,7 @@ interface SchemaPlan {
 }
 
 /** Schemas the grammar cannot write. A constructed history names one; so does one history in 50. */
-const RAW_SCHEMAS: readonly { name: string; schema: JsonObject }[] = [
+const RAW_SCHEMAS: readonly { name: string; schema: JsonObject; enters?: string[] }[] = [
   {
     // The inner allOf's property and required name belong to the root too.
     name: "an allOf branch that holds an allOf",
@@ -1443,6 +1573,19 @@ const RAW_SCHEMAS: readonly { name: string; schema: JsonObject }[] = [
       type: "object",
       properties: { b: { type: "string" } },
       allOf: [{ anyOf: [{ properties: { a: { type: "string" } }, required: ["a"] }] }],
+    },
+  },
+  {
+    // The positions of the MCP strip no generated schema puts a stripped keyword in.
+    name: "stripped keywords under additionalProperties and $defs, and maxProperties",
+    enters: ["a keyword the MCP sanitizer strips"],
+    schema: {
+      type: "object",
+      properties: {
+        a: { type: "object", additionalProperties: { type: "string", maxLength: 3 } },
+        b: { type: "object", maxProperties: 2 },
+      },
+      $defs: { s: { type: "string", minLength: 1, deprecated: true } },
     },
   },
 ];
@@ -1629,6 +1772,7 @@ const SHAPES: readonly Shape[] = [
       "an optional property that admits null",
       "an optional property that rejects null",
       "a lifted value differs from its original",
+      "an MCP root mcpClient closes",
     ],
     root: object([
       required("id", leaf("string")),
@@ -1793,7 +1937,7 @@ const SHAPES: readonly Shape[] = [
   },
   {
     name: "propertyNames false and integer-typed",
-    enters: ["an optional property that rejects null"],
+    enters: ["an optional property that rejects null", "a propertyNames"],
     root: object([
       optional("a", leaf("propertyNames false")),
       optional("b", leaf("integer propertyNames")),
@@ -1812,7 +1956,7 @@ const SHAPES: readonly Shape[] = [
   },
   {
     name: "OpenAI's supported integer and array keywords",
-    enters: ["an optional property that rejects null"],
+    enters: ["an optional property that rejects null", "a keyword the MCP sanitizer strips"],
     root: object([
       optional("a", leaf("positive integer")),
       optional("b", leaf("even integer")),
@@ -1862,7 +2006,7 @@ const SHAPES: readonly Shape[] = [
   },
   ...RAW_SCHEMAS.map((raw, index) => ({
     name: raw.name,
-    enters: ["an optional property that rejects null"],
+    enters: ["an optional property that rejects null", ...(raw.enters ?? [])],
     root: object([]),
     raw: index,
   })),
@@ -2398,14 +2542,68 @@ oracleProperty({
 
 const STRICT_STATES = ["a workflow schema", "a composition beside properties below the root"];
 
+const NULLABLE_FORMS =
+  'Nullable forms: an optional property, reached through properties and single items, whose schema X states a type or an enum is made nullable in place, null added once to the type and to the enum X states; an X that already admits null keeps its type and enum as written; and the wrapper {anyOf: [Y, {type: "null"}]} appears only where adding null to Y\'s type and enum still leaves Y rejecting null.';
+const NULLABLE_FORMS_AUTHORITY = `Nullable forms: ${DECIDED_0812}; OpenAI's strict-mode rule on null as a type option (above); schemaSanitizer.ts makeNullable: "Every declared constraint is widened together ... a schema that cannot be widened in place ... is wrapped".`;
+const NULLABLE_FORMS_LIMIT = `Nullable forms: a schema that states neither a type nor an enum (const, anyOf, oneOf, not, if) only has to admit null ("sound"), and one beside an anyOf or oneOf may get its null branch there, in place. A property an allOf branch declares again is read by "sound" only.`;
+
+/** The trace with its provider schema decoded, changed by `edit`, and encoded again. */
+function withProvider<T extends { checkpoint: string; value: unknown }>(
+  trace: readonly T[],
+  edit: (provider: JsonObject) => void
+): T[] {
+  return trace.map((observation) => {
+    if (
+      observation.checkpoint !== "provider schema" ||
+      !("returned" in (observation.value as Outcome<string>))
+    )
+      return observation;
+    const provider = decode((observation.value as { returned: string }).returned) as JsonObject;
+    edit(provider);
+    return { ...observation, value: { returned: encode(provider) } };
+  });
+}
+
+/** The nullable-form calibrations: a wrapper where null fits in place, and a doubled null. */
+function nullableFormCalibrations(law: string, path: SchemaPath) {
+  // Property a is an optional "string with pattern": made nullable in place, as {type: ["string", "null"]}.
+  const history = { constructed: `OpenAI's supported string and number keywords (${path})` };
+  const property = (provider: JsonObject): JsonObject =>
+    (provider.properties as JsonObject).a as JsonObject;
+  return [
+    {
+      name: `the provider schema wraps an optional string whose type could take null (${path})`,
+      law,
+      history,
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        withProvider(trace, (provider) => {
+          (provider.properties as JsonObject).a = {
+            anyOf: [{ ...property(provider), type: "string" }, { type: "null" }],
+          };
+        }),
+    },
+    {
+      name: `the provider schema adds null to a type twice (${path})`,
+      law,
+      history,
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        withProvider(trace, (provider) => {
+          property(provider).type = ["string", "null", "null"];
+        }),
+    },
+  ];
+}
+
 oracleProperty({
   id: "json-schema-subset-strict-shape",
-  owns: ["src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI"],
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeWorkflowAgentReportSchemaForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#makeNullable",
+  ],
   law: {
-    statement:
-      'For every workflow output schema S the gate accepts, every object in the provider schema P (type "object", a type list holding "object", or a properties map) has additionalProperties: false and requires exactly its property names; P holds no allOf, not, if, then, else, dependentRequired, dependentSchemas or oneOf; P\'s root is an object without anyOf; and every keyword on OpenAI\'s supported list that S puts on a property survives into P.',
-    authority: `${OPENAI_STRICT} schemaSanitizer.ts sanitizeWorkflowAgentReportSchemaForOpenAI: "keeps supported constraints (pattern, numeric bounds, array bounds, enum, anyOf) but removes unsupported composition/annotation keys and makes object schemas strict". ${DECISIONS}`,
-    limits: `The workflow path only: the MCP path sends strict omitted and relies on OpenAI's own normalization. The size limits are the gate's ("reported"). An anyOf branch that declares no properties, beside an object that does (and a property-less anyOf branch inside it), stays as its author wrote it, so OpenAI runs that tool non-strict (${DECIDED_0712}).`,
+    statement: `For every workflow output schema S the gate accepts, every object in the provider schema P (type "object", a type list holding "object", or a properties map) has additionalProperties: false and requires exactly its property names; P holds no allOf, not, if, then, else, dependentRequired, dependentSchemas or oneOf; P's root is an object without anyOf; and every keyword on OpenAI's supported list that S puts on a property survives into P. ${NULLABLE_FORMS}`,
+    authority: `${OPENAI_STRICT} schemaSanitizer.ts sanitizeWorkflowAgentReportSchemaForOpenAI: "keeps supported constraints (pattern, numeric bounds, array bounds, enum, anyOf) but removes unsupported composition/annotation keys and makes object schemas strict". ${DECISIONS} ${NULLABLE_FORMS_AUTHORITY}`,
+    limits: `The workflow path only: the MCP path sends strict omitted and relies on OpenAI's own normalization ("MCP shape" reads its provider schema). The size limits are the gate's ("reported"). An anyOf branch that declares no properties, beside an object that does (and a property-less anyOf branch inside it), stays as its author wrote it, so OpenAI runs that tool non-strict (${DECIDED_0712}). ${NULLABLE_FORMS_LIMIT}`,
   },
   histories: {
     arbitrary: workflowHistory,
@@ -2425,7 +2623,9 @@ oracleProperty({
     const provider = providerOrVerdict(plan, observations);
     if ("verdict" in provider) return provider.verdict;
     if ("skip" in provider) return pass;
-    const broken = strictShapeBreak(provider.provider, plan.schema);
+    const broken =
+      strictShapeBreak(provider.provider, plan.schema) ??
+      nullableFormBreak(plan.schema, provider.provider);
     return broken === undefined ? pass : violation("provider schema", broken, "strict shape");
   },
   calibrations: [
@@ -2449,6 +2649,124 @@ oracleProperty({
             : observation
         ),
     },
+    ...nullableFormCalibrations("strict shape", "workflow"),
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "MCP shape": the MCP provider schema holds nothing the sanitizer strips, and the root mcpClient
+// declares.
+// ---------------------------------------------------------------------------------------------
+
+const MCP_SHAPE_STATES = [
+  "a mcp schema",
+  "a keyword the MCP sanitizer strips",
+  "a propertyNames",
+  "an MCP root mcpClient closes",
+];
+
+function mcpShapeStates(plan: SchemaPlan): string[] {
+  const states = schemaStates(plan);
+  if (keptStrippedKeyword(plan.schema) !== undefined)
+    states.push("a keyword the MCP sanitizer strips");
+  if (
+    [...positions(plan.schema)].some(
+      ({ schema }) => isRecord(schema) && hasOwn(schema, "propertyNames")
+    )
+  )
+    states.push("a propertyNames");
+  if (mcpRootClosed(plan.schema)) states.push("an MCP root mcpClient closes");
+  return states;
+}
+
+const mcpHistory: fc.Arbitrary<SchemaHistory> = fc.record({
+  path: fc.constant("mcp" as const),
+  root: objectArb,
+  seed: fc.nat(),
+  raw: rawSchemaArb,
+});
+
+oracleProperty({
+  id: "json-schema-subset-mcp-shape",
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#makeNullable",
+    "src/node/services/mcpClient.ts#declaredToolInputSchema",
+  ],
+  law: {
+    statement: `For every MCP server schema S, the provider schema P holds none of the ten keywords the MCP sanitizer strips (${[...MCP_DEGRADED].join(", ")}) at its root or under properties, items, additionalProperties, anyOf, allOf, definitions and $defs, and no propertyNames in any schema position; P's root has a properties map and, when S sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties (itself or in a nested anyOf or oneOf), additionalProperties: false. ${NULLABLE_FORMS}`,
+    authority: `schemaSanitizer.ts stripUnsupportedProperties: "Only positions where deleting a keyword widens the schema are walked: properties, items, additionalProperties, anyOf, allOf, definitions and $defs"; dropPropertyNames: "@ai-sdk/openai throws UnsupportedFunctionalityError for a boolean or non-string one"; mcpClient.ts declaredToolInputSchema: "default to false only when absent, matching the previous @ai-sdk/mcp behavior for strict providers". ${OPENAI_STRICT} ${DECISIONS} The law itself: ${DECIDED_0812}. ${NULLABLE_FORMS_AUTHORITY}`,
+    limits: `The strip leaves oneOf, not, if/then/else, patternProperties, dependencies, contains and additionalItems as the server wrote them (a deletion there can narrow the schema), so only the walked positions are read. A server-declared additionalProperties is sent as written, and a root whose branch declares properties stays open: "sound" judges the values each admits. Tuple items are not widened on the MCP path. ${NULLABLE_FORMS_LIMIT} ${TOOL_SHAPE_LIMIT}`,
+  },
+  histories: {
+    arbitrary: mcpHistory,
+    runs: 60,
+    fixedSeeds: [1],
+    states: MCP_SHAPE_STATES,
+    measured: measuredBesides(MCP_SHAPE_STATES),
+    constructed: constructedSchemas(["mcp"], MCP_SHAPE_STATES),
+  },
+  resolve: resolveSchema,
+  reached: mcpShapeStates,
+  model: () => undefined,
+  driver: async (plan, observe) => {
+    await driveProvider(plan, observe);
+  },
+  check: (plan, observations) => {
+    const provider = providerOrVerdict(plan, observations);
+    if ("verdict" in provider) return provider.verdict;
+    if ("skip" in provider) return pass;
+    const broken = mcpShapeBreak(provider.provider, plan.schema);
+    return broken === undefined ? pass : violation("provider schema", broken, "MCP shape");
+  },
+  calibrations: [
+    {
+      // Property id is an optional "string with minLength".
+      name: "the driver skips the strip",
+      law: "MCP shape",
+      history: { constructed: "OpenAI's supported integer and array keywords (mcp)" },
+      corrupt: (trace, plan) =>
+        withProvider(trace, (provider) => {
+          const restore = (into: Json, from: Json): void => {
+            const target = wrappedInner(into) ?? into;
+            if (!isRecord(target) || !isRecord(from)) return;
+            for (const keyword of MCP_DEGRADED)
+              if (from[keyword] !== undefined) target[keyword] = from[keyword];
+          };
+          restore(provider, plan.schema);
+          const servers = isRecord(plan.schema.properties) ? plan.schema.properties : {};
+          for (const [name, inner] of Object.entries(servers))
+            restore((provider.properties as JsonObject)[name], inner);
+        }),
+    },
+    {
+      name: "the provider schema keeps propertyNames",
+      law: "MCP shape",
+      history: { constructed: "propertyNames false and integer-typed (mcp)" },
+      corrupt: (trace) =>
+        withProvider(trace, (provider) => {
+          provider.propertyNames = { pattern: "^[a-z]+$" };
+        }),
+    },
+    {
+      name: "the client leaves the root open",
+      law: "MCP shape",
+      history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
+      corrupt: (trace) =>
+        withProvider(trace, (provider) => {
+          delete provider.additionalProperties;
+        }),
+    },
+    {
+      name: "the root loses its properties map",
+      law: "MCP shape",
+      history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
+      corrupt: (trace) =>
+        withProvider(trace, (provider) => {
+          delete provider.properties;
+        }),
+    },
+    ...nullableFormCalibrations("MCP shape", "mcp"),
   ],
 });
 
