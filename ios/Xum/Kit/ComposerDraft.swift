@@ -13,8 +13,7 @@ import Observation
 /// - An id is never looked up while its request is in flight: a lookup that reaches the receiver
 ///   first makes it refuse that send for good.
 /// - An unknown answer (another backend process) moves the entry to the current receiver and
-///   re-sends the same id with the same request; a failed lookup is retried. Bounded backoff;
-///   once it runs out, a send that never showed in the chat is reported as not sent.
+///   re-sends the same id with the same request; a failed lookup is retried. Bounded backoff.
 @Observable
 final class ComposerDraft {
     struct PendingSend: Hashable, Sendable {
@@ -47,10 +46,18 @@ final class ComposerDraft {
     var unresolvedCount: Int { pendingSends.filter { isUnresolved($0.sendId) }.count }
     /// A send the backend did not accept, with its reason (its text is back in the composer).
     var onNotAccepted: ((_ reason: String, _ sendId: String) -> Void)?
-    /// A send reported as not sent that the backend took after all (its copy left the composer).
-    var onSentAfterAll: ((_ sendId: String) -> Void)?
-    /// Where given-up sends are kept past this draft (UserDefaults in the app).
-    var givenUpLedger = GivenUpLedger.memory()
+    /// Sends still unresolved when the retries ran out, until their receiver answers. They stay
+    /// pending: the backend holds them and removes one only on that answer, so the next lookup
+    /// (Retry, a reconnect, a reload, a new send) still settles them. Giving up locally could
+    /// send the text twice or lose it (#8338).
+    private var unconfirmedSendIds: Set<String> = []
+    private var retriesRanOut = false
+    var onUnconfirmed: ((_ sendIds: Set<String>) -> Void)?
+
+    /// The lookups for this send ran out and none is running: "Couldn't confirm", with Retry.
+    func isUnconfirmed(_ sendId: String) -> Bool {
+        retriesRanOut && unconfirmedSendIds.contains(sendId) && retains(sendId)
+    }
 
     static let retryLimit = 5
     static let writeDelay: Duration = .milliseconds(400)
@@ -104,29 +111,6 @@ final class ComposerDraft {
     /// gives them back to the draft, and their refusal is not reported.
     private var discarded: [String: PendingSend] = [:]
     private var discardedIds: Set<String> = []
-    /// Sends whose lookups ran out without an answer (#8338): reported as not sent, their text
-    /// and a copy of their attachments (new ids: the backend refuses a send of retained ones)
-    /// back in the composer, never sent again. The backend may still hold one, so it is looked up
-    /// as before, and the copy here goes once the backend says it took it.
-    private var givenUp: [String: GivenUp] = [:]
-    private struct GivenUp {
-        var send: PendingSend
-        /// Original attachment id: id of its copy in the composer.
-        var copies: [String: String]
-        var phase: GivenUpLedger.Phase = .given
-        /// The edits a write has to save: the restore (given) or the removal of the copy (taken,
-        /// returned), whose record goes once saved. Nil: saved.
-        var unsavedAt: (text: Int, attachments: Int)? = (.max, .max)
-        /// Adopted with its restore or removal not saved: done again once the attachment
-        /// payloads are there.
-        var redoPending = false
-    }
-    /// Send ids a chat row or the queue showed, before this draft loaded too: their requests
-    /// reached a receiver.
-    private var seen: Set<String> = []
-    private var savedLedger: [String: GivenUpLedger.Entry]?
-    /// A replay reached `caught-up`: a row it did not show is not coming.
-    private var replayed = false
     private var resolving: Task<Void, Never>?
     private var rerun = false
     private var retryTask: Task<Void, Never>?
@@ -143,7 +127,6 @@ final class ComposerDraft {
     convenience init(workspaceId: String, client: APIClient) {
         self.init(workspaceId: workspaceId, call: { try await client.call($0, $1) },
                   subscribe: { client.subscribe($0) })
-        givenUpLedger = .defaults(workspaceId)
     }
 
     private var dirty: Bool { edit != savedEdit }
@@ -254,155 +237,7 @@ final class ComposerDraft {
         // A handed-over attachment list replaces the stored one, like handed-over text.
         if first, !dirty, attachmentsDirty { scheduleWrite() }
         dropReturnedDiscards()
-        if first { adoptGivenUp() }
-        settleGivenUp()
-        redoPendingGivenUp()
-        if first { dropUnsettledGivenUp() }
         lastStatus = lastStatus.filter { id, _ in pendingSends.contains { $0.sendId == id } }
-    }
-
-    /// Sends an earlier draft of this chat gave up (a reopened chat or a relaunch): still not
-    /// sent again, and their copies still go once the backend takes or returns them, including
-    /// sends another client resolved meanwhile. A restore or a removal of a copy whose write
-    /// never landed is done again.
-    private func adoptGivenUp() {
-        let ledger = givenUpLedger.load()
-        savedLedger = ledger
-        guard !ledger.isEmpty else { return }
-        for (id, e) in ledger {
-            let pending = pendingSends.first { $0.sendId == id }
-            var g = GivenUp(send: pending ?? PendingSend(sendId: id, receiverId: "", text: e.text, request: .null, attachmentIds: e.attachmentIds),
-                            copies: e.copies, phase: e.phase, unsavedAt: e.saved ? nil : (.max, .max))
-            g.redoPending = !e.saved && (g.phase != .given || pending != nil)
-            givenUp[id] = g
-        }
-        for id in ledger.keys where seen.contains(id) { takeBack(id) }
-        syncLedger()
-    }
-
-    /// Adopted work a write never saved, once the attachment payloads are there: restores and
-    /// removals of copies.
-    private func redoPendingGivenUp() {
-        guard !payloadsPending, givenUp.values.contains(where: \.redoPending) else { return }
-        for (id, g) in givenUp where g.redoPending && g.phase != .given {
-            givenUp[id]?.redoPending = false
-            if g.phase == .taken { removeCopy(g) } else { removeReturnedCopy(g) }
-            givenUp[id]?.unsavedAt = (edit, attachEdit)
-        }
-        let ids = pendingSends.map(\.sendId).filter { givenUp[$0]?.redoPending == true }
-        for id in ids { givenUp[id]?.redoPending = false }
-        restore(ids, onlyMissing: true)
-        syncLedger()
-    }
-
-    /// Puts given-up sends back in front of the composer, in send order: their texts and copies
-    /// of their attachments. `onlyMissing`: what the composer already shows stays as it is.
-    private func restore(_ ids: [String], onlyMissing: Bool) {
-        guard !ids.isEmpty else { return }
-        var texts: [String] = []
-        var files: [DraftAttachment] = []
-        let shown = Set(visibleAttachments.map(\.id))
-        for id in ids {
-            guard var g = givenUp[id] else { continue }
-            if !onlyMissing || !Self.holdsBlocks(text, g.send.text) { texts.append(g.send.text) }
-            for original in g.send.attachmentIds {
-                guard let a = attachments.first(where: { $0.id == original }) else { continue }
-                let copyId = g.copies[original] ?? DraftAttachment.newId()
-                g.copies[original] = copyId
-                if !shown.contains(copyId) { var copy = a; copy.id = copyId; files.append(copy) }
-            }
-            givenUp[id] = g
-        }
-        // Recorded before the copies show: a relaunch in between must not send them again.
-        syncLedger()
-        setText(texts.reversed().reduce(text) { Self.join($1, $0) })
-        addAttachmentsInFront(files)
-        for id in ids { givenUp[id]?.unsavedAt = (edit, attachEdit) }
-        syncLedger()
-    }
-
-    /// Marks the edits a write saved and keeps the ledger in step: a saved restore makes the
-    /// stored draft the truth (an edit of the restored text sticks), a saved removal ends the record.
-    private func syncLedger() {
-        for (id, g) in givenUp where !g.redoPending {
-            guard let r = g.unsavedAt, savedEdit >= r.text, savedAttachEdit >= r.attachments else { continue }
-            if g.phase == .given { givenUp[id]?.unsavedAt = nil } else { givenUp.removeValue(forKey: id) }
-        }
-        let ledger = givenUp.mapValues {
-            GivenUpLedger.Entry(text: $0.send.text, attachmentIds: $0.send.attachmentIds, copies: $0.copies, phase: $0.phase, saved: $0.unsavedAt == nil)
-        }
-        guard ledger != savedLedger else { return }
-        savedLedger = ledger
-        givenUpLedger.save(ledger)
-    }
-
-    /// After a replay, a given-up send the backend no longer holds that neither came back nor
-    /// showed a row: its copy stays, as nothing tells which way it went.
-    private func dropUnsettledGivenUp() {
-        guard replayed, loaded else { return }
-        givenUp = givenUp.filter { id, g in g.phase != .given || pendingSends.contains { $0.sendId == id } }
-        syncLedger()
-    }
-
-    /// The chat's replay reached `caught-up`.
-    func replayCaughtUp() {
-        replayed = true
-        dropUnsettledGivenUp()
-    }
-
-    /// A given-up send the backend no longer holds. Taken: its copy here goes. Returned: the
-    /// backend put its text and attachments back next to the copy here (the text in front,
-    /// unless a write of that copy came after), so the copy goes where both show. With no answer
-    /// seen here (another client resolved it), a doubled copy is the return, and a row the take.
-    private func settleGivenUp() {
-        for (id, g) in givenUp where g.phase == .given && !pendingSends.contains(where: { $0.sendId == id }) {
-            if lastStatus[id] == "accepted" {
-                takeBack(id)
-            } else if removeReturnedCopy(g) || lastStatus[id] == "not-accepted" {
-                ended(id, as: .returned)
-            }
-        }
-        syncLedger()
-    }
-
-    /// A given-up send that reached the chat after all: its copy leaves the composer.
-    private func takeBack(_ sendId: String) {
-        guard let g = givenUp[sendId], g.phase == .given else { return }
-        removeCopy(g)
-        ended(sendId, as: .taken)
-        syncLedger()
-        onSentAfterAll?(sendId)
-    }
-
-    /// The record stays until a write saves the removal of the copy.
-    private func ended(_ id: String, as phase: GivenUpLedger.Phase) {
-        givenUp[id]?.phase = phase
-        givenUp[id]?.redoPending = false
-        givenUp[id]?.unsavedAt = (edit, attachEdit)
-    }
-
-    private func removeCopy(_ g: GivenUp) {
-        setText(Self.removingFirstBlocks(text, g.send.text) ?? Self.removeSentText(text, g.send.text))
-        removeCopies(g)
-    }
-
-    /// Where the backend's text or attachments show next to the copy, the copy goes (block by
-    /// block: the backend puts a batch of refused texts in front of the copies). Whether they did.
-    @discardableResult
-    private func removeReturnedCopy(_ g: GivenUp) -> Bool {
-        let once = Self.removingFirstBlocks(text, g.send.text)
-        let doubled = once.map { Self.holdsBlocks($0, g.send.text) } ?? false
-        let shown = Set(visibleAttachments.map(\.id))
-        let filesBack = g.send.attachmentIds.contains(where: shown.contains)
-        if doubled, let once { setText(once) }
-        if filesBack { removeCopies(g) }
-        return doubled || filesBack
-    }
-
-    private func removeCopies(_ g: GivenUp) {
-        let copies = Set(g.copies.values)
-        guard !copies.isEmpty else { return }
-        updateAttachments { $0.filter { !copies.contains($0.id) } }
     }
 
     private func dropReturnedDiscards() {
@@ -631,17 +466,9 @@ final class ComposerDraft {
 
     /// Whether `text` holds every paragraph of `part`, in order and next to each other.
     static func holdsBlocks(_ text: String, _ part: String) -> Bool {
-        removingFirstBlocks(text, part) != nil
-    }
-
-    /// `text` without the first run of `part`'s paragraphs, or nil when it holds none.
-    static func removingFirstBlocks(_ text: String, _ part: String) -> String? {
-        var hay = text.components(separatedBy: "\n\n")
-        let needle = part.components(separatedBy: "\n\n")
-        guard !part.isEmpty, needle.count <= hay.count,
-              let i = (0...(hay.count - needle.count)).first(where: { Array(hay[$0..<$0 + needle.count]) == needle }) else { return nil }
-        hay.removeSubrange(i..<i + needle.count)
-        return hay.joined(separator: "\n\n")
+        let hay = text.components(separatedBy: "\n\n"), needle = part.components(separatedBy: "\n\n")
+        guard !part.isEmpty, needle.count <= hay.count else { return false }
+        return (0...(hay.count - needle.count)).contains { Array(hay[$0..<$0 + needle.count]) == needle }
     }
 
     static func join(_ a: String, _ b: String) -> String {
@@ -684,7 +511,6 @@ final class ComposerDraft {
             let v = try await call("drafts/update", .object(body))
             if wroteText, edit == written { savedEdit = written }
             if wroteAttach, attachEdit == writtenAttach { savedAttachEdit = writtenAttach }
-            syncLedger()
             applyReply(v)
         } catch {
             // Keep the change and try again, as the web store does.
@@ -876,32 +702,26 @@ final class ComposerDraft {
         if !retriesStopped || afterStop {
             retriesStopped = false
             retryAttempt = 0
+            retriesRanOut = false
         }
         Task { await resolve() }
     }
 
-    /// A chat event that can change a send's status. A user row triggers only for a send pending
-    /// here; a replayed one (`lookUp` false) only records that the send arrived.
-    func onSendEvent(rowSendIds: [String]? = nil, lookUp: Bool = true) {
-        arrive(rowSendIds ?? [])
-        guard lookUp, !pendingSends.isEmpty || !undone.isEmpty else { return }
+    /// A chat event that can change a send's status. A user row triggers only for a send pending here.
+    func onSendEvent(rowSendIds: [String]? = nil) {
+        for id in rowSendIds ?? [] { unconfirmed.removeValue(forKey: id) }
+        guard !pendingSends.isEmpty || !undone.isEmpty else { return }
         if let rowSendIds, !pendingSends.contains(where: { rowSendIds.contains($0.sendId) }) { return }
         triggerResolution()
     }
 
     /// The queue holds these ids, so their requests arrived: a lookup can no longer get ahead of them.
     func onQueuedSends(_ ids: [String]) {
-        arrive(ids)
-        for id in ids { issuing.remove(id) }
-        onSendEvent()
-    }
-
-    private func arrive(_ ids: [String]) {
-        seen.formUnion(ids)
         for id in ids {
+            issuing.remove(id)
             unconfirmed.removeValue(forKey: id)
-            takeBack(id)
         }
+        onSendEvent()
     }
 
     /// One resolution at a time; a trigger during one runs another right after.
@@ -930,6 +750,8 @@ final class ComposerDraft {
         let candidates = pendingSends.filter { !issuing.contains($0.sendId) }
         let undoneIds = undone.keys.filter { !issuing.contains($0) }
         guard !candidates.isEmpty || !undoneIds.isEmpty else { return }
+        // Unconfirmed sends refused now: no attempt is left to report them (reportRefusal).
+        var refused: [String] = []
         do {
             let v = try await call("drafts/resolveSends", ["scope": scope, "exceptSendIds": .array(issuing.map { .string($0) })])
             if let r = v["receiverId"]?.string { receiverId = r }
@@ -938,19 +760,30 @@ final class ComposerDraft {
                 lastStatus[id] = status
                 if settling[id] != nil { settling[id] = .some(status) }
                 if status != "unknown" { undone.removeValue(forKey: id) }
+                if status != "unknown", unconfirmedSendIds.remove(id) != nil, status == "not-accepted",
+                   settling[id] == nil, !discardedIds.contains(id) {
+                    refused.append(id)
+                }
             }
         } catch {
             for c in candidates { lastStatus[c.sendId] = "failed" }
         }
         // The backend applied the answers to the draft: read it (the subscription may lag).
         if let v = try? await call("drafts/get", ["scope": scope]) { applyView(v) }
+        for id in refused { onNotAccepted?("The server did not take the message.", id) }
         scheduleRetry()
     }
 
     private func scheduleRetry() {
         guard retryTask == nil, !retriesStopped else { return }
-        guard retryAttempt < Self.retryLimit else { return giveUp() }
-        guard pendingSends.contains(where: { isUnresolved($0.sendId) }) else { return }
+        let unresolved = Set(pendingSends.map(\.sendId).filter(isUnresolved))
+        guard !unresolved.isEmpty else { return }
+        guard retryAttempt < Self.retryLimit else {
+            retriesRanOut = true
+            unconfirmedSendIds.formUnion(unresolved)
+            onUnconfirmed?(unresolved)
+            return
+        }
         let delay = retryDelay(retryAttempt)
         retryAttempt += 1
         retryTask = Task { [weak self] in
@@ -959,19 +792,6 @@ final class ComposerDraft {
             retryTask = nil
             await retrySends()
         }
-    }
-
-    /// The retries ran out: a send still without an answer that never showed in the chat is not
-    /// sent, so the chat does not wait for it with nothing in flight. A lost draft-write reply
-    /// (`undone`) was already reported.
-    private func giveUp() {
-        let sends = pendingSends.filter { send in
-            isUnresolved(send.sendId) && givenUp[send.sendId] == nil && undone[send.sendId] == nil
-                && !seen.contains(send.sendId) && !discardedIds.contains(send.sendId)
-        }
-        for send in sends { givenUp[send.sendId] = GivenUp(send: send, copies: [:]) }
-        restore(sends.map(\.sendId), onlyMissing: false)
-        for send in sends { onNotAccepted?("The server did not confirm the message.", send.sendId) }
     }
 
     private func retrySends() async {
@@ -986,9 +806,8 @@ final class ComposerDraft {
                     let moved = try await call("drafts/setSendReceiver", ["scope": scope, "sendId": .string(send.sendId), "receiverId": .string(receiver)])
                     if moved["present"]?.bool == false { continue }
                 }
-                // Never sent (lost draft-write reply) or reported as not sent: moving it is
-                // enough, the lookup refuses it if it never arrived.
-                if undone[send.sendId] != nil || givenUp[send.sendId] != nil { continue }
+                // Never sent (lost draft-write reply): moving it is enough, the lookup refuses it.
+                if undone[send.sendId] != nil { continue }
                 // Stop can land during the awaits above.
                 if retriesStopped { break }
                 issuing.insert(send.sendId)
@@ -1025,38 +844,5 @@ final class ComposerDraft {
         for (id, receiver) in resending.merging(unconfirmed, uniquingKeysWith: { a, _ in a }) {
             _ = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": [.string(id)], "receiverId": .string(receiver)])
         }
-    }
-}
-
-/// Given-up sends of one chat by send id, kept past the draft that gave them up: a reopened chat
-/// or a relaunched app must not send them again, and still settles their copies.
-struct GivenUpLedger {
-    /// Given up with its copy in the composer, or settled with the copy's removal not saved yet.
-    enum Phase: String, Codable { case given, taken, returned }
-
-    struct Entry: Codable, Equatable {
-        var text: String
-        var attachmentIds: [String]
-        /// Original attachment id: id of its copy in the composer.
-        var copies: [String: String]
-        var phase: Phase
-        /// A write saved the restore (given) or the removal of the copy (taken, returned).
-        var saved: Bool
-    }
-
-    var load: () -> [String: Entry]
-    var save: ([String: Entry]) -> Void
-
-    static func memory() -> GivenUpLedger {
-        final class Box { var value: [String: Entry] = [:] }
-        let box = Box()
-        return GivenUpLedger(load: { box.value }, save: { box.value = $0 })
-    }
-
-    static func defaults(_ workspaceId: String, _ store: UserDefaults = .standard) -> GivenUpLedger {
-        let key = "givenUpSends.\(workspaceId)"
-        return GivenUpLedger(
-            load: { store.data(forKey: key).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:] },
-            save: { $0.isEmpty ? store.removeObject(forKey: key) : store.set(try? JSONEncoder().encode($0), forKey: key) })
     }
 }

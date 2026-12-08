@@ -338,7 +338,10 @@ final class ChatStore {
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
         draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
-        draft.onSentAfterAll = { [weak self] sendId in self?.dropNotSent([sendId]) }
+        draft.onUnconfirmed = { [weak self] sendIds in
+            // Nothing is in flight for it: the status line must not stay on "Starting…".
+            if let self, let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
+        }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
@@ -367,8 +370,6 @@ final class ChatStore {
     /// A refused send's reason, shown as the Not sent dock (the text is back in the field).
     private(set) var notSent: (id: Int, reason: String)?
     private var notSentSeq = 0
-    /// The send `notSent` reports: a row or queue entry of it later means it was sent after all.
-    private var notSentSendId: String?
 
     /// The subscription is down: 0 while connected, else the attempt about to run.
     private(set) var reconnectAttempt = 0
@@ -695,7 +696,6 @@ final class ChatStore {
             }
             // A reconnect: pending sends may have settled while the stream was down.
             draft.triggerResolution(afterStop: true)
-            draft.replayCaughtUp()
             // Servers send hasOlderHistory only to windowed clients; otherwise the replay holds
             // the active epoch, and rows before a compaction boundary are older pages.
             if let older = ev["hasOlderHistory"]?.bool {
@@ -910,7 +910,6 @@ final class ChatStore {
             let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
             if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
             dropSending(queuedIds)
-            dropNotSent(queuedIds)
             draft.onQueuedSends(queuedIds)
         default:
             break
@@ -922,8 +921,7 @@ final class ChatStore {
         if ev["role"]?.string == "user", let ids = ev["metadata"]?["sendIds"]?.array {
             let rowIds = ids.compactMap(\.string)
             if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
-            draft.onSendEvent(rowSendIds: rowIds, lookUp: caughtUp)
-            dropNotSent(rowIds)
+            if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
             // In the step that adds the row, so the transcript swaps one for the other.
             if !holdsRowUpdates {
                 dropSending(rowIds)
@@ -1182,16 +1180,9 @@ final class ChatStore {
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
-        notSentSendId = sendId
     }
 
     func dismissNotSent() { notSent = nil }
-
-    private func dropNotSent(_ arrivedSendIds: [String]) {
-        guard let id = notSentSendId, arrivedSendIds.contains(id) else { return }
-        notSent = nil
-        notSentSendId = nil
-    }
 
     private func dropSending(_ sendIds: [String]) {
         guard sendingMessages.contains(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }
