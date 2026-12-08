@@ -377,3 +377,18 @@ struct LoadOlderButton: View {
         .frame(maxWidth: .infinity)
     }
 }
+
+/// Floats over the transcript above the composer while the reader is off the end, like the
+/// web's Jump to bottom chip.
+struct JumpToEndButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Jump to bottom", systemImage: "arrow.down")
+                .composerChip(floating: true)
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("g", modifiers: [.control, .option])
+    }
+}
