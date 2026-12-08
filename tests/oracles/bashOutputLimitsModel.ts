@@ -59,8 +59,9 @@ export const ascii = (text: string): Bytes => Array.from(text, (char) => char.ch
  * The byte pieces a line is built from. Each one is a case the safe text must get right: plain
  * and multi-byte text, a tab, SGR color (which goes), a CSI that is not SGR and an SGR cut short
  * (whose ESC shows as an escape), NUL and other controls, U+FFFD written as UTF-8, bytes outside
- * UTF-8 (a lone 0xFF, a Latin-1 é, a truncated emoji), a C1 control (which the sanitizer counts),
- * backticks and a space (for the task report's fence and trim).
+ * UTF-8 (a lone 0xFF, a Latin-1 é, a truncated emoji), C1 controls (which the sanitizer counts),
+ * backticks and a space (for the task report's fence and trim). The first and last C1 control and
+ * the no-break space just past them pin the C1 range at both ends.
  */
 export const PIECES: readonly Bytes[] = [
   ascii("word "),
@@ -84,6 +85,9 @@ export const PIECES: readonly Bytes[] = [
   ascii("```"),
   ascii("`"),
   ascii(" "),
+  [0xc2, 0x80], // U+0080, the first C1 control
+  [0xc2, 0x9f], // U+009F, the last C1 control
+  [0xc2, 0xa0], // U+00A0, a no-break space: past the C1 range, so it stays
 ];
 export const PIECE = {
   word: 0,
@@ -107,6 +111,9 @@ export const PIECE = {
   fence: 18,
   backtick: 19,
   space: 20,
+  c1First: 21,
+  c1Last: 22,
+  noBreakSpace: 23,
 } as const;
 
 /** How a written line ends: LF, CRLF, a lone CR, or not at all (the next line continues it). */
@@ -1093,9 +1100,10 @@ export const WITHIN_HISTORIES = [
       segment(
         [PIECE.c1, PIECE.tab, PIECE.emoji, PIECE.cjk, PIECE.eAcute, PIECE.word],
         0,
-        END.none,
+        END.lf,
         1
       ),
+      segment([PIECE.c1First, PIECE.word, PIECE.c1Last, PIECE.noBreakSpace], 0, END.none, 1),
     ]),
   },
   {
