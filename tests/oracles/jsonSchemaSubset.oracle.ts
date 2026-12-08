@@ -1546,7 +1546,10 @@ interface SchemaPlan {
   report: string | undefined;
 }
 
-/** Schemas the grammar cannot write. A constructed history names one; so does one history in 50. */
+/**
+ * Schemas the grammar cannot write. A constructed history names one; so does one history in 50.
+ * Each enters "an optional property that rejects null" unless it names its states.
+ */
 const RAW_SCHEMAS: readonly { name: string; schema: JsonObject; enters?: string[] }[] = [
   {
     // The inner allOf's property and required name belong to the root too.
@@ -1578,7 +1581,7 @@ const RAW_SCHEMAS: readonly { name: string; schema: JsonObject; enters?: string[
   {
     // The positions of the MCP strip no generated schema puts a stripped keyword in.
     name: "stripped keywords under additionalProperties and $defs, and maxProperties",
-    enters: ["a keyword the MCP sanitizer strips"],
+    enters: ["an optional property that rejects null", "a keyword the MCP sanitizer strips"],
     schema: {
       type: "object",
       properties: {
@@ -1587,6 +1590,12 @@ const RAW_SCHEMAS: readonly { name: string; schema: JsonObject; enters?: string[
       },
       $defs: { s: { type: "string", minLength: 1, deprecated: true } },
     },
+  },
+  {
+    // A map-style MCP tool: mcpClient gives the root the properties map it lacks.
+    name: "a root with no properties map",
+    enters: ["a keyword the MCP sanitizer strips"],
+    schema: { type: "object", additionalProperties: { type: "string", maxLength: 3 } },
   },
 ];
 const rawSchemaArb = fc.oneof(
@@ -2006,7 +2015,7 @@ const SHAPES: readonly Shape[] = [
   },
   ...RAW_SCHEMAS.map((raw, index) => ({
     name: raw.name,
-    enters: ["an optional property that rejects null", ...(raw.enters ?? [])],
+    enters: raw.enters ?? ["an optional property that rejects null"],
     root: object([]),
     raw: index,
   })),
