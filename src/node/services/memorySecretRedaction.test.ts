@@ -1742,6 +1742,32 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // A single-quoted segment outside the argument's quotes holds its quotes as text: one that holds
+    // the quote the key's value opens at makes the key's value and what follows it the argument's
+    // word, and one that closes before it leaves the count as it was, so behind an odd number the
+    // text behind the blank after the key's value stays.
+    it.each(
+      [
+        [
+          `curl -H "Cookie: a"b'c"password="\\nbar" SEKRIT'\nnext line`,
+          `curl -H "Cookie: [redacted]\nnext line`,
+        ],
+        [
+          `curl -H "Cookie: a'b"c'd'password="\\nSEKRIT" -o out.txt\nnext line`,
+          `curl -H "Cookie: [redacted] -o out.txt\nnext line`,
+        ],
+      ].flatMap(([text, redacted]) => [0, 1, 2].map((layers) => [text, redacted, layers] as const))
+    )("redacts %j as %j, escaped %i times", (raw, expected, layers) => {
+      let text = raw;
+      let redacted = expected;
+      for (let i = 0; i < layers; i++) {
+        text = JSON.stringify(text);
+        redacted = JSON.stringify(redacted);
+      }
+
+      expect(redactSecretLike(text)).toBe(redacted);
+    });
+
     // A header inside a key's quoted value ends with that value, which the key pass takes whole:
     // the text behind the key's close stays.
     it.each([0, 1, 2])(

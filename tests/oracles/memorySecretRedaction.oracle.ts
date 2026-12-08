@@ -458,6 +458,22 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H "Cookie: a"b'c"d'"password="\\nbar" ${s}" https://example.com`,
     kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
   },
+  // A single-quoted segment that holds the quote the key's value opens at holds that quote as text,
+  // so the key's value, the secret behind it and the rest of the line up to the segment's close are
+  // the argument's word. The segment closes at the end of the line, so the whole line is the word.
+  {
+    name: "curl cookie holding a key whose quoted value opens inside a single-quoted segment behind its argument's close",
+    render: (s) => `curl -H "Cookie: a"b'c"password="\\nbar" ${s}'`,
+    kept: { before: 'curl -H "Cookie: ', after: "" },
+  },
+  // Inside the argument's quotes a `'` is text, and a single-quoted segment outside them that
+  // closes before the key's value leaves the count as it was: behind an odd number, the key's value
+  // is a quoted segment of the word, and the text behind the blank after it stays.
+  {
+    name: "curl cookie holding a key whose quoted value opens behind its argument's close and single quotes",
+    render: (s) => `curl -H "Cookie: a'b"c'd'password="\\n${s}" -o out.txt`,
+    kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
+  },
   // The header's value reads on past `a"`, which a value character follows, and ends at the line
   // break inside the key's value, so it goes on behind the key's close to the argument's.
   {
@@ -548,12 +564,27 @@ const KEY_ACROSS_LINE_BREAK: ReadonlySet<number> = new Set(
 );
 // A key's quoted value that opens at a quote of the curl argument's kind, behind an even and an odd
 // number of them: the shell pairs the argument's quotes in order.
+// A note holds one group: SHELL_BODIES has a body for each of up to four shapes.
 const KEYS_AT_ARGUMENT_QUOTES = [
-  "curl cookie holding a key whose quoted value opens at its argument's close",
-  "curl cookie holding a key whose quoted value opens behind its argument's close",
-  "curl cookie holding a key whose quoted value opens at its argument's close behind a single-quoted quote",
+  {
+    where: "behind an even and an odd number",
+    shapes: [
+      "curl cookie holding a key whose quoted value opens at its argument's close",
+      "curl cookie holding a key whose quoted value opens behind its argument's close",
+      "curl cookie holding a key whose quoted value opens at its argument's close behind a single-quoted quote",
+    ],
+  },
+  {
+    where: "in and behind single-quoted segments",
+    shapes: [
+      "curl cookie holding a key whose quoted value opens inside a single-quoted segment behind its argument's close",
+      "curl cookie holding a key whose quoted value opens behind its argument's close and single quotes",
+    ],
+  },
 ];
-const KEY_AT_ARGUMENT_QUOTE: ReadonlySet<number> = new Set(KEYS_AT_ARGUMENT_QUOTES.map(shapeNamed));
+const KEY_AT_ARGUMENT_QUOTE: ReadonlySet<number> = new Set(
+  KEYS_AT_ARGUMENT_QUOTES.flatMap((group) => group.shapes).map(shapeNamed)
+);
 const CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD =
   "curl cookie in single quotes with a word glued behind its quote";
 // Shapes whose cookie value holds another header's name: in raw text, where it starts a value of
@@ -1114,15 +1145,18 @@ oracleProperty({
         build: (): NoteHistory => linesOfShapes(KEYS_QUOTED_LIKE_THEIR_FRAMES, layers),
       })),
       // A key's quoted value at a quote of a curl argument's kind, behind an even and an odd number
-      // of them: the value goes whether the shell glues it to the argument or quotes it as a segment.
-      ...[0, 1, 2].map((layers) => ({
-        name: `keys at the quotes of curl arguments, behind an even and an odd number, escaped ${layers} times`,
-        enters: [
-          "key's quoted value at a curl argument's quote",
-          ...(layers > 0 ? ["JSON-escaped note"] : []),
-        ],
-        build: (): NoteHistory => linesOfShapes(KEYS_AT_ARGUMENT_QUOTES, layers),
-      })),
+      // of them, or inside a single-quoted segment: the value goes whether the shell glues it to the
+      // argument or quotes it as a segment.
+      ...KEYS_AT_ARGUMENT_QUOTES.flatMap((group) =>
+        [0, 1, 2].map((layers) => ({
+          name: `keys at the quotes of curl arguments, ${group.where}, escaped ${layers} times`,
+          enters: [
+            "key's quoted value at a curl argument's quote",
+            ...(layers > 0 ? ["JSON-escaped note"] : []),
+          ],
+          build: (): NoteHistory => linesOfShapes(group.shapes, layers),
+        }))
+      ),
       // A key's value of punctuation reads on through the escaped line breaks of a JSON string to a
       // quote inside the next line's cookie header, and takes the name of the key that the header's
       // value holds: the header's value reads through the keys inside it all the same.
@@ -1457,16 +1491,19 @@ oracleProperty({
       // The shell pairs a curl argument's quotes in order. Behind an even number since the cookie's
       // value starts, a key's quoted value opens at the argument's close, and the text behind the
       // close the key's value reopens stays. Behind an odd number the argument is closed, the key's
-      // value is a quoted segment glued to the word, and the text behind the blank after it stays.
-      ...[0, 1, 2].map((layers) => ({
-        name: `keys at the quotes of curl arguments, behind an even and an odd number, before more lines, escaped ${layers} times`,
-        enters: [
-          "key's quoted value at a curl argument's quote",
-          "text kept around a value",
-          ...(layers > 0 ? ["JSON-escaped note"] : []),
-        ],
-        build: (): NoteHistory => linesOfShapes(KEYS_AT_ARGUMENT_QUOTES, layers),
-      })),
+      // value is a quoted segment glued to the word, and the text behind the blank after it stays. A
+      // single-quoted segment outside the argument's quotes holds its quotes as text.
+      ...KEYS_AT_ARGUMENT_QUOTES.flatMap((group) =>
+        [0, 1, 2].map((layers) => ({
+          name: `keys at the quotes of curl arguments, ${group.where}, before more lines, escaped ${layers} times`,
+          enters: [
+            "key's quoted value at a curl argument's quote",
+            "text kept around a value",
+            ...(layers > 0 ? ["JSON-escaped note"] : []),
+          ],
+          build: (): NoteHistory => linesOfShapes(group.shapes, layers),
+        }))
+      ),
       {
         name: "a credential between ordinary lines",
         enters: ["credential beside ordinary text"],
