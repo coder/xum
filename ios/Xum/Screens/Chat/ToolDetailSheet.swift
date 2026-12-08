@@ -103,11 +103,14 @@ struct ToolDetailSheet: View {
                 Image(systemName: ToolMeta.icon(current.name))
                     .font(.system(size: 14))
                     .foregroundStyle(XumColor.contentSecondary)
-                Text(summaryTarget)
-                    .textStyle(.code, size: 16)
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                if let headline = ToolHeadline.of(current) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(headline.title).textStyle(.rowTitle, size: 16).foregroundStyle(XumColor.contentPrimary)
+                        if let detail = headline.detail { target(detail).textStyle(.code, size: 13) }
+                    }
+                } else {
+                    target(summaryTarget).textStyle(.code, size: 16)
+                }
             }
             HStack(spacing: 4) {
                 if let code = StepText.exitCode(current) {
@@ -124,6 +127,13 @@ struct ToolDetailSheet: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+
+    private func target(_ text: String) -> some View {
+        Text(text)
+            .foregroundStyle(XumColor.contentPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
     }
 
     /// The full command or path: the row truncates it, the detail wraps it.
