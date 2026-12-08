@@ -3036,6 +3036,82 @@ describe("TaskService", () => {
     expect(userInterrupted?.archivedAt).toBeUndefined();
   });
 
+  // A failed run can be resumed, and a resume re-attaches the children that are still running
+  // (a script error used to lose the work of every live child). Only a Stop or completion ends
+  // a run's children; its dead leftovers are still swept. A nested run cannot be resumed with a
+  // corrected script, so its failure ends its children as before.
+  test.each([
+    { nested: false, running: "running", awaiting: "awaiting_report" },
+    { nested: true, running: "interrupted", awaiting: "interrupted" },
+  ] as const)(
+    "initialize keeps the running children of a failed top-level workflow run only (%j)",
+    async ({ nested, running, awaiting }) => {
+      const config = await createTestConfig(rootDir);
+
+      const projectPath = path.join(rootDir, "repo");
+      const rootId = "root-failed-run";
+      const runningChildId = "workflow-child-failed-run-running";
+      const awaitingChildId = "workflow-child-failed-run-awaiting";
+      const interruptedChildId = "workflow-child-failed-run-interrupted";
+      const workflowRunId = "wfr_failed_run_children";
+
+      const child = (
+        name: string,
+        id: string,
+        taskStatus: "running" | "awaiting_report" | "interrupted"
+      ) =>
+        projectWorkspace(projectPath, name, id, {
+          name: `agent_explore_${name}`,
+          parentWorkspaceId: rootId,
+          agentId: "explore",
+          agentType: "explore",
+          taskStatus,
+          taskModelString: defaultModel,
+          workflowTask: { runId: workflowRunId, stepId: name },
+        });
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [
+          projectWorkspace(projectPath, "root", rootId),
+          child("running", runningChildId, "running"),
+          child("awaiting", awaitingChildId, "awaiting_report"),
+          child("interrupted", interruptedChildId, "interrupted"),
+        ],
+        testTaskSettings(10, 3)
+      );
+      const runStore = new WorkflowRunStore({ sessionDir: path.join(config.sessionsDir, rootId) });
+      await runStore.createRun({
+        id: workflowRunId,
+        workspaceId: rootId,
+        workflow: { name: "failed", description: "Failed", scope: "built-in", executable: true },
+        source: "export default function workflow() { return {}; }\n",
+        args: {},
+        ...(nested
+          ? { parentWorkflow: { runId: "wfr_parent", stepId: "nested", inputHash: "h", depth: 0 } }
+          : {}),
+        now: "2026-05-29T00:00:00.000Z",
+      });
+      await runStore.appendStatus(workflowRunId, "failed", "2026-05-29T00:00:01.000Z");
+
+      const archive = createConfigMutatingArchiveMock(() => config);
+      const { aiService } = createAIServiceMocks(config, { isStreaming: mock(() => false) });
+      const { workspaceService } = createWorkspaceServiceMocks({ archive });
+      const { taskService } = createTaskServiceHarness(config, { aiService, workspaceService });
+
+      await taskService.initialize();
+
+      expect(findWorkspaceInConfig(config, runningChildId)?.taskStatus).toBe(running);
+      expect(findWorkspaceInConfig(config, awaitingChildId)?.taskStatus).toBe(awaiting);
+      for (const taskId of [runningChildId, awaitingChildId]) {
+        expect(findWorkspaceInConfig(config, taskId)?.archivedAt != null).toBe(nested);
+      }
+      const interrupted = findWorkspaceInConfig(config, interruptedChildId);
+      expect(interrupted?.taskStatus).toBe("interrupted");
+      expect(interrupted?.archivedAt).toBeString();
+    }
+  );
+
   test("initialize re-sweeps a run whose interrupted children were archived but reported ancestor was not", async () => {
     // Regression (PR #3694 Codex P2): crash window between sweep phases. If a previous
     // session archived the interrupted child (phase 1) but crashed before archiving the

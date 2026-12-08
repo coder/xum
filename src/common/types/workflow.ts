@@ -50,6 +50,40 @@ export function isTerminalWorkflowRunStatus(status: WorkflowRunStatus): boolean 
 }
 
 /**
+ * Whether the run's child tasks may keep working. A failed run keeps them: workflow_resume
+ * re-attaches the ones still running, so only a Stop (interrupted) or completion ends them. A
+ * nested run is the exception: it is resumed only through its parent, from its own script
+ * snapshot, so a script error in it cannot be corrected and its children end with it.
+ */
+export function workflowRunKeepsChildTasks(
+  run: Pick<WorkflowRunRecord, "status" | "parentWorkflow">
+): boolean {
+  return (
+    isActiveWorkflowRunStatus(run.status) || (run.status === "failed" && run.parentWorkflow == null)
+  );
+}
+
+/**
+ * Started steps whose task is their own agent. A patch step carries a task id too, the one of the
+ * agent whose patch it applies, so the step must be the one that agent's task event names.
+ */
+export function listStartedAgentSteps(
+  run: Pick<WorkflowRunRecord, "events" | "steps">
+): Array<WorkflowStepRecord & { taskId: string }> {
+  const stepIdsByAgentTaskId = new Map(
+    run.events.flatMap((event) =>
+      event.type === "task" ? [[event.taskId, event.stepId] as const] : []
+    )
+  );
+  return run.steps.filter(
+    (step): step is WorkflowStepRecord & { taskId: string } =>
+      step.status === "started" &&
+      step.taskId != null &&
+      stepIdsByAgentTaskId.get(step.taskId) === step.stepId
+  );
+}
+
+/**
  * Terminal statuses that owe a proactive background continuation (terminal wake). An
  * interrupted run was stopped deliberately, so neither the terminal callback (unless the
  * service opts in) nor the level-triggered attention sweep may notify it.

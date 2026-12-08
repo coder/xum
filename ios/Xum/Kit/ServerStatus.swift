@@ -17,6 +17,12 @@ enum ServerStatus: Equatable, Sendable {
     case signInNeeded(SignInReason)
     /// `plainHTTPOnly`: the only address that answered is plain HTTP the user has not allowed.
     case offline(since: Date, plainHTTPOnly: URL?)
+    /// A server reached through Coder: Coder wants this device to sign in to it (again).
+    case coderSignInNeeded
+    /// A server reached through Coder whose workspace is stopped (or failed to start).
+    case workspaceStopped
+    /// A server reached through Coder whose workspace is starting or stopping.
+    case workspaceStarting
 
     var label: String { label(now: Date()) }
 
@@ -26,6 +32,9 @@ enum ServerStatus: Equatable, Sendable {
         case .connected(_, _, let degraded): degraded ? "Connected · degraded" : "Connected"
         case .signInNeeded: "Sign-in needed"
         case .offline(let since, _): "Offline since \(RelativeTime.short(since, now: now))"
+        case .coderSignInNeeded: "Coder sign-in needed"
+        case .workspaceStopped: "Workspace stopped"
+        case .workspaceStarting: "Workspace starting"
         }
     }
 
