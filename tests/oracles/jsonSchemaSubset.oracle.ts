@@ -1354,8 +1354,9 @@ function mcpTool(schema: JsonObject): Outcome<McpTool> {
       provider,
       send: async (args) => {
         received = NOTHING;
-        const run = await attemptAsync(async () =>
-          execute(copy(args), { toolCallId: "oracle-call", messages: [], context: undefined })
+        const run = await attemptAsync(
+          async (): Promise<unknown> =>
+            execute(copy(args), { toolCallId: "oracle-call", messages: [], context: undefined })
         );
         const mcp = received === NOTHING ? NOTHING : encode(received);
         return "threw" in run ? { mcp, threw: run.threw } : { mcp };
