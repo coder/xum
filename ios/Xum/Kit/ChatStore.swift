@@ -652,7 +652,9 @@ final class ChatStore {
         case "stream-lifecycle":
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
-            preparing = phase == "preparing"
+            // The server reports `streaming` just before `stream-start`: until it arrives the turn
+            // is still starting, or the chat looks idle for a frame (#8346).
+            preparing = phase == "preparing" || (phase == "streaming" && streamingMessageId == nil)
             if phase == "preparing" || phase == "streaming" || caughtUp { startingSendArrived() }
             if phase != nil, phase != "preparing", !startingTurn { awaitingStart = false }
             if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
@@ -677,6 +679,7 @@ final class ChatStore {
             streamingMessageId = id
             startingSendArrived()
             awaitingStart = false
+            preparing = false
             runtimeDetail = nil
             autoRetry = nil
             lastAbortReason = nil
