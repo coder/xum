@@ -1705,6 +1705,23 @@ describe("redactSecretLike", () => {
       );
     });
 
+    // The key pass reads a quoted value across a line break whole, so the break ends no header's
+    // value: behind the key's close the header's value goes on, as main's reader read it behind the
+    // key's marker. Escaped, the break is an escaped one inside the tool result's JSON string.
+    it.each([0, 1, 2])(
+      "redacts a header's value behind a key's quoted value across a line break, escaped %i times",
+      (layers) => {
+        let text = `Cookie: a"password="foo\nbar" SEKRIT\nnext line`;
+        let redacted = "Cookie: [redacted]\nnext line";
+        for (let i = 0; i < layers; i++) {
+          text = JSON.stringify(text);
+          redacted = JSON.stringify(redacted);
+        }
+
+        expect(redactSecretLike(text)).toBe(redacted);
+      }
+    );
+
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
     it.each([
       [
