@@ -2633,8 +2633,21 @@ const gateConstructed = [
   })),
 ];
 
-/** A verdict, and for a rejection how many of its errors name a path and a message. */
-type GateCall = { success: boolean; named: number } | { threw: string };
+/**
+ * A verdict, and for a rejection how many of its errors name a path and a message; or what the
+ * gate returned instead of a result (`{ success: true }`, or `{ success: false }` with errors).
+ */
+type GateCall = { success: boolean; named: number } | { threw: string } | { malformed: string };
+const isGateResult = (value: unknown): value is { success: boolean; errors?: unknown[] } =>
+  isRecord(value) &&
+  typeof value.success === "boolean" &&
+  (value.success || Array.isArray(value.errors));
+const namesPathAndMessage = (error: unknown): boolean =>
+  isRecord(error) &&
+  typeof error.path === "string" &&
+  error.path !== "" &&
+  typeof error.message === "string" &&
+  error.message !== "";
 
 oracleProperty({
   id: "json-schema-subset-reported",
@@ -2662,10 +2675,9 @@ oracleProperty({
         validateJsonSchemaSubsetSchema(copy(schema), { requireObjectSchema: true })
       );
       if ("threw" in result) return result;
-      const verdict = result.returned;
-      const named = verdict.success
-        ? 0
-        : verdict.errors.filter((error) => error.path !== "" && error.message !== "").length;
+      const verdict: unknown = result.returned;
+      if (!isGateResult(verdict)) return { malformed: JSON.stringify(verdict) ?? String(verdict) };
+      const named = verdict.success ? 0 : (verdict.errors ?? []).filter(namesPathAndMessage).length;
       return { success: verdict.success, named };
     };
     // Every schema once, then every schema again: a verdict may not depend on an earlier call.
@@ -2681,6 +2693,12 @@ oracleProperty({
         return violation(
           "verdicts",
           `the gate threw ${call.threw} on the ${round} call (${feature})`,
+          "reported"
+        );
+      if ("malformed" in call)
+        return violation(
+          "verdicts",
+          `the gate returned ${call.malformed} on the ${round} call (${feature}), not a result`,
           "reported"
         );
       if (call.success !== (report === null))
@@ -2702,6 +2720,18 @@ oracleProperty({
       : violation("verdicts", "the driver recorded too few calls", "reported");
   },
   calibrations: [
+    {
+      name: "the gate returns a rejection without its errors list",
+      law: "reported",
+      history: { constructed: "the gate on $ref keyword" },
+      corrupt: (trace) =>
+        trace.map((observation) => ({
+          ...observation,
+          value: (observation.value as GateCall[]).map(
+            (): GateCall => ({ malformed: '{"success":false}' })
+          ),
+        })),
+    },
     {
       name: "the gate throws on a 2020-12 $schema",
       law: "reported",
