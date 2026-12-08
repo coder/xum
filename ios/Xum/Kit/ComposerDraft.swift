@@ -266,13 +266,14 @@ final class ComposerDraft {
                 takeBack(id)
                 continue
             }
-            let once = Self.removeSentText(text, g.send.text)
-            let doubled = once != text && Self.removeSentText(once, g.send.text) != once
+            // Block by block: the backend puts a batch of refused texts in front of the copies.
+            let once = Self.removingFirstBlocks(text, g.send.text)
+            let doubled = once.map { Self.holdsBlocks($0, g.send.text) } ?? false
             let shown = Set(visibleAttachments.map(\.id))
             let filesBack = g.send.attachmentIds.contains(where: shown.contains)
             guard doubled || filesBack || lastStatus[id] == "not-accepted" else { continue }
             givenUp.removeValue(forKey: id)
-            if doubled { setText(once) }
+            if doubled, let once { setText(once) }
             if filesBack { updateAttachments { $0.filter { !g.copies.contains($0.id) } } }
         }
         if givenUp.count != before { saveGivenUp() }
@@ -282,7 +283,7 @@ final class ComposerDraft {
     private func takeBack(_ sendId: String) {
         guard let g = givenUp.removeValue(forKey: sendId) else { return }
         saveGivenUp()
-        setText(Self.removeSentText(text, g.send.text))
+        setText(Self.removingFirstBlocks(text, g.send.text) ?? Self.removeSentText(text, g.send.text))
         if !g.copies.isEmpty { updateAttachments { $0.filter { !g.copies.contains($0.id) } } }
         onSentAfterAll?(sendId)
     }
@@ -513,9 +514,17 @@ final class ComposerDraft {
 
     /// Whether `text` holds every paragraph of `part`, in order and next to each other.
     static func holdsBlocks(_ text: String, _ part: String) -> Bool {
-        let hay = text.components(separatedBy: "\n\n"), needle = part.components(separatedBy: "\n\n")
-        guard !part.isEmpty, needle.count <= hay.count else { return false }
-        return (0...(hay.count - needle.count)).contains { Array(hay[$0..<$0 + needle.count]) == needle }
+        removingFirstBlocks(text, part) != nil
+    }
+
+    /// `text` without the first run of `part`'s paragraphs, or nil when it holds none.
+    static func removingFirstBlocks(_ text: String, _ part: String) -> String? {
+        var hay = text.components(separatedBy: "\n\n")
+        let needle = part.components(separatedBy: "\n\n")
+        guard !part.isEmpty, needle.count <= hay.count,
+              let i = (0...(hay.count - needle.count)).first(where: { Array(hay[$0..<$0 + needle.count]) == needle }) else { return nil }
+        hay.removeSubrange(i..<i + needle.count)
+        return hay.joined(separator: "\n\n")
     }
 
     static func join(_ a: String, _ b: String) -> String {

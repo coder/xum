@@ -70,10 +70,9 @@ final class FakeServer {
                 let status = statuses[id] ?? "pending"
                 out.append(["sendId": .string(id), "status": .string(status)])
             }
-            for p in pendingSends where statuses[p["sendId"]?.string ?? ""] == "not-accepted" {
-                // The backend makes a refused send's text visible again.
-                text = ComposerDraft.join(p["text"]?.string ?? "", text)
-            }
+            // The backend makes refused sends' texts visible again, in front, in entry order.
+            let refused = pendingSends.filter { statuses[$0["sendId"]?.string ?? ""] == "not-accepted" }
+            text = refused.reversed().reduce(text) { ComposerDraft.join($1["text"]?.string ?? "", $0) }
             pendingSends.removeAll { p in
                 let s = statuses[p["sendId"]?.string ?? ""]
                 return s == "accepted" || s == "not-accepted"

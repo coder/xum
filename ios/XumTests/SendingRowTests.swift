@@ -311,6 +311,28 @@ struct SendingRowTests {
         #expect(server.text == "hello")
     }
 
+    /// Sends given up together and refused together later: the backend puts their texts in
+    /// front of the copies as one batch, and each still shows once.
+    @Test func sendsGivenUpAndRefusedTogetherShowOnce() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "first").value
+        try await send(s, "second").value
+        let ids = [try sendId(server, 0), try sendId(server, 1)]
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        try await runOutRetries()
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        server.failures.removeValue(forKey: "drafts/resolveSends")
+        for id in ids { server.statuses[id] = "not-accepted" }
+        s.draft.triggerResolution(afterStop: true)
+        try await runOutRetries()
+        #expect(s.draft.text == "first\n\nsecond")
+        try await Task.sleep(for: ComposerDraft.writeDelay * 2)
+        #expect(server.text == "first\n\nsecond")
+    }
+
     /// The same for its attachments: once the backend returns the originals, the copies go.
     @Test func aGivenUpSendTheServerReturnsLaterShowsItsAttachmentsOnce() async throws {
         let server = FakeServer()
