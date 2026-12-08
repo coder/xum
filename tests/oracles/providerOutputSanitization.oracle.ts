@@ -154,8 +154,11 @@ interface PlanString {
   raw: string;
 }
 
+/** Code points as a string, one by one: a spread of a long base64 run overflows the stack. */
+const fromCodePoints = (cps: readonly number[]): string =>
+  cps.map((cp) => String.fromCodePoint(cp)).join("");
 const csiBody = (params: readonly number[], inter: readonly number[]): string =>
-  `\u001b[${String.fromCodePoint(...params, ...inter)}`;
+  `\u001b[${fromCodePoints(params)}${fromCodePoints(inter)}`;
 
 function planToken(token: HToken): PlanToken {
   switch (token.k) {
@@ -163,7 +166,7 @@ function planToken(token: HToken): PlanToken {
       return {
         kind: "chars",
         tag: "text",
-        raw: String.fromCodePoint(...token.cps),
+        raw: fromCodePoints(token.cps),
         times: token.times,
       };
     case "unit": {
@@ -1704,9 +1707,10 @@ const KEYS = constructed(
   "a key with a NUL, a binary-like key and a key cut in an emoji",
   ["readable key", "binary-like key", "NUL in a key", "lone surrogate in a key"],
   rec([
-    [[text("k"), cp(0)], str(text("v"))],
+    // 11 code points with one NUL, and 11 with one half emoji: both under the line, so readable.
+    [[text("status cod"), cp(0)], str(text("v"))],
     [[cp(0), cp(0), cp(0)], num(1)],
-    [[text("key"), lone(0xd83d)], str(text("x"))],
+    [[text("emoji key "), lone(0xd83d)], str(text("x"))],
   ])
 );
 const MEDIA_WITH_BINARY = constructed(
@@ -2390,7 +2394,7 @@ oracleProperty({
             returned: {
               ...returned,
               rows: returned.rows.map((row) =>
-                row.key === "k\\u{0}" ? { ...row, key: "k\u0000" } : row
+                row.key === "status cod\\u{0}" ? { ...row, key: "status cod\u0000" } : row
               ),
             },
           };
