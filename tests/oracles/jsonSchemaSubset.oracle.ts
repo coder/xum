@@ -33,16 +33,21 @@
  * receives that lowering, and the degraded original accepts it ("faithful"). The host returns a
  * lifted value as it was, minus undeclared keys ("round trip"). Every object of a workflow
  * provider schema is strict, its root is a plain object, it holds no keyword OpenAI does not
- * support, and it keeps every one OpenAI does ("strict shape"). The gate returns a verdict for any
- * JSON value, the same on every call, and reports `$ref` in a schema position, a root
- * composition, a node holding both anyOf and oneOf, a composition beside properties whose branch
- * declares properties, a strict object that requires a property it does not declare, a draft
- * other than draft-07, the 2019 keywords and OpenAI's size limits ("reported"). The host check
- * compiles each schema text once per process, returns a result, and lists a rejection's errors by
- * kind: missing required property, enum, type, any other kind, additional property ("host
- * check"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned function
- * throws on a JSON value, and the installed OpenAI SDK builds a request from every MCP provider
- * schema ("no throw").
+ * support, and it keeps every one OpenAI does ("strict shape"). The MCP provider schema holds no
+ * keyword the MCP sanitizer strips where it walks and no propertyNames, and its root has
+ * properties and is closed unless the server opens it or a root branch declares properties ("MCP
+ * shape"). On both paths an optional property that states a type or an enum is made nullable in
+ * place, and only the rest is wrapped. A sanitized MCP tool leads back to the tool it was copied
+ * from, through a second pass and an object spread ("unsanitized link"). The gate returns a
+ * verdict for any JSON value, the same on every call, and reports `$ref` in a schema position, a
+ * root composition, a node holding both anyOf and oneOf, a composition beside properties whose
+ * branch declares properties, a strict object that requires a property it does not declare, a
+ * draft other than draft-07, the 2019 keywords and OpenAI's size limits ("reported"). The host
+ * check compiles each schema text once per process, returns a result, and lists a rejection's
+ * errors by kind: missing required property, enum, type, any other kind, additional property
+ * ("host check"). Both sanitizers are idempotent and deterministic ("idempotent"). No owned
+ * function throws on a JSON value, the installed OpenAI SDK builds a request from every MCP
+ * provider schema, and an MCP tool takes any JSON value as arguments ("no throw").
  *
  * The model is a fresh draft-07 Ajv from node_modules, never the gate's own, plus lift, lower
  * and the degrade table, written from the documented rules alone. The histories are generated
@@ -54,16 +59,17 @@
  * MCP pipeline as `mcpClient` wires it, and record the provider schema, each host verdict and
  * value, and what the MCP server receives.
  *
- * Limits: `format` is not validated on either side. Schemas with `$ref` or `$defs` are not
- * generated for the MCP path. A value inside a composition is matched to the first branch that
- * validates. Decided limits, each in its law: on the MCP path an object-level oneOf or anyOf is
- * not lifted, and the `""` and null drops may break its branches; a property-less branch beside
- * properties stays as written; the host does not validate a field named `__proto__`; a value
+ * Limits: `format` is not validated on either side. The grammar writes no `$ref`, `definitions` or
+ * `$defs`; raw histories hold one of each. A value inside a composition is matched to the first
+ * branch that validates. Decided limits, each in its law: on the MCP path an object-level oneOf or
+ * anyOf is not lifted, and the `""` and null drops may break its branches; a property-less branch
+ * beside properties stays as written; the host does not validate a field named `__proto__`; a value
  * that S accepts only through undeclared keys is outside the round trip; a value with an own
  * `valueOf` or `toString` key that const, enum or uniqueItems compares is outside the domain
  * (coder/xum#8294); a schema deeper than JSON.stringify can serialize is outside the domain; the
  * gate's and the host's error wording and paths, and the order within a kind, are not checked; an
- * MCP tool without an object inputSchema, which no MCP server can produce, is outside the domain.
+ * MCP tool without an object inputSchema, which no MCP server can produce, is outside the domain; a
+ * nullable form that states neither a type nor an enum only has to admit null.
  */
 
 import fc from "fast-check";
@@ -1162,6 +1168,10 @@ function nullableInPlace(schema: JsonObject): JsonObject {
 
 /** How the provider node of one optional property breaks the nullable forms, or undefined. */
 function nullableNodeBreak(original: Json, node: Json, path: string): string | undefined {
+  if (original === true)
+    return node === true
+      ? undefined
+      : `${path} is true, yet the provider schema sends ${canonical(node)}`;
   if (!isRecord(original) || (original.type === undefined && original.enum === undefined))
     return undefined;
   const inner = wrappedInner(node);
@@ -2583,7 +2593,7 @@ oracleProperty({
 const STRICT_STATES = ["a workflow schema", "a composition beside properties below the root"];
 
 const NULLABLE_FORMS =
-  'Nullable forms: an optional property, reached through properties and single items, whose schema X states a type or an enum is made nullable in place, null added once to the type and to the enum X states; an X that already admits null keeps its type and enum as written; and the wrapper {anyOf: [Y, {type: "null"}]} appears only where adding null to Y\'s type and enum still leaves Y rejecting null.';
+  'Nullable forms: an optional property, reached through properties and single items, whose schema X states a type or an enum is made nullable in place, null added once to the type and to the enum X states; an X that already admits null keeps its type and enum as written (and the schema true stays true); and the wrapper {anyOf: [Y, {type: "null"}]} appears only where adding null to Y\'s type and enum still leaves Y rejecting null.';
 const NULLABLE_FORMS_AUTHORITY = `Nullable forms: ${DECIDED_0812}; OpenAI's strict-mode rule on null as a type option (above); schemaSanitizer.ts makeNullable: "Every declared constraint is widened together ... a schema that cannot be widened in place ... is wrapped".`;
 const NULLABLE_FORMS_LIMIT = `Nullable forms: a schema that states neither a type nor an enum (const, anyOf, oneOf, not, if) only has to admit null ("sound"), and one beside an anyOf or oneOf may get its null branch there, in place. A property an allOf branch declares again is read by "sound" only.`;
 
@@ -2604,7 +2614,7 @@ function withProvider<T extends { checkpoint: string; value: unknown }>(
   });
 }
 
-/** The nullable-form calibrations: a wrapper where null fits in place, and a doubled null. */
+/** The nullable-form calibrations: a needless wrapper, a wrapped true, and a doubled null. */
 function nullableFormCalibrations(law: string, path: SchemaPath) {
   // Property a is an optional "string with pattern": made nullable in place, as {type: ["string", "null"]}.
   const history = { constructed: `OpenAI's supported string and number keywords (${path})` };
@@ -2620,6 +2630,16 @@ function nullableFormCalibrations(law: string, path: SchemaPath) {
           (provider.properties as JsonObject).a = {
             anyOf: [{ ...property(provider), type: "string" }, { type: "null" }],
           };
+        }),
+    },
+    {
+      // Property a of this shape is the schema true.
+      name: `the provider schema wraps the schema true (${path})`,
+      law,
+      history: { constructed: `true and false subschemas (${path})` },
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        withProvider(trace, (provider) => {
+          (provider.properties as JsonObject).a = { anyOf: [true, { type: "null" }] };
         }),
     },
     {
