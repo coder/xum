@@ -2,8 +2,8 @@ import Foundation
 
 /// Draft rules of the web's heartbeat and memory fields; each returns what to save.
 enum HeartbeatSettings {
-    static let minMinutes = 5
-    static let maxMinutes = 1440
+    nonisolated static let minMinutes = 5
+    nonisolated static let maxMinutes = 1440
     static let defaultMinutes = 30
 
     /// HeartbeatSection.tsx: an empty or non-numeric draft clears the override (null); a number

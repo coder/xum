@@ -633,6 +633,7 @@ struct ProviderFieldRow: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .onSubmit(commit)
+                .inputFieldChrome()
                 if let error = ProviderSettings.fieldError(field.key, d) {
                     SettingsFooter(error).foregroundStyle(XumColor.destructive)
                 }
@@ -725,6 +726,7 @@ struct CustomProviderForm: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
             TextField(placeholder, text: text).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .inputFieldChrome()
             if let error { Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive) }
         }
     }

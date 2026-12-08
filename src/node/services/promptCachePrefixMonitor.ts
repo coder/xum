@@ -181,8 +181,24 @@ export class PromptCachePrefixMonitor {
       if (previous == null) return;
       // A new context (clear, start here, rollover) or an expired cache entry makes this
       // request cold on purpose or by time: start a new baseline without reporting a break.
+      // Only expiry records a cold start; a new context is cold by the user's choice.
       if (previous.scope.contextEpoch !== scope.contextEpoch) return;
-      if (observedAt - previous.observedAt > previous.ttlMs) return;
+      const gapMs = observedAt - previous.observedAt;
+      if (gapMs > previous.ttlMs) {
+        const promptChars = blocks.reduce((sum, block) => sum + block.length, 0);
+        scope.recorder.record(workspaceId, {
+          kind: "cache.cold_start",
+          source: { system: "chat" },
+          data: {
+            model: identity.modelString,
+            description:
+              `Prompt cache expired: ${Math.round(gapMs / 60_000)} min since the previous ` +
+              `request, past its ${Math.round(previous.ttlMs / 60_000)} min cache lifetime; ` +
+              `${promptChars.toLocaleString("en-US")} prompt chars written to the cache again`,
+          },
+        });
+        return;
+      }
 
       const comparison = comparePromptCachePrefix(previous.blocks, blocks);
       // "unsupported" (context editing on either side): the fingerprint cannot tell, so record

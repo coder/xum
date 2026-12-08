@@ -68,6 +68,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var isPartial = false
     /// A machine-authored row's presentation (sub-agent report, wake, nudge, peer message).
     var special: SpecialMessage?
+    /// A local row for this send, shown until the server's row for it arrives.
+    var sendingId: String?
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -85,10 +87,15 @@ struct AttachedFile: Hashable, Sendable {
 extension AttachedFile {
     init?(part: JSONValue) {
         guard part["type"]?.string == "file" else { return nil }
-        mediaType = part["mediaType"]?.string ?? ""
-        name = part["filename"]?.string ?? (mediaType.hasPrefix("image/") ? "Image" : "File")
-        url = part["url"]?.string
+        let mediaType = part["mediaType"]?.string ?? ""
+        self.init(name: part["filename"]?.string ?? Self.unnamed(mediaType), mediaType: mediaType, url: part["url"]?.string)
     }
+
+    init(_ part: FilePart) {
+        self.init(name: part.filename ?? Self.unnamed(part.mediaType), mediaType: part.mediaType, url: part.url)
+    }
+
+    private static func unnamed(_ mediaType: String) -> String { mediaType.hasPrefix("image/") ? "Image" : "File" }
 
     var isImage: Bool { mediaType.hasPrefix("image/") && url != nil }
     var filePart: FilePart? { url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
@@ -229,6 +236,7 @@ final class ChatStore {
             return rowStorage
         }
         set {
+            if !keepsRowPositions { rowPositions = nil }
             if holdsRowUpdates {
                 rowStorage = newValue
             } else {
@@ -238,6 +246,7 @@ final class ChatStore {
         }
         _modify {
             access(keyPath: \.rows)
+            if !keepsRowPositions { rowPositions = nil }
             if holdsRowUpdates {
                 yield &rowStorage
             } else {
@@ -249,6 +258,11 @@ final class ChatStore {
         }
     }
     @ObservationIgnored private var rowStorage: [ChatMessage] = []
+    /// Where each message ID sits in `rows`. A replay looks every row up, and scanning `rows` for
+    /// it made opening a long chat quadratic. Any change to `rows` but `upsert` and `mutate`
+    /// drops it, and the next lookup rebuilds it.
+    @ObservationIgnored private var rowPositions: [String: Int]?
+    @ObservationIgnored private var keepsRowPositions = false
     private var holdsRowUpdates: Bool { !caughtUp && !replayFailed }
     private func publishReplay() {
         withMutation(keyPath: \.rows) {}
@@ -256,20 +270,26 @@ final class ChatStore {
     }
     private(set) var heldTranscript: [ChatMessage]? { didSet { transcriptChanged() } }
     var messages: [ChatMessage] { heldTranscript ?? rows }
+    /// Sends that start a turn, shown after `messages` from the tap until their rows arrive: on a
+    /// slow link the row can come seconds after the composer clears.
+    private(set) var sendingMessages: [ChatMessage] = []
+    /// Sends whose rows a replay brought before it caught up: their local rows go at `caught-up`,
+    /// when the replay is on screen.
+    @ObservationIgnored private var replayedSendIds: Set<String> = []
 
     /// `messages` for readers that do not show streamed text (open questions, plans, todos, the
     /// inspected call): it changes with every event except text and reasoning deltas, so their
     /// views do not re-render on each delta.
     var structuralMessages: [ChatMessage] {
         _ = structureVersion
-        return untrackedMessages
+        // Read untracked, and never kept: a kept copy shared the rows' buffer, so the next change
+        // to `rows` copied every row, once per replayed event.
+        return heldTranscript ?? rowStorage
     }
     private(set) var structureVersion = 0
-    @ObservationIgnored private var untrackedMessages: [ChatMessage] = []
     @ObservationIgnored private var applyingTextDelta = false
 
     private func transcriptChanged() {
-        untrackedMessages = heldTranscript ?? rows
         if !applyingTextDelta, !holdsRowUpdates { structureVersion &+= 1 }
     }
     /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
@@ -591,6 +611,7 @@ final class ChatStore {
 
     func apply(_ ev: JSONValue) {
         applyEvent(ev)
+        if caughtUp, ["caught-up", "stream-end", "stream-abort", "stream-error", "error"].contains(ev["type"]?.string) { settleSending() }
         updateTurnClock(start: ev["type"]?.string == "stream-start" ? date(ev["startTime"]) : nil)
     }
 
@@ -797,7 +818,7 @@ final class ChatStore {
         case "stream-error", "error":
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
-                if !caughtUp, !rows.contains(where: { $0.id == id }) {
+                if !caughtUp, position(of: id) == nil {
                     // A replay sends the turn's error before the history: its row comes later.
                     replayedFailures[id] = failure
                 } else {
@@ -831,6 +852,7 @@ final class ChatStore {
             if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
             let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
             if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
+            dropSending(queuedIds)
             draft.onQueuedSends(queuedIds)
         default:
             break
@@ -843,11 +865,19 @@ final class ChatStore {
             let rowIds = ids.compactMap(\.string)
             if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
             if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
+            // In the step that adds the row, so the transcript swaps one for the other.
+            if !holdsRowUpdates {
+                dropSending(rowIds)
+            } else if !sendingMessages.isEmpty {
+                replayedSendIds.formUnion(rowIds)
+            }
         }
         guard let m = persistedMessage(ev) else { return }
-        if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
+        let i = position(of: m.id)
+        if m.parts.isEmpty, m.role == .assistant, i != nil { return }
         var merged = m
-        if let existing = rows.first(where: { $0.id == m.id }) {
+        if let i {
+            let existing = rows[i]
             merged.isStreaming = existing.isStreaming && streamingMessageId == m.id
             merged.reasoningStartedAt = existing.reasoningStartedAt
             merged.reasoningEndedAt = existing.reasoningEndedAt
@@ -914,19 +944,39 @@ final class ChatStore {
         }
     }
 
+    private func position(of id: String) -> Int? {
+        if rowPositions == nil {
+            rowPositions = Dictionary(rowStorage.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        return rowPositions?[id]
+    }
+
+    /// Changes `rows` without dropping `rowPositions`: the change keeps or updates them itself.
+    private func keepingRowPositions(_ change: () -> Void) {
+        keepsRowPositions = true
+        defer { keepsRowPositions = false }
+        change()
+    }
+
     private func upsert(_ m: ChatMessage) {
-        if let i = rows.firstIndex(where: { $0.id == m.id }) { rows[i] = m } else { rows.append(m) }
+        if let i = position(of: m.id) {
+            keepingRowPositions { rows[i] = m }
+        } else {
+            keepingRowPositions { rows.append(m) }
+            rowPositions?[m.id] = rowStorage.count - 1
+        }
     }
 
     private func mutate(_ id: String?, _ f: (inout ChatMessage) -> Void) {
         guard let id else { return }
-        if rows.firstIndex(where: { $0.id == id }) == nil {
+        if position(of: id) == nil {
             var m = ChatMessage(id: id, role: .assistant, parts: [])
             m.isStreaming = true
-            rows.append(m)
+            upsert(m)
         }
-        guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
-        f(&rows[i])
+        guard let i = position(of: id) else { return }
+        keepingRowPositions { f(&rows[i]) }
+        if rowStorage[i].id != id { rowPositions = nil }
     }
 
     private func date(_ v: JSONValue?) -> Date? { Self.date(v) }
@@ -1033,12 +1083,21 @@ final class ChatStore {
             startingSendId = nil
             updateTurnClock()
         }
+        let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        var shownId: String?
         do {
-            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            // A send while a turn runs is queued: the queued dock shows it, not the transcript.
+            let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
+                guard startsTurn else { return }
+                shownId = sendId
+                sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
+                                                   timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId))
+            }
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
         } catch {
+            if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }
             reportNotSent(error.localizedDescription)
             throw error
@@ -1060,12 +1119,27 @@ final class ChatStore {
     /// the send that started the wait for a turn ends it: another may still be on its way.
     func reportNotSent(_ reason: String, sendId: String? = nil) {
         if let sendId, sendId == startingSendId { endStartingTurn() }
+        if let sendId { dropSending([sendId]) }
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
     }
 
     func dismissNotSent() { notSent = nil }
+
+    private func dropSending(_ sendIds: [String]) {
+        guard sendingMessages.contains(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }
+        sendingMessages.removeAll { $0.sendingId.map(sendIds.contains) ?? false }
+    }
+
+    /// A replay or a turn's end has brought every row the server holds: a local row whose send the
+    /// draft no longer retains will not get one.
+    private func settleSending() {
+        dropSending(Array(replayedSendIds))
+        replayedSendIds = []
+        let gone = sendingMessages.compactMap(\.sendingId).filter { !draft.retains($0) }
+        dropSending(gone)
+    }
 
     func report(_ error: String) { lastError = error }
     func dismissError() { lastError = nil }

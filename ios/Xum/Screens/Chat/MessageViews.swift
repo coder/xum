@@ -63,18 +63,33 @@ struct MarkdownInline: View {
 
 struct UserBubble: View {
     let text: String
+    /// Not on the server yet: muted, with a clock beside it that takes no space, so the server's
+    /// row replaces it in place.
+    var sending = false
 
     var body: some View {
         Text(text)
             .textStyle(.body)
-            .foregroundStyle(XumColor.contentPrimary)
+            .foregroundStyle(sending ? XumColor.contentSecondary : XumColor.contentPrimary)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(alignment: .bottomLeading) {
+                if sending {
+                    Image(systemName: "clock")
+                        .font(.system(size: 12))
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .padding(.trailing, 6)
+                        .padding(.bottom, 12)
+                        .frame(width: 0, alignment: .trailing)
+                        .accessibilityHidden(true)
+                }
+            }
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
             .contextMenu {
                 Button { UIPasteboard.general.string = text } label: { Label("Copy", systemImage: "doc.on.doc") }
             }
+            .accessibilityValue(sending ? "Sending" : "")
             .frame(maxWidth: 300, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -375,5 +390,20 @@ struct LoadOlderButton: View {
         .buttonStyle(.plain)
         .disabled(loading)
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Floats over the transcript above the composer while the reader is off the end, like the
+/// web's Jump to bottom chip.
+struct JumpToEndButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Jump to bottom", systemImage: "arrow.down")
+                .composerChip(floating: true)
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("g", modifiers: [.control, .option])
     }
 }

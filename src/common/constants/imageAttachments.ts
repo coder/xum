@@ -19,3 +19,11 @@ export const MAX_IMAGE_DIMENSION = 2000;
 // bounded placeholder. 64 stays under Anthropic's 100-images-per-request
 // rejection threshold.
 export const MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST = 64;
+
+// Tool media evicted past the request cap goes in whole blocks of this many
+// items, oldest first. Each eviction changes the earliest image in the request
+// and so rewrites the provider's prompt-cache prefix; evicting a block at once
+// leaves room for the next images, so the prefix is rewritten once per block
+// instead of on every new image. Applies only when the budget holds at least
+// two blocks, so the newest images always survive.
+export const TOOL_MEDIA_EVICTION_BLOCK = 16;

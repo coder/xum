@@ -38,6 +38,7 @@ struct ChatView: View {
     @State private var seeded = false
     @State private var transcript = TranscriptController()
     @State private var transcriptScrolled = false
+    @State private var offersJumpToEnd = false
     @State private var topSafeArea: CGFloat = 0
     @State private var bottomSafeArea: CGFloat = 0
     @State private var showInfo = false
@@ -59,7 +60,7 @@ struct ChatView: View {
     @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
-    @State private var composerFocus = 0
+    @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
     /// The reader's own toggles of hyper density's work bundles, by message id.
@@ -212,6 +213,7 @@ struct ChatView: View {
         }
         .frame(width: 360)
         .frame(maxHeight: .infinity)
+        .background { TapObserver { composerFocus.blur() } }
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
         .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
@@ -221,7 +223,7 @@ struct ChatView: View {
     private func askAbout(_ reference: String) {
         guard let store else { return }
         store.draft.setText(StepText.appending(reference, to: store.draft.text))
-        composerFocus += 1
+        composerFocus.focus()
     }
 
     private func steps(around tool: ToolCall) -> [ToolCall] {
@@ -256,6 +258,9 @@ struct ChatView: View {
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
+            .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo, sheet: sizeClass != .regular)) { old, new in
+                if new.takesFocus(from: old) { composerFocus.blur() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             // The window's height without the keyboard: the field is shorter on a short window (D1).
@@ -447,10 +452,23 @@ struct ChatView: View {
         var tailPlanToolId: String?
     }
 
+    struct LatestUserRow: Equatable {
+        let id: String
+        let sending: Bool
+        init(_ m: ChatMessage) { id = m.id; sending = m.sendingId != nil }
+    }
+
+    /// The server's row taking a sending row's place is the same message: a reader who scrolled
+    /// up while it was confirmed stays where they are.
+    static func followsNewUserRow(from old: LatestUserRow?, to new: LatestUserRow?) -> Bool {
+        guard let new, new != old else { return false }
+        return !(old?.sending == true && !new.sending)
+    }
+
     /// The transcript follows the end while the reader is there (a streamed reply stays in
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        let messages = SpecialMessage.foldingPeerTriggers(store.messages)
+        let messages = SpecialMessage.foldingPeerTriggers(store.messages) + store.sendingMessages
         let context = RowContext(
             inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
@@ -503,7 +521,9 @@ struct ChatView: View {
                 controller: transcript,
                 topSafeArea: topSafeArea,
                 bottomSafeArea: bottomSafeArea,
-                onScrolledChange: { transcriptScrolled = $0 }
+                onScrolledChange: { transcriptScrolled = $0 },
+                onTap: { composerFocus.blur() },
+                onJumpToEndChange: { offersJumpToEnd = $0 }
             ) { id in
                 if id == TranscriptCollection.olderID {
                     AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
@@ -521,9 +541,9 @@ struct ChatView: View {
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
             .scrollTopFade(isScrolled: transcriptScrolled)
-            .onChange(of: messages.last(where: { $0.role == .user })?.id) { old, new in
+            .onChange(of: messages.last(where: { $0.role == .user }).map(LatestUserRow.init)) { old, new in
                 // The user's own new message always brings the stream back into view.
-                if new != nil { transcript.scrollToEnd(animated: old != nil) }
+                if Self.followsNewUserRow(from: old, to: new) { transcript.scrollToEnd(animated: old != nil) }
             }
             // Replaying a long transcript lays out in several passes; showing it only once the
             // server has caught up avoids watching the list jump to the bottom.
@@ -533,6 +553,11 @@ struct ChatView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { transcriptHeight = $0 }
             if !store.hasLoaded, !store.replayFailed {
                 ProgressView().controlSize(.regular)
+            }
+            if offersJumpToEnd, store.hasLoaded {
+                JumpToEndButton { transcript.scrollToEnd(animated: true) }
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, 8)
             }
         }
     }
@@ -617,7 +642,7 @@ struct ChatView: View {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             VStack(spacing: 6) {
-                if !shown.text.isEmpty { UserBubble(text: shown.text) }
+                if !shown.text.isEmpty { UserBubble(text: shown.text, sending: m.sendingId != nil) }
                 if !images.isEmpty {
                     ImageThumbnailRow(parts: images)
                         .frame(maxWidth: 300, alignment: .trailing)
@@ -761,7 +786,7 @@ struct ChatView: View {
                 },
                 onRevise: {
                     revisingPlan = true
-                    composerFocus += 1
+                    composerFocus.focus()
                 },
                 onStartHere: {
                     try await store.startHere(plan: tool, planFile: planFile?.toolId == tool.id ? planFile?.content : nil)
@@ -859,8 +884,7 @@ struct ChatView: View {
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
-                    focusRequest: composerFocus,
-                    covered: sizeClass != .regular && (showInfo || selectedTool != nil || openActivity != nil),
+                    focusRequester: composerFocus,
                     onContext: { openInfo() }
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
