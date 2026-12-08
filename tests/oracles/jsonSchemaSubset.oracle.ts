@@ -1155,7 +1155,14 @@ const wrappedInner = (node: Json): Json | undefined =>
     ? node.anyOf[0]
     : undefined;
 
-/** A schema with null added once to the type and the enum it states, as OpenAI documents. */
+/** The compositions makeNullable gives a null branch in place. */
+const NULL_BRANCHED = ["anyOf", "oneOf"] as const;
+type NullBranched = (typeof NULL_BRANCHED)[number];
+
+/**
+ * A schema with null added once to the type and the enum it states, as OpenAI documents, and a
+ * null branch added last to each anyOf and oneOf none of whose branches admits null.
+ */
 function nullableInPlace(schema: JsonObject): JsonObject {
   const widened: JsonObject = { ...schema };
   if (schema.type !== undefined) {
@@ -1164,22 +1171,100 @@ function nullableInPlace(schema: JsonObject): JsonObject {
   }
   if (Array.isArray(schema.enum) && !schema.enum.includes(null))
     widened.enum = [...schema.enum, null];
+  for (const keyword of NULL_BRANCHED) {
+    const branches = schema[keyword];
+    if (Array.isArray(branches) && !branches.some(acceptsNull))
+      widened[keyword] = [...branches, { type: "null" }];
+  }
   return widened;
 }
 
+/**
+ * A schema's anyOf and oneOf tree, each oneOf under the keyword the provider sends it as. The
+ * wrapper's inner schema has the original's tree; the first branch of an in-place anyOf, which
+ * looks the same when the original has one branch, has a smaller one.
+ */
+function compositionTree(schema: Json, oneOfAs: NullBranched): Json {
+  if (!isRecord(schema)) return null;
+  return objectOf(
+    NULL_BRANCHED.flatMap((keyword): [string, Json][] => {
+      const branches = schema[keyword];
+      return Array.isArray(branches)
+        ? [
+            [
+              keyword === "oneOf" ? oneOfAs : keyword,
+              branches.map((branch) => compositionTree(branch, oneOfAs)),
+            ],
+          ]
+        : [];
+    })
+  );
+}
+
+/** The inner schema when the provider node is makeNullable's wrapper of the original, or undefined. */
+function wrapperOf(original: Json, node: Json, oneOfAs: NullBranched): Json | undefined {
+  const inner = wrappedInner(node);
+  return inner !== undefined &&
+    canonical(compositionTree(inner, oneOfAs)) === canonical(compositionTree(original, oneOfAs))
+    ? inner
+    : undefined;
+}
+
+/**
+ * How an in-place provider node breaks the null branch of the original's anyOf and oneOf: the
+ * node sends each with its branches, then a {type: "null"} branch exactly when none of them
+ * admits null.
+ */
+function nullBranchBreak(
+  original: JsonObject,
+  node: JsonObject,
+  oneOfAs: NullBranched,
+  path: string
+): string | undefined {
+  for (const keyword of NULL_BRANCHED) {
+    const branches = original[keyword];
+    if (!Array.isArray(branches)) continue;
+    const at = `${path}.${keyword === "oneOf" ? oneOfAs : keyword}`;
+    const sent = node[keyword === "oneOf" ? oneOfAs : keyword];
+    if (
+      !Array.isArray(sent) ||
+      (sent.length !== branches.length && sent.length !== branches.length + 1)
+    )
+      return `${at} sends ${canonical(sent ?? null)} for ${branches.length} branches`;
+    const added = sent.length > branches.length;
+    if (added && canonical(sent[branches.length]) !== canonical({ type: "null" }))
+      return `${at} adds ${canonical(sent[branches.length])}, not a null branch`;
+    if (added === sent.slice(0, branches.length).some(acceptsNull))
+      return added
+        ? `${at} adds a null branch, though one of its branches admits null`
+        : `${at} has no branch that admits null, yet gets no null branch`;
+  }
+  return undefined;
+}
+
 /** How the provider node of one optional property breaks the nullable forms, or undefined. */
-function nullableNodeBreak(original: Json, node: Json, path: string): string | undefined {
+function nullableNodeBreak(
+  original: Json,
+  node: Json,
+  oneOfAs: NullBranched,
+  path: string
+): string | undefined {
   if (original === true)
     return node === true
       ? undefined
       : `${path} is true, yet the provider schema sends ${canonical(node)}`;
-  if (!isRecord(original) || (original.type === undefined && original.enum === undefined))
+  if (
+    !isRecord(original) ||
+    (original.type === undefined &&
+      original.enum === undefined &&
+      !NULL_BRANCHED.some((keyword) => Array.isArray(original[keyword])))
+  )
     return undefined;
-  const inner = wrappedInner(node);
+  const inner = wrapperOf(original, node, oneOfAs);
   if (inner !== undefined) {
     if (acceptsNull(original)) return `${path} admits null, yet the provider schema wraps it`;
     return isRecord(inner) && acceptsNull(nullableInPlace(inner))
-      ? `${path} is wrapped, though null fits in its type and enum`
+      ? `${path} is wrapped, though null fits in its type, enum, anyOf or oneOf`
       : undefined;
   }
   if (!isRecord(node)) return `${path} is gone`;
@@ -1190,17 +1275,22 @@ function nullableNodeBreak(original: Json, node: Json, path: string): string | u
       canonical(node[keyword]) !== canonical(expected[keyword])
     )
       return `${path} has ${keyword} ${canonical(node[keyword])}, not ${canonical(expected[keyword])}`;
-  return undefined;
+  return nullBranchBreak(original, node, oneOfAs, path);
 }
 
 /**
  * The first optional property, reached through properties and single items, whose provider
  * node breaks the nullable forms, or undefined.
  */
-function nullableFormBreak(original: Json, provider: Json, path = "$"): string | undefined {
+function nullableFormBreak(
+  original: Json,
+  provider: Json,
+  oneOfAs: NullBranched,
+  path = "$"
+): string | undefined {
   if (!isRecord(original) || !isRecord(provider)) return undefined;
   if (isRecord(original.items)) {
-    const broken = nullableFormBreak(original.items, provider.items ?? null, `${path}[]`);
+    const broken = nullableFormBreak(original.items, provider.items ?? null, oneOfAs, `${path}[]`);
     if (broken !== undefined) return broken;
   }
   if (!isRecord(original.properties) || !isRecord(provider.properties)) return undefined;
@@ -1216,10 +1306,11 @@ function nullableFormBreak(original: Json, provider: Json, path = "$"): string |
     const node = provider.properties[name];
     const optional = !required.has(name) && !redeclared.has(name);
     const broken =
-      (optional ? nullableNodeBreak(inner, node, `${path}.${name}`) : undefined) ??
+      (optional ? nullableNodeBreak(inner, node, oneOfAs, `${path}.${name}`) : undefined) ??
       nullableFormBreak(
         inner,
-        (optional ? wrappedInner(node) : undefined) ?? node,
+        (optional ? wrapperOf(inner, node, oneOfAs) : undefined) ?? node,
+        oneOfAs,
         `${path}.${name}`
       );
     if (broken !== undefined) return broken;
@@ -1282,7 +1373,7 @@ function mcpShapeBreak(provider: Json, server: JsonObject): string | undefined {
     return "the root has no properties map";
   if (mcpRootClosed(server) && provider.additionalProperties !== false)
     return "the root is open, though the server sends no additionalProperties and no root branch declares properties";
-  return nullableFormBreak(server, provider);
+  return nullableFormBreak(server, provider, "oneOf");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2594,9 +2685,9 @@ oracleProperty({
 const STRICT_STATES = ["a workflow schema", "a composition beside properties below the root"];
 
 const NULLABLE_FORMS =
-  'Nullable forms: an optional property, reached through properties and single items, whose schema X states a type or an enum is made nullable in place, null added once to the type and to the enum X states; an X that already admits null keeps its type and enum as written (and the schema true stays true); and the wrapper {anyOf: [Y, {type: "null"}]} appears only where adding null to Y\'s type and enum still leaves Y rejecting null.';
-const NULLABLE_FORMS_AUTHORITY = `Nullable forms: ${DECIDED_0812}; OpenAI's strict-mode rule on null as a type option (above); schemaSanitizer.ts makeNullable: "Every declared constraint is widened together ... a schema that cannot be widened in place ... is wrapped".`;
-const NULLABLE_FORMS_LIMIT = `Nullable forms: a schema that states neither a type nor an enum (const, anyOf, oneOf, not, if) only has to admit null ("sound"), and one beside an anyOf or oneOf may get its null branch there, in place. A property an allOf branch declares again is read by "sound" only.`;
+  'Nullable forms: an optional property, reached through properties and single items, whose schema X states a type, an enum, an anyOf or a oneOf is made nullable in place: null is added once to the type and to the enum X states, and an anyOf or oneOf with no branch that admits null gets a {type: "null"} branch in place, not the wrapper (one branch, last, and none when a branch admits null; the workflow sends a oneOf as an anyOf); an X that already admits null keeps its type and enum as written (and the schema true stays true); and the wrapper {anyOf: [Y, {type: "null"}]} appears only where widening Y that way still leaves it rejecting null.';
+const NULLABLE_FORMS_AUTHORITY = `Nullable forms: ${DECIDED_0812}; OpenAI's strict-mode rule on null as a type option (above); schemaSanitizer.ts makeNullable: "Every declared constraint is widened together ... a schema that cannot be widened in place ... is wrapped". The null branch in place: #4206 (bad3c4f2f, "preserve optional MCP arguments under OpenAI strict mode") and its test in schemaSanitizer.test.ts, where an optional filter {anyOf: [string, number]} is sent as {anyOf: [{type: "string"}, {type: "number"}, {type: "null"}]}; ${DECIDED_0812}.`;
+const NULLABLE_FORMS_LIMIT = `Nullable forms: a schema that states none of type, enum, anyOf and oneOf (const, not, if, allOf) only has to admit null ("sound"). Whether a branch admits null is read on the branch the provider schema sends, after stripping. A property an allOf branch declares again is read by "sound" only.`;
 
 /** The trace with its provider schema decoded, changed by `edit`, and encoded again. */
 function withProvider<T extends { checkpoint: string; value: unknown }>(
@@ -2652,6 +2743,30 @@ function nullableFormCalibrations(law: string, path: SchemaPath) {
           property(provider).type = ["string", "null", "null"];
         }),
     },
+    {
+      // Property a is an optional anyOf of two objects: it gets a null branch, in place.
+      name: `the provider schema wraps an optional anyOf that could take a null branch (${path})`,
+      law,
+      history: { constructed: `union branches that read the same null differently (${path})` },
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        withProvider(trace, (provider) => {
+          const branches = property(provider).anyOf as Json[];
+          (provider.properties as JsonObject).a = {
+            anyOf: [{ anyOf: branches.slice(0, -1) }, { type: "null" }],
+          };
+        }),
+    },
+    {
+      // Property c is an optional string whose anyOf already has a null branch.
+      name: `the provider schema adds a null branch to an anyOf that admits null (${path})`,
+      law,
+      history: { constructed: `nullable forms that admit null in one keyword only (${path})` },
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        withProvider(trace, (provider) => {
+          const c = (provider.properties as JsonObject).c as JsonObject;
+          c.anyOf = [...(c.anyOf as Json[]), { type: "null" }];
+        }),
+    },
   ];
 }
 
@@ -2686,7 +2801,7 @@ oracleProperty({
     if ("skip" in provider) return pass;
     const broken =
       strictShapeBreak(provider.provider, plan.schema) ??
-      nullableFormBreak(plan.schema, provider.provider);
+      nullableFormBreak(plan.schema, provider.provider, "anyOf");
     return broken === undefined ? pass : violation("provider schema", broken, "strict shape");
   },
   calibrations: [
@@ -3865,9 +3980,9 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every MCP tool T as mcpClient builds it and wrapMCPTools wraps it, unsanitizedTool returns T for T itself, for the copy sanitizeMCPToolsForOpenAI makes of T, for the copy a second sanitizeMCPToolsForOpenAI pass makes of that copy, and for an object spread of the copy.",
-    authority: `withHooks.ts runs a tool's hooks against extractToolJsonSchema(unsanitizedTool(tool)) and toolInputParser(unsanitizedTool(tool)): "The full schema: OpenAI requests carry a sanitized copy that drops constraints". schemaSanitizer.ts UNSANITIZED_TOOL: "The tool a sanitized copy came from ... Enumerable, so descriptor clones and object spreads keep it"; unsanitizedTool: "The tool before sanitizeToolSchemaForOpenAI, or the tool itself". The law: ${DECIDED_0812}.`,
-    limits: `Only the link is read: what hooks do with the full schema is withHooks' own contract. The key the link lives under is not checked. ${TOOL_SHAPE_LIMIT}`,
+      "For every MCP tool T as mcpClient builds it and wrapMCPTools wraps it, unsanitizedTool returns T for T itself, for the copy sanitizeMCPToolsForOpenAI makes of T, for the copy a second sanitizeMCPToolsForOpenAI pass makes of that copy, and for an object spread of the copy; and the sanitized copy's own string keys are the tool's own string keys, after either pass.",
+    authority: `withHooks.ts runs a tool's hooks against extractToolJsonSchema(unsanitizedTool(tool)) and toolInputParser(unsanitizedTool(tool)): "The full schema: OpenAI requests carry a sanitized copy that drops constraints". schemaSanitizer.ts UNSANITIZED_TOOL: "The tool a sanitized copy came from ... Enumerable, so descriptor clones and object spreads keep it"; unsanitizedTool: "The tool before sanitizeToolSchemaForOpenAI, or the tool itself". The law: ${DECIDED_0812}. The string keys: sanitizeToolSchemaForOpenAI returns {...tool, inputSchema}, the tool's own keys with its inputSchema replaced, and ${DECIDED_0812}.`,
+    limits: `Only the link is read: what hooks do with the full schema is withHooks' own contract. The key the link lives under is not checked, beyond being no string key. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: mcpHistory,
@@ -3891,10 +4006,23 @@ oracleProperty({
         });
         const built = wrapMCPTools({ oracle: raw as Tool }).oracle;
         const first = sanitizeMCPToolsForOpenAI({ oracle: built }).oracle;
+        const second = sanitizeMCPToolsForOpenAI({ oracle: first }).oracle;
+        observe(
+          "string keys",
+          objectOf(
+            (
+              [
+                ["the built tool", built],
+                ["its sanitized copy", first],
+                ["a second pass", second],
+              ] as const
+            ).map(([name, tool]) => [name, Object.getOwnPropertyNames(tool).sort()])
+          )
+        );
         return {
           "the built tool": linkOf(built, built),
           "its sanitized copy": linkOf(built, first),
-          "a second pass": linkOf(built, sanitizeMCPToolsForOpenAI({ oracle: first }).oracle),
+          "a second pass": linkOf(built, second),
           "an object spread": linkOf(built, { ...first }),
         };
       })
@@ -3906,9 +4034,20 @@ oracleProperty({
     if ("threw" in links)
       return violation("links", `building the tool threw ${links.threw}`, "link");
     const broken = Object.entries(links.returned).find(([, link]) => link !== "the built tool");
-    return broken === undefined
+    if (broken !== undefined)
+      return violation("links", `unsanitizedTool of ${broken[0]} is ${broken[1]}`, "link");
+    const keys = observed<Record<string, string[]>>(observations, "string keys") ?? {};
+    const own = canonical(keys["the built tool"] ?? null);
+    const added = ["its sanitized copy", "a second pass"].find(
+      (copied) => canonical(keys[copied] ?? null) !== own
+    );
+    return added === undefined
       ? pass
-      : violation("links", `unsanitizedTool of ${broken[0]} is ${broken[1]}`, "link");
+      : violation(
+          "string keys",
+          `the own string keys of ${added} are ${canonical(keys[added] ?? null)}, not the tool's ${own}`,
+          "link"
+        );
   },
   calibrations: [
     ...(
@@ -3928,6 +4067,24 @@ oracleProperty({
             : observation;
         }),
     })),
+    {
+      name: "the link adds a string key to the sanitized copy",
+      law: "link",
+      history: { constructed: constructedSchemas(["mcp"], ["a mcp schema"])[0].name },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const keys = observation.value as Record<string, string[]>;
+          return observation.checkpoint === "string keys"
+            ? {
+                ...observation,
+                value: {
+                  ...keys,
+                  "its sanitized copy": [...keys["its sanitized copy"], "undefined"],
+                },
+              }
+            : observation;
+        }),
+    },
   ],
 });
 
