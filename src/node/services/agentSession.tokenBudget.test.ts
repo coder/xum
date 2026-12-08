@@ -1325,21 +1325,23 @@ describe("AgentSession token-budget lifecycle", () => {
     const windowStart = ["context-window-rollover", "context-window-lead-in"];
     /**
      * Long system instructions and tool schemas: the complete request has room for `room`
-     * characters of rows, far less than the estimate's floor assumes. Requests within it are
-     * prepared as before.
+     * characters of rows, far less than the estimate's floor assumes.
      */
     function limitCompleteRequest(h: Awaited<ReturnType<typeof setup>>, room: number) {
-      const prepare = h.aiService.prepareStreamMessage.bind(h.aiService);
-      return spyOn(h.aiService, "prepareStreamMessage").mockImplementation((request) => {
+      spyOn(h.aiService, "prepareStreamMessage").mockImplementation((request) => {
         const estimate = request.messages.reduce((sum, row) => sum + text(row).length, 0);
-        if (estimate <= room) return prepare(request);
         return Promise.resolve(
-          Err({
-            type: "context_budget_exceeded",
-            model: request.modelString,
-            estimate,
-            hardCeiling: room,
-          })
+          estimate > room
+            ? Err({
+                type: "context_budget_exceeded",
+                model: request.modelString,
+                estimate,
+                hardCeiling: room,
+              })
+            : Ok({
+                start: (startOptions: Request) => h.aiService.streamMessage(startOptions),
+                [Symbol.asyncDispose]: () => Promise.resolve(),
+              })
         );
       });
     }
