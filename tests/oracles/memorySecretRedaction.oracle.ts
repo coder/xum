@@ -1087,6 +1087,31 @@ oracleProperty({
         ],
         build: (): NoteHistory => linesOfShapes(KEYS_QUOTED_LIKE_THEIR_FRAMES, layers),
       })),
+      // A key's value of punctuation reads on through the escaped line breaks of a JSON string to a
+      // quote inside the next line's cookie header, and takes the name of the key that the header's
+      // value holds: the header's value reads through the keys inside it all the same.
+      ...[0, 1, 2].map((layers) => ({
+        name: `keys over the cookie headers on the lines below them, escaped ${layers} times`,
+        enters: [
+          "cookie header behind a key's value",
+          "key's value across a line break in or around a cookie header",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => ({
+          lines: [
+            COOKIE_BEHIND_KEYS[0],
+            KEYS_ACROSS_LINE_BREAKS[1],
+            COOKIE_BEHIND_KEYS[0],
+            KEYS_QUOTED_LIKE_THEIR_FRAMES[0],
+          ].map((name, index): NoteLine => ({
+            kind: "credential",
+            shape: shapeNamed(name),
+            body: SHELL_BODIES[index],
+            lead: 0,
+          })),
+          layers,
+        }),
+      })),
       {
         name: "a key pair whose name a cookie header's value takes",
         enters: ["key name in a cookie header's value"],
@@ -2700,6 +2725,39 @@ oracleProperty({
           },
           tail: [],
           cap: 116,
+          cut: generated.cut,
+        }),
+      },
+      // The same quote over a single-quoted argument (ORACLE_SEED=310156107 on main, PR 8311's CI).
+      {
+        name: "a key's open quote over a single-quoted curl cookie that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: [PIECES.indexOf("password="), PIECES.indexOf("'")],
+          credential: {
+            shape: shapeNamed(CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD),
+            body: "BBBBBBBBBBBBBBBBBBBBBBBB",
+            lead: 0,
+          },
+          tail: [],
+          cap: 110,
+          cut: generated.cut,
+        }),
+      },
+      // The key's value takes the name of the key inside the cookie's value, whose quoted value
+      // opens at the argument's close: the cookie's value reads through it to the argument's end.
+      {
+        name: "a key's open quote over a curl cookie holding a key that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: [PIECES.indexOf("password="), PIECES.indexOf("'")],
+          credential: {
+            shape: shapeNamed(KEYS_QUOTED_LIKE_THEIR_FRAMES[0]),
+            body: "BBBBBBBBBBBBBBBBBBBBBBBB",
+            lead: 0,
+          },
+          tail: [],
+          cap: 44,
           cut: generated.cut,
         }),
       },
