@@ -80,6 +80,7 @@ import {
   sanitizeJsonSchemaForOpenAI,
   sanitizeMCPToolsForOpenAI,
   sanitizeWorkflowAgentReportSchemaForOpenAI,
+  unsanitizedTool,
 } from "@/common/utils/tools/schemaSanitizer";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
@@ -3750,6 +3751,90 @@ oracleProperty({
           };
         }),
     },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "unsanitized link": a sanitized MCP tool leads back to the tool it was copied from.
+// ---------------------------------------------------------------------------------------------
+
+/** What unsanitizedTool returns, named against the built tool and the tool it read. */
+const linkOf = (built: Tool, read: Tool): string => {
+  const found = unsanitizedTool(read);
+  return found === built ? "the built tool" : found === read ? "itself" : "another value";
+};
+
+oracleProperty({
+  id: "json-schema-subset-unsanitized-link",
+  owns: [
+    "src/common/utils/tools/schemaSanitizer.ts#sanitizeMCPToolsForOpenAI",
+    "src/common/utils/tools/schemaSanitizer.ts#unsanitizedTool",
+  ],
+  law: {
+    statement:
+      "For every MCP tool T as mcpClient builds it and wrapMCPTools wraps it, unsanitizedTool returns T for T itself, for the copy sanitizeMCPToolsForOpenAI makes of T, for the copy a second sanitizeMCPToolsForOpenAI pass makes of that copy, and for an object spread of the copy.",
+    authority: `withHooks.ts runs a tool's hooks against extractToolJsonSchema(unsanitizedTool(tool)) and toolInputParser(unsanitizedTool(tool)): "The full schema: OpenAI requests carry a sanitized copy that drops constraints". schemaSanitizer.ts UNSANITIZED_TOOL: "The tool a sanitized copy came from ... Enumerable, so descriptor clones and object spreads keep it"; unsanitizedTool: "The tool before sanitizeToolSchemaForOpenAI, or the tool itself". The law: ${DECIDED_0812}.`,
+    limits: `Only the link is read: what hooks do with the full schema is withHooks' own contract. The key the link lives under is not checked. ${TOOL_SHAPE_LIMIT}`,
+  },
+  histories: {
+    arbitrary: mcpHistory,
+    runs: 20,
+    fixedSeeds: [1],
+    states: ["a mcp schema"],
+    measured: measuredBesides(["a mcp schema"]),
+    constructed: constructedSchemas(["mcp"], ["a mcp schema"]).slice(0, 1),
+  },
+  resolve: resolveSchema,
+  reached: (plan) => schemaStates(plan),
+  model: () => undefined,
+  driver: (plan, observe) => {
+    observe(
+      "links",
+      attempt(() => {
+        const raw = dynamicTool({
+          description: "oracle",
+          inputSchema: jsonSchema(declaredToolInputSchema(copy(plan.schema))),
+          execute: () => Promise.resolve({ content: [] }),
+        });
+        const built = wrapMCPTools({ oracle: raw as Tool }).oracle;
+        const first = sanitizeMCPToolsForOpenAI({ oracle: built }).oracle;
+        return {
+          "the built tool": linkOf(built, built),
+          "its sanitized copy": linkOf(built, first),
+          "a second pass": linkOf(built, sanitizeMCPToolsForOpenAI({ oracle: first }).oracle),
+          "an object spread": linkOf(built, { ...first }),
+        };
+      })
+    );
+  },
+  check: (_plan, observations) => {
+    const links = observed<Outcome<Record<string, string>>>(observations, "links");
+    if (links === undefined) return violation("links", "the driver recorded nothing", "link");
+    if ("threw" in links)
+      return violation("links", `building the tool threw ${links.threw}`, "link");
+    const broken = Object.entries(links.returned).find(([, link]) => link !== "the built tool");
+    return broken === undefined
+      ? pass
+      : violation("links", `unsanitizedTool of ${broken[0]} is ${broken[1]}`, "link");
+  },
+  calibrations: [
+    ...(
+      [
+        ["the link is lost in an object spread", "an object spread", "itself"],
+        ["a second pass links to the first copy", "a second pass", "another value"],
+      ] as const
+    ).map(([name, entry, link]) => ({
+      name,
+      law: "link",
+      history: { constructed: constructedSchemas(["mcp"], ["a mcp schema"])[0].name },
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        trace.map((observation) => {
+          const value = observation.value as Outcome<Record<string, string>>;
+          return observation.checkpoint === "links" && "returned" in value
+            ? { ...observation, value: { returned: { ...value.returned, [entry]: link } } }
+            : observation;
+        }),
+    })),
   ],
 });
 
