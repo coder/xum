@@ -128,7 +128,9 @@ Runs are durable, so stopping one is non-destructive:
 
 - `task_stop` with a `wfr_...` run ID interrupts the run; the event journal is preserved.
 - `workflow_resume` continues an `interrupted` (or crash-orphaned `running`/`backgrounded`) run from its last durable event — completed steps are replayed from the journal, never re-executed. Resuming a `completed` run just returns its existing result.
-- For `failed` runs, `workflow_resume` with `mode: "retry_from_checkpoint"` re-executes work after the last checkpoint; it is rejected when unfinished patch steps make that unsafe — start a fresh `workflow_run` instead.
+- A `failed` run keeps its finished steps and the agents that are still running. To continue it, fix the script and pass it to `workflow_resume` as `script_source` (or `script_path`). A step replays its result, or waits for its running agent, when its `id` and input are unchanged, so keep the ids; a changed step runs anew, and an agent the corrected script no longer waits for is stopped when the run completes. The corrected script must accept the args the run was started with.
+- When the script was not at fault, `workflow_resume` with `mode: "retry_from_checkpoint"` reruns the stored script and re-executes work after the last checkpoint; the failure message names it when the run is eligible.
+- Neither continues a run with unfinished patch steps — start a fresh `workflow_run` instead. `task_stop` on a failed run stops the agents it still has running.
 - After an app restart, rediscover resumable runs with `task_list` (statuses `interrupted`/`failed`).
 
 ## Available workflow globals

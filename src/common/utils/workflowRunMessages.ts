@@ -1,6 +1,7 @@
 import type { MuxMessage } from "@/common/types/message";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import assert from "@/common/utils/assert";
+import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 
 export const WORKFLOW_TRIGGER_DISPLAY_METADATA_TYPE = "workflow-trigger-display";
 export const WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE = "workflow-run-card-display";
@@ -186,6 +187,9 @@ export function buildWorkflowResultContextMessage(input: {
     ...(structuredOutput !== undefined ? { structuredOutput } : {}),
     ...(residualResult != null ? { result: residualResult } : {}),
     ...(workflowError ? { error: workflowError } : {}),
+    ...(input.status === "failed" && input.run?.status === "failed"
+      ? { recovery: describeFailedWorkflowRunRecovery(input.run) }
+      : {}),
   };
 
   return [

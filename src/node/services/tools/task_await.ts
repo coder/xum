@@ -11,7 +11,7 @@ import {
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import { formatLateSubagentReportNote } from "@/common/utils/subagentReportEnvelope";
-import { canRetryWorkflowFromCheckpoint } from "@/common/utils/workflowRetryEligibility";
+import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import {
   isActiveWorkflowRunStatus,
   isNestedWorkflowRun,
@@ -187,10 +187,7 @@ function getWorkflowRunError(run: WorkflowRunRecord): string {
     run.events.findLast((event) => event.type === "error")?.message ??
     `Workflow ${run.workflow.name} failed.`;
   // Surface the recovery affordance exactly where the agent sees the failure.
-  if (canRetryWorkflowFromCheckpoint(run)) {
-    return `${message} The run can be retried from its last durable checkpoint with workflow_resume (mode 'retry_from_checkpoint').`;
-  }
-  return message;
+  return `${message} ${describeFailedWorkflowRunRecovery(run)}`;
 }
 
 // Failure is the one case where workflow state helps the model decide between

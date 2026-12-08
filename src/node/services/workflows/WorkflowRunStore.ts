@@ -117,6 +117,13 @@ export interface WorkflowRunStoreOptions {
   locks?: SessionLocks;
 }
 
+/** The corrected script a resumed run continues from, and the run's args as its schema reads them. */
+export interface WorkflowRunScriptReplacement {
+  source: string;
+  workflow: WorkflowScriptDescriptor;
+  args: unknown;
+}
+
 export interface CreateWorkflowRunInput {
   id: string;
   workspaceId: string;
@@ -667,6 +674,45 @@ export class WorkflowRunStore {
         return;
       }
       await this.writeRunFile(runId, { ...run, attentionPolicy });
+    });
+  }
+
+  /**
+   * Replace the script a run continues from (workflow_resume with a corrected script). Only the
+   * runner that holds the lease may do it, so no other runner is evaluating the old source. The
+   * journal and the step records stay: the new script replays them by step id and input.
+   */
+  async replaceScript(
+    runId: string,
+    script: WorkflowRunScriptReplacement,
+    options: { expectedLeaseOwnerId: string }
+  ): Promise<WorkflowRunRecord> {
+    assert(script.source.length > 0, "WorkflowRunStore.replaceScript: source is required");
+    return await this.withWorkflowMutationLock(runId, async () => {
+      return await this.withExpectedLeaseOwner(runId, options.expectedLeaseOwnerId, async () => {
+        const run = await this.getRunUnlocked(runId);
+        if (run.status === "completed") {
+          throw new Error(
+            `Workflow run already completed, so its script cannot be replaced: ${runId}`
+          );
+        }
+        // The source file first: a crash before the run file leaves the old descriptor beside
+        // the new source, which the consent check of a plugin or skill run refuses.
+        await writeFileAtomic(
+          path.join(this.runDir(runId), WORKFLOW_SOURCE_FILENAME),
+          script.source,
+          "utf-8"
+        );
+        const replaced = WorkflowRunRecordSchema.parse({
+          ...run,
+          workflow: script.workflow,
+          source: script.source,
+          sourceHash: hashSource(script.source),
+          args: script.args,
+        });
+        await this.writeRunFile(runId, replaced);
+        return replaced;
+      });
     });
   }
 

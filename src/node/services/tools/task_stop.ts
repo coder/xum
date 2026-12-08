@@ -20,6 +20,8 @@ import {
 
 const WORKFLOW_STOPPED_NOTE =
   "Workflow run stopped. Durable state is preserved; resume it later with workflow_resume.";
+const FAILED_WORKFLOW_AGENTS_STOPPED_NOTE =
+  "Stopped the agents this failed workflow run still had running. The run stays failed; workflow_resume with a corrected script still continues it from its finished steps.";
 
 /**
  * Workflow runs are interrupted (resumable) rather than terminated: the durable event log is
@@ -61,11 +63,11 @@ async function interruptWorkflowRun(
     // Idempotent: re-interrupting an interrupted run is a no-op success.
     return { status: "already_inactive" as const, taskId };
   }
-  if (run.status === "completed" || run.status === "failed") {
+  if (run.status === "completed") {
     return {
       status: "error" as const,
       taskId,
-      error: `Workflow run is already ${run.status} and cannot be interrupted.`,
+      error: "Workflow run is already completed and cannot be interrupted.",
     };
   }
 
@@ -74,7 +76,11 @@ async function interruptWorkflowRun(
   } catch (error: unknown) {
     return { status: "error" as const, taskId, error: getErrorMessage(error) };
   }
-  return { status: "stopped" as const, taskId, note: WORKFLOW_STOPPED_NOTE };
+  return {
+    status: "stopped" as const,
+    taskId,
+    note: run.status === "failed" ? FAILED_WORKFLOW_AGENTS_STOPPED_NOTE : WORKFLOW_STOPPED_NOTE,
+  };
 }
 
 export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {

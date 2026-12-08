@@ -1,11 +1,13 @@
 import { StructuredTaskOutputSchema, WorkflowResultSchema } from "@/common/orpc/schemas";
 import { TaskApplyGitPatchToolResultSchema } from "@/common/utils/tools/toolDefinitions";
 import type { TaskAttemptOutcome, TaskAttemptSettlement } from "@/common/types/tasks";
-import type {
-  StructuredTaskOutput,
-  WorkflowResult,
-  WorkflowRunEvent,
-  WorkflowStepRecord,
+import {
+  listStartedAgentSteps,
+  type StructuredTaskOutput,
+  type WorkflowResult,
+  type WorkflowRunEvent,
+  type WorkflowRunRecord,
+  type WorkflowStepRecord,
 } from "@/common/types/workflow";
 import { parseThinkingInput, type ParsedThinkingInput } from "@/common/types/thinking";
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
@@ -28,6 +30,7 @@ import type {
   AppendWorkflowRunEventOptions,
   WorkflowAgentAttemptWriteOptions,
   WorkflowCancellationSettlement,
+  WorkflowRunScriptReplacement,
   WorkflowRunStore,
 } from "./WorkflowRunStore";
 import { runWorkflowEvaluationStep, type WorkflowEvaluationPort } from "./workflowEvaluationStep";
@@ -419,6 +422,8 @@ export interface WorkflowRunnerRunOptions {
   backgroundOnMessageQueued?: boolean;
   allowResumeFromInterrupted?: boolean;
   allowRetryFromFailedCheckpoint?: boolean;
+  /** A resume's corrected script: replaces the stored one once this runner holds the lease. */
+  replaceScript?: WorkflowRunScriptReplacement;
   leaseHold?: WorkflowRunnerLeaseHold;
 }
 
@@ -711,7 +716,7 @@ export class WorkflowRunner {
 
     let removeAbortListener: () => void = () => undefined;
     try {
-      const run = await this.runStore.getRun(runId);
+      const run = await this.readRunUnderLease(runId, options);
       const sequence = new WorkflowEventSequence(run.events.at(-1)?.sequence ?? 0);
       if (run.status === "completed") {
         const completedResult = run.events.findLast((event) => event.type === "result")?.result;
@@ -1017,6 +1022,7 @@ export class WorkflowRunner {
         });
         throw error;
       }
+      await this.stopAgentsLeftRunning(runId, sequence, leaseGuard);
       leaseGuard.throwIfLost();
       await this.appendEvent(runId, {
         sequence: sequence.next(),
@@ -1046,6 +1052,63 @@ export class WorkflowRunner {
         options?.leaseHold?.markReleased();
       }
     }
+  }
+
+  /**
+   * A script that returns has waited for every agent it still wants. An agent step that is still
+   * started is one nothing will read: a corrected script (workflow_resume) no longer asks for it,
+   * or the script caught the error of a sibling. A completed run would leave that agent working
+   * to the end of its turn, so it is stopped here and its step says why.
+   */
+  private async stopAgentsLeftRunning(
+    runId: string,
+    sequence: WorkflowEventSequence,
+    leaseGuard: WorkflowRunnerLeaseGuard
+  ): Promise<void> {
+    const leftRunning = listStartedAgentSteps(await this.runStore.getRun(runId));
+    if (leftRunning.length === 0) {
+      return;
+    }
+    try {
+      await this.taskAdapter.interruptRun?.();
+    } catch (error) {
+      // The result must not be lost to cleanup: an agent that could not be stopped ends with its
+      // turn, because a completed run does not recover its agents.
+      log.warn("[workflow-runner] Could not stop the agents left running", {
+        runId,
+        error: getErrorMessage(error),
+      });
+      return;
+    }
+    for (const step of leftRunning) {
+      leaseGuard.throwIfLost();
+      sequence.next();
+      await this.runStore.recordStepFailedIfCurrent(
+        runId,
+        {
+          stepId: step.stepId,
+          inputHash: step.inputHash,
+          taskId: step.taskId,
+          error: `agent ${step.stepId} task ${step.taskId} was stopped: the workflow completed without waiting for it`,
+          startedAt: step.startedAt,
+          completedAt: this.clock.nowIso(),
+        },
+        this.attemptWriteOptions()
+      );
+    }
+  }
+
+  private async readRunUnderLease(
+    runId: string,
+    options: WorkflowRunnerRunOptions | undefined
+  ): Promise<WorkflowRunRecord> {
+    const script = options?.replaceScript;
+    if (script == null) {
+      return await this.runStore.getRun(runId);
+    }
+    return await this.runStore.replaceScript(runId, script, {
+      expectedLeaseOwnerId: this.runnerId,
+    });
   }
 
   private async appendFailureStatus(
