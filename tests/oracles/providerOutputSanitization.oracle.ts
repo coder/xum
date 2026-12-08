@@ -1603,6 +1603,18 @@ const constructed = (name: string, enters: string[], root: HNode) => ({
   enters,
   build: (): History => ({ root }),
 });
+/**
+ * The histories one law runs, each naming only the states that law declares: a history shared by
+ * several laws enters states of each, and a law may name only its own.
+ */
+const forLaw = (
+  states: readonly string[],
+  histories: readonly ReturnType<typeof constructed>[]
+): ReturnType<typeof constructed>[] =>
+  histories.map((history) => ({
+    ...history,
+    enters: history.enters.filter((state) => states.includes(state)),
+  }));
 
 const LINE = constructed(
   "the 10% line for every unsafe character",
@@ -2045,7 +2057,7 @@ oracleProperty({
     bases: 1,
     states: READABLE_STATES,
     measured: ["binary-like string"],
-    constructed: [
+    constructed: forLaw(READABLE_STATES, [
       LINE,
       WHITESPACE,
       LONG,
@@ -2057,7 +2069,7 @@ oracleProperty({
       REAL,
       CSI_EDGES,
       FAMILIES_HISTORY,
-    ],
+    ]),
   },
   resolve,
   reached: reachedAmong(READABLE_STATES, ["binary-like string"]),
@@ -2128,7 +2140,15 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: MARKER_STATES,
-    constructed: [LINE, CODE_POINTS, WHITESPACE, PREVIEW, KEYS, REAL, LONE_PAST_THE_LINE],
+    constructed: forLaw(MARKER_STATES, [
+      LINE,
+      CODE_POINTS,
+      WHITESPACE,
+      PREVIEW,
+      KEYS,
+      REAL,
+      LONE_PAST_THE_LINE,
+    ]),
   },
   resolve,
   reached: reachedAmong(MARKER_STATES),
@@ -2222,7 +2242,17 @@ oracleProperty({
     bases: 1,
     states: REST_STATES,
     measured: ["integer-like key moved"],
-    constructed: [CLEAN, KEYS, COLLISIONS, PROTO, SHARED, NON_PLAIN, ODD, CYCLES, DEPTH],
+    constructed: forLaw(REST_STATES, [
+      CLEAN,
+      KEYS,
+      COLLISIONS,
+      PROTO,
+      SHARED,
+      NON_PLAIN,
+      ODD,
+      CYCLES,
+      DEPTH,
+    ]),
   },
   resolve,
   reached: reachedAmong(REST_STATES, ["integer-like key moved"]),
@@ -2291,7 +2321,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: MEDIA_STATES,
-    constructed: [DEPTH, MEDIA_LONG],
+    constructed: forLaw(MEDIA_STATES, [DEPTH, MEDIA_LONG]),
   },
   resolve,
   reached: reachedAmong(MEDIA_STATES),
@@ -2340,7 +2370,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: NUL_STATES,
-    constructed: [KEYS, LONG, MEDIA_WITH_BINARY, PROTO],
+    constructed: forLaw(NUL_STATES, [KEYS, LONG, MEDIA_WITH_BINARY, PROTO]),
   },
   resolve,
   reached: reachedAmong(NUL_STATES),
@@ -2390,7 +2420,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: TWICE_STATES,
-    constructed: [LONE_PAST_THE_LINE, PREVIEW, LINE, REAL, KEYS, COLLISIONS],
+    constructed: forLaw(TWICE_STATES, [LONE_PAST_THE_LINE, PREVIEW, LINE, REAL, KEYS, COLLISIONS]),
   },
   resolve,
   reached: reachedAmong(TWICE_STATES),
@@ -2460,7 +2490,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: THROW_STATES,
-    constructed: [DEEP, DEEP_WITH_NUL, CYCLES, CYCLE_WITH_NUL, ODD],
+    constructed: forLaw(THROW_STATES, [DEEP, DEEP_WITH_NUL, CYCLES, CYCLE_WITH_NUL, ODD]),
   },
   resolve,
   reached: reachedAmong(THROW_STATES),
@@ -2516,7 +2546,13 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: WELL_FORMED_STATES,
-    constructed: [WEB_FETCH_CUT, KEYS, LONE_PAST_THE_LINE, PREVIEW, LINE],
+    constructed: forLaw(WELL_FORMED_STATES, [
+      WEB_FETCH_CUT,
+      KEYS,
+      LONE_PAST_THE_LINE,
+      PREVIEW,
+      LINE,
+    ]),
   },
   resolve,
   reached: reachedAmong(WELL_FORMED_STATES),
