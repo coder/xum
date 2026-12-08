@@ -3079,6 +3079,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         { workspaceId: metadata.id, state: {} } as unknown as SessionContextHost,
         () => options.slider ?? DUE_SLIDER,
         {} as unknown as CompactionHandler,
+        () => true,
         () => true
       );
       const estimates: number[] = [];
