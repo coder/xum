@@ -264,7 +264,7 @@ export async function executeMemoryCommand(
         return await memoryService.view(ctx, input.path, {
           offset: input.offset ?? undefined,
           limit: input.limit ?? undefined,
-          maxBytes: options?.viewPageBytes,
+          maxBytes: writeOptions.viewPageBytes,
         });
       }
       case "create": {
