@@ -1029,25 +1029,51 @@ function keysFrom(text: string, from: number, names: NameSearch): KeyAt {
   let pos = from;
   return (at) => {
     while (pos <= at) {
-      if (pos < names.from || pos > names.found) {
-        KEY_NAME.lastIndex = pos;
-        names.from = pos;
-        names.found = KEY_NAME.exec(text)?.index ?? text.length;
-      }
-      if (names.found > at) break;
-      KEY_VALUE_AT.lastIndex = names.found;
+      const name = nextName(text, pos, names);
+      if (name > at) break;
+      KEY_VALUE_AT.lastIndex = name;
       const match = KEY_VALUE_AT.exec(text);
       if (match === null) {
-        pos = names.found + 1;
+        pos = name + 1;
         continue;
       }
       keys.push({ at: match.index + match[1].length, removed: match[0].length - match[1].length });
       pos = match.index + match[0].length;
     }
-    // Only the last key read can start its value past `at`.
-    const last = keys.length - 1;
-    return last >= 0 && keys[last].at > at ? keys[last - 1] : keys[last];
+    return lastKeyAtOrBefore(keys, at);
   };
+}
+
+/** Where the first key name at or after `pos` starts, or the text's end (see `keysFrom`). */
+function nextName(text: string, pos: number, names: NameSearch): number {
+  if (pos < names.from || pos > names.found) {
+    KEY_NAME.lastIndex = pos;
+    names.from = pos;
+    names.found = KEY_NAME.exec(text)?.index ?? text.length;
+  }
+  return names.found;
+}
+
+/** The last of `keys` that starts at or before `at`: only the last one read can start past it. */
+function lastKeyAtOrBefore(keys: readonly Span[], at: number): Span | undefined {
+  const last = keys.at(-1);
+  return last !== undefined && last.at > at ? keys.at(-2) : last;
+}
+
+/**
+ * The keys a header's value whose name starts at `name` reads through: the key pass's (`keyAt`),
+ * or, when one of them holds the name, the keys read from the value's start (see `keysFrom`).
+ */
+function keysForValue(
+  text: string,
+  keyAt: KeyAt,
+  name: number,
+  valueStart: number,
+  names: NameSearch
+): KeyAt {
+  const around = keyAt(name);
+  const inKey = around !== undefined && name < around.at + around.removed;
+  return inKey ? keysFrom(text, valueStart, names) : keyAt;
 }
 
 /** A cookie header the reader read: where its name starts, and the frame its value sits in. */
@@ -1103,14 +1129,8 @@ function readCookieHeaders(text: string, keys: readonly Span[] = []): HeaderRead
       continue;
     }
     const value = readValue(text, header);
-    const around = keyAt(at);
-    const inKey = around !== undefined && at < around.at + around.removed;
-    const end = readThroughKeys(
-      text,
-      inKey ? keysFrom(text, value.start, names) : keyAt,
-      value,
-      header.frame
-    );
+    const keysOfValue = keysForValue(text, keyAt, at, value.start, names);
+    const end = readThroughKeys(text, keysOfValue, value, header.frame);
     const read: HeaderRead = { at, frame: header.frame, edits: [], removed: [] };
     if (reach < end) {
       const inner = rawNameInside(text, header.valueStart, end);
