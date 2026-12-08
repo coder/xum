@@ -415,6 +415,7 @@ export class ProviderService {
         webSocketTransportEnabled?: unknown;
         cyberModelEnabled?: unknown;
         cacheTtl?: unknown;
+        cacheKeepWarm?: unknown;
         speed?: unknown;
         disableBetaFeatures?: unknown;
         /** OpenAI-only: default auth precedence for Codex-OAuth-allowed models. */
@@ -528,6 +529,11 @@ export class ProviderService {
       const cacheTtl = config.cacheTtl;
       if (provider === "anthropic" && (cacheTtl === "5m" || cacheTtl === "1h")) {
         providerInfo.cacheTtl = cacheTtl;
+      }
+
+      // Anthropic-specific: prompt-cache keep-warm is on unless turned off.
+      if (provider === "anthropic" && config.cacheKeepWarm === false) {
+        providerInfo.cacheKeepWarm = false;
       }
 
       // Anthropic-specific: Fast mode preference (only "fast" changes requests).

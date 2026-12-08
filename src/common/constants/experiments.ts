@@ -27,7 +27,6 @@ export const EXPERIMENT_IDS = {
   AUTO_MODEL_ROUTING: "auto-model-routing",
   SESSION_TAPES: "sessionTapes",
   PERF_FLIGHT_RECORDER: "perfFlightRecorder",
-  PROMPT_CACHE_KEEP_WARM: "prompt-cache-keep-warm",
 } as const;
 
 export type ExperimentId = (typeof EXPERIMENT_IDS)[keyof typeof EXPERIMENT_IDS];
@@ -230,14 +229,6 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     name: "Performance flight recorder",
     description:
       "Record event-loop delay, garbage collection, heap and long-frame samples in memory to help diagnose slowness. After a detected stall it also writes a short CPU profile of the activity that follows (not the stall itself) to perf/captures in the Xum home folder (~/.xum by default). Starting a profile pauses the backend for a moment (over a second on a busy machine). Samples and profiles stay on the machine running the Xum backend this window is connected to (this machine for the desktop app); nothing is sent to any other service",
-    enabledByDefault: false,
-    showInSettings: true,
-  },
-  [EXPERIMENT_IDS.PROMPT_CACHE_KEEP_WARM]: {
-    id: EXPERIMENT_IDS.PROMPT_CACHE_KEEP_WARM,
-    name: "Prompt cache keep-warm",
-    description:
-      "While a chat waits for something that will wake it (a running tool, a sub-agent, a workflow, a bash monitor or a heartbeat), resend its last Anthropic request with max_tokens 0 shortly before the prompt cache expires, so the next request reads the cache instead of writing it again. Each refresh is billed as a cache read, and a wait stops refreshing before it would cost one full cache write",
     enabledByDefault: false,
     showInSettings: true,
   },

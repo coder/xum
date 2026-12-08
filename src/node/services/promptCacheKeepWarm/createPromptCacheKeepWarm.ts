@@ -4,6 +4,7 @@
  * passes the host; the provider model factory decides which wires the service sees.
  */
 
+import type { ProvidersConfig } from "@/common/config/schemas/providersConfig";
 import type { AiSdkUsageLike } from "@/common/utils/tokens/usageHelpers";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import { getModelStats } from "@/common/utils/tokens/modelStats";
@@ -19,7 +20,10 @@ export const PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE = "prompt_cache_keep_warm";
 export interface PromptCacheKeepWarmHost {
   /** Defaults to the host clock with unref'd timers. */
   clock?: HostClock;
-  /** The experiment: while it is off nothing counts as pending, so no refresh leaves. */
+  /**
+   * The setting as saved now (isPromptCacheKeepWarmOn), read when a refresh is due: while it is
+   * off nothing counts as pending, so turning it off mid-wait stops the next refresh.
+   */
   isEnabled(): boolean;
   /** A turn is preparing, streaming or completing. */
   isTurnInProgress(workspaceId: string): boolean;
@@ -44,7 +48,7 @@ const NOTHING_PENDING: WakeSignals = {
   heartbeat: null,
 };
 
-/** What will wake the workspace now; nothing when the experiment is off or a lookup fails. */
+/** What will wake the workspace now; nothing when keep-warm is off or a lookup fails. */
 export async function readWakeSignals(
   host: PromptCacheKeepWarmHost,
   workspaceId: string,
@@ -97,6 +101,15 @@ export function aiSdkUsageOf(usage: CacheUsage): {
       },
     },
   };
+}
+
+/**
+ * Whether keep-warm is on: `cacheKeepWarm` under `anthropic` in providers.jsonc, which governs
+ * every Anthropic route (direct, custom Anthropic Messages providers, Coder's Anthropic wire), as
+ * `cacheTtl` does. Anything but false is on, so a missing or unreadable file keeps the default.
+ */
+export function isPromptCacheKeepWarmOn(providersConfig: ProvidersConfig | null): boolean {
+  return providersConfig?.anthropic?.cacheKeepWarm !== false;
 }
 
 /** Whether Xum knows the model's prices: without them a wait's refresh spend has no cap. */

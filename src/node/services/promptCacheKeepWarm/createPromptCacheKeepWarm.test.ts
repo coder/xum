@@ -79,7 +79,7 @@ describe("readWakeSignals", () => {
     expect(signals.heartbeat).toEqual({ atMs: 5, contextMode: "normal" });
   });
 
-  test("nothing is pending while the experiment is off, even with a turn running", async () => {
+  test("nothing is pending while keep-warm is turned off, even with a turn running", async () => {
     const signals = await readWakeSignals(
       host({ isEnabled: () => false, isTurnInProgress: () => true, armedMonitorCount: () => 1 }),
       "ws",
@@ -110,7 +110,7 @@ describe("readWakeSignals", () => {
     });
   });
 
-  test("a failed experiment lookup reports nothing pending instead of throwing", async () => {
+  test("a failed setting lookup reports nothing pending instead of throwing", async () => {
     const signals = await readWakeSignals(
       host({
         isTurnInProgress: () => true,

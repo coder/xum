@@ -155,6 +155,7 @@ import {
 import { HeartbeatService } from "@/node/services/heartbeatService";
 import {
   createPromptCacheKeepWarm,
+  isPromptCacheKeepWarmOn,
   PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE,
 } from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
 import { IdleCompactionService } from "@/node/services/idleCompactionService";
@@ -772,14 +773,14 @@ export const DesktopWiringLive: Layer.Layer<
     turnRequestBuilderBindings.codexOauthService = codexOauthService;
     turnRequestBuilderBindings.coderOauthService = coderOauthService;
 
-    // Prompt-cache keep-warm (experiment): while a workspace waits for a wake it can predict,
-    // refresh its Anthropic cache entry shortly before it expires. The factory captures Anthropic
-    // chat wires only while the experiment is on; with it off nothing counts as pending.
-    const isPromptCacheKeepWarmEnabled = () =>
-      experimentsService.isExperimentEnabled(EXPERIMENT_IDS.PROMPT_CACHE_KEEP_WARM);
+    // Prompt-cache keep-warm: while a workspace waits for a wake it can predict, refresh its
+    // Anthropic cache entry shortly before it expires. On unless `cacheKeepWarm` is false under
+    // `anthropic` in providers.jsonc: the factory captures no chat wire while it is off, and a
+    // refresh that comes due reads the saved setting, so turning it off mid-wait stops it.
+    const providersConfigStore = (yield* Provider).providersConfigStore;
     const keepWarmUsage = yield* SessionUsage;
     const promptCacheKeepWarm = createPromptCacheKeepWarm({
-      isEnabled: isPromptCacheKeepWarmEnabled,
+      isEnabled: () => isPromptCacheKeepWarmOn(providersConfigStore.loadProvidersConfig()),
       isTurnInProgress: (workspaceId) =>
         workspaceService.getActiveTurnGeneration(workspaceId) !== undefined,
       hasTaskOwnedWork: (workspaceId) => taskService.hasPendingTaskOwnedWork(workspaceId),
@@ -808,10 +809,7 @@ export const DesktopWiringLive: Layer.Layer<
         });
       },
     });
-    turnRequestBuilderBindings.promptCacheKeepWarm = {
-      service: promptCacheKeepWarm,
-      isEnabled: isPromptCacheKeepWarmEnabled,
-    };
+    turnRequestBuilderBindings.promptCacheKeepWarm = promptCacheKeepWarm;
     workspaceService.setPromptCacheKeepWarm(promptCacheKeepWarm);
 
     // Wire terminal service to workspace service for cleanup on removal

@@ -3386,7 +3386,7 @@ export class WorkspaceService
   };
   /** Cancels running /refine passes before removal deletes the session dir; wired post-construction (RefineService is built later). */
   private refinePassCanceller?: { cancelInFlightRefinePass(workspaceId: string): Promise<void> };
-  /** Prompt-cache keep-warm (experiment): a history change that replaces the prompt drops it. */
+  /** Prompt-cache keep-warm: a history change that replaces the prompt drops its prefix. */
   private promptCacheKeepWarm?: { forget(workspaceId: string): void };
   /** Aborts a running status page agent pass before removal deletes the session dir; wired post-construction. */
   private statusPageAgentCanceller: { cancelInFlightPass(workspaceId: string): Promise<void> } = {

@@ -45,6 +45,11 @@ export const BaseProviderConfigSchema = z
 
 export const AnthropicProviderConfigSchema = BaseProviderConfigSchema.extend({
   cacheTtl: CacheTtlSchema.optional(),
+  /**
+   * Prompt-cache keep-warm on every Anthropic route, like `cacheTtl`: refresh a waiting chat's
+   * cache shortly before it expires (see promptCacheKeepWarm.ts). Absent = on; only false is stored.
+   */
+  cacheKeepWarm: z.boolean().optional(),
   speed: AnthropicSpeedSchema.optional(),
 });
 

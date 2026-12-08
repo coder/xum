@@ -130,7 +130,10 @@ import {
   type PromptCacheRouteIdentity,
   type PromptCacheTurnScope,
 } from "@/node/services/promptCachePrefixMonitor";
-import { canPricePromptCache } from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
+import {
+  canPricePromptCache,
+  isPromptCacheKeepWarmOn,
+} from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
 import type { PromptCacheKeepWarm } from "@/node/services/promptCacheKeepWarm/promptCacheKeepWarm";
 import {
   isSessionTapeReplayMode,
@@ -1825,13 +1828,7 @@ export interface OauthServiceBindings {
   codexOauthService?: CodexOauthService;
   coderOauthService?: CoderOauthService;
   /** Prompt-cache keep-warm, wired after construction like the OAuth services. */
-  promptCacheKeepWarm?: PromptCacheKeepWarmBinding;
-}
-
-/** The keep-warm service and its experiment gate, read each time a chat model is created. */
-export interface PromptCacheKeepWarmBinding {
-  service: PromptCacheKeepWarm;
-  isEnabled(): boolean;
+  promptCacheKeepWarm?: PromptCacheKeepWarm;
 }
 
 /** The TTL an Anthropic wire's markers carry when the request leaves (5m unless one is set). */
@@ -2017,36 +2014,37 @@ export class ProviderModelFactory {
     recorder: TimelineRecorder
   ): PromptCacheTurnScope {
     return this.promptCachePrefixMonitor.createTurnScope(workspaceId, recorder, () =>
-      this.oauthServices?.promptCacheKeepWarm?.service.forget(workspaceId)
+      this.oauthServices?.promptCacheKeepWarm?.forget(workspaceId)
     );
   }
 
   /**
    * The inner fetch of an Anthropic chat wire, with its requests captured for prompt-cache
-   * keep-warm while that experiment is on: chat turns only (a prompt-cache scope), with cache
-   * markers, on a model Xum can price (the spend cap needs prices). A refresh goes through the
-   * same fetch, so a route that sets fresh auth per call (Coder) sets it on refreshes too, and
-   * it moves the prefix monitor's baseline to its start.
+   * keep-warm while the model's providers config has it on (`keepWarmOn`): chat turns only (a
+   * prompt-cache scope), with cache markers, on a model Xum can price (the spend cap needs
+   * prices). A refresh goes through the same fetch, so a route that sets fresh auth per call
+   * (Coder) sets it on refreshes too, and it moves the prefix monitor's baseline to its start.
    */
   private keepWarmFetch(
     baseFetch: typeof fetch,
     opts: CreateModelOptions | undefined,
     identity: Omit<PromptCacheRouteIdentity, "endpoint">,
     cacheTtl: AnthropicCacheTtlSource,
-    injectCacheControl: boolean
+    injectCacheControl: boolean,
+    keepWarmOn: boolean
   ): typeof fetch {
-    const binding = this.oauthServices?.promptCacheKeepWarm;
+    const keepWarm = this.oauthServices?.promptCacheKeepWarm;
     const scope = opts?.promptCacheScope;
     if (
-      binding == null ||
+      keepWarm == null ||
       scope == null ||
       !injectCacheControl ||
-      !binding.isEnabled() ||
+      !keepWarmOn ||
       !canPricePromptCache(identity.modelString)
     ) {
       return baseFetch;
     }
-    return binding.service.wrapFetch(baseFetch, {
+    return keepWarm.wrapFetch(baseFetch, {
       workspaceId: scope.workspaceId,
       route: identity.route,
       modelString: identity.modelString,
@@ -2323,6 +2321,8 @@ export class ProviderModelFactory {
           muxProviderOptions?.anthropic?.cacheTtl ?? configAnthropicCacheTtl,
           opts
         );
+        // Like cacheTtl, the anthropic entry's keep-warm setting governs every Anthropic route.
+        const promptCacheKeepWarmOn = isPromptCacheKeepWarmOn(providersConfig);
 
         // Capture the chat's speed before non-OpenAI routes strip the OpenAI tier below.
         const chatServiceTier = readChatServiceTier(
@@ -2507,7 +2507,8 @@ export class ProviderModelFactory {
                     opts,
                     customRoute,
                     effectiveAnthropicCacheTtl,
-                    !disableBeta
+                    !disableBeta,
+                    promptCacheKeepWarmOn
                   ),
                   effectiveAnthropicCacheTtl,
                   {
@@ -2563,7 +2564,8 @@ export class ProviderModelFactory {
               opts,
               anthropicRoute,
               effectiveAnthropicCacheTtl,
-              !disableBeta
+              !disableBeta,
+              promptCacheKeepWarmOn
             ),
             effectiveAnthropicCacheTtl,
             {
@@ -3340,7 +3342,8 @@ export class ProviderModelFactory {
                 opts,
                 coderRoute,
                 effectiveAnthropicCacheTtl,
-                !disableBeta
+                !disableBeta,
+                promptCacheKeepWarmOn
               ),
               effectiveAnthropicCacheTtl,
               {

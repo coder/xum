@@ -1,8 +1,9 @@
 /**
- * Prompt-cache keep-warm (experiment `prompt-cache-keep-warm`): while a workspace waits for a
- * wake it can predict (a tool running inside its turn, a live child task, an armed monitor, a
- * heartbeat), resend its last Anthropic request with `max_tokens: 0` shortly before the cache
- * entry expires, so the wake reads the prefix instead of writing it again. Its laws live in
+ * Prompt-cache keep-warm (on unless `cacheKeepWarm` is false under `anthropic` in
+ * providers.jsonc, see createPromptCacheKeepWarm.ts): while a workspace waits for a wake it can
+ * predict (a tool running inside its turn, a live child task, an armed monitor, a heartbeat),
+ * resend its last Anthropic request with `max_tokens: 0` shortly before the cache entry expires,
+ * so the wake reads the prefix instead of writing it again. Its laws live in
  * tests/oracles/promptCacheKeepWarm.oracle.ts; the decisions are in ./policy.ts.
  *
  * The capture sits inside the Anthropic cache wrapper, on the inner fetch: it sees the final
