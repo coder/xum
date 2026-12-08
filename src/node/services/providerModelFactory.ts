@@ -130,6 +130,8 @@ import {
   type PromptCacheRouteIdentity,
   type PromptCacheTurnScope,
 } from "@/node/services/promptCachePrefixMonitor";
+import { canPricePromptCache } from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
+import type { PromptCacheKeepWarm } from "@/node/services/promptCacheKeepWarm/promptCacheKeepWarm";
 import {
   isSessionTapeReplayMode,
   SESSION_TAPE_REPLAY_READ_ONLY_MESSAGE,
@@ -1822,6 +1824,19 @@ function formatCustomProviderRequirementError(
 export interface OauthServiceBindings {
   codexOauthService?: CodexOauthService;
   coderOauthService?: CoderOauthService;
+  /** Prompt-cache keep-warm, wired after construction like the OAuth services. */
+  promptCacheKeepWarm?: PromptCacheKeepWarmBinding;
+}
+
+/** The keep-warm service and its experiment gate, read each time a chat model is created. */
+export interface PromptCacheKeepWarmBinding {
+  service: PromptCacheKeepWarm;
+  isEnabled(): boolean;
+}
+
+/** The TTL an Anthropic wire's markers carry when the request leaves (5m unless one is set). */
+function wireCacheTtl(source: AnthropicCacheTtlSource): AnthropicCacheTtl {
+  return (typeof source === "function" ? source() : source) ?? "5m";
 }
 
 /** Success payload of {@link ProviderModelFactory.resolveAndCreateModel}. */
@@ -1992,12 +2007,68 @@ export class ProviderModelFactory {
     this.providersConfigStore = providersConfigStore ?? new ProvidersConfigStore(config.rootDir);
   }
 
-  /** A chat turn's prompt-cache scope (see PromptCachePrefixMonitor.createTurnScope). */
+  /**
+   * A chat turn's prompt-cache scope (see PromptCachePrefixMonitor.createTurnScope). A
+   * compaction also drops the workspace's keep-warm prefix: the summary replaces it.
+   */
   createPromptCacheTurnScope(
     workspaceId: string,
     recorder: TimelineRecorder
   ): PromptCacheTurnScope {
-    return this.promptCachePrefixMonitor.createTurnScope(workspaceId, recorder);
+    return this.promptCachePrefixMonitor.createTurnScope(workspaceId, recorder, () =>
+      this.oauthServices?.promptCacheKeepWarm?.service.forget(workspaceId)
+    );
+  }
+
+  /**
+   * The inner fetch of an Anthropic chat wire, with its requests captured for prompt-cache
+   * keep-warm while that experiment is on: chat turns only (a prompt-cache scope), with cache
+   * markers, on a model Xum can price (the spend cap needs prices). A refresh goes through the
+   * same fetch, so a route that sets fresh auth per call (Coder) sets it on refreshes too, and
+   * it moves the prefix monitor's baseline to its start.
+   */
+  private keepWarmFetch(
+    baseFetch: typeof fetch,
+    opts: CreateModelOptions | undefined,
+    identity: Omit<PromptCacheRouteIdentity, "endpoint">,
+    cacheTtl: AnthropicCacheTtlSource,
+    injectCacheControl: boolean
+  ): typeof fetch {
+    const binding = this.oauthServices?.promptCacheKeepWarm;
+    const scope = opts?.promptCacheScope;
+    if (
+      binding == null ||
+      scope == null ||
+      !injectCacheControl ||
+      !binding.isEnabled() ||
+      !canPricePromptCache(identity.modelString)
+    ) {
+      return baseFetch;
+    }
+    const monitor = this.promptCachePrefixMonitor;
+    const refreshFn = async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1]
+    ): Promise<Response> => {
+      const startedAt = Date.now();
+      const response = await baseFetch(input, init);
+      if (response.ok) {
+        monitor.refreshed(
+          scope.workspaceId,
+          { ...identity, endpoint: requestEndpoint(requestUrlOf(input)) },
+          startedAt
+        );
+      }
+      return response;
+    };
+    return binding.service.wrapFetch(baseFetch, {
+      workspaceId: scope.workspaceId,
+      route: identity.route,
+      modelString: identity.modelString,
+      scope,
+      ttl: () => wireCacheTtl(cacheTtl),
+      refreshFetch: Object.assign(refreshFn, baseFetch) as typeof fetch,
+    });
   }
 
   /**
@@ -2421,7 +2492,13 @@ export class ProviderModelFactory {
                 apiKey: isolatedApiKey,
                 headers: { ...muxAttributionHeaders },
                 fetch: wrapFetchWithAnthropicCacheControl(
-                  customAdapterFetch,
+                  self.keepWarmFetch(
+                    customAdapterFetch,
+                    opts,
+                    customRoute,
+                    effectiveAnthropicCacheTtl,
+                    !disableBeta
+                  ),
                   effectiveAnthropicCacheTtl,
                   {
                     injectCacheControl: !disableBeta,
@@ -2471,7 +2548,13 @@ export class ProviderModelFactory {
           const anthropicRoute = { route: "anthropic", modelString };
           // Wrap for cache_control normalization; skip injection when beta features are off.
           const fetchWithCacheControl = wrapFetchWithAnthropicCacheControl(
-            baseFetch,
+            self.keepWarmFetch(
+              baseFetch,
+              opts,
+              anthropicRoute,
+              effectiveAnthropicCacheTtl,
+              !disableBeta
+            ),
             effectiveAnthropicCacheTtl,
             {
               injectCacheControl: !disableBeta,
@@ -3242,7 +3325,13 @@ export class ProviderModelFactory {
             // Same cache_control normalization as direct Anthropic:
             // the bridge forwards origin-shaped payloads to the real Anthropic API.
             const providerFetch = wrapFetchWithAnthropicCacheControl(
-              coderFetch,
+              self.keepWarmFetch(
+                coderFetch,
+                opts,
+                coderRoute,
+                effectiveAnthropicCacheTtl,
+                !disableBeta
+              ),
               effectiveAnthropicCacheTtl,
               {
                 injectCacheControl: !disableBeta,

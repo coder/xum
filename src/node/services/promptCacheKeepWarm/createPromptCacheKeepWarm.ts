@@ -1,0 +1,152 @@
+/**
+ * Builds the prompt-cache keep-warm service from Xum's own services: what will wake a
+ * workspace, what a refresh reply bills, and where that spend is recorded. The desktop layer
+ * passes the host; the provider model factory decides which wires the service sees.
+ */
+
+import type { AiSdkUsageLike } from "@/common/utils/tokens/usageHelpers";
+import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
+import { getModelStats } from "@/common/utils/tokens/modelStats";
+import { log } from "@/node/services/log";
+import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import type { HeartbeatContextMode, WakeSignals } from "./policy";
+import { PromptCacheKeepWarm, type CacheUsage } from "./promptCacheKeepWarm";
+
+export const PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE = "prompt_cache_keep_warm";
+
+/** The services the keep-warm reads. Each lookup is cheap; none may block a turn. */
+export interface PromptCacheKeepWarmHost {
+  /** Defaults to the host clock with unref'd timers. */
+  clock?: HostClock;
+  /** The experiment: while it is off nothing counts as pending, so no refresh leaves. */
+  isEnabled(): boolean;
+  /** A turn is preparing, streaming or completing. */
+  isTurnInProgress(workspaceId: string): boolean;
+  /** A live child task, workspace turn or workflow run this workspace owns. */
+  hasTaskOwnedWork(workspaceId: string): Promise<boolean>;
+  armedMonitorCount(workspaceId: string): number;
+  msUntilNextHeartbeat(workspaceId: string, nowMs: number): number | null;
+  heartbeatContextMode(workspaceId: string): HeartbeatContextMode | undefined;
+  /** Records a refresh's usage as headless spend and publishes it. */
+  recordUsage(
+    workspaceId: string,
+    modelString: string,
+    usage: AiSdkUsageLike,
+    providerMetadata: Record<string, unknown>
+  ): Promise<void>;
+}
+
+const NOTHING_PENDING: WakeSignals = {
+  turnInProgress: false,
+  taskOwnedWork: false,
+  armedMonitors: 0,
+  heartbeat: null,
+};
+
+/** What will wake the workspace now; nothing when the experiment is off or a lookup fails. */
+export async function readWakeSignals(
+  host: PromptCacheKeepWarmHost,
+  workspaceId: string,
+  nowMs: number
+): Promise<WakeSignals> {
+  try {
+    if (!host.isEnabled()) return NOTHING_PENDING;
+    const msUntilHeartbeat = host.msUntilNextHeartbeat(workspaceId, nowMs);
+    return {
+      turnInProgress: host.isTurnInProgress(workspaceId),
+      taskOwnedWork: await host.hasTaskOwnedWork(workspaceId),
+      armedMonitors: host.armedMonitorCount(workspaceId),
+      heartbeat:
+        msUntilHeartbeat == null
+          ? null
+          : {
+              atMs: nowMs + msUntilHeartbeat,
+              contextMode: host.heartbeatContextMode(workspaceId) ?? "normal",
+            },
+    };
+  } catch (error) {
+    log.debug("Prompt cache keep-warm could not read the workspace's pending wakes", {
+      workspaceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return NOTHING_PENDING;
+  }
+}
+
+/** A Messages API usage in the AI SDK shape Xum's usage helpers read (input counts the cache). */
+export function aiSdkUsageOf(usage: CacheUsage): {
+  usage: AiSdkUsageLike;
+  providerMetadata: Record<string, unknown>;
+} {
+  return {
+    usage: {
+      inputTokens: usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens,
+      outputTokens: usage.outputTokens,
+      inputTokenDetails: {
+        noCacheTokens: usage.inputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+      },
+    },
+    providerMetadata: {
+      anthropic: {
+        cacheCreationInputTokens: usage.cacheWriteTokens,
+        cacheCreation1hInputTokens: usage.cacheWrite1hTokens,
+      },
+    },
+  };
+}
+
+/** Whether Xum knows the model's prices: without them a wait's refresh spend has no cap. */
+export function canPricePromptCache(modelString: string): boolean {
+  return getModelStats(modelString) !== null;
+}
+
+/**
+ * What a reply with this usage bills, in nano-dollars, at the model's list prices. NaN when a
+ * price is unknown: NaN fails every budget comparison, so such a prefix is never refreshed.
+ */
+export function priceCacheUsage(modelString: string, usage: CacheUsage): number {
+  const sdk = aiSdkUsageOf(usage);
+  const display = createDisplayUsage(sdk.usage, modelString, sdk.providerMetadata);
+  if (display === undefined) return Number.NaN;
+  const parts = [
+    display.input,
+    display.cached,
+    display.cacheCreate,
+    display.output,
+    display.reasoning,
+  ];
+  let usd = 0;
+  for (const part of parts) {
+    if (part.tokens > 0 && part.cost_usd === undefined) return Number.NaN;
+    usd += part.cost_usd ?? 0;
+  }
+  return Math.round(usd * 1e9);
+}
+
+/** The host clock whose timers never keep the process alive: a refresh is never worth that. */
+export const UNREF_CLOCK: HostClock = {
+  nowMs: () => nodeClock.nowMs(),
+  setTimer: (fn, ms) => nodeClock.setTimer(fn, ms, { unref: true }),
+};
+
+export function createPromptCacheKeepWarm(host: PromptCacheKeepWarmHost): PromptCacheKeepWarm {
+  return new PromptCacheKeepWarm({
+    clock: host.clock ?? UNREF_CLOCK,
+    wakeSignals: (workspaceId, nowMs) => readWakeSignals(host, workspaceId, nowMs),
+    priceUsage: priceCacheUsage,
+    recordSpend: (workspaceId, modelString, usage) => {
+      const sdk = aiSdkUsageOf(usage);
+      // Nothing waits on this write (the refresh already happened), so a failure is logged.
+      void host
+        .recordUsage(workspaceId, modelString, sdk.usage, sdk.providerMetadata)
+        .catch((error: unknown) => {
+          log.warn("Prompt cache keep-warm could not record a refresh's usage", {
+            workspaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    },
+  });
+}
