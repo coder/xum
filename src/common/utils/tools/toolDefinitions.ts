@@ -646,7 +646,8 @@ export const TaskAwaitToolArgsSchema = z
       .nullish()
       .default(600)
       .describe(
-        "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active."
+        "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active." +
+          " A wait past the provider's prompt-cache lifetime (5 minutes by default on Anthropic) makes the next step re-send the conversation uncached: prefer 240 or less and call again, or end the turn when a wake-up will follow."
       ),
     min_completed: z
       .number()
@@ -3389,7 +3390,8 @@ export const TOOL_DEFINITIONS = {
     resultSchema: HeartbeatToolResultSchema,
     description:
       "Read (get), configure (set) or remove (unset) this workspace's scheduled heartbeat. " +
-      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them).",
+      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them). " +
+      "Each heartbeat re-sends the conversation, usually uncached: prefer the longest useful interval.",
     schema: HeartbeatToolArgsSchema,
   },
   todo_write: {
