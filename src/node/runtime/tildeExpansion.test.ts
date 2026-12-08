@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import { spawnSync } from "child_process";
 import * as os from "os";
 import * as path from "path";
 import { getXumHome } from "@/common/constants/paths";
-import { expandTilde } from "./tildeExpansion";
+import { expandTilde, quoteForSSH } from "./tildeExpansion";
 
 function withExplicitRoot(vars: { XUM_ROOT?: string; MUX_ROOT?: string }, run: () => void): void {
   const originalXumRoot = process.env.XUM_ROOT;
@@ -81,5 +82,26 @@ describe("expandTilde", () => {
     withExplicitRoot({ MUX_ROOT: testLegacyRoot }, () => {
       expect(expandTilde("~/.cmux/src/project")).toBe(path.join(testLegacyRoot, "src", "project"));
     });
+  });
+});
+
+describe("quoteForSSH", () => {
+  it("quotes a path so that bash reads back the exact path", () => {
+    const paths = [
+      "/abs/path",
+      "/my docs/readme.md",
+      '/a "quoted" name',
+      "/cost $HOME and $PATH",
+      "/run `id` and $(id)",
+      "/back\\slash\\",
+      "~/stays/a/name",
+      "/it's/here",
+    ];
+    for (const filePath of paths) {
+      const printed = spawnSync("bash", ["-c", `printf %s ${quoteForSSH(filePath)}`], {
+        encoding: "utf8",
+      });
+      expect(printed.stdout).toBe(filePath);
+    }
   });
 });
