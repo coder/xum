@@ -944,28 +944,31 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
   return trimmed;
 }
 
-/** Whether an even number of a frame's quotes stand in a value before `pos` (see `closesAtKey`). */
+/** Whether a value holds an even number of quotes like its close before `pos` (see `closesAtKey`). */
 interface QuoteParity {
   pos: number;
   even: boolean;
 }
 
 /**
- * True when the frame closes at `at`, where a value ends and a key's quoted value opens with the
- * same quote, as a shell reads the quotes: behind an even number of the frame's quotes since the
- * value's start. The key's closing quote opens the frame again, and the shell glues what follows
- * onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader takes `"\n` for a
- * close and a line break). The reader reads on past a quote that a value character follows
- * (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: behind an odd number, the quote
- * at `at` opens a quoted segment of the argument, the key's value, and the text behind its close
- * stays. `parity` goes on from where the last call stopped, so each quote is counted once.
+ * True when the quote at `at`, where a value ends at its frame's close and a key's quoted value
+ * opens, closes the frame as a shell reads the quotes: behind an even number of quotes like it, at
+ * its depth, since the value's start. The key's closing quote opens the frame again, and the shell
+ * glues what follows onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader
+ * takes `"\n` for a close and a line break). The reader reads on past a quote that a value
+ * character follows (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: behind an
+ * odd number, the quote at `at` opens a quoted segment of the argument, the key's value, and the
+ * text behind its close stays. A value meets only its own frame's closes, so the quote is the same
+ * on each call, and `parity` goes on from where the last call stopped: each quote counts once.
  */
-function closesAtKey(text: string, at: number, frame: Frame, parity: QuoteParity): boolean {
+function closesAtKey(text: string, at: number, parity: QuoteParity): boolean {
+  const depthRun = runLength(text, at);
+  const quote = text.charAt(at + depthRun);
   for (;;) {
     const run = runLength(text, parity.pos);
     // A run that reaches `at` is the close's own.
     if (parity.pos + run >= at) return parity.even;
-    if (text.charAt(parity.pos + run) === frame?.quote && isDepthRun(run, frame.run)) {
+    if (text.charAt(parity.pos + run) === quote && isDepthRun(run, depthRun)) {
       parity.even = !parity.even;
     }
     parity.pos += run + 1;
@@ -1002,7 +1005,7 @@ function readThroughKeys(
     const index = lastAtOrBefore(keys.starts, at);
     const key = keys.spans[index];
     if (index < first || at >= key.at + key.removed) return at;
-    if (key.at === at && !closesAtKey(text, at, frame, parity)) return at;
+    if (key.at === at && !closesAtKey(text, at, parity)) return at;
     at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
   }
 }
