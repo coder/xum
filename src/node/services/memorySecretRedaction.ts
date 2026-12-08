@@ -24,10 +24,14 @@ export const REDACTED = "[redacted]";
 /** The marker without its closing bracket: what a value pattern that stops before `]` reads of it. */
 const MARKER_HEAD = /^\[redacted$/i;
 
-/** What a pass did to the text it read: `removed` characters at `at` became `added` ones. */
-interface Edit {
+/** A span of a text that the marker goes over: `removed` characters at `at`. */
+interface Span {
   at: number;
   removed: number;
+}
+
+/** What a pass did to the text it read: `removed` characters at `at` became `added` ones. */
+interface Edit extends Span {
   added: number;
 }
 
@@ -57,8 +61,8 @@ function followPositions(positions: number[], edits: Edit[]): number[] {
  */
 function writeMarkers(
   text: string,
-  first: Edit[],
-  second: Edit[]
+  first: readonly Span[],
+  second: readonly Span[]
 ): { text: string; edits: Edit[] } {
   const edits: Edit[] = [];
   for (const span of [...first, ...second].sort((a, b) => a.at - b.at)) {
@@ -66,7 +70,7 @@ function writeMarkers(
     if (last !== undefined && span.at <= last.at + last.removed) {
       last.removed = Math.max(last.removed, span.at + span.removed - last.at);
     } else {
-      edits.push({ ...span });
+      edits.push({ at: span.at, removed: span.removed, added: REDACTED.length });
     }
   }
   const parts: string[] = [];
@@ -93,32 +97,32 @@ function lastAtOrBefore(values: readonly number[], value: number): number {
 
 /**
  * Where each position of the text that `edits` wrote (in order and apart, as `writeMarkers` returns
- * them) was before them. A span's edge inside a marker that the edits wrote moves out to the edge
- * of what the marker replaced, so a span over part of a marker covers all that it stands for: a
- * span's start is in the marker that starts at or before it, and its `end` in the one before it.
+ * them) was before them: a position at a marker's end or past it moved with that marker. So the end
+ * of a value that a pair's marker ends (`Cookie: ... token=[redacted]`) stands at the end of what the
+ * marker replaced. A position inside a marker has no place before it; no read has one, since a
+ * name and a value start outside the markers and a value ends at its frame's close, at the end of
+ * its line or at the end of a marker.
  */
-function positionsBefore(edits: readonly Edit[]): (position: number, end: boolean) => number {
-  // Where each marker starts in the edited text.
-  const starts: number[] = [];
+function positionsBefore(edits: readonly Edit[]): (position: number) => number {
+  // Where each marker ends in the edited text, and how far the text after it moved.
+  const ends: number[] = [];
+  const shifts: number[] = [];
   let shift = 0;
   for (const edit of edits) {
-    starts.push(edit.at + shift);
     shift += edit.added - edit.removed;
+    ends.push(edit.at + edit.removed + shift);
+    shifts.push(shift);
   }
-  return (position, end) => {
-    const index = lastAtOrBefore(starts, end ? position - 1 : position);
-    if (index === -1) return position;
-    const edit = edits[index];
-    const past = position - starts[index] - edit.added;
-    if (past < (end ? 1 : 0)) return end ? edit.at + edit.removed : edit.at;
-    return edit.at + edit.removed + past;
+  return (position) => {
+    const index = lastAtOrBefore(ends, position);
+    return index === -1 ? position : position - shifts[index];
   };
 }
 
 /** `span` of the edited text as a span of the text before, by `before` (see `positionsBefore`). */
-function spanBefore(span: Edit, before: (position: number, end: boolean) => number): Edit {
-  const at = before(span.at, false);
-  return { at, removed: before(span.at + span.removed, true) - at, added: REDACTED.length };
+function spanBefore(span: Span, before: (position: number) => number): Span {
+  const at = before(span.at);
+  return { at, removed: before(span.at + span.removed) - at };
 }
 
 /**
@@ -309,12 +313,12 @@ const SECRET_KEY_VALUE_PATTERN = new RegExp(
 );
 
 /** Where the marker goes over each key pair's value in `text`, in order; the key stays. */
-function keyValueEdits(text: string, onRemoved: (removed: string) => void): Edit[] {
-  const edits: Edit[] = [];
+function keyValueEdits(text: string, onRemoved: (removed: string) => void): Span[] {
+  const edits: Span[] = [];
   for (const match of text.matchAll(SECRET_KEY_VALUE_PATTERN)) {
     const at = match.index + match[1].length;
     onRemoved(match[0].slice(match[1].length));
-    edits.push({ at, removed: match[0].length - match[1].length, added: REDACTED.length });
+    edits.push({ at, removed: match[0].length - match[1].length });
   }
   return edits;
 }
@@ -929,7 +933,7 @@ interface HeaderRead {
   at: number;
   frame: Frame;
   /** Where the marker goes over its value, and over the values that names inside it start. */
-  edits: Edit[];
+  edits: Span[];
   /** What those markers take out. */
   removed: string[];
 }
@@ -956,7 +960,7 @@ function readCookieHeaders(text: string): HeaderRead[] {
     const end = endBeforeBlanks(text, start, valueEnd);
     const removed = text.slice(start, end);
     if (removed === "" || removed === REDACTED) return;
-    read.edits.push({ at: start, removed: end - start, added: REDACTED.length });
+    read.edits.push({ at: start, removed: end - start });
     read.removed.push(removed);
     state.redactedEnd = end;
   };
@@ -990,20 +994,15 @@ function readCookieHeaders(text: string): HeaderRead[] {
   return reads;
 }
 
-/** True when `a` is the frame `b`: the same quote at the same depth, a shell argument or not. */
-function sameFrame(a: Frame | undefined, b: Frame): boolean {
-  if (a === undefined) return false;
-  if (a === null || b === null) return a === b;
-  return a.quote === b.quote && a.run === b.run && Boolean(a.shell) === Boolean(b.shell);
-}
-
 /**
- * The reads of the key pass's output, as main's reader read it, that no read of the shared text
- * stands for, with their edits mapped onto the shared text. A header the shared text has no read
- * of, or reads in another frame, counts: the key's value can be the character a header's frame is
- * read from (behind `password=:` a quote opens an item, behind `password=[redacted]` it does not).
- * Where the frames agree, the shared text's read stands, since there a key's marker can hide the
- * quote that ends the header's value (`"Cookie: a"=token=" <value>" url` keeps ` url`).
+ * The reads of the key pass's output, as main's reader read it, of the headers that it reads raw and
+ * the shared text reads in a quoted frame or not at all, with their edits mapped onto the shared
+ * text. The key's value can be the character a header's frame is read from: behind `password=:` a
+ * quote opens an item, whose value ends at its quote or at an escaped line break, and behind
+ * `password=[redacted]` it opens nothing, so the value runs on to the end of its line. A header that
+ * a value around it hides from the shared reader counts too (`get` gives `undefined`, not `null`,
+ * for it). Elsewhere the shared text's read stands, as the other passes expect: there a key's marker
+ * can hide what ends the header's value (`"Cookie: a"=token=" <value>" url` keeps ` url`).
  */
 function readsBehindKeys(
   shared: readonly HeaderRead[],
@@ -1012,9 +1011,9 @@ function readsBehindKeys(
   const frames = new Map(shared.map((read) => [read.at, read.frame]));
   const before = positionsBefore(afterKeys.edits);
   return readCookieHeaders(afterKeys.text).flatMap((read) =>
-    sameFrame(frames.get(before(read.at, false)), read.frame)
-      ? []
-      : [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }]
+    frames.get(before(read.at)) !== null && read.frame === null
+      ? [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }]
+      : []
   );
 }
 
