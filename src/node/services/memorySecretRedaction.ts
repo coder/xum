@@ -944,6 +944,28 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
   return trimmed;
 }
 
+/**
+ * Where a value that ends at `end` ends once read through the keys' values (`keys`, in order and
+ * apart, starting at `starts`). A value cannot end inside a key's value, which the key pass reads
+ * whole (a quoted value across a line break, `Cookie: a"password="foo\nbar" <value>`): the value goes
+ * on behind the key's value to its frame's end, as main's reader read it behind the key's marker.
+ * Only the last key that starts before the end can hold it.
+ */
+function readThroughKeys(
+  text: string,
+  keys: readonly Span[],
+  starts: readonly number[],
+  end: number,
+  frame: Frame
+): number {
+  let at = end;
+  for (;;) {
+    const key = keys[lastAtOrBefore(starts, at - 1)];
+    if (key === undefined || at >= key.at + key.removed) return at;
+    at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
+  }
+}
+
 /** A cookie header the reader read: where its name starts, and the frame its value sits in. */
 interface HeaderRead {
   at: number;
@@ -955,7 +977,9 @@ interface HeaderRead {
 }
 
 /**
- * Each cookie header in `text`, in order, and where the marker goes over its value.
+ * Each cookie header in `text`, in order, and where the marker goes over its value. A value reads
+ * on through the key pass's values in `text` (`keys`, see `readThroughKeys`); with none, it is read
+ * as main's reader read it.
  *
  * A header name inside a value starts a value of its own. Read past, the name would hide that value
  * from the reader, and the marker over the value around it would hide the name from every other
@@ -972,18 +996,6 @@ function readCookieHeaders(text: string, keys: readonly Span[] = []): HeaderRead
   const state = emptyHint();
   const reads: HeaderRead[] = [];
   const keyStarts = keys.map((key) => key.at);
-  // A value cannot end inside a key's value, which the key pass reads whole (a quoted value across a
-  // line break, `Cookie: a"password="foo\nbar" <value>`): the value goes on behind the key's value,
-  // to its frame's end, as main's reader read it behind the key's marker. The keys are in order and
-  // apart, so only the last one that starts before the end can hold it.
-  const throughKeys = (valueEnd: number, frame: Frame): number => {
-    let end = valueEnd;
-    for (;;) {
-      const key = keys[lastAtOrBefore(keyStarts, end - 1)];
-      if (key === undefined || end >= key.at + key.removed) return end;
-      end = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
-    }
-  };
   const take = (read: HeaderRead, start: number, valueEnd: number): void => {
     // Trailing blanks stay, so `Cookie: [redacted] ` reads back as the marker.
     const end = endBeforeBlanks(text, start, valueEnd);
@@ -1004,7 +1016,7 @@ function readCookieHeaders(text: string, keys: readonly Span[] = []): HeaderRead
       continue;
     }
     const value = readValue(text, header);
-    const end = throughKeys(value.end, header.frame);
+    const end = readThroughKeys(text, keys, keyStarts, value.end, header.frame);
     const read: HeaderRead = { at, frame: header.frame, edits: [], removed: [] };
     if (reach < end) {
       const inner = rawNameInside(text, header.valueStart, end);
