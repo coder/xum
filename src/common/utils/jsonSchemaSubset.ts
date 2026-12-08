@@ -25,7 +25,6 @@ export function formatJsonSchemaValidationErrors(
 const ajv = new Ajv({
   allErrors: true,
   strict: false,
-  validateSchema: true,
   addUsedSchema: false,
   ownProperties: true,
 });
@@ -59,7 +58,7 @@ function schemaError(path: string, message: string): SchemaFailure {
 function rootRuleError(
   schema: Record<string, unknown>,
   workflow: boolean
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   if (workflow && schema.type !== "object") {
     return {
       path: "$.type",
@@ -73,7 +72,7 @@ function rootRuleError(
   if (workflow && (schema.anyOf !== undefined || schema.oneOf !== undefined)) {
     return { path: "$", message: "A workflow schema root must not be anyOf or oneOf" };
   }
-  return null;
+  return undefined;
 }
 
 /**
@@ -118,7 +117,7 @@ function checkSchema(
   }
   const structureError =
     rootRuleError(schema, workflow) ?? findUnsupportedStructure(schema, workflow);
-  if (structureError != null) {
+  if (structureError !== undefined) {
     return { success: false, errors: [structureError] };
   }
 
@@ -347,20 +346,25 @@ function branchDeclaresProperties(branch: unknown): boolean {
 
 /** Whether a node is typed object, itself or, when it states no type, through an allOf branch. */
 function objectTyped(node: unknown): boolean {
-  if (!isPlainRecord(node)) return false;
-  if (node.type !== undefined) return isObjectType(node.type);
-  return Array.isArray(node.allOf) && node.allOf.some(objectTyped);
+  return (
+    isPlainRecord(node) &&
+    (node.type !== undefined
+      ? isObjectType(node.type)
+      : Array.isArray(node.allOf) && node.allOf.some(objectTyped))
+  );
 }
 
 /** Property names a node declares, itself and through allOf. */
-function declaredPropertyNames(node: unknown, names = new Set<string>()): Set<string> {
-  if (!isPlainRecord(node)) return names;
-  if (isPlainRecord(node.properties)) {
-    for (const name of Object.keys(node.properties)) names.add(name);
-  }
-  if (Array.isArray(node.allOf)) {
-    for (const branch of node.allOf) declaredPropertyNames(branch, names);
-  }
+function declaredPropertyNames(node: Record<string, unknown>): Set<string> {
+  const names = new Set<string>();
+  const collect = (inner: unknown): void => {
+    if (!isPlainRecord(inner)) return;
+    if (isPlainRecord(inner.properties)) {
+      for (const name of Object.keys(inner.properties)) names.add(name);
+    }
+    if (Array.isArray(inner.allOf)) inner.allOf.forEach(collect);
+  };
+  collect(node);
   return names;
 }
 
@@ -387,13 +391,16 @@ interface SchemaPosition {
 }
 
 /** The first rule a node breaks on its own: `$ref`, a later-draft keyword. */
-function nodeError(node: Record<string, unknown>, path: string): JsonSchemaValidationError | null {
+function nodeError(
+  node: Record<string, unknown>,
+  path: string
+): JsonSchemaValidationError | undefined {
   if (Object.hasOwn(node, "$ref")) {
     return { path, message: "$ref is not supported in workflow schemas" };
   }
   const later = LATER_DRAFT_KEYWORDS.find((keyword) => Object.hasOwn(node, keyword));
   return later === undefined
-    ? null
+    ? undefined
     : { path: `${path}.${later}`, message: `${later} is not supported (draft-07 only)` };
 }
 
@@ -406,7 +413,7 @@ function workflowNodeError(
   walk: StructureWalk,
   node: Record<string, unknown>,
   at: SchemaPosition
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   return (
     countedNestingError(walk, node, at) ??
     compositionError(node, at.path) ??
@@ -419,7 +426,7 @@ function countedNestingError(
   walk: StructureWalk,
   node: Record<string, unknown>,
   at: SchemaPosition
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   if (isPlainRecord(node.properties)) {
     if (at.nesting + 1 > MAX_PROPERTY_NESTING) {
       return { path: at.path, message: "Schema nests properties more than 10 levels deep" };
@@ -429,7 +436,7 @@ function countedNestingError(
   if (Array.isArray(node.enum)) {
     walk.enumValues += node.enum.length;
   }
-  return null;
+  return undefined;
 }
 
 /**
@@ -439,7 +446,7 @@ function countedNestingError(
 function compositionError(
   node: Record<string, unknown>,
   path: string
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   if (Array.isArray(node.anyOf) && Array.isArray(node.oneOf)) {
     return { path, message: "A schema must not hold both anyOf and oneOf" };
   }
@@ -450,16 +457,16 @@ function compositionError(
         "An anyOf/oneOf beside properties must not declare properties; move them into the object",
     };
   }
-  return null;
+  return undefined;
 }
 
 function undeclaredRequiredError(
   node: Record<string, unknown>,
   at: SchemaPosition
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   const undeclared = at.reach === "strict" ? undeclaredRequiredName(node) : undefined;
   return undeclared === undefined
-    ? null
+    ? undefined
     : {
         path: `${at.path}.required`,
         message: `Required property "${undeclared}" must be declared in properties`,
@@ -470,15 +477,15 @@ function structureError(
   walk: StructureWalk,
   node: unknown,
   at: SchemaPosition
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   if (at.depth > MAX_SCHEMA_DEPTH) {
     return { path: at.path, message: "Schema is too deeply nested" };
   }
   if (!isPlainRecord(node)) {
-    return null;
+    return undefined;
   }
   const error =
-    nodeError(node, at.path) ?? (walk.workflow ? workflowNodeError(walk, node, at) : null);
+    nodeError(node, at.path) ?? (walk.workflow ? workflowNodeError(walk, node, at) : undefined);
   return error ?? childStructureError(walk, node, at);
 }
 
@@ -486,7 +493,7 @@ function childStructureError(
   walk: StructureWalk,
   node: Record<string, unknown>,
   at: SchemaPosition
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   for (const child of subschemaEntries(node)) {
     const error = structureError(walk, child.schema, {
       path: at.path + child.path,
@@ -494,9 +501,9 @@ function childStructureError(
       nesting: child.keyword === "properties" ? at.nesting + 1 : at.nesting,
       reach: childReach(at.reach, child.keyword, node),
     });
-    if (error != null) return error;
+    if (error !== undefined) return error;
   }
-  return null;
+  return undefined;
 }
 
 /**
@@ -507,10 +514,10 @@ function childStructureError(
 function findUnsupportedStructure(
   root: Record<string, unknown>,
   workflow: boolean
-): JsonSchemaValidationError | null {
+): JsonSchemaValidationError | undefined {
   const walk: StructureWalk = { workflow, properties: 0, enumValues: 0 };
   const error = structureError(walk, root, { path: "$", depth: 0, nesting: 0, reach: "strict" });
-  if (error != null) {
+  if (error !== undefined) {
     return error;
   }
   if (walk.properties > MAX_PROPERTIES) {
@@ -519,7 +526,7 @@ function findUnsupportedStructure(
   if (walk.enumValues > MAX_ENUM_VALUES) {
     return { path: "$", message: "Schema has more than 1000 enum values" };
   }
-  return null;
+  return undefined;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
