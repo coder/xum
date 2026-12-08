@@ -1,0 +1,151 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// The local row a send shows from the tap until the server's row for it arrives.
+@MainActor
+struct SendingRowTests {
+    private struct Refused: Error {}
+
+    private func store(_ server: FakeServer, refuseBeginSend: @escaping () -> Bool = { false }) -> ChatStore {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { p, b in
+                              if p == "drafts/beginSend", refuseBeginSend() { throw Refused() }
+                              return try await server.call(p, b)
+                          })
+        s.draft.retryDelay = { _ in .milliseconds(1) }
+        s.apply(["type": "caught-up"])
+        return s
+    }
+
+    private func settle() async {
+        for _ in 0..<40 { await Task.yield() }
+    }
+
+    private func send(_ s: ChatStore, _ text: String, attachments: [DraftAttachment] = []) -> Task<Void, Error> {
+        s.draft.setText(text)
+        return Task { try await s.send(text, attachments: attachments, model: "m", agentId: "exec", thinking: nil) }
+    }
+
+    /// What the transcript lists, in order.
+    private func transcript(_ s: ChatStore) -> [(role: ChatRole, text: String, sending: Bool)] {
+        (s.messages + s.sendingMessages).map { ($0.role, $0.text, $0.sendingId != nil) }
+    }
+
+    private func userRow(_ id: String, _ text: String, sendIds: [String], seq: Int = 1) -> JSONValue {
+        ["type": "message", "id": .string(id), "role": "user", "parts": [["type": "text", "text": .string(text)]],
+         "metadata": ["historySequence": .number(Double(seq)), "sendIds": .array(sendIds.map { .string($0) })]]
+    }
+
+    private func sendId(_ server: FakeServer, _ i: Int = 0) throws -> String {
+        try #require(server.bodies("drafts/beginSend")[i]["pendingSend"]?["sendId"]?.string)
+    }
+
+    @Test func aSendShowsAtOnceAndItsServerRowTakesItsPlace() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        let sending = send(s, "fix the test", attachments: [image])
+        await settle()
+        try await sending.value
+        #expect(s.draft.text.isEmpty)
+        #expect(transcript(s).map(\.text) == ["fix the test"])
+        #expect(transcript(s).map(\.sending) == [true])
+        #expect(s.sendingMessages.first?.files.map(\.isImage) == [true])
+        s.apply(userRow("u1", "fix the test", sendIds: [try sendId(server)]))
+        #expect(transcript(s).map(\.text) == ["fix the test"])
+        #expect(transcript(s).map(\.sending) == [false])
+        server.finishSend()
+    }
+
+    /// The reply to sendMessage can come before the row (a proxy that buffers the event stream):
+    /// the send is accepted and gone from the draft, but its row is not on screen yet.
+    @Test func anAcceptedSendStaysUntilItsRowArrives() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.statuses[id] = "accepted"
+        server.finishSend()
+        await settle()
+        #expect(!s.draft.retains(id))
+        #expect(transcript(s).map(\.sending) == [true])
+        s.apply(userRow("u1", "hello", sendIds: [id]))
+        #expect(transcript(s).map(\.sending) == [false])
+    }
+
+    @Test func aSendTheDraftCouldNotTakeShowsNoRowAndKeepsItsText() async throws {
+        let server = FakeServer()
+        let s = store(server, refuseBeginSend: { true })
+        _ = try? await send(s, "hello").value
+        await settle()
+        #expect(transcript(s).isEmpty)
+        #expect(s.notSent != nil)
+        #expect(s.draft.text == "hello")
+    }
+
+    @Test func aSendTheServerDidNotTakeLeavesTheTranscriptAndReturnsItsText() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        #expect(transcript(s).count == 1)
+        server.statuses[try sendId(server)] = "not-accepted"
+        server.sendReply = .failure(Refused())
+        server.finishSend()
+        await settle()
+        #expect(transcript(s).isEmpty)
+        #expect(s.notSent != nil)
+        #expect(s.draft.text == "hello")
+    }
+
+    @Test func aSendWhileATurnRunsGoesToTheQueueNotTheTranscript() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "one").value
+        #expect(s.isStreaming)
+        try await send(s, "two").value
+        #expect(transcript(s).map(\.text) == ["one"])
+        server.finishSend()
+    }
+
+    @Test func aSendTheServerQueuesMovesToTheQueuedDock() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "one").value
+        let id = try sendId(server)
+        s.apply(["type": "queued-message-changed", "workspaceId": "ws", "hasQueuedMessages": true, "queuedMessages": ["one"],
+                 "displayText": "one", "sendIds": [.string(id)], "fileParts": []])
+        #expect(transcript(s).isEmpty)
+        #expect(s.queued != nil)
+        server.finishSend()
+    }
+
+    /// A reconnect keeps the last transcript on screen until the replay catches up: the send's
+    /// row stays until the replay that holds its server row is shown.
+    @Test func aReplayThatBringsTheRowSwapsItInAtCaughtUp() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        s.beginReplay()
+        s.apply(userRow("u1", "hello", sendIds: [id]))
+        #expect(transcript(s).map(\.sending) == [true])
+        s.apply(["type": "caught-up"])
+        #expect(transcript(s).map(\.text) == ["hello"])
+        #expect(transcript(s).map(\.sending) == [false])
+        server.finishSend()
+    }
+
+    @Test func aTurnThatEndsWithoutTheRowDropsASendTheDraftLetGo() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        s.apply(["type": "stream-abort", "messageId": "a1"])
+        #expect(s.sendingMessages.count == 1)
+        server.statuses[try sendId(server)] = "accepted"
+        server.finishSend()
+        await settle()
+        s.apply(["type": "stream-abort", "messageId": "a1"])
+        #expect(s.sendingMessages.isEmpty)
+    }
+}

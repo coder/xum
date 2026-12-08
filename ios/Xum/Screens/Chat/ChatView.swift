@@ -451,7 +451,7 @@ struct ChatView: View {
     /// The transcript follows the end while the reader is there (a streamed reply stays in
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
-        let messages = SpecialMessage.foldingPeerTriggers(store.messages)
+        let messages = SpecialMessage.foldingPeerTriggers(store.messages) + store.sendingMessages
         let context = RowContext(
             inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
@@ -624,7 +624,7 @@ struct ChatView: View {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             VStack(spacing: 6) {
-                if !shown.text.isEmpty { UserBubble(text: shown.text) }
+                if !shown.text.isEmpty { UserBubble(text: shown.text, sending: m.sendingId != nil) }
                 if !images.isEmpty {
                     ImageThumbnailRow(parts: images)
                         .frame(maxWidth: 300, alignment: .trailing)

@@ -535,9 +535,11 @@ final class ComposerDraft {
     /// staged-file notice or a skill invocation overrides it) with the attachments' file parts.
     /// Returns once the draft holds the send (the composer is usable again at once); throws only
     /// when nothing was taken. Whether the backend accepted it arrives later through the draft, and
-    /// `onNotAccepted` says why it did not.
+    /// `onNotAccepted` says why it did not. `taken` runs with the send's id in the step that clears
+    /// the composer.
     @discardableResult
-    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue]) async throws -> String? {
+    func send(text sentText: String, message: String? = nil, attachments sent: [DraftAttachment] = [], options: [String: JSONValue],
+              taken onTaken: (String) -> Void = { _ in }) async throws -> String? {
         // The receiver lookup comes before the text leaves the composer, so a second tap while it
         // runs would send the same text again under another id.
         guard !lookingUpReceiver else { return nil }
@@ -582,6 +584,7 @@ final class ComposerDraft {
         // The composer shows what the user types from here on; the draft write takes the sent text.
         let after = typedAfter ? String(visible.dropFirst(sentText.count)) : edited ? visible : ""
         text = after
+        onTaken(sendId)
         edit += 1
         let taken = edit
         let missing = sent.filter { a in !attachments.contains { $0.id == a.id } }
