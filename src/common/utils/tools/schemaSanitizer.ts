@@ -471,9 +471,8 @@ export function sanitizeToolSchemaForOpenAI(tool: Tool): Tool {
 export const UNSANITIZED_TOOL = Symbol.for("xum.unsanitizedTool");
 
 /** The tool before sanitizeToolSchemaForOpenAI, or the tool itself. */
-export function unsanitizedTool(tool: unknown): unknown {
-  if (tool === null || typeof tool !== "object" || !(UNSANITIZED_TOOL in tool)) return tool;
-  return (tool as Record<symbol, unknown>)[UNSANITIZED_TOOL];
+export function unsanitizedTool(tool: Tool): unknown {
+  return UNSANITIZED_TOOL in tool ? (tool as Record<symbol, unknown>)[UNSANITIZED_TOOL] : tool;
 }
 
 /**
