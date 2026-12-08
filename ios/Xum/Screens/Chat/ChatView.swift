@@ -426,6 +426,7 @@ struct ChatView: View {
         var showSource = false
         var startHereDisabled = false
         var workBundleExpanded: Bool?
+        var unconfirmed = false
     }
 
     /// The rows that are not messages: error cards, the Interrupted line, the status line.
@@ -465,6 +466,12 @@ struct ChatView: View {
         return !(old?.sending == true && !new.sending)
     }
 
+    /// A reply's row waits for its first content: the empty row the server sends as the reply
+    /// starts took the list's row spacing and moved the user's message up (#8337).
+    static func showsRow(_ m: ChatMessage) -> Bool {
+        m.role != .assistant || !m.parts.isEmpty || m.compaction != nil || m.special != nil
+    }
+
     /// The transcript follows the end while the reader is there (a streamed reply stays in
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
@@ -496,9 +503,12 @@ struct ChatView: View {
         for (i, m) in messages.enumerated() {
             let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
                                  showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
-                                 workBundleExpanded: workBundleExpanded[m.id])
-            rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
-            if shown[m.id] == nil { shown[m.id] = value }
+                                 workBundleExpanded: workBundleExpanded[m.id],
+                                 unconfirmed: m.sendingId.map(store.draft.isUnconfirmed) ?? false)
+            if Self.showsRow(m) {
+                rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
+                if shown[m.id] == nil { shown[m.id] = value }
+            }
             let tail = m.id == tailId
             if let failure = m.failure {
                 add("error." + m.id, .error(failure, retry: tail ? store.autoRetry : nil, actionable: tail && turnOver,
@@ -642,7 +652,7 @@ struct ChatView: View {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             VStack(spacing: 6) {
-                if !shown.text.isEmpty { UserBubble(text: shown.text, sending: m.sendingId != nil) }
+                if !shown.text.isEmpty { UserBubble(text: shown.text, sending: m.sendingId != nil, unconfirmed: value.unconfirmed) }
                 if !images.isEmpty {
                     ImageThumbnailRow(parts: images)
                         .frame(maxWidth: 300, alignment: .trailing)
@@ -650,6 +660,7 @@ struct ChatView: View {
                 }
                 ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
                 ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
+                if value.unconfirmed { UnconfirmedSendFooter { store.draft.triggerResolution(afterStop: true) } }
             }
         } else {
             let elements = bodyElements(m)

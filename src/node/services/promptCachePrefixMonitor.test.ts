@@ -9,6 +9,7 @@ import {
 
 const SECRET_OUTPUT = "SECRET-FILE-CONTENTS ".repeat(800);
 const ENDPOINT = "https://api.anthropic.com/v1/messages";
+const FIVE_MINUTES = 5 * 60 * 1000;
 const ANTHROPIC = {
   route: "anthropic",
   modelString: "anthropic:claude-sonnet-5-5",
@@ -204,6 +205,57 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     now += 60 * 1000;
     await send(monitor, [{ scope: scope("row-9"), body: requestBody("changed again") }]);
     expect(events.map((event) => event.kind)).toEqual(["cache.cold_start", "cache.prefix_break"]);
+  });
+
+  test("an entry lives less than its TTL: a difference 1 ms before it is a break, at it a cold start", async () => {
+    const events: TimelineEventDraft[] = [];
+    let now = 0;
+    const monitor = new PromptCachePrefixMonitor(() => now);
+    const scope = () => monitor.createTurnScope("ws-1", recorderFor(events));
+    await send(monitor, [{ scope: scope(), body: requestBody("first") }]);
+    now = FIVE_MINUTES - 1;
+    await send(monitor, [{ scope: scope(), body: requestBody("second") }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break"]);
+    now += FIVE_MINUTES;
+    await send(monitor, [{ scope: scope(), body: requestBody("third") }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break", "cache.cold_start"]);
+  });
+
+  test("a keep-warm refresh renews the baseline's entry from its start, never backwards", async () => {
+    const events: TimelineEventDraft[] = [];
+    let now = 0;
+    const monitor = new PromptCachePrefixMonitor(() => now);
+    const scope = () => monitor.createTurnScope("ws-1", recorderFor(events));
+    // A refresh for an identity with no baseline has nothing to renew.
+    monitor.refreshed("ws-1", ANTHROPIC, 0);
+    await send(monitor, [{ scope: scope(), body: requestBody("first") }]);
+    monitor.refreshed("ws-1", ANTHROPIC, FIVE_MINUTES - 30_000);
+    monitor.refreshed("ws-1", ANTHROPIC, 0);
+    // Past the first request's TTL, inside the refresh's: the entry is alive, so a break.
+    now = FIVE_MINUTES + 60_000;
+    await send(monitor, [{ scope: scope(), body: requestBody("second") }]);
+    expect(events).toHaveLength(1);
+  });
+
+  test("past 128 baselines the least recent is dropped, and every other one still compares", async () => {
+    const events: TimelineEventDraft[] = [];
+    const monitor = new PromptCachePrefixMonitor();
+    const scope = () => monitor.createTurnScope("ws-1", recorderFor(events));
+    const identity = (n: number) => ({ ...ANTHROPIC, modelString: `anthropic:model-${n}` });
+    const fill = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i) => ({
+        scope: scope(),
+        body: requestBody("first"),
+        identity: identity(from + i),
+      }));
+    // 128 baselines: the first one is still tracked.
+    await send(monitor, fill(0, 128));
+    await send(monitor, [{ scope: scope(), body: requestBody("changed"), identity: identity(0) }]);
+    expect(events).toHaveLength(1);
+    // A 129th drops the least recent (model-1 now), which then has nothing to compare with.
+    await send(monitor, fill(128, 129));
+    await send(monitor, [{ scope: scope(), body: requestBody("changed"), identity: identity(1) }]);
+    expect(events).toHaveLength(1);
   });
 
   test("the TTL comes from cache markers, not from a ttl field in a tool schema", async () => {

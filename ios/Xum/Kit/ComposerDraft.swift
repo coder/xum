@@ -46,6 +46,18 @@ final class ComposerDraft {
     var unresolvedCount: Int { pendingSends.filter { isUnresolved($0.sendId) }.count }
     /// A send the backend did not accept, with its reason (its text is back in the composer).
     var onNotAccepted: ((_ reason: String, _ sendId: String) -> Void)?
+    /// Sends still unresolved when the retries ran out, until their receiver answers. They stay
+    /// pending: the backend holds them and removes one only on that answer, so the next lookup
+    /// (Retry, a reconnect, a reload, a new send) still settles them. Giving up locally could
+    /// send the text twice or lose it (#8338).
+    private var unconfirmedSendIds: Set<String> = []
+    private var retriesRanOut = false
+    var onUnconfirmed: ((_ sendIds: Set<String>) -> Void)?
+
+    /// The lookups for this send ran out and none is running: "Couldn't confirm", with Retry.
+    func isUnconfirmed(_ sendId: String) -> Bool {
+        retriesRanOut && unconfirmedSendIds.contains(sendId) && retains(sendId)
+    }
 
     static let retryLimit = 5
     static let writeDelay: Duration = .milliseconds(400)
@@ -690,6 +702,7 @@ final class ComposerDraft {
         if !retriesStopped || afterStop {
             retriesStopped = false
             retryAttempt = 0
+            retriesRanOut = false
         }
         Task { await resolve() }
     }
@@ -737,6 +750,8 @@ final class ComposerDraft {
         let candidates = pendingSends.filter { !issuing.contains($0.sendId) }
         let undoneIds = undone.keys.filter { !issuing.contains($0) }
         guard !candidates.isEmpty || !undoneIds.isEmpty else { return }
+        // Unconfirmed sends refused now: no attempt is left to report them (reportRefusal).
+        var refused: [String] = []
         do {
             let v = try await call("drafts/resolveSends", ["scope": scope, "exceptSendIds": .array(issuing.map { .string($0) })])
             if let r = v["receiverId"]?.string { receiverId = r }
@@ -745,18 +760,30 @@ final class ComposerDraft {
                 lastStatus[id] = status
                 if settling[id] != nil { settling[id] = .some(status) }
                 if status != "unknown" { undone.removeValue(forKey: id) }
+                if status != "unknown", unconfirmedSendIds.remove(id) != nil, status == "not-accepted",
+                   settling[id] == nil, !discardedIds.contains(id) {
+                    refused.append(id)
+                }
             }
         } catch {
             for c in candidates { lastStatus[c.sendId] = "failed" }
         }
         // The backend applied the answers to the draft: read it (the subscription may lag).
         if let v = try? await call("drafts/get", ["scope": scope]) { applyView(v) }
+        for id in refused { onNotAccepted?("The server did not take the message.", id) }
         scheduleRetry()
     }
 
     private func scheduleRetry() {
-        guard retryTask == nil, !retriesStopped, retryAttempt < Self.retryLimit else { return }
-        guard pendingSends.contains(where: { isUnresolved($0.sendId) }) else { return }
+        guard retryTask == nil, !retriesStopped else { return }
+        let unresolved = Set(pendingSends.map(\.sendId).filter(isUnresolved))
+        guard !unresolved.isEmpty else { return }
+        guard retryAttempt < Self.retryLimit else {
+            retriesRanOut = true
+            unconfirmedSendIds.formUnion(unresolved)
+            onUnconfirmed?(unresolved)
+            return
+        }
         let delay = retryDelay(retryAttempt)
         retryAttempt += 1
         retryTask = Task { [weak self] in

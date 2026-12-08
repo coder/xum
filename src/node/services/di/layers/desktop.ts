@@ -153,6 +153,11 @@ import {
   createWorkspaceBoardBashRunner,
 } from "@/node/services/goalStatusBoard";
 import { HeartbeatService } from "@/node/services/heartbeatService";
+import {
+  createPromptCacheKeepWarm,
+  isPromptCacheKeepWarmOn,
+  PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE,
+} from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
 import { IdleCompactionService } from "@/node/services/idleCompactionService";
 import { InstructionsService } from "@/node/services/instructionsService";
 import { McpOauthService } from "@/node/services/mcpOauthService";
@@ -767,6 +772,45 @@ export const DesktopWiringLive: Layer.Layer<
     (yield* AgentPluginInstall).setMcpOauthService(mcpOauthService);
     turnRequestBuilderBindings.codexOauthService = codexOauthService;
     turnRequestBuilderBindings.coderOauthService = coderOauthService;
+
+    // Prompt-cache keep-warm: while a workspace waits for a wake it can predict, refresh its
+    // Anthropic cache entry shortly before it expires. On unless `cacheKeepWarm` is false under
+    // `anthropic` in providers.jsonc: the factory captures no chat wire while it is off, and a
+    // refresh that comes due reads the saved setting, so turning it off mid-wait stops it.
+    const providersConfigStore = (yield* Provider).providersConfigStore;
+    const keepWarmUsage = yield* SessionUsage;
+    const promptCacheKeepWarm = createPromptCacheKeepWarm({
+      isEnabled: () => isPromptCacheKeepWarmOn(providersConfigStore.loadProvidersConfig()),
+      isTurnInProgress: (workspaceId) =>
+        workspaceService.getActiveTurnGeneration(workspaceId) !== undefined,
+      hasTaskOwnedWork: (workspaceId) => taskService.hasPendingTaskOwnedWork(workspaceId),
+      armedMonitorCount: (workspaceId) =>
+        backgroundProcessManager.getActiveMonitorCount(workspaceId),
+      msUntilNextHeartbeat: (workspaceId, nowMs) =>
+        heartbeatService.getMsUntilNextHeartbeat(workspaceId, nowMs),
+      heartbeatContextMode: (workspaceId) =>
+        workspaceService.getHeartbeatSettings(workspaceId)?.contextMode ?? undefined,
+      recordUsage: async (workspaceId, modelString, usage, providerMetadata) => {
+        const recorded = await keepWarmUsage.recordHeadlessUsage(
+          workspaceId,
+          modelString,
+          usage,
+          providerMetadata,
+          { analyticsSource: PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE }
+        );
+        workspaceService.emit("analyticsIngest", { workspaceId });
+        if (recorded === undefined) return;
+        workspaceService.emitChatEvent(workspaceId, {
+          type: "session-usage-delta",
+          workspaceId,
+          sourceWorkspaceId: workspaceId,
+          byModelDelta: { [recorded.model]: recorded.usage },
+          timestamp: Date.now(),
+        });
+      },
+    });
+    turnRequestBuilderBindings.promptCacheKeepWarm = promptCacheKeepWarm;
+    workspaceService.setPromptCacheKeepWarm(promptCacheKeepWarm);
 
     // Wire terminal service to workspace service for cleanup on removal
     workspaceService.setTerminalService(terminalService);

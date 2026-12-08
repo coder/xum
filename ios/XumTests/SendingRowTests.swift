@@ -173,6 +173,101 @@ struct SendingRowTests {
         #expect(s.sendingMessages.isEmpty)
     }
 
+    private func runOutRetries() async throws {
+        for _ in 0..<(ComposerDraft.retryLimit + 3) {
+            await settle()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await settle()
+    }
+
+    /// A send whose reply was lost and whose lookups all fail. Once the retries run out the row
+    /// stays, marked unconfirmed, and "Starting…" ends; the text is not offered back, since the
+    /// backend still holds the send and may yet accept it (#8338).
+    @Test func aSendWhoseLookupsAllFailStaysAsUnconfirmed() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        try await runOutRetries()
+        #expect(transcript(s).map(\.text) == ["hello"])
+        #expect(transcript(s).map(\.sending) == [true])
+        #expect(s.draft.isUnconfirmed(id))
+        #expect(!s.isStreaming)
+        #expect(s.draft.text.isEmpty)
+        #expect(s.notSent == nil)
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// The same when every answer is unknown and the entry cannot move to this receiver: it is
+    /// not sent again, and its attachments stay with it.
+    @Test func aSendThatStaysUnknownIsUnconfirmedAndNotSentAgain() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        let image = DraftAttachment(filePart: FilePart(url: "data:image/png;base64,aGk=", mediaType: "image/png", filename: "a.png"))
+        try await send(s, "hello", attachments: [image]).value
+        let id = try sendId(server)
+        server.receiverId = "r2"
+        server.statuses[id] = "unknown"
+        server.failures["drafts/setSendReceiver"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        #expect(s.draft.isUnconfirmed(id))
+        #expect(!s.isStreaming)
+        #expect(s.draft.visibleAttachments.isEmpty)
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// Retry on an unconfirmed send the server never got: its answer returns the text, as any
+    /// refusal does.
+    @Test func retryingAnUnconfirmedSendTheServerNeverGotReturnsItsText() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        try await runOutRetries()
+        server.failures = [:]
+        server.statuses[id] = "not-accepted"
+        s.draft.triggerResolution(afterStop: true)
+        await settle()
+        #expect(transcript(s).isEmpty)
+        #expect(s.draft.text == "hello")
+        #expect(s.notSent != nil)
+        #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// Retry on an unconfirmed send whose receiver is gone sends it again under the same send id,
+    /// which the server accepts at most once; it shows as sending again meanwhile.
+    @Test func retryingAnUnconfirmedSendTheServerLostSendsItAgainUnderItsId() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.receiverId = "r2"
+        server.statuses[id] = "unknown"
+        server.failures["drafts/setSendReceiver"] = APIError.transport("offline")
+        server.finishSend()
+        try await runOutRetries()
+        server.failures = [:]
+        s.draft.triggerResolution(afterStop: true)
+        #expect(!s.draft.isUnconfirmed(id))
+        try await runOutRetries()
+        let sent = server.bodies("workspace/sendMessage").map { $0["options"]?["sendId"]?.string }
+        #expect(sent == [id, id])
+        server.statuses[id] = "accepted"
+        server.finishSend()
+        await settle()
+        s.apply(userRow("u1", "hello", sendIds: [id]))
+        #expect(transcript(s).map(\.sending) == [false])
+        #expect(s.notSent == nil)
+    }
+
     /// Only a new message brings the transcript back to its end; its confirmation does not.
     @Test func confirmingASendingRowDoesNotScrollToTheEnd() {
         let sending = ChatView.LatestUserRow(ChatMessage(id: "sending.s1", role: .user, parts: [], sendingId: "s1"))

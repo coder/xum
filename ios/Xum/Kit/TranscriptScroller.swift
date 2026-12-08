@@ -281,9 +281,10 @@ final class TranscriptScroller {
         let unclamped = frame.minY - distance - geometry.insetTop
         let target = min(max(unclamped, geometry.minOffset), geometry.maxOffset)
         if anchorID == toggledID, unclamped > geometry.maxOffset {
-            // A collapse near the end cannot hold the row: it stays where the end leaves it
-            // instead of moving back up as output arrives below.
-            mode = .reading(anchorID: anchorID, distanceFromTop: frame.minY - target - geometry.insetTop)
+            // A collapse near the end cannot hold the row, so it follows the end it leaves, as
+            // reaching the end by hand does. Held in reading mode, the keyboard covered the last
+            // rows and new output arrived out of sight.
+            mode = .following
         }
         if abs(geometry.offset - target) > 0.25 {
             viewport.setOffset(target, animated: false)

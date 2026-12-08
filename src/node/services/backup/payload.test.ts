@@ -250,6 +250,7 @@ describe("backup payload", () => {
           globalDefaults: { agentId: "exec" },
           projectDefaults: { "/private/project": { model: "openai:secret-model" } },
           autoCompactionThresholdByModel: { "openai/gpt": 75 },
+          tokenBudgetCarrySkills: false,
         },
         workspaceCreation: { byProject: { "/private/project": { trunkBranch: "main" } } },
         notifications: { notifyOnResponseByWorkspace: { workspace: true } },
@@ -289,6 +290,7 @@ describe("backup payload", () => {
       ai: {
         globalDefaults: { agentId: "exec" },
         autoCompactionThresholdByModel: { "openai/gpt": 75 },
+        tokenBudgetCarrySkills: false,
       },
       review: {
         includeUncommitted: true,
