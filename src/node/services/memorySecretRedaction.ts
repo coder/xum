@@ -948,6 +948,8 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
 interface HeaderRead {
   at: number;
   frame: Frame;
+  /** Where its value ends: at its frame's close, at a line break or its escape, or at the text's end. */
+  end: number;
   /** Where the marker goes over its value, and over the values that names inside it start. */
   edits: Span[];
   /** What those markers take out. */
@@ -991,7 +993,7 @@ function readCookieHeaders(text: string): HeaderRead[] {
       continue;
     }
     const value = readValue(text, header);
-    const read: HeaderRead = { at, frame: header.frame, edits: [], removed: [] };
+    const read: HeaderRead = { at, frame: header.frame, end: value.end, edits: [], removed: [] };
     if (reach < value.end) {
       const inner = rawNameInside(text, header.valueStart, value.end);
       if (inner !== -1) {
@@ -1011,26 +1013,40 @@ function readCookieHeaders(text: string): HeaderRead[] {
 }
 
 /**
- * The reads of the key pass's output, as main's reader read it, of the headers that it reads raw and
- * the shared text reads in a quoted frame or not at all, with their edits mapped onto the shared
- * text. The key's value can be the character a header's frame is read from: behind `password=:` a
- * quote opens an item, whose value ends at its quote or at an escaped line break, and behind
- * `password=[redacted]` it opens nothing, so the value runs on to the end of its line. A header that
- * a value around it hides from the shared reader counts too (`get` gives `undefined`, not `null`,
- * for it). Elsewhere the shared text's read stands, as the other passes expect: there a key's marker
- * can hide what ends the header's value (`"Cookie: a"=token=" <value>" url` keeps ` url`).
+ * The reads of the key pass's output, as main's reader read it, of the headers that the key's value
+ * reads differently, with their edits mapped onto the shared text:
+ * - A header that it reads raw and the shared text reads in a quoted frame or not at all. The key's
+ *   value can be the character a header's frame is read from: behind `password=:` a quote opens an
+ *   item, whose value ends at its quote or at an escaped line break, and behind `password=[redacted]`
+ *   it opens nothing, so the value runs on to the end of its line. A header that a value around it
+ *   hides from the shared reader counts too (`get` gives `undefined` for it).
+ * - A header whose value the shared text ends inside a key's value. The key pass reads that value
+ *   whole, so what the shared reader ended at is the key's: in `Cookie: a"password="foo\nbar" <value>`
+ *   the line break inside the key's quotes, behind which the header's value goes on.
+ * Elsewhere the shared text's read stands, as the other passes expect: there a key's marker can hide
+ * what ends the header's value (`"Cookie: a"=token=" <value>" url` keeps ` url`: the header's value
+ * ends where the key's quoted value starts, not inside it).
  */
 function readsBehindKeys(
   shared: readonly HeaderRead[],
   afterKeys: { text: string; edits: Edit[] }
 ): HeaderRead[] {
-  const frames = new Map(shared.map((read) => [read.at, read.frame]));
+  const reads = new Map(shared.map((read) => [read.at, read]));
   const before = positionsBefore(afterKeys.edits);
-  return readCookieHeaders(afterKeys.text).flatMap((read) =>
-    frames.get(before(read.at)) !== null && read.frame === null
-      ? [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }]
-      : []
-  );
+  const starts = afterKeys.edits.map((edit) => edit.at);
+  // The edits are in order and apart, so only the last one that starts before `end` can hold it.
+  const insideKey = (end: number): boolean => {
+    const edit = afterKeys.edits[lastAtOrBefore(starts, end - 1)];
+    return edit !== undefined && end < edit.at + edit.removed;
+  };
+  return readCookieHeaders(afterKeys.text).flatMap((read) => {
+    const own = reads.get(before(read.at));
+    const differs =
+      own === undefined
+        ? read.frame === null
+        : (own.frame !== null && read.frame === null) || insideKey(own.end);
+    return differs ? [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }] : [];
+  });
 }
 
 /**
@@ -1124,8 +1140,8 @@ function runRedactionPasses(
   // reads to the argument's quote and on through `Cookie:`), and a header's value can take a key's
   // name (`"Cookie:="=password=" <value>` reads on to the quote behind `password=`). The reader
   // adds the rest of a value that the regex ended early (at a quote, a `]` or a marker inside it).
-  // The reader also reads the key pass's output, as main's reader did, for the headers whose frame
-  // the key's value changes (see `readsBehindKeys`): in a JSON string, the value of
+  // The reader also reads the key pass's output, as main's reader did, for the headers that the
+  // key's value reads differently (see `readsBehindKeys`): in a JSON string, the value of
   // `password=:'Cookie:\n<value>` stops at the escaped line break in this text, and reads through it
   // behind `password=[redacted]'`.
   const keyEdits = keyValueEdits(redacted, fromRegex);
