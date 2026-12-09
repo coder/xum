@@ -39,7 +39,9 @@ enum ChatRole: String, Sendable { case user, assistant, system }
 /// Compaction rows: the `/compact` request (a user row whose text is the long summarization
 /// prompt) and the summary that replaces the history before it.
 enum CompactionKind: Hashable, Sendable {
-    case request(command: String)
+    /// `parsed` is `muxMetadata.parsed` (model, maxOutputTokens, followUpContent): the settings a
+    /// failed compaction is retried with (the web's retryWithCompaction keeps them).
+    case request(command: String, parsed: JSONValue?)
     /// `source` is the server's `compacted` value: "user", "idle", "heartbeat" (or "auto").
     case summary(source: String)
 }
@@ -64,6 +66,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var answersQuestionIds: [String] = []
     /// The turn ended on an error (`metadata.error`, or a live `stream-error`).
     var failure: StreamFailure?
+    /// The row's original `muxMetadata` (skill and slash-command refs), kept so a retry can
+    /// re-send them (the web's buildFollowUpFromSource preserves the skill metadata).
+    var muxMetadata: JSONValue?
     /// The turn was cut short (`metadata.partial`, or a `stream-abort`).
     var isPartial = false
     /// A machine-authored row's presentation (sub-agent report, wake, nudge, peer message).
@@ -947,12 +952,13 @@ final class ChatStore {
         }
         m.answersQuestionIds = answered
         if role == .user { m.reviews = meta?["muxMetadata"]?["reviews"]?.array ?? [] }
+        m.muxMetadata = meta?["muxMetadata"]
         if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
             let raw = meta?["muxMetadata"]?["commandPrefix"]?.string ?? meta?["muxMetadata"]?["rawCommand"]?.string
-            m.compaction = .request(command: raw.map(ChatFormat.firstLine) ?? "/compact")
+            m.compaction = .request(command: raw.map(ChatFormat.firstLine) ?? "/compact", parsed: meta?["muxMetadata"]?["parsed"])
         } else if role == .assistant, let c = meta?["compacted"], c.bool != false, !c.isNull {
             m.compaction = .summary(source: c.string ?? "user")
         } else if role == .assistant, muxType == "compaction-summary" {
@@ -1664,7 +1670,9 @@ final class ChatStore {
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
-                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = []) async {
+                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
+                 followUpMetadata: JSONValue? = nil, reviews: JSONValue? = nil,
+                 nestedFollowUp: JSONValue? = nil) async {
         // One at a time: a second Send while this one starts would compact twice.
         guard !compacting else { return }
         compacting = true
@@ -1675,6 +1683,9 @@ final class ChatStore {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        // The web builds the follow-up from the caller's options before applyCompactionOverrides:
+        // the compact agent's reasoning must not leak into the resumed task's execution mode.
+        let followUpSendOptions = JSONValue.object(options)
         // applyCompactionOverrides: the compact agent's Settings reasoning (or its implicit Exec
         // base's) outranks the chat's.
         if let mode = AgentDefaults.configured(config, agentId: "compact", bases: [:]).reasoningMode {
@@ -1682,7 +1693,9 @@ final class ChatStore {
         }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
-                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs)
+                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs,
+                                                   followUpMetadata: followUpMetadata, reviews: reviews,
+                                                   nestedFollowUp: nestedFollowUp, followUpSendOptions: followUpSendOptions)
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
@@ -1699,6 +1712,43 @@ final class ChatStore {
     }
 
     private var compacting = false
+
+    /// The web's "Compact & retry" (src/browser/hooks/useCompactAndRetry.ts): compacts, then the
+    /// failed turn runs again because the compaction carries a follow-up built from its trigger
+    /// user row (the latest user row excepting context-budget warnings, the web's
+    /// findTriggerUserMessage). A trigger that is itself a failed compaction request is retried
+    /// with its original parsed settings and nested follow-up, never as an unrelated turn's
+    /// retry (the web's `source.compactionRequest` branch).
+    func compactAndRetry(options: [String: JSONValue]) async {
+        let userRow = messages.last(where: { $0.role == .user })
+        if case .request(_, let stored)? = userRow?.compaction {
+            let parsed = stored ?? .object([:])
+            let nested = parsed["followUpContent"] ?? .object([:])
+            let files = (nested["fileParts"]?.array ?? []).compactMap(FilePart.init(json:)).map { DraftAttachment(filePart: $0) }
+            // The nested follow-up's own model/agent (the failed turn's) win over the current
+            // selection (the web's prepareCompactionMessage only fills in missing fields).
+            var followUpOptions = options
+            followUpOptions["model"] = nested["model"] ?? options["model"]
+            followUpOptions["agentId"] = nested["agentId"] ?? options["agentId"]
+            // The nested follow-up's preserved send options (toolPolicy, disableWorkspaceAgents,
+            // ...) ride recovery; the composer's own values win when it carries one (the web's
+            // pickPreservedSendOptions only fills fields the composer actually sets).
+            for key in SlashCommands.followUpSendOptionKeys where options[key] == nil {
+                if let v = nested[key] { followUpOptions[key] = v }
+            }
+            await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
+                          continueMessage: nested["text"]?.string, typed: "", attachments: files,
+                          options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"],
+                          reviews: nested["reviews"], nestedFollowUp: parsed["followUpContent"])
+            return
+        }
+        let source = messages.last {
+            $0.role == .user && $0.muxMetadata?["type"]?.string != "context-budget-warning"
+        }
+        await compact(maxOutputTokens: nil, model: nil, continueMessage: source?.text, typed: "",
+                      attachments: source?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
+                      options: options, fromComposer: false, followUpMetadata: source?.muxMetadata)
+    }
     /// Changes when a compaction request or summary row arrives.
     private var compactionMarker: [String] {
         rows.compactMap { m in
