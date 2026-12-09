@@ -1,4 +1,5 @@
 import { tool } from "ai";
+import type { z } from "zod";
 import { clockOf, nodeClock } from "@/node/utils/hostClock";
 import assert from "node:assert/strict";
 // NOTE: We avoid readline; consume Web Streams directly to prevent race conditions
@@ -26,6 +27,7 @@ import { toBashTaskId } from "./taskId";
 import { migrateToBackground } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { resolveBashLaunchEnv } from "./bashLaunchEnv";
+import { armDurableWatcher } from "./bashDurableWatcher";
 import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -1178,6 +1180,50 @@ function backgroundTimeoutSecs(requested: number | null | undefined): number | u
   return requested ?? undefined;
 }
 
+type BashMonitorArgs = NonNullable<z.infer<typeof TOOL_DEFINITIONS.bash.schema>["monitor"]>;
+type BashMonitorResult = NonNullable<
+  Extract<BashToolResult, { success: true; taskId: string }>["monitor"]
+>;
+
+function failedBashResult(error: string): BashToolResult {
+  return { success: false, error, exitCode: -1, wall_duration_ms: 0 };
+}
+
+/** The process monitor of a plain background call, and the monitor its result reports. */
+function resolveBackgroundMonitor(
+  monitor: BashMonitorArgs | null | undefined
+):
+  | { monitorConfig?: BackgroundProcessMonitorConfig; monitorResult?: BashMonitorResult }
+  | { error: string } {
+  if (monitor == null) return {};
+  let pattern: RegExp;
+  try {
+    pattern = new RegExp(monitor.filter);
+  } catch (error) {
+    return { error: `Invalid monitor filter regex: ${getErrorMessage(error)}` };
+  }
+  const filterExclude = monitor.filter_exclude ?? false;
+  const cooldownMs = monitor.cooldown_ms ?? 1000;
+  const wakeOnExit = monitor.wake_on_exit ?? true;
+  return {
+    monitorConfig: {
+      filter: monitor.filter,
+      pattern,
+      exclude: filterExclude,
+      cooldownMs,
+      wakeOnExit,
+      ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
+    },
+    monitorResult: {
+      filter: monitor.filter,
+      filter_exclude: filterExclude,
+      cooldown_ms: cooldownMs,
+      wake_on_exit: wakeOnExit,
+      ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
+    },
+  };
+}
+
 /**
  * Bash execution tool factory for AI assistant
  * Creates a bash tool that can execute commands with a configurable timeout
@@ -1286,42 +1332,20 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           });
         }
 
-        let monitorConfig: BackgroundProcessMonitorConfig | undefined;
-        let monitorResult:
-          | NonNullable<Extract<BashToolResult, { success: true; taskId: string }>["monitor"]>
-          | undefined;
-        if (monitor != null) {
-          let pattern: RegExp;
-          try {
-            pattern = new RegExp(monitor.filter);
-          } catch (error) {
-            return withNotice({
-              success: false,
-              error: `Invalid monitor filter regex: ${getErrorMessage(error)}`,
-              exitCode: -1,
-              wall_duration_ms: 0,
-            });
-          }
-
-          const filterExclude = monitor.filter_exclude ?? false;
-          const cooldownMs = monitor.cooldown_ms ?? 1000;
-          const wakeOnExit = monitor.wake_on_exit ?? true;
-          monitorConfig = {
-            filter: monitor.filter,
-            pattern,
-            exclude: filterExclude,
-            cooldownMs,
-            wakeOnExit,
-            ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-          };
-          monitorResult = {
-            filter: monitor.filter,
-            filter_exclude: filterExclude,
-            cooldown_ms: cooldownMs,
-            wake_on_exit: wakeOnExit,
-            ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
-          };
+        if (monitor?.durable != null) {
+          return withNotice(
+            await armDurableWatcher(config, {
+              name: safeDisplayName,
+              script: nulRedirectRewrite.script,
+              timeoutSecs: backgroundTimeoutSecs(timeout_secs),
+              monitor,
+              approval,
+            })
+          );
         }
+        const resolvedMonitor = resolveBackgroundMonitor(monitor);
+        if ("error" in resolvedMonitor) return withNotice(failedBashResult(resolvedMonitor.error));
+        const { monitorConfig, monitorResult } = resolvedMonitor;
 
         // B2: a stopped stream (archive, removal) must not start a background process. Checked
         // right before spawn(), whose admission runs synchronously, so a stop that lands later

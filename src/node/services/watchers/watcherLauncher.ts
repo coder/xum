@@ -1,0 +1,137 @@
+import type { Secret } from "@/common/types/secrets";
+import { secretsToRecord } from "@/common/types/secrets";
+import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import type { ProjectsConfig } from "@/common/types/project";
+import { getErrorMessage } from "@/common/utils/errors";
+import { getProjects, isMultiProject } from "@/common/utils/multiProject";
+import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
+import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
+import { createRuntimeForWorkspace } from "@/node/runtime/runtimeHelpers";
+import {
+  ensureScratchDirForSpec,
+  mergeSecretsOverXumEnv,
+  resolveScratchDirSpec,
+} from "@/node/runtime/runtimeScratchDir";
+import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
+import { resolveBashLaunchEnv } from "@/node/services/tools/bashLaunchEnv";
+import { sandboxExecOptions } from "@/node/services/tools/bashSandbox";
+import { isWorkspaceTrustedForSharedExecution } from "@/node/services/utils/workspaceTrust";
+import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
+
+import type { WatcherRecord, WatcherStore } from "./watcherStore";
+
+export interface WatcherLauncherDeps {
+  store: Pick<WatcherStore, "readScript">;
+  processes: Pick<BackgroundProcessManager, "spawn">;
+  sessionsDir: string;
+  getWorkspace(workspaceId: string): Promise<FrontendWorkspaceMetadata | undefined>;
+  getProjectsConfig(): ProjectsConfig["projects"];
+  getSecrets(metadata: FrontendWorkspaceMetadata): Secret[];
+  /** The AI proxy variables the bash tool adds (see TurnRequestBuilder.bashAiProxyEnv). */
+  aiProxyEnv?(
+    workspaceId: string,
+    runtimeType: ReturnType<typeof getRuntimeType>,
+    secretKeys: readonly string[]
+  ): Promise<Record<string, string> | undefined>;
+}
+
+export type WatcherLaunchResult =
+  | { ok: true; processId: string; outputDir: string }
+  | { ok: false; error: string };
+
+/**
+ * Starts one run of a watcher with no turn: the same env as the bash tool (scratch dir, secrets,
+ * tool_env, git automation guard, AI proxy), read fresh at each start, so the record holds no
+ * secret.
+ */
+export class WatcherLauncher {
+  constructor(private readonly deps: WatcherLauncherDeps) {}
+
+  async launch(
+    workspaceId: string,
+    record: WatcherRecord,
+    generation: number
+  ): Promise<WatcherLaunchResult> {
+    try {
+      return await this.launchOrThrow(workspaceId, record, generation);
+    } catch (error) {
+      return { ok: false, error: getErrorMessage(error) };
+    }
+  }
+
+  private async launchOrThrow(
+    workspaceId: string,
+    record: WatcherRecord,
+    generation: number
+  ): Promise<WatcherLaunchResult> {
+    const metadata = await this.deps.getWorkspace(workspaceId);
+    if (metadata == null) return { ok: false, error: "workspace not found" };
+    const runtime = createRuntimeForWorkspace(metadata);
+    if (!isLocalBaseRuntime(runtime)) {
+      return { ok: false, error: "durable watchers run only on local and worktree runtimes" };
+    }
+    const runtimeType = getRuntimeType(metadata.runtimeConfig);
+    const scratchDir = await ensureScratchDirForSpec(
+      runtime,
+      await resolveScratchDirSpec({
+        runtimeConfig: metadata.runtimeConfig,
+        workspaceId,
+        sessionsDir: this.deps.sessionsDir,
+        runtime,
+        multiProject: isMultiProject(metadata),
+      })
+    );
+    const secrets = await secretsToRecord(this.deps.getSecrets(metadata));
+    const trusted =
+      isWorkspaceTrustedForSharedExecution(metadata, this.deps.getProjectsConfig()) &&
+      !projectAutomationDisabled();
+    const xumEnv = {
+      ...getXumEnv(metadata.projectPath, runtimeType, metadata.name, { workspaceId, scratchDir }),
+      ...(trusted
+        ? await this.deps.aiProxyEnv?.(workspaceId, runtimeType, Object.keys(secrets))
+        : undefined),
+    };
+    const launchEnv = await resolveBashLaunchEnv({
+      runtime,
+      cwd: record.spec.cwd,
+      trusted,
+      projects: getProjects(metadata),
+    });
+    const script = await this.deps.store.readScript(workspaceId, record.spec);
+    const spawned = await this.deps.processes.spawn(
+      runtime,
+      workspaceId,
+      launchEnv.prelude + script,
+      {
+        cwd: record.spec.cwd,
+        env: { ...mergeSecretsOverXumEnv(xumEnv, secrets), ...launchEnv.hooksEnv },
+        ...sandboxExecOptions(record.spec.sandbox === "outside" ? "approved" : "not-asked"),
+        pathEnv: launchEnv.pathEnv,
+        displayName: record.name,
+        isForeground: false,
+        monitor: keepAliveMonitor(record),
+        timeoutSecs: record.spec.timeoutSecs,
+        watcher: { name: record.name, generation },
+      }
+    );
+    if (!spawned.success) return { ok: false, error: spawned.error };
+    return { ok: true, processId: spawned.processId, outputDir: spawned.outputDir };
+  }
+}
+
+/**
+ * A kept-alive watcher streams matches through a BPM monitor. A scheduled check has none: its
+ * matched lines are read from the output once the run ends, so they can be compared as a whole.
+ * The watcher subsystem owns every wake, so the monitor never wakes on exit.
+ */
+function keepAliveMonitor(record: WatcherRecord) {
+  if (record.spec.everySecs != null) return undefined;
+  const monitor = record.spec.monitor;
+  return {
+    filter: monitor.filter,
+    pattern: new RegExp(monitor.filter),
+    exclude: monitor.filterExclude,
+    cooldownMs: monitor.cooldownMs,
+    wakeOnExit: false,
+  };
+}

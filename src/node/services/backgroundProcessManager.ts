@@ -312,6 +312,14 @@ export interface MonitorArmedPayload {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /** Set when a durable watcher owns the process; the watcher subsystem owns its wakes. */
+  watcher?: BackgroundProcessWatcherTag;
+}
+
+/** Names the durable watcher run a process belongs to. */
+export interface BackgroundProcessWatcherTag {
+  name: string;
+  generation: number;
 }
 
 /** Matched output that must survive failed monitor retirement. */
@@ -459,6 +467,8 @@ export interface BackgroundProcess {
   lastReadCapped?: boolean;
   /** Optional write-time monitor that wakes the agent on matching output lines. */
   monitor?: BackgroundProcessMonitorState;
+  /** Set when a durable watcher started this process. */
+  watcher?: BackgroundProcessWatcherTag;
 }
 
 /**
@@ -2243,6 +2253,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
       sandbox?: "off";
+      /** Set when a durable watcher starts this process. */
+      watcher?: BackgroundProcessWatcherTag;
     }
   ): Promise<
     | { success: true; processId: string; outputDir: string; pid: number }
@@ -2422,6 +2434,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       outputLock: new AsyncMutex(),
       getOutputCallCount: 0,
       incompleteLineBuffer: "",
+      watcher: config.watcher,
     };
 
     // Write meta.json with process info
@@ -2737,6 +2750,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         filterExclude: monitor.exclude,
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
+        watcher: proc.watcher,
         ...(lastMatch != null ? { match: { throughOffset: lastMatch.matchedThroughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
@@ -3302,6 +3316,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: proc.script,
         // Record time: wall clock until #7282 moves its consumers to HostClock.
         createdAt: new Date(nodeClock.nowMs()).toISOString(),
+        watcher: proc.watcher,
       };
       proc.monitor = this.createMonitorState(config.monitor, { pollIntervalMs, armMetadata });
       this.startMonitorTail(proc);

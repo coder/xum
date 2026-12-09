@@ -32,3 +32,16 @@ export function fromBashTaskId(taskId: string): string | null {
   const processId = taskId.slice(BASH_TASK_ID_PREFIX.length).trim();
   return processId.length > 0 ? processId : null;
 }
+
+const WATCHER_TASK_ID_PREFIX = "watch:";
+
+/** A durable watcher's task ID: its name is its key. */
+export function toWatcherTaskId(name: string): string {
+  return `${WATCHER_TASK_ID_PREFIX}${name}`;
+}
+
+export function fromWatcherTaskId(taskId: string): string | null {
+  if (!taskId.startsWith(WATCHER_TASK_ID_PREFIX)) return null;
+  const name = taskId.slice(WATCHER_TASK_ID_PREFIX.length);
+  return name.length > 0 ? name : null;
+}

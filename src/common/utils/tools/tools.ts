@@ -1,4 +1,5 @@
 import type { HistoryService } from "@/node/services/historyService";
+import type { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
 import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { createSessionHistoryTool } from "@/node/services/tools/session_history";
@@ -205,6 +206,8 @@ export interface ToolConfiguration {
   overflow_policy?: "truncate" | "tmpfile";
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
+  /** Durable watchers (bash monitor.durable); host-local workspaces that are not sub-agents. */
+  watchers?: Pick<WatcherReconciler, "arm" | "stop" | "list">;
   /** Live session queue decision, shared with stream boundaries; never cached by process managers. */
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   /**

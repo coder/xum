@@ -11,6 +11,7 @@ import type {
   BashMonitorRegistryRecord,
   BashMonitorTerminalSummary,
 } from "@/node/services/bashMonitorRegistryStore";
+import type { BackgroundProcessWatcherTag } from "@/node/services/backgroundProcessManager";
 import { log } from "@/node/services/log";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { isErrnoWithCode } from "@/node/utils/fs";
@@ -58,6 +59,8 @@ export interface BashMonitorProcessSnapshot {
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
   retired: boolean;
+  /** A durable watcher's process: its wakes come from the watcher subsystem, never from here. */
+  watcher?: BackgroundProcessWatcherTag;
 }
 
 export type BashMonitorWakeDeliveryState =
@@ -977,7 +980,7 @@ export class BashMonitorWakeReconciler {
       deliveryState?.status === "settled" ? deliveryState : undefined
     );
     signal.kind = lostWake ? "monitor-lost" : matchWake ? "match" : "settled";
-    const outstanding = lostWake || matchWake || terminalWake;
+    const outstanding = snapshot.watcher == null && (lostWake || matchWake || terminalWake);
     return { signal, outstanding, consume: !outstanding };
   }
 
@@ -1036,6 +1039,7 @@ export class BashMonitorWakeReconciler {
       ...(record.terminal != null ? { terminal: record.terminal } : {}),
       ...(record.lost != null ? { lost: record.lost } : {}),
       retired: true,
+      watcher: record.watcher,
     };
   }
 

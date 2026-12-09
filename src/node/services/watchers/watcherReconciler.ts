@@ -1,0 +1,484 @@
+import { randomUUID } from "node:crypto";
+import * as fsPromises from "node:fs/promises";
+import * as path from "node:path";
+
+import type { MuxMessageMetadata } from "@/common/types/message";
+import { getErrorMessage } from "@/common/utils/errors";
+import type {
+  BackgroundProcess,
+  BackgroundProcessManager,
+  MonitorMatchPayload,
+} from "@/node/services/backgroundProcessManager";
+import { log } from "@/node/services/log";
+import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+
+import type { WatcherLaunchResult } from "./watcherLauncher";
+import {
+  watcherScriptFileName,
+  type WatcherRecord,
+  type WatcherSpec,
+  type WatcherStatus,
+  type WatcherStore,
+  type WatcherWake,
+} from "./watcherStore";
+import { buildWatcherWakeMetadata, buildWatcherWakePrompt } from "./watcherWakePrompt";
+
+export const WATCHER_TICK_MS = 30_000;
+export const WATCHER_MAX_FAILURES = 5;
+const MAX_BACKOFF_SECS = 3600;
+const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
+/** A scheduled check's matched lines are read from the tail of its output. */
+const MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
+const MAX_WAKE_LINES = 50;
+const MAX_WAKE_LINE_BYTES = 2048;
+
+export type WatcherEndCause = "stopped" | "expired" | "failed" | "exited" | "max_events";
+
+export type WatcherWorkspaceState = "active" | "archived" | "missing";
+
+export interface WatcherReconcilerDeps {
+  store: WatcherStore;
+  launcher: {
+    launch(
+      workspaceId: string,
+      record: WatcherRecord,
+      generation: number
+    ): Promise<WatcherLaunchResult>;
+  };
+  processes: Pick<
+    BackgroundProcessManager,
+    "getProcess" | "terminate" | "killOrphanRecord" | "on" | "off"
+  >;
+  workspaceState(workspaceId: string): WatcherWorkspaceState;
+  /** Sends one wake turn when the workspace is idle; never queues. */
+  deliverWake(
+    workspaceId: string,
+    prompt: string,
+    metadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
+    onAccepted: () => Promise<void>
+  ): Promise<"in-flight" | "deferred">;
+  nowMs?: () => number;
+}
+
+export interface WatcherArmInput {
+  name: string;
+  script: string;
+  spec: Omit<WatcherSpec, "scriptFile" | "createdAt">;
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function isRunning(proc: BackgroundProcess | null): proc is BackgroundProcess {
+  return proc?.status === "running";
+}
+
+function wakeLines(lines: readonly string[]): { lines: string[]; dropped: number } {
+  const kept = lines.slice(-MAX_WAKE_LINES).map((line) => line.slice(0, MAX_WAKE_LINE_BYTES));
+  return { lines: kept, dropped: lines.length - kept.length };
+}
+
+/** The matched lines of a finished scheduled run, from the tail of its output.log. */
+async function readMatchedLines(outputDir: string, spec: WatcherSpec): Promise<string[]> {
+  let text: string;
+  try {
+    const handle = await fsPromises.open(path.join(outputDir, "output.log"), "r");
+    try {
+      const { size } = await handle.stat();
+      const start = Math.max(0, size - MAX_OUTPUT_TAIL_BYTES);
+      const buffer = Buffer.alloc(size - start);
+      await handle.read(buffer, 0, buffer.length, start);
+      text = buffer.toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return [];
+  }
+  const pattern = new RegExp(spec.monitor.filter);
+  return text
+    .split("\n")
+    .filter((line) => line.length > 0 && pattern.test(line) !== spec.monitor.filterExclude);
+}
+
+/**
+ * Keeps the processes of every workspace's durable watchers in line with watchers.json. The
+ * records are the wanted state; a pass compares them with the processes and starts, kills or
+ * ends watchers. A pass runs at startup, after each process change, at the next due run and
+ * every 30 seconds, so a lost event costs 30 seconds at most. Every watcher wake comes from
+ * here (the monitor wake pipeline skips watcher processes), owed in watchers.json until a turn
+ * accepts it.
+ */
+export class WatcherReconciler {
+  private readonly locks = new MutexMap<string>();
+  private readonly known = new Set<string>();
+  private readonly passScheduled = new Set<string>();
+  private readonly dueTimers = new Map<string, NodeJS.Timeout>();
+  private readonly delivering = new Set<string>();
+  private tick: NodeJS.Timeout | undefined;
+
+  constructor(private readonly deps: WatcherReconcilerDeps) {}
+
+  private now(): number {
+    return this.deps.nowMs?.() ?? Date.now();
+  }
+
+  private readonly onProcessChange = (workspaceId: string): void => {
+    if (this.known.has(workspaceId)) this.poke(workspaceId);
+  };
+
+  private readonly onMonitorMatch = (workspaceId: string, payload: MonitorMatchPayload): void => {
+    if (!this.known.has(workspaceId) || payload.lines.length === 0) return;
+    void this.recordMatch(workspaceId, payload).catch((error: unknown) => {
+      log.warn("[watchers] failed to record a match", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    });
+  };
+
+  async start(): Promise<void> {
+    this.deps.processes.on("change", this.onProcessChange);
+    this.deps.processes.on("monitor:match", this.onMonitorMatch);
+    for (const workspaceId of await this.deps.store.listWorkspaceIds()) {
+      this.known.add(workspaceId);
+      this.poke(workspaceId);
+    }
+    this.tick = setInterval(() => {
+      for (const workspaceId of this.known) this.poke(workspaceId);
+    }, WATCHER_TICK_MS);
+    this.tick.unref?.();
+  }
+
+  dispose(): void {
+    this.deps.processes.off("change", this.onProcessChange);
+    this.deps.processes.off("monitor:match", this.onMonitorMatch);
+    if (this.tick != null) clearInterval(this.tick);
+    for (const timer of this.dueTimers.values()) clearTimeout(timer);
+    this.dueTimers.clear();
+  }
+
+  async list(workspaceId: string): Promise<WatcherRecord[]> {
+    return (await this.deps.store.read(workspaceId)).watchers;
+  }
+
+  /** Saves the watcher (the same name replaces it) and runs a pass, which starts it when due. */
+  async arm(workspaceId: string, input: WatcherArmInput): Promise<WatcherRecord> {
+    const record = await this.locks.withLock(workspaceId, async () => {
+      const now = this.now();
+      const firstRunMs = now + (input.spec.everySecs ?? 0) * 1000;
+      const saved = await this.deps.store.upsert(
+        workspaceId,
+        input.name,
+        { ...input.spec, scriptFile: watcherScriptFileName(input.name), createdAt: iso(now) },
+        { state: "active", nextRunAt: iso(firstRunMs), failures: 0, wakeTimes: [], wakes: 0 },
+        input.script
+      );
+      // The replaced watcher's process belongs to the old spec: stop it, the pass starts anew.
+      if (saved.replaced?.status.run != null) {
+        await this.killRun(workspaceId, saved.replaced.status.run);
+        await this.patchStatus(workspaceId, input.name, () => ({ run: undefined }));
+      }
+      return saved.record;
+    });
+    this.known.add(workspaceId);
+    await this.reconcile(workspaceId);
+    return (await this.find(workspaceId, record.name)) ?? record;
+  }
+
+  /** Ends a watcher (task_stop, the Stop button). False when no watcher has that name. */
+  async stop(workspaceId: string, name: string): Promise<boolean> {
+    return this.locks.withLock(workspaceId, async () => {
+      const record = await this.find(workspaceId, name);
+      if (record == null) return false;
+      await this.end(workspaceId, record, "stopped");
+      return true;
+    });
+  }
+
+  /** Schedules one pass; several pokes before it runs share it. */
+  poke(workspaceId: string): void {
+    if (this.passScheduled.has(workspaceId)) return;
+    this.passScheduled.add(workspaceId);
+    queueMicrotask(() => {
+      this.passScheduled.delete(workspaceId);
+      this.reconcile(workspaceId).catch((error: unknown) => {
+        log.warn("[watchers] pass failed", { workspaceId, error: getErrorMessage(error) });
+      });
+    });
+  }
+
+  /** One pass for one workspace. Safe at any time, any number of times. */
+  async reconcile(workspaceId: string): Promise<void> {
+    await this.locks.withLock(workspaceId, async () => {
+      const state = this.deps.workspaceState(workspaceId);
+      if (state === "missing") {
+        this.forget(workspaceId);
+        return;
+      }
+      const file = await this.deps.store.read(workspaceId);
+      if (file.watchers.length === 0 && file.wakes.length === 0) {
+        this.forget(workspaceId);
+        return;
+      }
+      for (const record of file.watchers) {
+        await this.reconcileOne(workspaceId, record, state === "archived");
+      }
+      await this.armDueTimer(workspaceId);
+    });
+    await this.deliverOwed(workspaceId);
+  }
+
+  private forget(workspaceId: string): void {
+    this.known.delete(workspaceId);
+    clearTimeout(this.dueTimers.get(workspaceId));
+    this.dueTimers.delete(workspaceId);
+  }
+
+  private async reconcileOne(
+    workspaceId: string,
+    record: WatcherRecord,
+    archived: boolean
+  ): Promise<void> {
+    const now = this.now();
+    const run = record.status.run;
+    const proc = run != null ? await this.deps.processes.getProcess(run.processId) : null;
+    if (record.spec.expiresAt != null && Date.parse(record.spec.expiresAt) <= now) {
+      await this.end(workspaceId, record, "expired");
+      return;
+    }
+    if (archived || record.status.state === "paused") {
+      if (run != null) await this.stopRun(workspaceId, record);
+      return;
+    }
+    if (isRunning(proc)) return;
+    if (run != null && proc != null) {
+      await this.afterExit(workspaceId, record, proc, now);
+      return;
+    }
+    if (run != null) {
+      // Started by an earlier Xum process: a restart, not a failed run.
+      await this.stopRun(workspaceId, record);
+    }
+    if (Date.parse(record.status.nextRunAt) > now) return;
+    await this.launch(workspaceId, record, now);
+  }
+
+  private async launch(workspaceId: string, record: WatcherRecord, now: number): Promise<void> {
+    const generation = record.status.generation + 1;
+    await this.patchStatus(workspaceId, record.name, () => ({ generation }));
+    const launched = await this.deps.launcher.launch(workspaceId, record, generation);
+    if (!launched.ok) {
+      log.warn("[watchers] start failed", {
+        workspaceId,
+        watcher: record.name,
+        error: launched.error,
+      });
+      await this.afterRun(
+        workspaceId,
+        { ...record, status: { ...record.status, generation } },
+        -1,
+        now
+      );
+      return;
+    }
+    await this.patchStatus(workspaceId, record.name, () => ({
+      run: {
+        processId: launched.processId,
+        outputDir: launched.outputDir,
+        generation,
+        startedAt: iso(now),
+      },
+    }));
+  }
+
+  private async afterExit(
+    workspaceId: string,
+    record: WatcherRecord,
+    proc: BackgroundProcess,
+    now: number
+  ): Promise<void> {
+    if (record.spec.everySecs != null) {
+      const matched = await readMatchedLines(proc.outputDir, record.spec);
+      if (matched.length > 0) await this.owe(workspaceId, record, "match", matched);
+    }
+    await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
+    await this.afterRun(workspaceId, record, proc.exitCode ?? -1, now);
+  }
+
+  /** Counts one finished run: backoff after a failure, an end after the last allowed one. */
+  private async afterRun(
+    workspaceId: string,
+    record: WatcherRecord,
+    exitCode: number,
+    now: number
+  ): Promise<void> {
+    const ok = exitCode === 0;
+    const failures = ok ? 0 : record.status.failures + 1;
+    if (failures >= WATCHER_MAX_FAILURES) {
+      await this.end(workspaceId, record, "failed", exitCode);
+      return;
+    }
+    if (ok && record.spec.everySecs == null) {
+      await this.end(workspaceId, record, "exited", exitCode);
+      return;
+    }
+    const base = record.spec.everySecs ?? KEEP_ALIVE_BACKOFF_BASE_SECS;
+    const delaySecs = ok ? base : Math.min(base * 2 ** failures, MAX_BACKOFF_SECS);
+    await this.patchStatus(workspaceId, record.name, () => ({
+      failures,
+      lastExit: { code: exitCode, at: iso(now) },
+      nextRunAt: iso(now + delaySecs * 1000),
+    }));
+  }
+
+  /** Every end goes through here: kill the process, delete the record, owe the end wake. */
+  private async end(
+    workspaceId: string,
+    record: WatcherRecord,
+    cause: WatcherEndCause,
+    exitCode?: number
+  ): Promise<void> {
+    const wakes =
+      cause === "failed" ||
+      ((cause === "expired" || cause === "exited") && record.spec.monitor.wakeOnExit);
+    if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
+    await this.deps.store.update(workspaceId, (file) => {
+      file.watchers = file.watchers.filter((watcher) => watcher.name !== record.name);
+      if (wakes) file.wakes.push(newWake(record, "ended", [], { cause, exitCode }));
+    });
+    await this.deps.store.removeScript(workspaceId, record.spec);
+    log.info("[watchers] ended", { workspaceId, watcher: record.name, cause });
+  }
+
+  private async stopRun(workspaceId: string, record: WatcherRecord): Promise<void> {
+    if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
+    await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
+  }
+
+  /** Kills a run's process, tracked or a crash orphan of an earlier Xum process. */
+  private async killRun(
+    workspaceId: string,
+    run: NonNullable<WatcherStatus["run"]>
+  ): Promise<void> {
+    const proc = await this.deps.processes.getProcess(run.processId);
+    if (proc != null) {
+      if (isRunning(proc)) {
+        await this.deps.processes.terminate(run.processId, { monitorDisposition: "discard" });
+      }
+      return;
+    }
+    const outcome = await this.deps.processes.killOrphanRecord(run.processId, run.outputDir);
+    if (outcome === "unknown") {
+      log.warn("[watchers] could not prove an old run ended", { workspaceId, ...run });
+    }
+  }
+
+  private async recordMatch(workspaceId: string, payload: MonitorMatchPayload): Promise<void> {
+    const proc = await this.deps.processes.getProcess(payload.processId);
+    const tag = proc?.watcher;
+    if (tag == null) return;
+    await this.locks.withLock(workspaceId, async () => {
+      const record = await this.find(workspaceId, tag.name);
+      if (record?.status.generation !== tag.generation) return;
+      await this.owe(workspaceId, record, "match", payload.lines, payload.droppedLines ?? 0);
+      const maxEvents = record.spec.monitor.maxEvents;
+      if (maxEvents != null && payload.totalMatches >= maxEvents) {
+        await this.end(workspaceId, record, "max_events");
+      }
+    });
+    await this.deliverOwed(workspaceId);
+  }
+
+  private async owe(
+    workspaceId: string,
+    record: WatcherRecord,
+    kind: WatcherWake["kind"],
+    lines: readonly string[],
+    extraDropped = 0
+  ): Promise<void> {
+    const bounded = wakeLines(lines);
+    await this.deps.store.update(workspaceId, (file) => {
+      file.wakes.push(
+        newWake(record, kind, bounded.lines, { dropped: bounded.dropped + extraDropped })
+      );
+    });
+  }
+
+  /** Offers every owed wake as one turn. A busy workspace keeps them owed for the next pass. */
+  async deliverOwed(workspaceId: string): Promise<void> {
+    if (this.delivering.has(workspaceId)) return;
+    const wakes = (await this.deps.store.read(workspaceId)).wakes;
+    if (wakes.length === 0 || this.deps.workspaceState(workspaceId) !== "active") return;
+    this.delivering.add(workspaceId);
+    try {
+      const ids = new Set(wakes.map((wake) => wake.id));
+      await this.deps.deliverWake(
+        workspaceId,
+        buildWatcherWakePrompt(wakes),
+        buildWatcherWakeMetadata(wakes),
+        async () => {
+          await this.deps.store.update(workspaceId, (file) => {
+            file.wakes = file.wakes.filter((wake) => !ids.has(wake.id));
+          });
+        }
+      );
+    } finally {
+      this.delivering.delete(workspaceId);
+    }
+  }
+
+  private async find(workspaceId: string, name: string): Promise<WatcherRecord | undefined> {
+    return (await this.deps.store.read(workspaceId)).watchers.find((w) => w.name === name);
+  }
+
+  private async patchStatus(
+    workspaceId: string,
+    name: string,
+    patch: (status: WatcherStatus) => Partial<WatcherStatus>
+  ): Promise<void> {
+    await this.deps.store.update(workspaceId, (file) => {
+      const record = file.watchers.find((watcher) => watcher.name === name);
+      if (record == null) return;
+      record.status = { ...record.status, ...patch(record.status) };
+      if (record.status.run === undefined) delete record.status.run;
+    });
+  }
+
+  /** Wakes the workspace's next pass at its earliest due run, sooner than the tick. */
+  private async armDueTimer(workspaceId: string): Promise<void> {
+    clearTimeout(this.dueTimers.get(workspaceId));
+    this.dueTimers.delete(workspaceId);
+    const due = (await this.deps.store.read(workspaceId)).watchers
+      .filter((watcher) => watcher.status.state === "active" && watcher.status.run == null)
+      .map((watcher) => Date.parse(watcher.status.nextRunAt));
+    if (due.length === 0) return;
+    const delay = Math.min(...due) - this.now();
+    if (delay >= WATCHER_TICK_MS) return;
+    const timer = setTimeout(() => this.poke(workspaceId), Math.max(0, delay));
+    timer.unref?.();
+    this.dueTimers.set(workspaceId, timer);
+  }
+}
+
+function newWake(
+  record: WatcherRecord,
+  kind: WatcherWake["kind"],
+  lines: string[],
+  extra: { dropped?: number; cause?: string; exitCode?: number }
+): WatcherWake {
+  return {
+    id: randomUUID(),
+    watcher: record.name,
+    kind,
+    run: record.status.generation,
+    lines,
+    dropped: extra.dropped ?? 0,
+    ...(extra.cause != null ? { cause: extra.cause } : {}),
+    ...(extra.exitCode != null ? { exitCode: extra.exitCode } : {}),
+    filter: record.spec.monitor.filter,
+    wake: record.spec.wake,
+    createdAt: new Date().toISOString(),
+  };
+}
