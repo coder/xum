@@ -1022,7 +1022,7 @@ interface HeaderRead {
  * Each cookie header in `text`, in order, and where the marker goes over its value, which ends where
  * `endOf` ends it: the shared reader reads on through the keys in a value (see `readThroughKeys` and
  * `keysFrom`), and `readsBehindKeys` reads it as main's reader read it, up to where a shared read
- * that stands ends it.
+ * that stands ends it, and puts the marker over the rest of main's read.
  *
  * A header name inside a value starts a value of its own. Read past, the name would hide that value
  * from the reader, and the marker over the value around it would hide the name from every other
@@ -1039,13 +1039,8 @@ function readCookieHeaders(text: string, endOf: EndOfValue): HeaderRead[] {
   const state = emptyHint();
   const reads: HeaderRead[] = [];
   const take = (read: HeaderRead, start: number, valueEnd: number): void => {
-    // Trailing blanks stay, so `Cookie: [redacted] ` reads back as the marker.
-    const end = endBeforeBlanks(text, start, valueEnd);
-    const removed = text.slice(start, end);
-    if (removed === "" || removed === REDACTED) return;
-    read.edits.push({ at: start, removed: end - start });
-    read.removed.push(removed);
-    state.redactedEnd = end;
+    const marked = markValue(text, start, valueEnd, read);
+    if (marked !== undefined) state.redactedEnd = marked;
   };
   // The end of the line that the last value a name inside a value started runs to.
   let reach = 0;
@@ -1078,6 +1073,25 @@ function readCookieHeaders(text: string, endOf: EndOfValue): HeaderRead[] {
   return reads;
 }
 
+/**
+ * Puts the marker over the value `[start, end)` of `text` into `read`, and returns where the marker
+ * ends, unless the value is only blanks or only the marker. Trailing blanks stay, so
+ * `Cookie: [redacted] ` reads back as the marker.
+ */
+function markValue(
+  text: string,
+  start: number,
+  end: number,
+  read: Pick<HeaderRead, "edits" | "removed">
+): number | undefined {
+  const trimmed = endBeforeBlanks(text, start, end);
+  const removed = text.slice(start, trimmed);
+  if (removed === "" || removed === REDACTED) return undefined;
+  read.edits.push({ at: start, removed: trimmed - start });
+  read.removed.push(removed);
+  return trimmed;
+}
+
 /** Where the value of the header read at `at` ends, given the value main's reader reads there. */
 type EndOfValue = (
   value: { start: number; end: number },
@@ -1101,12 +1115,16 @@ type EndOfValue = (
  * marker can take the quote that closes a header's argument, and the value would read on over the
  * headers behind it, which the shared text can hide too (`curl -H 'Cookie: a"b'password='\nx'`
  * above `password="Cookie: a"curl -H "Cookie: b"":"<value>"`, escaped twice: ORACLE_SEED=150800319
- * on 828b6cb2d). The reader goes on from each value's end, so it reads each character once.
+ * on 828b6cb2d). The reader goes on from each value's end, so it reads each character once. The
+ * rest of main's read past that end goes too, as main's marker took it, though the reader goes on
+ * from the end: where the shared read ends at the `'` behind a key's value, main's read reads on
+ * behind the key's marker (`curl -H 'Cookie:''password='\n'' <value>`, Codex's security review of
+ * 7dc597e15).
  */
 function readsBehindKeys(
   shared: readonly HeaderRead[],
   afterKeys: { text: string; edits: Edit[] }
-): HeaderRead[] {
+): Array<Pick<HeaderRead, "edits" | "removed">> {
   const reads = new Map(shared.map((read) => [read.at, read]));
   const before = positionsAcross(afterKeys.edits, false);
   const after = positionsAcross(afterKeys.edits, true);
@@ -1115,15 +1133,22 @@ function readsBehindKeys(
     const read = reads.get(before(at));
     return read === undefined || (read.frame !== null && frame === null) ? undefined : read;
   };
+  // What main's reads take out past where the shared reads that stand end them.
+  const past: Pick<HeaderRead, "edits" | "removed"> = { edits: [], removed: [] };
   const endOf: EndOfValue = (value, header, at) => {
     const read = standing(at, header.frame);
-    return read === undefined ? value.end : Math.min(value.end, after(read.end));
+    if (read === undefined) return value.end;
+    const end = after(read.end);
+    markValue(afterKeys.text, end, value.end, past);
+    return Math.min(value.end, end);
   };
-  return readCookieHeaders(afterKeys.text, endOf).flatMap((read) =>
-    standing(read.at, read.frame) === undefined
-      ? [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }]
-      : []
+  const behind = readCookieHeaders(afterKeys.text, endOf).filter(
+    (read) => standing(read.at, read.frame) === undefined
   );
+  return [...behind, past].map((read) => ({
+    removed: read.removed,
+    edits: read.edits.map((edit) => spanBefore(edit, before)),
+  }));
 }
 
 /**
