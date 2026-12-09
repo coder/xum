@@ -32,9 +32,11 @@ struct NewChatView: View {
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
-    /// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
+/// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
     /// carries the same choice.
     @State private var pickedServiceTier: String?
+    /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
+    @State private var pickedAutoModel = false
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
     @State private var agents: [AgentDescriptor]?
     @State private var sending = false
@@ -97,6 +99,9 @@ struct NewChatView: View {
                 Composer(
                     text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
+                    autoRouting: autoRoutingOn,
+                    autoActive: autoRoutingOn && selection.autoModel,
+                    onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
                     ready: ready, onSend: { Task { await send() } }, onStop: {},
                     onPickSpeed: speedRouting == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: shownServiceTier, target: $0) },
@@ -161,6 +166,7 @@ struct NewChatView: View {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
             if c.model != nil || c.autoModel { pickedModel = nil }
             if c.thinking != nil || c.autoThinking { pickedThinking = nil }
+            pickedAutoModel = false
         }
         // Branches and availability belong to the server they came from.
         .onChange(of: model.servers.currentID) {
@@ -338,7 +344,8 @@ struct NewChatView: View {
     // MARK: Send
 
     private var modelBinding: Binding<String> {
-        Binding(get: { modelId }, set: { pickedModel = $0 })
+        // A concrete pick ends Auto, as the web composer's pick does.
+        Binding(get: { modelId }, set: { pickedModel = $0; pickedAutoModel = false })
     }
 
     private var modelId: String {
@@ -346,19 +353,20 @@ struct NewChatView: View {
     }
 
     /// The scoped creation defaults (no saved bucket yet), resolved again for each agent, project
-    /// and Scratch scope; a pick ends Auto for its dimension.
+    /// and Scratch scope; a pick ends Auto for its dimension, picking Auto re-enables it.
     private var selection: AgentDefaults.Selection {
         var s = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: startFrom == .scratch ? nil : selectedPath,
                                         bases: AgentDescriptor.bases(agents), saved: nil)
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
-        if let pickedServiceTier { s.serviceTier = pickedServiceTier }
+if let pickedServiceTier { s.serviceTier = pickedServiceTier }
+        if pickedAutoModel { s.autoModel = true }
         return s
     }
 
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
 
-    /// The route this chat's model takes (FastMode): nil hides the composer's speed rows.
+/// The route this chat's model takes (FastMode): nil hides the composer's speed rows.
     private var composerRouting: ProviderRouting {
         ProviderRouting(providers: model.providersConfig, config: model.serverConfig)
     }
@@ -369,8 +377,13 @@ struct NewChatView: View {
         speedRouting.flatMap { FastMode.shownTier(pickedServiceTier, provider: $0, providers: model.providersConfig) }
     }
 
+    /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
+    private var autoRoutingOn: Bool {
+        model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
+    }
+
     private var selectionOptions: [String: JSONValue] {
-        selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)
+        selection.sendOptions(autoRouting: autoRoutingOn)
     }
 
     private var branchNames: [String]? {

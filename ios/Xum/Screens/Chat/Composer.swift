@@ -14,6 +14,11 @@ struct Composer: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
     var agents: [AgentDescriptor]?
+    /// The auto model routing experiment is on and Auto is the model dimension's pick: the chip
+    /// reads Auto and the picker pins its row (ModelSelector's trigger).
+    var autoRouting = false
+    var autoActive = false
+    var onPickAuto: (() -> Void)?
     var placeholder: String
     var isStreaming: Bool
     var contextFraction: Double?
@@ -33,6 +38,8 @@ struct Composer: View {
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
     var onSendAfterTurn: (() -> Void)?
     var onStop: () -> Void
+    /// Set while a sent message is open for editing: the banner's Cancel (Escape on a keyboard).
+    var onCancelEdit: (() -> Void)?
     /// Focus asks for the field (the plan card's Revise), blur ends its focus: a tap elsewhere
     /// in the chat, or a sheet's arrival. SwiftUI keeps a covered field's focus, and the
     /// keyboard came back over the sheet when a menu there opened.
@@ -64,6 +71,7 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let onCancelEdit { editBanner(onCancel: onCancelEdit) }
             if !attachments.isEmpty || processingAttachments > 0 {
                 ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }
@@ -114,6 +122,21 @@ struct Composer: View {
             let files = urls.compactMap(Self.read)
             onPick?(files.count) { files }
         }
+    }
+
+    private func editBanner(onCancel: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "pencil")
+                .font(.system(size: 12, weight: .semibold))
+            Text("Editing message")
+                .textStyle(.caption)
+            Spacer(minLength: 8)
+            Button("Cancel", action: onCancel)
+                .textStyle(.caption)
+                .fontWeight(.semibold)
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .foregroundStyle(XumColor.warning)
     }
 
     private var field: some View {
@@ -198,9 +221,10 @@ struct Composer: View {
     /// One chip for the model and its thinking level, as in the Coder app.
     private func modelChip(full: Bool, showsLevel: Bool) -> some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
+        let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         return Button { showModels = true } label: {
             HStack(spacing: 5) {
-                Text(ModelName.display(modelId)).lineLimit(1).truncationMode(.tail)
+                Text(label).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: full, vertical: false)
                 EffortBars(fraction: EffortBars.fraction(of: level))
                 if showsLevel { Text(level.shortLabel).fixedSize() }
@@ -213,10 +237,15 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .frame(minWidth: 64)
-        .accessibilityLabel("Model: \(ModelName.display(modelId)), thinking \(level.label)")
+        .accessibilityLabel("Model: \(label), thinking \(level.label)")
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
             ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                        defaultModel: app.defaultModel, onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier)
+defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
+                        onPickAuto: {
+                            onPickAuto?()
+                            showModels = false
+                        },
+                        onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier)
                 .presentationCompactAdaptation(.popover)
         }
     }
@@ -271,7 +300,7 @@ struct Composer: View {
             .opacity(canSend ? 1 : 0.32)
             .keyboardShortcut(.return, modifiers: .command)
             .contextMenu {
-                if canSend, let onSendAfterTurn {
+                if canSend, onCancelEdit == nil, let onSendAfterTurn {
                     Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)
                     Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
                 }
