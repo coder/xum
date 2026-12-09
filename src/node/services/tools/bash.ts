@@ -1,6 +1,5 @@
 import { tool } from "ai";
 import { clockOf, nodeClock } from "@/node/utils/hostClock";
-import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
 import assert from "node:assert/strict";
 // NOTE: We avoid readline; consume Web Streams directly to prevent race conditions
 import * as path from "path";
@@ -26,17 +25,9 @@ import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { toBashTaskId } from "./taskId";
 import { migrateToBackground } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
-import { getToolEnvPath } from "@/node/services/hooks";
+import { resolveBashLaunchEnv } from "./bashLaunchEnv";
 import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
-import {
-  combineGitNoRepoAutomationEnvs,
-  gitHooksAllowed,
-  gitNoRepoAutomationEnv,
-  gitNoRepoAutomationEnvForLocalRepo,
-  gitNoRepoAutomationEnvForRuntimeRepo,
-  LOCAL_DISCOVERY_AUTOMATION_ERROR,
-} from "@/node/utils/gitNoHooksEnv";
 import { getErrorMessage } from "@/common/utils/errors";
 import { emitChatEventBestEffort } from "./toolUtils";
 import {
@@ -1139,22 +1130,6 @@ async function finishedRunResult(
   return "output" in result ? { ...result, truncated } : result;
 }
 
-/**
- * Build script prelude that sources .xum/tool_env if present.
- * Returns empty string if no tool_env path is provided.
- */
-const TOOL_ENV_PATH_ENV = "XUM_INTERNAL_TOOL_ENV_PATH";
-
-function buildToolEnvPrelude(toolEnvPath: string | null): string {
-  if (!toolEnvPath) return "";
-  return `if ! source "$${TOOL_ENV_PATH_ENV}" 2>&1; then
-  echo "mux: failed to source $${TOOL_ENV_PATH_ENV}" >&2
-  exit 1
-fi
-unset ${TOOL_ENV_PATH_ENV}
-`;
-}
-
 export function buildBashToolDescription(cwd: string, projects: ProjectRef[]): string {
   assert(cwd.length > 0, "buildBashToolDescription: cwd must be non-empty");
   const baseDesc = TOOL_DEFINITIONS.bash.description;
@@ -1185,20 +1160,6 @@ export function buildBashToolDescription(cwd: string, projects: ProjectRef[]): s
   }
 
   return `${baseDesc}\nRuns in ${cwd} - no cd needed`;
-}
-
-/**
- * Local discovery treats `git -C <path>` exit 128 as "not a repository" and returns only the
- * static env, so a missing directory would silently skip the repo's driver config. Fail
- * instead; remote discovery already fails on a missing cwd.
- */
-async function assertLocalRepoDirectoryExists(repoPath: string): Promise<void> {
-  const stats = await nodeHostFiles.promises.stat(repoPath).catch(() => null);
-  if (!stats?.isDirectory()) {
-    throw new Error(LOCAL_DISCOVERY_AUTOMATION_ERROR, {
-      cause: new Error(`Repository directory does not exist: ${repoPath}`),
-    });
-  }
 }
 
 /**
@@ -1256,49 +1217,15 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           ? CAT_FILE_READ_NOTICE
           : undefined;
 
-      // Look up .xum/tool_env to source before script (for direnv, nvm, venv, etc.)
-      // Skip for untrusted projects — tool_env is repo-controlled code
-      const toolEnvPath =
-        config.trusted && config.runtime ? await getToolEnvPath(config.runtime, config.cwd) : null;
-      const toolEnvPrelude = buildToolEnvPrelude(toolEnvPath);
-
-      // Neutralize repo-controlled git automation when trust is absent or the
-      // benchmark kill-switch is active. Repo-aware discovery covers drivers
-      // selected by highest-precedence .git/info/attributes on every runtime.
-      let hooksEnv: Record<string, string> = {};
-      if (!gitHooksAllowed(config.trusted)) {
-        // getProjects() returns one entry even for a single-project workspace, whose cwd is
-        // the checkout itself (or a directory inside it). Only a multi-project cwd (the
-        // _workspaces/<name> container with one <projectName> symlink per checkout) is joined
-        // with project names. The threshold matches isMultiProject().
-        const repoPaths =
-          config.projects != null && config.projects.length > 1
-            ? [
-                ...new Set(
-                  config.projects.map((project) => path.join(config.cwd, project.projectName))
-                ),
-              ]
-            : [config.cwd];
-        const repoEnvs: Array<Record<string, string>> = [];
-        for (const repoPath of repoPaths) {
-          if (isLocalBaseRuntime(config.runtime)) {
-            await assertLocalRepoDirectoryExists(repoPath);
-            repoEnvs.push(await gitNoRepoAutomationEnvForLocalRepo(repoPath, abortSignal, true));
-          } else {
-            repoEnvs.push(
-              config.runtime != null
-                ? await gitNoRepoAutomationEnvForRuntimeRepo(
-                    config.runtime,
-                    repoPath,
-                    abortSignal,
-                    true
-                  )
-                : gitNoRepoAutomationEnv()
-            );
-          }
-        }
-        hooksEnv = combineGitNoRepoAutomationEnvs(repoEnvs);
-      }
+      // .xum/tool_env (direnv, nvm, venv, ...) and the git automation guard.
+      const launchEnv = await resolveBashLaunchEnv({
+        runtime: config.runtime,
+        cwd: config.cwd,
+        trusted: config.trusted,
+        projects: config.projects,
+        abortSignal,
+      });
+      const hooksEnv = launchEnv.hooksEnv;
 
       // On Windows, models sometimes emit cmd.exe-style `>nul` / `2>nul` redirections.
       // Since the bash tool runs via bash, `nul` becomes a real file in the workspace.
@@ -1308,7 +1235,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       const nulRedirectRewrite = shouldRewriteNullRedirects
         ? rewriteWindowsNullRedirects(script)
         : { script, didRewrite: false };
-      const scriptWithEnv = toolEnvPrelude + nulRedirectRewrite.script;
+      const scriptWithEnv = launchEnv.prelude + nulRedirectRewrite.script;
 
       const nulRedirectNote = nulRedirectRewrite.didRewrite
         ? "Rewrote `>nul`/`2>nul` → `/dev/null` (bash tool runs in bash; use `/dev/null` to discard output)."
@@ -1416,7 +1343,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             cwd: config.cwd,
             env: { ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets), ...hooksEnv },
             ...sandboxExecOptions(approval),
-            pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
+            pathEnv: launchEnv.pathEnv,
             displayName: safeDisplayName,
             isForeground: false, // Explicit background
             monitor: monitorConfig,
@@ -1511,7 +1438,7 @@ ${scriptWithEnv}`;
           ...NON_INTERACTIVE_ENV_VARS,
         },
         ...sandboxExecOptions(approval),
-        pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
+        pathEnv: launchEnv.pathEnv,
         timeout: effectiveTimeout,
         abortSignal: wrappedAbortController.signal,
       });

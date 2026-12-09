@@ -3387,6 +3387,26 @@ describe("BackgroundProcessManager", () => {
     });
   });
 
+  describe("killOrphanRecord", () => {
+    it("kills a crash orphan that a restarted manager does not track, and only that", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const proc = await manager.getProcess(result.processId);
+      const pid = proc?.pid ?? -1;
+
+      // A restarted backend: a fresh manager has no handle for the process.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await manager.killOrphanRecord(result.processId, result.outputDir)).toBe("tracked");
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe("killed");
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe("settled");
+    });
+  });
+
   describe("getOutput", () => {
     it("should return stdout from a running process", async () => {
       // Spawn a process that writes output in two phases.

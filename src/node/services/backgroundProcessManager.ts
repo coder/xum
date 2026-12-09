@@ -53,6 +53,8 @@ const MAX_BACKGROUND_BASH_TAIL_BYTES = 1_000_000;
 // Host file lock serializing background spawns per workspace across backends (#4873).
 // A regular file inside the workspace records root: record scanners only read directories.
 export const SPAWN_NAME_LOCK_FILENAME = ".spawn-name.lock";
+// Matches the SIGTERM grace of buildKillGroupCommand.
+const ORPHAN_KILL_GRACE_MS = 2_000;
 // Held from the name probe until the new record's meta.json is written (one local spawn).
 const SPAWN_NAME_LOCK_TIMEOUT_MS = 30_000;
 // Candidate names one non-host claim exec tries in order (#5485): a name used in k earlier
@@ -3347,6 +3349,48 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       return { state: "unknown", reason: "The process has no recorded operating-system PID." };
     if (trackedPids.has(meta.pid)) return undefined;
     return this.inspectOrphanPid(meta);
+  }
+
+  /**
+   * Kill a crash orphan by its host-local spawn record. After a crash no handle exists, so
+   * terminate() cannot reach the process, and a restarted durable watcher would run beside its
+   * old copy. Signals only when the recorded identity proves the process still runs; "unknown"
+   * means the record cannot prove that, and nothing is signaled.
+   */
+  async killOrphanRecord(
+    processId: string,
+    outputDir: string
+  ): Promise<"tracked" | "settled" | "killed" | "unknown"> {
+    assert(nodePath.isAbsolute(outputDir), "killOrphanRecord requires an absolute outputDir");
+    if (this.processes.has(processId)) return "tracked";
+    const exists = await fsPromises.stat(outputDir).then(
+      () => true,
+      () => false
+    );
+    if (!exists) return "settled";
+    const activity = await this.inspectOrphanRecord(outputDir, true, new Set());
+    if (activity == null) return "settled";
+    if (activity.state !== "running") return "unknown";
+    const meta = await fsPromises
+      .readFile(nodePath.join(outputDir, BG_META_FILENAME), "utf-8")
+      .then(parseSpawnRecordMeta, () => null);
+    if (meta == null) return "unknown";
+    // The wrapper runs under `set -m`, so the PID is also the process group.
+    const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
+      try {
+        process.kill(-meta.pid, signal);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (!signalGroup("SIGTERM")) return "settled";
+    for (let waitedMs = 0; waitedMs < ORPHAN_KILL_GRACE_MS; waitedMs += 100) {
+      await sleepMs(this.hostClock, 100);
+      if (!signalGroup(0)) return "killed";
+    }
+    signalGroup("SIGKILL");
+    return "killed";
   }
 
   private inspectOrphanPid(
