@@ -66,7 +66,8 @@ interface Harness {
   launchFailures: Array<"refused" | "script-missing">;
   wakes: string[];
   setNow(ms: number): void;
-  deliver: { outcome: "in-flight" | "deferred" };
+  /** `held`: a delivery that waits for it before its wake is accepted. */
+  deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void> };
   workspace: { state: WatcherWorkspaceState };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
@@ -127,6 +128,7 @@ function createHarness(): Harness {
     workspaceState: () => workspace.state,
     deliverWake: async (_workspaceId, prompt, metadata, onAccepted) => {
       if (deliver.outcome === "deferred") return "deferred";
+      await deliver.held;
       // What the model reads: the prompt and the matched lines its tool result carries.
       wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
       await onAccepted();
@@ -440,6 +442,84 @@ describe("WatcherReconciler", () => {
       expect(h.wakes).toHaveLength(1);
       expect(h.wakes[0]).toContain("FAIL deploy");
       expect((await h.store.read(WORKSPACE)).wakes).toEqual([]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("a busy workspace owes one wake per watcher, keeping only the newest matched lines", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput());
+      h.deliver.outcome = "deferred";
+      for (let match = 1; match <= 120; match++) {
+        emitMatch(h, "bash_ci_1", [`FAIL ${match}`], match);
+      }
+      await waitFor(
+        async () => (await h.store.read(WORKSPACE)).watchers[0]?.status.matches === 120
+      );
+
+      const { wakes } = await h.store.read(WORKSPACE);
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0].lines).toHaveLength(50);
+      expect(wakes[0].lines.at(-1)).toBe("FAIL 120");
+      expect(wakes[0].dropped).toBe(70);
+
+      h.deliver.outcome = "in-flight";
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.wakes).toHaveLength(1);
+      expect(h.wakes[0]).toContain("FAIL 120");
+      expect(h.wakes[0]).not.toContain("FAIL 70\n");
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("a match during a delivery is owed apart from the wake that delivery offers", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput());
+      const release = Promise.withResolvers<void>();
+      h.deliver.held = release.promise;
+      emitMatch(h, "bash_ci_1", ["FAIL 1"], 1);
+      await waitFor(async () => (await h.store.read(WORKSPACE)).watchers[0]?.status.matches === 1);
+      emitMatch(h, "bash_ci_1", ["FAIL 2"], 2);
+      await waitFor(async () => (await h.store.read(WORKSPACE)).watchers[0]?.status.matches === 2);
+      release.resolve();
+      // The accepted wake pokes a pass, which offers the match still owed.
+      await waitFor(() => Promise.resolve(h.wakes.length === 2));
+
+      expect(h.wakes).toHaveLength(2);
+      expect(h.wakes[0]).toContain("FAIL 1");
+      expect(h.wakes[1]).toContain("FAIL 2");
+      expect(h.wakes[1]).not.toContain("FAIL 1");
+      expect((await h.store.read(WORKSPACE)).wakes).toEqual([]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("the owed lines of all watchers in a busy workspace stay under one cap", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      const names = Array.from({ length: 8 }, (_, i) => `w${i}`);
+      for (const name of names) await h.reconciler.arm(WORKSPACE, { ...armInput(), name });
+      h.deliver.outcome = "deferred";
+      const lines = Array.from({ length: 50 }, (_, i) => `FAIL ${i}`);
+      for (const name of names) emitMatch(h, `bash_${name}_1`, lines, 50);
+      await waitFor(async () =>
+        (await h.store.read(WORKSPACE)).watchers.every((w) => w.status.matches === 50)
+      );
+
+      const { wakes } = await h.store.read(WORKSPACE);
+      const kept = wakes.reduce((sum, wake) => sum + wake.lines.length, 0);
+      const dropped = wakes.reduce((sum, wake) => sum + wake.dropped, 0);
+      expect(kept).toBeLessThanOrEqual(200);
+      expect(kept + dropped).toBe(8 * 50);
+      expect(wakes.at(-1)?.lines).toEqual(lines);
     } finally {
       h.reconciler.dispose();
     }

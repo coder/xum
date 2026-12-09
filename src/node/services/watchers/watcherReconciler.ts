@@ -44,6 +44,8 @@ const MONITOR_SETTLE_GRACE_MS = 10_000;
 const MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
 const MAX_WAKE_LINES = 50;
 const MAX_WAKE_LINE_BYTES = 2048;
+/** The owed lines a busy workspace keeps across all its watchers. */
+const MAX_OWED_LINES = 200;
 const DAY_MS = 24 * 3600 * 1000;
 
 export type WatcherEndCause =
@@ -107,6 +109,18 @@ function monitorSettling(proc: BackgroundProcess, now: number): boolean {
 function wakeLines(lines: readonly string[]): { lines: string[]; dropped: number } {
   const kept = lines.slice(-MAX_WAKE_LINES).map((line) => line.slice(0, MAX_WAKE_LINE_BYTES));
   return { lines: kept, dropped: lines.length - kept.length };
+}
+
+/** Drops the oldest owed lines past the workspace cap, counting them in their wake's dropped. */
+function capOwedLines(wakes: WatcherWake[]): void {
+  let excess = wakes.reduce((total, wake) => total + wake.lines.length, 0) - MAX_OWED_LINES;
+  for (const wake of wakes) {
+    if (excess <= 0) return;
+    const cut = Math.min(excess, wake.lines.length);
+    wake.lines = wake.lines.slice(cut);
+    wake.dropped += cut;
+    excess -= cut;
+  }
 }
 
 /** The matched lines of a finished scheduled run, from the tail of its output.log. */
@@ -209,7 +223,8 @@ export class WatcherReconciler {
   private readonly passScheduled = new Set<string>();
   /** The cancel of each workspace's due-run timer. */
   private readonly dueTimers = new Map<string, () => void>();
-  private readonly delivering = new Set<string>();
+  /** The ids of the owed wakes each workspace's delivery in flight offers. */
+  private readonly delivering = new Map<string, ReadonlySet<string>>();
   private cancelTick: (() => void) | undefined;
   /** Set at shutdown: the processes it then kills must not count as failed runs. */
   private disposed = false;
@@ -609,13 +624,23 @@ export class WatcherReconciler {
     lines: readonly string[],
     extraDropped = 0
   ): Promise<void> {
-    const bounded = wakeLines(lines);
     await this.deps.store.update(workspaceId, (file) => {
-      file.wakes.push(
-        newWake(record, kind, bounded.lines, this.now(), {
-          dropped: bounded.dropped + extraDropped,
-        })
-      );
+      const now = this.now();
+      const offered = this.delivering.get(workspaceId);
+      const index =
+        kind === "match"
+          ? file.wakes.findIndex(
+              (wake) =>
+                wake.kind === "match" && wake.watcher === record.name && !offered?.has(wake.id)
+            )
+          : -1;
+      const bounded = wakeLines([...(file.wakes[index]?.lines ?? []), ...lines]);
+      const wake = newWake(record, kind, bounded.lines, now, {
+        dropped: (file.wakes[index]?.dropped ?? 0) + bounded.dropped + extraDropped,
+      });
+      if (index === -1) file.wakes.push(wake);
+      else file.wakes[index] = wake;
+      capOwedLines(file.wakes);
     });
   }
 
@@ -625,9 +650,9 @@ export class WatcherReconciler {
     const file = await this.deps.store.read(workspaceId);
     const wakes = file.wakes;
     if (wakes.length === 0 || this.deps.workspaceState(workspaceId) !== "active") return;
-    this.delivering.add(workspaceId);
+    const ids = new Set(wakes.map((wake) => wake.id));
+    this.delivering.set(workspaceId, ids);
     try {
-      const ids = new Set(wakes.map((wake) => wake.id));
       await this.deps.deliverWake(
         workspaceId,
         buildWatcherWakePrompt(wakes, wakeCapsReached(file, wakes, this.now())),
