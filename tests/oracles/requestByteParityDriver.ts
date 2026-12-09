@@ -475,15 +475,18 @@ async function appendRow(session: Session, message: MuxMessage): Promise<void> {
   session.next = (message.metadata?.historySequence ?? session.next) + 1;
 }
 
-const userRow = (session: Session, text: string): MuxMessage =>
-  createMuxMessage(`user-${session.next}`, "user", text, { timestamp: 1_000 + session.next });
+const userRow = (session: Session, text: string, parts?: MuxMessage["parts"]): MuxMessage =>
+  createMuxMessage(
+    `user-${session.next}`,
+    "user",
+    text,
+    { timestamp: 1_000 + session.next },
+    parts
+  );
 
 async function appendUser(session: Session, turn: TurnPlan): Promise<void> {
-  const message = userRow(session, turn.trigger);
-  if (turn.image) {
-    message.parts.push({ type: "file", mediaType: "image/png", url: imageData() });
-  }
-  await appendRow(session, message);
+  const image: MuxMessage["parts"] = [{ type: "file", mediaType: "image/png", url: imageData() }];
+  await appendRow(session, userRow(session, turn.trigger, turn.image ? image : undefined));
 }
 
 /** The two rows a `/workflow` command writes, as WorkspaceService.appendWorkflowRunInvocation does. */

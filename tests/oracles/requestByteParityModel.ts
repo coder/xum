@@ -209,6 +209,8 @@ export const TRIGGERS = [
   "Start the job.",
   "[bash monitor] The background job finished.",
   "Now the next part.",
+  // An image sent without text.
+  "",
 ] as const;
 
 /** The row that arrives while a turn's request is built. */
@@ -460,7 +462,8 @@ export function resolveChat(history: ChatHistory): ChatPlan {
       index: t,
       start,
       trigger: TRIGGERS[turn.trigger],
-      image: turn.image,
+      // A user row holds text or an image: one without text is the image alone.
+      image: turn.image || TRIGGERS[turn.trigger] === "",
       workflow: turn.workflow,
       late: turn.late ? LATE_TEXT : null,
       steps: [...steps, final],
@@ -884,7 +887,10 @@ function rowReachesRequest(plan: ChatPlan, turn: TurnPlan): boolean {
 /**
  * The entries turn `t`'s user row adds: on the chat's first row only, the MCP Apps context as a
  * block of its own (it stays on the row it first rode on, decision D4, and user messages that
- * meet stay apart, D8); then its text, then its image. The rows a `/workflow` command wrote
+ * meet stay apart, D8); then its text, then its image. The item-id tag ends the row's last text,
+ * or follows an image sent alone as a text of its own ("A row without text (an image alone) gets
+ * the tag as its own text part, after the image", turnContextAssembler.ts). The rows a
+ * `/workflow` command wrote
  * before it add nothing: they "exist for the UI only and must never reach a provider request"
  * (modelHiddenMessages.ts). A resume adds no row; where the partial row it continues reaches the
  * request and no user row follows it, the request ends with the continuation sentinel after it
@@ -899,24 +905,27 @@ export function userRowEntries(plan: ChatPlan, t: number): Entry[] {
     if (!rowReachesRequest(plan, previous) || previous.late !== null) return [];
     return [textEntry(plan, "[CONTINUE]")];
   }
-  const entries: Entry[] = [
-    // The context stays on the row it first rode on (D4), as its own block or item (D8).
-    ...(plan.appContext && t === 0 ? [textEntry(plan, appContextText())] : []),
-    userTextEntry(plan, turn.trigger, rowSequences(plan, t).user),
-  ];
-  if (turn.image) {
-    entries.push({
-      role: "user",
-      block:
-        plan.wire === "anthropic"
-          ? {
-              type: "image",
-              source: { type: "base64", media_type: "image/png", data: ONE_PIXEL_PNG },
-            }
-          : { type: "input_image", image_url: imageData() },
-    });
-  }
-  return entries;
+  const sequence = rowSequences(plan, t).user;
+  const image: Entry[] = turn.image
+    ? [
+        {
+          role: "user",
+          block:
+            plan.wire === "anthropic"
+              ? {
+                  type: "image",
+                  source: { type: "base64", media_type: "image/png", data: ONE_PIXEL_PNG },
+                }
+              : { type: "input_image", image_url: imageData() },
+        },
+      ]
+    : [];
+  const body =
+    turn.trigger === ""
+      ? [...image, ...(plan.tagIds ? [textEntry(plan, `[id: ${sequence}]`)] : [])]
+      : [userTextEntry(plan, turn.trigger, sequence), ...image];
+  // The context stays on the row it first rode on (D4), as its own block or item (D8).
+  return [...(plan.appContext && t === 0 ? [textEntry(plan, appContextText())] : []), ...body];
 }
 
 /**

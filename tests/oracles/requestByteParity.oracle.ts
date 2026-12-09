@@ -534,6 +534,18 @@ const STATES: StateTable = {
     stepsOf(plan).some((step) =>
       step.parts.some((p) => p.type === "thinking" && p.signature != null)
     ),
+  "an image sent without text": (plan) =>
+    plan.turns.some((turn) => turn.start === "message" && turn.trigger === ""),
+  // Anthropic with thinking keeps a reply that is only thinking (finalResponseEntries).
+  "a reply that is only thinking": (plan) =>
+    plan.wire === "anthropic" &&
+    plan.turns.some(
+      (turn, t) =>
+        t < plan.turns.length - 1 &&
+        turn.ending.kind === "complete" &&
+        finalResponseEntries(plan, turn).length > 0 &&
+        finalResponseEntries(plan, turn).every(isThinking)
+    ),
   "a row that arrives while the request is built": (plan) =>
     plan.turns.some((turn) => turn.late !== null),
   "a /workflow command between turns": (plan) => plan.turns.some((turn) => turn.workflow),
@@ -779,6 +791,19 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       thinking: true,
     }),
   },
+  "an image sent without text": {
+    enters: ["an image sent without text", "item-id tags"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 3, image: true })], {
+      tagIds: true,
+    }),
+  },
+  "a reply that is only thinking": {
+    enters: ["a reply that is only thinking"],
+    history: chat(
+      [turn([], { final: { reasoning: "signed", text: 3 } }), turn([], { trigger: 2 })],
+      { thinking: true }
+    ),
+  },
   // The monitor wake gets a lower sequence than the reply its request never held.
   "a monitor wake while the request is built": {
     enters: ["a row that arrives while the request is built", "item-id tags"],
@@ -991,6 +1016,8 @@ oracleProperty({
       "a resume that adds no block, then a user row",
       "a row that arrives while the request is built",
       "a /workflow command between turns",
+      "an image sent without text",
+      "a reply that is only thinking",
     ],
     Object.keys(CONSTRUCTED).filter((name) => name !== "parallel calls after text (F2)")
   ),
