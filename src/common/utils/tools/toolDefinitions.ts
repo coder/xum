@@ -1897,7 +1897,7 @@ const BashMonitorSchema = z
           .enum(["reset", "normal", "compact"])
           .nullish()
           .describe(
-            "Context of the wake turn. Default reset: a wake after the prompt cache expires starts fresh and sees only note. If the work needs more, write it in note or set normal."
+            "Context of the wake turn. Default reset: a wake after the prompt cache expires starts fresh and sees only note. Put what it needs in note or set normal."
           ),
         note: z
           .string()
@@ -1910,7 +1910,7 @@ const BashMonitorSchema = z
       .strict()
       .nullish()
       .describe(
-        "Save this watcher in the backend. Xum starts it again after a restart or a crash, with no wake. display_name is its key."
+        "Save it in the backend (key: display_name). Xum restarts it after a crash or restart, which does not wake; its matching output does, so print only new events."
       ),
   })
   .strict();

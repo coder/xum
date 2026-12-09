@@ -60,7 +60,7 @@ Rules for `bash.monitor`:
 
 ### Durable watcher
 
-Add `durable` to a bash monitor when the watch must outlive this Xum process: a CI run, a deploy or a queue that can take hours or days. Xum saves the watcher in the backend, starts it again after a restart or a crash without waking you, and wakes you only for matched lines or when the watcher ends on its own.
+Add `durable` to a bash monitor when the watch must outlive this Xum process: a CI run, a deploy or a queue that can take hours or days. Xum saves the watcher in the backend, starts it again after a restart or a crash, and wakes you only for matched lines or when the watcher ends on its own. The restart itself does not wake you, but matched lines the restarted script prints do, so prefer a script that prints only new events (not `tail -F` of an old log).
 
 ```ts
 bash({
