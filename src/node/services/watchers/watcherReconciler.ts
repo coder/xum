@@ -37,6 +37,8 @@ const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
 const KEEP_ALIVE_HEALTHY_MS = 60_000;
 /** A run Xum itself stopped or refused (a session cleanup, shutdown) is tried again this soon. */
 const INTERRUPTED_RETRY_MS = 5_000;
+/** How long after its exit a run's monitor may still flush its last matches. */
+const MONITOR_SETTLE_GRACE_MS = 10_000;
 /** A scheduled check's matched lines are read from the tail of its output. */
 const MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
 const MAX_WAKE_LINES = 50;
@@ -93,6 +95,11 @@ function iso(ms: number): string {
 
 function isRunning(proc: BackgroundProcess | null): proc is BackgroundProcess {
   return proc?.status === "running";
+}
+
+/** An exited kept-alive run whose monitor has not yet flushed the matches printed before the exit. */
+function monitorSettling(proc: BackgroundProcess, now: number): boolean {
+  return proc.monitor?.stopped === false && now - (proc.exitTime ?? now) < MONITOR_SETTLE_GRACE_MS;
 }
 
 function wakeLines(lines: readonly string[]): { lines: string[]; dropped: number } {
@@ -368,6 +375,8 @@ export class WatcherReconciler {
     if (run == null) return false;
     const proc = await this.deps.processes.getProcess(run.processId);
     if (isRunning(proc)) return true;
+    // The settlement's match and its "change" event each start the pass that counts the exit.
+    if (proc != null && monitorSettling(proc, now)) return true;
     if (proc != null) {
       await this.afterExit(workspaceId, record, proc, now);
       return true;
@@ -531,11 +540,14 @@ export class WatcherReconciler {
     }
   }
 
+  /**
+   * Takes the lock before any await: the pass that the "change" event right after a match
+   * starts must see the match owed.
+   */
   private async recordMatch(workspaceId: string, payload: MonitorMatchPayload): Promise<void> {
-    const proc = await this.deps.processes.getProcess(payload.processId);
-    const tag = proc?.watcher;
-    if (tag == null) return;
     await this.locks.withLock(workspaceId, async () => {
+      const tag = (await this.deps.processes.getProcess(payload.processId))?.watcher;
+      if (tag == null) return;
       const record = await this.find(workspaceId, tag.name);
       if (record?.status.generation !== tag.generation) return;
       await this.owe(workspaceId, record, "match", payload.lines, payload.droppedLines ?? 0);

@@ -5,7 +5,11 @@ import * as path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
+import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import {
+  BackgroundProcessManager,
+  type BackgroundProcess,
+} from "@/node/services/backgroundProcessManager";
 
 import { WATCHER_MAX_FAILURES, WatcherReconciler, type WatcherArmInput } from "./watcherReconciler";
 import { WatcherStore } from "./watcherStore";
@@ -66,8 +70,8 @@ interface Harness {
 let root: string;
 
 /** The match listener records asynchronously and has no completion signal. */
-async function waitFor(condition: () => Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt++) {
+async function waitFor(condition: () => Promise<boolean>, attempts = 100): Promise<void> {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (await condition()) return;
     await Bun.sleep(10);
   }
@@ -399,5 +403,70 @@ describe("WatcherReconciler", () => {
     expect(h.wakes).toEqual([]);
     expect(h.timeline).toEqual(["completed: stopped"]);
     expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(false);
+  });
+});
+
+describe("WatcherReconciler with a real BackgroundProcessManager", () => {
+  test("a kept-alive watcher that prints its match and exits wakes with the line and its end", async () => {
+    const manager = new BackgroundProcessManager(path.join(root, "bg"));
+    const runtime = new LocalRuntime(root);
+    const store = new WatcherStore({ sessionsDir: path.join(root, "sessions") });
+    const wakes: string[] = [];
+    const reconciler = new WatcherReconciler({
+      store,
+      processes: manager,
+      launcher: {
+        launch: async (workspaceId, record, generation) => {
+          const spawned = await manager.spawn(
+            runtime,
+            workspaceId,
+            await store.readScript(workspaceId, record.spec),
+            {
+              cwd: root,
+              env: {},
+              displayName: record.name,
+              isForeground: false,
+              monitor: {
+                filter: record.spec.monitor.filter,
+                pattern: new RegExp(record.spec.monitor.filter),
+                exclude: false,
+                cooldownMs: record.spec.monitor.cooldownMs,
+                wakeOnExit: false,
+              },
+              watcher: { name: record.name, generation },
+            }
+          );
+          return spawned.success
+            ? { ok: true, processId: spawned.processId, outputDir: spawned.outputDir }
+            : { ok: false, error: spawned.error };
+        },
+      },
+      workspaceState: () => "active",
+      deliverWake: async (_workspaceId, prompt, metadata, onAccepted) => {
+        wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
+        await onAccepted();
+        return "in-flight";
+      },
+    });
+    await reconciler.start();
+    try {
+      await reconciler.arm(WORKSPACE, {
+        ...armInput({
+          monitor: { filter: "DONE", filterExclude: false, cooldownMs: 1000, wakeOnExit: true },
+        }),
+        script: "sleep 0.3; echo DONE; exit 0",
+      });
+      await waitFor(async () => {
+        const file = await store.read(WORKSPACE);
+        return file.watchers.length === 0 && file.wakes.length === 0;
+      }, 500);
+
+      const all = wakes.join("\n");
+      expect(all).toContain("DONE");
+      expect(all).toContain("exited with code 0");
+    } finally {
+      reconciler.dispose();
+      await manager.terminateAll();
+    }
   });
 });
