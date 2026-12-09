@@ -1,6 +1,6 @@
 import type { Secret } from "@/common/types/secrets";
 import { secretsToRecord } from "@/common/types/secrets";
-import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectsConfig } from "@/common/types/project";
 import { getErrorMessage } from "@/common/utils/errors";
 import { getProjects, isMultiProject } from "@/common/utils/multiProject";
@@ -24,9 +24,9 @@ export interface WatcherLauncherDeps {
   store: Pick<WatcherStore, "readScript">;
   processes: Pick<BackgroundProcessManager, "spawn">;
   sessionsDir: string;
-  getWorkspace(workspaceId: string): Promise<FrontendWorkspaceMetadata | undefined>;
+  getWorkspace(workspaceId: string): Promise<WorkspaceMetadata | undefined>;
   getProjectsConfig(): ProjectsConfig["projects"];
-  getSecrets(metadata: FrontendWorkspaceMetadata): Secret[];
+  getSecrets(metadata: WorkspaceMetadata): Secret[];
   /** The AI proxy variables the bash tool adds (see TurnRequestBuilder.bashAiProxyEnv). */
   aiProxyEnv?(
     workspaceId: string,

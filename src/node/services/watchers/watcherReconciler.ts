@@ -117,6 +117,8 @@ export class WatcherReconciler {
   private readonly dueTimers = new Map<string, NodeJS.Timeout>();
   private readonly delivering = new Set<string>();
   private tick: NodeJS.Timeout | undefined;
+  /** Set at shutdown: the processes it then kills must not count as failed runs. */
+  private disposed = false;
 
   constructor(private readonly deps: WatcherReconcilerDeps) {}
 
@@ -141,7 +143,9 @@ export class WatcherReconciler {
   async start(): Promise<void> {
     this.deps.processes.on("change", this.onProcessChange);
     this.deps.processes.on("monitor:match", this.onMonitorMatch);
-    for (const workspaceId of await this.deps.store.listWorkspaceIds()) {
+    const workspaceIds = await this.deps.store.listWorkspaceIds();
+    if (this.disposed) return;
+    for (const workspaceId of workspaceIds) {
       this.known.add(workspaceId);
       this.poke(workspaceId);
     }
@@ -152,6 +156,7 @@ export class WatcherReconciler {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.deps.processes.off("change", this.onProcessChange);
     this.deps.processes.off("monitor:match", this.onMonitorMatch);
     if (this.tick != null) clearInterval(this.tick);
@@ -197,9 +202,9 @@ export class WatcherReconciler {
     });
   }
 
-  /** Schedules one pass; several pokes before it runs share it. */
+  /** Schedules one pass; several pokes before it runs share it. Workspaces without watchers are skipped. */
   poke(workspaceId: string): void {
-    if (this.passScheduled.has(workspaceId)) return;
+    if (!this.known.has(workspaceId) || this.passScheduled.has(workspaceId)) return;
     this.passScheduled.add(workspaceId);
     queueMicrotask(() => {
       this.passScheduled.delete(workspaceId);
@@ -212,6 +217,7 @@ export class WatcherReconciler {
   /** One pass for one workspace. Safe at any time, any number of times. */
   async reconcile(workspaceId: string): Promise<void> {
     await this.locks.withLock(workspaceId, async () => {
+      if (this.disposed) return;
       const state = this.deps.workspaceState(workspaceId);
       if (state === "missing") {
         this.forget(workspaceId);

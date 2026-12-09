@@ -475,6 +475,7 @@ import {
   type DeliveredWakeRecord,
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type { WatcherWorkspaceState } from "@/node/services/watchers/watcherReconciler";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -3084,6 +3085,7 @@ export class WorkspaceService
     );
     this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
     this.bashMonitorWakeReconciler.scheduleReconcile(ownerWorkspaceId);
+    this.watcherReconciler?.poke(ownerWorkspaceId);
   }
 
   private scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId: string): void {
@@ -3394,9 +3396,49 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
+  /** Durable watchers: poked when an owed wake may now be deliverable; wired by coreServices. */
+  private watcherReconciler?: { poke(workspaceId: string): void };
 
   setTimelineRecorder(recorder: TimelineRecorder): void {
     this.timelineRecorder = recorder;
+  }
+
+  setWatcherReconciler(reconciler: { poke(workspaceId: string): void }): void {
+    this.watcherReconciler = reconciler;
+  }
+
+  /** Whether a durable watcher of this workspace may run and wake it. */
+  getWatcherWorkspaceState(workspaceId: string): WatcherWorkspaceState {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (entry == null || this.removingWorkspaces.has(workspaceId)) return "missing";
+    if (
+      this.archivingWorkspaces.has(workspaceId) ||
+      isWorkspaceArchived(entry.workspace.archivedAt, entry.workspace.unarchivedAt)
+    ) {
+      return "archived";
+    }
+    return "active";
+  }
+
+  /**
+   * Sends a durable watcher's wake through the monitor wake path (same idle gate, never
+   * queued). A deferred wake stays owed in watchers.json; the after-idle retry pokes the
+   * watcher reconciler.
+   */
+  dispatchWatcherWake(
+    workspaceId: string,
+    prompt: string,
+    muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
+    onAccepted: () => Promise<void>
+  ): Promise<BashMonitorWakeDispatchOutcome> {
+    return this.dispatchBashMonitorWake({
+      ownerWorkspaceId: workspaceId,
+      prompt,
+      muxMetadata,
+      cancelSignal: new AbortController().signal,
+      onAccepted,
+      onDeferred: () => Promise.resolve(),
+    });
   }
 
   /**
@@ -4457,6 +4499,8 @@ export class WorkspaceService
     // stops anything else), so it cannot outlive the checkout. Same order as removal: stream
     // stop, then cleanup. Bounded: a throw here skips the checkout deletion (#5477).
     await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
+    // The archive latch is set: the pass stops the watcher runs and keeps their records.
+    this.watcherReconciler?.poke(workspaceId);
   }
 
   /**

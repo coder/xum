@@ -1079,6 +1079,8 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   computerUseService?: ComputerUseService;
   /** Routes AI calls from bash commands through Xum so their spend is accounted. */
   bashAiProxy?: Pick<BashAiProxyService, "envFor" | "noteBlocked">;
+  /** Durable watchers (bash monitor.durable); wired by coreServices. */
+  watchers?: ToolConfiguration["watchers"];
 }
 
 /**
@@ -3240,6 +3242,7 @@ export class TurnRequestBuilder {
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
       taskService: this.dependencies.bindings.taskService,
       workspaceTurnManager: this.dependencies.bindings.workspaceTurnManager,
+      watchers: this.dependencies.bindings.watchers,
       // Read live backend state on every call (the tool object outlives config edits). Models are
       // resolved on the Xum host, so this is the source even for SSH workspaces.
       listAvailableModels: () => {
