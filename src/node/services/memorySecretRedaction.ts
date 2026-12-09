@@ -97,29 +97,30 @@ function lastAtOrBefore(values: readonly number[], value: number): number {
 
 /**
  * Where each position of the text that `edits` wrote (in order and apart, as `writeMarkers` returns
- * them) was before them: a position at a marker's end or past it moved with that marker. So the end
- * of a value that a pair's marker ends (`Cookie: ... token=[redacted]`) stands at the end of what the
- * marker replaced. A position inside a marker has no place before it; no read has one, since a
+ * them) was before them, or with `toWritten` where each position of the text before them is in the
+ * text they wrote: a position at a marker's end or past it moves with that marker. So the end of a
+ * value that a pair's marker ends (`Cookie: ... token=[redacted]`) stands at the end of what the
+ * marker replaced. A position inside a marker has no place across it; no read has one, since a
  * name and a value start outside the markers and a value ends at its frame's close, at the end of
- * its line or at the end of a marker.
+ * its line or at the end of a marker (see `readThroughKeys`).
  */
-function positionsBefore(edits: readonly Edit[]): (position: number) => number {
-  // Where each marker ends in the edited text, and how far the text after it moved.
+function positionsAcross(edits: readonly Edit[], toWritten: boolean): (position: number) => number {
+  // Where each marker ends in the text the positions are in, and how far the text after it moves.
   const ends: number[] = [];
   const shifts: number[] = [];
   let shift = 0;
   for (const edit of edits) {
     shift += edit.added - edit.removed;
-    ends.push(edit.at + edit.removed + shift);
-    shifts.push(shift);
+    ends.push(edit.at + edit.removed + (toWritten ? 0 : shift));
+    shifts.push(toWritten ? shift : -shift);
   }
   return (position) => {
     const index = lastAtOrBefore(ends, position);
-    return index === -1 ? position : position - shifts[index];
+    return index === -1 ? position : position + shifts[index];
   };
 }
 
-/** `span` of the edited text as a span of the text before, by `before` (see `positionsBefore`). */
+/** `span` of the edited text as a span of the text before, by `before` (see `positionsAcross`). */
 function spanBefore(span: Span, before: (position: number) => number): Span {
   const at = before(span.at);
   return { at, removed: before(span.at + span.removed) - at };
@@ -1125,6 +1126,8 @@ function keysFrom(text: string, from: number): KeyAt {
 interface HeaderRead {
   at: number;
   frame: Frame;
+  /** Where its value ends. */
+  end: number;
   /** Where the marker goes over its value, and over the values that names inside it start. */
   edits: Span[];
   /** What those markers take out. */
@@ -1132,9 +1135,10 @@ interface HeaderRead {
 }
 
 /**
- * Each cookie header in `text`, in order, and where the marker goes over its value. With
- * `throughKeys`, a value reads on through the keys in it (see `readThroughKeys` and `keysFrom`);
- * without, it is read as main's reader read it.
+ * Each cookie header in `text`, in order, and where the marker goes over its value, which ends where
+ * `endOf` ends it: the shared reader reads on through the keys in a value (see `readThroughKeys` and
+ * `keysFrom`), and `readsBehindKeys` reads it as main's reader read it, up to where a shared read
+ * that stands ends it.
  *
  * A header name inside a value starts a value of its own. Read past, the name would hide that value
  * from the reader, and the marker over the value around it would hide the name from every other
@@ -1147,7 +1151,7 @@ interface HeaderRead {
  * inside the value or past it (finding where would cost a scan for each such name), and a list
  * behind a name inside a value, which ends with that line.
  */
-function readCookieHeaders(text: string, throughKeys = false): HeaderRead[] {
+function readCookieHeaders(text: string, endOf: EndOfValue): HeaderRead[] {
   const state = emptyHint();
   const reads: HeaderRead[] = [];
   const take = (read: HeaderRead, start: number, valueEnd: number): void => {
@@ -1170,10 +1174,8 @@ function readCookieHeaders(text: string, throughKeys = false): HeaderRead[] {
       continue;
     }
     const value = readValue(text, header);
-    const end = throughKeys
-      ? readThroughKeys(text, keysFrom(text, value.start), value, header.frame)
-      : value.end;
-    const read: HeaderRead = { at, frame: header.frame, edits: [], removed: [] };
+    const end = endOf(value, header, at);
+    const read: HeaderRead = { at, frame: header.frame, end, edits: [], removed: [] };
     if (reach < end) {
       const inner = rawNameInside(text, header.valueStart, end);
       if (inner !== -1) {
@@ -1192,6 +1194,13 @@ function readCookieHeaders(text: string, throughKeys = false): HeaderRead[] {
   return reads;
 }
 
+/** Where the value of the header read at `at` ends, given the value main's reader reads there. */
+type EndOfValue = (
+  value: { start: number; end: number },
+  header: CookieHeader,
+  at: number
+) => number;
+
 /**
  * The reads of the key pass's output, as main's reader read it, of the headers that it reads raw and
  * the shared text reads in a quoted frame, and of those that the shared text does not read at all,
@@ -1204,20 +1213,33 @@ function readCookieHeaders(text: string, throughKeys = false): HeaderRead[] {
  * value reads on over `Cookie: b` and ends at its quote, and only the key pass's output shows the
  * curl cookie's header. Elsewhere the shared text's read stands, as the other passes expect: there a
  * key's marker can hide what ends the header's value (`"Cookie: a"=token=" <value>" url` keeps
- * ` url`).
+ * ` url`), and the value of such a header here ends where the shared read ends it: here a key's
+ * marker can take the quote that closes a header's argument, and the value would read on over the
+ * headers behind it, which the shared text can hide too (`curl -H 'Cookie: a"b'password='\nx'`
+ * above `password="Cookie: a"curl -H "Cookie: b"":"<value>"`, escaped twice: ORACLE_SEED=150800319
+ * on 828b6cb2d). The reader goes on from each value's end, so it reads each character once.
  */
 function readsBehindKeys(
   shared: readonly HeaderRead[],
   afterKeys: { text: string; edits: Edit[] }
 ): HeaderRead[] {
-  const frames = new Map(shared.map((read) => [read.at, read.frame]));
-  const before = positionsBefore(afterKeys.edits);
-  return readCookieHeaders(afterKeys.text).flatMap((read) => {
-    const frame = frames.get(before(read.at));
-    return frame === undefined || (frame !== null && read.frame === null)
+  const reads = new Map(shared.map((read) => [read.at, read]));
+  const before = positionsAcross(afterKeys.edits, false);
+  const after = positionsAcross(afterKeys.edits, true);
+  // The shared read that stands for a header read here in `frame`, if the shared text's read stands.
+  const standing = (at: number, frame: Frame): HeaderRead | undefined => {
+    const read = reads.get(before(at));
+    return read === undefined || (read.frame !== null && frame === null) ? undefined : read;
+  };
+  const endOf: EndOfValue = (value, header, at) => {
+    const read = standing(at, header.frame);
+    return read === undefined ? value.end : Math.min(value.end, after(read.end));
+  };
+  return readCookieHeaders(afterKeys.text, endOf).flatMap((read) =>
+    standing(read.at, read.frame) === undefined
       ? [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }]
-      : [];
-  });
+      : []
+  );
 }
 
 /**
@@ -1317,7 +1339,9 @@ function runRedactionPasses(
   // (see `readsBehindKeys`): in a JSON string, the value of `password=:'Cookie:\n<value>` stops at
   // the escaped line break in this text, and reads through it behind `password=[redacted]'`.
   const keyEdits = keyValueEdits(redacted, fromRegex);
-  const shared = readCookieHeaders(redacted, true);
+  const shared = readCookieHeaders(redacted, (value, header) =>
+    readThroughKeys(redacted, keysFrom(redacted, value.start), value, header.frame)
+  );
   const reads = [...shared, ...readsBehindKeys(shared, writeMarkers(redacted, keyEdits, []))];
   for (const read of reads) for (const removed of read.removed) onRemoved(removed, "reader");
   const marked = writeMarkers(
