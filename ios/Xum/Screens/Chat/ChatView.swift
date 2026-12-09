@@ -1309,7 +1309,9 @@ struct ChatView: View {
     /// queued message's notes, else the notes attached from the Changes tab.
     private func composerReviews(_ store: ChatStore) -> [ReviewNote] {
         let prefix = store.editing == nil ? Self.restoredReviewPrefix : Self.editReviewPrefix
-        guard let own = store.editing.map(\.reviews) ?? store.restoredReviews else { return info?.reviewState.attached ?? [] }
+        guard let own = store.editing.map(\.reviews) ?? store.restoredReviews else {
+            return (info?.reviewState.attached ?? []).filter { !store.heldReviewIds.contains($0.id) }
+        }
         return own.enumerated().compactMap { i, data in
             ReviewNote(json: ["id": .string(prefix + String(i)), "status": "attached", "data": data])
         }
@@ -1330,13 +1332,19 @@ struct ChatView: View {
         }
     }
 
-    /// prepareMessagePayload's sentReviewIds: what was sent is checked off. An edit's and a
-    /// restored queue's notes were checked when first sent; a send takes the restored ones.
-    private func checkSent(_ reviews: [ReviewNote], _ store: ChatStore) async {
-        if reviews.contains(where: { $0.id.hasPrefix(Self.restoredReviewPrefix) }) { store.clearRestoredReviews() }
+    /// The notes a send took stay out of the composer and the next send until the backend takes
+    /// the send (prepareMessagePayload's sentReviewIds: they are checked off) or refuses it (they
+    /// come back with its text). An edit's and a restored queue's notes were checked when first sent.
+    private func holdSent(_ reviews: [ReviewNote], _ store: ChatStore) {
+        store.holdReviews(reviews.map(\.id), restored: reviews.contains { $0.id.hasPrefix(Self.restoredReviewPrefix) })
+    }
+
+    private func settleSent(_ reviews: [ReviewNote], _ store: ChatStore, accepted: Bool) async {
         let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) && !$0.hasPrefix(Self.restoredReviewPrefix) }
-        guard !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false else { return }
-        store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
+        if accepted, !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false {
+            store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
+        }
+        store.releaseReviews(reviews.map(\.id), restored: reviews.contains { $0.id.hasPrefix(Self.restoredReviewPrefix) }, refused: !accepted)
     }
 
     /// readReviewsForSend: a new message waits for the review state to load, so it does not leave
@@ -1344,7 +1352,7 @@ struct ChatView: View {
     private func reviewsForSend(_ store: ChatStore, editReviews: [ReviewNote]?) async -> [ReviewNote] {
         if let editReviews { return editReviews }
         guard let state = info?.reviewState else { return [] }
-        if let attached = await state.attachedForSend() { return attached }
+        if let attached = await state.attachedForSend() { return attached.filter { !store.heldReviewIds.contains($0.id) } }
         store.report("Review notes could not be loaded, so none were attached. They are kept; send them once they load.")
         return []
     }
@@ -1381,11 +1389,11 @@ struct ChatView: View {
             preparingSend = true
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
+                holdSent(reviews, store)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
-                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions, confirmed: true)
-                // Held until the backend took the send and its notes are checked off, or the next
-                // send would carry them again; a refused send keeps them.
-                if sent == true { await checkSent(reviews, store) }
+                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions,
+                                                 settled: { await settleSent(reviews, store, accepted: $0) })
+                if sent != true { await settleSent(reviews, store, accepted: false) }
                 preparingSend = false
             }
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
@@ -1410,11 +1418,11 @@ struct ChatView: View {
             preparingSend = true
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
+                holdSent(reviews, store)
                 let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
-                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions, confirmed: true)
-                // Held until the backend took the send and its notes are checked off, or the next
-                // send would carry them again; a refused send keeps them.
-                if sent == true { await checkSent(reviews, store) }
+                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions,
+                                                 settled: { await settleSent(reviews, store, accepted: $0) })
+                if sent != true { await settleSent(reviews, store, accepted: false) }
                 preparingSend = false
             }
         case .modelOneShot(let oneShot)?:
@@ -1423,11 +1431,11 @@ struct ChatView: View {
             preparingSend = true
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
+                holdSent(reviews, store)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data), model: modelId,
-                                                 agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions, confirmed: true)
-                // Held until the backend took the send and its notes are checked off, or the next
-                // send would carry them again; a refused send keeps them.
-                if sent == true { await checkSent(reviews, store) }
+                                                 agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions,
+                                                 settled: { await settleSent(reviews, store, accepted: $0) })
+                if sent != true { await settleSent(reviews, store, accepted: false) }
                 preparingSend = false
             }
         case .modelSet(let newModel)?:

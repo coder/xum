@@ -661,15 +661,18 @@ final class ComposerDraft {
 
     private var outcomes: [String: Bool] = [:]
     private var outcomeWaiters: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var settledIds: Set<String> = []
 
-    /// Whether the backend took a send of `send` (accepted it, or holds it queued), once its
-    /// attempt settled: what the notes it carried wait for before they are checked off.
+    /// Whether the backend took a send (accepted it, or holds it queued): what the notes it
+    /// carried wait for before they are checked off. The first evidence decides: its row or the
+    /// queue holding it, a lookup's answer, or its attempt's reply.
     func accepted(_ sendId: String) async -> Bool {
         if let outcome = outcomes.removeValue(forKey: sendId) { return outcome }
         return await withCheckedContinuation { outcomeWaiters[sendId] = $0 }
     }
 
     private func settleOutcome(_ sendId: String, _ accepted: Bool) {
+        guard settledIds.insert(sendId).inserted else { return }
         if let waiter = outcomeWaiters.removeValue(forKey: sendId) { waiter.resume(returning: accepted) } else { outcomes[sendId] = accepted }
     }
 
@@ -729,7 +732,10 @@ final class ComposerDraft {
 
     /// A chat event that can change a send's status. A user row triggers only for a send pending here.
     func onSendEvent(rowSendIds: [String]? = nil) {
-        for id in rowSendIds ?? [] { unconfirmed.removeValue(forKey: id) }
+        for id in rowSendIds ?? [] {
+            unconfirmed.removeValue(forKey: id)
+            settleOutcome(id, true)
+        }
         guard !pendingSends.isEmpty || !undone.isEmpty else { return }
         if let rowSendIds, !pendingSends.contains(where: { rowSendIds.contains($0.sendId) }) { return }
         triggerResolution()
@@ -740,6 +746,7 @@ final class ComposerDraft {
         for id in ids {
             issuing.remove(id)
             unconfirmed.removeValue(forKey: id)
+            settleOutcome(id, true)
         }
         onSendEvent()
     }

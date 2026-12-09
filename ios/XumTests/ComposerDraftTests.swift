@@ -253,6 +253,14 @@ struct ComposerDraftTests {
         server.statuses[queued] = "pending"
         server.finishSend()
         #expect(await d.accepted(queued))
+
+        // A send that starts a turn is answered when the turn ends: its row settles it first.
+        server.sendReply = .success(["success": true, "data": [:]])
+        let running = try #require(try await d.send(text: "go", options: [:]))
+        await settle()
+        d.onSendEvent(rowSendIds: [running])
+        #expect(await d.accepted(running))
+        server.finishSend()
     }
 
     @Test func anUnknownSendMovesToThisReceiverAndIsSentAgainWithItsId() async throws {

@@ -1108,13 +1108,15 @@ final class ChatStore {
     /// while a turn runs (the default, after step, sends no mode).
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
     /// `reviews` (ReviewNoteData) go before the text and in the metadata, as the web sends them.
-    /// True when the send was taken; with `confirmed`, only once the backend took it too (the
-    /// web's point for checking the sent reviews: a refused send's text comes back, so must they).
+    /// True when the send was taken. `settled` learns, later, whether the backend took it too
+    /// (the web's point for checking the sent reviews: a refused send's text comes back, so must
+    /// they); a send that starts a turn is answered only when the turn ends, so the composer
+    /// does not wait for it.
     @discardableResult
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
               reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
               dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
-              selection: [String: JSONValue] = [:], confirmed: Bool = false) async throws -> Bool {
+              selection: [String: JSONValue] = [:], settled: (@MainActor (Bool) async -> Void)? = nil) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1143,7 +1145,11 @@ final class ChatStore {
         // An edit without fileParts keeps the original message's files: one that removed them all says so.
         if !parts.isEmpty || editing != nil { options["fileParts"] = .array(parts.map(\.json)) }
         let sent = ReviewNote.message(reviews, text: authored)
-        if let editing { return await sendEdit(editing, message: sent, options: options) }
+        if let editing {
+            let ok = await sendEdit(editing, message: sent, options: options)
+            if ok, let settled { await settled(true) }
+            return ok
+        }
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let startsTurn = !isStreaming
         if startsTurn { beginStartingTurn() }
@@ -1162,7 +1168,8 @@ final class ChatStore {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
             guard let id else { return false }
-            return confirmed ? await draft.accepted(id) : true
+            if let settled { Task { [draft] in await settled(await draft.accepted(id)) } }
+            return true
         } catch {
             if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }
@@ -1434,7 +1441,24 @@ final class ChatStore {
         if restoredReviews?.isEmpty == true { restoredReviews = nil }
     }
 
-    func clearRestoredReviews() { restoredReviews = nil }
+    /// Notes a send took that the backend has not taken yet: left out of the composer and the
+    /// next send, so it does not carry them again, and back if the send is refused.
+    private(set) var heldReviewIds: Set<String> = []
+    private var heldRestoredReviews: [JSONValue]?
+
+    func holdReviews(_ ids: [String], restored: Bool) {
+        heldReviewIds.formUnion(ids)
+        guard restored else { return }
+        heldRestoredReviews = restoredReviews
+        restoredReviews = nil
+    }
+
+    func releaseReviews(_ ids: [String], restored: Bool, refused: Bool) {
+        heldReviewIds.subtract(ids)
+        guard restored else { return }
+        if refused, restoredReviews == nil { restoredReviews = heldRestoredReviews }
+        heldRestoredReviews = nil
+    }
 
     /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
     /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft);

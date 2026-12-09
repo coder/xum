@@ -98,7 +98,13 @@ struct QueuedMessageTests {
         server.statuses[id] = "not-accepted"
         await s.editQueued()
         #expect(s.restoredReviews == [note])
-        s.removeRestoredReview(at: 0)
+        // A send takes them; a refused one gives them back, an accepted one keeps them.
+        s.holdReviews(["restored-review-0"], restored: true)
+        #expect(s.restoredReviews == nil && s.heldReviewIds == ["restored-review-0"])
+        s.releaseReviews(["restored-review-0"], restored: true, refused: true)
+        #expect(s.restoredReviews == [note] && s.heldReviewIds.isEmpty)
+        s.holdReviews(["restored-review-0"], restored: true)
+        s.releaseReviews(["restored-review-0"], restored: true, refused: false)
         #expect(s.restoredReviews == nil)
     }
 
