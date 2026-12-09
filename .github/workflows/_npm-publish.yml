@@ -1,19 +1,21 @@
 name: NPM Publish (Reusable)
 
 # Reusable workflow for publishing npm packages with explicit channel routing.
-# Called by publish-npm.yml (the OIDC-trusted caller).
+# Called by publish-npm.yml (next) and release.yml (latest), the OIDC-trusted callers.
 #
 # OIDC TRUSTED PUBLISHING SETUP (on npmjs.com):
 #   New packages must be published manually once before npm allows trusted publisher setup.
 #   Repository renames do not update npm settings; reconfigure every existing package.
 #   For each package (@coder/xum, mux, @coder/mux-chat-components):
 #   1. Go to package settings → Trusted Publisher → GitHub Actions
-#   2. Configure:
+#   2. Configure two publishers, one per caller:
 #      - Owner: coder
 #      - Repository: xum
-#      - Workflow filename: publish-npm.yml  (the caller, NOT this reusable)
+#      - Workflow filename: publish-npm.yml, and release.yml  (the callers, NOT this reusable)
 #      - Allowed action: npm publish
-#      - Environment: (leave blank)
+#      - Environment: npm
+#   npm drops a new publisher that does not publish within 2 days, and a publisher cannot be
+#   edited. Add the release.yml publishers on the day of a stable release.
 
 on:
   workflow_call:
@@ -27,7 +29,7 @@ on:
         required: true
         type: string
       release_tag:
-        description: "Release tag for traceability (e.g., v0.19.0)"
+        description: "Release tag (e.g., v0.19.0). With 'latest', the packages must be at this version."
         required: false
         type: string
         default: ""
@@ -37,12 +39,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to NPM
+  # Runs the checkout's scripts, so it gets no id-token.
+  build:
+    name: Build NPM packages
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # Required for OIDC trusted publishing
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -53,12 +55,10 @@ jobs:
 
       - uses: ./.github/actions/setup-xum
 
-      # Setup Node.js 24+ for npm v11+ required by OIDC trusted publishing.
-      # Node 22 ships with npm 10.x which does NOT support OIDC.
+      # Node.js 24, as in the publish job: its npm packs what that job publishes.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Verify npm provenance repository metadata
         env:
@@ -87,7 +87,6 @@ jobs:
           NODE
 
       - name: Generate unique version from git
-        id: version
         env:
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
@@ -105,7 +104,6 @@ jobs:
           if [[ "$INPUT_CHANNEL" == "latest" ]]; then
             # Stable release: use base version as-is
             NPM_VERSION="${BASE_VERSION}"
-            NPM_TAG="latest"
             echo "Publishing stable release: ${NPM_VERSION}"
           else
             # Prerelease: append git metadata
@@ -113,12 +111,8 @@ jobs:
             TAG_BASE=$(git describe --tags --abbrev=0 2>/dev/null || echo HEAD)
             COMMITS_SINCE_TAG=$(git rev-list --count HEAD "^$TAG_BASE" 2>/dev/null || echo "0")
             NPM_VERSION="${BASE_VERSION}-next.${COMMITS_SINCE_TAG}.g${GIT_COMMIT}"
-            NPM_TAG="next"
             echo "Publishing pre-release: ${NPM_VERSION}"
           fi
-
-          echo "version=${NPM_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${NPM_TAG}" >> "$GITHUB_OUTPUT"
 
           # Keep the canonical @coder/xum package and legacy mux forwarding package in lockstep.
           node ./scripts/set-package-version.js "$NPM_VERSION"
@@ -173,37 +167,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Check if version exists
-        id: check-exists
-        run: |
-          PACKAGE_NAME=$(node -p "require('./package.json').name")
-          VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
-
-          if npm view "${PACKAGE_NAME}@${VERSION}" version &>/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Version ${VERSION} already exists on npm"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Version ${VERSION} does not exist, will publish"
-          fi
-        env:
-          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
-
-      # Publish the smoke-tested tarball: publishing the checkout would re-pack its manifest,
-      # including the dev-only patchedDependencies that pack-npm-package.sh strips.
-      - name: Publish to NPM
-        if: steps.check-exists.outputs.exists == 'false'
-        run: npm publish "$PACKAGE_TARBALL" --tag "$STEPS_VERSION_OUTPUTS_TAG"
+      - name: Stage the package for the publish job
         env:
           PACKAGE_TARBALL: ${{ steps.pack.outputs.tarball }}
-          STEPS_VERSION_OUTPUTS_TAG: ${{ steps.version.outputs.tag }}
-
-      - name: Skip (version already exists)
-        if: steps.check-exists.outputs.exists == 'true'
         run: |
-          echo "Version ${STEPS_VERSION_OUTPUTS_VERSION} already exists on npm; skipping publish."
-        env:
-          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
+          mkdir -p "$RUNNER_TEMP/npm-publish"
+          cp "$PACKAGE_TARBALL" "$RUNNER_TEMP/npm-publish/xum.tgz"
 
       - name: Clean up tarball
         if: always()
@@ -214,34 +183,14 @@ jobs:
             rm -f "$PACKAGE_TARBALL"
           fi
 
-      - name: Verify legacy mux compatibility package
-        working-directory: packages/mux-compat
-        run: npm pack --dry-run
-
-      - name: Check if legacy mux version exists
-        id: mux-compat-check-exists
+      - name: Pack legacy mux compatibility package
         working-directory: packages/mux-compat
         run: |
-          VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
-          if npm view "mux@${VERSION}" version &>/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Legacy mux version ${VERSION} already exists"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Legacy mux version ${VERSION} will be published"
-          fi
-        env:
-          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
-
-      - name: Publish legacy mux compatibility package
-        if: steps.mux-compat-check-exists.outputs.exists == 'false'
-        working-directory: packages/mux-compat
-        run: npm publish --tag "$STEPS_VERSION_OUTPUTS_TAG"
-        env:
-          STEPS_VERSION_OUTPUTS_TAG: ${{ steps.version.outputs.tag }}
+          dest=$(mktemp -d)
+          npm pack --pack-destination "$dest"
+          mv "$dest"/*.tgz "$RUNNER_TEMP/npm-publish/mux.tgz"
 
       - name: Generate chat-components version
-        id: chat-components-version
         working-directory: packages/chat-components
         env:
           INPUT_CHANNEL: ${{ inputs.channel }}
@@ -255,7 +204,6 @@ jobs:
           if [[ "$INPUT_CHANNEL" == "latest" ]]; then
             # Stable release: use base version as-is
             NPM_VERSION="${BASE_VERSION}"
-            NPM_TAG="latest"
             echo "Publishing stable release: ${NPM_VERSION}"
           else
             # Prerelease: append git metadata
@@ -263,12 +211,8 @@ jobs:
             TAG_BASE=$(git describe --tags --abbrev=0 2>/dev/null || echo HEAD)
             COMMITS_SINCE_TAG=$(git rev-list --count HEAD "^$TAG_BASE" 2>/dev/null || echo "0")
             NPM_VERSION="${BASE_VERSION}-next.${COMMITS_SINCE_TAG}.g${GIT_COMMIT}"
-            NPM_TAG="next"
             echo "Publishing pre-release: ${NPM_VERSION}"
           fi
-
-          echo "version=${NPM_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${NPM_TAG}" >> "$GITHUB_OUTPUT"
 
           # Update package.json with the new version
           node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json')); pkg.version = '${NPM_VERSION}'; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');"
@@ -286,36 +230,96 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=8192
         run: bun run build
 
-      - name: Check if chat-components version exists
-        id: chat-components-check-exists
+      - name: Pack chat-components
         working-directory: packages/chat-components
         run: |
-          PACKAGE_NAME=$(node -p "require('./package.json').name")
-          VERSION="${STEPS_CHAT_COMPONENTS_VERSION}"
+          dest=$(mktemp -d)
+          npm pack --pack-destination "$dest"
+          mv "$dest"/*.tgz "$RUNNER_TEMP/npm-publish/chat-components.tgz"
 
-          if npm view "${PACKAGE_NAME}@${VERSION}" version &>/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Version ${VERSION} already exists on npm"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Version ${VERSION} does not exist, will publish"
-          fi
+      - name: Upload the packages for the publish job
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: npm-publish
+          path: ${{ runner.temp }}/npm-publish
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that npm trusts: the trusted publishers name the npm environment, which accepts
+  # only main. It runs nothing from the checkout and checks each manifest, so the code it
+  # publishes cannot choose the dist-tag: latest comes only from release.yml, after its approval.
+  publish:
+    name: Publish to NPM
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write # Required for OIDC trusted publishing
+    steps:
+      # Setup Node.js 24+ for npm v11+ required by OIDC trusted publishing.
+      # Node 22 ships with npm 10.x which does NOT support OIDC.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: npm-publish
+          path: ${{ runner.temp }}/npm-publish
+
+      - name: Publish to NPM
+        working-directory: ${{ runner.temp }}/npm-publish
         env:
-          STEPS_CHAT_COMPONENTS_VERSION: ${{ steps.chat-components-version.outputs.version }}
-
-      - name: Publish chat-components to NPM
-        if: steps.chat-components-check-exists.outputs.exists == 'false'
-        working-directory: packages/chat-components
-        run: npm publish --tag "$STEPS_CHAT_COMPONENTS_TAG"
-        env:
-          STEPS_CHAT_COMPONENTS_TAG: ${{ steps.chat-components-version.outputs.tag }}
-
-      - name: Skip chat-components (version already exists)
-        if: steps.chat-components-check-exists.outputs.exists == 'true'
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          echo "Version ${STEPS_CHAT_COMPONENTS_VERSION} already exists on npm; skipping publish."
-        env:
-          STEPS_CHAT_COMPONENTS_VERSION: ${{ steps.chat-components-version.outputs.version }}
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          case "$CHANNEL" in
+            latest) [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "latest needs a release tag like v1.2.3, got '$RELEASE_TAG'." ;;
+            next) ;;
+            *) fail "channel must be latest or next, got '$CHANNEL'." ;;
+          esac
+
+          # publish <tarball> <package name> [<version that latest must have>]
+          publish() {
+            local tarball="$packages/$1" expected_name="$2" expected_version="${3:-}" manifest name version
+            # npm publishes the unpacked directory, so the manifest checked here is the one it
+            # reads. From a tarball it reads the last package.json of any top-level directory.
+            if grep -q '^[lh]' <<<"$(tar -tvzf "$tarball")"; then fail "$1 holds links."; fi
+            rm -rf package
+            mkdir package
+            tar -xzf "$tarball" -C package --strip-components=1 --no-same-owner
+            manifest=package/package.json
+            name="$(jq -r .name "$manifest")"
+            version="$(jq -r .version "$manifest")"
+            [[ "$name" == "$expected_name" ]] || fail "$1 holds $name, not $expected_name."
+            # npm takes a dist-tag from the manifest's tag field ahead of --tag, and a registry
+            # from publishConfig.
+            jq -e '(has("tag") | not) and ((.publishConfig // {}) | del(.access) == {})' "$manifest" >/dev/null || fail "$name sets tag or publishConfig in its manifest."
+
+            if [[ "$CHANNEL" == "latest" ]]; then
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$name $version is not a stable version."
+              [[ -z "$expected_version" || "$version" == "$expected_version" ]] || fail "$name is at $version, not $expected_version."
+            else
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-next\.[0-9]+\.g[0-9a-f]+$ ]] || fail "$name $version is not a next version."
+            fi
+
+            if npm view "$name@$version" version &>/dev/null; then
+              echo "$name@$version already exists on npm; skipping publish."
+              return
+            fi
+            npm publish ./package --tag "$CHANNEL" --ignore-scripts
+          }
+
+          # npm reads an .npmrc from the directory it runs in, so not from the downloaded one.
+          packages="$PWD"
+          cd "$(mktemp -d)"
+          publish xum.tgz @coder/xum "${RELEASE_TAG#v}"
+          publish mux.tgz mux "${RELEASE_TAG#v}"
+          publish chat-components.tgz @coder/mux-chat-components
 
   # A second smoke test without npm-shrinkwrap.json catches dependency resolution issues that
   # affect `bun x mux@latest` and other tools that don't respect shrinkwrap. That install runs
@@ -324,7 +328,7 @@ jobs:
   # such a failure affects the previous release just as much.
   smoke-unlocked:
     name: Smoke test without shrinkwrap
-    needs: publish
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
