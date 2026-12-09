@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, spyOn } from "bun:test";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { ShellRemoteRuntime } from "@/node/runtime/testRemoteRuntime";
+import { DevcontainerRuntime } from "@/node/runtime/DevcontainerRuntime";
 import type { ExecOptions, ExecStream, Runtime } from "@/node/runtime/Runtime";
 import { buildBashToolDescription, createBashTool } from "./bash";
 import type { BashOutputEvent } from "@/common/types/stream";
@@ -2603,6 +2604,16 @@ describe("bash tool - background execution", () => {
         "a remote runtime",
         (config: ReturnType<typeof createTestToolConfig>) => {
           config.runtime = new ShellRemoteRuntime(config.cwd);
+        },
+        "local and worktree runtimes",
+      ],
+      [
+        "a devcontainer runtime",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.runtime = new DevcontainerRuntime({
+            srcBaseDir: config.cwd,
+            configPath: ".devcontainer/devcontainer.json",
+          });
         },
         "local and worktree runtimes",
       ],
