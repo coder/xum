@@ -134,7 +134,7 @@ function openAiLifetimeMs(modelId: string): number {
  * one: a cold cache called warm resends the whole context uncached, a warm cache called cold
  * only resets the context. Gateways resolve by the model they route to.
  */
-export function promptCacheLifetimeMs(modelString: string, wrote1h: boolean): number {
+function promptCacheLifetimeMs(modelString: string, wrote1h: boolean): number {
   const canonical = normalizeToCanonical(modelString).toLowerCase();
   const colon = canonical.indexOf(":");
   const provider = colon === -1 ? "" : canonical.slice(0, colon);
