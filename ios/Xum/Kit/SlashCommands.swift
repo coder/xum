@@ -482,20 +482,36 @@ nonisolated enum SlashCommands {
     /// app config's `agentAiDefaults.compact`.
     static func compactionRequest(workspaceId: String, maxOutputTokens: Int?, model: String?, continueMessage: String?,
                                   attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?,
-                                  skillRefs: [InlineSkills.Ref] = []) -> JSONValue {
+                                  skillRefs: [InlineSkills.Ref] = [], followUpMetadata: JSONValue? = nil,
+                                  reviews: JSONValue? = nil, nestedFollowUp: JSONValue? = nil,
+                                  followUpSendOptions: JSONValue? = nil) -> JSONValue {
         let staged = attachments.filter { if case .staged = $0.kind { true } else { false } }
         let parts = attachments.compactMap(\.filePart)
-        let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty
+        let hasReviews = !(reviews?.array ?? []).isEmpty
+        let hasContent = nestedFollowUp != nil || continueMessage != nil || !parts.isEmpty || !staged.isEmpty || hasReviews
         var followUp: [String: JSONValue]?
         if hasContent {
-            var f: [String: JSONValue] = ["text": .string(StagedAttachmentNotice.append(continueMessage ?? "", staged))]
+            // The web's fc spread keeps the whole nested follow-up (a retried failed /compact's
+            // stored content, including reviews and automatic-turn provenance) and fills in only
+            // what it lacks; a whitelist rebuild would silently drop fields the backend reads.
+            var f: [String: JSONValue] = nestedFollowUp?.object ?? [:]
+            f["text"] = .string(StagedAttachmentNotice.append(continueMessage ?? "", staged))
             if !parts.isEmpty { f["fileParts"] = .array(parts.map(\.json)) }
+            if hasReviews { f["reviews"] = reviews }
             f["model"] = base["model"]
             f["agentId"] = base["agentId"] ?? "exec"
-            if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
+            // Security: a restricted send's preserved options ride the follow-up (the web's
+            // pickPreservedSendOptions); recovery must not redispatch it allow-all or with
+            // workspace agents the original turn excluded. Captured before the compact agent's
+            // overrides, so they do not leak into the resumed task (the web builds fc from the
+            // caller's options before applyCompactionOverrides).
+            for key in followUpSendOptionKeys {
+                if let v = followUpSendOptions?[key] ?? base[key] { f[key] = v }
+            }
             // The refs ride the follow-up, not the compaction request: snapshots the /compact turn
-            // persisted would land before the boundary and be summarized away.
-            if let m = InlineSkills.metadata(nil, adding: skillRefs) { f["muxMetadata"] = m }
+            // persisted would land before the boundary and be summarized away. A retried row keeps
+            // its original metadata (the web's buildFollowUpFromSource preserves skill refs).
+            if let m = followUpMetadata ?? InlineSkills.metadata(nil, adding: skillRefs) { f["muxMetadata"] = m }
             followUp = f
         }
         let followText = followUp?["text"]?.string ?? ""
@@ -532,6 +548,13 @@ nonisolated enum SlashCommands {
         ]
         return ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)]
     }
+
+    /// The web's pickPreservedSendOptions fields (src/common/types/message.ts): a restricted
+    /// send's options ride its compaction follow-up so recovery never redispatches it allow-all.
+    static let followUpSendOptionKeys = ["thinkingLevel", "reasoningMode", "serviceTier",
+                                         "additionalSystemInstructions", "providerOptions",
+                                         "disableWorkspaceAgents", "toolPolicy", "strictAgentResolution",
+                                         "skipAiSettingsPersistence"]
 
     /// buildAgentSkillMetadata for a slash invocation.
     static func skillMetadata(_ skill: InvocableSkill, rawCommand: String, arguments: String) -> JSONValue {

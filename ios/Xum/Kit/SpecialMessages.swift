@@ -163,15 +163,33 @@ extension SpecialMessage {
     /// Drops peer-message triggers whose payload card is among `messages`
     /// (StreamingMessageAggregator.foldAgentPeerTriggers): the trigger only repeats the card.
     static func foldingPeerTriggers(_ messages: [ChatMessage]) -> [ChatMessage] {
-        var cards: Set<String> = []
-        for m in messages {
-            if case .peerMessage(let p)? = m.special { cards.insert(m.id + "\n" + p.fromWorkspaceId) }
-        }
+        let cards = peerCardMap(messages)
         guard !cards.isEmpty else { return messages }
         return messages.filter { m in
             guard case .machine(let row)? = m.special, let key = row.peerPayloadKey else { return true }
-            return !cards.contains(key)
+            return cards[key] == nil
         }
+    }
+
+    /// Maps a message folded out by `foldingPeerTriggers` to its rendered peer-message payload card,
+    /// returning `message` unchanged when it is rendered directly.
+    static func resolvedRenderedMessage(_ message: ChatMessage, in messages: [ChatMessage]) -> ChatMessage {
+        guard case .machine(let row)? = message.special,
+              let key = row.peerPayloadKey,
+              let payload = peerCardMap(messages)[key] else {
+            return message
+        }
+        return payload
+    }
+
+    private static func peerCardMap(_ messages: [ChatMessage]) -> [String: ChatMessage] {
+        var cards: [String: ChatMessage] = [:]
+        for m in messages {
+            if case .peerMessage(let p)? = m.special {
+                cards[m.id + "\n" + p.fromWorkspaceId] = m
+            }
+        }
+        return cards
     }
 
     // MARK: - Rows

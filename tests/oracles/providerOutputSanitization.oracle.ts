@@ -1631,10 +1631,17 @@ const LINE = constructed(
   ],
   arr(...UNSAFE_TOKENS.flatMap((token) => [str(text("a", 9), token), str(text("a", 8), token)]))
 );
+// U+10000 and U+10FFFF are the pairs at both ends of the surrogate ranges (D800 DC00, DBFF DFFF):
+// a pair test that is off by one there splits them into two lone halves.
 const CODE_POINTS = constructed(
   "code points, not UTF-16 units, in the ratio",
   ["binary-like string", "at the 10% line"],
-  arr(str(cp(0x07), text("\u{1f600}", 8)), str(cp(0x07), text("\u{1f600}", 9)))
+  arr(
+    ...["\u{1f600}", "\u{10000}", "\u{10ffff}"].flatMap((pair) => [
+      str(cp(0x07), text(pair, 8)),
+      str(cp(0x07), text(pair, 9)),
+    ])
+  )
 );
 const WHITESPACE = constructed(
   "tab, LF and CR at 100%",
@@ -1777,12 +1784,22 @@ const PROTO = constructed(
     rec([[[text("k")], str(text("x"), cp(0))]], true)
   )
 );
+// The third container changes and holds a container, so the walk maps it to itself while inside
+// it: met again, it must map to its output, not to that open entry.
 const SHARED = constructed(
   "a shared container",
   ["shared container"],
-  arr(rec([[[text("k")], str(text("x"), cp(0))]]), { t: "dup" }, rec([[[text("k")], CLEAN_PAGE]]), {
-    t: "dup",
-  })
+  arr(
+    rec([[[text("k")], str(text("x"), cp(0))]]),
+    { t: "dup" },
+    rec([[[text("k")], CLEAN_PAGE]]),
+    { t: "dup" },
+    rec([
+      [[text("k")], str(text("x"), cp(0))],
+      [[text("inner")], arr(CLEAN_PAGE)],
+    ]),
+    { t: "dup" }
+  )
 );
 const NON_PLAIN = constructed(
   "non-plain objects next to a change",
@@ -2136,8 +2153,12 @@ oracleProperty({
       'For every string of a tool output, key or value, whose unsafe characters dominate, the output at its path is exactly `[redacted binary-like provider-output; length=L, nul=N, control=C, replacement=R; preview="P"]`: L is the text\'s length in code points, N counts its NULs, C its NUL, other C0 controls, DEL and C1 controls, R its U+FFFD and lone surrogates (so C + R is the unsafe count), and P is the longest prefix of the text that fits in 64 code points with escapes counted, never cutting an escape, with tab, LF and CR written `\\t`, `\\n`, `\\r`, NUL, C0, DEL, C1, U+FFFD and lone surrogates written `\\u{<hex>}`, and every other character as itself. A string with 10 x (C + R) <= L is never replaced.',
     authority: `providerOutputSanitization.test.ts (one NUL redacts with length and nul=1; sparse controls kept, dense ones redacted). ${DQ_0606}: DQ2 B (the whole string is replaced only when unsafe characters dominate it), DQ7 (the preview is at most 64 characters with escapes included, everything outside printable text in it is escaped, and the ratio counts code points). ${LEAD_0608}: Q1 A, a lone surrogate counts under replacement= as the U+FFFD it becomes.${LINE_RULE}`,
     limits:
-      "The 10% line and the marker's format come from decisions, not from what a provider rejects.",
+      "The 10% line and the marker's format come from decisions, not from what a provider rejects. The work bound is judged only under the gap report, relative to the code at that time: a plain run judges no work, and a slower rewrite that becomes the code is not rejected. It judges operator mutants only: oracle-gaps 0.0.1 never judges an authored mutant by a work bound (classify.mjs judgeAuthored omits pastBound), so a rewrite that builds the readable text before it decides, which no operator produces, is not rejected either. providerOutputSanitization.bench.ts covers the absolute cost.",
   },
+  // A binary-like string is counted, then becomes the marker, with no readable text built first:
+  // a change that only adds work (a deleted fast path, a count that walks more) fails (the
+  // program lead's decision of 2026-12-08, under delegation from Thomas Kosiewski).
+  work: { ratio: 1 },
   histories: {
     arbitrary: treeHistory,
     runs: 100,
@@ -2374,7 +2395,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: NUL_STATES,
-    constructed: forLaw(NUL_STATES, [KEYS, LONG, MEDIA_WITH_BINARY, PROTO]),
+    constructed: forLaw(NUL_STATES, [KEYS, LONG, MEDIA_WITH_BINARY, PROTO, SHARED]),
   },
   resolve,
   reached: reachedAmong(NUL_STATES),

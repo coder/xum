@@ -55,6 +55,17 @@ enum StepKind: Equatable {
     }
 }
 
+/// A lone call renders as its row: a header and chevron over one row save nothing (#8440).
+enum StepCardLayout: Equatable {
+    case bare(ToolCall)
+    case card
+
+    static func of(_ tools: [ToolCall]) -> StepCardLayout {
+        if tools.count == 1, let only = tools.first { return .bare(only) }
+        return .card
+    }
+}
+
 /// The groups of a turn that collapse into "Show N earlier steps".
 enum StepWindow {
     static let shownRows = 5

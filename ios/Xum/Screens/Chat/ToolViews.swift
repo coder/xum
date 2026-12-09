@@ -144,11 +144,21 @@ extension StepGroupState {
     }
 }
 
+/// A single Timeline Reveal request for a specific tool call; `nonce` changes on every tap so
+/// repeating a reveal for the same tool re-expands a steps card the reader collapsed in between.
+struct ToolRevealRequest: Hashable, Sendable {
+    var toolId: String
+    var nonce: Int
+}
+
 /// One collapsible steps card for the consecutive tool calls of a message (docs/02 §3.2).
 struct ToolGroupCard: View {
     let tools: [ToolCall]
     /// The tool shown in the regular-width inspector, highlighted in `surface-tertiary`.
     var inspectedId: String?
+    /// A tool call requested by Timeline Reveal: forces the card (and any collapsed window/polls
+    /// group containing it) open so the row renders and reports its frame.
+    var revealedTool: ToolRevealRequest?
     /// Older turns start collapsed; the latest turn and a running group start expanded.
     var isLatestTurn = true
     var bashSummaryMode: BashSummaryMode = .intentCommand
@@ -160,10 +170,16 @@ struct ToolGroupCard: View {
     /// The reader's toggles of folded task_await polls, by the segment id.
     @State private var pollsExpanded: [String: Bool] = [:]
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
+    @Environment(\.transcriptToolFrameReporter) private var toolFrameReporter
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
+    private var revealedToolId: String? { revealedTool?.toolId }
+    private var containsRevealedTool: Bool {
+        guard let revealedToolId else { return false }
+        return tools.contains { $0.id == revealedToolId }
+    }
     private var defaultExpanded: Bool { state == .running || isLatestTurn }
-    private var expanded: Bool { userExpanded ?? defaultExpanded }
+    private var expanded: Bool { userExpanded ?? (defaultExpanded || containsRevealedTool) }
 
     private var span: TimeInterval? {
         guard let first = tools.compactMap(\.startedAt).min() else { return nil }
@@ -173,48 +189,67 @@ struct ToolGroupCard: View {
 
     var body: some View {
         let segments = StepSegment.of(tools)
-        let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll)
+        let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll || containsRevealedTool)
         VStack(spacing: 0) {
-            Button {
-                layoutIntent?()
-                userExpanded = !expanded
-            } label: { headerRow }
-                .buttonStyle(.plain)
-                .accessibilityLabel(headerAccessibility)
-                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            if expanded {
-                VStack(spacing: 0) {
-                    if hidden > 0 {
-                        Button {
-                            layoutIntent?()
-                            showAll = true
-                        } label: {
-                            Text(StepWindow.earlierLabel(hidden))
-                                .textStyle(.callout)
-                                .foregroundStyle(XumColor.contentLink)
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    ForEach(segments.suffix(segments.count - hidden)) { segment in
-                        switch segment {
-                        case .tool(let tool):
-                            toolRow(tool)
-                        case .polls(let polls):
-                            let open = polls.alwaysExpanded || (pollsExpanded[segment.id] ?? false)
-                            TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
-                            if open {
-                                ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
-                            }
-                        }
-                    }
-                }
-                .padding(.bottom, 4)
+            if case .bare(let tool) = StepCardLayout.of(tools) {
+                toolRow(tool)
+            } else {
+                card(segments: segments, hidden: hidden)
             }
         }
         .padding(.horizontal, 14)
         .card(radius: 18)
+        .onChange(of: revealedTool) { _, newRequest in
+            guard let id = newRequest?.toolId, tools.contains(where: { $0.id == id }) else { return }
+            userExpanded = true
+            showAll = true
+            for segment in StepSegment.of(tools) {
+                if case .polls(let polls) = segment, polls.tools.contains(where: { $0.id == id }) {
+                    pollsExpanded[segment.id] = true
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func card(segments: [StepSegment], hidden: Int) -> some View {
+        Button {
+            layoutIntent?()
+            userExpanded = !expanded
+        } label: { headerRow }
+            .buttonStyle(.plain)
+            .accessibilityLabel(headerAccessibility)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        if expanded {
+            VStack(spacing: 0) {
+                if hidden > 0 {
+                    Button {
+                        layoutIntent?()
+                        showAll = true
+                    } label: {
+                        Text(StepWindow.earlierLabel(hidden))
+                            .textStyle(.callout)
+                            .foregroundStyle(XumColor.contentLink)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(segments.suffix(segments.count - hidden)) { segment in
+                    switch segment {
+                    case .tool(let tool):
+                        toolRow(tool)
+                    case .polls(let polls):
+                        let containsRevealed = revealedToolId.map { id in polls.tools.contains { $0.id == id } } ?? false
+                        let open = polls.alwaysExpanded || containsRevealed || (pollsExpanded[segment.id] ?? false)
+                        TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
+                        if open {
+                            ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 4)
+        }
     }
 
     private func toolRow(_ tool: ToolCall) -> some View {
@@ -223,6 +258,9 @@ struct ToolGroupCard: View {
                 tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
                 in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
             )
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
+                toolFrameReporter?(tool.id, frameInRow: frame)
+            }
     }
 
     private var countText: String { tools.count == 1 ? "1 step" : "\(tools.count) steps" }
