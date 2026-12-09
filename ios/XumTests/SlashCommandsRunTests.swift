@@ -34,7 +34,7 @@ struct SlashCommandsRunTests {
         #expect(parse("/refine apply") == .refine(apply: true))
         #expect(parse("/refine aply") == .invalid("Unknown command: /refine aply"))
         // Still web-only.
-        #expect(parse("/side") == .unavailable("/side is not available in the iOS app."))
+        #expect(parse("/vim") == .unavailable("/vim is not available in the iOS app."))
     }
 
     /// registry.ts parseSideCommand: /btw is /side, and neither takes a message.
