@@ -20,12 +20,17 @@ struct WorkspaceInfoView: View {
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
     @State private var detail: Detail?
+    /// Scrolls the chat transcript to an anchored message/tool when the user taps Reveal.
+    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
+    /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
+    var onOpenChildWorkspace: ((String) -> Void)?
     @State private var shelfError: String?
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
         case changes = "Changes"
         case artifacts = "Artifacts"
+        case timeline = "Timeline"
         case workflows = "Workflows"
     }
 
@@ -62,22 +67,31 @@ struct WorkspaceInfoView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                ScrollView {
-                    Group {
-                        switch tab {
-                        case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
-                                              serverName: model.servers.current?.name, onCompact: onCompact,
-                                              composerModel: composerModel)
-                        case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
-                        case .changes: ChangesTab(store: store) { open(.file($0)) }
-                        case .workflows: WorkflowsTab(store: store.workflows)
+                if tab == .timeline {
+                    TimelineTab(
+                        store: store,
+                        onRevealAnchor: onRevealAnchor,
+                        onOpenChildWorkspace: onOpenChildWorkspace
+                    )
+                } else {
+                    ScrollView {
+                        Group {
+                            switch tab {
+                            case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
+                                                  serverName: model.servers.current?.name, onCompact: onCompact,
+                                                  composerModel: composerModel)
+                            case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
+                            case .changes: ChangesTab(store: store) { open(.file($0)) }
+                            case .timeline: EmptyView()
+                            case .workflows: WorkflowsTab(store: store.workflows)
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
+                    .refreshable { await refresh() }
+                    .task(id: tab) { await refresh() }
                 }
-                .refreshable { await refresh() }
-                .task(id: tab) { await refresh() }
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -194,6 +208,7 @@ struct WorkspaceInfoView: View {
         case .stats: await store.loadUsage()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
+        case .timeline: break
         // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
         case .workflows: break
         }
