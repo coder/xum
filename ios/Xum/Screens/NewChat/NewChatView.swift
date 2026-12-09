@@ -39,6 +39,7 @@ struct NewChatView: View {
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: Project?
+    @State private var gitInitTrust: Project?
     @State private var addingProject = false
     @State private var gitInit = GitInit.idle
     @State private var keyboardUp = false
@@ -152,6 +153,14 @@ struct NewChatView: View {
             } message: { _ in
                 Text("Creating a workspace will execute repository scripts. Only trust projects from sources you trust.")
             }
+            .confirmationDialog(gitInitTrust.map { "Trust \($0.name) on this server?" } ?? "",
+                                isPresented: Binding(get: { gitInitTrust != nil }, set: { if !$0 { gitInitTrust = nil } }),
+                                titleVisibility: .visible, presenting: gitInitTrust) { _ in
+                Button("Trust and Run git init") { Task { await runGitInit(trusting: true) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("git init commits in this folder, which runs its repository hooks. Only trust projects from sources you trust.")
+            }
         }
         .presentationDetents([.large])
         .sheet(isPresented: $addingProject) {
@@ -260,12 +269,17 @@ struct NewChatView: View {
         .surfaceListRow()
     }
 
-    private func runGitInit() async {
-        guard let client = model.servers.currentClient, let path = selectedPath, gitInit != .running else { return }
+    private func runGitInit(trusting: Bool = false) async {
+        guard let list = model.list, let path = selectedPath, gitInit != .running else { return }
         gitInit = .running
         do {
-            try await ProjectManagement.gitInit(client, path: path)
-            guard selectedPath == path else { return }
+            let ran = try await list.gitInit(path, trusting: trusting)
+            guard selectedPath == path, list === model.list else { return }
+            guard ran else {
+                gitInit = .idle
+                gitInitTrust = selectedProject
+                return
+            }
             gitInit = .done
             await loadBranches(path)
             await loadAvailability(path)

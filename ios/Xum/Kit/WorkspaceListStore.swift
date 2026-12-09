@@ -215,6 +215,18 @@ final class WorkspaceListStore {
         if let i = projects.firstIndex(where: { $0.path == added.path }) { projects[i] = p } else { projects.append(p) }
     }
 
+    /// GitInitBanner's git init, but only in a trusted project: the server commits in the folder,
+    /// which runs an existing repository's hooks. An untrusted project returns false unless
+    /// `trusting` says the user confirmed, which trusts it first.
+    func gitInit(_ path: String, trusting: Bool) async throws -> Bool {
+        if isTrusted(path) != true {
+            guard trusting else { return false }
+            try await trust(path)
+        }
+        try await ProjectManagement.gitInit(client, path: path)
+        return true
+    }
+
     /// The web's removal: `projects.remove`, then the projects and workspaces read again (a
     /// forced removal deleted the project's workspaces too).
     func removeProject(_ path: String, force: Bool) async throws {

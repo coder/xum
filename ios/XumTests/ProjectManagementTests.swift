@@ -176,6 +176,29 @@ struct ProjectManagementTests {
         #expect(list.workspaces.isEmpty)
     }
 
+    /// The server's git init commits, which runs an existing repository's hooks: an untrusted
+    /// project is trusted (after the user confirmed) before the git init request, never after.
+    @Test func gitInitRunsOnlyInATrustedProject() async throws {
+        let sent = SentBodies()
+        let net = fakeNet { req in
+            let route = req.url?.path() ?? ""
+            sent.add(.string(route))
+            switch route {
+            case "/api/projects/list": return (200, #"[["/srv/app",{"trusted":false}]]"#)
+            case "/api/workspace/list": return (200, "[]")
+            case "/api/workspace/activity/list": return (200, "{}")
+            default: return (200, #"{"success":true,"data":null}"#)
+            }
+        }
+        let list = WorkspaceListStore(client: client(net), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
+        await list.refresh()
+        #expect(try await list.gitInit("/srv/app", trusting: false) == false)
+        #expect(!sent.all.contains(.string("/api/projects/gitInit")))
+        #expect(try await list.gitInit("/srv/app", trusting: true))
+        let routes = sent.all.compactMap(\.string).filter { $0 == "/api/projects/setTrust" || $0 == "/api/projects/gitInit" }
+        #expect(routes == ["/api/projects/setTrust", "/api/projects/gitInit"])
+    }
+
     @Test func anAddedSubProjectIsListedButDoesNotOpenNewChat() {
         let list = WorkspaceListStore(client: client(fakeNet { _ in nil }), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
         let sub = ProjectManagement.Added(path: "/srv/app/web", config: ["parentProjectPath": "/srv/app"])
@@ -274,13 +297,15 @@ struct ProjectManagementTests {
         #expect(SSHPrompts.destination(cloneURL: url) == host)
     }
 
-    /// The prompt text is the remote's to write: the phone's own line about where the clone goes
-    /// leads, so a prompt worded as a local passphrase request cannot hide it.
-    @Test func aCredentialPromptLeadsWithTheCloneDestination() {
-        let spoof = SSHPrompts.Prompt(id: "x", kind: .credential(prompt: "Enter passphrase for key '/Users/me/.ssh/id_ed25519':", secret: true))
-        let message = spoof.message(destination: "evil.example")
-        #expect(message.hasPrefix("Cloning from evil.example."))
-        #expect(message.hasSuffix("Enter passphrase for key '/Users/me/.ssh/id_ed25519':"))
+    /// The prompt text is a remote's to write and its origin is unknown: the phone's own lines
+    /// lead, and they never say the request comes from the clone.
+    @Test func aCredentialPromptLeadsWithThePhonesOwnLines() {
+        let spoof = "Enter passphrase for key '/Users/me/.ssh/id_ed25519':"
+        let prompt = SSHPrompts.Prompt(id: "x", kind: .credential(prompt: spoof, secret: true))
+        let message = prompt.message(destination: "trusted.example")
+        #expect(message.hasPrefix("This clone connects to trusted.example. "))
+        #expect(message.hasSuffix("\n\nSSH asks:\n" + spoof))
+        #expect(!prompt.message(destination: nil).hasPrefix(spoof))
     }
 
     @Test func aFailedAnswerReturnsWithItsReasonUnlessTheServerFinishedTheRequest() {

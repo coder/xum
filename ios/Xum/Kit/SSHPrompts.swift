@@ -16,18 +16,19 @@ enum SSHPrompts {
             if case .hostKey = kind { "Unknown SSH Host" } else { "SSH Authentication Required" }
         }
 
-        /// `destination` is the SSH server of the clone URL the user typed. A credential prompt's
-        /// text comes from SSH and so possibly from that server, which can word it like a local
-        /// key-passphrase prompt; the destination and the warning come from the phone and come first.
+        /// `destination` is the SSH server of the clone URL the user typed. The server sends every
+        /// pending SSH request of any operation, without its origin, so the phone states what it
+        /// knows (this clone's host) without claiming the request comes from it. The prompt text
+        /// can be written by a remote host to look local, so the phone's lines come first.
         func message(destination: String?) -> String {
             switch kind {
             case let .hostKey(host, keyType, fingerprint, prompt):
                 let lead = prompt.isEmpty ? "The authenticity of host \(host) cannot be established." : prompt
                 return "\(lead)\n\n\(keyType) key fingerprint:\n\(fingerprint)\n\nAccepting will add the host to your known_hosts file."
             case .credential(let prompt, _):
-                let target = destination.map { "Cloning from \($0)." } ?? "Cloning over SSH."
-                return "\(target) The request below comes from SSH and may be written by that server. "
-                    + "Enter a secret only if you expect this host to ask for it.\n\nSSH asks:\n\(prompt)"
+                let clone = destination.map { "This clone connects to \($0). " } ?? ""
+                return "\(clone)SSH requests from any connection on the server appear here, so this one may not come "
+                    + "from the clone, and a remote host can write its text. Answer only if you expect it.\n\nSSH asks:\n\(prompt)"
             }
         }
 
