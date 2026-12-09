@@ -627,6 +627,14 @@ const COOKIES_BEHIND_KEYS_HOLDING_NAMES = [
   "curl cookie behind a key's quoted value that holds a header name",
   "curl cookie after a semicolon behind a key's quoted value that holds a header name",
 ];
+// The same curl cookie below a single-quoted one whose key's value closes its argument: in the key
+// pass's output the key's marker takes that close, the line above reads on to the end of an
+// escaped note, and it hides the curl cookie's header there too (ORACLE_SEED=150800319 on
+// 828b6cb2d, 15 of 500 seeds).
+const HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE = [
+  "single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote",
+  "curl cookie behind a key's quoted value that holds a header name",
+];
 /** The shapes whose cookie header stands behind a key's value. */
 const BEHIND_A_KEY: ReadonlySet<number> = new Set(
   [...COOKIE_BEHIND_KEYS, ...COOKIES_BEHIND_KEYS_HOLDING_NAMES].map(shapeNamed)
@@ -1273,6 +1281,17 @@ oracleProperty({
         ],
         build: (): NoteHistory => linesOfShapes(COOKIES_BEHIND_KEYS_HOLDING_NAMES, layers),
       })),
+      // Such a curl cookie below a single-quoted one whose key's value closes its argument: the
+      // value above reads on over it only in the key pass's output, and the curl cookie's value
+      // goes all the same.
+      ...[0, 1, 2].map((layers) => ({
+        name: `a curl cookie behind a key's value that holds a header name, below a key that closes its argument, escaped ${layers} times`,
+        enters: [
+          "cookie header behind a key's value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes(HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE, layers),
+      })),
       // A key's value of punctuation reads on through the escaped line breaks of a JSON string to a
       // quote inside the next line's cookie header, and takes the name of the key that the header's
       // value holds: the header's value reads through the keys inside it all the same.
@@ -1631,6 +1650,16 @@ oracleProperty({
           ...(layers > 0 ? ["JSON-escaped note"] : []),
         ],
         build: (): NoteHistory => linesOfShapes(COOKIES_BEHIND_KEYS_HOLDING_NAMES, layers),
+      })),
+      // The same below a key that closes its argument: the text behind each line's word stays.
+      ...[0, 1, 2].map((layers) => ({
+        name: `a curl cookie behind a key's value that holds a header name, below a key that closes its argument, before more lines, escaped ${layers} times`,
+        enters: [
+          "cookie header behind a key's value",
+          "text kept around a value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes(HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE, layers),
       })),
       {
         name: "a credential between ordinary lines",

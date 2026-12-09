@@ -1787,6 +1787,23 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // The same curl cookie below a single-quoted one whose key's value closes its argument: in the
+    // key pass's output the line above reads on over it once escaped, and its value goes anyway.
+    it.each([0, 1, 2])(
+      "redacts a curl cookie behind a key's value that holds a header name, below a key that closes its argument, escaped %i times",
+      (layers) => {
+        let text = `curl -H 'Cookie: a"b'password='\\nSEKRITSEKRIT' -o out.txt\npassword="Cookie: a"curl -H "Cookie: b"":"SEKRITSEKRIT" -o out.txt\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        let redacted = redactSecretLike(text);
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+
+        expect(redacted).not.toContain("SEKRIT");
+        expect(redacted).toMatch(
+          /^curl -H 'Cookie: \[redacted\] -o out\.txt\npassword=\[redacted\].* -o out\.txt\nnext line$/
+        );
+      }
+    );
+
     // A single-quoted segment outside the argument's quotes holds its quotes as text: one that holds
     // the quote the key's value opens at makes the key's value and what follows it the argument's
     // word, and one that closes before it leaves the count as it was, so behind an odd number the
