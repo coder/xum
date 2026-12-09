@@ -114,7 +114,8 @@ describe("heartbeat tool", () => {
       intervalMs: 10 * 60 * 1000,
     });
 
-    expect(short.success && short.notice).toBeTruthy();
+    expect([short.success, daily.success, disabled.success]).toEqual([true, true, true]);
+    expect(short.success ? short.notice?.length : 0).toBeGreaterThan(0);
     expect(daily.success && daily.notice).toBeUndefined();
     expect(disabled.success && disabled.notice).toBeUndefined();
   });
