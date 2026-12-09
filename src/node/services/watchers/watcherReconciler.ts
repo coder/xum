@@ -443,7 +443,8 @@ export class WatcherReconciler {
     await this.patchStatus(workspaceId, record.name, () => ({ generation }));
     const launched = await this.deps.launcher.launch(workspaceId, record, generation);
     if (!launched.ok) {
-      log.warn("[watchers] start failed", {
+      // A refusal is expected (Xum is stopping the workspace's processes), not a failure.
+      (launched.reason === "refused" ? log.info : log.warn)("[watchers] start failed", {
         workspaceId,
         watcher: record.name,
         error: launched.error,
