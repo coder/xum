@@ -70,6 +70,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var special: SpecialMessage?
     /// A local row for this send, shown until the server's row for it arrives.
     var sendingId: String?
+    /// What Edit puts back in the composer; nil for a row that cannot be edited.
+    var editText: String?
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -560,6 +562,7 @@ final class ChatStore {
         // Another client may have retried or truncated the failed turn while this one was away.
         if lastErrorFromStream { lastError = nil }
         rows = []
+        evidence.removeAll()
         replayedFailures = [:]
         answeredQuestionIds = sentAnswers
         sandboxApprovals = []
@@ -651,6 +654,7 @@ final class ChatStore {
             }
             caughtUp = true
             catchUps += 1
+            recaptureEdit()
             // The send kept waiting through the replay arrived and its turn already ended.
             if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
             heldTranscript = nil
@@ -696,6 +700,7 @@ final class ChatStore {
                 m.compaction = .summary(source: autoCompacting ? "auto" : "user")
             }
             upsert(m)
+            evidence.streamStarted(id: id, historySequence: ev["historySequence"])
             streamingMessageId = id
             startingSendArrived()
             awaitingStart = false
@@ -790,6 +795,7 @@ final class ChatStore {
                 if let ctx = ev["metadata"]?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
+            evidence.streamEnded(ev, aborted: false)
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
             autoRetry = nil
             draft.onSendEvent()
@@ -833,6 +839,7 @@ final class ChatStore {
                 m.isPartial = true
                 m.parts = Self.interruptingRunningTools(m.parts)
             }
+            evidence.streamEnded(ev, aborted: true)
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
         case "auto-retry-abandoned":
             autoRetry = AutoRetryStatus(event: ev)
@@ -865,6 +872,7 @@ final class ChatStore {
             let seqs = Set((ev["historySequences"]?.array ?? []).compactMap(\.int))
             let deleted = rows.filter { $0.historySequence.map(seqs.contains) ?? false }
             rows.removeAll { $0.historySequence.map(seqs.contains) ?? false }
+            evidence.remove(sequences: seqs)
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
             sentAnswers.subtract(deleted.flatMap(\.answersQuestionIds))
@@ -895,6 +903,7 @@ final class ChatStore {
                 replayedSendIds.formUnion(rowIds)
             }
         }
+        evidence.record(ev)
         guard let m = persistedMessage(ev) else { return }
         let i = position(of: m.id)
         if m.parts.isEmpty, m.role == .assistant, i != nil { return }
@@ -943,6 +952,13 @@ final class ChatStore {
         } else if role == .assistant, muxType == "compaction-summary" {
             m.compaction = .summary(source: "user")
         }
+        // chatEditing.ts canEditDisplayedUserMessage: a machine-authored row, plan-review
+        // feedback (re-sent through its own route) and command output are not the user's text.
+        if role == .user, m.special == nil, m.compaction == nil, m.historySequence != nil, muxType != "plan-review",
+           !(m.text.hasPrefix("<local-command-stdout>") && m.text.hasSuffix("</local-command-stdout>")) {
+            let raw = muxType == "normal" || muxType == "agent-skill" ? meta?["muxMetadata"]?["rawCommand"]?.string : nil
+            m.editText = raw ?? m.text
+        }
         return m
     }
 
@@ -959,7 +975,9 @@ final class ChatStore {
             // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
             guard rows.first?.id == first.id else { return }
             let known = Set(rows.map(\.id))
-            let older = (res["messages"]?.array ?? []).compactMap(persistedMessage).filter { !known.contains($0.id) }
+            let page = res["messages"]?.array ?? []
+            for row in page where !known.contains(row["id"]?.string ?? "") { evidence.record(row) }
+            let older = page.compactMap(persistedMessage).filter { !known.contains($0.id) }
             rows.insert(contentsOf: older, at: 0)
             hasOlder = res["hasOlder"]?.bool ?? false
         } catch {
@@ -1096,12 +1114,13 @@ final class ChatStore {
             if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
         }
         options["muxMetadata"] = .object(meta)
-        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let parts = attachments.compactMap(\.filePart)
         if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
+        let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        if let editing { return await sendEdit(editing, message: sent, options: options) }
+        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let startsTurn = !isStreaming
         if startsTurn { beginStartingTurn() }
-        let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
         var shownId: String?
         do {
             // A send while a turn runs is queued: the queued dock shows it, not the transcript.
@@ -1188,6 +1207,127 @@ final class ChatStore {
 
     func report(_ error: String) { lastError = error }
     func dismissError() { lastError = nil }
+
+    // MARK: - Editing a sent message (the web's ChatInput edit mode)
+
+    /// A sent message open in the composer: Send replaces it and every row after it.
+    struct MessageEdit: Equatable {
+        let messageId: String
+        /// The fence the send carries (HistoryEdit). Nil after a `history-changed` refusal, until
+        /// the re-read transcript catches up and it is captured again: no send goes unfenced.
+        var precondition: JSONValue?
+        /// A compaction summary comes after the row: the send discards it, so Send asks first.
+        let crossesBoundary: Bool
+        /// The composer's draft from before the edit, back after the send or Cancel.
+        let preEditText: String
+        let preEditAttachments: [DraftAttachment]
+    }
+
+    private(set) var editing: MessageEdit?
+    /// No other edit starts while one is sending (the web's editSendPending).
+    private(set) var editSending = false
+    /// The raw rows the edit fence is computed from.
+    @ObservationIgnored private var evidence = HistoryEvidence()
+
+    var isCompacting: Bool {
+        autoCompacting || streamingMessageId.flatMap(position(of:)).map { rows[$0].compaction != nil } == true
+    }
+
+    /// Edit: the row's text and files replace the composer's draft, which is kept to come back.
+    /// The rows it would replace are fenced now, as the client holds them.
+    func beginEdit(_ m: ChatMessage) {
+        guard let text = m.editText, !editSending else { return }
+        guard caughtUp else { return report(Self.transcriptLoading) }
+        guard let precondition = evidence.precondition(editing: m.id, streamingId: streamingMessageId) else {
+            return report(HistoryEdit.notHeld)
+        }
+        let seq = m.historySequence ?? .max
+        let crossesBoundary = rows.contains { row in
+            if case .summary? = row.compaction { return (row.historySequence ?? -1) > seq }
+            return false
+        }
+        // Switching to another message keeps the draft from before the first edit.
+        editing = MessageEdit(messageId: m.id, precondition: precondition, crossesBoundary: crossesBoundary,
+                              preEditText: editing?.preEditText ?? draft.text,
+                              preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments)
+        let shown = StagedAttachmentNotice.parse(text)
+        draft.setText(shown.text)
+        draft.setAttachments(m.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } + shown.attachments)
+    }
+
+    func cancelEdit() {
+        guard let e = editing, !editSending else { return }
+        editing = nil
+        draft.setText(e.preEditText)
+        draft.setAttachments(e.preEditAttachments)
+    }
+
+    /// The edit send goes straight to `sendMessage`, not through the draft's pending sends (which
+    /// do not carry an edit, see ComposerDraft.send): the composer gives its text back on any
+    /// refusal. A `history-changed` one keeps the edit open and re-reads the transcript.
+    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue]) async {
+        guard let precondition = e.precondition else { return report(HistoryEdit.historyChanged) }
+        editSending = true
+        defer { editSending = false }
+        let typed = draft.text, attached = draft.visibleAttachments
+        draft.setText("")
+        draft.setAttachments([])
+        let sendId = UUID().uuidString.lowercased()
+        var options = options
+        options["sendId"] = .string(sendId)
+        options["editMessageId"] = .string(e.messageId)
+        options["historyEditPrecondition"] = precondition
+        beginStartingTurn(sendId: sendId)
+        var refusal: String?
+        do {
+            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)])
+        } catch APIError.rejected(let reason) {
+            refusal = reason
+        } catch {
+            // The reply was lost, not necessarily the send.
+            if !(await sendAccepted(sendId)) { refusal = error.localizedDescription }
+        }
+        guard let refusal else {
+            editing = nil
+            draft.setText(ComposerDraft.join(e.preEditText, draft.text))
+            draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
+            return
+        }
+        draft.setText(ComposerDraft.join(typed, draft.text))
+        draft.setAttachments(attached + draft.visibleAttachments)
+        if refusal == "history-changed" {
+            editing?.precondition = nil
+            reportNotSent(HistoryEdit.historyChanged, sendId: sendId)
+            rereadTranscript()
+        } else {
+            reportNotSent(refusal, sendId: sendId)
+        }
+    }
+
+    private func sendAccepted(_ sendId: String) async -> Bool {
+        guard let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": [.string(sendId)]]) else { return false }
+        return ((v["data"] ?? v)["statuses"]?.array ?? []).contains { $0["status"]?.string == "accepted" }
+    }
+
+    private func rereadTranscript() {
+        guard task != nil else { return }
+        task?.cancel()
+        task = Task { [weak self] in await self?.run() }
+    }
+
+    /// A transcript that caught up after a `history-changed` refusal: the edit is fenced again
+    /// against it, or ends if its message is gone (its text stays in the composer).
+    private func recaptureEdit() {
+        guard let e = editing, e.precondition == nil else { return }
+        if let p = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
+            editing?.precondition = p
+            return
+        }
+        editing = nil
+        draft.setText(ComposerDraft.join(e.preEditText, draft.text))
+        draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
+        report(HistoryEdit.targetGone)
+    }
 
     // MARK: - Queued message (ChatPane's queued card handlers)
 
