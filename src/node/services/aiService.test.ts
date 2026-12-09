@@ -3725,8 +3725,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
     const stored = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
     if (!stored.success) throw new Error(stored.error);
-    expect(stored.data.find((row) => row.id === "user-1")?.metadata?.mcpAppContextHash).toEqual(
-      expect.any(String)
+    expect(typeof stored.data.find((row) => row.id === "user-1")?.metadata?.mcpAppContextHash).toBe(
+      "string"
     );
   });
 
