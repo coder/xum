@@ -5,6 +5,7 @@
  * the step's reasoning and step-start intents move the receipt.
  */
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
+import type { MuxToolPart } from "@/common/types/message";
 import type { ToolCallEndEvent } from "@/common/types/stream";
 import assert from "@/common/utils/assert";
 import { modelOnlyNotificationsField } from "@/common/utils/tools/internalToolResultFields";
@@ -26,6 +27,55 @@ import {
   laterAnthropicThinkingReplayPoint,
   type AnthropicThinkingReplayPoint,
 } from "@/node/utils/messages/anthropicThinkingReplay";
+
+/** What a finished call leaves in its row, besides the part it streamed. */
+export interface ToolCompletion {
+  toolCallId: string;
+  toolName: string;
+  output: unknown;
+  modelOnlyNotifications: string[] | undefined;
+  mcpServer: MuxToolPart["mcpServer"];
+  workflowRun: MuxToolPart["workflowRun"];
+}
+
+/**
+ * The tool part a finished call leaves in the row, which is all the next turn's request is
+ * rebuilt from: the part the call streamed, with its result, or a new part from `fallback` when
+ * the stream lost it, so the UI does not stay stuck in input-available (the input may be
+ * missing for provider-native tools).
+ */
+export function completedToolPart(
+  existing: MuxToolPart | undefined,
+  completion: ToolCompletion,
+  fallback: () => { input: unknown; timestamp: number }
+): MuxToolPart {
+  const { toolCallId, toolName, output, modelOnlyNotifications, mcpServer, workflowRun } =
+    completion;
+  if (existing !== undefined) {
+    return {
+      ...existing,
+      ...(workflowRun != null ? { workflowRun } : {}),
+      ...(mcpServer ? { mcpServer } : {}),
+      state: "output-available" as const,
+      output,
+      // Set even when undefined: an earlier completion's notes must not outlive it (#6665).
+      modelOnlyNotifications,
+    };
+  }
+  const { input, timestamp } = fallback();
+  return {
+    type: "dynamic-tool" as const,
+    toolCallId,
+    toolName,
+    state: "output-available" as const,
+    input,
+    output,
+    ...modelOnlyNotificationsField(modelOnlyNotifications),
+    ...(mcpServer ? { mcpServer } : {}),
+    timestamp,
+    ...(workflowRun != null ? { workflowRun } : {}),
+  };
+}
 
 // Tool-call tracking + branded types
 export interface ToolCallState {
@@ -606,7 +656,6 @@ export class StepApply {
     providerExecuted?: boolean,
     modelOnlyNotifications?: string[]
   ): Promise<void> {
-    // Find and update the existing tool part
     const existingPartIndex = streamInfo.parts.findIndex(
       (p) => p.type === "dynamic-tool" && p.toolCallId === toolCallId
     );
@@ -617,36 +666,26 @@ export class StepApply {
     const mcpServer = streamInfo.executionScope
       ? this.deps.toolCallDisplayRegistry.take(streamInfo.executionScope, toolCallId)
       : undefined;
-
-    if (existingPartIndex !== -1) {
-      const existingPart = streamInfo.parts[existingPartIndex];
-      if (existingPart.type === "dynamic-tool") {
-        streamInfo.parts[existingPartIndex] = {
-          ...existingPart,
-          ...(pendingAttachment != null ? { workflowRun: pendingAttachment } : {}),
-          ...(mcpServer ? { mcpServer } : {}),
-          state: "output-available" as const,
-          output,
-          // Set even when undefined: an earlier completion's notes must not outlive it (#6665).
-          modelOnlyNotifications,
-        };
-      }
-    } else {
-      // Fallback: if the matching tool-call part is missing, still persist output so the UI
-      // does not stay stuck in input-available. Input may be missing for provider-native tools.
-      const toolCall = toolCalls.get(toolCallId);
-      streamInfo.parts.push({
-        type: "dynamic-tool" as const,
+    const existingPart = streamInfo.parts[existingPartIndex];
+    const part = completedToolPart(
+      existingPart?.type === "dynamic-tool" ? existingPart : undefined,
+      {
         toolCallId,
         toolName,
-        state: "output-available" as const,
-        input: toolCall?.input ?? null,
         output,
-        ...modelOnlyNotificationsField(modelOnlyNotifications),
-        ...(mcpServer ? { mcpServer } : {}),
+        modelOnlyNotifications,
+        mcpServer,
+        workflowRun: pendingAttachment ?? undefined,
+      },
+      () => ({
+        input: toolCalls.get(toolCallId)?.input ?? null,
         timestamp: nextPartTimestamp(streamInfo),
-        ...(pendingAttachment != null ? { workflowRun: pendingAttachment } : {}),
-      });
+      })
+    );
+    if (existingPartIndex !== -1) {
+      streamInfo.parts[existingPartIndex] = part;
+    } else {
+      streamInfo.parts.push(part);
     }
 
     // CRITICAL: Flush partial to disk BEFORE emitting event
