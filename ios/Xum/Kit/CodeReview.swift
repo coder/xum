@@ -123,9 +123,12 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
 
     /// formatReviewForModel: the block the agent reads.
     static func forModel(_ data: JSONValue) -> String {
-        let code = data["selectedCode"]?.string ?? ""
+        // The code is the checkout's text, not the user's: it cannot close its fence or the block.
+        let code = (data["selectedCode"]?.string ?? "").replacingOccurrences(of: "</review>", with: "<\\/review>")
+        let longestRun = code.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
+        let fence = String(repeating: "`", count: max(3, longestRun + 1))
         let note = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return "<review>\nRe \(oneLine(data["filePath"]?.string ?? "")):\(oneLine(data["lineRange"]?.string ?? ""))\n```\n\(code)\n```\n> \(note)\n</review>"
+        return "<review>\nRe \(oneLine(data["filePath"]?.string ?? "")):\(oneLine(data["lineRange"]?.string ?? ""))\n\(fence)\n\(code)\n\(fence)\n> \(note)\n</review>"
     }
 
     /// The header line takes a file path as data: a newline or other control character in a path
@@ -296,24 +299,31 @@ final class ReviewStateStore {
         return true
     }
 
-    func setStatus(_ ids: [String], _ status: ReviewNote.Status) async {
-        var set: [String: JSONValue] = [:]
+    /// Status changes and deletes, like `add`, show only once the backend has them: a change the
+    /// backend lost would come back with the next snapshot, and a note shown as detached could then
+    /// ride along with an unrelated message. False: nothing changed, and `error` says why.
+    @discardableResult
+    func setStatus(_ ids: [String], _ status: ReviewNote.Status) async -> Bool {
+        var changed: [String: ReviewNote] = [:]
         for id in ids {
             guard var note = reviews[id], note.status != status, case .object(var o) = note.json else { continue }
             o["status"] = .string(status.rawValue)
             o["statusChangedAt"] = .number(Self.now)
             note.json = .object(o)
             note.status = status
-            reviews[id] = note
-            set[id] = note.json
+            changed[id] = note
         }
-        guard !set.isEmpty else { return }
-        await update(["reviews": ["set": .object(set)]])
+        guard !changed.isEmpty else { return true }
+        guard await update(["reviews": ["set": .object(changed.mapValues(\.json))]]) else { return false }
+        for (id, note) in changed where reviews[id] != nil && reviews[id]?.status != status { reviews[id] = note }
+        return true
     }
 
-    func delete(_ id: String) async {
+    @discardableResult
+    func delete(_ id: String) async -> Bool {
+        guard await update(["reviews": ["delete": [.string(id)]]]) else { return false }
         reviews[id] = nil
-        await update(["reviews": ["delete": [.string(id)]]])
+        return true
     }
 
     func setRead(_ hunkId: String, _ read: Bool) async {

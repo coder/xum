@@ -34,12 +34,17 @@ struct ComposerReviewStrip: View {
     let reviews: [ReviewNote]
     var onDetach: (String) -> Void
     var onDelete: (String) -> Void
+    @State private var previewing: ReviewNote?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(reviews) { r in
-                    ReviewNoteChip(data: r.data, maxWidth: 220)
+                    // A tap shows the block exactly as the agent gets it: the chip shows only the path
+                    // and the comment, and the selected code comes from the checkout.
+                    Button { previewing = r } label: { ReviewNoteChip(data: r.data, maxWidth: 220) }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Shows what the message sends")
                         .padding(.trailing, 14)
                         .overlay(alignment: .topTrailing) {
                             Button { onDetach(r.id) } label: {
@@ -55,11 +60,37 @@ struct ComposerReviewStrip: View {
                             .accessibilityLabel("Detach review note")
                         }
                         .contextMenu {
+                            Button { previewing = r } label: { Label("Show what is sent", systemImage: "eye") }
                             Button { onDetach(r.id) } label: { Label("Detach", systemImage: "arrow.uturn.left") }
                             Button(role: .destructive) { onDelete(r.id) } label: { Label("Delete", systemImage: "trash") }
                         }
                 }
             }
         }
+        .sheet(item: $previewing) { r in ReviewNoteSentPreview(data: r.data) }
+    }
+}
+
+/// One note's block as the message carries it (formatReviewForModel).
+struct ReviewNoteSentPreview: View {
+    let data: JSONValue
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(ReviewNote.forModel(data))
+                    .textStyle(.code, size: 12.5)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .background(XumColor.surfacePrimary)
+            .navigationTitle("Sent with the message")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

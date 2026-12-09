@@ -63,6 +63,9 @@ struct ChatView: View {
     @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
+    /// A send waiting on the review notes: the draft still holds its text, so a second tap would
+    /// send it twice (ChatInput's in-flight guard around readReviewsForSend).
+    @State private var preparingSend = false
     @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
@@ -1151,19 +1154,22 @@ struct ChatView: View {
         }
     }
 
-    private func removeReview(_ id: String, _ store: ChatStore, attached: @escaping () async -> Void) {
+    private func removeReview(_ id: String, _ store: ChatStore, attached: @escaping () async -> Bool?) {
         if id.hasPrefix(Self.editReviewPrefix), let i = Int(id.dropFirst(Self.editReviewPrefix.count)) {
             store.removeEditReview(at: i)
         } else {
-            Task { await attached() }
+            Task {
+                if await attached() == false { store.report("The review note was not changed: \(info?.reviewState.error ?? "Unknown error")") }
+            }
         }
     }
 
     /// prepareMessagePayload's sentReviewIds: what was sent is checked off. An edit's notes were
     /// checked when first sent.
-    private func checkSent(_ reviews: [ReviewNote]) async {
+    private func checkSent(_ reviews: [ReviewNote], _ store: ChatStore) async {
         let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) }
-        if !ids.isEmpty { await info?.reviewState.setStatus(ids, .checked) }
+        guard !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false else { return }
+        store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
     }
 
     /// readReviewsForSend: a new message waits for the review state to load, so it does not leave
@@ -1186,7 +1192,7 @@ struct ChatView: View {
         let attachments = store.draft.visibleAttachments
         // An edit resends its own notes (the web's edit draft); a new message takes the attached ones.
         let editReviews = store.editing == nil ? nil : composerReviews(store)
-        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0 else { return }
+        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0, !preparingSend else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
             return
@@ -1205,11 +1211,13 @@ struct ChatView: View {
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
             markPickSent()
+            preparingSend = true
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
                                                  model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-                if sent == true { await checkSent(reviews) }
+                preparingSend = false
+                if sent == true { await checkSent(reviews, store) }
             }
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
@@ -1230,20 +1238,24 @@ struct ChatView: View {
             let metadata = InlineSkills.metadata(SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments),
                                                  adding: inline)
             markPickSent()
+            preparingSend = true
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
                                                  model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-                if sent == true { await checkSent(reviews) }
+                preparingSend = false
+                if sent == true { await checkSent(reviews, store) }
             }
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
+            preparingSend = true
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data), model: modelId,
                                                  agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
-                if sent == true { await checkSent(reviews) }
+                preparingSend = false
+                if sent == true { await checkSent(reviews, store) }
             }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)

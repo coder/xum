@@ -933,6 +933,7 @@ private struct FileDiffView: View {
     @State private var selection: (hunk: String, anchor: Int, end: Int)?
     @State private var draft: String?
     @State private var saveError: String?
+    @State private var changeError: String?
     /// Read hunks opened again on this screen.
     @State private var unfolded: Set<String> = []
 
@@ -976,6 +977,11 @@ private struct FileDiffView: View {
             Button("Add to message") { addNote() }
         } message: {
             Text(saveError.map { "The note was not saved: \($0)" } ?? "The note goes into your next message with the selected lines.")
+        }
+        .alert("Review note not changed", isPresented: Binding(get: { changeError != nil }, set: { if !$0 { changeError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(changeError ?? "")
         }
         .task {
             do {
@@ -1061,17 +1067,21 @@ private struct FileDiffView: View {
         .contentShape(Rectangle())
     }
 
+    private func change(_ write: @escaping () async -> Bool) {
+        Task { if await !write() { changeError = reviews.error ?? "Unknown error" } }
+    }
+
     private func noteRow(_ note: ReviewNote) -> some View {
         // Stacked so the status stays on screen: the rows are wider than the phone and scroll sideways.
         VStack(alignment: .leading, spacing: 0) {
             ReviewNoteChip(data: note.data, maxWidth: 300)
             Menu {
                 if note.status == .attached {
-                    Button { Task { await reviews.setStatus([note.id], .pending) } } label: { Label("Detach from message", systemImage: "arrow.uturn.left") }
+                    Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Detach from message", systemImage: "arrow.uturn.left") }
                 } else {
-                    Button { Task { await reviews.setStatus([note.id], .attached) } } label: { Label("Attach to message", systemImage: "paperclip") }
+                    Button { change { await reviews.setStatus([note.id], .attached) } } label: { Label("Attach to message", systemImage: "paperclip") }
                 }
-                Button(role: .destructive) { Task { await reviews.delete(note.id) } } label: { Label("Delete", systemImage: "trash") }
+                Button(role: .destructive) { change { await reviews.delete(note.id) } } label: { Label("Delete", systemImage: "trash") }
             } label: {
                 Text(note.status == .attached ? "In message" : "Not attached")
                     .textStyle(.caption, size: 12)
