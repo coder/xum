@@ -535,10 +535,23 @@ describe("task_stop tool", () => {
       });
     });
 
-    it("ends the watcher, not just its process, when stopped by the bash: id of its run", async () => {
+    it.each([
+      {
+        label: "ends the watcher, not just its process",
+        watchers: ["ci"],
+        stoppedTaskIds: ["bash:bash_7", "watch:ci"],
+        terminated: false,
+      },
+      {
+        label: "still kills the run of a watcher that already ended",
+        watchers: [],
+        stoppedTaskIds: ["bash:bash_7"],
+        terminated: true,
+      },
+    ])("stopping a watcher's run by its bash: id $label", async (row) => {
       using tempDir = new TestTempDir("test-task-stop-watcher-process");
-      const { stop, config } = watchersConfig(tempDir, ["ci"]);
-      const terminate = mock(() => Promise.resolve({ success: true as const }));
+      const { stop, config } = watchersConfig(tempDir, [...row.watchers]);
+      const terminate = mock((_id: string) => Promise.resolve({ success: true as const }));
       const backgroundProcessManager = {
         getProcess: () =>
           Promise.resolve({
@@ -555,14 +568,14 @@ describe("task_stop tool", () => {
           { task_ids: ["bash:bash_7"] },
           mockToolCallOptions
         )
-      )) as { results: Array<{ status: string; stoppedTaskIds?: string[]; note?: string }> };
+      )) as { results: Array<{ status: string; stoppedTaskIds?: string[] }> };
 
       expect(stop.mock.calls).toEqual([["root-workspace", "ci"]]);
       expect(result.results[0]).toMatchObject({
         status: "stopped",
-        stoppedTaskIds: ["bash:bash_7", "watch:ci"],
+        stoppedTaskIds: row.stoppedTaskIds,
       });
-      expect(result.results[0].note).toContain("watch:ci");
+      expect(terminate.mock.calls.map((call) => call[0])).toEqual(row.terminated ? ["bash_7"] : []);
     });
   });
 });
