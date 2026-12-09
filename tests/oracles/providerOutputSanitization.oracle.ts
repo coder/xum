@@ -2153,11 +2153,11 @@ oracleProperty({
       'For every string of a tool output, key or value, whose unsafe characters dominate, the output at its path is exactly `[redacted binary-like provider-output; length=L, nul=N, control=C, replacement=R; preview="P"]`: L is the text\'s length in code points, N counts its NULs, C its NUL, other C0 controls, DEL and C1 controls, R its U+FFFD and lone surrogates (so C + R is the unsafe count), and P is the longest prefix of the text that fits in 64 code points with escapes counted, never cutting an escape, with tab, LF and CR written `\\t`, `\\n`, `\\r`, NUL, C0, DEL, C1, U+FFFD and lone surrogates written `\\u{<hex>}`, and every other character as itself. A string with 10 x (C + R) <= L is never replaced.',
     authority: `providerOutputSanitization.test.ts (one NUL redacts with length and nul=1; sparse controls kept, dense ones redacted). ${DQ_0606}: DQ2 B (the whole string is replaced only when unsafe characters dominate it), DQ7 (the preview is at most 64 characters with escapes included, everything outside printable text in it is escaped, and the ratio counts code points). ${LEAD_0608}: Q1 A, a lone surrogate counts under replacement= as the U+FFFD it becomes.${LINE_RULE}`,
     limits:
-      "The 10% line and the marker's format come from decisions, not from what a provider rejects. The work bound is judged only under the gap report, relative to the code at that time: a plain run judges no work, and a slower rewrite that becomes the code is not rejected; the PR's bench (providerOutputSanitization.bench.ts) covers the absolute cost.",
+      "The 10% line and the marker's format come from decisions, not from what a provider rejects. The work bound is judged only under the gap report, relative to the code at that time: a plain run judges no work, and a slower rewrite that becomes the code is not rejected. It judges operator mutants only: oracle-gaps 0.0.1 never judges an authored mutant by a work bound (classify.mjs judgeAuthored omits pastBound), so a rewrite that builds the readable text before it decides, which no operator produces, is not rejected either. providerOutputSanitization.bench.ts covers the absolute cost.",
   },
   // A binary-like string is counted, then becomes the marker, with no readable text built first:
-  // a change that builds before it decides only adds work, so it fails (the program lead's
-  // decision of 2026-12-08, under delegation from Thomas Kosiewski).
+  // a change that only adds work (a deleted fast path, a count that walks more) fails (the
+  // program lead's decision of 2026-12-08, under delegation from Thomas Kosiewski).
   work: { ratio: 1 },
   histories: {
     arbitrary: treeHistory,
