@@ -889,6 +889,31 @@ interface HeartbeatExecutionRequest {
   onAccepted: () => void;
 }
 
+/** A finished model turn: a row without duration (streaming, legacy, synthetic) vouches for no request. */
+function finishedModelTurn(
+  message: MuxMessage
+): { timestamp: number; duration: number; model: string } | undefined {
+  const meta = message.role === "assistant" ? message.metadata : undefined;
+  if (meta?.duration == null || meta.timestamp == null || meta.model == null) return undefined;
+  return { timestamp: meta.timestamp, duration: meta.duration, model: meta.model };
+}
+
+/** Until when the prompt cache of the last finished model turn in `messages` stays warm. */
+function lastModelTurnWarmUntil(messages: readonly MuxMessage[]): number | undefined {
+  const message = messages.findLast((row) => finishedModelTurn(row) != null);
+  const turn = message != null ? finishedModelTurn(message) : undefined;
+  if (message == null || turn == null) return undefined;
+  const usage = message.metadata?.usage;
+  const cacheCreate1h =
+    usage != null ? readUsageTokens(usage, message.metadata?.providerMetadata).cacheCreate1h : 0;
+  return promptCacheWarmUntil({
+    timestamp: turn.timestamp,
+    duration: turn.duration,
+    modelString: turn.model,
+    cacheCreate1h,
+  });
+}
+
 /** A send that first compacts or resets the context: a heartbeat or a durable watcher wake. */
 interface ContextModeDispatch {
   /** Names the sender in errors and logs. */
@@ -3495,23 +3520,8 @@ export class WorkspaceService
   private async isPromptCacheWarm(workspaceId: string): Promise<boolean> {
     const tail = await this.historyService.getLastMessages(workspaceId, 20);
     if (!tail.success) return false;
-    // A row without duration (still streaming, legacy or synthetic) made no request it can vouch for.
-    const meta = tail.data.findLast(
-      (message) =>
-        message.role === "assistant" &&
-        message.metadata?.duration != null &&
-        message.metadata.timestamp != null &&
-        message.metadata.model != null
-    )?.metadata;
-    if (meta?.duration == null || meta.timestamp == null || meta.model == null) return false;
-    const usage = meta.usage != null ? readUsageTokens(meta.usage, meta.providerMetadata) : null;
-    const warmUntil = promptCacheWarmUntil({
-      timestamp: meta.timestamp,
-      duration: meta.duration,
-      modelString: meta.model,
-      cacheCreate1h: usage?.cacheCreate1h ?? 0,
-    });
-    return Date.now() < warmUntil;
+    const warmUntil = lastModelTurnWarmUntil(tail.data);
+    return warmUntil != null && Date.now() < warmUntil;
   }
 
   /**
