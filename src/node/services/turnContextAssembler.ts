@@ -104,6 +104,7 @@ import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { log, type Logger } from "./log";
 import type { HistoryService } from "./historyService";
+import { recordOnHistoryRow } from "./historyRowRecords";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   applyCacheControlToTools,
@@ -483,7 +484,7 @@ function newSentinelRows(messages: readonly MuxMessage[]): string[] {
 /**
  * Marks each partial row this request sends the [CONTINUE] sentinel after, in chat.jsonl and
  * before the request goes out, so later requests keep the sentinel there even once a user row
- * follows (decision F16 A). Self-healing: a missing row or a failed write only costs the cache.
+ * follows (decision F16 A). Self-healing: a failed write only costs the cache (recordOnHistoryRow).
  */
 export async function persistInterruptedSentinelMarks(
   historyService: Pick<HistoryService, "updateHistory">,
@@ -491,26 +492,15 @@ export async function persistInterruptedSentinelMarks(
   history: readonly MuxMessage[],
   rowIds: readonly string[]
 ): Promise<void> {
-  for (const rowId of rowIds) {
-    const row = history.find((message) => message.id === rowId);
-    if (row === undefined) continue;
-    const result = await historyService.updateHistory(workspaceId, {
-      ...row,
-      metadata: { ...row.metadata, interruptedSentinelSent: true },
-    });
-    if (!result.success) {
-      log.warn("Could not record the [CONTINUE] sentinel a request sent", {
-        workspaceId,
-        error: result.error,
-      });
-    }
+  for (const row of history.filter((message) => rowIds.includes(message.id))) {
+    await recordOnHistoryRow(historyService, workspaceId, row, { interruptedSentinelSent: true });
   }
 }
 
 /**
  * Records a request's context anchor on its user row in chat.jsonl, before the request goes out,
  * so later requests (and a rebuild of this one) put the context there again. Self-healing: a
- * missing row or a failed write only costs the cache.
+ * failed write only costs the cache (recordOnHistoryRow).
  */
 export async function persistRequestContextAnchor(
   historyService: Pick<HistoryService, "updateHistory">,
@@ -519,17 +509,8 @@ export async function persistRequestContextAnchor(
   anchor: RequestContextAnchor | undefined
 ): Promise<void> {
   if (anchor === undefined) return;
-  const row = history.find((message) => message.id === anchor.rowId);
-  if (row === undefined) return;
-  const result = await historyService.updateHistory(workspaceId, {
-    ...row,
-    metadata: { ...row.metadata, mcpAppContextHash: anchor.hash },
-  });
-  if (!result.success) {
-    log.warn("Could not record where the MCP Apps context rode", {
-      workspaceId,
-      error: result.error,
-    });
+  for (const row of history.filter((message) => message.id === anchor.rowId)) {
+    await recordOnHistoryRow(historyService, workspaceId, row, { mcpAppContextHash: anchor.hash });
   }
 }
 

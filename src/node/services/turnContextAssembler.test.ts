@@ -39,6 +39,7 @@ import {
   measureVolatileSystemSuffix,
   buildPlanInstructions,
   buildStreamSystemContext,
+  persistInterruptedSentinelMarks,
   persistRequestContextAnchor,
   prepareProviderRequestMessages,
   removeMemoryGuidance,
@@ -1643,6 +1644,47 @@ describe("assemblePromptPayload", () => {
     ]);
     expect(JSON.stringify(withoutFollowingUser.messages.at(-1))).not.toContain("continue");
     expect(JSON.stringify(withFollowingUser.messages.at(-1))).toContain("continue");
+  });
+
+  // Decision F16 A: the request that sends [CONTINUE] after a partial row marks the row before it
+  // goes out, so the next request repeats the sentinel once a user row follows.
+  test("a [CONTINUE] a request sent stays after its partial row once a user row follows", async () => {
+    const u1 = createMuxMessage("u1", "user", "hello", { historySequence: 0 });
+    const a1 = createMuxMessage("a1", "assistant", "working", {
+      historySequence: 1,
+      partial: true,
+    });
+    const u2 = createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 });
+    const wire = (payload: Awaited<ReturnType<typeof assemble>>) =>
+      JSON.stringify(payload.messages);
+    const resume = await assemble({ history: [u1, a1] });
+    expect(wire(resume)).toContain("[CONTINUE]");
+    expect(resume.interruptedSentinelRows).toEqual(["a1"]);
+    // Unmarked (history from older builds), the user row replaces the sentinel.
+    expect(wire(await assemble({ history: [u1, a1, u2] }))).not.toContain("[CONTINUE]");
+
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [u1, a1]) {
+        expect((await historyService.appendToHistory("workspace", row)).success).toBe(true);
+      }
+      await persistInterruptedSentinelMarks(
+        historyService,
+        "workspace",
+        [u1, a1],
+        resume.interruptedSentinelRows
+      );
+      const stored = await historyService.getHistoryFromLatestBoundary("workspace");
+      if (!stored.success) throw new Error(stored.error);
+      const next = await assemble({ history: [...stored.data, u2] });
+      const sent = wire(next);
+      expect(sent.indexOf("working")).toBeLessThan(sent.indexOf("[CONTINUE]"));
+      expect(sent.indexOf("[CONTINUE]")).toBeLessThan(sent.indexOf("NEWEST"));
+      // Marked once: the next request has nothing new to mark.
+      expect(next.interruptedSentinelRows).toEqual([]);
+    } finally {
+      await cleanup();
+    }
   });
 
   test("places plan transition context before the final user request", async () => {
