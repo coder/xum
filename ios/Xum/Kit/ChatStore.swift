@@ -654,7 +654,6 @@ final class ChatStore {
             }
             caughtUp = true
             catchUps += 1
-            recaptureEdit()
             // The send kept waiting through the replay arrived and its turn already ended.
             if !startingTurn, streamingMessageId == nil, let p = lifecyclePhase, p != "preparing" { awaitingStart = false }
             heldTranscript = nil
@@ -673,6 +672,7 @@ final class ChatStore {
             } else if let first = rows.first {
                 hasOlder = (first.historySequence ?? 0) > 0
             }
+            recaptureEdit()
         case "stream-lifecycle":
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
@@ -1213,10 +1213,11 @@ final class ChatStore {
     /// A sent message open in the composer: Send replaces it and every row after it.
     struct MessageEdit: Equatable {
         let messageId: String
+        let historySequence: Int
         /// The fence the send carries (HistoryEdit). Nil after a `history-changed` refusal, until
         /// the re-read transcript catches up and it is captured again: no send goes unfenced.
         var precondition: JSONValue?
-        /// A compaction summary comes after the row: the send discards it, so Send asks first.
+        /// A compaction summary or context reset comes after the row: the send discards it, so Send asks first.
         let crossesBoundary: Bool
         /// The composer's draft from before the edit, back after the send or Cancel.
         let preEditText: String
@@ -1226,6 +1227,8 @@ final class ChatStore {
     private(set) var editing: MessageEdit?
     /// No other edit starts while one is sending (the web's editSendPending).
     private(set) var editSending = false
+    /// A recapture paging older history back to the edited message.
+    @ObservationIgnored private var pagingToEdit = false
     /// The raw rows the edit fence is computed from.
     @ObservationIgnored private var evidence = HistoryEvidence()
 
@@ -1236,18 +1239,19 @@ final class ChatStore {
     /// Edit: the row's text and files replace the composer's draft, which is kept to come back.
     /// The rows it would replace are fenced now, as the client holds them.
     func beginEdit(_ m: ChatMessage) {
-        guard let text = m.editText, !editSending else { return }
-        guard caughtUp else { return report(Self.transcriptLoading) }
+        guard let text = m.editText, let seq = m.historySequence, !editSending else { return }
+        guard caughtUp, draft.hydrated else { return report(Self.transcriptLoading) }
         guard let precondition = evidence.precondition(editing: m.id, streamingId: streamingMessageId) else {
             return report(HistoryEdit.notHeld)
         }
-        let seq = m.historySequence ?? .max
         let crossesBoundary = rows.contains { row in
-            if case .summary? = row.compaction { return (row.historySequence ?? -1) > seq }
+            guard (row.historySequence ?? -1) > seq else { return false }
+            if case .summary? = row.compaction { return true }
+            if case .contextBoundary? = row.special { return true }
             return false
         }
         // Switching to another message keeps the draft from before the first edit.
-        editing = MessageEdit(messageId: m.id, precondition: precondition, crossesBoundary: crossesBoundary,
+        editing = MessageEdit(messageId: m.id, historySequence: seq, precondition: precondition, crossesBoundary: crossesBoundary,
                               preEditText: editing?.preEditText ?? draft.text,
                               preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments)
         let shown = StagedAttachmentNotice.parse(text)
@@ -1269,6 +1273,9 @@ final class ChatStore {
         guard let precondition = e.precondition else { return report(HistoryEdit.historyChanged) }
         editSending = true
         defer { editSending = false }
+        // Dismissed while it sends (the web's optimisticallyDismissedEditId): the request lasts
+        // until the turn ends, and a follow-up typed meanwhile is a new message, not this edit.
+        editing = nil
         let typed = draft.text, attached = draft.visibleAttachments
         draft.setText("")
         draft.setAttachments([])
@@ -1288,13 +1295,13 @@ final class ChatStore {
             if !(await sendAccepted(sendId)) { refusal = error.localizedDescription }
         }
         guard let refusal else {
-            editing = nil
             // A refusal of this edit said to send again: it was.
             notSent = nil
             draft.setText(ComposerDraft.join(e.preEditText, draft.text))
             draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
             return
         }
+        editing = e
         draft.setText(ComposerDraft.join(typed, draft.text))
         draft.setAttachments(attached + draft.visibleAttachments)
         if refusal == "history-changed" {
@@ -1320,9 +1327,21 @@ final class ChatStore {
     /// A transcript that caught up after a `history-changed` refusal: the edit is fenced again
     /// against it, or ends if its message is gone (its text stays in the composer).
     private func recaptureEdit() {
-        guard let e = editing, e.precondition == nil else { return }
+        guard caughtUp, let e = editing, e.precondition == nil, !pagingToEdit else { return }
         if let p = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
             editing?.precondition = p
+            return
+        }
+        // The replay holds the latest epoch only: an edit of an older one pages back to it first.
+        if hasOlder, let first = rows.first?.id, (rows.first?.historySequence ?? -1) > e.historySequence {
+            pagingToEdit = true
+            Task { [weak self] in
+                guard let self else { return }
+                await loadOlder()
+                pagingToEdit = false
+                // A failed page leaves the edit unfenced until the next catch-up tries again.
+                if rows.first?.id != first { recaptureEdit() }
+            }
             return
         }
         editing = nil

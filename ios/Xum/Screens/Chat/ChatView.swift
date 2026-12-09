@@ -669,7 +669,7 @@ struct ChatView: View {
                                    store.beginEdit(m)
                                    if store.editing?.messageId == m.id { composerFocus.focus() }
                                },
-                               editDisabled: !store.caughtUp || store.editSending || store.isCompacting)
+                               editDisabled: !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting)
                 }
                 if !images.isEmpty {
                     ImageThumbnailRow(parts: images)

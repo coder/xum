@@ -50,11 +50,17 @@ struct HistoryEditTests {
 
     // MARK: - The edit in the chat
 
-    private func store(_ server: FakeServer) -> ChatStore {
+    private func store(_ server: FakeServer, rows: [JSONValue]? = nil, olderHistory: Bool? = nil) async -> ChatStore {
+        let s = unloadedStore(server, rows: rows, olderHistory: olderHistory)
+        await s.draft.load()
+        return s
+    }
+
+    private func unloadedStore(_ server: FakeServer, rows: [JSONValue]? = nil, olderHistory: Bool? = nil) -> ChatStore {
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
                           call: { try await server.call($0, $1) })
-        for row in rows { s.apply(row.setting("type", "message")) }
-        s.apply(["type": "caught-up"])
+        for row in rows ?? self.rows { s.apply(row.setting("type", "message")) }
+        s.apply(olderHistory.map { ["type": "caught-up", "hasOlderHistory": .bool($0)] } ?? ["type": "caught-up"])
         return s
     }
 
@@ -66,8 +72,8 @@ struct HistoryEditTests {
         try #require(s.rows.first { $0.id == id })
     }
 
-    @Test func onlyTheUsersOwnMessagesCanBeEdited() throws {
-        let s = store(FakeServer())
+    @Test func onlyTheUsersOwnMessagesCanBeEdited() async throws {
+        let s = await store(FakeServer())
         #expect(try message(s, "u0").editText == "first")
         #expect(try message(s, "a0").editText == nil)
         // A skill invocation edits as typed, not as the expanded prompt.
@@ -78,7 +84,7 @@ struct HistoryEditTests {
 
     @Test func anEditSendsTheFenceAndGivesTheDraftBack() async throws {
         let server = FakeServer()
-        let s = store(server)
+        let s = await store(server)
         s.draft.setText("half-typed")
         s.beginEdit(try message(s, "u1"))
         #expect(s.editing?.messageId == "u1")
@@ -107,7 +113,7 @@ struct HistoryEditTests {
     @Test func aChangedHistoryKeepsTheEditUntilTheTranscriptIsReadAgain() async throws {
         let server = FakeServer()
         server.failures["workspace/sendMessage"] = APIError.rejected("history-changed")
-        let s = store(server)
+        let s = await store(server)
         s.beginEdit(try message(s, "u0"))
         s.draft.setText("again")
         let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
@@ -143,7 +149,7 @@ struct HistoryEditTests {
     @Test func anEditWhoseMessageWentEndsWithTheTextKept() async throws {
         let server = FakeServer()
         server.failures["workspace/sendMessage"] = APIError.rejected("history-changed")
-        let s = store(server)
+        let s = await store(server)
         s.draft.setText("before")
         s.beginEdit(try message(s, "u1"))
         s.draft.setText("my edit")
@@ -160,8 +166,8 @@ struct HistoryEditTests {
         #expect(s.lastError == HistoryEdit.targetGone)
     }
 
-    @Test func cancelPutsTheDraftBack() throws {
-        let s = store(FakeServer())
+    @Test func cancelPutsTheDraftBack() async throws {
+        let s = await store(FakeServer())
         s.draft.setText("draft")
         s.beginEdit(try message(s, "u0"))
         // Switching to another message keeps the draft from before the first edit.
@@ -172,8 +178,8 @@ struct HistoryEditTests {
         #expect(s.draft.visibleAttachments.isEmpty)
     }
 
-    @Test func theLiveTurnIsPartOfTheFence() throws {
-        let s = store(FakeServer())
+    @Test func theLiveTurnIsPartOfTheFence() async throws {
+        let s = await store(FakeServer())
         s.apply(["type": "message", "id": "u2", "role": "user", "parts": [["type": "text", "text": "next"]], "metadata": ["historySequence": 6]])
         s.apply(["type": "stream-start", "messageId": "a3", "historySequence": 7, "model": "m"])
         s.apply(["type": "stream-delta", "messageId": "a3", "delta": "so far"])
@@ -187,11 +193,68 @@ struct HistoryEditTests {
         #expect(HistoryEdit.precondition(rows: rows + [u2, placeholder], editMessageId: "u2")?["rangeFingerprint"] == live)
     }
 
-    @Test func aMessageBeforeACompactionAsksFirst() throws {
-        let s = store(FakeServer())
+    @Test func aMessageBeforeACompactionAsksFirst() async throws {
+        let s = await store(FakeServer())
         s.apply(["type": "message", "id": "c1", "role": "assistant", "parts": [["type": "text", "text": "summary"]],
                  "metadata": ["historySequence": 6, "compacted": "user"]])
         s.beginEdit(try message(s, "u0"))
         #expect(s.editing?.crossesBoundary == true)
+    }
+
+    @Test func aContextResetAfterTheMessageAsksFirst() async throws {
+        let s = await store(FakeServer())
+        s.apply(["type": "message", "id": "r1", "role": "assistant", "parts": [["type": "text", "text": "reset"]],
+                 "metadata": ["historySequence": 6, "contextBoundaryKind": "reset"]])
+        s.beginEdit(try message(s, "u0"))
+        #expect(s.editing?.crossesBoundary == true)
+    }
+
+    @Test func noEditStartsBeforeTheSavedDraftArrives() throws {
+        let s = unloadedStore(FakeServer())
+        s.beginEdit(try message(s, "u0"))
+        #expect(s.editing == nil)
+        #expect(s.lastError == ChatStore.transcriptLoading)
+    }
+
+    @Test func aMessageTypedWhileTheEditSendsIsANewMessage() async throws {
+        let server = FakeServer()
+        let s = await store(server)
+        s.beginEdit(try message(s, "u1"))
+        s.draft.setText("rewritten")
+        let edit = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        #expect(s.editing == nil)
+
+        s.draft.setText("follow-up")
+        let followUp = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        server.finishSend()
+        try await edit.value
+        try await followUp.value
+        let sends = server.bodies("workspace/sendMessage")
+        #expect(sends.count == 2)
+        #expect(sends.contains { $0["message"] == "follow-up" && $0["options"]?["editMessageId"] == nil })
+    }
+
+    @Test func aRefusedEditOfAnOlderEpochPagesBackToIt() async throws {
+        let server = FakeServer()
+        server.failures["workspace/sendMessage"] = APIError.rejected("history-changed")
+        let s = await store(server)
+        s.beginEdit(try message(s, "u0"))
+        s.draft.setText("again")
+        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        server.finishSend()
+        try await send.value
+
+        // The replay holds the latest epoch only; u0 is on the page before it.
+        server.answers["workspace/history/loadMore"] = ["messages": .array(Array(rows.prefix(3))), "hasOlder": false]
+        s.beginReplay()
+        for row in rows.dropFirst(3) { s.apply(row.setting("type", "message")) }
+        s.apply(["type": "caught-up", "hasOlderHistory": true])
+        await settle()
+        #expect(s.editing?.messageId == "u0")
+        #expect(s.editing?.precondition?["rangeFingerprint"] == "2e5970e6")
+        #expect(s.lastError == nil)
     }
 }
