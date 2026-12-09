@@ -969,6 +969,43 @@ final class AppModel {
         return id
     }
 
+    /// /new (createNewWorkspace): a workspace from the project's recommended trunk, opened, with
+    /// the start message sent in it. Only a local default (with or without a worktree) applies; any
+    /// other default needs choices /new cannot ask for.
+    func createFromTrunk(projectPath: String, message: String?, model: String, agentId: String, thinking: ThinkingLevel,
+                         selection: [String: JSONValue] = [:]) async throws {
+        guard let c = servers.currentClient, let list else { throw APIError.unauthorized }
+        let serverID = servers.currentID
+        let config = serverConfig
+        let tappedAt = Date()
+        let branches = try await c.call("projects/listBranches", ["projectPath": .string(projectPath)])
+        var body: [String: JSONValue] = ["projectPath": .string(projectPath), "trunkBranch": .string(branches["recommendedTrunk"]?.string ?? "main"),
+                                         "pendingAutoTitle": .bool(message != nil)]
+        // A failed lookup must not read as "no default": creating anyway could leave the project's runtime.
+        let projects = try await c.call("projects/list", nil)
+        let project = projects.array?.first { $0[0]?.string == projectPath }?[1]
+        guard let isolation = project?["defaultIsolation"].flatMap({ $0.isNull ? nil : $0 }) ?? config.map({ $0["defaultIsolation"] ?? .null }) else {
+            throw APIError.rejected("Server settings are still loading. Try again.")
+        }
+        switch (isolation["project"]?.string ?? "local", isolation["workspace"]?.string ?? "worktree") {
+        case ("local", "none"): body["runtimeConfig"] = ["type": "local"]
+        case ("local", "worktree"): break
+        // The web's /new falls back to a host worktree here, which would run the repo's init hook
+        // outside the container or remote host the project chose; refuse instead of downgrading.
+        default: throw APIError.rejected("/new cannot create this project's default runtime. Use New Workspace instead.")
+        }
+        guard servers.currentID == serverID else { return }
+        let res = try await c.call("workspace/create", .object(body))
+        guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Failed to create workspace") }
+        guard servers.currentID == serverID, self.list === list else { return }
+        open(id)
+        if let message {
+            startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
+        } else {
+            Task { await list.refresh() }
+        }
+    }
+
     func createScratch(projectPath: String?, message: String, model: String, agentId: String, thinking: ThinkingLevel,
                        selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
