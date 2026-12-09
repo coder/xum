@@ -2,6 +2,7 @@ import type { MuxMessageMetadata, WatcherWakeOutput } from "@/common/types/messa
 
 import { toWatcherTaskId } from "@/node/services/tools/taskId";
 
+import type { WatcherEndCause } from "./watcherReconciler";
 import type { WatcherWake } from "./watcherStore";
 
 export const WATCHER_RESET_BOUNDARY_MESSAGE =
@@ -11,17 +12,25 @@ export const WATCHER_RESET_BOUNDARY_MESSAGE =
 export const WATCHER_OUTPUT_TOOL_NAME = "read_watcher_output";
 
 /** Why a watcher ended, in the words its wake shows. */
-const END_CAUSE_TEXT: Record<string, string> = {
+const END_CAUSE_TEXT: Record<WatcherEndCause, string> = {
+  stopped: "it was stopped",
   failed: "its script failed 5 runs in a row",
   exited: "its process exited with code 0",
   expired: "it expired",
+  max_events: "it reached its max_events limit",
   script_missing: "its saved script file was deleted",
+  invalid_filter: "its saved filter is not a valid regex",
 };
+
+function endCauseText(cause: string | undefined): string {
+  if (cause == null) return "it ended";
+  return Object.hasOwn(END_CAUSE_TEXT, cause) ? END_CAUSE_TEXT[cause as WatcherEndCause] : cause;
+}
 
 function describeWake(wake: WatcherWake): string {
   const head = `Watcher "${wake.watcher}" (task id ${toWatcherTaskId(wake.watcher)})`;
   if (wake.kind === "ended") {
-    const cause = END_CAUSE_TEXT[wake.cause ?? ""] ?? wake.cause ?? "it ended";
+    const cause = endCauseText(wake.cause);
     const code = wake.exitCode != null ? ` (last exit code ${wake.exitCode})` : "";
     return `${head} ended: ${cause}${code}. Arm it again if you still need it.`;
   }

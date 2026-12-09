@@ -565,7 +565,7 @@ export class WatcherReconciler {
       kind: "watcher.ended",
       source: { system: "agent", key: `watcher-ended:${record.name}:${record.spec.createdAt}` },
       status: endedByFault(cause) ? "failed" : "completed",
-      data: { title: record.name, reason: cause.replace("_", " ") },
+      data: { title: record.name, reason: cause.replaceAll("_", " ") },
     });
     log.info("[watchers] ended", { workspaceId, watcher: record.name, cause });
   }
