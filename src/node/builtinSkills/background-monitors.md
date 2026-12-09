@@ -115,11 +115,14 @@ A monitor is workspace-lifetime, not turn-lifetime: it can wake the agent after 
 
 ## Heartbeat fallback
 
-Heartbeat is still useful as a coarse fallback reminder, but it should not replace a condition-driven monitor:
+Prefer a monitor over a heartbeat for token efficiency. A monitor checks state in a shell script for zero model tokens and wakes you only when something changes or exits; every heartbeat runs a full model turn, usually re-sending the entire conversation uncached on an idle workspace.
 
-- Use the monitor to wake promptly when the condition changes.
-- Use heartbeat only for periodic reconciliation if a monitor is interrupted, times out, or misses an external event.
-- A heartbeat on an idle workspace is usually such an uncached wake: use the longest interval that still helps.
+A heartbeat is a rare backstop, never a polling loop or a liveness check:
+
+- Use a monitor to wake promptly when the condition changes, instead of waking the model on a timer to re-check state.
+- Never set a heartbeat to check that a monitor still runs: Xum wakes you when a monitored process exits or is lost.
+- If you want a backstop, set at most one heartbeat at 24 hours with `contextMode: "reset"`.
+- If a heartbeat polls something, move the poll into a monitored script so the model runs only when the script prints a matching line.
 
 ## Avoid these traps
 
