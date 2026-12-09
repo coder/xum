@@ -553,19 +553,11 @@ export class WatcherReconciler {
     cause: WatcherEndCause,
     exitCode?: number
   ): Promise<void> {
-    const wakes =
-      endedByFault(cause) ||
-      ((cause === "expired" || cause === "exited") && record.spec.monitor.wakeOnExit);
     if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
+    const wake = this.endWake(workspaceId, record, cause, exitCode);
     await this.deps.store.update(workspaceId, (file) => {
       file.watchers = file.watchers.filter((watcher) => watcher.name !== record.name);
-      if (wakes) {
-        const scriptPath =
-          cause === "script_missing"
-            ? this.deps.store.scriptPath(workspaceId, record.spec)
-            : undefined;
-        file.wakes.push(newWake(record, "ended", [], this.now(), { cause, exitCode, scriptPath }));
-      }
+      if (wake != null) file.wakes.push(wake);
     });
     await this.deps.store.removeScript(workspaceId, record.spec);
     this.deps.timeline?.record(workspaceId, {
@@ -575,6 +567,22 @@ export class WatcherReconciler {
       data: { title: record.name, reason: cause.replaceAll("_", " ") },
     });
     log.info("[watchers] ended", { workspaceId, watcher: record.name, cause });
+  }
+
+  /** The wake an end owes, if any: a fault always wakes, an expiry or exit only with wake_on_exit. */
+  private endWake(
+    workspaceId: string,
+    record: WatcherRecord,
+    cause: WatcherEndCause,
+    exitCode: number | undefined
+  ): WatcherWake | undefined {
+    const wakes =
+      endedByFault(cause) ||
+      ((cause === "expired" || cause === "exited") && record.spec.monitor.wakeOnExit);
+    if (!wakes) return undefined;
+    const scriptPath =
+      cause === "script_missing" ? this.deps.store.scriptPath(workspaceId, record.spec) : undefined;
+    return newWake(record, "ended", [], this.now(), { cause, exitCode, scriptPath });
   }
 
   private async stopRun(workspaceId: string, record: WatcherRecord): Promise<void> {
