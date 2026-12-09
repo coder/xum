@@ -15,7 +15,13 @@ struct ChatView: View {
     @State private var pickedModel: String?
     @State private var selection = AgentDefaults.Selection()
     private var modelId: String {
-        pickedModel.flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
+        pickedModel.flatMap { isOffered($0) ? $0 : nil } ?? model.defaultModel
+    }
+
+    /// An explicit gateway ID (/model openrouter:...) is used as typed, as the web does, though no
+    /// provider lists it.
+    private func isOffered(_ m: String) -> Bool {
+        model.modelChoices.contains(m) || ModelIdentity.explicitGatewayPrefix(m) != nil
     }
     @State private var thinking: ThinkingLevel = .medium
     /// The user picked an agent, model or thinking level here: the workspace's saved settings
@@ -1064,7 +1070,7 @@ struct ChatView: View {
 
     /// A picked model the server no longer offers falls back to its default, said once.
     private func noteMissingModel() {
-        guard model.modelsLoaded, let picked = pickedModel, !model.modelChoices.contains(picked), noticedMissingModel != picked else { return }
+        guard model.modelsLoaded, let picked = pickedModel, !isOffered(picked), noticedMissingModel != picked else { return }
         noticedMissingModel = picked
         modelNotice = "\(ModelName.display(picked)) is not available on \(serverName). Using \(ModelName.display(model.defaultModel))."
     }
@@ -1231,6 +1237,7 @@ struct ChatView: View {
     /// saved first because a fork copies it.
     private func forkOrCreate(_ store: ChatStore, typed: String, message: String?, fork: Bool) async {
         store.draft.setText("")
+        let serverID = model.servers.currentID
         do {
             if fork, message == nil {
                 try await model.forkAndOpen(workspaceId)
@@ -1238,7 +1245,7 @@ struct ChatView: View {
                 await store.draft.flush()
                 let id = try await model.fork(workspaceId, message: message, model: modelId, agentId: agent, thinking: effectiveThinking,
                                               selection: selectionOptions)
-                model.open(id)
+                if model.servers.currentID == serverID { model.open(id) }
             } else {
                 guard let projectPath = workspace?.projectPath else { throw APIError.rejected("Failed to get workspace info") }
                 try await model.createFromTrunk(projectPath: projectPath, message: message, model: modelId, agentId: agent,

@@ -105,6 +105,8 @@ struct ModelSettingsTests {
         #expect(sent?["options"]?["providerOptions"] == opts)
         #expect(sent?["options"]?["model"] == "m")
         #expect(APIClient.withProviderOptions("workspace/resumeStream", body, opts)?["options"]?["providerOptions"] == opts)
+        let workflow: JSONValue = ["workspaceId": "w", "scriptPath": "a.js", "continuationOptions": ["model": "m"]]
+        #expect(APIClient.withProviderOptions("workflows/start", workflow, opts)?["continuationOptions"]?["providerOptions"] == opts)
         #expect(APIClient.withProviderOptions("workspace/list", body, opts) == body)
         #expect(APIClient.withProviderOptions("workspace/sendMessage", body, nil) == body)
         let own: JSONValue = ["options": ["providerOptions": ["google": [:]]]]

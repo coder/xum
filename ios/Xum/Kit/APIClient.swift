@@ -121,6 +121,8 @@ struct APIClient: Sendable {
         // silent longer than the default idle timeout.
         "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
         "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
+        // /dream and /refine answer only after their LLM pass.
+        "memory/consolidate", "refinements/run", "refinements/apply",
     ]
     nonisolated private static let turnSession: URLSession = {
         let c = configuration()
@@ -158,14 +160,17 @@ struct APIClient: Sendable {
         return r
     }
 
-    private static let sendProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+    /// Each send procedure's key for its send options; a workflow's continuation is a send too.
+    private static let sendProcedures: [String: String] = [
+        "workspace/sendMessage": "options", "workspace/resumeStream": "options", "workflows/start": "continuationOptions",
+    ]
 
-    /// A send or resume body with `options.providerOptions`, unless its caller set its own.
+    /// A send body with its options' `providerOptions`, unless its caller set its own.
     static func withProviderOptions(_ procedure: String, _ body: JSONValue?, _ providerOptions: JSONValue?) -> JSONValue? {
-        guard sendProcedures.contains(procedure), let providerOptions, var b = body?.object, var options = b["options"]?.object,
+        guard let key = sendProcedures[procedure], let providerOptions, var b = body?.object, var options = b[key]?.object,
               options["providerOptions"] == nil else { return body }
         options["providerOptions"] = providerOptions
-        b["options"] = .object(options)
+        b[key] = .object(options)
         return .object(b)
     }
 
@@ -177,7 +182,7 @@ struct APIClient: Sendable {
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
             let send = sender(transport?.send ?? Self.live(session, followRedirects: coder == nil))
-            let saved = Self.sendProcedures.contains(procedure) ? await providerOptions?() : nil
+            let saved = Self.sendProcedures[procedure] != nil ? await providerOptions?() : nil
             let body = Self.withProviderOptions(procedure, body, saved)
             (data, response) = try await send(request(procedure, body: body))
         } catch {
