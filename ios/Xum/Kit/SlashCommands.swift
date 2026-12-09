@@ -362,10 +362,12 @@ nonisolated enum SlashCommands {
             if hasReviews { f["reviews"] = reviews }
             f["model"] = base["model"]
             f["agentId"] = base["agentId"] ?? "exec"
-            if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
-            // Security: a restricted send that triggers a compaction must not redispatch its
-            // follow-up allow-all (the web's pickPreservedSendOptions carries toolPolicy).
-            if let p = base["toolPolicy"] { f["toolPolicy"] = p }
+            // Security: a restricted send's preserved options ride the follow-up (the web's
+            // pickPreservedSendOptions); recovery must not redispatch it allow-all or with
+            // workspace agents the original turn excluded.
+            for key in followUpSendOptionKeys {
+                if let v = base[key] { f[key] = v }
+            }
             // The refs ride the follow-up, not the compaction request: snapshots the /compact turn
             // persisted would land before the boundary and be summarized away. A retried row keeps
             // its original metadata (the web's buildFollowUpFromSource preserves skill refs).
@@ -406,6 +408,13 @@ nonisolated enum SlashCommands {
         ]
         return ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)]
     }
+
+    /// The web's pickPreservedSendOptions fields (src/common/types/message.ts): a restricted
+    /// send's options ride its compaction follow-up so recovery never redispatches it allow-all.
+    static let followUpSendOptionKeys = ["thinkingLevel", "reasoningMode", "serviceTier",
+                                         "additionalSystemInstructions", "providerOptions",
+                                         "disableWorkspaceAgents", "toolPolicy", "strictAgentResolution",
+                                         "skipAiSettingsPersistence"]
 
     /// buildAgentSkillMetadata for a slash invocation.
     static func skillMetadata(_ skill: InvocableSkill, rawCommand: String, arguments: String) -> JSONValue {
