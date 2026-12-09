@@ -3288,6 +3288,22 @@ export class WorkspaceService
     });
   }
 
+  /** True when the owner is busy; a turn that will end retries the wake after idle. */
+  private deferBashMonitorWakeWhileBusy(ownerWorkspaceId: string): boolean {
+    const hasPendingTurn = this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId);
+    // Pending mid-stream compaction counts as turn work: the session reads idle between the
+    // stopped stream and its compaction request, which the session sends directly.
+    const hasSessionBackedBusyState =
+      this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true;
+    // Cancelable attention must not cut a turn that can consume it in its current tool call.
+    // Keep it outside the queue so later manual tool-end input cannot be held behind it.
+    if (hasPendingTurn || hasSessionBackedBusyState) {
+      this.scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId);
+      return true;
+    }
+    return this.aiService.isStreaming(ownerWorkspaceId);
+  }
+
   /** Idle/eligibility checks for a wake dispatch; runs under the owner's history lock. */
   private async gateBashMonitorWake(
     dispatch: BashMonitorWakeDispatch
@@ -3307,21 +3323,7 @@ export class WorkspaceService
     ) {
       return "deferred";
     }
-    const hasPendingTurn = this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId);
-    // Pending mid-stream compaction counts as turn work: the session reads idle between the
-    // stopped stream and its compaction request, which the session sends directly.
-    const hasSessionBackedBusyState =
-      this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true;
-    const hasAiServiceStream = this.aiService.isStreaming(ownerWorkspaceId);
-    // Cancelable attention must not cut a turn that can consume it in its current tool call.
-    // Keep it outside the queue so later manual tool-end input cannot be held behind it.
-    if (hasPendingTurn || hasSessionBackedBusyState) {
-      this.scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId);
-      return "deferred";
-    }
-    if (hasAiServiceStream) {
-      return "deferred";
-    }
+    if (this.deferBashMonitorWakeWhileBusy(ownerWorkspaceId)) return "deferred";
     // Retained Stop waits for manual replacement; an already-idle retry would spin.
     if (await this.sessions.get(ownerWorkspaceId)?.isAutomaticSendBlocked()) return "deferred";
     const sendOptions =
@@ -3480,6 +3482,8 @@ export class WorkspaceService
       onAccepted,
       onDeferred: () => Promise.resolve(),
     };
+    // A busy workspace keeps the wake owed before any history read.
+    if (this.deferBashMonitorWakeWhileBusy(workspaceId)) return "deferred";
     // While the prompt cache is warm the full context costs little: reset or compact only a cold one.
     if (context === "normal" || (await this.isPromptCacheWarm(workspaceId))) {
       return this.dispatchBashMonitorWake(dispatch);

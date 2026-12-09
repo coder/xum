@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 
 import type { SendMessageOptions } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
@@ -24,7 +24,10 @@ afterEach(async () => {
 });
 
 /** A workspace whose last model turn ended `lastTurnAgoMs` ago, with the sends it makes recorded. */
-async function createWatcherWakeHarness(lastTurnAgoMs: number) {
+async function createWatcherWakeHarness(
+  lastTurnAgoMs: number,
+  state: { streaming?: boolean; archivedAt?: string } = {}
+) {
   const fixture = await createTestHistoryService();
   cleanup = fixture.cleanup;
   const { config, historyService } = fixture;
@@ -34,6 +37,7 @@ async function createWatcherWakeHarness(lastTurnAgoMs: number) {
     projectName: "watcher-project",
     projectPath: "/tmp/watcher-project",
     runtimeConfig: { type: "local" },
+    ...(state.archivedAt != null ? { archivedAt: state.archivedAt } : {}),
   });
   const duration = 5_000;
   await historyService.appendToHistory(
@@ -47,7 +51,7 @@ async function createWatcherWakeHarness(lastTurnAgoMs: number) {
   const service = createWorkspaceServiceForTest({
     config,
     historyService,
-    aiService: createMockAIService({ isStreaming: mock(() => false) }),
+    aiService: createMockAIService({ isStreaming: mock(() => state.streaming === true) }),
   });
   const sendOptions: SendMessageOptions = { model: MODEL, agentId: "exec" };
   const sent: string[] = [];
@@ -73,7 +77,8 @@ async function createWatcherWakeHarness(lastTurnAgoMs: number) {
       return Ok(undefined);
     },
   });
-  return { service, sent, appendBoundary };
+  const historyReads = spyOn(historyService, "getLastMessages");
+  return { service, sent, appendBoundary, historyReads };
 }
 
 describe("WorkspaceService.dispatchWatcherWake", () => {
@@ -114,5 +119,34 @@ describe("WorkspaceService.dispatchWatcherWake", () => {
     expect(h.appendBoundary).not.toHaveBeenCalled();
     expect(h.sent).toEqual(["wake prompt"]);
     expect(onAccepted).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    { label: "a streaming", state: { streaming: true } },
+    { label: "an archived", state: { archivedAt: new Date().toISOString() } },
+  ])("a wake to $label workspace is deferred and stays owed", async (row) => {
+    const h = await createWatcherWakeHarness(10 * 60_000, row.state);
+    const onAccepted = mock(() => Promise.resolve());
+
+    const outcome = await h.service.dispatchWatcherWake(
+      WORKSPACE,
+      "wake prompt",
+      METADATA,
+      onAccepted,
+      "reset"
+    );
+
+    expect(outcome).toBe("deferred");
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(h.sent).toEqual([]);
+    expect(h.appendBoundary).not.toHaveBeenCalled();
+  });
+
+  test("a busy workspace defers the wake without reading its history", async () => {
+    const h = await createWatcherWakeHarness(10 * 60_000, { streaming: true });
+
+    await h.service.dispatchWatcherWake(WORKSPACE, "wake prompt", METADATA, mock(), "reset");
+
+    expect(h.historyReads).not.toHaveBeenCalled();
   });
 });
