@@ -94,6 +94,48 @@ describe("StreamManager - exact step indices", () => {
     expect(committed?.metadata?.stepStartPartIndices).toEqual([0, 1]);
   });
 
+  test("persists when the row's last step started, not only when its first did", async () => {
+    let now = 1_000_000;
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const streamManager = createStreamManagerForTests(historyService, {
+        streamText: turnStreamTextForTests(() =>
+          createStreamResultForTests(
+            (async function* () {
+              await Promise.resolve();
+              yield { type: "start-step" };
+              yield {
+                type: "tool-call",
+                toolCallId: "t",
+                toolName: "bash",
+                input: { script: "pwd" },
+              };
+              yield { type: "tool-result", toolCallId: "t", toolName: "bash", output: "/tmp" };
+              yield {
+                type: "finish-step",
+                usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 },
+              };
+              now = 1_600_000;
+              yield { type: "start-step" };
+              yield { type: "text-delta", id: "x", text: "done" };
+              now = 1_900_000;
+              yield { type: "finish", finishReason: "stop" };
+            })()
+          )
+        ),
+      });
+      const workspaceId = "last-step-workspace";
+      const messageId = "last-step-message";
+      await runTurnForTests(streamManager, { workspaceId, messageId, historySequence: 1 });
+      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!history.success) throw new Error(history.error);
+      const committed = history.data.find((row) => row.id === messageId);
+      expect(committed?.metadata?.lastStepStartedAt).toBe(1_600_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("persists Gemini tool-call thought signatures to chat.jsonl", async () => {
     // A retry rebuilds the current turn from history, and Gemini rejects its
     // function calls without their signatures.

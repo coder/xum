@@ -668,6 +668,9 @@ export class AttemptLoop {
           stepStartPartIndices: streamInfo.stepStartIndices.filter(
             (index) => index < streamInfo.parts.length
           ),
+          ...(streamInfo.lastStepStartedAt != null && {
+            lastStepStartedAt: streamInfo.lastStepStartedAt,
+          }),
         },
         parts: streamInfo.parts,
       };

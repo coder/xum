@@ -37,7 +37,8 @@ const SAFE_KEYS = {
   assistant: keySet(
     "historySequence requestHistorySequence timestamp model metadataModel agentId mode thinkingLevel",
     "duration ttftMs usage contextUsage providerMetadata contextProviderMetadata systemMessageTokens",
-    "costsIncluded toolModelUsages stepStartPartIndices streamFinalized finishReason stopCause",
+    "costsIncluded toolModelUsages stepStartPartIndices lastStepStartedAt streamFinalized",
+    "finishReason stopCause",
     "volatileSystemTail customInstructions anthropicThinkingReplay anthropicThinkingReplayFromStep",
     "routeProvider skillIndex toolInstructions"
   ),

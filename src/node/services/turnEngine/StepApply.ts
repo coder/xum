@@ -58,6 +58,7 @@ function recordStepStart(streamInfo: StepStream): void {
   streamInfo.stepStartIndices = streamInfo.stepStartIndices.filter((index) => index < start);
   streamInfo.stepStartIndices.push(start);
   streamInfo.currentStepStartIndex = start;
+  streamInfo.lastStepStartedAt = nodeClock.nowMs();
 }
 
 function recordTerminalFinish(

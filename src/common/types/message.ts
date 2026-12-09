@@ -1110,6 +1110,8 @@ export interface MuxMetadata {
   /** Provider step boundaries in parts, persisted so continuous compaction can keep complete steps. */
   stepStartPartIndices?: number[];
   duration?: number;
+  /** When the row's last provider request started: its prompt cache was last touched then. */
+  lastStepStartedAt?: number;
   ttftMs?: number; // Time-to-first-token measured from stream start; omitted when unavailable
   finishReason?: string; // Provider/model finish reason for the final step (e.g. stop, length)
   stopCause?: StreamStopCause;

@@ -280,6 +280,7 @@ export const MuxMessageSchema = z.object({
       toolModelUsages: PersistedToolModelUsagesSchema.optional().catch(undefined),
       stopCause: StreamStopCauseSchema.optional().catch(undefined),
       duration: z.number().optional(),
+      lastStepStartedAt: z.number().optional().catch(undefined),
       ttftMs: z.number().optional(),
       systemMessageTokens: z.number().optional(),
       muxMetadata: z.any().optional(),

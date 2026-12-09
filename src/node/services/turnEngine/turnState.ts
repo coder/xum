@@ -68,6 +68,8 @@ export interface TurnState {
   currentStepStartIndex: number;
   // Exact SDK step starts; part shapes cannot distinguish consecutive tool-only steps.
   stepStartIndices: number[];
+  // When the latest step's request started (record time), persisted as lastStepStartedAt.
+  lastStepStartedAt?: number;
   // Row step (index into stepStartIndices) of each SDK step the current streamText call
   // started, by SDK step number. Maps stepTracker.anthropicThinkingStripStep to the row.
   streamStepOrdinals: number[];

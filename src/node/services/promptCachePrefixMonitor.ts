@@ -10,6 +10,7 @@
  * for a bounded set of workspaces.
  */
 
+import { FIVE_MINUTES_MS, ONE_HOUR_MS } from "@/common/constants/promptCache";
 import { log } from "@/node/services/log";
 import {
   comparePromptCachePrefix,
@@ -24,9 +25,6 @@ import type { TimelineRecorder } from "@/node/services/timelineRecorder";
  * observed is dropped first.
  */
 const MAX_TRACKED_BASELINES = 128;
-
-const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const ONE_HOUR_MS = 60 * 60 * 1000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
