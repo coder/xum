@@ -653,7 +653,24 @@ final class ComposerDraft {
         unconfirmed.removeValue(forKey: send.sendId)
         settling[send.sendId] = .some(nil)
         await resolve()
+        // settleSend: an Ok reply is the send all the same; else the backend's answer decides.
+        let status = settling[send.sendId] ?? nil
+        settleOutcome(send.sendId, reply == nil || status == "accepted" || status == "pending")
         reportRefusal(send.sendId, reply: reply)
+    }
+
+    private var outcomes: [String: Bool] = [:]
+    private var outcomeWaiters: [String: CheckedContinuation<Bool, Never>] = [:]
+
+    /// Whether the backend took a send of `send` (accepted it, or holds it queued), once its
+    /// attempt settled: what the notes it carried wait for before they are checked off.
+    func accepted(_ sendId: String) async -> Bool {
+        if let outcome = outcomes.removeValue(forKey: sendId) { return outcome }
+        return await withCheckedContinuation { outcomeWaiters[sendId] = $0 }
+    }
+
+    private func settleOutcome(_ sendId: String, _ accepted: Bool) {
+        if let waiter = outcomeWaiters.removeValue(forKey: sendId) { waiter.resume(returning: accepted) } else { outcomes[sendId] = accepted }
     }
 
     /// Reads the answer the lookup after an attempt recorded, and reports a refusal once.

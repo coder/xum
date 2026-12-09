@@ -1108,12 +1108,13 @@ final class ChatStore {
     /// while a turn runs (the default, after step, sends no mode).
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
     /// `reviews` (ReviewNoteData) go before the text and in the metadata, as the web sends them.
-    /// True when the send was taken (the web's point for checking the sent reviews).
+    /// True when the send was taken; with `confirmed`, only once the backend took it too (the
+    /// web's point for checking the sent reviews: a refused send's text comes back, so must they).
     @discardableResult
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
               reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
               dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
-              selection: [String: JSONValue] = [:]) async throws -> Bool {
+              selection: [String: JSONValue] = [:], confirmed: Bool = false) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1160,7 +1161,8 @@ final class ChatStore {
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
-            return id != nil
+            guard let id else { return false }
+            return confirmed ? await draft.accepted(id) : true
         } catch {
             if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }

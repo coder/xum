@@ -235,6 +235,26 @@ struct ComposerDraftTests {
         #expect(failures == ["Model not available"])
     }
 
+    /// What the sent review notes wait for: a refused send is not taken (its notes stay attached),
+    /// one the backend holds queued is.
+    @Test func aSendIsAcceptedOnlyOnceTheBackendTookIt() async throws {
+        let server = FakeServer()
+        server.sendReply = .failure(APIError.rejected("Model not available"))
+        let d = draft(server)
+        let refused = try #require(try await d.send(text: "hi", options: [:]))
+        await settle()
+        server.statuses[refused] = "not-accepted"
+        server.finishSend()
+        #expect(await d.accepted(refused) == false)
+
+        server.sendReply = .failure(APIError.transport("The request timed out."))
+        let queued = try #require(try await d.send(text: "later", options: [:]))
+        await settle()
+        server.statuses[queued] = "pending"
+        server.finishSend()
+        #expect(await d.accepted(queued))
+    }
+
     @Test func anUnknownSendMovesToThisReceiverAndIsSentAgainWithItsId() async throws {
         let server = FakeServer()
         let d = draft(server)

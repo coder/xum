@@ -1382,8 +1382,9 @@ struct ChatView: View {
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
-                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-                // Held until the sent notes are checked off, or the next send would carry them again.
+                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions, confirmed: true)
+                // Held until the backend took the send and its notes are checked off, or the next
+                // send would carry them again; a refused send keeps them.
                 if sent == true { await checkSent(reviews, store) }
                 preparingSend = false
             }
@@ -1410,8 +1411,9 @@ struct ChatView: View {
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
-                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-                // Held until the sent notes are checked off, or the next send would carry them again.
+                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions, confirmed: true)
+                // Held until the backend took the send and its notes are checked off, or the next
+                // send would carry them again; a refused send keeps them.
                 if sent == true { await checkSent(reviews, store) }
                 preparingSend = false
             }
@@ -1422,8 +1424,9 @@ struct ChatView: View {
             Task {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data), model: modelId,
-                                                 agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
-                // Held until the sent notes are checked off, or the next send would carry them again.
+                                                 agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions, confirmed: true)
+                // Held until the backend took the send and its notes are checked off, or the next
+                // send would carry them again; a refused send keeps them.
                 if sent == true { await checkSent(reviews, store) }
                 preparingSend = false
             }
