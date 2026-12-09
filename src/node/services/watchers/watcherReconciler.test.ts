@@ -212,7 +212,7 @@ describe("WatcherReconciler", () => {
     }
 
     expect(h.launches).toHaveLength(outputs.length);
-    expect(h.wakes.map((wake) => wake.match(/in run (\d+)/)?.[1])).toEqual(["1", "4", "5"]);
+    expect(h.wakes.map((wake) => /in run (\d+)/.exec(wake)?.[1])).toEqual(["1", "4", "5"]);
   });
 
   test("a watcher pauses at its wake cap, loses its process and says so in the last wake", async () => {
@@ -228,7 +228,7 @@ describe("WatcherReconciler", () => {
         });
         await waitFor(() => Promise.resolve(h.wakes.length === match));
       }
-      await waitFor(async () => h.processes.terminated.includes("bash_ci_1"));
+      await waitFor(() => Promise.resolve(h.processes.terminated.includes("bash_ci_1")));
 
       expect(h.wakes.slice(0, 2).some((wake) => wake.includes("paused"))).toBe(false);
       expect(h.wakes[2]).toContain('Watcher "ci" is paused after 3 wakes in 24 h');

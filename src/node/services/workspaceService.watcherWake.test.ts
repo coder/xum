@@ -7,7 +7,6 @@ import { Ok } from "@/common/types/result";
 import type { AgentSession } from "./agentSession";
 import { createTestHistoryService } from "./testHistoryService";
 import { WATCHER_RESET_BOUNDARY_MESSAGE } from "./watchers/watcherWakePrompt";
-import type { WorkspaceService } from "./workspaceService";
 import { createMockAIService, createWorkspaceServiceForTest } from "./workspaceService.testHarness";
 
 const WORKSPACE = "watcher-owner";
@@ -73,7 +72,7 @@ async function createWatcherWakeHarness(lastTurnAgoMs: number) {
       await internal?.onAccepted?.();
       return Ok(undefined);
     },
-  } satisfies Partial<Record<keyof WorkspaceService | string, unknown>>);
+  });
   return { service, sent, appendBoundary };
 }
 

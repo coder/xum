@@ -350,10 +350,10 @@ export class MockAiStreamPlayer {
     active: ActiveStream,
     event: Extract<MockAssistantEvent, { kind: "tool-end" }>
   ): Promise<void> {
-    const arm = this.deps.armDurableWatcher;
-    const input = arm != null ? armedDurableWatcher(active.parts, event) : null;
-    if (arm == null || input == null) return;
-    await arm(workspaceId, input);
+    if (this.deps.armDurableWatcher == null) return;
+    const input = armedDurableWatcher(active.parts, event);
+    if (input == null) return;
+    await this.deps.armDurableWatcher(workspaceId, input);
   }
 
   private async waitForStreamStartGate(
