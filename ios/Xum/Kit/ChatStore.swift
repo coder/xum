@@ -1099,7 +1099,8 @@ final class ChatStore {
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
               model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
-              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:]) async throws {
+              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:],
+              aiSelectionIntent: JSONValue? = nil) async throws {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1117,6 +1118,10 @@ final class ChatStore {
             options["skipAiSettingsPersistence"] = true
             if oneShot.model != nil { options["autoModelRouting"] = false }
             if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
+        } else if let aiSelectionIntent {
+            // aiSelectionIntent.ts: deliberate picks ride the send so the backend pins them
+            // on agent-task workspaces; a one-shot does not persist settings, so it skips it.
+            options["aiSelectionIntent"] = aiSelectionIntent
         }
         options["muxMetadata"] = .object(meta)
         let parts = attachments.compactMap(\.filePart)

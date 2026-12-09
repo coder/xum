@@ -39,12 +39,14 @@ struct ComposerChoiceMemoryTests {
         ComposerChoiceMemory.picks[ws] = .init(agent: "plan", model: "m", thinking: .high)
         var sentPick = ComposerChoiceMemory.picks[ws]
         sentPick?.selection.serviceTier = "priority"
+        sentPick?.tierPicked = true
         ComposerChoiceMemory.picks[ws] = sentPick
         ComposerChoiceMemory.markSent(ws, pick: sentPick, model: "m", thinking: .high,
                                       agentId: agent, aiSettingsByAgent: byAgent)
         // The saved settings match on model and thinking only: the speed-only pick stays.
         #expect(!ComposerChoiceMemory.retireIfSaved(ws, agentId: agent, aiSettingsByAgent: byAgent))
         #expect(ComposerChoiceMemory.picks[ws]?.selection.serviceTier == "priority")
+        #expect(ComposerChoiceMemory.picks[ws]?.tierPicked == true)
 
         // Once the send's tier is saved, the pick is no longer the composer's value.
         let shown = (agent, ["plan": ["model": .string("m"), "thinkingLevel": .string("high"),

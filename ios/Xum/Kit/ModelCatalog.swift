@@ -46,6 +46,9 @@ enum ComposerChoiceMemory {
         var thinking: ThinkingLevel
         /// The resolved reasoning, speed and Auto choices under the picks.
         var selection = AgentDefaults.Selection()
+        /// A deliberate speed pick (a speed row tap) rides the next send's aiSelectionIntent
+        /// so the backend pins the tier on agent-task workspaces and a reawakening keeps it.
+        var tierPicked = false
         /// What a send with this pick carried, and the saved settings it was made over; nil while unsent.
         var sent: Sent?
 

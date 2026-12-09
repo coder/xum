@@ -95,6 +95,21 @@ struct FastModeTests {
         #expect(FastMode.toggledTier(from: "priority", target: "ultrafast") == "ultrafast")
         // An inherited provider default toggles off the same way.
         #expect(FastMode.toggledTier(from: nil, target: "priority") == "priority")
+    }/// aiSelectionIntent.ts: only a deliberate speed pick rides the send, and only while the
+    /// sent tier still equals it; the pick retiring (saved or changed) ends the intent.
+    @Test func aDeliberateSpeedPickRidesTheSendUntilItRetires() {
+        var pick = ComposerChoiceMemory.Choice(agent: "exec", model: "m", thinking: .high)
+        // An inherited tier is not a pick: no intent.
+        pick.selection.serviceTier = "priority"
+        #expect(FastMode.tierIntent(pick: pick, sentTier: "priority") == nil)
+
+        pick.tierPicked = true
+        #expect(FastMode.tierIntent(pick: pick, sentTier: "priority") == ["serviceTier": .bool(true)])
+        // The sent options must still carry the pick's tier.
+        #expect(FastMode.tierIntent(pick: pick, sentTier: "default") == nil)
+
+        // A retired pick (markSent saved it, or the saved settings changed) ends the intent.
+        #expect(FastMode.tierIntent(pick: nil, sentTier: "priority") == nil)
     }
 
     /// setWorkspaceServiceTier: a speed change while a turn runs nudges the active turn.

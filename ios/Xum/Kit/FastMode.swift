@@ -56,6 +56,13 @@ enum FastMode {
     /// inherited premium provider default is not re-inherited on the next shown tier.
     static func toggledTier(from current: String?, target: String) -> String {
         current == target ? "default" : target
+    }/// getAiSelectionIntentForSend: the deliberate speed pick rides the send as aiSelectionIntent
+    /// while the sent tier still equals it, so the backend pins the tier on agent-task workspaces
+    /// (a reawakening resolves pins ahead of configured defaults). nil otherwise.
+    @MainActor
+    static func tierIntent(pick: ComposerChoiceMemory.Choice?, sentTier: String?) -> JSONValue? {
+        guard let pick, pick.tierPicked, let tier = pick.selection.serviceTier, tier == sentTier else { return nil }
+        return ["serviceTier": .bool(true)]
     }
 
     private static func resolvedRoute(_ model: String, routing: ProviderRouting) -> String {

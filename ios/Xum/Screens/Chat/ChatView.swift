@@ -369,7 +369,11 @@ struct ChatView: View {
 
     private func rememberPick() {
         settingsEdited = true
-        ComposerChoiceMemory.picks[workspaceId] = .init(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
+        var pick = ComposerChoiceMemory.Choice(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
+        // A deliberate speed pick stays the pending tier intent for the same agent; an agent
+        // switch re-resolves the selection from the saved bucket and starts without it.
+        if let old = ComposerChoiceMemory.picks[workspaceId], old.agent == agent { pick.tierPicked = old.tierPicked }
+        ComposerChoiceMemory.picks[workspaceId] = pick
     }
 
     /// The thinking level the server accepts for this model (ThinkingPolicy).
@@ -408,12 +412,19 @@ struct ChatView: View {
         speedRouting.flatMap { FastMode.shownTier(selection.serviceTier, provider: $0, providers: model.providersConfig) }
     }
 
+    /// The pending deliberate speed pick's intent for the next send; nil once the pick retired
+    /// (the send's tier is saved, or the saved settings changed after it).
+    private var tierIntent: JSONValue? {
+        FastMode.tierIntent(pick: ComposerChoiceMemory.picks[workspaceId], sentTier: selectionOptions["serviceTier"]?.string)
+    }
+
     /// A speed row tap: toggling the shown tier off saves "default", so an inherited premium
     /// provider default does not come back, and a running turn gets the new tier right away.
     private func pickSpeed(_ tier: String) {
         let next = FastMode.toggledTier(from: shownServiceTier, target: tier)
         selection.serviceTier = next
         rememberPick()
+        ComposerChoiceMemory.picks[workspaceId]?.tierPicked = true
         if let store, store.isStreaming { store.setActiveTurnServiceTier(next) }
     }
 
@@ -1217,7 +1228,7 @@ struct ChatView: View {
             markPickSent()
             Task {
                 try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking,
-                                      dispatch: dispatch, selection: selectionOptions)
+                                      dispatch: dispatch, selection: selectionOptions, aiSelectionIntent: tierIntent)
             }
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
