@@ -107,6 +107,9 @@ struct AddProjectView: View {
         } message: { p in
             Text(sshError.map { "Response failed: \($0)\n\n\(p.message)" } ?? p.message)
         }
+        // As SshPromptDialog: each prompt starts with an empty field, so a draft never reaches
+        // another prompt (or shows in plain text under a non-secret one).
+        .onChange(of: sshPrompts.first?.id) { sshAnswer = "" }
         .interactiveDismissDisabled(working)
         .onChange(of: mode) {
             error = nil
@@ -245,6 +248,7 @@ struct AddProjectView: View {
                 }
             }
             sshPrompts = []
+            sshAnswer = ""
             sshClient = nil
             sshError = nil
             cloneTask = nil

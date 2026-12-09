@@ -237,7 +237,8 @@ struct APIClient: Sendable {
         return (id, authorize)
     }
 
-    private func sender(_ base: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse))
+    /// Wraps `base` in the Coder gate of a Coder-hosted server, as every call here is.
+    func sender(_ base: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse))
         -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
         guard let coder else { return base }
         return { try await coder.send($0, via: base) }
