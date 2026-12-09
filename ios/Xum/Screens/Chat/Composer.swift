@@ -14,6 +14,11 @@ struct Composer: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
     var agents: [AgentDescriptor]?
+    /// The auto model routing experiment is on and Auto is the model dimension's pick: the chip
+    /// reads Auto and the picker pins its row (ModelSelector's trigger).
+    var autoRouting = false
+    var autoActive = false
+    var onPickAuto: (() -> Void)?
     var placeholder: String
     var isStreaming: Bool
     var contextFraction: Double?
@@ -219,9 +224,10 @@ struct Composer: View {
     /// One chip for the model and its thinking level, as in the Coder app.
     private func modelChip(full: Bool, showsLevel: Bool) -> some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
+        let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         return Button { showModels = true } label: {
             HStack(spacing: 5) {
-                Text(ModelName.display(modelId)).lineLimit(1).truncationMode(.tail)
+                Text(label).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: full, vertical: false)
                 EffortBars(fraction: EffortBars.fraction(of: level))
                 if showsLevel { Text(level.shortLabel).fixedSize() }
@@ -234,10 +240,14 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .frame(minWidth: 64)
-        .accessibilityLabel("Model: \(ModelName.display(modelId)), thinking \(level.label)")
+        .accessibilityLabel("Model: \(label), thinking \(level.label)")
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
             ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                        defaultModel: app.defaultModel)
+                        defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
+                        onPickAuto: {
+                            onPickAuto?()
+                            showModels = false
+                        })
                 .presentationCompactAdaptation(.popover)
         }
     }
