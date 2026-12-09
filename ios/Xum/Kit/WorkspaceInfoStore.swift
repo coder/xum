@@ -124,6 +124,15 @@ final class WorkspaceInfoStore {
     private(set) var changesError: String?
     private(set) var changesLoaded = false
 
+    enum TimelineErrorKind: Equatable, Sendable { case subscription, pagination }
+    private(set) var timelineEvents: [TimelineEvent] = []
+    private(set) var timelineNextCursor: Int?
+    private(set) var timelineHasOlder = false
+    private(set) var timelineInitialized = false
+    private(set) var timelineLoadingOlder = false
+    private(set) var timelineError: String?
+    private(set) var timelineErrorKind: TimelineErrorKind?
+
     init(workspaceId: String, client: APIClient) {
         self.workspaceId = workspaceId
         self.client = client
@@ -310,5 +319,85 @@ final class WorkspaceInfoStore {
         let quoted = Self.shellQuoted(file.path)
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
         return try await bash(Self.base(reviewBase: reviewBase) + "; git diff \"$b\" -- \(quoted)")
+    }
+
+    // MARK: - Timeline (`workspace/timeline/*`)
+
+    /// Follows `workspace/timeline/subscribe` until cancelled. Matches WorkspaceStore.ts:
+    /// snapshot establishes pagination and clears errors; live appends merge newest-first;
+    /// stream failure surfaces an error and leaves recovery to an explicit retry/reconnect.
+    func followTimeline() async {
+        timelineError = nil
+        timelineErrorKind = nil
+        do {
+            for try await ev in client.subscribe("workspace/timeline/subscribe", ws) {
+                guard !Task.isCancelled else { return }
+                switch ev["type"]?.string {
+                case "snapshot":
+                    timelineEvents = (ev["events"]?.array ?? []).compactMap(TimelineEvent.init(json:))
+                    timelineNextCursor = ev["nextCursor"]?.int
+                    timelineHasOlder = ev["hasOlder"]?.bool ?? false
+                    timelineInitialized = true
+                    timelineLoadingOlder = false
+                    timelineError = nil
+                    timelineErrorKind = nil
+                case "appended":
+                    let appended = (ev["events"]?.array ?? []).compactMap(TimelineEvent.init(json:))
+                    if !appended.isEmpty {
+                        timelineEvents = TimelineFeed.merge(preferred: appended, fallback: timelineEvents)
+                    }
+                    timelineInitialized = true
+                    timelineError = nil
+                    timelineErrorKind = nil
+                default:
+                    break
+                }
+            }
+            if !Task.isCancelled {
+                timelineInitialized = true
+                timelineError = "Timeline stream disconnected"
+                timelineErrorKind = .subscription
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            timelineInitialized = true
+            timelineError = error.localizedDescription
+            timelineErrorKind = .subscription
+        }
+    }
+
+    /// Pages older events from `timelineNextCursor` via `workspace/timeline/list`.
+    func loadOlderTimeline() async {
+        guard timelineHasOlder, !timelineLoadingOlder, let cursor = timelineNextCursor else { return }
+        timelineLoadingOlder = true
+        if timelineErrorKind == .pagination {
+            timelineError = nil
+            timelineErrorKind = nil
+        }
+        do {
+            let page = try await client.call("workspace/timeline/list", [
+                "workspaceId": .string(workspaceId),
+                "cursor": .number(Double(cursor)),
+            ])
+            guard timelineNextCursor == cursor, timelineLoadingOlder else { return }
+            let older = (page["events"]?.array ?? []).compactMap(TimelineEvent.init(json:))
+            timelineEvents = TimelineFeed.merge(preferred: timelineEvents, fallback: older)
+            timelineNextCursor = page["nextCursor"]?.int
+            timelineHasOlder = page["hasOlder"]?.bool ?? false
+            timelineLoadingOlder = false
+        } catch {
+            guard timelineNextCursor == cursor else { return }
+            timelineLoadingOlder = false
+            timelineError = error.localizedDescription
+            timelineErrorKind = .pagination
+        }
+    }
+
+    /// Fetches a short transcript excerpt for a selected event's anchor (`workspace/timeline/preview`).
+    func loadTimelinePreview(anchor: TimelineAnchor) async throws -> TimelinePreview? {
+        guard anchor.hasTranscriptTarget else { return nil }
+        let res = try await client.call("workspace/timeline/preview", anchor.requestObject(workspaceId: workspaceId))
+        if res.isNull { return nil }
+        return TimelinePreview(json: res)
     }
 }

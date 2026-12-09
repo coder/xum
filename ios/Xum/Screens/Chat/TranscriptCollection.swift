@@ -18,6 +18,11 @@ final class TranscriptController {
     func scrollToEnd(animated: Bool) { viewController?.scrollToEnd(animated: animated) }
     /// Stops following and keeps the visible rows in place (before older messages are added).
     func holdPlace() { viewController?.holdPlace() }
+    /// Scrolls the transcript so the row with `id` is visible; returns false when the row is not in the collection.
+    @discardableResult
+    func revealRow(_ id: String, animated: Bool = true) -> Bool {
+        viewController?.revealRow(id, animated: animated) ?? false
+    }
 }
 
 /// The chat transcript: a collection view whose cells host the SwiftUI rows, scrolled by
@@ -268,6 +273,21 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         isAnimatingToEnd = false
         scroller.holdPlace()
         reportScrolled()
+    }
+
+    @discardableResult
+    func revealRow(_ id: String, animated: Bool) -> Bool {
+        guard let indexPath = dataSource.indexPath(for: id) else { return false }
+        isAnimatingToEnd = false
+        isScrollingToTop = false
+        scroller.holdPlace()
+        collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: animated)
+        if !animated {
+            collectionView.layoutIfNeeded()
+            scroller.holdPlace()
+        }
+        reportScrolled()
+        return true
     }
 
     private func userToggled(_ id: String, revealEnd: Bool) {

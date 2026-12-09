@@ -20,11 +20,16 @@ struct WorkspaceInfoView: View {
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
     @State private var detail: Detail?
+    /// Scrolls the chat transcript to an anchored message/tool when the user taps Reveal.
+    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
+    /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
+    var onOpenChildWorkspace: ((String) -> Void)?
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
         case changes = "Changes"
         case artifacts = "Artifacts"
+        case timeline = "Timeline"
     }
 
     enum Detail: Hashable {
@@ -60,21 +65,30 @@ struct WorkspaceInfoView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                ScrollView {
-                    Group {
-                        switch tab {
-                        case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
-                                              serverName: model.servers.current?.name, onCompact: onCompact,
-                                              composerModel: composerModel)
-                        case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
-                        case .changes: ChangesTab(store: store) { open(.file($0)) }
+                if tab == .timeline {
+                    TimelineTab(
+                        store: store,
+                        onRevealAnchor: onRevealAnchor,
+                        onOpenChildWorkspace: onOpenChildWorkspace
+                    )
+                } else {
+                    ScrollView {
+                        Group {
+                            switch tab {
+                            case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
+                                                  serverName: model.servers.current?.name, onCompact: onCompact,
+                                                  composerModel: composerModel)
+                            case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
+                            case .changes: ChangesTab(store: store) { open(.file($0)) }
+                            case .timeline: EmptyView()
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
+                    .refreshable { await refresh() }
+                    .task(id: tab) { await refresh() }
                 }
-                .refreshable { await refresh() }
-                .task(id: tab) { await refresh() }
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -153,6 +167,7 @@ struct WorkspaceInfoView: View {
         case .stats: await store.loadUsage()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
+        case .timeline: break
         }
     }
 }

@@ -166,8 +166,15 @@ struct ChatView: View {
         }
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
             if let info {
-                WorkspaceInfoView(store: info, chat: store, onClose: { showInfo = false }, onCompact: compactFromInfo,
-                                  composerModel: modelId)
+                WorkspaceInfoView(
+                    store: info,
+                    chat: store,
+                    onClose: { showInfo = false },
+                    onCompact: compactFromInfo,
+                    composerModel: modelId,
+                    onRevealAnchor: revealTimelineAnchor,
+                    onOpenChildWorkspace: openChildFromInfo
+                )
                     .presentationDetents([.medium, .large])
                     .presentationBackground(XumColor.surfacePrimary)
             }
@@ -199,8 +206,15 @@ struct ChatView: View {
                     ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
                 }
             } else if showInfo, let info {
-                WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo,
-                                  composerModel: modelId)
+                WorkspaceInfoView(
+                    store: info,
+                    chat: store,
+                    onClose: { withAnimation { showInfo = false } },
+                    onCompact: compactFromInfo,
+                    composerModel: modelId,
+                    onRevealAnchor: revealTimelineAnchor,
+                    onOpenChildWorkspace: openChildFromInfo
+                )
             } else if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
                                 onNavigate: { selectedToolId = $0.id })
@@ -247,6 +261,54 @@ struct ChatView: View {
             await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
                                 options: options, fromComposer: false)
         }
+    }
+
+    private func openChildFromInfo(_ childWorkspaceId: String) {
+        if sizeClass != .regular { showInfo = false }
+        model.open(childWorkspaceId)
+    }
+
+    /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
+    /// anchored message/tool is loaded, then scrolls the transcript to it.
+    private func revealTimelineAnchor(_ anchor: TimelineAnchor) async -> TimelineRevealOutcome {
+        guard let store else { return .error }
+
+        func findMessageId() -> String? {
+            if let toolCallId = anchor.toolCallId {
+                return store.messages.first { $0.tools.contains { $0.id == toolCallId } }?.id
+            }
+            if let messageId = anchor.messageId, store.messages.contains(where: { $0.id == messageId }) {
+                return messageId
+            }
+            if let seq = anchor.historySequence {
+                return store.messages.first { $0.historySequence == seq }?.id
+            }
+            return nil
+        }
+
+        if let id = findMessageId() {
+            if sizeClass != .regular { showInfo = false }
+            _ = transcript.revealRow(id, animated: true)
+            return .revealed
+        }
+
+        for _ in 0..<10 {
+            guard store.hasOlder else { return .notFound }
+            let previousFirst = store.messages.first?.id
+            await store.loadOlder()
+            if let id = findMessageId() {
+                if sizeClass != .regular { showInfo = false }
+                // Give SwiftUI/UICollectionView one tick to apply the newly loaded rows before scrolling.
+                try? await Task.sleep(for: .milliseconds(50))
+                _ = transcript.revealRow(id, animated: true)
+                return .revealed
+            }
+            if store.messages.first?.id == previousFirst {
+                return store.hasOlder ? .error : .notFound
+            }
+        }
+
+        return store.hasOlder ? .notLoaded : .notFound
     }
 
     /// The composer's choices follow the server (agents, effective thinking, missing models), and

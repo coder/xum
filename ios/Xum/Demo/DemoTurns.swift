@@ -311,6 +311,7 @@ extension DemoServer {
         lifecycle(id, "idle")
         setActivity(id, streaming: false)
         publish(.stats(id), state.stats(id))
+        publish(.timeline(id), state.timelineSnapshot(id))
         guard let queued = state.queued.removeValue(forKey: id), !queued.isEmpty else { return }
         publish(.chat(id), state.queuedMessageChanged(id))
         _ = startTurn(id, queued)
