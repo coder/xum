@@ -43,6 +43,7 @@ actor DemoServer {
         case metadata, activity, drafts, config
         case chat(String)
         case stats(String)
+        case timeline(String)
         case workflows(String)
         case backgroundBashes(String)
     }
@@ -135,6 +136,7 @@ actor DemoServer {
         case "config/onConfigChanged": .config
         case "workspace/onChat": known(body).map(Channel.chat)
         case "workspace/stats/subscribe": known(body).map(Channel.stats)
+        case "workspace/timeline/subscribe": known(body).map(Channel.timeline)
         case "workflows/subscribe": known(body).map(Channel.workflows)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
         default: nil
@@ -153,6 +155,7 @@ actor DemoServer {
         case .activity, .config: []
         case .chat(let id): chatReplay(id)
         case .stats(let id): [state.stats(id)]
+        case .timeline(let id): [state.timelineSnapshot(id)]
         // The demo's chats start no workflows.
         case .workflows: [["type": "snapshot", "runs": []]]
         case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
