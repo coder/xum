@@ -151,6 +151,22 @@ struct DemoBreadthTests {
         #expect(chat.messages.isEmpty)
     }
 
+    @Test func stoppingADemoWatcherDropsItFromTheList() async throws {
+        let client = demoClient()
+        let line = ActivityLineStore(workspaceId: workspaceId, client: client)
+        let follow = Task { await line.followWatchers() }
+        defer { follow.cancel() }
+        await demoWait { !line.watchers.isEmpty }
+        #expect(Set(line.watchers.map(\.badge)) == [.waiting, .running, .backoff])
+        let name = try #require(line.watchers.first?.name)
+        await line.stopWatcher(name)
+        await demoWait { !line.watchers.contains { $0.name == name } }
+        #expect(line.watchers.count == 2 && line.stoppingWatchers.isEmpty && line.watcherError == nil)
+        await line.stopWatcher(line.watchers[0].name)
+        await demoWait { line.watchers.count == 1 }
+        #expect(await refused(client, "workspace/watchers/stop", ["workspaceId": .string(workspaceId), "name": .string(name)]) == "No watcher named \"\(name)\"")
+    }
+
     // MARK: - Settings
 
     @Test func everySettingsWriteReadsBack() async throws {

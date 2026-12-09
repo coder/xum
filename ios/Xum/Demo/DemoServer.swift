@@ -44,6 +44,7 @@ actor DemoServer {
         case chat(String)
         case stats(String)
         case backgroundBashes(String)
+        case watchers(String)
     }
 
     /// One open event stream.
@@ -135,6 +136,7 @@ actor DemoServer {
         case "workspace/onChat": known(body).map(Channel.chat)
         case "workspace/stats/subscribe": known(body).map(Channel.stats)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
+        case "workspace/watchers/subscribe": known(body).map(Channel.watchers)
         default: nil
         }
     }
@@ -152,6 +154,7 @@ actor DemoServer {
         case .chat(let id): chatReplay(id)
         case .stats(let id): [state.stats(id)]
         case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
+        case .watchers(let id): [state.watcherList(id)]
         }
     }
 
@@ -397,6 +400,8 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// `workspace.watchers.subscribe`'s rows, by workspace.
+    var watchers: [String: [JSONValue]]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures
@@ -412,6 +417,27 @@ nonisolated struct DemoState: Sendable {
         sandbox = fixtures.sandbox
         limits = fixtures.limits
         reads = fixtures.reads
+        watchers = Self.demoWatchers(now: Date())
+    }
+
+    func watcherList(_ id: String) -> JSONValue { ["watchers": .array(watchers[id] ?? [])] }
+
+    /// The rate-limit chat's watchers, one per badge but Paused, timed from now so the rows read
+    /// the same whenever the demo opens.
+    static func demoWatchers(now: Date) -> [String: [JSONValue]] {
+        func iso(_ secondsFromNow: Double) -> JSONValue { .string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(secondsFromNow))) }
+        func row(_ name: String, every: Double?, running: Bool, failures: Double, lastExit: Double?, wakes: Double,
+                 expires: Double?, created: Double) -> JSONValue {
+            ["name": .string(name), "taskId": .string("watch:\(name)"), "everySecs": every.map(JSONValue.number) ?? .null,
+             "state": "active", "pausedBy": .null, "running": .bool(running), "runStartedAt": running ? iso(-30) : .null,
+             "nextRunAt": iso(every ?? 0), "failures": .number(failures), "lastExitAt": lastExit.map(iso) ?? .null,
+             "wakes": .number(wakes), "wakesLast24h": .number(wakes), "expiresAt": expires.map(iso) ?? .null, "createdAt": iso(created)]
+        }
+        return ["4b1e9a70c2": [
+            row("ci-checks", every: 600, running: false, failures: 0, lastExit: -240, wakes: 3, expires: nil, created: -7200),
+            row("staging-errors", every: nil, running: true, failures: 0, lastExit: nil, wakes: 1, expires: 86400, created: -3600),
+            row("load-test", every: 300, running: false, failures: 2, lastExit: -60, wakes: 0, expires: 21600, created: -1800),
+        ]]
     }
 
     func workspace(_ id: String) -> JSONValue? { workspaces.first { $0["id"]?.string == id } }
