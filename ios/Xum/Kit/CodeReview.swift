@@ -128,7 +128,15 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
         let longestRun = code.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
         let fence = String(repeating: "`", count: max(3, longestRun + 1))
         let note = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return "<review>\nRe \(oneLine(data["filePath"]?.string ?? "")):\(oneLine(data["lineRange"]?.string ?? ""))\n\(fence)\n\(code)\n\(fence)\n> \(note)\n</review>"
+        return "<review>\nRe \(location(data))\n\(fence)\n\(code)\n\(fence)\n> \(note)\n</review>"
+    }
+
+    /// Where the note points, as the `Re` line and the composer chip show it: a path from the
+    /// checkout cannot close the block with markup either.
+    static func location(_ data: JSONValue) -> String {
+        let raw = "\(data["filePath"]?.string ?? ""):\(data["lineRange"]?.string ?? "")"
+        return oneLine(raw).replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
     }
 
     /// The header line takes a file path as data: a newline or other control character in a path
@@ -153,10 +161,17 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
         return text.isEmpty ? blocks : blocks + "\n\n" + text
     }
 
-    /// The typed text of a sent message whose metadata carries `reviews`.
+    /// The typed text of a sent message whose metadata carries `reviews`. A message the desktop
+    /// sent formats some notes its own way (plans, artifacts), so those blocks go as the desktop's
+    /// stripReviewBlocksForDisplay removes them.
     static func typedText(_ sent: String, reviews: [JSONValue]) -> String {
+        guard !reviews.isEmpty else { return sent }
         let blocks = message(reviews, text: "")
-        guard !reviews.isEmpty, sent.hasPrefix(blocks) else { return sent }
+        guard sent.hasPrefix(blocks) else {
+            return sent.replacing(/<review>[\s\S]*?<\/review>\s*/, with: "")
+                .replacing(/<artifact_annotation\b[^>]*>[\s\S]*?<\/artifact_annotation>\s*/, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let rest = sent.dropFirst(blocks.count)
         return String(rest.hasPrefix("\n\n") ? rest.dropFirst(2) : rest)
     }

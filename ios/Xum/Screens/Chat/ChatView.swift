@@ -63,8 +63,8 @@ struct ChatView: View {
     @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
-    /// A send waiting on the review notes: the draft still holds its text, so a second tap would
-    /// send it twice (ChatInput's in-flight guard around readReviewsForSend).
+    /// A send waiting on the review notes: the draft still holds its text and the notes are still
+    /// attached, so a second tap would send them twice (ChatInput's in-flight guard around readReviewsForSend).
     @State private var preparingSend = false
     @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
@@ -1225,8 +1225,9 @@ struct ChatView: View {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
                                                  model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-                preparingSend = false
+                // Held until the sent notes are checked off, or the next send would carry them again.
                 if sent == true { await checkSent(reviews, store) }
+                preparingSend = false
             }
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
@@ -1252,8 +1253,9 @@ struct ChatView: View {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
                                                  model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-                preparingSend = false
+                // Held until the sent notes are checked off, or the next send would carry them again.
                 if sent == true { await checkSent(reviews, store) }
+                preparingSend = false
             }
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
@@ -1263,8 +1265,9 @@ struct ChatView: View {
                 let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data), model: modelId,
                                                  agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
-                preparingSend = false
+                // Held until the sent notes are checked off, or the next send would carry them again.
                 if sent == true { await checkSent(reviews, store) }
+                preparingSend = false
             }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)

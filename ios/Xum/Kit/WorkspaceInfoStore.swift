@@ -518,7 +518,10 @@ final class WorkspaceInfoStore {
         while let lines = fields.popFirst(), let path = fields.popFirst() {
             if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(lines) ?? 0, removed: 0, untracked: true)) }
         }
-        return (base, files)
+        // `--staged` with uncommitted changes lists a file once per diff; the desktop's
+        // buildFileTree keeps its first record.
+        var seen = Set<String>()
+        return (base, files.filter { seen.insert($0.path).inserted })
     }
 
     func diff(_ file: ChangedFile) async throws -> String {
