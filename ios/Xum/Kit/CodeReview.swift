@@ -125,7 +125,22 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
     static func forModel(_ data: JSONValue) -> String {
         let code = data["selectedCode"]?.string ?? ""
         let note = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return "<review>\nRe \(data["filePath"]?.string ?? ""):\(data["lineRange"]?.string ?? "")\n```\n\(code)\n```\n> \(note)\n</review>"
+        return "<review>\nRe \(oneLine(data["filePath"]?.string ?? "")):\(oneLine(data["lineRange"]?.string ?? ""))\n```\n\(code)\n```\n> \(note)\n</review>"
+    }
+
+    /// The header line takes a file path as data: a newline or other control character in a path
+    /// would otherwise end the line and let the path write its own lines of the message.
+    static func oneLine(_ s: String) -> String {
+        s.unicodeScalars.map { c -> String in
+            switch c {
+            case "\n": "\\n"
+            case "\r": "\\r"
+            case "\t": "\\t"
+            case _ where c.properties.generalCategory == .control || c == "\u{2028}" || c == "\u{2029}":
+                String(format: "\\u{%04X}", c.value)
+            default: String(c)
+            }
+        }.joined()
     }
 
     /// prepareUserMessageForSend: the reviews, then the typed text.
@@ -183,6 +198,9 @@ final class ReviewStateStore {
     private(set) var error: String?
     /// Revisions order the feed and write replies within one subscription; nil until its first event.
     private var revision: Double?
+    /// Whether this subscription's first snapshot has arrived; until then `attached` is not the backend's.
+    private(set) var hydrated = false
+    private var hydrationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(workspaceId: String, client: APIClient) {
         self.workspaceId = workspaceId
@@ -197,8 +215,10 @@ final class ReviewStateStore {
 
     func notes(for path: String) -> [ReviewNote] { notes.filter { $0.filePath == path && $0.status != .checked } }
 
-    func apply(_ snapshot: JSONValue, revision: Double?, fromFeed: Bool) {
-        if !fromFeed, let revision, let seen = self.revision, revision < seen { return }
+    /// A subscription's first snapshot sets the base whatever its revision; anything later that is
+    /// older than what was seen is stale (ReviewStateStore.ts).
+    func apply(_ snapshot: JSONValue, revision: Double?, first: Bool = false) {
+        if !first, let revision, let seen = self.revision, revision < seen { return }
         self.revision = revision ?? self.revision
         let sections = snapshot["sections"]
         reviews = Dictionary((sections?["reviews"]?.object ?? [:]).values.compactMap(ReviewNote.init(json:)).map { ($0.id, $0) },
@@ -211,11 +231,15 @@ final class ReviewStateStore {
         var backoff: UInt64 = 1
         while !Task.isCancelled {
             revision = nil
+            hydrated = false
+            var first = true
             do {
                 for try await event in client.subscribe("workspace/reviewState/subscribe", ["workspaceId": .string(workspaceId)]) {
                     backoff = 1
                     guard event["type"]?.string == "snapshot", let snapshot = event["snapshot"] else { continue }
-                    apply(snapshot, revision: event["revision"]?.double, fromFeed: true)
+                    apply(snapshot, revision: event["revision"]?.double, first: first)
+                    if first { markHydrated() }
+                    first = false
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
@@ -223,12 +247,35 @@ final class ReviewStateStore {
         }
     }
 
+    /// readReviewsForSend: the attached notes once the first snapshot is in, waiting up to `timeout`
+    /// for it; nil if it did not come, so a send does not drop notes it never saw.
+    func attachedForSend(timeout: Duration = .seconds(3)) async -> [ReviewNote]? {
+        if !hydrated {
+            let id = UUID()
+            await withCheckedContinuation { continuation in
+                hydrationWaiters[id] = continuation
+                Task {
+                    try? await Task.sleep(for: timeout)
+                    self.hydrationWaiters.removeValue(forKey: id)?.resume()
+                }
+            }
+        }
+        return hydrated ? attached : nil
+    }
+
+    private func markHydrated() {
+        hydrated = true
+        let waiters = hydrationWaiters.values
+        hydrationWaiters = [:]
+        waiters.forEach { $0.resume() }
+    }
+
     @discardableResult
     private func update(_ delta: JSONValue) async -> Bool {
         do {
             let r = try await client.call("workspace/reviewState/update", ["workspaceId": .string(workspaceId), "delta": delta])
             error = nil
-            apply(r, revision: r["revision"]?.double, fromFeed: false)
+            apply(r, revision: r["revision"]?.double)
             return true
         } catch {
             self.error = error.localizedDescription

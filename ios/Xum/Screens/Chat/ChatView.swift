@@ -1166,6 +1166,16 @@ struct ChatView: View {
         if !ids.isEmpty { await info?.reviewState.setStatus(ids, .checked) }
     }
 
+    /// readReviewsForSend: a new message waits for the review state to load, so it does not leave
+    /// out notes it has not seen yet; if they never load it sends none and says so.
+    private func reviewsForSend(_ store: ChatStore, editReviews: [ReviewNote]?) async -> [ReviewNote] {
+        if let editReviews { return editReviews }
+        guard let state = info?.reviewState else { return [] }
+        if let attached = await state.attachedForSend() { return attached }
+        store.report("Review notes could not be loaded, so none were attached. They are kept; send them once they load.")
+        return []
+    }
+
     /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
     /// a message (the draft takes it out of the composer and puts it back if it was not sent).
     /// The draft takes the text as typed and trims what it sends, as the web composer does: a
@@ -1175,8 +1185,8 @@ struct ChatView: View {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
         // An edit resends its own notes (the web's edit draft); a new message takes the attached ones.
-        let reviews = store.editing == nil ? info?.reviewState.attached ?? [] : composerReviews(store)
-        guard !text.isEmpty || !attachments.isEmpty || !reviews.isEmpty, store.processingAttachments == 0 else { return }
+        let editReviews = store.editing == nil ? nil : composerReviews(store)
+        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0 else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
             return
@@ -1196,6 +1206,7 @@ struct ChatView: View {
         case nil:
             markPickSent()
             Task {
+                let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
                                                  model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
                 if sent == true { await checkSent(reviews) }
@@ -1220,6 +1231,7 @@ struct ChatView: View {
                                                  adding: inline)
             markPickSent()
             Task {
+                let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
                                                  model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
                 if sent == true { await checkSent(reviews) }
@@ -1228,6 +1240,7 @@ struct ChatView: View {
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
             Task {
+                let reviews = await reviewsForSend(store, editReviews: editReviews)
                 let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data), model: modelId,
                                                  agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
                 if sent == true { await checkSent(reviews) }
