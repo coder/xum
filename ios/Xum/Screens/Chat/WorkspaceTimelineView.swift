@@ -589,6 +589,7 @@ private struct TimelinePreviewCard: View {
     @State private var previewState: PreviewState = .loading
     @State private var revealing = false
     @State private var revealNote: String?
+    @State private var revealTask: Task<Void, Never>?
 
     private var anchor: TimelineAnchor? { event.anchor }
     private var title: String { TimelinePresentation.title(for: event) }
@@ -669,7 +670,8 @@ private struct TimelinePreviewCard: View {
                 HStack(spacing: 8) {
                     if anchor.hasTranscriptTarget, let onRevealAnchor {
                         Button(revealing ? "Revealing…" : "Reveal in transcript") {
-                            Task { await performReveal(anchor, using: onRevealAnchor) }
+                            revealTask?.cancel()
+                            revealTask = Task { await performReveal(anchor, using: onRevealAnchor) }
                         }
                         .buttonStyle(CardChipStyle(kind: .secondary))
                         .disabled(revealing)
@@ -710,14 +712,22 @@ private struct TimelinePreviewCard: View {
                 previewState = .unavailable
             }
         }
+        .onDisappear {
+            revealTask?.cancel()
+            revealTask = nil
+        }
     }
 
     private func performReveal(_ anchor: TimelineAnchor, using action: (TimelineAnchor) async -> TimelineRevealOutcome) async {
         guard !revealing else { return }
         revealing = true
         revealNote = nil
+        defer {
+            revealing = false
+            revealTask = nil
+        }
         let outcome = await action(anchor)
-        revealing = false
+        guard !Task.isCancelled else { return }
         switch outcome {
         case .revealed, .cancelled:
             revealNote = nil

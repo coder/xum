@@ -289,16 +289,22 @@ struct ChatView: View {
     ) async -> TimelineAnchorLoadResult {
         func findMessage() -> ChatMessage? {
             let current = messages()
+            let matched: ChatMessage?
             if let toolCallId = anchor.toolCallId {
-                return current.first { $0.tools.contains { $0.id == toolCallId } }
+                matched = current.first { $0.tools.contains { $0.id == toolCallId } }
+            } else if let messageId = anchor.messageId, let m = current.first(where: { $0.id == messageId }) {
+                matched = m
+            } else if let seq = anchor.historySequence {
+                matched = current.first { $0.historySequence == seq }
+            } else {
+                matched = nil
             }
-            if let messageId = anchor.messageId, let m = current.first(where: { $0.id == messageId }) {
-                return m
-            }
-            if let seq = anchor.historySequence {
-                return current.first { $0.historySequence == seq }
-            }
-            return nil
+            guard let matched else { return nil }
+            // Peer-message trigger rows are folded into their payload card by `foldingPeerTriggers`,
+            // so resolve them to the rendered payload row instead of queuing an unrenderable ID.
+            let rendered = SpecialMessage.resolvedRenderedMessage(matched, in: current)
+            guard Self.showsRow(rendered) else { return nil }
+            return rendered
         }
 
         if isCancelled() { return .cancelled }

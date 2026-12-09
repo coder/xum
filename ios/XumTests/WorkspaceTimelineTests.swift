@@ -410,6 +410,61 @@ struct WorkspaceTimelineTests {
             Issue.record("expected .cancelled when user drags mid-pagination, got \(result)")
         }
     }
+
+    @Test func loadAnchorMessageResolvesFoldedPeerTriggerToPayloadCard() async throws {
+        let payload = ChatMessage(
+            id: "payload-1",
+            role: .assistant,
+            parts: [.text(id: "p1", "from sibling")],
+            historySequence: 1,
+            special: .peerMessage(PeerMessage(fromWorkspaceId: "ws-peer", fromTitle: "Peer", message: "hello"))
+        )
+        let trigger = ChatMessage(
+            id: "trigger-1",
+            role: .user,
+            parts: [.text(id: "t1", "peer notification")],
+            historySequence: 2,
+            special: .machine(MachineRow(
+                kind: .peerTrigger,
+                summary: "Agent message notification",
+                content: "peer notification",
+                peerPayloadKey: "payload-1\nws-peer"
+            ))
+        )
+        let messages = [payload, trigger]
+        let renderedIDs = SpecialMessage.foldingPeerTriggers(messages).map(\.id)
+        #expect(renderedIDs == ["payload-1"])
+
+        let result = await ChatView.loadAnchorMessage(
+            TimelineAnchor(historySequence: 2, messageId: "trigger-1"),
+            messages: { messages },
+            hasOlder: { false },
+            loadOlder: {},
+            isCancelled: { false }
+        )
+
+        if case .found(let resolved) = result {
+            #expect(resolved.id == "payload-1")
+            #expect(renderedIDs.contains(resolved.id))
+        } else {
+            Issue.record("expected folded peer trigger to resolve to rendered payload card, got \(result)")
+        }
+
+        // Empty unrendered assistant message returns .notFound rather than queuing a non-existent row.
+        let emptyAssistant = ChatMessage(id: "empty-1", role: .assistant, parts: [], historySequence: 3)
+        let emptyResult = await ChatView.loadAnchorMessage(
+            TimelineAnchor(messageId: "empty-1"),
+            messages: { [emptyAssistant] },
+            hasOlder: { false },
+            loadOlder: {},
+            isCancelled: { false }
+        )
+        if case .notFound = emptyResult {
+            // expected
+        } else {
+            Issue.record("expected empty unrendered assistant message to return .notFound, got \(emptyResult)")
+        }
+    }
 }
 
 private extension JSONValue {
