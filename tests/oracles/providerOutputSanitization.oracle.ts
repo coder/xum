@@ -1784,12 +1784,22 @@ const PROTO = constructed(
     rec([[[text("k")], str(text("x"), cp(0))]], true)
   )
 );
+// The third container changes and holds a container, so the walk maps it to itself while inside
+// it: met again, it must map to its output, not to that open entry.
 const SHARED = constructed(
   "a shared container",
   ["shared container"],
-  arr(rec([[[text("k")], str(text("x"), cp(0))]]), { t: "dup" }, rec([[[text("k")], CLEAN_PAGE]]), {
-    t: "dup",
-  })
+  arr(
+    rec([[[text("k")], str(text("x"), cp(0))]]),
+    { t: "dup" },
+    rec([[[text("k")], CLEAN_PAGE]]),
+    { t: "dup" },
+    rec([
+      [[text("k")], str(text("x"), cp(0))],
+      [[text("inner")], arr(CLEAN_PAGE)],
+    ]),
+    { t: "dup" }
+  )
 );
 const NON_PLAIN = constructed(
   "non-plain objects next to a change",
@@ -2385,7 +2395,7 @@ oracleProperty({
     fixedSeeds: [1],
     bases: 1,
     states: NUL_STATES,
-    constructed: forLaw(NUL_STATES, [KEYS, LONG, MEDIA_WITH_BINARY, PROTO]),
+    constructed: forLaw(NUL_STATES, [KEYS, LONG, MEDIA_WITH_BINARY, PROTO, SHARED]),
   },
   resolve,
   reached: reachedAmong(NUL_STATES),
