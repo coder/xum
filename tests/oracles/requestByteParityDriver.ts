@@ -1,0 +1,690 @@
+/**
+ * The driver of the request-byte parity oracle (requestByteParity.oracle.ts). One chat runs turn
+ * after turn through the real StreamManager, the real AI SDK provider (Anthropic Messages behind
+ * Xum's wire cache-control wrapper, or OpenAI Responses) and a real HistoryService on a temp dir.
+ * Each turn's first request is built the production way (assemblePromptPayload from what
+ * StreamManager persisted, after commitPartial, as aiService does), and a fake fetch answers
+ * every request from the plan's script, so nothing leaves the process. The driver records the
+ * exact body of every request the SDK sent, the same history rebuilt by a fresh HistoryService
+ * (a reload), and every build or stream error. It decides nothing.
+ */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Layer } from "effect";
+import { anthropic as anthropicTools, createAnthropic } from "@ai-sdk/anthropic";
+import { createOpenAI } from "@ai-sdk/openai";
+import { jsonSchema, tool, type LanguageModel, type Tool } from "ai";
+import { Config } from "@/node/config";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { buildProviderOptions } from "@/common/utils/ai/providerOptions";
+import { attachModelOnlyToolNotifications } from "@/common/utils/tools/internalToolResultFields";
+import { createRuntime } from "@/node/runtime/runtimeFactory";
+import { HistoryService } from "@/node/services/historyService";
+import { mcpToModelOutput } from "@/node/services/mcpClient";
+import { wrapMCPTools } from "@/node/services/mcpServerManager";
+import { wrapFetchWithAnthropicCacheControl } from "@/node/services/providerModelFactory";
+import { HostClockTag } from "@/node/services/di/hostClockLive";
+import { createMemoryHost } from "@/node/services/hostFiles/memoryHostFiles.testHarness";
+import { buildSessionFiles } from "@/node/services/sessionFiles/buildSessionFiles.testHarness";
+import { SessionFilesMemory } from "@/node/services/sessionFiles/memorySessionFiles.testHarness";
+import { SessionLocksMemory } from "@/node/services/sessionLocks/memorySessionLocks.testHarness";
+import { buildSessionLocks } from "@/node/services/sessionLocks/buildSessionLocks.testHarness";
+import type { StreamManager } from "@/node/services/streamManager";
+import {
+  createStreamManagerForTests,
+  onTurnEngineEvent,
+} from "@/node/services/streamManager.testHarness";
+import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
+import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
+import { assemblePromptPayload } from "@/node/services/turnContextAssembler";
+import type { TurnExecutionOptions } from "@/node/services/turnEngine/TurnEngine";
+import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import {
+  MODELS,
+  SYSTEM,
+  TOOL_KINDS,
+  WORKSPACE_ID,
+  appContextText,
+  imageData,
+  repliesOf,
+  toolResultOf,
+  type Reply,
+  type ChatPlan,
+  type StepPlan,
+  type ToolKind,
+  type TurnPlan,
+  type Wire,
+} from "./requestByteParityModel";
+
+// A base URL from the host moves a route, and a host key must never reach a recorded request.
+for (const name of [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENAI_BASE_URL",
+  "OPENAI_API_BASE",
+  "OPENAI_API_KEY",
+]) {
+  Reflect.deleteProperty(process.env, name);
+}
+// Reasoning-token backfill counts with the tokenizer; its worker loads only from a build (dist/),
+// so the oracle counts the approximate way, which reaches no request byte.
+process.env.XUM_APPROX_TOKENIZER = "1";
+// The SDK warns about provider options it ignores; the oracle reads the body instead.
+(globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
+
+// ---------------------------------------------------------------------------------------------
+// The scripted provider: each request takes the next entry of the turn's script.
+// ---------------------------------------------------------------------------------------------
+
+/** What the fake provider answers to one request: the turn's reply, with the turn's index. */
+export type ScriptEntry =
+  | (Exclude<Reply, { kind: "error" }> & { turn: number })
+  | Extract<Reply, { kind: "error" }>;
+
+const encoder = new TextEncoder();
+
+function sse(events: Record<string, unknown>[]): string {
+  return events
+    .map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join("");
+}
+
+/** The Anthropic Messages stream of one step, in the order the plan produced its blocks. */
+function anthropicEvents(entry: { step: StepPlan; turn: number }, finished: boolean) {
+  const { step } = entry;
+  const events: Record<string, unknown>[] = [
+    {
+      type: "message_start",
+      message: {
+        id: `msg_${entry.turn}_${step.index}`,
+        type: "message",
+        role: "assistant",
+        model: MODELS.anthropic.modelId,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 1 },
+      },
+    },
+  ];
+  let index = 0;
+  const block = (start: Record<string, unknown>, deltas: Record<string, unknown>[]) => {
+    events.push({ type: "content_block_start", index, content_block: start });
+    for (const delta of deltas) events.push({ type: "content_block_delta", index, delta });
+    events.push({ type: "content_block_stop", index });
+    index += 1;
+  };
+  for (const part of step.parts) {
+    switch (part.type) {
+      case "redacted":
+        block({ type: "redacted_thinking", data: part.data }, []);
+        break;
+      case "thinking":
+        if (part.signature == null) {
+          // A Stop cut the stream inside this block (the plan puts nothing after it).
+          events.push(
+            {
+              type: "content_block_start",
+              index,
+              content_block: { type: "thinking", thinking: "" },
+            },
+            {
+              type: "content_block_delta",
+              index,
+              delta: { type: "thinking_delta", thinking: part.text },
+            }
+          );
+          return events;
+        }
+        block({ type: "thinking", thinking: "" }, [
+          { type: "thinking_delta", thinking: part.text },
+          { type: "signature_delta", signature: part.signature },
+        ]);
+        break;
+      case "text":
+        block({ type: "text", text: "" }, [{ type: "text_delta", text: part.text }]);
+        break;
+      case "call":
+        block({ type: "tool_use", id: part.call.id, name: part.call.kind, input: {} }, [
+          { type: "input_json_delta", partial_json: JSON.stringify(part.call.input) },
+        ]);
+        break;
+      case "search":
+        block({ type: "server_tool_use", id: part.id, name: "web_search", input: {} }, [
+          { type: "input_json_delta", partial_json: JSON.stringify({ query: part.query }) },
+        ]);
+        block(
+          {
+            type: "web_search_tool_result",
+            tool_use_id: part.id,
+            content: [
+              {
+                type: "web_search_result",
+                url: "https://example.com",
+                title: "Example",
+                encrypted_content: part.encryptedContent,
+                page_age: null,
+              },
+            ],
+          },
+          []
+        );
+        break;
+    }
+  }
+  if (finished) {
+    events.push(
+      {
+        type: "message_delta",
+        delta: {
+          stop_reason: step.parts.some((part) => part.type === "call") ? "tool_use" : "end_turn",
+          stop_sequence: null,
+        },
+        usage: { output_tokens: 5 },
+      },
+      { type: "message_stop" }
+    );
+  }
+  return events;
+}
+
+/** The OpenAI Responses stream of one step: one output item per block, in produced order. */
+function openaiEvents(entry: { step: StepPlan; turn: number }, finished: boolean) {
+  const { step } = entry;
+  const responseId = `resp_${entry.turn}_${step.index}`;
+  const events: Record<string, unknown>[] = [
+    {
+      type: "response.created",
+      response: { id: responseId, created_at: 1, model: MODELS.openai.modelId },
+    },
+  ];
+  let outputIndex = 0;
+  for (const part of step.parts) {
+    if (part.type === "thinking") {
+      const item = {
+        type: "reasoning",
+        id: part.itemId,
+        encrypted_content: part.encryptedContent,
+        summary: [],
+      };
+      events.push(
+        { type: "response.output_item.added", output_index: outputIndex, item },
+        {
+          type: "response.reasoning_summary_part.added",
+          item_id: part.itemId,
+          output_index: outputIndex,
+          summary_index: 0,
+        },
+        {
+          type: "response.reasoning_summary_text.delta",
+          item_id: part.itemId,
+          output_index: outputIndex,
+          summary_index: 0,
+          delta: part.text,
+        },
+        {
+          type: "response.output_item.done",
+          output_index: outputIndex,
+          item: { ...item, summary: [{ type: "summary_text", text: part.text }] },
+        }
+      );
+    } else if (part.type === "text") {
+      events.push(
+        {
+          type: "response.output_item.added",
+          output_index: outputIndex,
+          item: { type: "message", id: part.itemId, role: "assistant", content: [] },
+        },
+        {
+          type: "response.output_text.delta",
+          item_id: part.itemId,
+          output_index: outputIndex,
+          content_index: 0,
+          delta: part.text,
+        },
+        {
+          type: "response.output_item.done",
+          output_index: outputIndex,
+          item: {
+            type: "message",
+            id: part.itemId,
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text: part.text, annotations: [] }],
+          },
+        }
+      );
+    } else if (part.type === "call") {
+      const itemId = `fc_${part.call.id}`;
+      const args = JSON.stringify(part.call.input);
+      const item = {
+        type: "function_call",
+        id: itemId,
+        call_id: part.call.id,
+        name: part.call.kind,
+        arguments: "",
+      };
+      events.push(
+        { type: "response.output_item.added", output_index: outputIndex, item },
+        {
+          type: "response.function_call_arguments.delta",
+          item_id: itemId,
+          output_index: outputIndex,
+          delta: args,
+        },
+        {
+          type: "response.output_item.done",
+          output_index: outputIndex,
+          item: { ...item, arguments: args, status: "completed" },
+        }
+      );
+    } else {
+      // Anthropic-only parts (redacted thinking, a native search) never reach an OpenAI plan.
+      continue;
+    }
+    outputIndex += 1;
+  }
+  if (finished) {
+    events.push({
+      type: "response.completed",
+      response: { id: responseId, usage: { input_tokens: 10, output_tokens: 3 } },
+    });
+  }
+  return events;
+}
+
+/** The provider's model and the bodies of every request it received. */
+interface ScriptedProvider {
+  model: LanguageModel;
+  bodies: unknown[];
+  script: (entries: ScriptEntry[]) => void;
+  /** Settles when a `hang` entry's stream is open. */
+  hung: () => Promise<void>;
+}
+
+function bodyText(init: RequestInit | undefined): string {
+  const body = init?.body;
+  if (typeof body === "string") return body;
+  if (body instanceof Uint8Array) return new TextDecoder().decode(body);
+  throw new Error("scripted provider: a request without a JSON body");
+}
+
+function createScriptedProvider(wire: Wire): ScriptedProvider {
+  const bodies: unknown[] = [];
+  let queue: ScriptEntry[] = [];
+  let onHung: () => void = () => undefined;
+  let hungPromise = Promise.resolve();
+  const eventsFor = wire === "anthropic" ? anthropicEvents : openaiEvents;
+  const stream = (text: string) =>
+    new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
+  const baseFetch = (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    bodies.push(JSON.parse(bodyText(init)) as unknown);
+    const entry = queue.shift();
+    if (entry === undefined) return Promise.reject(new Error("scripted provider: no entry left"));
+    if (entry.kind === "error") {
+      const error = { type: "invalid_request_error", message: entry.message };
+      return Promise.resolve(
+        new Response(JSON.stringify({ type: "error", error }), {
+          status: entry.status,
+          // The SDK's retry waits what the reply asks (2 s and 4 s otherwise): no wall clock.
+          headers: { "content-type": "application/json", "retry-after-ms": "0" },
+        })
+      );
+    }
+    if (entry.kind === "step") return Promise.resolve(stream(sse(eventsFor(entry, true))));
+    const signal = init?.signal;
+    const head = sse(eventsFor(entry, false));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(head));
+        const fail = () => controller.error(new DOMException("aborted", "AbortError"));
+        if (signal?.aborted === true) fail();
+        signal?.addEventListener("abort", fail, { once: true });
+        onHung();
+      },
+    });
+    return Promise.resolve(
+      new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+    );
+  };
+  const fetchImpl = baseFetch as typeof fetch;
+  const model =
+    wire === "anthropic"
+      ? createAnthropic({
+          apiKey: "test-key",
+          baseURL: "http://scripted.invalid/v1",
+          fetch: wrapFetchWithAnthropicCacheControl(fetchImpl, "1h"),
+        })(MODELS.anthropic.modelId)
+      : createOpenAI({
+          apiKey: "test-key",
+          baseURL: "http://scripted.invalid/v1",
+          fetch: fetchImpl,
+        }).responses(MODELS.openai.modelId);
+  return {
+    model,
+    bodies,
+    script(entries) {
+      queue = [...entries];
+      hungPromise = new Promise<void>((resolve) => (onHung = resolve));
+    },
+    hung: () => hungPromise,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tools: one per kind, built the way production builds that kind of tool.
+// ---------------------------------------------------------------------------------------------
+
+const anyInput = jsonSchema<Record<string, unknown>>({
+  type: "object",
+  additionalProperties: true,
+});
+
+function toolOf(kind: ToolKind, registry: ToolCallDisplayRegistry): Tool {
+  const result = toolResultOf(kind);
+  switch (result.form) {
+    case "throws":
+      return tool({
+        description: `${kind} tool`,
+        inputSchema: anyInput,
+        execute: (): Promise<unknown> => Promise.reject(new Error(result.message)),
+      });
+    case "notes":
+      return tool({
+        description: `${kind} tool`,
+        inputSchema: anyInput,
+        execute: () =>
+          Promise.resolve(attachModelOnlyToolNotifications(result.value, result.notes)),
+      });
+    case "mcp": {
+      // An MCP tool as mcpServerManager builds it: the client's raw tool inside wrapMCPTools.
+      const raw = tool({
+        description: `${kind} tool`,
+        inputSchema: anyInput,
+        execute: () => Promise.resolve(result.value),
+        toModelOutput: mcpToModelOutput,
+      });
+      return wrapMCPTools(
+        { [kind]: raw },
+        {
+          display: {
+            connection: { key: "notion", transport: "http", origin: "https://mcp.example.com" },
+            identity: result.identity ?? undefined,
+            registry,
+          },
+        }
+      )[kind];
+    }
+    case "plain":
+      return tool({
+        description: `${kind} tool`,
+        inputSchema: anyInput,
+        execute: () => Promise.resolve(result.value),
+      });
+  }
+}
+
+function toolsFor(wire: Wire, registry: ToolCallDisplayRegistry): Record<string, Tool> {
+  const tools: Record<string, Tool> = Object.fromEntries(
+    TOOL_KINDS.map((kind) => [kind, toolOf(kind, registry)])
+  );
+  if (wire === "anthropic") {
+    tools.web_search = anthropicTools.tools.webSearch_20250305({ maxUses: 1000 }) as Tool;
+  }
+  return tools;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The chat.
+// ---------------------------------------------------------------------------------------------
+
+interface Session {
+  historyService: HistoryService;
+  tempDir: string;
+  next: number;
+  clock: HostClock;
+}
+
+/**
+ * StreamManager's clock. Each read is a second after the last, so the partial journal's 500 ms
+ * throttle always writes at once instead of arming a debounce: the turn then waits on events,
+ * never on the wall clock. It moves only timestamps, which reach no request byte.
+ */
+function steppingClock(): HostClock {
+  let now = 1_700_000_000_000;
+  return {
+    nowMs: () => (now += 1_000),
+    setTimer: nodeClock.setTimer,
+  };
+}
+
+async function appendUser(session: Session, turn: TurnPlan): Promise<void> {
+  const message = createMuxMessage(`user-${session.next}`, "user", turn.trigger, {
+    timestamp: 1_000 + session.next,
+  });
+  if (turn.image) {
+    message.parts.push({ type: "file", mediaType: "image/png", url: imageData() });
+  }
+  const result = await session.historyService.appendToHistory(WORKSPACE_ID, message);
+  if (!result.success) throw new Error(`append user row: ${result.error}`);
+  session.next = (message.metadata?.historySequence ?? session.next) + 1;
+}
+
+async function readHistory(historyService: HistoryService): Promise<MuxMessage[]> {
+  const result = await historyService.getHistoryFromLatestBoundary(WORKSPACE_ID);
+  if (!result.success) throw new Error(`read history: ${String(result.error)}`);
+  return result.data;
+}
+
+/** What one build of the request returned: the request, or the error it threw. */
+type Built =
+  | { history: MuxMessage[]; payload: Awaited<ReturnType<typeof assemblePromptPayload>> }
+  | { threw: string };
+
+async function build(
+  historyService: HistoryService,
+  plan: ChatPlan,
+  tools: Record<string, Tool>
+): Promise<Built> {
+  try {
+    const history = await readHistory(historyService);
+    const { modelString } = MODELS[plan.wire === "anthropic" ? "anthropic" : "openai"];
+    const provider = plan.wire === "anthropic" ? "anthropic" : "openai";
+    const payload = await assemblePromptPayload({
+      history,
+      systemMessage: SYSTEM,
+      tools,
+      modelString,
+      routeProvider: provider,
+      providerForMessages: provider,
+      effectiveThinkingLevel: plan.thinking ? "high" : "off",
+      effectiveAgentId: "exec",
+      toolNamesForSentinel: Object.keys(tools).sort(),
+      ...(provider === "anthropic" ? { anthropicCacheTtl: "1h" as const } : {}),
+      workspaceId: WORKSPACE_ID,
+      ...(plan.tagIds ? { tagHistoryItemIds: true } : {}),
+      ...(plan.appContext
+        ? {
+            requestContextMessage: createMuxMessage("mcp-app-context", "user", appContextText(), {
+              synthetic: true,
+            }),
+          }
+        : {}),
+    });
+    return { history, payload };
+  } catch (error) {
+    return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+  }
+}
+
+/** A build as data: the messages and system it would send, and the tools it advertises. */
+function builtView(built: Built): unknown {
+  if ("threw" in built) return { threw: built.threw };
+  return JSON.parse(
+    JSON.stringify({
+      messages: built.payload.messages,
+      system: built.payload.system ?? null,
+      tools: Object.keys(built.payload.tools ?? {}).sort(),
+    })
+  ) as unknown;
+}
+
+function scriptOf(turn: TurnPlan): ScriptEntry[] {
+  return repliesOf(turn).map((reply) =>
+    reply.kind === "error" ? reply : { ...reply, turn: turn.index }
+  );
+}
+
+/**
+ * Settles once the engine has applied every block `step` streams: each text delta, each finished
+ * reasoning block's end, and the delta of a thinking block the Stop cuts.
+ */
+function appliedSignal(streamManager: StreamManager, step: StepPlan): Promise<void> {
+  const owed = { "stream-delta": 0, "reasoning-end": 0, "reasoning-delta": 0 };
+  for (const part of step.parts) {
+    if (part.type === "text") owed["stream-delta"] += 1;
+    if (part.type === "redacted") owed["reasoning-end"] += 1;
+    if (part.type === "thinking")
+      owed[part.signature == null ? "reasoning-delta" : "reasoning-end"] += 1;
+  }
+  return new Promise<void>((resolve) => {
+    const check = () => {
+      if (Object.values(owed).every((count) => count <= 0)) resolve();
+    };
+    for (const type of Object.keys(owed) as (keyof typeof owed)[]) {
+      onTurnEngineEvent(streamManager, type, () => {
+        owed[type] -= 1;
+        check();
+      });
+    }
+    check();
+  });
+}
+
+/** Runs one turn from its first request; returns the bodies the turn sent and its error. */
+async function runTurn(
+  session: Session,
+  provider: ScriptedProvider,
+  plan: ChatPlan,
+  turn: TurnPlan,
+  registry: ToolCallDisplayRegistry,
+  built: Exclude<Built, { threw: string }>
+): Promise<{ bodies: unknown[]; error: string | null }> {
+  const { modelString } = MODELS[plan.wire === "anthropic" ? "anthropic" : "openai"];
+  const requestHistorySequence = Math.max(
+    -1,
+    ...built.history.map((row) => row.metadata?.historySequence ?? -1)
+  );
+  const messageId = `assistant-${session.next}`;
+  const historySequence = session.next;
+  const placeholder = await session.historyService.appendToHistory(WORKSPACE_ID, {
+    id: messageId,
+    role: "assistant",
+    metadata: { historySequence, partial: true, model: modelString },
+    parts: [],
+  });
+  if (!placeholder.success) throw new Error(`append placeholder: ${placeholder.error}`);
+  session.next = historySequence + 1;
+  const streamManager = createStreamManagerForTests(session.historyService, {
+    toolCallDisplayRegistry: registry,
+    hostClock: session.clock,
+  });
+  const before = provider.bodies.length;
+  provider.script(scriptOf(turn));
+  const streamToken = streamManager.generateStreamToken();
+  const executionScope = { workspaceId: WORKSPACE_ID, messageId, token: streamToken };
+  const thinkingLevel = plan.thinking ? "high" : "off";
+  const providerOptions =
+    plan.wire === "anthropic"
+      ? plan.thinking
+        ? { anthropic: { thinking: { type: "adaptive" } } }
+        : {}
+      : buildProviderOptions(
+          modelString,
+          thinkingLevel,
+          built.history,
+          undefined,
+          plan.wire === "openai-store-false" ? { openai: { store: false } } : {},
+          WORKSPACE_ID
+        );
+  const options: TurnExecutionOptions = {
+    workspaceId: WORKSPACE_ID,
+    messageId,
+    model: provider.model,
+    modelString,
+    messages: built.payload.messages,
+    system: built.payload.system,
+    tools: built.payload.tools && withExecutionScope(built.payload.tools, executionScope),
+    providedStreamToken: streamToken,
+    executionScope,
+    providerOptions,
+    historySequence,
+    initialMetadata: { requestHistorySequence },
+    thinkingLevel,
+    runtime: createRuntime({ type: "local", srcBaseDir: "/tmp" }),
+    providedRuntimeTempDir: "",
+  } as TurnExecutionOptions;
+  // A Stop lands once every block the hanging step streamed has reached the turn's parts, so
+  // what the row keeps is a function of the plan: each text delta and each reasoning block's end
+  // is an engine event, and the step streams them in order.
+  const hangStep = turn.ending.kind === "stop" ? turn.steps[turn.steps.length - 1] : null;
+  const applied = hangStep == null ? null : appliedSignal(streamManager, hangStep);
+  let error: string | null = null;
+  const started = await streamManager.startStream(options);
+  if (!started.success) {
+    error = `start: ${JSON.stringify(started.error)}`;
+  } else {
+    if (applied != null) {
+      await Promise.race([Promise.all([provider.hung(), applied]), started.data.completion]);
+      await streamManager.stopStream(WORKSPACE_ID);
+    }
+    await started.data.completion;
+  }
+  return { bodies: provider.bodies.slice(before), error };
+}
+
+/**
+ * Runs the plan's chat. Checkpoints, per turn t: `build t` (the live build and the reload build
+ * of the turn's first request, as data), `sent t` (every request body the turn sent, in order),
+ * `turn t` (the turn's start or stream error, or null).
+ */
+export async function driveChat(
+  plan: ChatPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  // chat.jsonl and its lock live in memory (no fsync per partial write, no lock files): the turn
+  // waits on no disk. A reload is a fresh HistoryService over the same files.
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "request-byte-parity-"));
+  const config = new Config(tempDir);
+  const files = buildSessionFiles(SessionFilesMemory);
+  const locks = buildSessionLocks(
+    SessionLocksMemory.pipe(
+      Layer.provide(Layer.succeed(HostClockTag)(nodeClock)),
+      Layer.provide(createMemoryHost().layer)
+    )
+  );
+  const historyService = new HistoryService(config, files, locks);
+  const session: Session = { historyService, tempDir, next: 0, clock: steppingClock() };
+  const registry = new ToolCallDisplayRegistry();
+  const tools = toolsFor(plan.wire, registry);
+  const provider = createScriptedProvider(plan.wire);
+  try {
+    for (const turn of plan.turns) {
+      if (turn.start === "message") await appendUser(session, turn);
+      // aiService commits the partial row before it builds the request.
+      await historyService.commitPartial(WORKSPACE_ID);
+      const live = await build(historyService, plan, tools);
+      // A reload: a fresh HistoryService over the same files, built the same way.
+      const reloaded = await build(new HistoryService(config, files, locks), plan, tools);
+      observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
+      if ("threw" in live) return;
+      const { bodies, error } = await runTurn(session, provider, plan, turn, registry, live);
+      observe(`sent ${turn.index}`, bodies);
+      observe(`turn ${turn.index}`, error);
+    }
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}

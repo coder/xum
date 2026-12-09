@@ -1,0 +1,1104 @@
+/**
+ * This oracle owns the promise that every request Xum sends repeats the one before it: inside a
+ * turn each step's request extends the last, and the first request after a turn boundary, rebuilt
+ * from chat.jsonl, repeats the turn's last request byte for byte. It checks the bodies the real
+ * Anthropic and OpenAI SDKs put on the wire, and owns the rebuild (`assemblePromptPayload`,
+ * `prepareMessagesForProvider`), the in-turn step pass, the replay helpers they call, the history
+ * read guard, and the step code that records what a step sent.
+ *
+ * ```ts
+ * rebuild(chat.jsonl after a turn) // → the turn's last request ++ its last response ++ the new user row
+ * turn.steps[i + 1].request // → steps[i].request ++ steps[i].response ++ steps[i].results
+ * rebuild(chat.jsonl) // → one assistant message per step, each call answered once, same error flag
+ * rebuild(chat.jsonl, fresh HistoryService) // → rebuild(chat.jsonl)
+ * rebuild(any chat.jsonl StreamManager writes) // → returns
+ * ```
+ *
+ * A tool throws `boom` in step 1. Step 2's request answers the call with `Error: boom`, flagged as
+ * an error. The turn ends, and the next turn rebuilds the same call from chat.jsonl: if the rebuild
+ * writes the result from the stored error object as `{"success":false,"error":"boom"}`, the
+ * request differs from the one before it at that result. The prompt cache misses from there, and
+ * the model no longer sees that the call failed. Nothing breaks visibly: every request is valid.
+ *
+ * Three parts make the behavior. The sent request: what the SDK put on the wire for a step, built
+ * in-turn from the SDK's own step results by the step pass. The row: what StreamManager persisted
+ * for the same step, which is all the rebuild has. The boundary: every point where the next
+ * request is rebuilt from rows instead of extended in memory (a new user message, a resume after a
+ * Stop, a retry after a provider error, a reload).
+ *
+ * For every chat and every boundary, the rebuilt request is the turn's last sent request (system
+ * prompt, tools and every message), then that step's response, then only the new user row ("the
+ * next request repeats the last"; "the next turn's rebuild sends the bytes the turn sent",
+ * anthropicThinkingReplay.ts). For every turn, each
+ * request is the one before it plus that step's response and results, except where the turn's
+ * thinking-strip receipt removes thinking ("steps only append"). For every rebuild, each step
+ * appears as one assistant message with its blocks in produced order (its thinking as produced, or
+ * removed as a whole where a thinking-strip receipt applies), each call has exactly one
+ * result right after it with the content and error flag the turn sent, no turn vanishes, and two
+ * user rows stay two blocks ("the same conversation"). A rebuild by a fresh HistoryService equals
+ * the live one ("a reload changes nothing"), and no build of a history StreamManager wrote throws
+ * ("no throw"). A broken law shows as a prompt-cache miss from the first differing block, or as a
+ * model that sees a different conversation than the one it took part in.
+ *
+ * The model is the generating script and the captured bytes. The script (requestByteParityModel)
+ * says which blocks each step streamed in which order, what each call returned or threw, and which
+ * user rows arrived; from it the model renders the last response and the new user row in each
+ * wire's documented form, and predicts the conversation. The captured bytes say what each turn
+ * sent. A fixed normalization list stands between the two: cache markers, Anthropic's default
+ * `caller`, and the OpenAI reference form (an `item_reference` equals the output item it names,
+ * and item ids are not rendered). The driver runs each chat through the real StreamManager, the
+ * real SDK providers behind a fake fetch, a real HistoryService, and assemblePromptPayload at each
+ * turn's start, and records every body, a reload's build, and every error. Chats mix thinking
+ * (signed, redacted, cut by a Stop), text, parallel calls, 21 tool kinds, user images, MCP Apps
+ * context and item-id tags, on Anthropic Messages and on OpenAI Responses with `store` unset or
+ * false; each turn ends complete, stopped, or with a 500, 529 or 400, and the next begins with a
+ * user row or a resume. Constructed histories put each known break into every campaign.
+ *
+ * Limits: thinking after an Anthropic native server tool is removed on rebuild for the whole
+ * segment (#5887's containment), so the next-request law compares such chats without thinking. An
+ * agent or model switch, a tool-set change, compaction and a new context window change the
+ * request on purpose and are not generated. Text after a call in one response is outside the
+ * documented response order, and Anthropic signs every thinking block it finishes, so neither is
+ * generated (a block without a signature appears only where a Stop cuts it). Live cache hits are
+ * not observed here.
+ */
+
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+  type Observation,
+  type Verdict,
+} from "@tanstack/oracles";
+import { driveChat } from "./requestByteParityDriver";
+import {
+  chatArbitrary,
+  entriesOf,
+  finalResponseEntries,
+  headOf,
+  isThinking,
+  repliesOf,
+  resolveChat,
+  responseEntries,
+  resultCallId,
+  STEP_TEXTS,
+  stripsThinking,
+  userRowEntries,
+  type ChatHistory,
+  type ChatPlan,
+  type Entry,
+  type RequestHead,
+  type StepHistory,
+  type StepPlan,
+  type TurnHistory,
+} from "./requestByteParityModel";
+
+const DECISION =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (recommendations approved), applied by the oracle program lead under his delegation, 2026-12-08";
+const LEAD =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
+
+const L1 = "the next request repeats the last";
+const L2 = "steps only append";
+const L3 = "the same conversation";
+const L4 = "a reload changes nothing";
+const L5 = "no throw";
+
+/** Indexes into STEP_TEXTS. */
+const TEXT = { plain: 0, whitespace: 2, quoted: STEP_TEXTS.length - 1 } as const;
+
+// ---------------------------------------------------------------------------------------------
+// The trace: per turn, the build of its first request (live and reloaded), every body it sent,
+// and its start error.
+// ---------------------------------------------------------------------------------------------
+
+interface Run {
+  builds: Map<number, { live: unknown; reload: unknown }>;
+  sent: Map<number, unknown[]>;
+  errors: Map<number, unknown>;
+}
+
+function runOf(observations: readonly Observation[]): Run {
+  const run: Run = { builds: new Map(), sent: new Map(), errors: new Map() };
+  for (const { checkpoint, value } of observations) {
+    const [kind, index] = checkpoint.split(" ");
+    const t = Number(index);
+    if (kind === "build") run.builds.set(t, value as { live: unknown; reload: unknown });
+    if (kind === "sent") run.sent.set(t, value as unknown[]);
+    if (kind === "turn") run.errors.set(t, value);
+  }
+  return run;
+}
+
+/** The first entry where two entry lists differ, for the failure's message. */
+function firstDifference(actual: Entry[], expected: Entry[]): string {
+  const length = Math.max(actual.length, expected.length);
+  for (let i = 0; i < length; i++) {
+    if (JSON.stringify(actual[i]) !== JSON.stringify(expected[i])) {
+      const shown = (entry: Entry | undefined) =>
+        entry === undefined ? "nothing" : JSON.stringify(entry).slice(0, 300);
+      return `entry ${i} of ${actual.length} is ${shown(actual[i])}; owed ${shown(expected[i])} (of ${expected.length})`;
+    }
+  }
+  return "the entries differ";
+}
+
+const withoutThinking = (entries: Entry[]): Entry[] =>
+  entries.filter((entry) => !isThinking(entry));
+
+/** Decision D2: a segment with a native server tool compares without thinking. */
+const searchedBefore = (plan: ChatPlan, t: number): boolean =>
+  plan.wire === "anthropic" &&
+  plan.turns
+    .slice(0, t)
+    .some((turn) => turn.steps.some((step) => step.parts.some((part) => part.type === "search")));
+
+function compareEntries(
+  checkpoint: string,
+  law: string,
+  actual: Entry[],
+  expected: Entry[]
+): Verdict | undefined {
+  return differs(checkpoint, law, actual, expected, firstDifference(actual, expected));
+}
+
+// ---------------------------------------------------------------------------------------------
+// L1: the next request repeats the last.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * How a boundary compares thinking: exactly; not at all (a segment with an Anthropic native
+ * server tool, decision D2); or removed as a whole where a thinking-strip receipt applies, so
+ * the rebuild may drop the earliest thinking blocks, never one block among them.
+ */
+type ThinkingRule = "exact" | "ignored" | "whole";
+
+/** What one boundary's rebuild owes, or why the trace cannot say. */
+type Owed =
+  | {
+      t: number;
+      entries: Entry[];
+      /** The system prompt and the tools section; null where the law does not compare them. */
+      head: RequestHead | null;
+      thinking: ThinkingRule;
+    }
+  | { t: number; missing: string };
+
+/**
+ * L1's model: the turn's last sent request (its system prompt, tools section and every
+ * message), its last response, then the new user row.
+ */
+function owedRepeats(plan: ChatPlan, observations: readonly Observation[]): Owed[] {
+  const run = runOf(observations);
+  return plan.turns.slice(1).map(({ index: t }): Owed => {
+    const last = run.sent.get(t - 1)?.at(-1);
+    if (last === undefined) return { t, missing: `turn ${t - 1} sent no request` };
+    return {
+      t,
+      entries: [
+        ...entriesOf(plan, last),
+        ...finalResponseEntries(plan, plan.turns[t - 1]),
+        ...userRowEntries(plan, t),
+      ],
+      head: headOf(plan, last),
+      thinking: searchedBefore(plan, t) ? "ignored" : "exact",
+    };
+  });
+}
+
+/** True when `actual` is `owed` with its earliest thinking blocks removed, the rest kept. */
+function thinkingRemovedAsWhole(actual: Entry[], owed: Entry[]): boolean {
+  const kept = actual.filter(isThinking);
+  const produced = owed.filter(isThinking);
+  return (
+    differs("", "", withoutThinking(actual), withoutThinking(owed)) === undefined &&
+    differs("", "", kept, produced.slice(produced.length - kept.length)) === undefined
+  );
+}
+
+/** Each boundary's rebuild (the turn's first request) against what it owes. */
+function checkRebuilds(
+  plan: ChatPlan,
+  observations: readonly Observation[],
+  owed: Owed[],
+  law: string
+): Verdict {
+  const run = runOf(observations);
+  for (const boundary of owed) {
+    const checkpoint = `sent ${boundary.t}`;
+    if ("missing" in boundary) return violation(checkpoint, boundary.missing, law);
+    const rebuilt = run.sent.get(boundary.t)?.[0];
+    if (rebuilt === undefined)
+      return violation(checkpoint, `turn ${boundary.t} sent no request`, law);
+    if (boundary.head !== null) {
+      const head = differs(
+        checkpoint,
+        law,
+        headOf(plan, rebuilt),
+        boundary.head,
+        "the rebuilt request's system prompt or tools differ from the last request's"
+      );
+      if (head) return head;
+    }
+    const actual = entriesOf(plan, rebuilt);
+    const verdict =
+      boundary.thinking === "ignored"
+        ? compareEntries(
+            checkpoint,
+            law,
+            withoutThinking(actual),
+            withoutThinking(boundary.entries)
+          )
+        : compareEntries(checkpoint, law, actual, boundary.entries);
+    if (
+      verdict &&
+      !(boundary.thinking === "whole" && thinkingRemovedAsWhole(actual, boundary.entries))
+    )
+      return verdict;
+  }
+  return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
+// L2: steps only append.
+// ---------------------------------------------------------------------------------------------
+
+const callIds = (step: StepPlan): string[] =>
+  step.parts.flatMap((part) => (part.type === "call" ? [part.call.id] : []));
+
+/** What one in-turn request owes: the request before it plus the step's response, then results. */
+interface OwedStep {
+  t: number;
+  /** The index of the request in the turn. */
+  j: number;
+  head: Entry[];
+  /** The calls whose results come next, in order; null after a reply that was an error. */
+  ids: string[] | null;
+  strip: boolean;
+}
+
+/**
+ * L2's model. A retry repeats its request; a step's request is the request before it plus the
+ * step's response, then one result per call in call order (then any tool media). The strip moves
+ * forward only: once the turn wrote a receipt (a rejected signature, a native server tool), the
+ * pairs after it compare without thinking (promptCachePrefix.inTurnVsRebuild.test.ts:836, :897).
+ */
+function owedSteps(plan: ChatPlan, observations: readonly Observation[]): OwedStep[] | string {
+  const run = runOf(observations);
+  const owed: OwedStep[] = [];
+  for (const turn of plan.turns) {
+    const bodies = run.sent.get(turn.index);
+    if (bodies === undefined) continue;
+    const replies = repliesOf(turn);
+    if (bodies.length !== replies.length) {
+      return `turn ${turn.index} sent ${bodies.length} requests; its script answers ${replies.length}`;
+    }
+    let strip = false;
+    for (const [j, reply] of replies.slice(0, -1).entries()) {
+      strip ||=
+        reply.kind === "error" ? reply.repair : reply.step.parts.some((p) => p.type === "search");
+      const response = reply.kind === "error" ? [] : responseEntries(plan, reply.step);
+      owed.push({
+        t: turn.index,
+        j: j + 1,
+        head: [...entriesOf(plan, bodies[j]), ...response],
+        ids: reply.kind === "error" ? null : callIds(reply.step),
+        strip,
+      });
+    }
+  }
+  return owed;
+}
+
+function checkSteps(
+  plan: ChatPlan,
+  observations: readonly Observation[],
+  owed: OwedStep[] | string
+): Verdict {
+  if (typeof owed === "string") return violation("sent", owed, L2);
+  const run = runOf(observations);
+  for (const { t, j, head, ids, strip } of owed) {
+    const checkpoint = `sent ${t}`;
+    const shown = (entries: Entry[]) => (strip ? withoutThinking(entries) : entries);
+    const owedHead = shown(head);
+    const sent = shown(entriesOf(plan, run.sent.get(t)?.[j]));
+    const verdict = compareEntries(checkpoint, L2, sent.slice(0, owedHead.length), owedHead);
+    if (verdict) return verdict;
+    const tail = sent.slice(owedHead.length);
+    const answered =
+      ids === null
+        ? { first: [], rest: tail.length }
+        : {
+            first: tail.slice(0, ids.length).map(resultCallId),
+            rest: tail.slice(ids.length).filter((entry) => resultCallId(entry) !== null).length,
+          };
+    const tailVerdict = differs(
+      checkpoint,
+      L2,
+      answered,
+      { first: ids ?? [], rest: 0 },
+      `request ${j} adds ${JSON.stringify(answered)} after its head; owed results ${JSON.stringify(ids ?? [])} and nothing else`
+    );
+    if (tailVerdict) return tailVerdict;
+  }
+  return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
+// L3: the same conversation.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * L3's model: the conversation a rebuild at each boundary must show, from the script: each
+ * turn's user row, each step's blocks in produced order with, right after them, the results and
+ * tool media the turn sent for its calls (read from the request after the step), the last step's
+ * response, and the new user row. A step a provider error cut off never answered is not in it.
+ * A thinking-strip receipt may remove thinking as a whole, never one block of it.
+ */
+function owedConversations(plan: ChatPlan, observations: readonly Observation[]): Owed[] {
+  const run = runOf(observations);
+  const owed: Owed[] = [];
+  const entries: Entry[] = [];
+  for (const turn of plan.turns) {
+    const t = turn.index;
+    if (t > 0) {
+      owed.push({
+        t,
+        entries: [...entries, ...userRowEntries(plan, t)],
+        head: null,
+        thinking: plan.turns.slice(0, t).some(stripsThinking) ? "whole" : "exact",
+      });
+    }
+    entries.push(...userRowEntries(plan, t));
+    for (const [j, reply] of repliesOf(turn).entries()) {
+      if (reply.kind !== "step" || callIds(reply.step).length === 0) continue;
+      entries.push(...responseEntries(plan, reply.step));
+      const after = run.sent.get(t)?.[j + 1];
+      if (after === undefined)
+        return [...owed, { t: t + 1, missing: `turn ${t} sent no request ${j + 1}` }];
+      const sent = entriesOf(plan, after);
+      const first = sent.findIndex((entry) => resultCallId(entry) === callIds(reply.step)[0]);
+      if (first < 0) {
+        return [
+          ...owed,
+          {
+            t: t + 1,
+            missing: `turn ${t}'s request ${j + 1} answers no call of its step ${reply.step.index}`,
+          },
+        ];
+      }
+      entries.push(...sent.slice(first));
+    }
+    entries.push(...finalResponseEntries(plan, turn));
+  }
+  return owed;
+}
+
+// ---------------------------------------------------------------------------------------------
+// L4 and L5.
+// ---------------------------------------------------------------------------------------------
+
+function checkReload(plan: ChatPlan, observations: readonly Observation[]): Verdict {
+  const run = runOf(observations);
+  for (const [t, build] of run.builds) {
+    const verdict = differs(
+      `build ${t}`,
+      L4,
+      build.reload,
+      build.live,
+      "the reload's build differs from the live build"
+    );
+    if (verdict) return verdict;
+  }
+  return run.builds.size === plan.turns.length
+    ? pass
+    : violation(`build ${run.builds.size}`, "the chat stopped before its last turn's build", L4);
+}
+
+const threw = (view: unknown): string | null =>
+  typeof view === "object" && view !== null && "threw" in view ? String(view.threw) : null;
+
+function checkNoThrow(plan: ChatPlan, observations: readonly Observation[]): Verdict {
+  const run = runOf(observations);
+  for (const turn of plan.turns) {
+    const build = run.builds.get(turn.index);
+    if (build === undefined) return violation(`build ${turn.index}`, "no build was recorded", L5);
+    const error = threw(build.live) ?? threw(build.reload);
+    if (error !== null) return violation(`build ${turn.index}`, `the build threw ${error}`, L5);
+    const started = run.errors.get(turn.index);
+    if (started != null)
+      return violation(`turn ${turn.index}`, `the turn did not start: ${String(started)}`, L5);
+  }
+  return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
+// States: each a predicate over the plan.
+// ---------------------------------------------------------------------------------------------
+
+const stepsOf = (plan: ChatPlan): StepPlan[] => plan.turns.flatMap((turn) => turn.steps);
+const callKinds = (plan: ChatPlan): string[] =>
+  stepsOf(plan).flatMap((step) =>
+    step.parts.flatMap((p) => (p.type === "call" ? [p.call.kind] : []))
+  );
+const calls = (kind: string) => (plan: ChatPlan) => callKinds(plan).includes(kind);
+const followedBy =
+  (ending: "stop" | "error", start: "message" | "resume") =>
+  (plan: ChatPlan): boolean =>
+    plan.turns.some((turn, t) => turn.ending.kind === ending && plan.turns[t + 1]?.start === start);
+/** A no-progress poll step: one `task_await` call and nothing else. */
+const isPoll = (step: StepPlan | undefined): boolean =>
+  step !== undefined &&
+  step.parts.length === 1 &&
+  step.parts[0].type === "call" &&
+  step.parts[0].call.kind === "task_await";
+const withCalls = (step: StepPlan): boolean => step.parts.some((part) => part.type === "call");
+
+type StateTable = Record<string, (plan: ChatPlan) => boolean>;
+
+const STATES: StateTable = {
+  "a Stop, then a user message": followedBy("stop", "message"),
+  "a Stop, then a resume": followedBy("stop", "resume"),
+  "a provider error, then a retry": followedBy("error", "resume"),
+  "a provider error, then a user message": followedBy("error", "message"),
+  "a resume chain": (plan) =>
+    plan.turns.some((turn, t) => turn.start === "resume" && plan.turns[t + 1]?.start === "resume"),
+  "a Stop inside a thinking block": (plan) =>
+    stepsOf(plan).some((step) =>
+      step.parts.some((p) => p.type === "thinking" && p.signature == null)
+    ),
+  "redacted thinking": (plan) =>
+    stepsOf(plan).some((step) => step.parts.some((p) => p.type === "redacted")),
+  "a native web search": (plan) =>
+    stepsOf(plan).some((step) => step.parts.some((p) => p.type === "search")),
+  "a rejected thinking signature": (plan) => stepsOf(plan).some((step) => step.repair),
+  "MCP Apps context": (plan) => plan.appContext,
+  "item-id tags": (plan) => plan.tagIds,
+  "a user image": (plan) => plan.turns.some((turn) => turn.image),
+  "a thrown tool error": calls("fails"),
+  "a run of no-progress polls": (plan) =>
+    plan.turns.some((turn) =>
+      turn.steps.some((step, s) => isPoll(step) && isPoll(turn.steps[s + 1]))
+    ),
+  "whitespace-only text before calls": (plan) =>
+    stepsOf(plan).some(
+      (step) => withCalls(step) && step.parts.some((p) => p.type === "text" && p.sent === null)
+    ),
+  "a model echo of a quoted label": (plan) =>
+    stepsOf(plan).some((step) =>
+      step.parts.some((p) => p.type === "text" && p.text === STEP_TEXTS[TEXT.quoted].written)
+    ),
+  "parallel calls after text": (plan) =>
+    stepsOf(plan).some(
+      (step) =>
+        step.parts.some((p) => p.type === "text") &&
+        step.parts.filter((p) => p.type === "call").length > 1
+    ),
+  "a tool that returns undefined": calls("returns_undefined"),
+  "a tool output too deep": calls("deep_json"),
+  "an MCP call without a server identity": calls("mcp_noid"),
+  "an MCP part with a NUL": calls("mcp_link"),
+  "an MCP image": calls("mcp_image"),
+  "tool media": calls("attach_file"),
+  "a row over 1 MB": calls("file_read_huge"),
+  "an empty reply, then a user row": (plan) =>
+    plan.turns.some(
+      (turn, t) =>
+        turn.ending.kind !== "error" &&
+        finalResponseEntries(plan, turn).length === 0 &&
+        plan.turns[t + 1]?.start === "message"
+    ),
+  "an OpenAI reference": (plan) =>
+    plan.wire === "openai" &&
+    stepsOf(plan).some(
+      (step) =>
+        withCalls(step) && step.parts.some((p) => p.type === "thinking" || p.type === "text")
+    ),
+  "OpenAI with store false": (plan) => plan.wire === "openai-store-false",
+};
+
+const reachedIn = (plan: ChatPlan): string[] =>
+  Object.entries(STATES).flatMap(([name, entered]) => (entered(plan) ? [name] : []));
+/** A property's states: the ones its law needs, and every other one counted. */
+const statesFor = (required: string[]) => ({
+  states: required,
+  measured: Object.keys(STATES).filter((name) => !required.includes(name)),
+});
+
+// ---------------------------------------------------------------------------------------------
+// Constructed histories: each known break, and each rebuild point, in every campaign.
+// ---------------------------------------------------------------------------------------------
+
+const step = (calls: StepHistory["calls"], fields: Partial<StepHistory> = {}): StepHistory => ({
+  reasoning: "none",
+  text: -1,
+  calls,
+  search: false,
+  repair: false,
+  ...fields,
+});
+const turn = (steps: StepHistory[], fields: Partial<TurnHistory> = {}): TurnHistory => ({
+  start: "message",
+  trigger: 0,
+  image: false,
+  steps,
+  final: { reasoning: "none", text: 0 },
+  ending: "complete",
+  ...fields,
+});
+const chat = (turns: TurnHistory[], fields: Partial<ChatHistory> = {}): ChatHistory => ({
+  wire: "anthropic",
+  thinking: false,
+  appContext: false,
+  tagIds: false,
+  turns,
+  ...fields,
+});
+const EMPTY_FINAL = { reasoning: "none", text: 3 } as const;
+
+/** Every constructed history by name, with the states it enters. */
+const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = {
+  "a thrown tool error (F3)": {
+    enters: ["a thrown tool error"],
+    history: chat([turn([step(["fails"], { text: TEXT.plain })])]),
+  },
+  "a thrown tool error on OpenAI (F3)": {
+    enters: ["a thrown tool error", "an OpenAI reference"],
+    history: chat([turn([step(["fails"], { text: TEXT.plain })])], { wire: "openai" }),
+  },
+  "a run of no-progress polls (F4)": {
+    enters: ["a run of no-progress polls"],
+    history: chat([turn([step(["task_await"]), step(["task_await"]), step(["bash"])])]),
+  },
+  "MCP Apps context (F5)": {
+    enters: ["MCP Apps context", "item-id tags"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 2 })], {
+      appContext: true,
+      tagIds: true,
+    }),
+  },
+  "whitespace-only text before calls (F6)": {
+    enters: ["whitespace-only text before calls"],
+    history: chat([turn([step(["bash"], { text: TEXT.whitespace }), step(["bash"])])]),
+  },
+  "a tool that returns undefined (F7)": {
+    enters: ["a tool that returns undefined"],
+    history: chat([turn([step(["returns_undefined"], { text: TEXT.plain })]), turn([])]),
+  },
+  "a tool output too deep (F8)": {
+    enters: ["a tool output too deep"],
+    history: chat([turn([step(["deep_json"])])]),
+  },
+  "an MCP call without a server identity (F9)": {
+    enters: ["an MCP call without a server identity"],
+    history: chat([turn([step(["mcp_noid", "mcp_text"])])]),
+  },
+  "an MCP part with a NUL (F10)": {
+    enters: ["an MCP part with a NUL", "an MCP image"],
+    history: chat([turn([step(["mcp_link", "mcp_image"])])], { wire: "openai" }),
+  },
+  "an empty reply, then a user row (F11)": {
+    enters: ["an empty reply, then a user row"],
+    history: chat([turn([step(["bash"])], { final: EMPTY_FINAL }), turn([], { trigger: 2 })]),
+  },
+  "a reasoning-only reply on OpenAI (F11)": {
+    enters: ["an empty reply, then a user row", "an OpenAI reference"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed", text: TEXT.plain })], {
+          final: { reasoning: "signed", text: 3 },
+        }),
+      ],
+      { wire: "openai", thinking: true }
+    ),
+  },
+  "a native web search (F1)": {
+    enters: ["a native web search"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed", text: TEXT.plain, search: true })], {
+          final: { reasoning: "signed", text: 0 },
+        }),
+      ],
+      {
+        thinking: true,
+      }
+    ),
+  },
+  "parallel calls after text (F2)": {
+    enters: ["parallel calls after text"],
+    history: chat([turn([step(["bash", "string_result", "notes_tool"], { text: TEXT.plain })])]),
+  },
+  "a model echo of a quoted label (F13)": {
+    enters: ["a model echo of a quoted label"],
+    history: chat([turn([step(["bash"], { text: TEXT.quoted }), step(["bash"])])]),
+  },
+  "a Stop, then a resume chain": {
+    enters: ["a Stop, then a resume", "a resume chain"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed" })], {
+          final: { reasoning: "signed", text: 1 },
+          ending: "stop",
+        }),
+        turn([], { start: "resume", ending: "stop" }),
+        turn([step(["bash"])], { start: "resume" }),
+      ],
+      { thinking: true }
+    ),
+  },
+  "a Stop, then a user message": {
+    enters: ["a Stop, then a user message", "a user image"],
+    history: chat(
+      [turn([step(["bash"])], { ending: "stop" }), turn([], { trigger: 1, image: true })],
+      {
+        wire: "openai-store-false",
+      }
+    ),
+  },
+  "a provider error, then a retry": {
+    enters: ["a provider error, then a retry", "redacted thinking"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "redacted" })], { ending: "error 529" }),
+        turn([], { start: "resume" }),
+      ],
+      { thinking: true }
+    ),
+  },
+  "a provider error, then a user message": {
+    enters: ["a provider error, then a user message", "OpenAI with store false"],
+    history: chat(
+      [turn([step(["bash"], { text: TEXT.plain })], { ending: "error 500" }), turn([])],
+      {
+        wire: "openai-store-false",
+        thinking: true,
+      }
+    ),
+  },
+  "a Stop inside a thinking block": {
+    enters: ["a Stop inside a thinking block", "a Stop, then a resume"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed" })], {
+          final: { reasoning: "unsigned", text: 0 },
+          ending: "stop",
+        }),
+        turn([], { start: "resume" }),
+      ],
+      { thinking: true }
+    ),
+  },
+  "a rejected thinking signature": {
+    enters: ["a rejected thinking signature"],
+    history: chat(
+      [
+        turn([
+          step(["bash"], { reasoning: "signed" }),
+          step(["bash"], { reasoning: "signed", repair: true }),
+        ]),
+      ],
+      { thinking: true }
+    ),
+  },
+  "a row over 1 MB, and tool media": {
+    enters: ["a row over 1 MB", "tool media"],
+    history: chat([turn([step(["file_read_huge", "attach_file"])])]),
+  },
+};
+
+const constructedFor = (names: string[]) =>
+  names.map((name) => {
+    const entry = CONSTRUCTED[name];
+    if (entry === undefined) throw new Error(`no constructed history ${name}`);
+    return { name, enters: entry.enters, build: (): ChatHistory => entry.history };
+  });
+
+// ---------------------------------------------------------------------------------------------
+// Calibrations: corrupted traces each law must reject.
+// ---------------------------------------------------------------------------------------------
+
+/** The trace with turn `t`'s body `j` replaced by `edit(body)`. */
+function editBody(
+  trace: readonly Observation[],
+  t: number,
+  j: number,
+  edit: (body: Record<string, unknown>) => Record<string, unknown>
+): readonly Observation[] {
+  return trace.map((observation) => {
+    if (observation.checkpoint !== `sent ${t}`) return observation;
+    const bodies = [...(observation.value as Record<string, unknown>[])];
+    bodies[j] = edit(structuredClone(bodies[j]));
+    return { ...observation, value: bodies };
+  });
+}
+
+/** Rewrites every Anthropic message's content blocks with `edit`. */
+const editBlocks =
+  (edit: (block: Record<string, unknown>) => Record<string, unknown>) =>
+  (body: Record<string, unknown>): Record<string, unknown> => ({
+    ...body,
+    messages: (body.messages as { role: string; content: unknown }[]).map((message) => ({
+      ...message,
+      content: Array.isArray(message.content)
+        ? (message.content as Record<string, unknown>[]).map(edit)
+        : message.content,
+    })),
+  });
+
+/** An MCP result replayed without its server mark: the tool_result's content as a JSON string. */
+const unmarkedMcp = editBlocks((block) =>
+  block.type === "tool_result" && Array.isArray(block.content)
+    ? { ...block, content: JSON.stringify({ content: block.content, isError: false }) }
+    : block
+);
+
+/** A lookalike tag neutralized in one request only. */
+const neutralizedOnce = editBlocks((block) =>
+  block.type === "tool_result" && typeof block.content === "string"
+    ? { ...block, content: block.content.replace("hi", "hi (neutralized)") }
+    : block
+);
+
+/** The second step's call folded into the first step's assistant message. */
+function mergedSteps(body: Record<string, unknown>): Record<string, unknown> {
+  const messages = body.messages as { role: string; content: Record<string, unknown>[] }[];
+  const assistants = messages.filter((message) => message.role === "assistant");
+  const [first, second] = assistants;
+  if (first === undefined || second === undefined) return body;
+  const moved = second.content.filter((block) => block.type === "tool_use");
+  return {
+    ...body,
+    messages: messages.map((message) =>
+      message === first
+        ? { ...message, content: [...first.content, ...moved] }
+        : message === second
+          ? { ...message, content: second.content.filter((block) => block.type !== "tool_use") }
+          : message
+    ),
+  };
+}
+
+function editBuild(
+  trace: readonly Observation[],
+  t: number,
+  edit: (build: { live: unknown; reload: unknown }) => { live: unknown; reload: unknown }
+): readonly Observation[] {
+  return trace.map((observation) =>
+    observation.checkpoint === `build ${t}`
+      ? {
+          ...observation,
+          value: edit(structuredClone(observation.value) as { live: unknown; reload: unknown }),
+        }
+      : observation
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The properties.
+// ---------------------------------------------------------------------------------------------
+
+const RUNS = 8;
+const shared = {
+  resolve: resolveChat,
+  driver: driveChat,
+  reached: (plan: ChatPlan) => reachedIn(plan),
+  timeout: 600_000,
+} as const;
+const generated = (required: string[], constructed: string[]) => ({
+  arbitrary: chatArbitrary,
+  runs: RUNS,
+  fixedSeeds: [24],
+  bases: 1,
+  ...statesFor(required),
+  constructed: constructedFor(constructed),
+});
+
+const AUTHORITY_REPEAT = `anthropicThinkingReplay.ts: "Rule for every prompt-cache fix: the next turn's rebuild sends the bytes the turn sent"; providerOutputSanitization.ts: "The next turn must repeat the exact bytes"; promptCachePrefix.inTurnVsRebuild.test.ts: "the next turn's first request repeats the previous turn's LAST step request (system, tools and every message), then appends"; mcpModelOutput.ts: "That rewrote the tool_result bytes at the next turn: the prompt cache missed from there"; messagePipeline.ts: "Restore each assistant row's step boundaries, so the rebuild splits messages where the in-turn steps did (prompt-cache prefix)".`;
+const DECIDED = `${DECISION}: OpenAI parity means the same rendered tokens, so an item_reference equals the output item it names and item ids are not compared (D1); whitespace-only text is stripped in-turn too (D3); MCP Apps context stays on the user row it first rode on (D4); a tool resolving to undefined persists output null, and too-deep output persists the redaction the in-turn step sent (D5); every MCP call is marked with its server key (D6); the in-turn step and the rebuild apply one MCP NUL redaction order, #8309's (D7); an empty reply is dropped and the next user row joins the earlier user message as its own block (D8). ${LEAD}: a run of no-progress task_await polls replays as it was sent; the model's own text gets its writer's label in the step it was written.`;
+const SERVER_TOOL_LIMIT =
+  "Thinking in a chat with an Anthropic native server tool is not compared: the rebuild removes it for the whole segment (#5887's containment, D2).";
+
+oracleProperty({
+  id: "request-byte-parity-repeats",
+  owns: [
+    "src/node/services/messagePipeline.ts#prepareMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.completeToolCall",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+  ],
+  law: {
+    statement:
+      "For every chat and every boundary (a new user message, a resume after a Stop, a resume or a new message after a provider error), the first request rebuilt from chat.jsonl has the system prompt and tools section of the last request the turn sent, and its messages are that request's messages, then that request's response (nothing for an empty reply or a provider error), then only the new user row, after the normalization list (cache markers, Anthropic's default caller, the OpenAI reference form).",
+    authority: `${AUTHORITY_REPEAT} ${DECIDED} ${LEAD}: L1 compares the system prompt and the tools section too (promptCachePrefix.inTurnVsRebuild.test.ts:375).`,
+    limits: `${SERVER_TOOL_LIMIT} An agent or model switch and a tool-set change rebuild the system prompt and tools on purpose, and are not generated. Compaction and a new context window start cold on purpose and are not generated. A live cache hit is not observed.`,
+  },
+  histories: generated(
+    [
+      "a Stop, then a user message",
+      "a Stop, then a resume",
+      "a provider error, then a retry",
+      "a provider error, then a user message",
+      "a resume chain",
+      "a Stop inside a thinking block",
+      "a thrown tool error",
+      "a run of no-progress polls",
+      "MCP Apps context",
+      "item-id tags",
+      "whitespace-only text before calls",
+      "a tool that returns undefined",
+      "a tool output too deep",
+      "an MCP call without a server identity",
+      "an MCP part with a NUL",
+      "an empty reply, then a user row",
+      "an OpenAI reference",
+      "OpenAI with store false",
+      "a native web search",
+      "a model echo of a quoted label",
+      "a rejected thinking signature",
+      "a row over 1 MB",
+    ],
+    Object.keys(CONSTRUCTED).filter((name) => name !== "parallel calls after text (F2)")
+  ),
+  ...shared,
+  model: owedRepeats,
+  check: (plan, observations, owed) => checkRebuilds(plan, observations, owed, L1),
+  calibrations: [
+    {
+      name: "an MCP result replayed without its server mark",
+      law: L1,
+      history: { constructed: "an MCP call without a server identity (F9)" },
+      corrupt: (trace) => editBody(trace, 1, 0, unmarkedMcp),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-byte-parity-steps",
+  owns: [
+    "src/node/services/messagePipeline.ts#prepareMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.completeToolCall",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+  ],
+  law: {
+    statement:
+      "For every turn, each request is the request before it plus that request's response, then one result per call in call order (then any tool media), and a retry after a provider error repeats its request; where the turn wrote a thinking-strip receipt (a rejected signature, a native server tool), the requests from there on compare without thinking.",
+    authority: `promptCachePrefixMonitor.ts: "Within a turn the AI SDK extends each request from in-memory step results"; the thinking-strip tests at promptCachePrefix.inTurnVsRebuild.test.ts:836 and :897 decide the receipt. ${DECIDED}`,
+    limits:
+      "The images option at a step boundary (Anthropic's rule that the first image invalidates the messages cache) is not generated. The content of a step's results is what the turn sent and is judged at the next boundary. The system prompt and the tools section are not compared.",
+  },
+  histories: generated(
+    [
+      "a rejected thinking signature",
+      "a native web search",
+      "whitespace-only text before calls",
+      "a model echo of a quoted label",
+      "a run of no-progress polls",
+      "parallel calls after text",
+      "an OpenAI reference",
+      "a provider error, then a retry",
+    ],
+    [
+      "a rejected thinking signature",
+      "a native web search (F1)",
+      "whitespace-only text before calls (F6)",
+      "a model echo of a quoted label (F13)",
+      "a run of no-progress polls (F4)",
+      "parallel calls after text (F2)",
+      "a thrown tool error on OpenAI (F3)",
+      "a provider error, then a retry",
+    ]
+  ),
+  ...shared,
+  model: owedSteps,
+  check: checkSteps,
+  calibrations: [
+    {
+      name: "a lookalike tag neutralized in one step's request only",
+      law: L2,
+      history: { constructed: "whitespace-only text before calls (F6)" },
+      corrupt: (trace) => editBody(trace, 0, 2, neutralizedOnce),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-byte-parity-conversation",
+  owns: [
+    "src/node/services/messagePipeline.ts#prepareMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.completeToolCall",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+  ],
+  law: {
+    statement:
+      "For every rebuild, each step the turn ran appears as one assistant message with its text, thinking and calls in the order produced, its thinking as produced or removed as a whole where a thinking-strip receipt applies (a native server tool, or a signature repair); each call has exactly one result right after its message, with the content and the error flag the turn sent; no turn vanishes; and two user rows stay two blocks.",
+    authority: `promptCachePrefix.inTurnVsRebuild.test.ts: "a step that opens with a tool call keeps its own assistant message", and the same error result (:679); messagePipeline.ts: "Restore each assistant row's step boundaries". ${DECIDED} ${LEAD}: thinking is removed as a whole where a thinking-strip receipt applies, a native server tool (D2) or a signature repair.`,
+    limits:
+      "The system prompt and the tools section are L1's. The tool result content is the content the turn sent, read from its next request.",
+  },
+  histories: generated(
+    [
+      "parallel calls after text",
+      "a thrown tool error",
+      "a tool that returns undefined",
+      "a run of no-progress polls",
+      "an empty reply, then a user row",
+      "MCP Apps context",
+      "a Stop, then a user message",
+      "tool media",
+    ],
+    [
+      "parallel calls after text (F2)",
+      "a thrown tool error (F3)",
+      "a tool that returns undefined (F7)",
+      "a run of no-progress polls (F4)",
+      "an empty reply, then a user row (F11)",
+      "MCP Apps context (F5)",
+      "a Stop, then a user message",
+      "a row over 1 MB, and tool media",
+    ]
+  ),
+  ...shared,
+  model: owedConversations,
+  check: (plan, observations, owed) => checkRebuilds(plan, observations, owed, L3),
+  calibrations: [
+    {
+      name: "a step that opens with a call merged into the step before",
+      law: L3,
+      history: { constructed: "a run of no-progress polls (F4)" },
+      corrupt: (trace) => editBody(trace, 1, 0, mergedSteps),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-byte-parity-reload",
+  owns: [
+    "src/node/services/messagePipeline.ts#prepareMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.completeToolCall",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+  ],
+  law: {
+    statement:
+      "For every chat.jsonl, the request built by the live HistoryService and the request built by a fresh HistoryService over the same files (a reload) are the same, at every turn's start.",
+    authority: `L1's rule covers a reload as a boundary (anthropicThinkingReplay.ts: "the next turn's rebuild sends the bytes the turn sent"); mcpModelOutput.ts marks MCP parts by envelope object identity, so a fresh read must mark them again. ${DECISION}.`,
+    limits:
+      "A reload in a new process is not run: the fresh HistoryService shares the process's module state.",
+  },
+  histories: generated(
+    ["an MCP call without a server identity", "an MCP part with a NUL", "an MCP image"],
+    ["an MCP call without a server identity (F9)", "an MCP part with a NUL (F10)"]
+  ),
+  ...shared,
+  model: () => null,
+  check: checkReload,
+  calibrations: [
+    {
+      name: "an MCP mark populated only from the live stream",
+      law: L4,
+      history: { constructed: "an MCP call without a server identity (F9)" },
+      corrupt: (trace) =>
+        editBuild(trace, 1, (build) => ({
+          ...build,
+          reload: JSON.parse(
+            JSON.stringify(build.reload).replaceAll("page body", "page body (unmarked)")
+          ) as unknown,
+        })),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-byte-parity-no-throw",
+  owns: [
+    "src/node/services/messagePipeline.ts#prepareMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.completeToolCall",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+  ],
+  law: {
+    statement:
+      "For every history StreamManager can write, partial rows from a Stop or a provider error included, building the next request returns, and the turn starts.",
+    authority: `AGENTS.md: invalid persisted state is "never allowed to brick a workspace or reach a provider request". ${DECISION}.`,
+    limits:
+      "Rows Xum did not write (hand-edited or corrupt chat.jsonl) are not generated: the history-load oracle owns them.",
+  },
+  histories: generated(
+    [
+      "a tool output too deep",
+      "a Stop inside a thinking block",
+      "a provider error, then a retry",
+      "a tool that returns undefined",
+    ],
+    [
+      "a tool output too deep (F8)",
+      "a Stop inside a thinking block",
+      "a provider error, then a retry",
+      "a tool that returns undefined (F7)",
+    ]
+  ),
+  ...shared,
+  model: () => null,
+  check: checkNoThrow,
+  calibrations: [
+    {
+      name: "a depth bound that throws past its limit",
+      law: L5,
+      history: { constructed: "a tool output too deep (F8)" },
+      corrupt: (trace) =>
+        editBuild(trace, 1, (build) => ({
+          ...build,
+          live: { threw: "RangeError: JSON nesting too deep" },
+        })),
+    },
+  ],
+});
