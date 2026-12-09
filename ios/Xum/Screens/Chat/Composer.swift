@@ -39,6 +39,10 @@ struct Composer: View {
     var focusRequester: ComposerFocusRequester?
     /// The context ring opens the workspace's Stats.
     var onContext: (() -> Void)?
+    /// Nil hides the model popover's speed rows (this model's route has no Fast mode).
+    var onPickSpeed: ((String) -> Void)? = nil
+    var ultrafast = false
+    var shownTier: String? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -212,7 +216,7 @@ struct Composer: View {
         .accessibilityLabel("Model: \(ModelName.display(modelId)), thinking \(level.label)")
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
             ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                        defaultModel: app.defaultModel)
+                        defaultModel: app.defaultModel, onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier)
                 .presentationCompactAdaptation(.popover)
         }
     }

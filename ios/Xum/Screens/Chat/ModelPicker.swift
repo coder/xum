@@ -10,6 +10,12 @@ struct ModelPicker: View {
     /// Models hidden in Settings > Models: listed only after "Show all models", as on the web.
     var hidden: [String] = []
     let defaultModel: String
+    /// Nil hides the speed rows: this model's route cannot send a premium tier.
+    var onPickSpeed: ((String) -> Void)? = nil
+    /// Whether this route sends Ultrafast as well as Fast.
+    var ultrafast = false
+    /// The tier the chat shows: its own pick, else the provider's preference.
+    var shownTier: String? = nil
 
     @State private var query = ""
     @State private var showAll = false
@@ -34,6 +40,9 @@ struct ModelPicker: View {
                 }
             }
             ThinkingControl(modelId: modelId, thinking: $thinking)
+            if let onPickSpeed {
+                SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
+            }
         }
         .frame(width: 340, height: 480)
     }
@@ -167,6 +176,51 @@ struct ThinkingControl: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .top) { Divider() }
+    }
+}
+
+/// The composer's speed rows (ThinkingSelector.tsx's Fast and Ultrafast): the chat's own pick
+/// with the provider's preference filled in, and tapping the shown tier again turns speed off.
+/// A pick keeps the popover open, like a model pick does for Thinking.
+struct SpeedControl: View {
+    let ultrafast: Bool
+    let shownTier: String?
+    let onPick: (String) -> Void
+
+    private func row(_ title: String, detail: String, tier: String) -> some View {
+        let selected = shownTier == tier
+        return Button {
+            onPick(tier)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            row("Fast mode", detail: "Faster responses at higher cost", tier: "priority")
+            if ultrafast {
+                Divider().padding(.leading, 16)
+                row("Ultrafast mode", detail: "Fastest responses, highest cost", tier: "ultrafast")
+            }
+        }
         .overlay(alignment: .top) { Divider() }
     }
 }

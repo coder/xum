@@ -380,6 +380,28 @@ struct ChatView: View {
         selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)
     }
 
+    /// The route this chat's model takes (FastMode): nil means the composer hides the speed rows.
+    private var composerRouting: ProviderRouting {
+        ProviderRouting(providers: model.providersConfig, config: model.serverConfig)
+    }
+    private var speedRouting: FastMode.Provider? {
+        FastMode.provider(modelId, routing: composerRouting)
+    }
+
+    /// The shown tier: the chat's own pick, else the provider's preference (resolveChatServiceTier).
+    private var shownServiceTier: String? {
+        speedRouting.flatMap { FastMode.shownTier(selection.serviceTier, provider: $0, providers: model.providersConfig) }
+    }
+
+    /// A speed row tap: toggling the shown tier off saves "default", so an inherited premium
+    /// provider default does not come back, and a running turn gets the new tier right away.
+    private func pickSpeed(_ tier: String) {
+        let next = FastMode.toggledTier(from: shownServiceTier, target: tier)
+        selection.serviceTier = next
+        rememberPick()
+        if let store, store.isStreaming { store.setActiveTurnServiceTier(next) }
+    }
+
     // MARK: - Layout
 
     private func chat(_ store: ChatStore) -> some View {
@@ -905,7 +927,10 @@ struct ChatView: View {
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
                     focusRequester: composerFocus,
-                    onContext: { openInfo() }
+                    onContext: { openInfo() },
+                    onPickSpeed: speedRouting == nil ? nil : { pickSpeed($0) },
+                    ultrafast: speedRouting != nil && FastMode.ultrafastAvailable(modelId, routing: composerRouting),
+                    shownTier: shownServiceTier
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)

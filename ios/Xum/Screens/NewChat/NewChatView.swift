@@ -32,6 +32,9 @@ struct NewChatView: View {
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
+    /// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
+    /// carries the same choice.
+    @State private var pickedServiceTier: String?
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
     @State private var agents: [AgentDescriptor]?
     @State private var sending = false
@@ -95,7 +98,10 @@ struct NewChatView: View {
                     text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
-                    ready: ready, onSend: { Task { await send() } }, onStop: {}
+                    ready: ready, onSend: { Task { await send() } }, onStop: {},
+                    onPickSpeed: speedRouting == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: shownServiceTier, target: $0) },
+                    ultrafast: speedRouting != nil && FastMode.ultrafastAvailable(modelId, routing: composerRouting),
+                    shownTier: shownServiceTier
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -346,10 +352,22 @@ struct NewChatView: View {
                                         bases: AgentDescriptor.bases(agents), saved: nil)
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
+        if let pickedServiceTier { s.serviceTier = pickedServiceTier }
         return s
     }
 
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
+
+    /// The route this chat's model takes (FastMode): nil hides the composer's speed rows.
+    private var composerRouting: ProviderRouting {
+        ProviderRouting(providers: model.providersConfig, config: model.serverConfig)
+    }
+    private var speedRouting: FastMode.Provider? {
+        FastMode.provider(modelId, routing: composerRouting)
+    }
+    private var shownServiceTier: String? {
+        speedRouting.flatMap { FastMode.shownTier(pickedServiceTier, provider: $0, providers: model.providersConfig) }
+    }
 
     private var selectionOptions: [String: JSONValue] {
         selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)

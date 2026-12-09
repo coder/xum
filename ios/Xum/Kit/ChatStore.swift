@@ -1325,6 +1325,15 @@ final class ChatStore {
 
     static let transcriptLoading = "Transcript is still loading. Wait until it is up to date before sending or editing."
 
+    /// A speed change while a turn runs nudges that turn (setWorkspaceServiceTier's IPC, best
+    /// effort): a failure must not surface and must not discard the next-send pick.
+    func setActiveTurnServiceTier(_ tier: String) {
+        Task { [workspaceId, call] in
+            _ = try? await call("workspace/setActiveTurnServiceTier",
+                                ["workspaceId": .string(workspaceId), "serviceTier": .string(tier)])
+        }
+    }
+
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,

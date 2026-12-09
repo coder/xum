@@ -41,6 +41,23 @@ enum FastMode {
             && tier.map(ultrafastTiers.contains) == true
     }
 
+    /// resolveChatServiceTier: speed belongs to the chat like its reasoning level, so the chat's
+    /// own pick drives Fast for every provider and only a chat without a pick inherits that
+    /// provider's default. Anthropic's provider-agnostic Fast choice is "priority", which the
+    /// backend maps to the provider's `speed`.
+    static func shownTier(_ chatTier: String?, provider: Provider, providers: JSONValue?) -> String? {
+        if let chatTier { return chatTier }
+        let config = providers?[provider.rawValue]
+        if provider == .anthropic { return config?["speed"]?.string == "fast" ? "priority" : nil }
+        return config?["serviceTier"]?.string
+    }
+
+    /// toggleServiceTier: tapping the shown tier again turns speed off ("default"), so an
+    /// inherited premium provider default is not re-inherited on the next shown tier.
+    static func toggledTier(from current: String?, target: String) -> String {
+        current == target ? "default" : target
+    }
+
     private static func resolvedRoute(_ model: String, routing: ProviderRouting) -> String {
         let r = routing.resolveRouteProvider(ModelIdentity.normalizeToCanonical(model))
         return r.provider == r.origin ? "direct" : r.provider
