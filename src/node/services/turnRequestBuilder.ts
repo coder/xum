@@ -3737,6 +3737,22 @@ export class TurnRequestBuilder {
             attemptSystemTokens,
             () => getTokenizerForModel(seed.rawModelString, seed.capabilityModelString)
           );
+          // Every build here is a request that goes out (the first, a thinking rebuild, the
+          // rebuild after sequencing), so each records what it sent first. Decision D4 A: the
+          // MCP Apps context stays on the user row it first rode on. Decision F16 A: a
+          // [CONTINUE] it sends stays in later requests, so the partial row it follows is marked.
+          await persistRequestContextAnchor(
+            this.dependencies.historyService,
+            workspaceId,
+            messages,
+            payload.requestContextAnchor
+          );
+          await persistInterruptedSentinelMarks(
+            this.dependencies.historyService,
+            workspaceId,
+            messages,
+            payload.interruptedSentinelRows
+          );
           return payload;
         };
         const prepareMessagesForProviderStartedAt = this.hostClock.nowMs();
@@ -3747,22 +3763,6 @@ export class TurnRequestBuilder {
             prepareMessagesForProviderStartedAt
           );
         }
-        // Decision D4 A: the MCP Apps context stays on the user row it first rode on. The anchor
-        // is written before the request goes out, so a rebuild and later turns put it there.
-        await persistRequestContextAnchor(
-          this.dependencies.historyService,
-          workspaceId,
-          messages,
-          attemptPayload.requestContextAnchor
-        );
-        // Decision F16 A: a [CONTINUE] this request sends stays in later requests, so the partial
-        // row it follows is marked before the request goes out.
-        await persistInterruptedSentinelMarks(
-          this.dependencies.historyService,
-          workspaceId,
-          messages,
-          attemptPayload.interruptedSentinelRows
-        );
         const finalMessages = attemptPayload.messages;
         const emitEnvelopeWith = async (
           level: string,
