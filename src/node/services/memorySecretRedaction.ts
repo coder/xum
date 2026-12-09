@@ -1171,13 +1171,17 @@ function readCookieHeaders(text: string, throughKeys = false): HeaderRead[] {
 
 /**
  * The reads of the key pass's output, as main's reader read it, of the headers that it reads raw and
- * the shared text reads in a quoted frame or not at all, with their edits mapped onto the shared
- * text. The key's value can be the character a header's frame is read from: behind `password=:` a
- * quote opens an item, whose value ends at its quote or at an escaped line break, and behind
- * `password=[redacted]` it opens nothing, so the value runs on to the end of its line. A header that
- * a value around it hides from the shared reader counts too (`get` gives `undefined`, not `null`,
- * for it). Elsewhere the shared text's read stands, as the other passes expect: there a key's marker
- * can hide what ends the header's value (`"Cookie: a"=token=" <value>" url` keeps ` url`).
+ * the shared text reads in a quoted frame, and of those that the shared text does not read at all,
+ * with their edits mapped onto the shared text. The key's value can be the character a header's
+ * frame is read from: behind `password=:` a quote opens an item, whose value ends at its quote or at
+ * an escaped line break, and behind `password=[redacted]` it opens nothing, so the value runs on to
+ * the end of its line. A header that a value around it hides from the shared reader (`get` gives
+ * `undefined`, not `null`, for it) has no read there, in any frame: in
+ * `password="Cookie: a"curl -H "Cookie: b"":"<value>"` the value of the header inside the key's
+ * value reads on over `Cookie: b` and ends at its quote, and only the key pass's output shows the
+ * curl cookie's header. Elsewhere the shared text's read stands, as the other passes expect: there a
+ * key's marker can hide what ends the header's value (`"Cookie: a"=token=" <value>" url` keeps
+ * ` url`).
  */
 function readsBehindKeys(
   shared: readonly HeaderRead[],
@@ -1185,11 +1189,12 @@ function readsBehindKeys(
 ): HeaderRead[] {
   const frames = new Map(shared.map((read) => [read.at, read.frame]));
   const before = positionsBefore(afterKeys.edits);
-  return readCookieHeaders(afterKeys.text).flatMap((read) =>
-    frames.get(before(read.at)) !== null && read.frame === null
+  return readCookieHeaders(afterKeys.text).flatMap((read) => {
+    const frame = frames.get(before(read.at));
+    return frame === undefined || (frame !== null && read.frame === null)
       ? [{ ...read, edits: read.edits.map((edit) => spanBefore(edit, before)) }]
-      : []
-  );
+      : [];
+  });
 }
 
 /**
