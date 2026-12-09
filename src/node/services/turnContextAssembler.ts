@@ -142,19 +142,13 @@ const keepContextRow = (message: MuxMessage) => {
  * order, so only provider requests change.
  */
 function placeRowsAfterTheTurnThatMissedThem(messages: MuxMessage[]): MuxMessage[] {
-  let ordered: MuxMessage[] | undefined;
+  const ordered: MuxMessage[] = [];
   for (let index = 0; index < messages.length; index++) {
-    const missedCount = countRowsTheRequestMissed(messages, index);
-    if (missedCount === 0) {
-      ordered?.push(messages[index]);
-      continue;
-    }
-    ordered ??= messages.slice(0, index);
     // Earlier iterations copied the missed rows already; they are the tail of `ordered`.
-    const missedRows = ordered.splice(ordered.length - missedCount);
+    const missedRows = ordered.splice(ordered.length - countRowsTheRequestMissed(messages, index));
     ordered.push(messages[index], ...missedRows);
   }
-  return ordered ?? messages;
+  return ordered;
 }
 
 /** Rows directly before an assistant row that its request did not include (0 for other rows). */
