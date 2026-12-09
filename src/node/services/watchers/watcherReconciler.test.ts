@@ -540,6 +540,26 @@ describe("WatcherReconciler", () => {
     }
   });
 
+  test("two passes at once offer the owed wakes once and count one wake", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput());
+      h.deliver.outcome = "deferred";
+      emitMatch(h, "bash_ci_1", ["FAIL deploy"], 1);
+      await waitFor(async () => (await h.store.read(WORKSPACE)).wakes.length === 1);
+
+      h.deliver.outcome = "in-flight";
+      await Promise.all([h.reconciler.deliverOwed(WORKSPACE), h.reconciler.deliverOwed(WORKSPACE)]);
+
+      expect(h.wakes).toHaveLength(1);
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status.wakes).toBe(1);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
   test("a pass in flight at shutdown offers no owed wake", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
