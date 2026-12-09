@@ -11,7 +11,12 @@ import {
   type BackgroundProcess,
 } from "@/node/services/backgroundProcessManager";
 
-import { WATCHER_MAX_FAILURES, WatcherReconciler, type WatcherArmInput } from "./watcherReconciler";
+import {
+  WATCHER_MAX_FAILURES,
+  WatcherReconciler,
+  type WatcherArmInput,
+  type WatcherWorkspaceState,
+} from "./watcherReconciler";
 import { WatcherStore, watcherScriptFileName } from "./watcherStore";
 
 const WORKSPACE = "ws-1";
@@ -62,7 +67,7 @@ interface Harness {
   wakes: string[];
   setNow(ms: number): void;
   deliver: { outcome: "in-flight" | "deferred" };
-  workspace: { state: "active" | "archived" };
+  workspace: { state: WatcherWorkspaceState };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
   /** Timers the reconciler armed and has not cancelled; a test fires them. */
@@ -612,6 +617,79 @@ describe("WatcherReconciler", () => {
     expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
     expect(h.wakes).toHaveLength(1);
     expect(h.wakes[0]).toContain("it expired");
+  });
+
+  test.each([
+    { upSecs: 10, failures: 1, label: "at its own timeout is a failed run" },
+    { upSecs: 5, failures: 0, label: "before its timeout is a Xum interruption" },
+  ])("a kept-alive run killed $label", async (row) => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ timeoutSecs: 10 }));
+    h.setNow(T0 + row.upSecs * 1000);
+    await h.processes.terminate("bash_ci_1");
+    await h.reconciler.reconcile(WORKSPACE);
+
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(row.failures);
+    expect(h.wakes).toEqual([]);
+  });
+
+  test.each([
+    { cause: "expired", end: (h: Harness) => h.setNow(T0 + 60_000) },
+    { cause: "exited", end: (h: Harness) => h.processes.exit("bash_ci_1", 0) },
+  ])("wake_on_exit false ends a watcher that $cause without a wake", async (row) => {
+    const h = createHarness();
+    await h.reconciler.arm(
+      WORKSPACE,
+      armInput({
+        expiresAt: new Date(T0 + 60_000).toISOString(),
+        monitor: { filter: "FAIL", filterExclude: false, cooldownMs: 1000, wakeOnExit: false },
+      })
+    );
+    row.end(h);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    const file = await h.store.read(WORKSPACE);
+    expect(file.watchers).toEqual([]);
+    expect(file.wakes).toEqual([]);
+    expect(h.wakes).toEqual([]);
+    expect(h.timeline).toEqual([`completed: ${row.cause}`]);
+  });
+
+  test("wakes older than 24 h do not count toward the wake cap", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ wakeCapPerDay: 2 }));
+      const dayMs = 24 * 3600 * 1000;
+      await h.store.update(WORKSPACE, (file) => {
+        file.watchers[0].status.wakeTimes = [T0 - dayMs - 1, T0 - dayMs];
+      });
+      emitMatch(h, "bash_ci_1", ["FAIL deploy"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 1));
+
+      expect(h.wakes[0]).not.toContain("paused");
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status).toMatchObject({ state: "active", wakeTimes: [T0] });
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("a pass for a missing workspace leaves its watchers as saved and arms no timer", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 10 }));
+    const saved = await h.store.read(WORKSPACE);
+    expect(h.timers.size).toBe(1);
+
+    h.workspace.state = "missing";
+    h.setNow(T0 + 120_000);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.launches).toEqual([]);
+    expect(h.timers.size).toBe(0);
+    expect(await h.store.read(WORKSPACE)).toEqual(saved);
+    expect(h.wakes).toEqual([]);
   });
 
   test("task_stop ends the watcher without waking the agent, leaving only a timeline row", async () => {
