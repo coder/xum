@@ -4,6 +4,8 @@
  * IMPORTANT: renderer-safe; must NOT import the tokenizer.
  */
 
+import { normalizeToCanonical } from "@/common/utils/ai/models";
+
 import type { ChatUsageDisplay } from "./usageAggregator";
 
 /**
@@ -111,4 +113,54 @@ export function getSessionCacheHealth(usage: SessionCacheUsage): CacheHealth | u
   if (usage.liveCostUsage) parts.push(usage.liveCostUsage);
   const touched = parts.some((part) => part.cached.tokens + part.cacheCreate.tokens > 0);
   return touched ? getCacheHealth(parts.map((part) => ({ usage: part }))) : undefined;
+}
+
+const MINUTE_MS = 60_000;
+
+/** OpenAI models from GPT-5.5 on keep a prompt cache for 30 minutes or longer. */
+function openAiLifetimeMs(modelId: string): number {
+  const version = /^gpt-(\d+)(?:\.(\d+))?/.exec(modelId);
+  const major = Number(version?.[1] ?? 0);
+  const minor = Number(version?.[2] ?? 0);
+  return major > 5 || (major === 5 && minor >= 5) ? 30 * MINUTE_MS : 5 * MINUTE_MS;
+}
+
+/**
+ * How long a provider keeps a prompt cache entry after the request that last read or wrote it
+ * (provider docs, checked 2026-12-09). Providers without a documented lifetime get the shortest
+ * one: a cold cache called warm resends the whole context uncached, a warm cache called cold
+ * only resets the context. Gateways resolve by the model they route to.
+ */
+export function promptCacheLifetimeMs(modelString: string, wrote1h: boolean): number {
+  const canonical = normalizeToCanonical(modelString).toLowerCase();
+  const colon = canonical.indexOf(":");
+  const provider = colon === -1 ? "" : canonical.slice(0, colon);
+  const modelId = canonical.slice(colon + 1);
+  if (provider === "anthropic" || modelId.includes("claude")) {
+    return wrote1h ? 60 * MINUTE_MS : 5 * MINUTE_MS;
+  }
+  if (provider === "openai") return openAiLifetimeMs(modelId);
+  if (provider === "deepseek") return 60 * MINUTE_MS;
+  return 5 * MINUTE_MS;
+}
+
+/** The part of a lifetime not trusted: it absorbs the last step's output time and clock skew. */
+function promptCacheMarginMs(lifetimeMs: number): number {
+  return Math.max(MINUTE_MS, lifetimeMs / 10);
+}
+
+/**
+ * Until when the prompt cache of the last assistant row is still warm, from fields persisted
+ * with the row (so the answer survives a restart). The row's last request started before
+ * timestamp + duration, so that sum is an upper bound the margin corrects. An Anthropic row
+ * that wrote no 1h tokens counts as a 5 minute cache, even under a 1h TTL setting.
+ */
+export function promptCacheWarmUntil(last: {
+  timestamp: number;
+  duration: number;
+  modelString: string;
+  cacheCreate1h: number;
+}): number {
+  const lifetimeMs = promptCacheLifetimeMs(last.modelString, last.cacheCreate1h > 0);
+  return last.timestamp + last.duration + lifetimeMs - promptCacheMarginMs(lifetimeMs);
 }

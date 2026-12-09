@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { getCacheHealth, getSessionCacheHealth } from "./cacheHealth";
+import { getCacheHealth, getSessionCacheHealth, promptCacheWarmUntil } from "./cacheHealth";
 import { createDisplayUsage } from "./displayUsage";
 import { getAssistantMessageModelUsages } from "./messageModelUsages";
 import { sumUsageHistory } from "./usageAggregator";
@@ -198,5 +198,31 @@ describe("getSessionCacheHealth", () => {
     ]) {
       expect(getSessionCacheHealth(usage)).toBeDefined();
     }
+  });
+});
+
+describe("promptCacheWarmUntil", () => {
+  const MIN = 60_000;
+  // Treat-as-warm windows from the provider lifetime table: lifetime minus its margin.
+  test.each([
+    ["anthropic:claude-sonnet-5-5", 0, 4 * MIN],
+    ["anthropic:claude-sonnet-5-5", 500, 54 * MIN],
+    ["openrouter:anthropic/claude-sonnet-5-5", 0, 4 * MIN],
+    ["bedrock:us.anthropic.claude-sonnet-5-5-v1:0", 500, 54 * MIN],
+    ["openai:gpt-5.6", 0, 27 * MIN],
+    ["openai:gpt-5.5-pro", 0, 27 * MIN],
+    ["openai:gpt-5.1", 0, 4 * MIN],
+    ["openai:gpt-4.1", 0, 4 * MIN],
+    ["deepseek:deepseek-chat", 0, 54 * MIN],
+    ["google:gemini-3-pro", 500, 4 * MIN],
+    ["ollama:llama4", 0, 4 * MIN],
+  ] as const)("%s with %d 1h cache writes stays warm for %d ms", (model, oneHour, warmMs) => {
+    const last = {
+      timestamp: 1_000_000,
+      duration: 30_000,
+      modelString: model,
+      cacheCreate1h: oneHour,
+    };
+    expect(promptCacheWarmUntil(last)).toBe(1_030_000 + warmMs);
   });
 });
