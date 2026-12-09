@@ -29,9 +29,15 @@ export function laterAnthropicThinkingReplayPoint(
  */
 const STRIP_MARKER = "stripThinkingReplay";
 
+/** A thinking-replay receipt: an assistant row a request of its turn sent without its thinking. */
+type ReceiptRow = MuxMessage & { metadata: MuxMetadata };
+
+const isReceipt = (row: MuxMessage): row is ReceiptRow =>
+  row.role === "assistant" && row.metadata?.anthropicThinkingReplay === "off";
+
 /** The receipt's point, or undefined for an old receipt or a corrupted value. */
-function readReplayPoint(receipt: MuxMessage): AnthropicThinkingReplayPoint | undefined {
-  const point: unknown = receipt.metadata?.anthropicThinkingReplayFromStep;
+function readReplayPoint(receipt: ReceiptRow): AnthropicThinkingReplayPoint | undefined {
+  const point: unknown = receipt.metadata.anthropicThinkingReplayFromStep;
   if (point === "end") return point;
   return typeof point === "number" && Number.isSafeInteger(point) && point >= 0 ? point : undefined;
 }
@@ -41,11 +47,11 @@ function readReplayPoint(receipt: MuxMessage): AnthropicThinkingReplayPoint | un
  * when the whole segment must lose it (old receipts, corrupted points, or a step point
  * without trusted step boundaries).
  */
-function keptFromPartIndex(receipt: MuxMessage): number | undefined {
+function keptFromPartIndex(receipt: ReceiptRow): number | undefined {
   const point = readReplayPoint(receipt);
   if (point === undefined || point === 0) return point;
   if (point === "end") return Number.POSITIVE_INFINITY;
-  const starts: unknown = receipt.metadata?.stepStartPartIndices;
+  const starts: unknown = receipt.metadata.stepStartPartIndices;
   if (!isTrustedStepStartList(starts)) return undefined;
   // Persisted boundaries drop starts at or past the row's last part (a step that produced
   // nothing), so a point past the list means the strip came after every part of the row.
@@ -55,15 +61,13 @@ function keptFromPartIndex(receipt: MuxMessage): number | undefined {
 /** The segment's latest receipt row and the IDs of the segment rows after it. */
 function findLatestReceipt(
   receiptRows: MuxMessage[]
-): { receipt: MuxMessage; laterIds: Set<string> } | null {
+): { receipt: ReceiptRow; laterIds: Set<string> } | null {
   const segment = receiptRows.slice(findLatestContextBoundaryIndex(receiptRows) + 1);
-  const index = segment.findLastIndex(
-    (row) => row.role === "assistant" && row.metadata?.anthropicThinkingReplay === "off"
-  );
-  if (index < 0) return null;
+  const receipt = segment.findLast(isReceipt);
+  if (receipt === undefined) return null;
   return {
-    receipt: segment[index],
-    laterIds: new Set(segment.slice(index + 1).map((row) => row.id)),
+    receipt,
+    laterIds: new Set(segment.slice(segment.lastIndexOf(receipt) + 1).map((row) => row.id)),
   };
 }
 
