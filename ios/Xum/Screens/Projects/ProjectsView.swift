@@ -99,7 +99,10 @@ struct ProjectsView: View {
                             .tint(XumColor.destructive)
                     }
                     .contextMenu {
-                        Button { model.sheet = .newChat(projectPath: p.path) } label: { Label("New Chat", systemImage: "square.and.pencil") }
+                        // New Chat starts in top-level projects only (creatableProjects).
+                        if model.list?.parentProject(of: p.path) == nil {
+                            Button { model.sheet = .newChat(projectPath: p.path) } label: { Label("New Chat", systemImage: "square.and.pencil") }
+                        }
                         Button(role: .destructive) { Task { await startRemove(p) } } label: { Label("Remove Project", systemImage: "trash") }
                     }
                 }

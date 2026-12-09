@@ -53,11 +53,13 @@ enum ProjectManagement {
         let parent = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if !parent.isEmpty { body["cloneParentDir"] = .string(parent) }
         do {
-            for try await event in client.subscribe("projects/clone", .object(body)) {
+            // A server streaming progress faster than the phone draws it drops the oldest
+            // progress, never the final event: it is the newest when the stream ends.
+            for try await event in client.subscribe("projects/clone", .object(body), buffering: .bufferingNewest(cloneBuffer)) {
                 if Task.isCancelled { return .cancelled }
                 switch event["type"]?.string {
                 case "progress":
-                    await onProgress(event["line"]?.string ?? "")
+                    onProgress(event["line"]?.string ?? "")
                 case "success":
                     guard let path = event["normalizedPath"]?.string else { continue }
                     return .added(Added(path: path, config: event["projectConfig"] ?? [:]))
@@ -75,6 +77,8 @@ enum ProjectManagement {
             return .failed("Failed to clone project: \(error.localizedDescription)", existingPath: nil)
         }
     }
+
+    static let cloneBuffer = 64
 
     /// formatCloneError.
     static func cloneError(code: String, error: String) -> String {
@@ -195,11 +199,20 @@ enum ProjectManagement {
 
     struct Folder: Equatable {
         var path: String
-        var children: [String]
+        var children: [Child]
+
+        /// The server's own path for each child: a Windows server joins with backslashes.
+        struct Child: Equatable, Hashable {
+            var name: String
+            var path: String
+        }
+
+        /// DirectoryPickerModal's `..`: the server resolves it with its own path rules.
+        var parentRequest: String { path + "/.." }
     }
 
     /// The web's directory picker (`general.listDirectory`): the folder's resolved path and its
-    /// visible subfolders by name.
+    /// visible subfolders.
     static func listDirectory(_ client: APIClient, path: String) async throws -> Folder {
         let res: JSONValue
         do {
@@ -209,10 +222,11 @@ enum ProjectManagement {
             throw Failure(message: missing ? "Folder doesn't exist." : "Failed to load directory: \(message)")
         }
         guard let data = res["data"], let resolved = data["path"]?.string else { throw APIError.decoding }
-        let names = (data["children"]?.array ?? []).compactMap { c -> String? in
-            guard c["isDirectory"]?.bool == true, let name = c["name"]?.string, !name.hasPrefix(".") else { return nil }
-            return name
+        let children = (data["children"]?.array ?? []).compactMap { c -> Folder.Child? in
+            guard c["isDirectory"]?.bool == true, let name = c["name"]?.string, !name.hasPrefix("."),
+                  let path = c["path"]?.string else { return nil }
+            return Folder.Child(name: name, path: path)
         }
-        return Folder(path: resolved, children: names.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+        return Folder(path: resolved, children: children.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
     }
 }

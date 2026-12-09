@@ -172,6 +172,57 @@ struct ProjectManagementTests {
         #expect(progress.text == "Receiving 90%")
     }
 
+    @Test func aSlowConsumerDropsOldProgressButKeepsTheResult() async throws {
+        let server = CloneServer()
+        server.frames = (0..<2000).map { #"{"type":"progress","line":"Receiving \#($0)\n"}"# }
+            + [#"{"type":"success","normalizedPath":"/src/big","projectConfig":{}}"#]
+        var seen = 0
+        let outcome = await ProjectManagement.clone(client(server.transport), repoUrl: "x/big", parentDir: "") { _ in
+            seen += 1
+            Thread.sleep(forTimeInterval: 0.0005)
+        }
+        #expect(outcome == .added(.init(path: "/src/big", config: [:])))
+        #expect(seen < 2000)
+    }
+
+    // MARK: - SSH prompts
+
+    @Test func sshPromptEventsQueueOncePerRequestAndLeaveWhenRemoved() {
+        var queue: [SSHPrompts.Prompt] = []
+        let host: JSONValue = ["type": "request", "kind": "host-key", "requestId": "a", "host": "git.example", "keyType": "ED25519",
+                               "fingerprint": "SHA256:x", "prompt": ""]
+        for json in [host, host, ["type": "request", "kind": "credential", "requestId": "b", "prompt": "Passphrase:", "secret": true]] {
+            SSHPrompts.apply(SSHPrompts.Event(json)!, to: &queue)
+        }
+        #expect(queue.map(\.id) == ["a", "b"])
+        #expect(queue.map(\.declined) == ["no", ""])
+        SSHPrompts.apply(SSHPrompts.Event(["type": "removed", "requestId": "a"])!, to: &queue)
+        #expect(queue.map(\.id) == ["b"])
+        #expect(SSHPrompts.Event(["type": "request", "kind": "other", "requestId": "c"]) == nil)
+    }
+
+    /// The server fails git's SSH question at once without a responder, so the clone starts only
+    /// once the prompt subscription is open, and the subscription ends with the clone.
+    @Test func theCloneRunsWithThePromptSubscriptionOpen() async throws {
+        let server = CloneServer()
+        server.frames = [#"{"type":"request","kind":"credential","requestId":"r","prompt":"Passphrase:","secret":true}"#]
+        server.finishes = false
+        var events: [SSHPrompts.Event] = []
+        let opensBeforeBody = await SSHPrompts.answering(client(server.transport), onEvent: { events.append($0) }) {
+            for _ in 0..<100 where events.isEmpty { await Task.yield() }
+            return server.bodies.count
+        }
+        #expect(opensBeforeBody == 1)
+        #expect(events == [.request(.init(id: "r", kind: .credential(prompt: "Passphrase:", secret: true)))])
+        for _ in 0..<100 where !server.streamEnded { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(server.streamEnded)
+    }
+
+    @Test func aServerWithoutPromptsStillClones() async {
+        let ran = await SSHPrompts.answering(client(fakeNet { _ in nil }), onEvent: { _ in }) { true }
+        #expect(ran)
+    }
+
     // MARK: - Demo
 
     private func demoClient() -> APIClient {
@@ -182,7 +233,8 @@ struct ProjectManagementTests {
         let c = demoClient()
         let folder = try await ProjectManagement.listDirectory(c, path: "~/src")
         #expect(folder.path == "/home/demo/src")
-        #expect(folder.children.contains("sketches"))
+        #expect(folder.children.contains(.init(name: "sketches", path: "/home/demo/src/sketches")))
+        #expect(try await ProjectManagement.listDirectory(c, path: folder.parentRequest).path == "/home/demo")
         let added = try await ProjectManagement.create(c, path: "/home/demo/src/sketches")
         #expect(added.path == "/home/demo/src/sketches")
         let listed = try await c.call("projects/list").array?.compactMap { $0[0]?.string } ?? []

@@ -8,6 +8,8 @@ nonisolated extension DemoState {
     static func expand(_ path: String) -> String {
         var p = path.trimmingCharacters(in: .whitespacesAndNewlines)
         if p == "~" || p.hasPrefix("~/") { p = home + p.dropFirst() }
+        // As path.resolve: the picker asks for a parent as `<folder>/..`.
+        if p.hasPrefix("/") { p = (p as NSString).standardizingPath }
         while p.count > 1, p.hasSuffix("/") { p.removeLast() }
         return p
     }

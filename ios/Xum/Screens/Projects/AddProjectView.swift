@@ -19,6 +19,10 @@ struct AddProjectView: View {
     @State private var cloneTask: Task<Void, Never>?
     @State private var cloneOutput: String?
     @State private var browsing = false
+    @State private var sshPrompts: [SSHPrompts.Prompt] = []
+    @State private var sshClient: APIClient?
+    @State private var sshAnswer = ""
+    @State private var sshError: String?
 
     enum Mode: String, CaseIterable, Hashable {
         case folder, clone, new
@@ -84,6 +88,24 @@ struct AddProjectView: View {
                     }
                 }
             }
+        }
+        .alert(sshPrompts.first?.title ?? "", isPresented: Binding(get: { sshPrompts.first != nil }, set: { _ in }),
+               presenting: sshPrompts.first) { p in
+            switch p.kind {
+            case .hostKey:
+                Button("Reject", role: .cancel) { answer(p, "no") }
+                Button("Accept & Connect") { answer(p, "yes") }
+            case .credential(_, let secret):
+                Group {
+                    if secret { SecureField("Response", text: $sshAnswer) } else { TextField("Response", text: $sshAnswer) }
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Button("Cancel", role: .cancel) { answer(p, p.declined) }
+                Button("Submit") { answer(p, sshAnswer) }
+            }
+        } message: { p in
+            Text(sshError.map { "Response failed: \($0)\n\n\(p.message)" } ?? p.message)
         }
         .interactiveDismissDisabled(working)
         .onChange(of: mode) {
@@ -193,35 +215,42 @@ struct AddProjectView: View {
     }
 
     private func add(_ path: String, initGit: Bool = false) async {
-        guard let client = model.servers.currentClient else { error = "Not connected to server"; return }
+        guard let client = model.servers.currentClient, let list = model.list else { error = "Not connected to server"; return }
         working = true
         defer { working = false }
         error = nil
         do {
             let added = try await ProjectManagement.create(client, path: path, initGit: initGit)
-            finish(added)
+            finish(added, on: list)
         } catch {
             self.error = error.localizedDescription
         }
     }
 
     private func startClone() {
-        guard let client = model.servers.currentClient else { error = "Not connected to server"; return }
+        guard let client = model.servers.currentClient, let list = model.list else { error = "Not connected to server"; return }
         working = true
         error = nil
         existingPath = nil
         cloneOutput = ""
+        sshClient = client
         var log = ProjectManagement.CloneLog()
         let url = repoUrl, parent = parentDir
         cloneTask = Task {
-            let outcome = await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { line in
-                log.append(line)
-                cloneOutput = log.text
+            // As SshPromptDialog: an SSH remote may ask to trust its host key or for a passphrase.
+            let outcome = await SSHPrompts.answering(client, onEvent: { SSHPrompts.apply($0, to: &sshPrompts) }) {
+                await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { line in
+                    log.append(line)
+                    cloneOutput = log.text
+                }
             }
+            sshPrompts = []
+            sshClient = nil
+            sshError = nil
             cloneTask = nil
             working = false
             switch outcome {
-            case .added(let added): finish(added)
+            case .added(let added): finish(added, on: list)
             case .failed(let message, let existing):
                 error = message
                 existingPath = existing
@@ -231,10 +260,36 @@ struct AddProjectView: View {
         }
     }
 
-    private func finish(_ added: ProjectManagement.Added) {
-        model.list?.added(added)
+    /// The request went to the server `list` belongs to: after a server switch its project is
+    /// not listed on, or opened in, the new one.
+    private func finish(_ added: ProjectManagement.Added, on list: WorkspaceListStore) {
+        guard list === model.list else {
+            error = "The server changed. The project was added on the previous server."
+            return
+        }
+        list.added(added)
         dismiss()
         onAdded(added.path)
+    }
+}
+
+extension AddProjectView {
+    /// The prompt leaves the queue at once (an alert dismisses itself); a refused answer puts it
+    /// back with the reason, as the web keeps it open to retry.
+    private func answer(_ p: SSHPrompts.Prompt, _ response: String) {
+        guard let client = sshClient else { return }
+        sshPrompts.removeAll { $0.id == p.id }
+        sshAnswer = ""
+        Task {
+            do {
+                try await SSHPrompts.respond(client, id: p.id, response: response)
+                sshError = nil
+            } catch {
+                guard cloneTask != nil else { return }
+                sshError = error.localizedDescription
+                sshPrompts.insert(p, at: 0)
+            }
+        }
     }
 }
 
@@ -263,10 +318,10 @@ struct ServerFolderPicker: View {
             if let folder {
                 Section {
                     if folder.path != "/" {
-                        row("..", systemImage: "arrow.turn.left.up") { open(parent(of: folder.path)) }
+                        row("..", systemImage: "arrow.turn.left.up") { open(folder.parentRequest) }
                     }
-                    ForEach(folder.children, id: \.self) { name in
-                        row(name, systemImage: "folder") { open(join(folder.path, name)) }
+                    ForEach(folder.children, id: \.self) { child in
+                        row(child.name, systemImage: "folder") { open(child.path) }
                     }
                 } header: {
                     Text(folder.path).textStyle(.caption).font(.system(.caption, design: .monospaced)).textCase(nil)
@@ -302,13 +357,6 @@ struct ServerFolderPicker: View {
     }
 
     private func open(_ next: String) { path = next }
-
-    private func parent(of p: String) -> String {
-        let up = (p as NSString).deletingLastPathComponent
-        return up.isEmpty ? "/" : up
-    }
-
-    private func join(_ base: String, _ name: String) -> String { base.hasSuffix("/") ? base + name : base + "/" + name }
 
     private func load(_ target: String) async {
         guard let client = model.servers.currentClient else { folder = nil; error = "Not connected to server"; return }
