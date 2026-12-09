@@ -68,7 +68,15 @@ const WatcherRunSchema = z
   .strict();
 
 /** Why a watcher ended (see WatcherReconciler.end). */
-const WatcherEndCauseSchema = z.enum(["stopped", "failed", "exited", "script_missing"]);
+const WatcherEndCauseSchema = z.enum([
+  "stopped",
+  "expired",
+  "failed",
+  "exited",
+  "script_missing",
+  "invalid_filter",
+  "unsupported_host",
+]);
 export type WatcherEndCause = z.infer<typeof WatcherEndCauseSchema>;
 
 const WatcherStatusSchema = z
@@ -90,7 +98,10 @@ const WatcherStatusSchema = z
     /** The process of the current run; kept so a crash orphan can be killed after a restart. */
     run: WatcherRunSchema.optional(),
     /** An end that could not prove its run's process ended: a later pass finishes it. */
-    ending: z.object({ cause: WatcherEndCauseSchema }).strict().optional(),
+    ending: z
+      .object({ cause: WatcherEndCauseSchema, exitCode: z.number().int().optional() })
+      .strict()
+      .optional(),
   })
   .strict();
 

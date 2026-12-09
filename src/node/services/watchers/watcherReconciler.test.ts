@@ -26,6 +26,7 @@ describe("WatcherReconciler runs", () => {
     expect(after.launches).toEqual(["bash_ci_2"]);
     const [record] = (await after.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(0);
+    expect(after.wakes).toEqual([]);
   });
 
   test("after a restart an old run that may still be up is kept, and no second run starts until it ends", async () => {
@@ -312,6 +313,7 @@ describe("WatcherReconciler runs", () => {
     expect(h.launches).toHaveLength(WATCHER_MAX_FAILURES + 3);
     const [record] = (await h.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(0);
+    expect(h.wakes).toEqual([]);
   });
 
   test("a refused start uses no run number: the next run that starts is the next run", async () => {
@@ -348,6 +350,7 @@ describe("WatcherReconciler runs", () => {
 
     const [record] = (await h.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(1);
+    expect(h.wakes).toEqual([]);
   });
 
   test.each<{ everySecs: number; delays: number[] }>([
@@ -446,6 +449,7 @@ describe("WatcherReconciler runs", () => {
 
     const [record] = (await h.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(1);
+    expect(h.wakes).toEqual([]);
   });
 
   test("a cleanup kill just before the timeout is an interruption even when the run outlives the timeout", async () => {
@@ -459,6 +463,7 @@ describe("WatcherReconciler runs", () => {
 
     const [record] = (await h.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(0);
+    expect(h.wakes).toEqual([]);
   });
 
   test("a pass for a missing workspace leaves its watchers as saved and arms no timer", async () => {
@@ -474,6 +479,7 @@ describe("WatcherReconciler runs", () => {
     expect(h.launches).toEqual([]);
     expect(h.timers.size).toBe(0);
     expect(await h.store.read(WORKSPACE)).toEqual(saved);
+    expect(h.wakes).toEqual([]);
   });
 
   test("task_stop ends the watcher without waking the agent, leaving only a timeline row", async () => {
@@ -484,6 +490,7 @@ describe("WatcherReconciler runs", () => {
 
     expect(h.processes.terminated).toEqual(["bash_ci_1"]);
     expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(h.wakes).toEqual([]);
     expect(h.timeline).toEqual(["completed: stopped"]);
     expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(false);
   });

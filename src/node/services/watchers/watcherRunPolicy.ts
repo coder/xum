@@ -1,5 +1,6 @@
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 
+import { compileWatcherFilter } from "./watcherFilter";
 import type {
   WatcherEndCause,
   WatcherRecord,
@@ -26,6 +27,24 @@ export function iso(ms: number): string {
 
 export function isRunning(proc: BackgroundProcess | null): proc is BackgroundProcess {
   return proc?.status === "running";
+}
+
+/** The bash tool checks the filter; a hand-edited watchers.json can still hold a bad one. */
+export function validFilter(spec: WatcherSpec): boolean {
+  return !("error" in compileWatcherFilter(spec.monitor.filter));
+}
+
+/** Why a watcher must end before anything else this pass, or undefined while it may run. */
+export function pendingEnd(
+  record: WatcherRecord,
+  now: number
+): NonNullable<WatcherStatus["ending"]> | undefined {
+  if (record.status.ending != null) return record.status.ending;
+  if (!validFilter(record.spec)) return { cause: "invalid_filter" };
+  if (record.spec.expiresAt != null && Date.parse(record.spec.expiresAt) <= now) {
+    return { cause: "expired" };
+  }
+  return undefined;
 }
 
 /**
@@ -57,7 +76,12 @@ export function watcherDueAt(watcher: WatcherRecord, now: number): number[] {
 
 /** An end the agent did not ask for and its script did not choose. */
 export function endedByFault(cause: WatcherEndCause): boolean {
-  return cause === "failed" || cause === "script_missing";
+  return (
+    cause === "failed" ||
+    cause === "script_missing" ||
+    cause === "invalid_filter" ||
+    cause === "unsupported_host"
+  );
 }
 
 export function applyStatusPatch(

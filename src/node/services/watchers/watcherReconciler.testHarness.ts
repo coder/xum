@@ -8,7 +8,8 @@ import { afterEach, beforeEach } from "bun:test";
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 
 import { WatcherReconciler, type WatcherWorkspaceState } from "./watcherReconciler";
-import { WatcherStore, type WatcherArmInput } from "./watcherStore";
+import { WatcherStore, type WatcherArmInput, type WatcherWake } from "./watcherStore";
+import type { WatcherWakeContext } from "./watcherWakePrompt";
 
 export const WORKSPACE = "ws-1";
 export const T0 = Date.parse("2026-12-01T00:00:00.000Z");
@@ -76,8 +77,19 @@ export interface Harness {
   processes: FakeProcesses;
   launches: string[];
   /** Launch failures to return, in order, before launches succeed again. */
-  launchFailures: Array<"refused" | "script-missing">;
+  launchFailures: Array<"refused" | "script-missing" | "unsupported-host">;
+  wakes: string[];
+  /** The wake card records of each delivered wake. */
+  wakeCards: Array<
+    Array<{ filter?: string; filterExclude?: boolean; terminal?: { exitCode?: number } }>
+  >;
+  /** The context each delivered wake asked for. */
+  wakeContexts: WatcherWakeContext[];
+  /** The owed wakes in the store as each delivery was offered: why each wake is owed. */
+  offeredWakes: Array<Array<Pick<WatcherWake, "watcher" | "kind" | "cause">>>;
   setNow(ms: number): void;
+  /** `held`: a delivery that waits for it before its wake is accepted. */
+  deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void>; offers: number };
   workspace: { state: WatcherWorkspaceState };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
@@ -111,6 +123,11 @@ export function createHarness(): Harness {
   const processes = new FakeProcesses();
   const launches: string[] = [];
   const launchFailures: Harness["launchFailures"] = [];
+  const wakes: string[] = [];
+  const wakeCards: Harness["wakeCards"] = [];
+  const wakeContexts: WatcherWakeContext[] = [];
+  const offeredWakes: Harness["offeredWakes"] = [];
+  const deliver: Harness["deliver"] = { outcome: "in-flight", offers: 0 };
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
   let now = T0;
@@ -137,6 +154,24 @@ export function createHarness(): Harness {
       },
     },
     workspaceState: () => workspace.state,
+    deliverWake: async (workspaceId, prompt, metadata, onAccepted, wakeContext) => {
+      deliver.offers++;
+      if (deliver.outcome === "deferred") return "deferred";
+      await deliver.held;
+      offeredWakes.push(
+        (await store.read(workspaceId)).wakes.map(({ watcher, kind, cause }) => ({
+          watcher,
+          kind,
+          cause,
+        }))
+      );
+      // What the model reads: the prompt and the matched lines its tool result carries.
+      wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
+      wakeCards.push(metadata.records);
+      wakeContexts.push(wakeContext);
+      await onAccepted();
+      return "in-flight";
+    },
     timeline: {
       record: (_workspaceId, draft) => {
         if (draft.kind === "watcher.ended") {
@@ -159,6 +194,11 @@ export function createHarness(): Harness {
     processes,
     launches,
     launchFailures,
+    wakes,
+    wakeCards,
+    wakeContexts,
+    offeredWakes,
+    deliver,
     workspace,
     timeline,
     setNow: (ms) => {

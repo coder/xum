@@ -646,6 +646,15 @@ export interface DisplayStatus {
 
 export type BashMonitorFailedOperation = "readOutput" | "getExitCode";
 
+/** The lines one durable watcher run matched, as its wake hands them to the model. */
+export interface WatcherWakeOutput {
+  watcher: string;
+  run: number;
+  lines: string[];
+  /** Matched lines beyond the wake's line cap. */
+  dropped: number;
+}
+
 /**
  * Compact per-record summary attached to bash monitor wake turns so the
  * transcript can render a small card (process + filter) while keeping the full
@@ -772,6 +781,11 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         type: "bash-monitor-wake";
         /** One entry per wake record in the prompt, in prompt order. */
         records: BashMonitorWakeDisplayRecord[];
+        /**
+         * Durable watcher wakes only: the matched lines, which reach the model as the result
+         * of a read_watcher_output call (request-only) rather than as user text.
+         */
+        watcherOutput?: WatcherWakeOutput[];
         /**
          * Present when the wake reactivates an inactive sub-agent (reported or interrupted,
          * no live continuation): the fresh parent-owned continuation the woken turn runs

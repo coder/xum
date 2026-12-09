@@ -213,7 +213,7 @@ describe("WatcherLauncher", () => {
 
     const result = await launcher.launch(WORKSPACE, await savedRecord(), 1);
 
-    expect(result).toMatchObject({ ok: false });
+    expect(result).toMatchObject({ ok: false, reason: "unsupported-host" });
     expect(result.ok ? null : result.error).toBe(watcherHostRefusal({ location: "local" }, 2));
     expect(calls).toEqual([]);
   });
@@ -238,6 +238,7 @@ describe("WatcherLauncher", () => {
       processes: manager,
       launcher: new WatcherLauncher(launcherDeps(manager.spawn.bind(manager))),
       workspaceState: () => "active",
+      deliverWake: () => Promise.resolve("deferred"),
     });
     await reconciler.start();
     try {

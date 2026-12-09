@@ -61,11 +61,12 @@ export function watcherHostRefusal(
 /**
  * `refused`: Xum is stopping the workspace's processes (startup session cleanup, shutdown,
  * archive); not a failed run. `script-missing`: the saved script file is gone.
+ * `unsupported-host`: the workspace cannot run watchers at all (see watcherHostRefusal).
  */
 interface WatcherLaunchFailure {
   ok: false;
   error: string;
-  reason?: "refused" | "script-missing";
+  reason?: "refused" | "script-missing" | "unsupported-host";
 }
 
 export type WatcherLaunchResult =
@@ -107,7 +108,7 @@ export class WatcherLauncher {
     if (metadata == null) return { ok: false, error: "workspace not found" };
     const runtime = createRuntimeForWorkspace(metadata);
     const refused = watcherHostRefusal(runtime, getProjects(metadata).length);
-    if (refused != null) return { ok: false, error: refused };
+    if (refused != null) return { ok: false, error: refused, reason: "unsupported-host" };
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
     const scratchDir = await ensureScratchDirForSpec(
       runtime,
