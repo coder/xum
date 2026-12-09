@@ -80,12 +80,21 @@
  * would keep there are not promised. In a JSON-escaped note a value in a single-quoted argument
  * that no `'` closes on its line reads on past the line, as on main (on the last line, once
  * escaped, it takes the string's closing quote; escaped twice, it reads through the lines below):
- * nothing behind it is promised, and an edit below it may be refused. Redacting twice is not
+ * nothing behind it is promised, and an edit below it may be refused. Below such a value, a curl
+ * cookie whose single-quoted argument opens right before the header's name is not promised to go:
+ * the value above closes at that quote and takes the name, as on main. Redacting twice is not
  * promised to be stable.
  */
 
 import fc from "fast-check";
-import { differs, oracleProperty, pass, violation, type Verdict } from "@tanstack/oracles";
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+  type Observation,
+  type Verdict,
+} from "@tanstack/oracles";
 import {
   addsSecretLike,
   containsSecretLike,
@@ -107,6 +116,10 @@ const READ_ON_DECISION =
 // The limit on a value that reads on past its line (`readsPastItsLine`) states main's behavior.
 const PAST_ITS_LINE_AUTHORITY =
   " The limit on a value in a single-quoted shell argument that no `'` closes on its line, in a JSON-escaped note: main's behavior, as main's reader reads such a value on past its line the same way. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299.";
+
+// The limit on a curl cookie below a value that reads on past its line states main's behavior.
+const BELOW_AN_OPEN_VALUE_AUTHORITY =
+  " The limit on a curl cookie whose single-quoted argument opens right before the header's name, below a quoted value that no quote of its kind closes on its own line: main's behavior (main keeps the same secret), the class of #8356. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299.";
 
 // Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
 // word of an ordinary line or of the `[redacted]` marker.
@@ -194,6 +207,10 @@ interface Shape {
   // The value sits in a single-quoted shell argument that no `'` closes on its line, so in a note
   // escaped twice it reads on through the lines below it ("ordinary text stays" states the limit).
   unclosedSingleQuote?: true;
+  // The value's single-quoted argument opens right before the header's name, so a value above that
+  // reads on past its line closes at that quote and takes the name, as on main (a limit of "secrets
+  // go").
+  nameAtArgumentQuote?: true;
 }
 const SHAPES: readonly Shape[] = [
   { name: "openai key", render: (s) => `sk-${s}` },
@@ -631,6 +648,7 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H 'Cookie:''password='\\n'' ${s}`,
     kept: { before: "curl -H 'Cookie:", after: "" },
     unclosedSingleQuote: true,
+    nameAtArgumentQuote: true,
   },
 ];
 const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
@@ -680,6 +698,12 @@ const KEY_ACROSS_LINE_BREAK: ReadonlySet<number> = new Set(
 );
 // The group the calibration of "secrets go" reads: the case of Codex's security review of d707e1665.
 const BEHIND_A_QUOTED_HEADER = "behind a quoted cookie header and a glued single quote";
+// The group whose curl cookie's single-quoted argument opens right before the header's name, which
+// the calibrations of "secrets go" read.
+const AT_A_GLUED_SEGMENT_CLOSE =
+  "at the close of a single-quoted segment glued behind the argument's close";
+const NAME_AT_ARGUMENT_QUOTE =
+  "single-quoted curl cookie holding a key whose quoted value opens at the close of a segment glued behind its argument's close";
 // A key's quoted value that opens at a quote of the curl argument's kind, wherever a shell would pair
 // it: behind an even and an odd number of them, in and behind quoted segments, behind backslashes,
 // behind a quoted cookie header earlier on the line, and at the close of a segment glued behind the
@@ -730,12 +754,7 @@ const KEYS_AT_ARGUMENT_QUOTES = [
       "curl cookie holding a key whose quoted value opens at its argument's close behind a quoted cookie header and a single quote",
     ],
   },
-  {
-    where: "at the close of a single-quoted segment glued behind the argument's close",
-    shapes: [
-      "single-quoted curl cookie holding a key whose quoted value opens at the close of a segment glued behind its argument's close",
-    ],
-  },
+  { where: AT_A_GLUED_SEGMENT_CLOSE, shapes: [NAME_AT_ARGUMENT_QUOTE] },
 ];
 const KEY_AT_ARGUMENT_QUOTE: ReadonlySet<number> = new Set(
   KEYS_AT_ARGUMENT_QUOTES.flatMap((group) => group.shapes).map(shapeNamed)
@@ -1025,6 +1044,65 @@ function readsPastItsLine(lines: readonly PlanLine[], layers: number): number {
 }
 
 /**
+ * True when a credential's quoted value reads on past its line into the lines below it: a cookie
+ * header behind a key's value of punctuation in a JSON-escaped note (its `'` opens a value that no
+ * `'` closes on the line), and a value in a single-quoted argument that no `'` closes on its line,
+ * in a note escaped twice (see `readsPastItsLine`).
+ */
+const readsOnBelow = (line: PlanLine, layers: number): boolean =>
+  line.kind === "credential" &&
+  ((layers > 0 && COOKIE_BEHIND_KEY.has(line.shape)) ||
+    (layers === MAX_LAYERS && SHAPES[line.shape].unclosedSingleQuote === true));
+
+/**
+ * The secrets that "secrets go" does not promise (its limit): a curl cookie whose single-quoted
+ * argument opens right before the header's name, on a line below a value that reads on past its
+ * line. The value above closes at that quote and takes the header's name, so the curl cookie's value
+ * stays, as on main (#8356's class).
+ */
+function unpromisedSecrets(lines: readonly PlanLine[], layers: number): string[] {
+  const unpromised: string[] = [];
+  let open = false;
+  for (const line of lines) {
+    if (line.kind !== "credential") continue;
+    if (open && SHAPES[line.shape].nameAtArgumentQuote === true) unpromised.push(line.secret);
+    open ||= readsOnBelow(line, layers);
+  }
+  return unpromised;
+}
+
+// The lines above such a curl cookie, at a layer where their values read on past their lines and at
+// one where they close on them: there the curl cookie's value must go.
+const ABOVE_A_NAME_AT_ARGUMENT_QUOTE = [
+  { above: COOKIE_BEHIND_KEYS[0], layers: 1, readsOn: true },
+  { above: COOKIE_BEHIND_KEYS[0], layers: 0, readsOn: false },
+  { above: HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE[0], layers: 2, readsOn: true },
+  { above: HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE[0], layers: 1, readsOn: false },
+];
+const belowAValue = (above: string, layers: number): string =>
+  `a curl cookie whose argument opens at its header's name below ${above}, escaped ${layers} times`;
+
+/** The trace with the secret of the note's curl cookie whose argument opens at its header's name shown. */
+function showNameAtArgumentQuoteSecret(
+  trace: readonly Observation[],
+  plan: NotePlan
+): readonly Observation[] {
+  const [secret] = plan.lines.flatMap((line) =>
+    line.kind === "credential" && line.shape === shapeNamed(NAME_AT_ARGUMENT_QUOTE)
+      ? [line.secret]
+      : []
+  );
+  return trace.map((observation) => {
+    const outcome = observation.value as Outcome<string>;
+    if (!("returned" in outcome)) return observation;
+    return {
+      ...observation,
+      value: { returned: outcome.returned.replace(REDACTED_MARK, `${REDACTED_MARK} ${secret}`) },
+    };
+  });
+}
+
+/**
  * What a redacted note must look like: each ordinary line as it was, and on a credential's line
  * the text before the credential and what its shape keeps, around what may stand where the value
  * was, joined by the note's line breaks. Behind a value that reads on past its line
@@ -1164,9 +1242,10 @@ oracleProperty({
       'For every note of ordinary lines and documented credentials (provider keys, Slack webhooks, user:pass@, Bearer, signed-URL sig=, JWTs, PEM blocks, name=value and name: value pairs, cookie headers, and a cookie header in a shell argument with what the shell joins onto it: a word or a quoted segment glued behind its closing quote, `curl -H "Cookie: sid=x","<value>"`), each after a non-word character with its value on its key\'s line (or, in raw text, as the first word of the next line), redactSecretLike leaves no six-character run of any secret. A note may also be JSON-escaped once or twice (JSON.stringify of it, as a quoted tool result reads). That holds on an indented line under a key that ends the line above too: a key pair there is that key\'s nested value (YAML `token:` over `  api_key: <value>`), not the value itself.',
     authority:
       "memorySecretRedaction.ts: redactSecretLike's JSDoc (\"Replaces common credential shapes with `[redacted]`\") and the shape comments on STANDALONE_SECRET_PATTERNS, SECRET_KEY_VALUE_PATTERN and the cookie header. The nested key: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word." +
-      JSON_AUTHORITY,
+      JSON_AUTHORITY +
+      BELOW_AN_OPEN_VALUE_AUTHORITY,
     limits:
-      'No word character, `_` or `-` right before a credential ("ordinary text stays" owns those that stay readable). No more than two JSON layers.',
+      "No word character, `_` or `-` right before a credential (\"ordinary text stays\" owns those that stay readable). A curl cookie whose single-quoted argument opens right before the header's name (`curl -H 'Cookie:''password='\\n'' <value>`), on a line below a quoted value that no quote of its kind closes on its own line (a cookie header behind a key's value of punctuation in a JSON-escaped note, or a value in a single-quoted shell argument that no `'` closes on its line, in a note escaped twice), is not promised: the value above closes at that quote and takes the header's name, as on main. No more than two JSON layers.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -1187,6 +1266,7 @@ oracleProperty({
       "cookie header behind a key's value",
       "key's value across a line break in or around a cookie header",
       "key's quoted value at a curl argument's quote",
+      "curl cookie below a value that reads on past its line",
     ],
     constructed: [
       // Each shell word behind a cookie header's close, before an ordinary line it must not take.
@@ -1334,6 +1414,18 @@ oracleProperty({
           build: (): NoteHistory => linesOfShapes(group.shapes, layers),
         }))
       ),
+      // Such a curl cookie whose single-quoted argument opens right before the header's name, below
+      // a value that reads on past its line, where the law does not promise it, and below the same
+      // line where its value closes on its line, where it must go.
+      ...ABOVE_A_NAME_AT_ARGUMENT_QUOTE.map(({ above, layers, readsOn }) => ({
+        name: belowAValue(above, layers),
+        enters: [
+          "key's quoted value at a curl argument's quote",
+          ...(readsOn ? ["curl cookie below a value that reads on past its line"] : []),
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes([above, NAME_AT_ARGUMENT_QUOTE], layers),
+      })),
       // A curl cookie behind a key's quoted value that holds a header name, whose value the header
       // inside the key's value hides: the curl cookie's value goes with the word glued to it.
       ...[0, 1, 2].map((layers) => ({
@@ -1489,14 +1581,27 @@ oracleProperty({
     )
       ? ["key's quoted value at a curl argument's quote"]
       : []),
+    ...(unpromisedSecrets(plan.lines, plan.layers).length > 0
+      ? ["curl cookie below a value that reads on past its line"]
+      : []),
   ],
-  // The model: the secrets the note's credentials carry.
-  model: (plan) => plan.lines.flatMap((line) => (line.kind === "credential" ? [line.secret] : [])),
+  // The model: the secrets the note's credentials carry, but those the law's limit does not promise.
+  model: (plan) => {
+    const unpromised = new Set(unpromisedSecrets(plan.lines, plan.layers));
+    return plan.lines.flatMap((line) =>
+      line.kind === "credential" && !unpromised.has(line.secret) ? [line.secret] : []
+    );
+  },
   driver: driveNote,
-  check: (_plan, observations, secrets) => {
+  check: (plan, observations, secrets) => {
     const result = returnedOrThrew<string>(observations, "redactSecretLike", "secrets go");
     if ("verdict" in result) return result.verdict;
-    const run = leakedRun(result.value, secrets);
+    // An unpromised secret that stays is not read as a run of a promised one: bodies can share runs.
+    const shown = unpromisedSecrets(plan.lines, plan.layers).reduce(
+      (text, secret) => text.split(secret).join(" "),
+      result.value
+    );
+    const run = leakedRun(shown, secrets);
     return run === undefined
       ? pass
       : violation(
@@ -1535,6 +1640,20 @@ oracleProperty({
           };
         }),
     },
+    // A check that waives the curl cookie whose single-quoted argument opens right before the
+    // header's name where no value above it reads on past its line: alone, and below the same lines
+    // where their values close on their lines.
+    ...[
+      `keys at the quotes of curl arguments, ${AT_A_GLUED_SEGMENT_CLOSE}, escaped 2 times`,
+      ...ABOVE_A_NAME_AT_ARGUMENT_QUOTE.filter((pair) => !pair.readsOn).map((pair) =>
+        belowAValue(pair.above, pair.layers)
+      ),
+    ].map((constructed) => ({
+      name: `the curl cookie's value stays in "${constructed}"`,
+      law: "secrets go",
+      history: { constructed },
+      corrupt: showNameAtArgumentQuoteSecret,
+    })),
   ],
 });
 
