@@ -154,7 +154,6 @@ final class AppModel {
             Task { @MainActor in self?.trackListPreferences() }
         }
         list?.preferences = prefs
-    }list?.preferences = prefs
     }
 
     /// The web's notify-on-response for one workspace (WorkspaceMenuBar.tsx): off unless set true.
