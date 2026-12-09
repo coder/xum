@@ -2949,6 +2949,42 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   });
 
+  // Decision F16 A: a request that sends [CONTINUE] after a partial row marks the row before it
+  // goes out. The level decides which reasoning-only rows a request sends: at "off" a
+  // reasoning-only partial row leaves (and its sentinel with it), so here only the fold's
+  // rebuild at "high" sends the sentinel, and it must mark the row too.
+  it("a thinking fold's rebuild marks the partial row it sends [CONTINUE] after", async () => {
+    using xumHome = new DisposableTempDir("ai-service-fold-sentinel-mark");
+    const metadata = createLocalWorkspaceMetadata("fold-sentinel-mark", xumHome.path);
+    const harness = createHarness(xumHome.path, metadata, { useRequestedModelString: true });
+    spyOn(harness.historyService, "appendToHistory").mockRestore();
+    const user = createMuxMessage("user-1", "user", "continue");
+    const partial = createMuxMessage("partial-1", "assistant", "", { partial: true }, [
+      { type: "reasoning", text: "Thinking it over." },
+    ]);
+    for (const row of [user, partial]) {
+      expect((await harness.historyService.appendToHistory(metadata.id, row)).success).toBe(true);
+    }
+    const result = await harness.service.streamMessage({
+      messages: [user, partial],
+      workspaceId: metadata.id,
+      // A model whose "off" sends no thinking (Sonnet 5.5 runs "off" as low adaptive).
+      modelString: "anthropic:claude-sonnet-4-5",
+      thinkingLevel: "off",
+      activeTurnThinkingOverride: { pending: "high" },
+    });
+    expect(result.success).toBe(true);
+    // The first build leaves the row out; the fold's rebuild sends it with the sentinel.
+    expect(harness.preparedPayloadMessageIds).toEqual([
+      ["user-1"],
+      ["user-1", "partial-1", "interrupted-partial-1"],
+    ]);
+    const stored = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+    if (!stored.success) throw new Error(stored.error);
+    const row = stored.data.find((message) => message.id === "partial-1");
+    expect(row?.metadata?.interruptedSentinelSent).toBe(true);
+  });
+
   // The pre-stream thinking fold runs before the placeholder append (#7164). A refused first fold
   // returns before any row is written. A refused refold (a change written during the append)
   // deletes the placeholder it follows.
@@ -3637,6 +3673,61 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }));
     expect((await startWith()).active).toBe(false);
     expect(discarded).toEqual([main.id]);
+  });
+
+  // Decision D4 A: the request records the user row the MCP Apps context rode on. An admitted
+  // turn is prepared before its user row is appended, so that row has no history sequence yet
+  // and only the rebuild after sequencing can record it.
+  it("an admitted turn records the MCP Apps context anchor once its user row is sequenced", async () => {
+    using xumHome = new DisposableTempDir("ai-mcp-app-context-admitted");
+    const metadata = createLocalWorkspaceMetadata("mcp-app-context-admitted", xumHome.path);
+    const harness = createHarness(xumHome.path, metadata);
+    spyOn(harness.historyService, "appendToHistory").mockRestore();
+    const server = { transport: "stdio" as const, command: "dice", disabled: false };
+    harness.service.turnRequestBuilderBindings.mcpServerManager = {
+      listServers: () => Promise.resolve({ dice: server }),
+      getToolsForWorkspace: () =>
+        Promise.resolve({
+          tools: {},
+          promptDescriptors: [],
+          stats: {
+            totalTools: 0,
+            activeServerCount: 1,
+            failedServerCount: 0,
+            failedServerNames: [],
+          },
+          overridesUsed: {},
+          serversUsed: { dice: server },
+        }),
+      getMcpAppModelContexts: () =>
+        Promise.resolve([
+          {
+            toolCallId: "call-1",
+            serverName: "dice",
+            toolName: "roll",
+            text: "Rolled 4.",
+            updatedAt: 1,
+          },
+        ]),
+    } as unknown as MCPServerManager;
+    const user = createMuxMessage("user-1", "user", "newest prompt");
+    const options = {
+      messages: [user],
+      workspaceId: metadata.id,
+      modelString: "openai:gpt-5.2",
+      thinkingLevel: "off" as const,
+    };
+    const candidate = await harness.service.prepareStreamMessage(options);
+    if (!candidate.success) throw new Error(JSON.stringify(candidate.error));
+    await using request = candidate.data;
+    expect((await harness.historyService.appendToHistory(metadata.id, user)).success).toBe(true);
+    expect((await request.start(options)).success).toBe(true);
+
+    const stored = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+    if (!stored.success) throw new Error(stored.error);
+    expect(stored.data.find((row) => row.id === "user-1")?.metadata?.mcpAppContextHash).toEqual(
+      expect.any(String)
+    );
   });
 
   it("sends MCP Apps model context right before the newest user message, not in the system prompt", async () => {
