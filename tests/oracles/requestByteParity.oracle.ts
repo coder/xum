@@ -712,13 +712,26 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
     enters: ["a row over 1 MB", "tool media"],
     history: chat([turn([step(["file_read_huge", "attach_file"])])]),
   },
+  // Calibrations run on a history that passes today, so each rejection is the corruption's.
+  "MCP results with their server identity": {
+    enters: ["an MCP image"],
+    history: chat([turn([step(["mcp_text", "mcp_image"])])]),
+  },
 };
 
-const constructedFor = (names: string[]) =>
+/**
+ * A property's constructed histories. Each names only the states the property requires: a state
+ * it merely counts is measured, and a constructed history may name only required ones.
+ */
+const constructedFor = (names: string[], required: string[]) =>
   names.map((name) => {
     const entry = CONSTRUCTED[name];
     if (entry === undefined) throw new Error(`no constructed history ${name}`);
-    return { name, enters: entry.enters, build: (): ChatHistory => entry.history };
+    return {
+      name,
+      enters: entry.enters.filter((state) => required.includes(state)),
+      build: (): ChatHistory => entry.history,
+    };
   });
 
 // ---------------------------------------------------------------------------------------------
@@ -818,7 +831,7 @@ const generated = (required: string[], constructed: string[]) => ({
   fixedSeeds: [24],
   bases: 1,
   ...statesFor(required),
-  constructed: constructedFor(constructed),
+  constructed: constructedFor(constructed, required),
 });
 
 const AUTHORITY_REPEAT = `anthropicThinkingReplay.ts: "Rule for every prompt-cache fix: the next turn's rebuild sends the bytes the turn sent"; providerOutputSanitization.ts: "The next turn must repeat the exact bytes"; promptCachePrefix.inTurnVsRebuild.test.ts: "the next turn's first request repeats the previous turn's LAST step request (system, tools and every message), then appends"; mcpModelOutput.ts: "That rewrote the tool_result bytes at the next turn: the prompt cache missed from there"; messagePipeline.ts: "Restore each assistant row's step boundaries, so the rebuild splits messages where the in-turn steps did (prompt-cache prefix)".`;
@@ -886,7 +899,7 @@ oracleProperty({
     {
       name: "an MCP result replayed without its server mark",
       law: L1,
-      history: { constructed: "an MCP call without a server identity (F9)" },
+      history: { constructed: "MCP results with their server identity" },
       corrupt: (trace) => editBody(trace, 1, 0, unmarkedMcp),
     },
   ],
@@ -1002,6 +1015,7 @@ oracleProperty({
       "MCP Apps context (F5)",
       "a Stop, then a user message",
       "a row over 1 MB, and tool media",
+      "a model echo of a quoted label (F13)",
     ]
   ),
   ...shared,
@@ -1011,7 +1025,7 @@ oracleProperty({
     {
       name: "a step that opens with a call merged into the step before",
       law: L3,
-      history: { constructed: "a run of no-progress polls (F4)" },
+      history: { constructed: "a model echo of a quoted label (F13)" },
       corrupt: (trace) => editBody(trace, 1, 0, mergedSteps),
     },
   ],
