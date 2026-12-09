@@ -32,8 +32,8 @@ struct ArtifactShelfTests {
         }
     }
 
-    private func store(_ server: Server, workspace: String = "w") -> WorkspaceInfoStore {
-        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
+    private func store(_ server: Server, workspace: String = "w", base: String = "http://127.0.0.1:9/") -> WorkspaceInfoStore {
+        let client = APIClient(baseURL: URL(string: base)!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
         return WorkspaceInfoStore(workspaceId: workspace, client: client)
     }
 
@@ -99,6 +99,19 @@ struct ArtifactShelfTests {
         #expect(!written.contains(["n": .number(2)]), "A queued state is replaced, not sent after a newer one")
         let events = server.events
         #expect(events.lastIndex(of: "end artifacts/setState")! < events.firstIndex(of: "start artifacts/getState")!)
+    }
+
+    @Test func stateWritesNeverCrossToAnotherServer() async throws {
+        let a = Server([:], delay: ["artifacts/setState": .milliseconds(200)])
+        let b = Server([:])
+        let storeA = store(a, workspace: "w-same", base: "http://127.0.0.1:9/")
+        let storeB = store(b, workspace: "w-same", base: "http://127.0.0.2:9/")
+        storeA.setArtifactState("a.html", ["from": "a"])
+        storeB.setArtifactState("a.html", ["from": "b"])
+        _ = await storeA.artifactState("a.html")
+        _ = await storeB.artifactState("a.html")
+        #expect(a.bodies("artifacts/setState").map { $0["state"] } == [["from": "a"]])
+        #expect(b.bodies("artifacts/setState").map { $0["state"] } == [["from": "b"]])
     }
 
     @Test func sendInteractionCarriesTheArtifactPathTextAndData() async throws {

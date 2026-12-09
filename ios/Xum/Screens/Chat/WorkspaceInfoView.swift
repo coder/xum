@@ -794,10 +794,13 @@ struct SandboxedWebView: UIViewRepresentable {
     /// waits for the user's tap (ArtifactInteractions).
     private final class BridgeHandler: NSObject, WKScriptMessageHandler {
         let host: ArtifactBridge.Host
+        /// The page can post to the handler directly, past the shim's throttle, so the rate is
+        /// enforced here, before any parsing, malformed posts included (the web's frameDocumentChannel).
+        private var limiter = ArtifactBridge.RateLimiter()
         init(_ host: ArtifactBridge.Host) { self.host = host }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.frameInfo.isMainFrame, let parsed = ArtifactBridge.message(message.body) else { return }
+            guard message.frameInfo.isMainFrame, limiter.allow(), let parsed = ArtifactBridge.message(message.body) else { return }
             host.onMessage(parsed)
         }
     }

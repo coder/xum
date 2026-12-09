@@ -296,7 +296,8 @@ final class WorkspaceInfoStore {
     }
     private static var stateWrites: [String: StateWrites] = [:]
 
-    private func stateKey(_ path: String) -> String { workspaceId + "\u{0}" + path }
+    /// Keyed by server too: two servers can hold the same workspace ID and path.
+    private func stateKey(_ path: String) -> String { [client.baseURL.absoluteString, workspaceId, path].joined(separator: "\u{0}") }
 
     func setArtifactState(_ path: String, _ state: JSONValue) {
         let key = stateKey(path)

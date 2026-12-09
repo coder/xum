@@ -78,6 +78,44 @@ struct ArtifactBridgeTests {
         #expect(ArtifactBridge.message(#"{"type":"setState","state":null}"#) == .setState(.null))
     }
 
+    @Test func savedStateKeepsEveryJSONKeyIncludingProto() async throws {
+        let page = "<!doctype html><p>x</p>"
+        let view = await load(page, state: ["__proto__": ["saved": .bool(true)], "normal": .number(1)]) { _ in }
+        let json = try await view.evaluateJavaScript("JSON.stringify(window.xum.state)") as? String
+        #expect(JSONValue.parse(Data((json ?? "").utf8)) == ["__proto__": ["saved": .bool(true)], "normal": .number(1)])
+    }
+
+    @Test func postsPastTheWebsRateAreDroppedBeforeParsing() async throws {
+        var messages: [ArtifactBridge.Message] = []
+        let page = """
+        <!doctype html><script>
+        const h = window.webkit.messageHandlers.\(ArtifactBridge.handlerName);
+        for (let i = 0; i < 5; i++) h.postMessage('not json');
+        for (let i = 0; i < 30; i++) h.postMessage(JSON.stringify({ type: 'setState', state: { i } }));
+        </script>
+        """
+        _ = await load(page, state: nil) { messages.append($0) }
+        try await Task.sleep(for: .milliseconds(300))
+        // Malformed posts count too: 20 per second in all.
+        #expect(messages.count == ArtifactBridge.maxMessagesPerSecond - 5)
+    }
+
+    @Test func rateLimiterOpensAgainAfterItsWindow() {
+        var now = ContinuousClock.Instant.now
+        var limiter = ArtifactBridge.RateLimiter(now: now)
+        let allowed = (0...ArtifactBridge.maxMessagesPerSecond).map { _ in limiter.allow(at: now) }
+        #expect(allowed == Array(repeating: true, count: ArtifactBridge.maxMessagesPerSecond) + [false])
+        now += .seconds(1)
+        let reopened = limiter.allow(at: now)
+        #expect(reopened)
+    }
+
+    @Test func anOversizedBodyIsDroppedBeforeItIsParsed() {
+        let padded = String(repeating: " ", count: ArtifactBridge.rawMaxBytes) + #"{"type":"send","text":"hi"}"#
+        #expect(ArtifactBridge.message(padded) == nil)
+        #expect(ArtifactBridge.message(#"{"type":"send","text":"hi"}"#) == .send(text: "hi", data: nil))
+    }
+
     // MARK: - Confirm strip
 
     @Test func aPageSendWaitsForTheUsersArmedTap() async {

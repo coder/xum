@@ -12,6 +12,27 @@ enum ArtifactBridge {
     static let jsonMaxBytes = 16 * 1024
     /// ARTIFACT_STATE_POST_INTERVAL_MS: the page posts its state at most this often.
     static let statePostIntervalMs = 250
+    /// ARTIFACT_BRIDGE_MAX_MESSAGES_PER_SECOND.
+    static let maxMessagesPerSecond = 20
+    /// Above any body that can pass the caps below (text escaped at 6 bytes a unit, plus data).
+    static let rawMaxBytes = 64 * 1024
+
+    /// The web's createBridgeRateLimiter: at most `maxMessagesPerSecond` posts per fixed window.
+    struct RateLimiter {
+        private var windowStart: ContinuousClock.Instant
+        private var count = 0
+
+        init(now: ContinuousClock.Instant = .now) { windowStart = now }
+
+        mutating func allow(at now: ContinuousClock.Instant = .now) -> Bool {
+            if now - windowStart >= .seconds(1) {
+                windowStart = now
+                count = 0
+            }
+            count += 1
+            return count <= ArtifactBridge.maxMessagesPerSecond
+        }
+    }
 
     enum Message: Equatable {
         case send(text: String, data: JSONValue?)
@@ -28,7 +49,7 @@ enum ArtifactBridge {
     /// Parses a message the page posted. The page's script can post anything to the handler,
     /// not only through the shim, so every field is checked here, with the web's caps.
     static func message(_ body: Any) -> Message? {
-        guard let text = body as? String, let json = JSONValue.parse(Data(text.utf8)) else { return nil }
+        guard let text = body as? String, text.utf8.count <= rawMaxBytes, let json = JSONValue.parse(Data(text.utf8)) else { return nil }
         switch json["type"]?.string {
         case "send":
             guard let text = json["text"]?.string, (1...sendTextMaxChars).contains(text.utf16.count) else { return nil }
@@ -52,14 +73,17 @@ enum ArtifactBridge {
     /// The shim, run at document start in the main frame. It keeps the handler it found, so a
     /// page that replaces `window.webkit` later cannot redirect the shim's posts.
     static func script(state: JSONValue?, theme: String) -> String {
+        // A JSON string for JSON.parse, as the web does: as an object literal, an own
+        // `__proto__` key would set the prototype instead of staying a data property.
         let stateJSON = String(decoding: (try? JSONEncoder().encode(state ?? .null)) ?? Data("null".utf8), as: UTF8.self)
+        let stateLiteral = String(decoding: (try? JSONEncoder().encode(stateJSON)) ?? Data(#""null""#.utf8), as: UTF8.self)
         let themeJSON = String(decoding: (try? JSONEncoder().encode(theme)) ?? Data(#""dark""#.utf8), as: UTF8.self)
         return """
         (() => {
           const handler = window.webkit.messageHandlers.\(handlerName);
           const post = (message) => handler.postMessage(JSON.stringify(message));
           const theme = \(themeJSON);
-          let state = \(stateJSON);
+          let state = JSON.parse(\(stateLiteral));
           const clone = (value) => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
           const announce = () => window.dispatchEvent(new CustomEvent("xumstatechange", { detail: { state: clone(state) } }));
           const api = {};
