@@ -763,7 +763,7 @@ final class AppModel {
             unsavedDrafts[workspaceId] = nil
             s.draft.carryOver(u.draft)
         }
-        if let f = sendingFirstMessages[workspaceId], f.serverID == servers.currentID { s.showFirstSend(f.sendId, text: f.text) }
+        if let f = sendingFirstMessages[workspaceId], f.serverID == servers.currentID { s.showFirstSend(f.sendId, text: f.text, tappedAt: f.tappedAt) }
         s.start()
         return s
     }
@@ -870,6 +870,7 @@ final class AppModel {
                          model: String, agentId: String, thinking: ThinkingLevel, selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
+        let tappedAt = Date()
         var body: [String: JSONValue] = ["projectPath": .string(projectPath)]
         if let trunk { body["trunkBranch"] = .string(trunk) }
         // Worktree needs a server-side srcBaseDir, so omit it and let the project default apply.
@@ -881,7 +882,7 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create workspace")
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
     }
 
@@ -900,6 +901,7 @@ final class AppModel {
         var sendId: String
         var text: String
         var serverID: String?
+        var tappedAt: Date
     }
     private var sendingFirstMessages: [String: SendingFirstMessage] = [:]
 
@@ -917,11 +919,11 @@ final class AppModel {
     /// `serverID` is the server `c` belongs to, read before the create call: a switch while it
     /// ran would otherwise tag an unsent message with the other server.
     private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ message: String, model: String, agentId: String, thinking: ThinkingLevel,
-                                selection: [String: JSONValue]) {
+                                selection: [String: JSONValue], tappedAt: Date) {
         // `selection`: the reasoning, speed and Auto options (AgentDefaults.Selection.sendOptions).
         let opts = selection.merging(["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]) { _, new in new }
         let sendId = UUID().uuidString.lowercased()
-        sendingFirstMessages[id] = SendingFirstMessage(sendId: sendId, text: message, serverID: serverID)
+        sendingFirstMessages[id] = SendingFirstMessage(sendId: sendId, text: message, serverID: serverID, tappedAt: tappedAt)
         Task {
             let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts, sendId: sendId)
             sendingFirstMessages[id] = nil
@@ -937,9 +939,10 @@ final class AppModel {
               selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
+        let tappedAt = Date()
         let res = try await c.call("workspace/fork", ["sourceWorkspaceId": .string(sourceId), "pendingAutoTitle": true])
         guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Could not fork") }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
     }
 
@@ -947,12 +950,13 @@ final class AppModel {
                        selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
+        let tappedAt = Date()
         _ = projectPath
         let res = try await c.call("workspace/createScratch", ["title": .string(String(message.prefix(48)))])
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
     }
 }

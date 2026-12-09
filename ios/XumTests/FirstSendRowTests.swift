@@ -10,6 +10,8 @@ private final class CreationBackend: @unchecked Sendable {
     private var replied = false
     private let replies = AsyncStream<String>.makeStream()
     private let chat = AsyncThrowingStream<Data, Error>.makeStream()
+    /// How long `workspace/create` takes: the first send's tap comes before it.
+    var createDelay: Duration = .zero
 
     var sendId: String? { lock.withLock { sent?["options"]?["sendId"]?.string } }
     var answered: Bool { lock.withLock { replied } }
@@ -30,6 +32,7 @@ private final class CreationBackend: @unchecked Sendable {
     func answer(_ req: URLRequest) async -> (Int, String) {
         switch req.url?.path {
         case "/api/workspace/create":
+            try? await Task.sleep(for: createDelay)
             return (200, #"{"success":true,"metadata":{"id":"ws1","name":"ws1","projectPath":"/p/app","projectName":"app"}}"#)
         case "/api/workspace/sendMessage":
             lock.withLock { sent = req.httpBody.flatMap { JSONValue.parse($0) } }
@@ -125,6 +128,40 @@ struct FirstSendRowTests {
         #expect(transcript(chat).map(\.sending) == [false])
     }
 
+    /// The status line says "Starting…" from the Send tap, as for a composer send, and the
+    /// server's turn keeps that start (TurnClockTests): the label never jumps or counts back.
+    @Test func theStatusLineCountsFromTheTapThroughTheServersTurn() async throws {
+        let backend = CreationBackend()
+        backend.createDelay = .milliseconds(300)
+        let app = model(backend)
+        let tapped = Date()
+        let id = try await create(app)
+        let created = Date()
+        let chat = try #require(app.chatStore(id))
+        #expect(chat.isStreaming)
+        let start = try #require(chat.turnStartedAt)
+        #expect(start >= tapped && start < created.addingTimeInterval(-0.2))
+        await wait { backend.sendId != nil }
+        let sendId = try #require(backend.sendId)
+        backend.emit(["type": "caught-up"])
+        await wait { chat.caughtUp }
+        #expect(chat.isStreaming && chat.turnStartedAt == start)
+        backend.emit(userRow(sendId))
+        await wait { !chat.messages.isEmpty }
+        #expect(chat.isStreaming && chat.turnStartedAt == start)
+        backend.emit(["type": "stream-lifecycle", "phase": "preparing", "hadAnyOutput": false])
+        await wait { chat.preparing }
+        #expect(chat.turnStartedAt == start)
+        backend.emit(["type": "stream-start", "messageId": "a1", "model": "m", "historySequence": 2,
+                      "startTime": .number(Date().timeIntervalSince1970 * 1000)])
+        await wait { chat.streamingMessageId != nil }
+        #expect(chat.isStreaming && chat.turnStartedAt == start)
+        backend.emit(["type": "stream-end", "messageId": "a1", "metadata": [:]])
+        backend.emit(["type": "stream-lifecycle", "phase": "idle", "hadAnyOutput": true])
+        await wait { !chat.isStreaming }
+        #expect(chat.turnStartedAt == nil)
+    }
+
     @Test func aRefusedFirstMessageLeavesTheTranscriptForTheComposer() async throws {
         let backend = CreationBackend()
         let app = model(backend)
@@ -133,9 +170,11 @@ struct FirstSendRowTests {
         backend.emit(["type": "caught-up"])
         await wait { chat.caughtUp && backend.sendId != nil }
         #expect(transcript(chat).map(\.sending) == [true])
+        #expect(chat.isStreaming)
         backend.reply(#"{"success":false,"error":"Model not available"}"#)
         await wait { chat.sendingMessages.isEmpty }
         #expect(transcript(chat).isEmpty)
+        #expect(!chat.isStreaming && chat.turnStartedAt == nil)
         let unsent = try #require(app.takeUnsentFirstMessage(id))
         #expect(unsent.text == "Fix the flaky test" && unsent.reason == "Model not available")
     }
