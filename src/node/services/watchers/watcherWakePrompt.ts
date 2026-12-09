@@ -60,7 +60,7 @@ export function buildWatcherWakePrompt(
 ): string {
   const paused = [...capsReached].map(
     ([watcher, cap]) =>
-      `Watcher "${watcher}" is paused after ${cap} wakes in 24 h. Fix its filter, then arm it again.`
+      `Watcher "${watcher}" is paused after ${cap} wakes in 24 h. Fix its filter, then arm it again; the cap still counts these wakes.`
   );
   return [
     "A durable watcher needs you. Continue from this event.",
