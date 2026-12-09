@@ -452,7 +452,7 @@ final class WorkspaceInfoStore {
     }
 
     /// A remote row checks out its short name: git's dwim then creates the local branch.
-    static func shortRemoteBranch(_ ref: String) -> String {
+    nonisolated static func shortRemoteBranch(_ ref: String) -> String {
         guard let slash = ref.firstIndex(of: "/") else { return ref }
         return String(ref[ref.index(after: slash)...])
     }
