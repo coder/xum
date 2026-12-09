@@ -295,9 +295,14 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             ids.append(row.id)
         }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
+        for id in changed { toolFramesInRow.removeValue(forKey: id) }
         rows = byID
         scroller.liveRows = Set(byID.values.filter(\.isLive).map(\.id))
         guard ids != itemIDs || !changed.isEmpty else { return }
+        if ids != itemIDs {
+            let live = Set(ids)
+            toolFramesInRow = toolFramesInRow.filter { live.contains($0.key) }
+        }
         var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
         snapshot.appendSections([0])
         snapshot.appendItems(ids)
@@ -399,14 +404,15 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         // synchronously inside `scrollToItem` (or right after while self-sizing) pins back to the end.
         scroller.holdPlace()
 
-        if let toolCallId, let frameInRow = toolFramesInRow[id]?[toolCallId] {
-            scrollToToolFrame(rowId: id, frameInRow: frameInRow, animated: animated)
-            return
-        }
         if let toolCallId {
-            // Bring the owning row on screen so SwiftUI lays out the expanded tool card and
-            // reports `toolCallId`'s frame, then `recordToolFrame` refines the offset to that tool.
+            // Keep pendingToolScroll armed even when a cached frame exists: if the cell was
+            // offscreen across a width or content change, or expands its steps card on mount,
+            // the fresh geometry reported after mounting will refine the offset to the current frame.
             pendingToolScroll = (id, toolCallId, animated)
+            if let frameInRow = toolFramesInRow[id]?[toolCallId] {
+                scrollToToolFrame(rowId: id, frameInRow: frameInRow, animated: animated)
+                return
+            }
         }
 
         if animated {
@@ -458,6 +464,10 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             insets: collectionView.adjustedContentInset
         )
         guard signature != lastLayout else { return }
+        if let previous = lastLayout, abs(previous.boundsSize.width - signature.boundsSize.width) > 0.5 {
+            // Width changes rewrap text and shift tool Y positions inside every offscreen cell.
+            toolFramesInRow.removeAll()
+        }
         lastLayout = signature
         isHandlingLayout = true
         defer { isHandlingLayout = false }

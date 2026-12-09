@@ -160,6 +160,22 @@ struct TranscriptCollectionTests {
         // rather than centering the ~2500pt cell.
         #expect(cv.contentOffset.y < 300,
                 "expected tool-anchored reveal near top of tall message, got offset \(cv.contentOffset.y)")
+
+        // Narrow the window width so the top prose wraps taller, pushing the tool further down,
+        // and verify revealing again invalidates stale cached geometry and scrolls to the updated frame.
+        window.frame = CGRect(x: 0, y: 0, width: 320, height: 678)
+        cv.setNeedsLayout()
+        cv.layoutIfNeeded()
+        try await Task.sleep(for: .seconds(0.3))
+        controller.scrollToEnd(animated: false)
+        try await Task.sleep(for: .seconds(0.2))
+        let narrowBottom = cv.contentOffset.y
+        #expect(narrowBottom > 600)
+
+        controller.revealRow("tall-msg", toolCallId: "tc-target", animated: false)
+        try await Task.sleep(for: .seconds(0.3))
+        #expect(cv.contentOffset.y < narrowBottom - 400,
+                "expected tool-anchored reveal after width change to scroll back near top, got \(cv.contentOffset.y) vs bottom \(narrowBottom)")
     }
 
     @Test func repeatedRevealNonceReexpandsCollapsedToolGroupCard() async throws {
