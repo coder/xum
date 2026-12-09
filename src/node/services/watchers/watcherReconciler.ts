@@ -28,6 +28,7 @@ import {
   buildWatcherWakeMetadata,
   buildWatcherWakePrompt,
   watcherWakeContext,
+  type WatcherWakeContext,
 } from "./watcherWakePrompt";
 
 const WATCHER_TICK_MS = 30_000;
@@ -79,8 +80,7 @@ export interface WatcherReconcilerDeps {
     prompt: string,
     metadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
     onAccepted: () => Promise<void>,
-    /** Used when the prompt cache is cold; a warm one always keeps the full context. */
-    context: WatcherWake["wake"]["context"]
+    wakeContext: WatcherWakeContext
   ): Promise<"in-flight" | "deferred">;
   /** Records a "watcher.ended" row, the one trace of an end that wakes nobody. */
   timeline?: Pick<TimelineRecorder, "record">;

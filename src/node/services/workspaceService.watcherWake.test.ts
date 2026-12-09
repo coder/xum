@@ -6,11 +6,15 @@ import { Ok } from "@/common/types/result";
 
 import type { AgentSession } from "./agentSession";
 import { createTestHistoryService } from "./testHistoryService";
-import { WATCHER_RESET_BOUNDARY_MESSAGE } from "./watchers/watcherWakePrompt";
+import type { WatcherWakeContext } from "./watchers/watcherWakePrompt";
 import { createMockAIService, createWorkspaceServiceForTest } from "./workspaceService.testHarness";
 
 const WORKSPACE = "watcher-owner";
 const MODEL = "anthropic:claude-sonnet-5-5";
+const RESET: WatcherWakeContext = {
+  mode: "reset",
+  resetBoundaryText: "Watcher wake context reset.",
+};
 const METADATA: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> = {
   type: "bash-monitor-wake",
   records: [],
@@ -91,14 +95,14 @@ describe("WorkspaceService.dispatchWatcherWake", () => {
       "wake prompt",
       METADATA,
       onAccepted,
-      "reset"
+      RESET
     );
 
     expect(outcome).toBe("in-flight");
     expect(h.sent).toEqual([]);
     expect(h.appendBoundary).toHaveBeenCalledTimes(1);
     const [params] = h.appendBoundary.mock.calls[0];
-    expect(params.boundaryText).toBe(WATCHER_RESET_BOUNDARY_MESSAGE);
+    expect(params.boundaryText).toBe(RESET.resetBoundaryText);
     expect(params.pendingFollowUp.text).toBe("wake prompt");
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
@@ -112,7 +116,7 @@ describe("WorkspaceService.dispatchWatcherWake", () => {
       "wake prompt",
       METADATA,
       onAccepted,
-      "reset"
+      RESET
     );
 
     expect(outcome).toBe("in-flight");
@@ -133,7 +137,7 @@ describe("WorkspaceService.dispatchWatcherWake", () => {
       "wake prompt",
       METADATA,
       onAccepted,
-      "reset"
+      RESET
     );
 
     expect(outcome).toBe("deferred");
@@ -145,7 +149,7 @@ describe("WorkspaceService.dispatchWatcherWake", () => {
   test("a busy workspace defers the wake without reading its history", async () => {
     const h = await createWatcherWakeHarness(10 * 60_000, { streaming: true });
 
-    await h.service.dispatchWatcherWake(WORKSPACE, "wake prompt", METADATA, mock(), "reset");
+    await h.service.dispatchWatcherWake(WORKSPACE, "wake prompt", METADATA, mock(), RESET);
 
     expect(h.historyReads).not.toHaveBeenCalled();
   });

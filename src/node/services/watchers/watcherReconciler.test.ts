@@ -67,6 +67,8 @@ interface Harness {
   wakes: string[];
   /** The wake card records of each delivered wake. */
   wakeCards: Array<Array<{ filter?: string; filterExclude?: boolean }>>;
+  /** The reset boundary text each delivered wake would start from. */
+  resetBoundaries: string[];
   setNow(ms: number): void;
   /** `held`: a delivery that waits for it before its wake is accepted. */
   deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void>; offers: number };
@@ -103,6 +105,7 @@ function createHarness(): Harness {
   const launchFailures: Harness["launchFailures"] = [];
   const wakes: string[] = [];
   const wakeCards: Harness["wakeCards"] = [];
+  const resetBoundaries: string[] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight", offers: 0 };
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
@@ -129,13 +132,14 @@ function createHarness(): Harness {
       },
     },
     workspaceState: () => workspace.state,
-    deliverWake: async (_workspaceId, prompt, metadata, onAccepted) => {
+    deliverWake: async (_workspaceId, prompt, metadata, onAccepted, wakeContext) => {
       deliver.offers++;
       if (deliver.outcome === "deferred") return "deferred";
       await deliver.held;
       // What the model reads: the prompt and the matched lines its tool result carries.
       wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
       wakeCards.push(metadata.records);
+      resetBoundaries.push(wakeContext.resetBoundaryText);
       await onAccepted();
       return "in-flight";
     },
@@ -163,6 +167,7 @@ function createHarness(): Harness {
     launchFailures,
     wakes,
     wakeCards,
+    resetBoundaries,
     deliver,
     workspace,
     timeline,
@@ -803,6 +808,19 @@ describe("WatcherReconciler", () => {
 
     expect(h.wakes).toHaveLength(1);
     expect(h.wakes[0].match(/code 0/g)).toHaveLength(1);
+  });
+
+  test.each([
+    { label: "without a note", note: undefined, pointsAtNote: false },
+    { label: "with a note", note: "Read ci.md first", pointsAtNote: true },
+  ])("the reset boundary of a wake $label points at a note only if it has one", async (row) => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ wake: { context: "reset", note: row.note } }));
+    h.processes.exit("bash_ci_1", 0);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.resetBoundaries).toHaveLength(1);
+    expect(h.resetBoundaries[0].includes("note")).toBe(row.pointsAtNote);
   });
 
   test("arming the same name again keeps the wakes that count toward the wake cap", async () => {

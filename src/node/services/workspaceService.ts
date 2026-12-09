@@ -476,7 +476,7 @@ import {
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
 import type { WatcherWorkspaceState } from "@/node/services/watchers/watcherReconciler";
-import { WATCHER_RESET_BOUNDARY_MESSAGE } from "@/node/services/watchers/watcherWakePrompt";
+import type { WatcherWakeContext } from "@/node/services/watchers/watcherWakePrompt";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -3472,8 +3472,9 @@ export class WorkspaceService
     prompt: string,
     muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
     onAccepted: () => Promise<void>,
-    context: HeartbeatContextMode
+    wakeContext: WatcherWakeContext
   ): Promise<BashMonitorWakeDispatchOutcome> {
+    const context = wakeContext.mode;
     const dispatch: BashMonitorWakeDispatch = {
       ownerWorkspaceId: workspaceId,
       prompt,
@@ -3504,7 +3505,7 @@ export class WorkspaceService
             muxMetadata,
             dispatchOptions: { requireIdle: true },
           },
-          resetBoundaryText: WATCHER_RESET_BOUNDARY_MESSAGE,
+          resetBoundaryText: wakeContext.resetBoundaryText,
           compactingStatus: { emoji: "👀", message: "Compacting before a watcher wake..." },
           onAccepted: async () => {
             accepted = true;

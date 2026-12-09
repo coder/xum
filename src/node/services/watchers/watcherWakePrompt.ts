@@ -5,8 +5,8 @@ import { toWatcherTaskId } from "@/node/services/tools/taskId";
 import type { WatcherEndCause } from "./watcherReconciler";
 import type { WatcherWake } from "./watcherStore";
 
-export const WATCHER_RESET_BOUNDARY_MESSAGE =
-  "Watcher wake context reset. Earlier chat history is preserved on disk, but this wake and the requests after it start from this boundary. Use the watcher's note to find what you need.";
+const WATCHER_RESET_BOUNDARY_MESSAGE =
+  "Watcher wake context reset. Earlier chat history is preserved on disk, but this wake and the requests after it start from this boundary.";
 
 /** The call a watcher wake's matched lines reach the model through (see replayWatcherOutputAsToolResults). */
 export const WATCHER_OUTPUT_TOOL_NAME = "read_watcher_output";
@@ -105,9 +105,20 @@ export function buildWatcherWakeMetadata(
   };
 }
 
+export interface WatcherWakeContext {
+  /** Used when the prompt cache is cold; a warm one always keeps the full context. */
+  mode: WatcherWake["wake"]["context"];
+  /** What a reset wake starts from; it points at a note only when the wake has one. */
+  resetBoundaryText: string;
+}
+
 /** The context of one wake turn: the most any of its watchers asked for (normal, compact, reset). */
-export function watcherWakeContext(wakes: readonly WatcherWake[]): WatcherWake["wake"]["context"] {
+export function watcherWakeContext(wakes: readonly WatcherWake[]): WatcherWakeContext {
   const asked = new Set(wakes.map((wake) => wake.wake.context));
-  if (asked.has("normal")) return "normal";
-  return asked.has("compact") ? "compact" : "reset";
+  const mode = asked.has("normal") ? "normal" : asked.has("compact") ? "compact" : "reset";
+  const resetBoundaryText =
+    describeNotes(wakes).length > 0
+      ? `${WATCHER_RESET_BOUNDARY_MESSAGE} Use the watcher's note to find what you need.`
+      : WATCHER_RESET_BOUNDARY_MESSAGE;
+  return { mode, resetBoundaryText };
 }
