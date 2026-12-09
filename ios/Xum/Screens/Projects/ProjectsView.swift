@@ -14,13 +14,15 @@ struct ProjectsView: View {
     struct Confirm: Identifiable {
         var project: Project
         var blockers: ProjectManagement.Blockers
+        /// The server the blockers came from: a forced removal must not reach another server.
+        var list: WorkspaceListStore
         var id: String { project.path }
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                let projects = model.list?.creatableProjects ?? []
+                let projects = model.list?.userProjects ?? []
                 if projects.isEmpty {
                     EmptyStateView("No projects", systemImage: "folder", description: "Add a folder on the server, clone a repository, or create a new project.") {
                         Button("Add Project") { adding = true }.primaryActionStyle(controlSize: .large)
@@ -52,12 +54,16 @@ struct ProjectsView: View {
                         error = "Type \"\(c.project.name)\" to delete the project and its workspaces."
                         return
                     }
-                    Task { await remove(c.project, force: true) }
+                    Task { await remove(c.project, force: true, on: c.list) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { c in
                 Text(ProjectManagement.deleteWarning(c.blockers))
             }
+        }
+        .onChange(of: model.servers.currentID) {
+            confirm = nil
+            removing.removeAll()
         }
         .sheet(isPresented: $adding) {
             // As the web's add flow: the new project opens its creation screen.
@@ -78,6 +84,10 @@ struct ProjectsView: View {
                     HStack(spacing: XumMetrics.space12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(p.name).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                            if let parent = model.list?.parentProject(of: p.path) {
+                                Text("Sub-project of \(URL(fileURLWithPath: parent).lastPathComponent)").textStyle(.caption)
+                                    .foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                            }
                             Text(p.path).textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength: 8)
@@ -119,16 +129,19 @@ struct ProjectsView: View {
         }
         guard list === model.list else { removing.remove(p.path); return }
         if blockers.total == 0 {
-            await remove(p, force: false)
+            await remove(p, force: false, on: list)
         } else {
             removing.remove(p.path)
             typed = ""
-            confirm = Confirm(project: p, blockers: blockers)
+            confirm = Confirm(project: p, blockers: blockers, list: list)
         }
     }
 
-    private func remove(_ p: Project, force: Bool) async {
-        guard let list = model.list else { return }
+    private func remove(_ p: Project, force: Bool, on list: WorkspaceListStore) async {
+        guard list === model.list else {
+            error = "The server changed. Remove the project again."
+            return
+        }
         removing.insert(p.path)
         defer { removing.remove(p.path) }
         do {

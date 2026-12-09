@@ -150,10 +150,20 @@ final class WorkspaceListStore {
     var creatableProjects: [Project] { Self.creatable(projects, configs: projectConfigs) }
 
     static func creatable(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
-        projects.filter { p in
-            let c = configs[p.path]
-            return c?["projectKind"]?.string != "system" && c?["parentProjectPath"]?.string == nil && p.path != "_scratch"
-        }
+        user(projects, configs: configs).filter { configs[$0.path]?["parentProjectPath"]?.string == nil }
+    }
+
+    /// Every project the user added, sub-projects included: the Projects sheet lists and removes
+    /// these (removing a sub-project only unlinks it).
+    var userProjects: [Project] { Self.user(projects, configs: projectConfigs) }
+
+    static func user(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
+        projects.filter { configs[$0.path]?["projectKind"]?.string != "system" && $0.path != "_scratch" }
+    }
+
+    func parentProject(of path: String) -> String? {
+        guard let parent = projectConfigs[path]?["parentProjectPath"]?.string, !parent.isEmpty else { return nil }
+        return parent
     }
 
     /// nil while the project list has not loaded the project (the server then decides).

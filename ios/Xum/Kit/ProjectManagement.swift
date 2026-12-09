@@ -96,6 +96,37 @@ enum ProjectManagement {
         }.joined(separator: "\n")
     }
 
+    /// The clone's progress output, bounded: the server streams git's output as is, so one huge
+    /// event or a long clone must not grow the phone's memory or the per-event redraw cost.
+    struct CloneLog {
+        static let maxEvent = 8 * 1024
+        static let maxRaw = 64 * 1024
+        private(set) var raw = ""
+
+        mutating func append(_ line: String) {
+            raw += line.utf8.count > Self.maxEvent ? Self.tail(line, Self.maxEvent) : line
+            guard raw.utf8.count > Self.maxRaw else { return }
+            raw = Self.tail(raw, Self.maxRaw)
+            // Start on a whole line, not the middle of one the cut went through.
+            if let nl = raw.firstIndex(of: "\n") { raw = String(raw[raw.index(after: nl)...]) }
+        }
+
+        var text: String { ProjectManagement.terminalOutput(raw) }
+
+        /// The last `bytes` UTF-8 bytes at most, cut on a scalar boundary.
+        private static func tail(_ s: String, _ bytes: Int) -> String {
+            var count = 0
+            var start = s.unicodeScalars.endIndex
+            for i in s.unicodeScalars.indices.reversed() {
+                let n = s.unicodeScalars[i].utf8.count
+                if count + n > bytes { break }
+                count += n
+                start = i
+            }
+            return String(s.unicodeScalars[start...])
+        }
+    }
+
     /// getRepoNameFromUrl: the last path segment without a query, fragment or `.git`.
     nonisolated static func repoName(_ repoUrl: String) -> String {
         var s = repoUrl.trimmingCharacters(in: .whitespacesAndNewlines)

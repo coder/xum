@@ -154,6 +154,24 @@ struct ProjectManagementTests {
             == "This will permanently delete 1 workspace. All chat transcripts and worktrees will be lost.")
     }
 
+    @Test func theCloneLogStaysBoundedAndKeepsTheNewestWholeLines() {
+        var log = ProjectManagement.CloneLog()
+        log.append(String(repeating: "x", count: 100_000))
+        #expect(log.raw.utf8.count == ProjectManagement.CloneLog.maxEvent)
+        for i in 0..<20_000 { log.append("line \(i)\n") }
+        #expect(log.raw.utf8.count <= ProjectManagement.CloneLog.maxRaw)
+        #expect(log.raw.hasSuffix("line 19999\n"))
+        #expect(log.raw.hasPrefix("line "))
+        // A multi-byte scalar is never split by the cut.
+        log.append(String(repeating: "é", count: 10_000))
+        #expect(log.raw.utf8.count <= ProjectManagement.CloneLog.maxRaw)
+        #expect(log.raw.hasSuffix("é"))
+        var progress = ProjectManagement.CloneLog()
+        progress.append("Receiving 10%\r")
+        progress.append("Receiving 90%\r")
+        #expect(progress.text == "Receiving 90%")
+    }
+
     // MARK: - Demo
 
     private func demoClient() -> APIClient {

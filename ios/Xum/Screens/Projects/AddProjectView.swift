@@ -211,12 +211,12 @@ struct AddProjectView: View {
         error = nil
         existingPath = nil
         cloneOutput = ""
-        var raw = ""
+        var log = ProjectManagement.CloneLog()
         let url = repoUrl, parent = parentDir
         cloneTask = Task {
             let outcome = await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { line in
-                raw += line
-                cloneOutput = ProjectManagement.terminalOutput(raw)
+                log.append(line)
+                cloneOutput = log.text
             }
             cloneTask = nil
             working = false
@@ -246,6 +246,7 @@ struct ServerFolderPicker: View {
     @Environment(AppModel.self) private var model
     @State private var path: String?
     @State private var folder: ProjectManagement.Folder?
+    @State private var loading = false
     @State private var error: String?
 
     var body: some View {
@@ -281,7 +282,8 @@ struct ServerFolderPicker: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Select") { if let p = folder?.path { onPick(p) } }
-                    .disabled(folder == nil)
+                    // As DirectoryPickerModal: no pick while a folder loads or after it failed.
+                    .disabled(loading || folder == nil)
             }
         }
         .task(id: path ?? start) { await load(path ?? start) }
@@ -309,12 +311,18 @@ struct ServerFolderPicker: View {
     private func join(_ base: String, _ name: String) -> String { base.hasSuffix("/") ? base + name : base + "/" + name }
 
     private func load(_ target: String) async {
-        guard let client = model.servers.currentClient else { error = "Not connected to server"; return }
+        guard let client = model.servers.currentClient else { folder = nil; error = "Not connected to server"; return }
+        loading = true
         do {
-            folder = try await ProjectManagement.listDirectory(client, path: target)
+            let listed = try await ProjectManagement.listDirectory(client, path: target)
+            guard !Task.isCancelled else { return }
+            folder = listed
             error = nil
         } catch {
+            guard !Task.isCancelled else { return }
+            folder = nil
             self.error = error.localizedDescription
         }
+        loading = false
     }
 }
