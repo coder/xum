@@ -380,7 +380,7 @@ extension DemoServer {
                 + untracked.flatMap { ["\(count($0, "added"))", $0["path"]?.string ?? ""] }
             return ran(records.map { $0 + "\0" }.joined())
         }
-        if script.contains("git diff --no-index") || script.contains(#"git diff "$b" -- "#) {
+        if script.contains("git diff --no-index") || script.contains(" -M -- ") {
             let file = files.first { script.hasSuffix("'\($0["path"]?.string ?? "")'") || script.contains("'\($0["path"]?.string ?? "")';") }
             return ran(file?["diff"]?.string ?? "")
         }

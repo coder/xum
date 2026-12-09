@@ -1,0 +1,210 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// Review notes, read marks and the diff base of the Changes tab, checked against the desktop's
+/// Review panel (diffParser.ts, DiffRenderer.tsx, review.ts, prepareMessagePayload.ts).
+@MainActor
+struct CodeReviewTests {
+    /// Answers each procedure from `reply` and records the bodies it was sent.
+    nonisolated final class Server: @unchecked Sendable {
+        private let lock = NSLock()
+        private var log: [(String, JSONValue)] = []
+        let reply: @Sendable (String, JSONValue) -> JSONValue
+
+        init(reply: @escaping @Sendable (String, JSONValue) -> JSONValue) { self.reply = reply }
+
+        func bodies(_ procedure: String) -> [JSONValue] { lock.withLock { log.filter { $0.0 == procedure }.map(\.1) } }
+        var scripts: [String] { bodies("workspace/executeBash").compactMap { $0["script"]?.string } }
+
+        func handle(_ req: URLRequest) async throws -> (Data, URLResponse) {
+            let procedure = String((req.url?.path() ?? "").dropFirst("/api/".count))
+            let body = (try? JSONDecoder().decode(JSONValue.self, from: req.httpBody ?? Data())) ?? .null
+            lock.withLock { log.append((procedure, body)) }
+            let out = try JSONEncoder().encode(reply(procedure, body))
+            return (out, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+
+    nonisolated static func bash(_ output: String) -> JSONValue { ["success": true, "output": .string(output)] }
+
+    private let diff = """
+    diff --git a/src/app.swift b/src/app.swift
+    index 1111111..2222222 100644
+    --- a/src/app.swift
+    +++ b/src/app.swift
+    @@ -3,3 +3,3 @@ func x()
+     let a = 1
+    -let b = 2
+    +let b = 3
+     let c = 4
+    @@ -20,2 +20,3 @@
+     x
+    +y
+
+    \\ No newline at end of file
+    """
+
+    private func client(_ server: Server) -> APIClient {
+        APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.handle($0) })
+    }
+
+    // MARK: - Hunks
+
+    @Test func hunksGetTheDesktopsIdsAndLineNumbers() {
+        let hunks = ReviewDiff.parse(diff, path: "fallback")
+        // Expected ids from the web's generateHunkId (node) on the same diff.
+        #expect(hunks.map(\.id) == ["hunk-449590c", "hunk-54bf774a"])
+        #expect(hunks[0].lines.map(\.oldLine) == [3, 4, nil, 5])
+        #expect(hunks[0].lines.map(\.newLine) == [3, nil, 4, 5])
+        // An empty line in a hunk is context, as on the desktop.
+        #expect(hunks[1].lines.map(\.raw) == [" x", "+y", " "])
+        #expect(ReviewDiff.hunkId(path: "docs/ü 🚀.md", oldStart: 10, newStart: 12, content: "+héllo 🚀") == "hunk-21a647b")
+    }
+
+    // MARK: - Notes
+
+    @Test func aNoteCarriesTheSelectedLinesAsTheDesktopFormatsThem() {
+        let lines = ReviewDiff.parse(diff, path: "x")[0].lines
+        let data = ReviewNote.data(filePath: "src/app.swift", lines: Array(lines[0...2]), note: "  use a constant \n")
+        #expect(data["lineRange"]?.string == "-3-4 +3-4")
+        #expect(data["selectedCode"]?.string == "3 3   let a = 1\n4   - let b = 2\n  4 + let b = 3")
+        #expect(data["selectedDiff"]?.string == " let a = 1\n-let b = 2\n+let b = 3")
+        #expect(data["oldStart"]?.int == 3 && data["newStart"]?.int == 3)
+        #expect(ReviewNote.forModel(data) == """
+        <review>
+        Re src/app.swift:-3-4 +3-4
+        ```
+        3 3   let a = 1
+        4   - let b = 2
+          4 + let b = 3
+        ```
+        > use a constant
+        </review>
+        """)
+        let added = ReviewNote.data(filePath: "f", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 9)], note: "n")
+        #expect(added["lineRange"]?.string == "+9" && added["oldStart"]?.int == 1)
+    }
+
+    @Test func aLongSelectionKeepsItsFirstAndLastTenLines() {
+        let lines = (1...25).map { ReviewDiffLine(raw: "+l\($0)", oldLine: nil, newLine: $0) }
+        let code = ReviewNote.data(filePath: "f", lines: lines, note: "n")["selectedCode"]?.string?.components(separatedBy: "\n") ?? []
+        #expect(code.count == 21)
+        #expect(code[9] == "  10 + l10" && code[10] == "    (5 lines omitted)" && code[11] == "  16 + l16")
+    }
+
+    @Test func attachedNotesGoBeforeTheTextAndInTheMetadata() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let note = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "why?")
+        let taken = try await s.send("please check\n", reviews: [note], model: "anthropic:claude-sonnet-5-5", agentId: "exec", thinking: nil)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(taken)
+        let sent = try #require(server.bodies("workspace/sendMessage").first)
+        let message = "<review>\nRe a.txt:+2\n```\n  2 + x\n```\n> why?\n</review>\n\nplease check"
+        #expect(sent["message"]?.string == message)
+        #expect(sent["options"]?["authoredText"]?.string == "please check")
+        #expect(sent["options"]?["muxMetadata"]?["reviews"] == [note])
+        #expect(ReviewNote.typedText(message, reviews: [note]) == "please check")
+        server.finishSend()
+    }
+
+    @Test func notesAndReadMarksAreWrittenAsReviewStateDeltas() async throws {
+        let server = Server { procedure, body in
+            // The reply echoes the write, as the backend's snapshot after it would.
+            guard procedure == "workspace/reviewState/update" else { return [:] }
+            let reviews = body["delta"]?["reviews"]?["set"] ?? [:]
+            let read = body["delta"]?["readState"]?["set"] ?? [:]
+            return ["sections": ["reviews": reviews, "readState": read], "revision": 1]
+        }
+        let store = ReviewStateStore(workspaceId: "w", client: client(server))
+        let data = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "n")
+        await store.add(data)
+        let added = try #require(server.bodies("workspace/reviewState/update").last?["delta"]?["reviews"]?["set"]?.object?.values.first)
+        #expect(added["id"]?.string?.wholeMatch(of: /review-\d+-[0-9a-z]{7}/) != nil)
+        #expect(added["status"]?.string == "attached" && added["data"] == data)
+        #expect(store.attached.map(\.filePath) == ["a.txt"])
+
+        let id = try #require(store.attached.first?.id)
+        await store.setStatus([id], .checked)
+        let checked = try #require(server.bodies("workspace/reviewState/update").last?["delta"]?["reviews"]?["set"]?[id])
+        #expect(checked["status"]?.string == "checked" && checked["statusChangedAt"]?.double != nil && checked["data"] == data)
+
+        await store.setRead("hunk-1", true)
+        #expect(server.bodies("workspace/reviewState/update").last?["delta"]?["readState"]?["set"]?["hunk-1"]?["isRead"]?.bool == true)
+        #expect(store.readHunks == ["hunk-1"])
+        await store.setRead("hunk-1", false)
+        #expect(server.bodies("workspace/reviewState/update").last?["delta"]?["readState"]?["delete"] == ["hunk-1"])
+    }
+
+    @Test func aWriteReplyOlderThanTheFeedIsIgnored() {
+        let store = ReviewStateStore(workspaceId: "w", client: client(Server { _, _ in [:] }))
+        store.apply(["sections": ["readState": ["h2": ["hunkId": "h2", "isRead": true, "timestamp": 1]]]], revision: 5, fromFeed: true)
+        store.apply(["sections": ["readState": [:]]], revision: 4, fromFeed: false)
+        #expect(store.readHunks == ["h2"])
+    }
+
+    // MARK: - Diff base
+
+    @Test func theDiffCommandsAreTheDesktops() {
+        #expect(ReviewDiff.command(base: "origin/main", includeUncommitted: false, numstat: false) == "git diff 'origin/main'...HEAD -M")
+        #expect(ReviewDiff.command(base: "main", includeUncommitted: true, numstat: false, path: "a b") == #"git diff "$(git merge-base 'main' HEAD)" -M -- 'a b'"#)
+        #expect(ReviewDiff.command(base: "HEAD", includeUncommitted: true, numstat: true) == "git diff HEAD -M --numstat -z")
+        #expect(ReviewDiff.command(base: "--staged", includeUncommitted: true, numstat: false) == "git diff --staged -M && git diff HEAD -M")
+        #expect(!ReviewDiff.isUsableBase("--output=x") && ReviewDiff.isUsableBase("--staged"))
+    }
+
+    @Test func withoutAPickTheChangesFollowTheDetectedTrunkAndPersistIt() async throws {
+        let server = Server { procedure, body in
+            switch procedure {
+            case "config/getConfig": return ["userPreferences": ["review": [:]]]
+            case "projects/listBranches": return ["branches": ["trunk"], "recommendedTrunk": "trunk"]
+            case "workspace/executeBash":
+                let script = body["script"]?.string ?? ""
+                if script.contains("rev-parse --verify") { return CodeReviewTests.bash("origin/trunk\n") }
+                return CodeReviewTests.bash("BASE abcdef1234\u{0}2\t1\ta.txt\u{0}UNTRACKED\u{0}")
+            default: return [:]
+            }
+        }
+        let workspace = "w-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: "review.diffBase.\(workspace)") }
+        let store = WorkspaceInfoStore(workspaceId: workspace, client: client(server))
+        store.projectPath = "/p"
+        await store.loadChanges()
+        #expect(store.changes.map(\.path) == ["a.txt"] && store.changesError == nil)
+        let list = try #require(server.scripts.last)
+        #expect(list.contains("git diff 'origin/trunk'...HEAD -M --numstat -z"))
+        // Committed changes only, as the desktop's default filter lists them.
+        #expect(!list.contains("ls-files"))
+        #expect(UserDefaults.standard.string(forKey: "review.diffBase.\(workspace)") == "origin/trunk")
+    }
+
+    @Test func thePickedBaseAndUncommittedFilterReachTheDiffAndThePreferences() async throws {
+        let server = Server { procedure, body in
+            switch procedure {
+            case "config/getConfig": return ["userPreferences": ["review": ["defaultBaseByProject": ["/p": "main"]]]]
+            case "workspace/executeBash": return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t0\ta.txt\u{0}UNTRACKED\u{0}")
+            default: return [:]
+            }
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        store.projectPath = "/p"
+        await store.loadChanges()
+        #expect(store.diffBase == "main" && store.projectBase == "main")
+        #expect(server.bodies("projects/listBranches").isEmpty)
+
+        await store.setDiffBase("HEAD")
+        #expect(server.scripts.last?.contains("git diff HEAD -M --numstat -z") == true)
+        // A diff that reaches the working tree lists untracked files too.
+        #expect(server.scripts.last?.contains("ls-files --others") == true)
+
+        await store.setIncludeUncommitted(true)
+        #expect(server.bodies("config/updateUserPreferences").last == ["patches": [["review": ["includeUncommitted": true]]]])
+        await store.makeProjectDefault()
+        #expect(server.bodies("config/updateUserPreferences").last == ["patches": [["review": ["defaultBaseByProject": ["/p": "HEAD"]]]]])
+        _ = try await store.diff(ChangedFile(path: "a.txt", added: 1, removed: 0, untracked: false))
+        #expect(server.scripts.last == "git diff HEAD -M -- 'a.txt'")
+    }
+}

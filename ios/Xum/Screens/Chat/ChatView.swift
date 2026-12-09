@@ -139,6 +139,8 @@ struct ChatView: View {
             if !settingsEdited { seedSettings() }
         }
         .modifier(ChatObservers(view: self))
+        // Review notes attach to the composer from the Changes tab, and the desktop's show here.
+        .task(id: info == nil) { await info?.reviewState.follow() }
         // The project's review base needs its path, which late metadata brings too.
         .onChange(of: workspace?.projectPath) {
             info?.projectPath = workspace?.projectPath
@@ -660,7 +662,7 @@ struct ChatView: View {
         } else if let special = m.special {
             SpecialMessageView(special: special, message: m)
         } else if m.role == .user {
-            let shown = StagedAttachmentNotice.parse(m.text)
+            let shown = StagedAttachmentNotice.parse(ReviewNote.typedText(m.text, reviews: m.reviews))
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             let onEdit: (() -> Void)? = m.editText == nil || m.sendingId != nil ? nil : {
                 store.beginEdit(m)
@@ -668,6 +670,9 @@ struct ChatView: View {
             }
             let editDisabled = !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting
             VStack(spacing: 6) {
+                ForEach(Array(m.reviews.enumerated()), id: \.offset) { _, r in
+                    ReviewNoteChip(data: r, maxWidth: 300).frame(maxWidth: .infinity, alignment: .trailing)
+                }
                 if !shown.text.isEmpty {
                     UserBubble(text: shown.text, sending: m.sendingId != nil, unconfirmed: value.unconfirmed,
                                onEdit: onEdit, editDisabled: editDisabled)
@@ -925,6 +930,9 @@ struct ChatView: View {
                     maxLines: windowHeight < 700 ? 3 : 6,
                     onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
+                    reviews: info?.reviewState.attached ?? [],
+                    onDetachReview: { id in Task { await info?.reviewState.setStatus([id], .pending) } },
+                    onDeleteReview: { id in Task { await info?.reviewState.delete(id) } },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
@@ -1138,7 +1146,8 @@ struct ChatView: View {
         let typed = store.draft.text
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
-        guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0 else { return }
+        let reviews = info?.reviewState.attached ?? []
+        guard !text.isEmpty || !attachments.isEmpty || !reviews.isEmpty, store.processingAttachments == 0 else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
             return
@@ -1158,8 +1167,10 @@ struct ChatView: View {
         case nil:
             markPickSent()
             Task {
-                try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking,
-                                      dispatch: dispatch, selection: selectionOptions)
+                let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
+                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
+                // prepareMessagePayload's sentReviewIds: what was sent is checked off.
+                if sent == true { await info?.reviewState.setStatus(reviews.map(\.id), .checked) }
             }
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")

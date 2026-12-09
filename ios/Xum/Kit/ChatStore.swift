@@ -72,6 +72,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var sendingId: String?
     /// What Edit puts back in the composer; nil for a row that cannot be edited.
     var editText: String?
+    /// Review notes the message carries (`muxMetadata.reviews`), shown as cards, not as its text.
+    var reviews: [JSONValue] = []
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -942,6 +944,7 @@ final class ChatStore {
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
+        if role == .user { m.reviews = meta?["muxMetadata"]?["reviews"]?.array ?? [] }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
@@ -957,7 +960,7 @@ final class ChatStore {
         if role == .user, m.special == nil, m.compaction == nil, m.historySequence != nil, muxType != "plan-review",
            !(m.text.hasPrefix("<local-command-stdout>") && m.text.hasSuffix("</local-command-stdout>")) {
             let raw = muxType == "normal" || muxType == "agent-skill" ? meta?["muxMetadata"]?["rawCommand"]?.string : nil
-            m.editText = raw ?? m.text
+            m.editText = raw ?? ReviewNote.typedText(m.text, reviews: m.reviews)
         }
         return m
     }
@@ -1094,9 +1097,13 @@ final class ChatStore {
     /// message's `<attached-files>` notice); `dispatch` is the web's "Send after turn" choice
     /// while a turn runs (the default, after step, sends no mode).
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
+    /// `reviews` (ReviewNoteData) go before the text and in the metadata, as the web sends them.
+    /// True when the send was taken (the web's point for checking the sent reviews).
+    @discardableResult
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
-              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
-              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:]) async throws {
+              reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
+              dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
+              selection: [String: JSONValue] = [:]) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1115,11 +1122,16 @@ final class ChatStore {
             if oneShot.model != nil { options["autoModelRouting"] = false }
             if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
         }
+        let authored = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        if !reviews.isEmpty {
+            meta["reviews"] = .array(reviews)
+            options["authoredText"] = .string(authored)
+        }
         options["muxMetadata"] = .object(meta)
         let parts = attachments.compactMap(\.filePart)
         // An edit without fileParts keeps the original message's files: one that removed them all says so.
         if !parts.isEmpty || editing != nil { options["fileParts"] = .array(parts.map(\.json)) }
-        let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        let sent = ReviewNote.message(reviews, text: authored)
         if let editing { return await sendEdit(editing, message: sent, options: options) }
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let startsTurn = !isStreaming
@@ -1130,12 +1142,15 @@ final class ChatStore {
             let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
                 guard startsTurn else { return }
                 shownId = sendId
-                sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
-                                                   timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId))
+                var row = ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
+                                      timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId)
+                row.reviews = reviews
+                sendingMessages.append(row)
             }
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
+            return id != nil
         } catch {
             if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }
@@ -1276,8 +1291,9 @@ final class ChatStore {
     /// The edit send goes straight to `sendMessage`, not through the draft's pending sends (which
     /// do not carry an edit, see ComposerDraft.send): the composer gives its text back on any
     /// refusal. A `history-changed` one keeps the edit open and re-reads the transcript.
-    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue]) async {
-        guard let precondition = e.precondition else { return report(HistoryEdit.historyChanged) }
+    @discardableResult
+    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue]) async -> Bool {
+        guard let precondition = e.precondition else { report(HistoryEdit.historyChanged); return false }
         editSending = true
         defer { editSending = false }
         // Dismissed while it sends (the web's optimisticallyDismissedEditId): the request lasts
@@ -1307,7 +1323,7 @@ final class ChatStore {
             notSent = nil
             draft.setText(ComposerDraft.join(e.preEditText, draft.text))
             draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
-            return
+            return true
         }
         editing = e
         draft.setText(ComposerDraft.join(typed, draft.text))
@@ -1319,6 +1335,7 @@ final class ChatStore {
         } else {
             reportNotSent(refusal, sendId: sendId)
         }
+        return false
     }
 
     private func sendAccepted(_ sendId: String) async -> Bool {

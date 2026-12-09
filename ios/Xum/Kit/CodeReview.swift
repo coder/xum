@@ -1,0 +1,276 @@
+import Foundation
+import Observation
+
+/// One line of a diff hunk, numbered as git counts it.
+struct ReviewDiffLine: Hashable, Sendable {
+    /// The line as git printed it, `+`, `-` or space first.
+    var raw: String
+    var oldLine: Int?
+    var newLine: Int?
+
+    var indicator: Character { raw.first ?? " " }
+}
+
+struct ReviewDiffHunk: Identifiable, Hashable, Sendable {
+    var id: String
+    var header: String
+    var lines: [ReviewDiffLine]
+}
+
+/// The web's unified diff parser (src/common/utils/git/diffParser.ts), so a hunk has the same id
+/// here as on the desktop and a read mark made on one shows on the other.
+enum ReviewDiff {
+    static func parse(_ output: String, path fallback: String) -> [ReviewDiffHunk] {
+        var hunks: [ReviewDiffHunk] = []
+        var path = fallback
+        var open: (header: String, oldStart: Int, newStart: Int)?
+        var lines: [String] = []
+        func finish() {
+            if let h = open, !lines.isEmpty {
+                var old = h.oldStart, new = h.newStart
+                let numbered = lines.map { raw -> ReviewDiffLine in
+                    defer {
+                        if !raw.hasPrefix("+") { old += 1 }
+                        if !raw.hasPrefix("-") { new += 1 }
+                    }
+                    return ReviewDiffLine(raw: raw, oldLine: raw.hasPrefix("+") ? nil : old, newLine: raw.hasPrefix("-") ? nil : new)
+                }
+                hunks.append(ReviewDiffHunk(id: hunkId(path: path, oldStart: h.oldStart, newStart: h.newStart, content: lines.joined(separator: "\n")),
+                                            header: h.header, lines: numbered))
+            }
+            open = nil
+            lines = []
+        }
+        for line in output.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            if line.hasPrefix("diff --git ") {
+                finish()
+                if let m = line.wholeMatch(of: /diff --git a\/(.+) b\/(.+)/) { path = String(m.2) }
+            } else if line.hasPrefix("@@") {
+                finish()
+                if let m = line.prefixMatch(of: /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/), let o = Int(m.1), let n = Int(m.2) {
+                    open = (line, o, n)
+                }
+            } else if open != nil, line.hasPrefix("+") || line.hasPrefix("-") || line.hasPrefix(" ") {
+                lines.append(line)
+            } else if open != nil, line.isEmpty {
+                lines.append(" ")
+            }
+        }
+        finish()
+        return hunks
+    }
+
+    /// generateHunkId: a 32-bit `(h << 5) - h + c` hash over UTF-16 units, in hex.
+    static func hunkId(path: String, oldStart: Int, newStart: Int, content: String) -> String {
+        var hash: Int32 = 0
+        for unit in "\(path):\(oldStart)-\(newStart):\(content)".utf16 {
+            hash = (hash &<< 5) &- hash &+ Int32(unit)
+        }
+        return "hunk-" + String(abs(Int64(hash)), radix: 16)
+    }
+
+    /// buildGitDiffCommand (diffParser.ts): the same refs and flags as the desktop Review panel.
+    /// The base is quoted (it is user text), except the two keywords the web gives meaning to.
+    static func command(base: String, includeUncommitted: Bool, numstat: Bool, path: String? = nil) -> String {
+        let flags = numstat ? " -M --numstat -z" : " -M"
+        let filter = path.map { " -- " + WorkspaceInfoStore.shellQuoted($0) } ?? ""
+        switch base {
+        case "--staged":
+            return "git diff --staged\(flags)\(filter)" + (includeUncommitted ? " && git diff HEAD\(flags)\(filter)" : "")
+        case "HEAD":
+            return "git diff HEAD\(flags)\(filter)"
+        default:
+            let ref = WorkspaceInfoStore.shellQuoted(base)
+            return includeUncommitted
+                ? "git diff \"$(git merge-base \(ref) HEAD)\"\(flags)\(filter)"
+                : "git diff \(ref)...HEAD\(flags)\(filter)"
+        }
+    }
+
+    /// A base git would read as an option (other than `--staged`) is refused.
+    static func isUsableBase(_ base: String) -> Bool {
+        base == "--staged" || (!base.isEmpty && !base.hasPrefix("-") && !base.contains("\0"))
+    }
+
+    /// The web's base suggestions (BaseSelectorPopover), offered when they exist in the repo.
+    static let suggestedBases = ["HEAD", "--staged", "main", "origin/main", "HEAD~1", "HEAD~2", "develop", "origin/develop"]
+}
+
+/// A review note (ReviewNoteData in src/common/types/review.ts). `json` is the record as stored,
+/// so fields this app does not know survive a status change.
+struct ReviewNote: Identifiable, Hashable, Sendable {
+    enum Status: String, Sendable { case attached, pending, checked }
+
+    var id: String
+    var status: Status
+    var json: JSONValue
+
+    var data: JSONValue { json["data"] ?? .null }
+    var filePath: String { data["filePath"]?.string ?? "" }
+    var lineRange: String { data["lineRange"]?.string ?? "" }
+    var userNote: String { data["userNote"]?.string ?? "" }
+    var newStart: Int? { data["newStart"]?.int }
+    var oldStart: Int? { data["oldStart"]?.int }
+    /// Notes on an artifact or plan belong to other screens.
+    var isDiffNote: Bool { data["artifact"] == nil && !filePath.isEmpty }
+
+    init?(json: JSONValue) {
+        guard let id = json["id"]?.string, let status = json["status"]?.string.flatMap(Status.init(rawValue:)) else { return nil }
+        self.id = id
+        self.status = status
+        self.json = json
+    }
+
+    /// formatReviewForModel: the block the agent reads.
+    static func forModel(_ data: JSONValue) -> String {
+        let code = data["selectedCode"]?.string ?? ""
+        let note = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "<review>\nRe \(data["filePath"]?.string ?? ""):\(data["lineRange"]?.string ?? "")\n```\n\(code)\n```\n> \(note)\n</review>"
+    }
+
+    /// prepareUserMessageForSend: the reviews, then the typed text.
+    static func message(_ reviews: [JSONValue], text: String) -> String {
+        guard !reviews.isEmpty else { return text }
+        let blocks = reviews.map(forModel).joined(separator: "\n\n")
+        return text.isEmpty ? blocks : blocks + "\n\n" + text
+    }
+
+    /// The typed text of a sent message whose metadata carries `reviews`.
+    static func typedText(_ sent: String, reviews: [JSONValue]) -> String {
+        let blocks = message(reviews, text: "")
+        guard !reviews.isEmpty, sent.hasPrefix(blocks) else { return sent }
+        let rest = sent.dropFirst(blocks.count)
+        return String(rest.hasPrefix("\n\n") ? rest.dropFirst(2) : rest)
+    }
+
+    /// The DiffRenderer comment form's ReviewNoteData for lines of one hunk.
+    static func data(filePath: String, lines: [ReviewDiffLine], note: String) -> JSONValue {
+        let olds = lines.compactMap(\.oldLine), news = lines.compactMap(\.newLine)
+        func range(_ n: [Int]) -> String? {
+            guard let lo = n.min(), let hi = n.max() else { return nil }
+            return lo == hi ? "\(lo)" : "\(lo)-\(hi)"
+        }
+        let lineRange = [range(olds).map { "-" + $0 }, range(news).map { "+" + $0 }].compactMap { $0 }.joined(separator: " ")
+        let oldWidth = max(1, olds.map { String($0).count }.max() ?? 1)
+        let newWidth = max(1, news.map { String($0).count }.max() ?? 1)
+        func pad(_ n: Int?, _ width: Int) -> String {
+            let s = n.map(String.init) ?? ""
+            return String(repeating: " ", count: max(0, width - s.count)) + s
+        }
+        var code = lines.map { "\(pad($0.oldLine, oldWidth)) \(pad($0.newLine, newWidth)) \($0.indicator) \($0.raw.dropFirst())" }
+        if code.count > 20 { code = Array(code.prefix(10)) + ["    (\(code.count - 20) lines omitted)"] + Array(code.suffix(10)) }
+        return [
+            "filePath": .string(filePath),
+            "lineRange": .string(lineRange),
+            "selectedCode": .string(code.joined(separator: "\n")),
+            "selectedDiff": .string(lines.map(\.raw).joined(separator: "\n")),
+            "oldStart": .number(Double(olds.min() ?? 1)),
+            "newStart": .number(Double(news.min() ?? 1)),
+            "userNote": .string(note.trimmingCharacters(in: .whitespacesAndNewlines)),
+        ]
+    }
+}
+
+/// The workspace's review notes and hunk read marks, which the backend keeps
+/// (`workspace.reviewState`), so the desktop and this app share them.
+@Observable
+final class ReviewStateStore {
+    let workspaceId: String
+    private let client: APIClient
+
+    private(set) var reviews: [String: ReviewNote] = [:]
+    private(set) var readHunks: Set<String> = []
+    private(set) var error: String?
+    /// Revisions order the feed and write replies within one subscription; nil until its first event.
+    private var revision: Double?
+
+    init(workspaceId: String, client: APIClient) {
+        self.workspaceId = workspaceId
+        self.client = client
+    }
+
+    /// Attached notes, oldest first: what the next send carries.
+    var attached: [ReviewNote] { notes.filter { $0.status == .attached } }
+    var notes: [ReviewNote] {
+        reviews.values.filter(\.isDiffNote).sorted { ($0.json["createdAt"]?.double ?? 0) < ($1.json["createdAt"]?.double ?? 0) }
+    }
+
+    func notes(for path: String) -> [ReviewNote] { notes.filter { $0.filePath == path && $0.status != .checked } }
+
+    func apply(_ snapshot: JSONValue, revision: Double?, fromFeed: Bool) {
+        if !fromFeed, let revision, let seen = self.revision, revision < seen { return }
+        self.revision = revision ?? self.revision
+        let sections = snapshot["sections"]
+        reviews = Dictionary((sections?["reviews"]?.object ?? [:]).values.compactMap(ReviewNote.init(json:)).map { ($0.id, $0) },
+                             uniquingKeysWith: { _, b in b })
+        readHunks = Set((sections?["readState"]?.object ?? [:]).filter { $0.value["isRead"]?.bool == true }.keys)
+    }
+
+    /// Follows the review state until the calling task is cancelled, reconnecting with backoff.
+    func follow() async {
+        var backoff: UInt64 = 1
+        while !Task.isCancelled {
+            revision = nil
+            do {
+                for try await event in client.subscribe("workspace/reviewState/subscribe", ["workspaceId": .string(workspaceId)]) {
+                    backoff = 1
+                    guard event["type"]?.string == "snapshot", let snapshot = event["snapshot"] else { continue }
+                    apply(snapshot, revision: event["revision"]?.double, fromFeed: true)
+                }
+            } catch {}
+            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+            backoff = min(backoff * 2, 15)
+        }
+    }
+
+    private func update(_ delta: JSONValue) async {
+        do {
+            let r = try await client.call("workspace/reviewState/update", ["workspaceId": .string(workspaceId), "delta": delta])
+            error = nil
+            apply(r, revision: r["revision"]?.double, fromFeed: false)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private static var now: Double { (Date().timeIntervalSince1970 * 1000).rounded() }
+
+    /// addReview: a new note goes straight to the composer.
+    func add(_ data: JSONValue) async {
+        let suffix = String((0..<7).map { _ in "0123456789abcdefghijklmnopqrstuvwxyz".randomElement()! })
+        let id = "review-\(Int(Self.now))-\(suffix)"
+        let review: JSONValue = ["id": .string(id), "data": data, "status": "attached", "createdAt": .number(Self.now)]
+        if let note = ReviewNote(json: review) { reviews[id] = note }
+        await update(["reviews": ["set": [id: review]]])
+    }
+
+    func setStatus(_ ids: [String], _ status: ReviewNote.Status) async {
+        var set: [String: JSONValue] = [:]
+        for id in ids {
+            guard var note = reviews[id], note.status != status, case .object(var o) = note.json else { continue }
+            o["status"] = .string(status.rawValue)
+            o["statusChangedAt"] = .number(Self.now)
+            note.json = .object(o)
+            note.status = status
+            reviews[id] = note
+            set[id] = note.json
+        }
+        guard !set.isEmpty else { return }
+        await update(["reviews": ["set": .object(set)]])
+    }
+
+    func delete(_ id: String) async {
+        reviews[id] = nil
+        await update(["reviews": ["delete": [.string(id)]]])
+    }
+
+    func setRead(_ hunkId: String, _ read: Bool) async {
+        if read {
+            readHunks.insert(hunkId)
+            await update(["readState": ["set": [hunkId: ["hunkId": .string(hunkId), "isRead": true, "timestamp": .number(Self.now)]]]])
+        } else {
+            readHunks.remove(hunkId)
+            await update(["readState": ["delete": [.string(hunkId)]]])
+        }
+    }
+}
