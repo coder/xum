@@ -233,6 +233,16 @@ struct CodeReviewTests {
         #expect(store.notes.map(\.status) == [.checked])
     }
 
+    @Test func aNoteAttachedOnAnArtifactGoesWithTheNextMessage() {
+        let store = ReviewStateStore(workspaceId: "w", client: client(Server { _, _ in [:] }))
+        store.apply(["sections": ["reviews": [
+            "d": ["id": "d", "status": "attached", "createdAt": 2, "data": ["filePath": "a.txt"]],
+            "a": ["id": "a", "status": "attached", "createdAt": 1, "data": ["filePath": "page.html", "artifact": ["anchor": ["kind": "point"]]]],
+        ]]], revision: 1, first: true)
+        #expect(store.attached.map(\.id) == ["a", "d"])
+        #expect(store.notes.map(\.id) == ["d"])
+    }
+
     @Test func aWriteReplyOlderThanTheFeedIsIgnored() {
         let store = ReviewStateStore(workspaceId: "w", client: client(Server { _, _ in [:] }))
         store.apply(["sections": ["readState": ["h2": ["hunkId": "h2", "isRead": true, "timestamp": 1]]]], revision: 5, first: true)
@@ -364,6 +374,33 @@ struct CodeReviewTests {
         // Committed changes only, as the desktop's default filter lists them.
         #expect(!list.contains("ls-files"))
         #expect(UserDefaults.standard.string(forKey: "review.diffBase.\(workspace)") == "origin/trunk")
+    }
+
+    @Test func aDetectedTrunkIsNotKeptWhenThePreferencesFailedToLoad() async throws {
+        nonisolated final class ConfigUp: @unchecked Sendable { var up = false }
+        let config = ConfigUp()
+        let server = Server { procedure, body in
+            switch procedure {
+            case "config/getConfig": return ["userPreferences": ["review": ["defaultBaseByProject": ["/p": "develop"]]]]
+            case "projects/listBranches": return ["branches": ["trunk"], "recommendedTrunk": "trunk"]
+            case "workspace/executeBash":
+                if body["script"]?.string?.contains("rev-parse --verify") == true { return CodeReviewTests.bash("origin/trunk\n") }
+                return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t0\ta.txt\u{0}UNTRACKED\u{0}")
+            default: return [:]
+            }
+        }
+        let flaky = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { req in
+            if !config.up, req.url?.path().hasSuffix("config/getConfig") == true { throw URLError(.networkConnectionLost) }
+            return try await server.handle(req)
+        })
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        let store = WorkspaceInfoStore(workspaceId: "w", client: flaky, defaults: defaults)
+        store.projectPath = "/p"
+        await store.loadChanges()
+        #expect(store.diffBase == "origin/trunk" && defaults.string(forKey: "review.diffBase.w") == nil)
+        config.up = true
+        await store.loadChanges()
+        #expect(store.diffBase == "develop")
     }
 
     @Test func aTasksTrunkBranchComesBeforeTheProjectDefault() async throws {

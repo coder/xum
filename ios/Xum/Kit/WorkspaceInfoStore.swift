@@ -391,7 +391,8 @@ final class WorkspaceInfoStore {
     private var loadedBase: (base: String, uncommitted: Bool)?
 
     private func loadPreferences() async {
-        let prefs = try? await client.call("config/getConfig")["userPreferences"]?["review"]
+        let config = try? await client.call("config/getConfig")
+        let prefs = config?["userPreferences"]?["review"]
         includeUncommitted = prefs?["includeUncommitted"]?.bool ?? false
         projectBase = projectPath.flatMap { prefs?["defaultBaseByProject"]?[$0]?.string }
         if let picked = defaults.string(forKey: baseKey) {
@@ -402,10 +403,11 @@ final class WorkspaceInfoStore {
         } else if let projectBase {
             diffBase = projectBase
         } else if let projectPath {
-            // Persisted like the desktop's, so a later project default does not move this one.
+            // Persisted like the desktop's, so a later project default does not move this one; but
+            // only once the config has loaded, since a failed read may hide a project default.
             if let detected = try? await detectedBase(projectPath) {
                 diffBase = detected
-                defaults.set(detected, forKey: baseKey)
+                if config != nil { defaults.set(detected, forKey: baseKey) }
             }
         }
     }

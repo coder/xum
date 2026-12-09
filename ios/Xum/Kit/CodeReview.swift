@@ -243,10 +243,14 @@ final class ReviewStateStore {
         self.client = client
     }
 
-    /// Attached notes, oldest first: what the next send carries.
-    var attached: [ReviewNote] { notes.filter { $0.status == .attached } }
-    var notes: [ReviewNote] {
-        reviews.values.filter(\.isDiffNote).sorted { ($0.json["createdAt"]?.double ?? 0) < ($1.json["createdAt"]?.double ?? 0) }
+    /// Attached notes, oldest first: what the next send carries. Any attached note, diff or not
+    /// (getAttachedReviews), so an artifact or plan note attached on the desktop is not left out.
+    var attached: [ReviewNote] { byAge(reviews.values.filter { $0.status == .attached }) }
+    /// The diff notes, for the Changes tab.
+    var notes: [ReviewNote] { byAge(reviews.values.filter(\.isDiffNote)) }
+
+    private func byAge(_ notes: some Sequence<ReviewNote>) -> [ReviewNote] {
+        notes.sorted { ($0.json["createdAt"]?.double ?? 0) < ($1.json["createdAt"]?.double ?? 0) }
     }
 
     func notes(for path: String) -> [ReviewNote] { notes.filter { $0.filePath == path && $0.status != .checked } }
