@@ -156,6 +156,7 @@ final class WorkspaceInfoStore {
 
     let workflows: WorkflowRunsStore
     let reviewState: ReviewStateStore
+    let goals: GoalStore
 
     init(workspaceId: String, client: APIClient, defaults: UserDefaults = .standard) {
         self.workspaceId = workspaceId
@@ -163,6 +164,7 @@ final class WorkspaceInfoStore {
         self.defaults = defaults
         workflows = WorkflowRunsStore(workspaceId: workspaceId, client: client)
         reviewState = ReviewStateStore(workspaceId: workspaceId, client: client)
+        goals = GoalStore(workspaceId: workspaceId, client: client)
     }
 
     private var ws: JSONValue { ["workspaceId": .string(workspaceId)] }
