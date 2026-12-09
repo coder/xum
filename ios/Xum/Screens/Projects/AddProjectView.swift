@@ -19,10 +19,11 @@ struct AddProjectView: View {
     @State private var cloneTask: Task<Void, Never>?
     @State private var cloneOutput: String?
     @State private var browsing = false
-    @State private var sshPrompts: [SSHPrompts.Prompt] = []
+    @State private var sshPrompts = SSHPrompts.Queue()
     @State private var sshClient: APIClient?
     @State private var sshAnswer = ""
-    @State private var sshError: String?
+    /// Which clone the prompts belong to: a late answer of an ended one is dropped.
+    @State private var cloneRun = 0
 
     enum Mode: String, CaseIterable, Hashable {
         case folder, clone, new
@@ -89,8 +90,8 @@ struct AddProjectView: View {
                 }
             }
         }
-        .alert(sshPrompts.first?.title ?? "", isPresented: Binding(get: { sshPrompts.first != nil }, set: { _ in }),
-               presenting: sshPrompts.first) { p in
+        .alert(sshPrompts.front?.title ?? "", isPresented: Binding(get: { sshPrompts.front != nil }, set: { _ in }),
+               presenting: sshPrompts.front) { p in
             switch p.kind {
             case .hostKey:
                 Button("Reject", role: .cancel) { answer(p, "no") }
@@ -105,11 +106,20 @@ struct AddProjectView: View {
                 Button("Submit") { answer(p, sshAnswer) }
             }
         } message: { p in
-            Text(sshError.map { "Response failed: \($0)\n\n\(p.message)" } ?? p.message)
+            Text(sshPrompts.error.map { "Response failed: \($0)\n\n\(p.message)" } ?? p.message)
         }
         // As SshPromptDialog: each prompt starts with an empty field, so a draft never reaches
         // another prompt (or shows in plain text under a non-secret one).
-        .onChange(of: sshPrompts.first?.id) { sshAnswer = "" }
+        .onChange(of: sshPrompts.front?.id) { sshAnswer = "" }
+        // A clone and its SSH prompts belong to the server they started on: a credential typed
+        // after a switch must not reach the previous server.
+        .onChange(of: model.servers.currentID) {
+            cloneTask?.cancel()
+            cloneRun += 1
+            sshPrompts = SSHPrompts.Queue()
+            sshClient = nil
+            sshAnswer = ""
+        }
         .interactiveDismissDisabled(working)
         .onChange(of: mode) {
             error = nil
@@ -237,20 +247,23 @@ struct AddProjectView: View {
         existingPath = nil
         cloneOutput = ""
         sshClient = client
+        cloneRun += 1
+        let run = cloneRun
         var log = ProjectManagement.CloneLog()
         let url = repoUrl, parent = parentDir
         cloneTask = Task {
             // As SshPromptDialog: an SSH remote may ask to trust its host key or for a passphrase.
-            let outcome = await SSHPrompts.answering(client, onEvent: { SSHPrompts.apply($0, to: &sshPrompts) }) {
+            let outcome = await SSHPrompts.answering(client, onEvent: { if run == cloneRun { sshPrompts.apply($0) } }) {
                 await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { line in
                     log.append(line)
                     cloneOutput = log.text
                 }
             }
-            sshPrompts = []
-            sshAnswer = ""
-            sshClient = nil
-            sshError = nil
+            if run == cloneRun {
+                sshPrompts = SSHPrompts.Queue()
+                sshAnswer = ""
+                sshClient = nil
+            }
             cloneTask = nil
             working = false
             switch outcome {
@@ -278,20 +291,17 @@ struct AddProjectView: View {
 }
 
 extension AddProjectView {
-    /// The prompt leaves the queue at once (an alert dismisses itself); a refused answer puts it
-    /// back with the reason, as the web keeps it open to retry.
     private func answer(_ p: SSHPrompts.Prompt, _ response: String) {
         guard let client = sshClient else { return }
-        sshPrompts.removeAll { $0.id == p.id }
+        let run = cloneRun
+        sshPrompts.answering(p.id)
         sshAnswer = ""
         Task {
             do {
                 try await SSHPrompts.respond(client, id: p.id, response: response)
-                sshError = nil
             } catch {
-                guard cloneTask != nil else { return }
-                sshError = error.localizedDescription
-                sshPrompts.insert(p, at: 0)
+                guard run == cloneRun else { return }
+                sshPrompts.failed(p, error.localizedDescription)
             }
         }
     }

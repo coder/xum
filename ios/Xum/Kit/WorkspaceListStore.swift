@@ -219,6 +219,9 @@ final class WorkspaceListStore {
     /// forced removal deleted the project's workspaces too).
     func removeProject(_ path: String, force: Bool) async throws {
         try await ProjectManagement.remove(client, path: path, force: force)
+        // The refresh re-adds the project of every workspace still listed here, and the
+        // deletion events of a forced removal may not have arrived yet.
+        workspaces.removeAll { $0.projectPath == path }
         projects.removeAll { $0.path == path }
         projectConfigs[path] = nil
         await refresh()

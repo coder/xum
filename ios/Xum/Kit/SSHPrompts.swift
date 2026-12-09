@@ -52,11 +52,41 @@ enum SSHPrompts {
         }
     }
 
-    /// The web's FIFO queue: a repeated request is not queued twice.
-    static func apply(_ event: Event, to queue: inout [Prompt]) {
-        switch event {
-        case .request(let p): if !queue.contains(where: { $0.id == p.id }) { queue.append(p) }
-        case .removed(let id): queue.removeAll { $0.id == id }
+    /// SshPromptDialog's FIFO queue. An answer takes its prompt off at once (an alert closes
+    /// itself); a failed answer puts it back with the reason, unless the server already finished
+    /// that request, whose answer could no longer count.
+    struct Queue: Equatable {
+        private(set) var pending: [Prompt] = []
+        private var finished: Set<String> = []
+        private var failure: (id: String, message: String)?
+
+        var front: Prompt? { pending.first }
+        /// The failure of the front prompt's own answer, never an earlier prompt's.
+        var error: String? { failure.flatMap { $0.id == front?.id ? $0.message : nil } }
+
+        mutating func apply(_ event: Event) {
+            switch event {
+            case .request(let p):
+                if !finished.contains(p.id), !pending.contains(where: { $0.id == p.id }) { pending.append(p) }
+            case .removed(let id):
+                finished.insert(id)
+                pending.removeAll { $0.id == id }
+            }
+        }
+
+        mutating func answering(_ id: String) {
+            pending.removeAll { $0.id == id }
+            if failure?.id == id { failure = nil }
+        }
+
+        mutating func failed(_ p: Prompt, _ message: String) {
+            guard !finished.contains(p.id) else { return }
+            failure = (p.id, message)
+            if !pending.contains(where: { $0.id == p.id }) { pending.insert(p, at: 0) }
+        }
+
+        static func == (a: Queue, b: Queue) -> Bool {
+            a.pending == b.pending && a.finished == b.finished && a.failure?.id == b.failure?.id && a.failure?.message == b.failure?.message
         }
     }
 

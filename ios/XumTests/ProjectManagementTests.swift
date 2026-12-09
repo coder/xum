@@ -154,6 +154,28 @@ struct ProjectManagementTests {
             == "This will permanently delete 1 workspace. All chat transcripts and worktrees will be lost.")
     }
 
+    @Test func aForcedRemovalDropsTheProjectBeforeItsWorkspaceEventsArrive() async throws {
+        let removed = SentBodies()
+        let net = fakeNet { req in
+            let gone = !removed.all.isEmpty
+            switch req.url?.path() {
+            case "/api/projects/list": return (200, gone ? "[]" : #"[["/srv/app",{}]]"#)
+            case "/api/workspace/list": return (200, gone ? "[]" : #"[{"id":"w1","name":"w1","projectPath":"/srv/app","projectName":"app"}]"#)
+            case "/api/workspace/activity/list": return (200, "{}")
+            case "/api/projects/remove":
+                removed.add(req.httpBody.flatMap(JSONValue.parse))
+                return (200, #"{"success":true}"#)
+            default: return (200, "null")
+            }
+        }
+        let list = WorkspaceListStore(client: client(net), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
+        await list.refresh()
+        #expect(list.userProjects.map(\.path) == ["/srv/app"])
+        try await list.removeProject("/srv/app", force: true)
+        #expect(list.userProjects.isEmpty)
+        #expect(list.workspaces.isEmpty)
+    }
+
     @Test func anAddedSubProjectIsListedButDoesNotOpenNewChat() {
         let list = WorkspaceListStore(client: client(fakeNet { _ in nil }), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
         let sub = ProjectManagement.Added(path: "/srv/app/web", config: ["parentProjectPath": "/srv/app"])
@@ -197,18 +219,37 @@ struct ProjectManagementTests {
 
     // MARK: - SSH prompts
 
+    private static let hostKey: JSONValue = ["type": "request", "kind": "host-key", "requestId": "a", "host": "git.example",
+                                             "keyType": "ED25519", "fingerprint": "SHA256:x", "prompt": ""]
+    private static let credential: JSONValue = ["type": "request", "kind": "credential", "requestId": "b", "prompt": "Passphrase:", "secret": true]
+
     @Test func sshPromptEventsQueueOncePerRequestAndLeaveWhenRemoved() {
-        var queue: [SSHPrompts.Prompt] = []
-        let host: JSONValue = ["type": "request", "kind": "host-key", "requestId": "a", "host": "git.example", "keyType": "ED25519",
-                               "fingerprint": "SHA256:x", "prompt": ""]
-        for json in [host, host, ["type": "request", "kind": "credential", "requestId": "b", "prompt": "Passphrase:", "secret": true]] {
-            SSHPrompts.apply(SSHPrompts.Event(json)!, to: &queue)
-        }
-        #expect(queue.map(\.id) == ["a", "b"])
-        #expect(queue.map(\.declined) == ["no", ""])
-        SSHPrompts.apply(SSHPrompts.Event(["type": "removed", "requestId": "a"])!, to: &queue)
-        #expect(queue.map(\.id) == ["b"])
+        var queue = SSHPrompts.Queue()
+        for json in [Self.hostKey, Self.hostKey, Self.credential] { queue.apply(SSHPrompts.Event(json)!) }
+        #expect(queue.pending.map(\.id) == ["a", "b"])
+        #expect(queue.pending.map(\.declined) == ["no", ""])
+        queue.apply(SSHPrompts.Event(["type": "removed", "requestId": "a"])!)
+        #expect(queue.pending.map(\.id) == ["b"])
         #expect(SSHPrompts.Event(["type": "request", "kind": "other", "requestId": "c"]) == nil)
+    }
+
+    @Test func aFailedAnswerReturnsWithItsReasonUnlessTheServerFinishedTheRequest() {
+        var queue = SSHPrompts.Queue()
+        queue.apply(SSHPrompts.Event(Self.hostKey)!)
+        let a = queue.front!
+        queue.answering(a.id)
+        queue.failed(a, "busy")
+        #expect(queue.front?.id == "a")
+        #expect(queue.error == "busy")
+
+        // The server took the answer but its reply was lost: it removed the request and asked
+        // the next question before the failure arrived.
+        queue.answering(a.id)
+        queue.apply(SSHPrompts.Event(["type": "removed", "requestId": "a"])!)
+        queue.apply(SSHPrompts.Event(Self.credential)!)
+        queue.failed(a, "timed out")
+        #expect(queue.pending.map(\.id) == ["b"])
+        #expect(queue.error == nil)
     }
 
     /// The server fails git's SSH question at once without a responder, so the clone starts only
