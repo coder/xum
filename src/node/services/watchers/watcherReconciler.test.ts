@@ -12,7 +12,7 @@ import {
 } from "@/node/services/backgroundProcessManager";
 
 import { WATCHER_MAX_FAILURES, WatcherReconciler, type WatcherArmInput } from "./watcherReconciler";
-import { WatcherStore } from "./watcherStore";
+import { WatcherStore, watcherScriptFileName } from "./watcherStore";
 
 const WORKSPACE = "ws-1";
 const T0 = Date.parse("2026-12-01T00:00:00.000Z");
@@ -407,6 +407,38 @@ describe("WatcherReconciler", () => {
 
     expect(h.wakes).toEqual([]);
     expect((await h.store.read(WORKSPACE)).wakes).toHaveLength(1);
+  });
+
+  test("a hand-edited invalid filter ends that watcher with its cause and spares the others", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, { ...armInput(), name: "other" });
+    const broken = armInput({
+      monitor: { filter: "(", filterExclude: false, cooldownMs: 1000, wakeOnExit: true },
+    });
+    await h.store.upsert(
+      WORKSPACE,
+      "ci",
+      {
+        ...broken.spec,
+        scriptFile: watcherScriptFileName("ci"),
+        createdAt: new Date(T0).toISOString(),
+      },
+      {
+        state: "active",
+        nextRunAt: new Date(T0).toISOString(),
+        failures: 0,
+        wakeTimes: [],
+        wakes: 0,
+      },
+      broken.script
+    );
+
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect((await h.store.read(WORKSPACE)).watchers.map((w) => w.name)).toEqual(["other"]);
+    expect(h.launches).toEqual(["bash_other_1"]);
+    expect(h.timeline).toEqual(["failed: invalid filter"]);
+    expect(h.wakes).toHaveLength(1);
   });
 
   test("archive pauses a watcher and stops its run; unarchive resumes it", async () => {

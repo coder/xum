@@ -51,7 +51,8 @@ export type WatcherEndCause =
   | "failed"
   | "exited"
   | "max_events"
-  | "script_missing";
+  | "script_missing"
+  | "invalid_filter";
 
 export type WatcherWorkspaceState = "active" | "archived" | "missing";
 
@@ -128,6 +129,16 @@ async function readMatchedLines(outputDir: string, spec: WatcherSpec): Promise<s
   return text
     .split("\n")
     .filter((line) => line.length > 0 && pattern.test(line) !== spec.monitor.filterExclude);
+}
+
+/** The bash tool checks the filter; a hand-edited watchers.json can still hold a bad one. */
+function validFilter(spec: WatcherSpec): boolean {
+  try {
+    new RegExp(spec.monitor.filter);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -329,6 +340,10 @@ export class WatcherReconciler {
     archived: boolean
   ): Promise<void> {
     const now = this.now();
+    if (!validFilter(record.spec)) {
+      await this.end(workspaceId, record, "invalid_filter");
+      return;
+    }
     if (record.spec.expiresAt != null && Date.parse(record.spec.expiresAt) <= now) {
       await this.end(workspaceId, record, "expired");
       return;
@@ -639,7 +654,7 @@ export class WatcherReconciler {
 
 /** An end the agent did not ask for and its script did not choose. */
 function endedByFault(cause: WatcherEndCause): boolean {
-  return cause === "failed" || cause === "script_missing";
+  return cause === "failed" || cause === "script_missing" || cause === "invalid_filter";
 }
 
 function newWake(
