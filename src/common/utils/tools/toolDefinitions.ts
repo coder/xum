@@ -2319,6 +2319,7 @@ export const HeartbeatToolResultSchema = z.union([
     configured: z.boolean(),
     settings: WorkspaceHeartbeatSettingsSchema.nullable(),
     summary: z.string(),
+    notice: z.string().optional(),
   }),
   z.object({
     success: z.literal(false),

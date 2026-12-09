@@ -103,6 +103,22 @@ describe("heartbeat tool", () => {
     });
   });
 
+  test("set warns in its result only when the heartbeat runs more often than hourly", async () => {
+    const { service } = createService(null);
+
+    const short = await execute(service, { action: "set", intervalMs: 10 * 60 * 1000 });
+    const daily = await execute(service, { action: "set", intervalMs: 24 * 60 * 60 * 1000 });
+    const disabled = await execute(service, {
+      action: "set",
+      enabled: false,
+      intervalMs: 10 * 60 * 1000,
+    });
+
+    expect(short.success && short.notice).toBeTruthy();
+    expect(daily.success && daily.notice).toBeUndefined();
+    expect(disabled.success && disabled.notice).toBeUndefined();
+  });
+
   test("set updates only provided fields and can clear the custom message", async () => {
     const { service, getStored } = createService({
       enabled: true,

@@ -1,6 +1,13 @@
 export const HEARTBEAT_MIN_INTERVAL_MS = 5 * 60 * 1000;
 export const HEARTBEAT_MAX_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const HEARTBEAT_DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
+export const HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS = 60 * 60 * 1000;
+
+// Sent in the heartbeat tool result, not its description, so it costs nothing on other requests.
+export const HEARTBEAT_SHORT_INTERVAL_NOTICE =
+  "Each beat is a full model turn, and on an idle workspace it has no prompt cache. " +
+  "Xum wakes you when a monitored process ends, so do not use a heartbeat to check that a monitor still runs. " +
+  'For a backstop, use one heartbeat at 24 hours with contextMode "reset".';
 
 export const HEARTBEAT_CONTEXT_MODE_VALUES = ["normal", "compact", "reset"] as const;
 export type HeartbeatContextMode = (typeof HEARTBEAT_CONTEXT_MODE_VALUES)[number];

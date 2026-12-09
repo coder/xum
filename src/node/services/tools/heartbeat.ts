@@ -7,7 +7,12 @@ import type {
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { HeartbeatToolArgs, HeartbeatToolResult } from "@/common/types/tools";
 import { getErrorMessage } from "@/common/utils/errors";
-import { HEARTBEAT_REMOVED_SUMMARY, summarizeHeartbeatSettings } from "@/constants/heartbeat";
+import {
+  HEARTBEAT_REMOVED_SUMMARY,
+  HEARTBEAT_SHORT_INTERVAL_NOTICE,
+  HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS,
+  summarizeHeartbeatSettings,
+} from "@/constants/heartbeat";
 import { requireWorkspaceId } from "./toolUtils";
 
 function hasProvided<K extends keyof HeartbeatToolArgs>(
@@ -96,7 +101,15 @@ export const createHeartbeatTool: ToolFactory = (config) =>
         }
 
         const settings = setResult.data;
-        return buildSuccessResult(args.action, settings);
+        const result = buildSuccessResult(args.action, settings);
+        if (
+          settings.enabled &&
+          settings.intervalMs != null &&
+          settings.intervalMs < HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS
+        ) {
+          result.notice = HEARTBEAT_SHORT_INTERVAL_NOTICE;
+        }
+        return result;
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
