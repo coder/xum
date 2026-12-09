@@ -610,6 +610,17 @@ oracleProperty({
         ),
       },
       {
+        // A CR-only progress line of 65540 bytes, the shape of seed 703533985: the running read
+        // gives its first 16384 bytes, then an empty page, and the exited reads give the rest.
+        name: "65540 bytes of CR-ended progress while running",
+        enters: ["an unended line over the read window while running"],
+        build: backgroundBuilt(
+          [bgSegment([], 16383, END.cr, 4), bgSegment([], 1, END.cr, 2)],
+          WHILE_RUNNING,
+          TASK_AWAIT
+        ),
+      },
+      {
         name: "a 16385-byte line and an emoji across the cut while running",
         enters: ["a line one byte over a page", "a character across the cut"],
         build: backgroundBuilt(

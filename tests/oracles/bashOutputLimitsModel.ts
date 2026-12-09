@@ -1802,6 +1802,10 @@ export function backgroundReached(plan: BackgroundPlan): string[] {
   // The byte after the cut continues a character: the cut would split it.
   if (lines.some((line) => (new TextEncoder().encode(line)[PAGE_BYTES] ?? 0) >> 6 === 0b10))
     states.push("a character across the cut");
+  // A running read gives such a line's head, then holds back a rest that fits the window: the
+  // page after the cut can be empty (#8362).
+  if (plan.timing === "while running" && utf8Length(lines[lines.length - 1]) > READ_WINDOW)
+    states.push("an unended line over the read window while running");
   return states;
 }
 
@@ -1810,6 +1814,7 @@ export const CUT_STATES = [
   "a line of exactly a page",
   "a line one byte over a page",
   "a character across the cut",
+  "an unended line over the read window while running",
 ];
 
 export const BACKGROUND_STATES = [
