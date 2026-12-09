@@ -953,7 +953,8 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
 /**
  * Where a value's walk through its shell argument's quotes stands before `pos` (see
  * `closesAtKey`): inside the argument's quotes, outside them, in a single-quoted segment outside
- * them, or not known, behind a `"` outside a single-quoted argument's quotes.
+ * them, or not known, behind a `"` outside a single-quoted argument's quotes or a `'` behind
+ * backslashes in one.
  */
 interface ArgumentQuoting {
   pos: number;
@@ -979,9 +980,9 @@ interface ArgumentQuoting {
  * JSON.stringify escapes `"` and never `'`, so a `'` frame's quote does not tell at which depth a
  * `"` opens a segment: behind a `"` outside the argument's quotes the walk no longer knows where it
  * stands, and the value reads on behind the key's value to its frame's end, as main's reader read
- * on behind the key's marker. A value meets only its own frame's closes, so the quote is the same
- * on each call, and `quoting` goes on from where the last call stopped: each character is read
- * once.
+ * on behind the key's marker. So does a `'` behind backslashes in a `'` argument (see
+ * `argumentQuoteBehind`). A value meets only its own frame's closes, so the quote is the same on
+ * each call, and `quoting` goes on from where the last call stopped: each character is read once.
  */
 function closesAtKey(text: string, at: number, quoting: ArgumentQuoting): boolean {
   const depthRun = runLength(text, at);
@@ -1008,10 +1009,27 @@ function quoteBehind(
   if (current === "unknown") return current;
   // Nothing escapes in a single-quoted segment, so its first `'` closes it.
   if (current === "segment") return char === "'" ? "outside" : "segment";
-  if (char === quote && isDepthRun(run, depthRun)) {
-    return current === "inside" ? "outside" : "inside";
-  }
+  if (char === quote) return argumentQuoteBehind(current, run, quote, depthRun);
   return current === "outside" ? quoteOutside(quote, char, run) : current;
+}
+
+/**
+ * Where the walk stands behind a quote like the argument's, which `run` backslashes precede (see
+ * `closesAtKey`): one at the argument's depth closes or opens it, and any other is text. Inside a
+ * `'` argument nothing escapes, and outside it an odd run escapes the quote, but JSON.stringify
+ * doubles each backslash and never escapes `'`, so a `'` frame's quote does not tell how many
+ * layers doubled the run (`'\''`, the shell's way to write a `'` in one, is `'\\''` escaped once):
+ * behind backslashes the walk no longer knows where it stands.
+ */
+function argumentQuoteBehind(
+  current: ArgumentQuoting["quote"],
+  run: number,
+  quote: string,
+  depthRun: number
+): ArgumentQuoting["quote"] {
+  if (quote === "'" && run > 0) return "unknown";
+  if (!isDepthRun(run, depthRun)) return current;
+  return current === "inside" ? "outside" : "inside";
 }
 
 /**
