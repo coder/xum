@@ -39,8 +39,8 @@
  * on the wire are exactly the calls answered in place ("tool calls answered in place"); no message is
  * empty and no text block is empty or, in assistant text, whitespace only, the final assistant
  * message excepted ("no empty block"); every user text and file reaches the wire whole and in order,
- * and user messages that meet are merged, their texts joined with "\n" where text meets text ("user
- * text stays"); with Anthropic thinking on, the thinking and redacted_thinking blocks are exactly the
+ * and user messages that meet stay apart: separate blocks of one Anthropic message, separate OpenAI
+ * input items ("user text stays"); with Anthropic thinking on, the thinking and redacted_thinking blocks are exactly the
  * history's replayable blocks, with their text, signature and order ("thinking goes back
  * unchanged"); each step reaches the wire as the SDK sent it within its turn, minus what the stage
  * removes, with its tool results first in the next message, and only manual thinking moves the
@@ -71,7 +71,8 @@
  *
  * Limits: a row persisted without step boundaries (`stepStartPartIndices`) is split before
  * conversion, outside this stage. Whitespace-only user text is kept as written. A call ID is used
- * once. Reasoning-only messages are judged for OpenAI and Anthropic, not for other providers.
+ * once. Reasoning-only messages and user messages that meet are judged for OpenAI and Anthropic,
+ * not for other providers.
  * Provider-executed tool calls and results inside an assistant message are not generated, nor is a
  * `backgrounded` task in a poll's result.
  */
@@ -96,6 +97,10 @@ import { sanitizeAssistantModelMessages } from "@/node/services/messagePipeline"
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const DECISION_D8 =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (recommendations approved), applied by the oracle program lead under his delegation, 2026-12-08";
+const LEAD =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const MESSAGES_DOC = "https://platform.claude.com/docs/en/api/messages";
 const TOOL_CALLS_DOC =
   "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls";
@@ -867,7 +872,7 @@ type KeptBlock =
   | { type: "text"; text: string }
   | { type: "thinking"; block: ThinkingBlock }
   | { type: "call"; id: string };
-/** A row of the stage's output, as the wire reads it (user rows already merged). */
+/** A row of the stage's output, as the wire reads it. */
 type KeptRow =
   | { role: "user"; parts: readonly UserPart[] }
   | { role: "assistant"; blocks: readonly KeptBlock[] }
@@ -951,32 +956,6 @@ function keptRow(
         : { role: "assistant", blocks };
     }
   }
-}
-
-/** User messages that meet merge, their texts joined with "\n" where text meets text (decision P-DQ6 B). */
-function mergeUserRows(rows: readonly KeptRow[]): KeptRow[] {
-  const merged: KeptRow[] = [];
-  for (const row of rows) {
-    const last = merged.at(-1);
-    if (row.role !== "user" || last?.role !== "user") {
-      merged.push(row);
-      continue;
-    }
-    const before = last.parts.at(-1);
-    const after = row.parts[0];
-    merged[merged.length - 1] = {
-      role: "user",
-      parts:
-        before?.type === "text" && after?.type === "text"
-          ? [
-              ...last.parts.slice(0, -1),
-              { type: "text", text: `${before.text}\n${after.text}` },
-              ...row.parts.slice(1),
-            ]
-          : [...last.parts, ...row.parts],
-    };
-  }
-  return merged;
 }
 
 /**
@@ -1080,15 +1059,18 @@ function keptRows(plan: Plan): (KeptRow | undefined)[] {
   return plan.rows.map((row, index) => keptRow(row, index, plan, answered));
 }
 
-/** The rows the stage sends, user rows merged, before poll runs lose their polls and manual thinking moves a block. */
+/**
+ * The rows the stage sends, before poll runs lose their polls and manual thinking moves a block.
+ * User rows that meet stay apart (decision D8 A): the SDK renders them as blocks of one message
+ * (Anthropic) or as separate input items (OpenAI).
+ */
 function sentRows(plan: Plan): { rows: KeptRow[]; leaving: string[] } {
   const kept = keptRows(plan).filter((row): row is KeptRow => row !== undefined);
-  // Polls leave in pairs and each run keeps its last, so no user rows meet where polls left.
-  return { rows: mergeUserRows(kept), leaving: leavingPolls(kept, noProgressCalls(plan)) };
+  return { rows: kept, leaving: leavingPolls(kept, noProgressCalls(plan)) };
 }
 
 function model(plan: Plan): Expected {
-  const { rows: merged, leaving } = sentRows(plan);
+  const { rows: sent, leaving } = sentRows(plan);
   const thinking = plan.rows.flatMap((row) =>
     row.role === "assistant"
       ? row.blocks.flatMap((block) =>
@@ -1097,7 +1079,7 @@ function model(plan: Plan): Expected {
       : []
   );
   return {
-    rows: plan.config === "anthropic manual" ? startOpenTurnWithThinking(merged) : merged,
+    rows: plan.config === "anthropic manual" ? startOpenTurnWithThinking(sent) : sent,
     leaving,
     thinking,
     input: JSON.stringify(inputOf(plan)),
@@ -1515,17 +1497,27 @@ function checkNoEmptyBlock(plan: Plan, observations: readonly Observation[]): Ve
   return pass;
 }
 
-/** The user texts and files the wire carries, in order. */
-function wireUserContent(plan: Plan, wire: unknown): WireBlock[] {
-  const keep = (block: WireBlock) => block.type === "text" || block.type === "image";
-  return isOpenAI(plan.config)
-    ? openaiItems(wire).flatMap((item) => (item.type === "user" ? item.content.filter(keep) : []))
-    : anthropicMessages(wire).flatMap((message) =>
-        message.role === "user" ? message.content.filter(keep) : []
-      );
+const isUserContent = (block: WireBlock) => block.type === "text" || block.type === "image";
+
+/** The user texts and files of each user message, in order; tool-result-only messages left out. */
+function anthropicUserContent(messages: readonly WireMessage[]): WireBlock[][] {
+  return messages.flatMap((message) => {
+    const content = message.role === "user" ? message.content.filter(isUserContent) : [];
+    return content.length === 0 ? [] : [content];
+  });
 }
 
-/** "user text stays": the user texts and files of the merged rows, whole and in order. */
+/** The user texts and files of each user input item, in order. */
+function openaiUserContent(items: readonly WireItem[]): WireBlock[][] {
+  return items.flatMap((item) =>
+    item.type === "user" ? [item.content.filter(isUserContent)] : []
+  );
+}
+
+/**
+ * "user text stays": the user texts and files of the model's rows, whole and in order, in the
+ * messages (Anthropic) or input items (OpenAI) the SDK renders the rows as.
+ */
 function checkUserText(
   plan: Plan,
   observations: readonly Observation[],
@@ -1533,16 +1525,23 @@ function checkUserText(
 ): Verdict {
   const result = wireOrThrew(observations);
   if ("verdict" in result) return result.verdict;
-  const owed = rowsFor(plan, expected, result.wire).flatMap((row) =>
-    row.role === "user" ? row.parts.map(userBlock) : []
-  );
+  const rows = rowsFor(plan, expected, result.wire);
+  const [sent, owed] = isOpenAI(plan.config)
+    ? [
+        openaiUserContent(openaiItems(result.wire)),
+        openaiUserContent(openaiWireOf(rows, plan.config)),
+      ]
+    : [
+        anthropicUserContent(anthropicMessages(result.wire)),
+        anthropicUserContent(anthropicWireOf(rows)),
+      ];
   return (
     differs(
       WIRE,
       "user text stays",
-      wireUserContent(plan, result.wire),
+      sent,
       owed,
-      "the user texts on the wire differ"
+      "the user texts on the wire differ, or a message holds other user rows"
     ) ?? pass
   );
 }
@@ -2365,6 +2364,35 @@ const lastUserText = (messages: RawMessage[]): RawBlock | undefined =>
     ?.content.filter((block) => block.type === "text")
     .at(-1);
 
+/** The merge decision D8 replaced: two text blocks next to each other in a user message joined with "\n". */
+function joinUserTexts(messages: RawMessage[]): RawMessage[] | undefined {
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const at = message.content.findIndex(
+      (block, index) => block.type === "text" && message.content[index + 1]?.type === "text"
+    );
+    if (at < 0) continue;
+    const [before, after] = message.content.slice(at, at + 2);
+    message.content.splice(at, 2, {
+      type: "text",
+      text: `${String(before.text)}\n${String(after.text)}`,
+    });
+    return messages;
+  }
+  return undefined;
+}
+
+/** Two OpenAI user input items that meet sent as one item, each part kept. */
+function oneUserItem(items: RawMessage[]): RawMessage[] | undefined {
+  const at = items.findLastIndex(
+    (item, index) => item.role === "user" && items[index + 1]?.role === "user"
+  );
+  if (at < 0) return undefined;
+  items[at].content.push(...items[at + 1].content);
+  items.splice(at + 1, 1);
+  return items;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The laws.
 // ---------------------------------------------------------------------------------------------
@@ -2497,16 +2525,29 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every history and config, every user text and file reaches the request whole and in order, and user messages that meet once the stage drops what stood between them are merged into one, their texts joined with "\\n" only where a text meets a text.',
-    authority: `modelMessageTransform.ts, mergeConsecutiveUserMessages: each message keeps its parts in order, and the separator goes only where text meets text. ${DECISION}: every user text stays, whole and in order (L4), and the consecutive-role merges stay (P-DQ6 B).`,
-    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A).`,
+      "For every history and config, every user text and file reaches the request whole and in order, and user messages that meet once the stage drops what stood between them (an empty reply, an interrupted step before [CONTINUE]) stay apart: separate blocks of one Anthropic message, separate OpenAI input items.",
+    authority: `${DECISION_D8} (D8 A, replacing P-DQ6 B for user messages): "when an empty reply is dropped, the next user row joins the earlier user message as a separate text block, so the earlier block keeps its bytes and the prefix extends", and "user rows that meet become separate blocks of one message". ${LEAD}: for OpenAI, separate input items. ${MESSAGES_DOC}: "Consecutive user or assistant turns in your request will be combined into a single turn". ${DECISION}: every user text stays, whole and in order (L4).`,
+    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A). Other providers keep the merge, their texts joined with "\\n" (transformModelMessages), and are not judged.`,
   },
-  histories: histories([
-    "three user messages next to a file",
-    "an interrupted step before [CONTINUE]",
-    "an empty row",
-    "string content",
-  ]),
+  histories: histories(
+    [
+      "three user messages next to a file",
+      "an interrupted step before [CONTINUE]",
+      "an empty row",
+      "string content",
+    ],
+    [
+      {
+        name: "an interrupted reasoning-only step before [CONTINUE] (openai)",
+        enters: ["an interrupted step before [CONTINUE]"],
+        build: (generated) =>
+          oneTurn(generated, [{ kind: "interrupted", deltas: 2, text: null }], {
+            config: "openai",
+            ending: "in turn",
+          }),
+      },
+    ]
+  ),
   resolve,
   model,
   reached: (plan, _trace, expected) => reached(plan, expected),
@@ -2514,7 +2555,7 @@ oracleProperty({
   check: checkUserText,
   calibrations: [
     {
-      name: "the last of the merged user texts is dropped",
+      name: "the last of the user texts that meet is dropped",
       law: "user text stays",
       history: { constructed: "three user messages next to a file" },
       corrupt: (trace) =>
@@ -2527,18 +2568,16 @@ oracleProperty({
         }),
     },
     {
-      name: "merged user texts joined without the newline",
+      name: "user texts that meet joined with a newline (the merge before D8)",
       law: "user text stays",
       history: { constructed: "three user messages next to a file" },
-      corrupt: (trace) =>
-        withWire(trace, (messages) => {
-          const last = lastUserText(messages);
-          const value = typeof last?.text === "string" ? last.text : "";
-          const at = value.lastIndexOf("\n");
-          if (last === undefined || at < 0) return undefined;
-          last.text = value.slice(0, at) + value.slice(at + 1);
-          return messages;
-        }),
+      corrupt: (trace) => withWire(trace, joinUserTexts),
+    },
+    {
+      name: "the [CONTINUE] sentinel sent in the OpenAI input item of the prompt before it",
+      law: "user text stays",
+      history: { constructed: "an interrupted reasoning-only step before [CONTINUE] (openai)" },
+      corrupt: (trace) => withWire(trace, oneUserItem),
     },
   ],
 });

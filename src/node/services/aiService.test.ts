@@ -3639,11 +3639,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(discarded).toEqual([main.id]);
   });
 
-  it("sends MCP Apps model context at the start of the newest user message, not in the system prompt", async () => {
+  it("sends MCP Apps model context right before the newest user message, not in the system prompt", async () => {
     using xumHome = new DisposableTempDir("ai-mcp-app-context");
     const metadata = createLocalWorkspaceMetadata("mcp-app-context", xumHome.path);
     const harness = createHarness(xumHome.path, metadata);
-    // The real pipeline: the provider shape (after mergeConsecutiveUserMessages) is under test.
+    // The real pipeline: the provider shape (after transformModelMessages) is under test.
     spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
     const server = { transport: "stdio" as const, command: "dice", disabled: false };
     const view = (toolCallId: string, serverName: string, text: string) => ({
@@ -3697,17 +3697,19 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     };
     const first = await send();
     expect(first.system).not.toContain("mcp-app-context");
-    // Provider shape: the context row merged into the newest user message, block first.
-    expect(first.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    // Provider shape (OpenAI): the context row is its own input item, right before the newest
+    // user message, which keeps the user's text alone.
+    expect(first.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "user"]);
     expect(textOf(first.messages[0])).toBe("first prompt");
-    const newest = textOf(first.messages[2]);
-    expect(newest.startsWith("<mcp-app-context>\n")).toBe(true);
-    expect(newest).toContain('<view server="dice" tool="roll" tool_call_id="call-1">');
-    // Exactly one block end, written by the host, and only the user's text after it.
-    expect(newest.split("</mcp-app-context>")).toHaveLength(2);
-    expect(newest.endsWith("</view>\n</mcp-app-context>\nnewest prompt")).toBe(true);
-    expect(newest).not.toContain("disabled server");
-    expect(newest).not.toContain("removed server");
+    const context = textOf(first.messages[2]);
+    expect(textOf(first.messages[3])).toBe("newest prompt");
+    expect(context.startsWith("<mcp-app-context>\n")).toBe(true);
+    expect(context).toContain('<view server="dice" tool="roll" tool_call_id="call-1">');
+    // Exactly one block end, written by the host, at the end.
+    expect(context.split("</mcp-app-context>")).toHaveLength(2);
+    expect(context.endsWith("</view>\n</mcp-app-context>")).toBe(true);
+    expect(context).not.toContain("disabled server");
+    expect(context).not.toContain("removed server");
 
     // Replay: the turn envelope logs exactly the context row, and the journal row came first.
     const journal = new DurableEventJournal(path.join(harness.config.sessionsDir, metadata.id));
@@ -3720,7 +3722,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       (await journal.blobs.getText(envelope.data.mcpAppModelContextHash)) ?? "{}"
     ) as { role?: string; parts?: Array<{ text?: string }> };
     expect(logged.role).toBe("user");
-    expect(`${logged.parts?.[0]?.text ?? ""}\nnewest prompt`).toBe(newest);
+    expect(logged.parts?.[0]?.text).toBe(context);
     expect(events.findIndex((event) => event.kind === "hook-context")).toBeLessThan(
       events.indexOf(envelope)
     );
@@ -3731,6 +3733,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(second.system).toBe(first.system);
     expect(second.messages.slice(0, 2)).toEqual(first.messages.slice(0, 2));
     expect(textOf(second.messages[2])).toContain("Rolled 1 and 2.");
+    expect(second.messages[3]).toEqual(first.messages[3]);
   });
 
   // #5250: a scoped tool list changes the Anthropic cache prefix (tools come

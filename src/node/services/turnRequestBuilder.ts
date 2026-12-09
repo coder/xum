@@ -3321,9 +3321,10 @@ export class TurnRequestBuilder {
     }
     // SECURITY AUDIT: MCP Apps model context (ui/update-model-context) is view output, i.e.
     // untrusted text from an MCP server, sent to the model. It is a request-only user-role row
-    // placed right before the newest user row (assemblePromptPayload). At the provider,
-    // mergeConsecutiveUserMessages joins the two, so the newest user message starts with the
-    // labeled <mcp-app-context> block and the user's text follows it. Never the system prompt:
+    // placed right before the newest user row (assemblePromptPayload). At the provider the
+    // labeled <mcp-app-context> block comes first and the user's text follows it: a block of its
+    // own (Anthropic), an input item of its own (OpenAI), or the start of the merged user text
+    // (other providers, transformModelMessages). Never the system prompt:
     // unlike plugin request.assemble text, no user reviewed it, so it must not outrank tool
     // results, and a view update must not change the cached system prefix. It is never written
     // to chat.jsonl. It goes in only (1) for servers this turn actually enabled (the validated

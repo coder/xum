@@ -580,11 +580,11 @@ function userPartsOf(content: UserModelMessage["content"]): UserContentParts {
 }
 
 /**
- * Merge consecutive user messages with newline separators.
- * When filtering removes assistant messages, we can end up with consecutive user messages.
- * Anthropic accepts them ("Consecutive `user` or `assistant` turns in your request will be
- * combined into a single turn", Messages API). The merge stays so a request repeats the bytes
- * earlier requests sent (prompt cache).
+ * Merge consecutive user messages with newline separators, for providers other than Anthropic
+ * and OpenAI. When filtering removes assistant messages (an empty reply, an interrupted step
+ * before [CONTINUE]), user messages meet. Those providers' SDKs send each user message on its
+ * own, and their APIs are not known to accept two in a row, so they get one message. The joined
+ * text still starts with the earlier message's text, so a text-prefix cache extends.
  *
  * Each message keeps its parts in their order (text, a PNG, then an SVG inlined as text stays in
  * that order). The separator goes only between the merged messages: where the earlier one ends
@@ -749,8 +749,15 @@ const OTHER_REASONING_REPLAY: ReasoningReplay = { keep: everyReasoning, then: un
  * 2. Reasoning-only messages leave (OpenAI, Anthropic at "off"); manual thinking starts the open
  *    turn with thinking
  * 3. Coalesce consecutive no-progress `task_await` polls - all providers
- * 4. Merge consecutive user messages - all providers
- * 5. Merge consecutive assistant messages - Anthropic
+ * 4. Merge consecutive assistant messages - Anthropic; merge consecutive user messages - other
+ *    providers than Anthropic and OpenAI
+ *
+ * User messages that meet stay apart for Anthropic and OpenAI: the Anthropic SDK sends them as
+ * one message of separate blocks ("Consecutive `user` or `assistant` turns in your request will
+ * be combined into a single turn", Messages API), and OpenAI takes them as separate input items.
+ * So the earlier message keeps its bytes, and the cached prefix the requests before sent extends
+ * (maintainer decision, 2026-12-06). Joining the texts would rewrite the earlier block, and the
+ * cache would miss from there.
  *
  * Note: encryptedContent stripping happens earlier in streamManager when tool results
  * are first stored, not during message transformation.
@@ -772,15 +779,20 @@ export function transformModelMessages(
       : provider === "anthropic"
         ? ANTHROPIC_REASONING_REPLAY[options?.anthropicThinking ?? "off"]
         : OTHER_REASONING_REPLAY;
-  const sendable = replay.then(keepSendableParts(messages, replay.keep));
-  const merged = mergeConsecutiveUserMessages(
-    coalesceConsecutiveNoProgressTaskAwaitPairs(sendable)
+  const sendable = coalesceConsecutiveNoProgressTaskAwaitPairs(
+    replay.then(keepSendableParts(messages, replay.keep))
   );
-
-  // Anthropic-only: other providers accept adjacent assistant rows, and an unconditional merge
-  // would change provider-request bytes for histories that contain them outside this path
-  // (recovery, imported history).
-  return provider === "anthropic" ? mergeConsecutiveAssistantMessages(merged) : merged;
+  switch (provider) {
+    // The assistant merge is Anthropic-only: other providers accept adjacent assistant rows, and
+    // an unconditional merge would change provider-request bytes for histories that contain them
+    // outside this path (recovery, imported history).
+    case "anthropic":
+      return mergeConsecutiveAssistantMessages(sendable);
+    case "openai":
+      return sendable;
+    default:
+      return mergeConsecutiveUserMessages(sendable);
+  }
 }
 
 /**

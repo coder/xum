@@ -500,7 +500,7 @@ describe("assemblePromptPayload", () => {
       "VIEW-CONTEXT",
       "NEWEST",
     ]);
-    // At the provider the two user rows are one message (mergeConsecutiveUserMessages): the
+    // At a Google provider the two user rows are one message (mergeConsecutiveUserMessages): the
     // context block first, then the user's text.
     const merged = await assemble({
       history: [...turns, createMuxMessage("u2", "user", "NEWEST")],
@@ -1658,9 +1658,11 @@ describe("assemblePromptPayload", () => {
     expect(JSON.stringify(plain.messages.at(-1))).toContain("second");
     expect(rows(attached, before)).toBe(rows(plain, before));
     expect(rows(next, before)).toBe(rows(attached, before));
-    // The newest request carries the attachments, first.
-    expect(attached.messages).toHaveLength(plain.messages.length);
-    const request = JSON.stringify(attached.messages.at(-1));
+    // The newest request carries the attachments, first: user messages from `before` on, which
+    // the Anthropic SDK sends as one message.
+    const newest = attached.messages.slice(before);
+    expect(newest.map((message) => message.role)).toEqual(["user", "user"]);
+    const request = JSON.stringify(newest);
     expect(request.indexOf("ATTACHED PLAN")).toBeLessThan(request.indexOf("second"));
   });
 
@@ -1705,8 +1707,10 @@ describe("assemblePromptPayload", () => {
       );
 
     const first = await send(turn);
-    const before = first.messages.length - 1;
-    const request = JSON.stringify(first.messages.at(-1));
+    // The turn's request: the user messages after the last assistant row (the Anthropic SDK
+    // sends them as one message).
+    const before = first.messages.findLastIndex((message) => message.role !== "user") + 1;
+    const request = JSON.stringify(first.messages.slice(before));
     expect(request.indexOf("second")).toBeLessThan(request.indexOf("ATTACHED PLAN"));
     expect(request.indexOf("ATTACHED PLAN")).toBeLessThan(request.indexOf("system-file-update"));
 
@@ -1722,8 +1726,8 @@ describe("assemblePromptPayload", () => {
         handoff: true,
       }),
     ]);
-    expect(rows(warned, before)).toBe(rows(first, before));
-    expect(JSON.stringify(warned.messages.at(-1))).toContain("ATTACHED PLAN");
+    // The warning extends the request: the attachments stay where the first request had them.
+    expect(rows(warned, first.messages.length)).toBe(rows(first, first.messages.length));
     for (const plain of [
       await send(turn, false),
       await send(

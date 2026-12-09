@@ -17,7 +17,7 @@ export {
  * lets replay rebuild the request with no extra envelope field.
  *
  * The blocks go inside the row's first text part, so they stay at the start of the row's text
- * when it merges with a neighbour (mergeConsecutiveUserMessages keeps each row's parts in order).
+ * when it meets a neighbour (transformModelMessages keeps each row's parts in order).
  * A rendered row drops the metadata field, so a second pass renders nothing: the token-budget
  * history-ID tag must stay last, so the request assembler renders before it tags.
  *

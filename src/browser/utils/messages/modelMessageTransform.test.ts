@@ -470,7 +470,22 @@ describe("modelMessageTransform", () => {
       expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe("Hello");
     });
 
-    it("should merge two consecutive user messages with newline", () => {
+    // An empty reply left the request: the next user message joins the request after the
+    // earlier one, which must keep its bytes so the cached prefix extends.
+    it.each(["anthropic", "openai"])(
+      "leaves user messages that meet apart for %s, each as it was",
+      (provider) => {
+        const messages: ModelMessage[] = [
+          { role: "user", content: [{ type: "text", text: "Hello" }] },
+          { role: "user", content: [{ type: "text", text: "World" }] },
+          { role: "user", content: "Last" },
+        ];
+
+        expect(transformModelMessages(messages, provider)).toEqual(messages);
+      }
+    );
+
+    it("should merge two consecutive user messages with newline for other providers", () => {
       const messages: ModelMessage[] = [
         {
           role: "user",
@@ -482,7 +497,7 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      const result = transformModelMessages(messages, "anthropic");
+      const result = transformModelMessages(messages, "google");
       expect(result).toHaveLength(1);
       expect(result[0].role).toBe("user");
       expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe(
@@ -490,7 +505,7 @@ describe("modelMessageTransform", () => {
       );
     });
 
-    it("should merge three consecutive user messages with newlines", () => {
+    it("should merge three consecutive user messages with newlines for other providers", () => {
       const messages: ModelMessage[] = [
         {
           role: "user",
@@ -506,7 +521,7 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      const result = transformModelMessages(messages, "anthropic");
+      const result = transformModelMessages(messages, "google");
       expect(result).toHaveLength(1);
       expect(result[0].role).toBe("user");
       expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe(
@@ -528,7 +543,7 @@ describe("modelMessageTransform", () => {
         { role: "user", content: "Last" },
       ];
 
-      const result = transformModelMessages(messages, "anthropic");
+      const result = transformModelMessages(messages, "google");
       expect(result).toEqual([
         {
           role: "user",

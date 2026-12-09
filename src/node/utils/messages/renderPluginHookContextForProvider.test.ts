@@ -71,9 +71,11 @@ describe("plugin hook context in provider requests", () => {
       messagesWithSentinel: messages,
     });
 
-    // The three consecutive user rows merge into one request message.
+    // The three consecutive user rows stay apart (the Anthropic SDK sends them as three blocks).
     expect(userTexts(result)).toEqual([
-      'one\ntwo\nthree\n<plugin-hook-context plugin="guard">\nAsk first.\n</plugin-hook-context>',
+      "one",
+      "two",
+      'three\n<plugin-hook-context plugin="guard">\nAsk first.\n</plugin-hook-context>',
     ]);
   });
 
@@ -130,7 +132,7 @@ describe("plugin hook context in provider requests", () => {
 
   test("the context goes in the text part that merging keeps, before an inlined SVG", async () => {
     // Codex P2 (PRRT_kwDOPxxmWM6rOv7j): an SVG attachment is inlined as a later text part, and
-    // merging consecutive user rows keeps only each message's first text part.
+    // a provider that merges consecutive user rows (Google) joins only at the boundary.
     const svg = `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}`;
     const messages = [
       createMuxMessage("u1", "user", "first", { timestamp: 1 }),
@@ -144,11 +146,16 @@ describe("plugin hook context in provider requests", () => {
     ];
 
     const [text] = userTexts(
-      await prepareMessagesForProvider({ ...baseOptions, messagesWithSentinel: messages })
+      await prepareMessagesForProvider({
+        ...baseOptions,
+        providerForMessages: "google",
+        modelString: "google:gemini-2.5-pro",
+        messagesWithSentinel: messages,
+      })
     );
 
     expect(text).toContain(
-      'second\n<plugin-hook-context plugin="guard">\nAsk first.\n</plugin-hook-context>'
+      'first\nsecond\n<plugin-hook-context plugin="guard">\nAsk first.\n</plugin-hook-context>|'
     );
   });
 });

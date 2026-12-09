@@ -367,8 +367,9 @@ export interface AssemblePromptPayloadOptions {
    * Request-only user-role context (MCP Apps model context), never persisted. It goes before the
    * newest user row (insertRequestContextMessage has the trailing-partial rule), or last when
    * the request ends without one, so the cached prefix (system prompt and earlier turns) is
-   * unchanged when it changes. The provider
-   * transform (mergeConsecutiveUserMessages) merges it into the start of that user message.
+   * unchanged when it changes. Anthropic sends it as the first block of that user message, OpenAI
+   * as its own input item before it, and other providers merge it into the start of that user
+   * message's text (transformModelMessages).
    */
   requestContextMessage?: MuxMessage;
   /**
@@ -430,8 +431,8 @@ function tagUserRowsWithHistoryItemIds(messages: MuxMessage[]): MuxMessage[] {
       return message;
     }
     const tag = `[id: ${getHistoryItemId(message)}]`;
-    // Append inside the last text part: mergeConsecutiveUserMessages keeps each row's parts in
-    // order, so the tag stays at the end of this row's text.
+    // Append inside the last text part: user messages that meet keep each row's parts in order
+    // (transformModelMessages), so the tag stays at the end of this row's text.
     const lastText = message.parts.findLastIndex((part) => part.type === "text");
     return {
       ...message,
