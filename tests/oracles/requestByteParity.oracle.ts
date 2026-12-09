@@ -78,7 +78,7 @@ import {
   type Observation,
   type Verdict,
 } from "@tanstack/oracles";
-import { driveChat } from "./requestByteParityDriver";
+import { driveChat, type RowWrite } from "./requestByteParityDriver";
 import {
   chatArbitrary,
   contextChatArbitrary,
@@ -122,6 +122,7 @@ const L3 = "the same conversation";
 const L4 = "a reload changes nothing";
 const L5 = "no throw";
 const L6 = "the context stays where it rode";
+const L7 = "a record write changes its row";
 
 /** Indexes into STEP_TEXTS. */
 const TEXT = { plain: 0, whitespace: 2, quoted: STEP_TEXTS.length - 1 } as const;
@@ -479,6 +480,21 @@ function checkNoThrow(plan: ChatPlan, observations: readonly Observation[]): Ver
         `the turn did not start: ${JSON.stringify(started)}`,
         L5
       );
+  }
+  return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
+// L7: a record write changes its row.
+// ---------------------------------------------------------------------------------------------
+
+/** L7's check: each chat.jsonl write a build's request records made changed the row it wrote. */
+function checkRecordWrites(_plan: ChatPlan, observations: readonly Observation[]): Verdict {
+  for (const { checkpoint, value } of observations) {
+    if (!checkpoint.startsWith("writes ")) continue;
+    const idle = (value as RowWrite[]).find((write) => !write.changed);
+    if (idle !== undefined)
+      return violation(checkpoint, `row ${idle.row} was written with no change`, L7);
   }
   return pass;
 }
@@ -1107,6 +1123,16 @@ const constructedFor = (names: string[], required: string[], table = CONSTRUCTED
 // Calibrations: corrupted traces each law must reject.
 // ---------------------------------------------------------------------------------------------
 
+/** The trace with turn `t`'s build writing the row of its first write once more, unchanged. */
+function rewriteUnchanged(trace: readonly Observation[], t: number): readonly Observation[] {
+  return trace.map((observation) => {
+    if (observation.checkpoint !== `writes ${t}`) return observation;
+    const writes = observation.value as RowWrite[];
+    const row = writes.at(0)?.row ?? "a row";
+    return { ...observation, value: [...writes, { row, changed: false }] };
+  });
+}
+
 /** The trace with turn `t`'s last request sent once more. */
 function resendLast(trace: readonly Observation[], t: number): readonly Observation[] {
   return trace.map((observation) => {
@@ -1651,6 +1677,37 @@ oracleProperty({
           ...build,
           live: { threw: "RangeError: JSON nesting too deep" },
         })),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-byte-parity-record-writes",
+  owns: [
+    "src/node/services/historyRowRecords.ts#recordOnHistoryRow",
+    "src/node/services/turnContextAssembler.ts#persistRequestContextAnchor",
+    "src/node/services/turnContextAssembler.ts#persistInterruptedSentinelMarks",
+  ],
+  law: {
+    statement:
+      "For every chat and every turn, each chat.jsonl write the turn's request records make (the MCP Apps context anchor, the [CONTINUE] marks) changes the row it writes: a request whose records every row already holds writes nothing.",
+    authority: `historyRowRecords.ts: "A row that holds every record already costs no chat.jsonl write: callers record what each request sent, and most requests repeat the records an earlier one wrote". ${LEAD_LATER}: a rebuild that changes no row writes nothing to chat.jsonl (approved law).`,
+    limits:
+      "Only request-record writes are observed: the turn's partial writes, its commit and the rows it appends are not. A write chat.jsonl refuses is not generated.",
+  },
+  histories: generated(
+    ["MCP Apps context", "a Stop, then a user message", "a Stop, then a resume"],
+    ["MCP Apps context (F5)", "a Stop, then a user message", "a Stop, then a resume chain"]
+  ),
+  ...shared,
+  model: () => null,
+  check: checkRecordWrites,
+  calibrations: [
+    {
+      name: "a second, unchanged write of a recorded row",
+      law: L7,
+      history: { constructed: "MCP Apps context (F5)" },
+      corrupt: (trace) => rewriteUnchanged(trace, 0),
     },
   ],
 });

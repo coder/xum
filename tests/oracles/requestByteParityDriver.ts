@@ -25,6 +25,7 @@ import {
   buildWorkflowRunCardMessage,
 } from "@/common/utils/workflowRunMessages";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
+import type { HistoryRowWriter } from "@/node/services/historyRowRecords";
 import { HistoryService } from "@/node/services/historyService";
 import { mcpToModelOutput } from "@/node/services/mcpClient";
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
@@ -604,10 +605,37 @@ type Built =
     }
   | { threw: string };
 
+/** One chat.jsonl write a request record made, and whether it changed the row it wrote. */
+export interface RowWrite {
+  row: string;
+  changed: boolean;
+}
+
 /**
- * Builds the turn's first request. A live build also records what the request sent before it goes
- * out, as turnRequestBuilder does after every build: where the MCP Apps context rode, and which
- * partial rows the request sends [CONTINUE] after. A throw there fails the build, as it fails the
+ * The history's row writer, recording each write in `writes`: a write changes its row when the
+ * row it writes differs from the row as read, or as an earlier write of this build left it.
+ */
+function recordingWriter(
+  historyService: HistoryService,
+  history: readonly MuxMessage[],
+  writes: RowWrite[]
+): HistoryRowWriter {
+  const rows = new Map(history.map((row) => [row.id, JSON.stringify(row)]));
+  return {
+    updateHistory: (workspaceId, message) => {
+      const written = JSON.stringify(message);
+      writes.push({ row: message.id, changed: rows.get(message.id) !== written });
+      rows.set(message.id, written);
+      return historyService.updateHistory(workspaceId, message);
+    },
+  };
+}
+
+/**
+ * Builds the turn's first request. A live build (`writes` is a list) also records what the
+ * request sent before it goes out, as turnRequestBuilder does after every build: where the MCP
+ * Apps context rode, and which partial rows the request sends [CONTINUE] after; each chat.jsonl
+ * write those records make lands in `writes`. A throw there fails the build, as it fails the
  * request in production, and so does a payload the request cannot be read from.
  */
 async function build(
@@ -615,7 +643,7 @@ async function build(
   plan: ChatPlan,
   tools: Record<string, Tool>,
   context: string | null,
-  record: boolean
+  writes: RowWrite[] | null
 ): Promise<Built> {
   try {
     const history = await readHistory(historyService);
@@ -642,15 +670,16 @@ async function build(
           }
         : {}),
     });
-    if (record) {
+    if (writes !== null) {
+      const writer = recordingWriter(historyService, history, writes);
       await persistRequestContextAnchor(
-        historyService,
+        writer,
         WORKSPACE_ID,
         history,
         payload.requestContextAnchor
       );
       await persistInterruptedSentinelMarks(
-        historyService,
+        writer,
         WORKSPACE_ID,
         history,
         payload.interruptedSentinelRows
@@ -851,14 +880,16 @@ export async function driveChat(
         if (turn.start === "message") await appendUser(session, turn);
         // aiService commits the partial row before it builds the request.
         await historyService.commitPartial(WORKSPACE_ID);
-        const live = await build(historyService, plan, tools, turn.context, true);
+        const writes: RowWrite[] = [];
+        const live = await build(historyService, plan, tools, turn.context, writes);
+        observe(`writes ${turn.index}`, writes);
         // A reload: a fresh HistoryService over the same files, built the same way.
         const reloaded = await build(
           new HistoryService(config, files, locks),
           plan,
           tools,
           turn.context,
-          false
+          null
         );
         observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
         if ("threw" in live) return;
