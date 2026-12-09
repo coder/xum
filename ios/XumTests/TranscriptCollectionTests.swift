@@ -71,7 +71,7 @@ struct TranscriptCollectionTests {
         let bottomOffset = cv.contentOffset.y
         #expect(bottomOffset > 200)
 
-        #expect(host.controller.revealRow("0", animated: true))
+        host.controller.revealRow("0", animated: true)
         try await Task.sleep(for: .seconds(0.8))
         let revealedOffset = cv.contentOffset.y
         #expect(revealedOffset < bottomOffset - 150)
@@ -82,5 +82,41 @@ struct TranscriptCollectionTests {
         try await Task.sleep(for: .seconds(0.3))
         #expect(abs(cv.contentOffset.y - revealedOffset) < 40,
                 "offset jumped from \(revealedOffset) to \(cv.contentOffset.y) after inset change")
+    }
+
+    @Test func pendingRevealFiresWhenSnapshotLaterIncludesRow() async throws {
+        let initial = (5..<25).map { "Row \($0): " + String(repeating: "lorem ipsum dolor sit amet ", count: 8) }
+        var texts = Dictionary(uniqueKeysWithValues: (5..<25).map { ("\($0)", initial[$0 - 5]) })
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
+        let controller = TranscriptViewController()
+        controller.content = { id in AnyView(AssistantTextView(text: texts[id] ?? "")) }
+        controller.bottomSafeArea = 105
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        let initialRows = (5..<25).map { TranscriptRow(id: "\($0)", value: texts["\($0)"]!) }
+        controller.apply(initialRows)
+        try await Task.sleep(for: .seconds(0.4))
+
+        let cv = try #require(controller.view as? UICollectionView)
+        let bottomOffset = cv.contentOffset.y
+        #expect(bottomOffset > 200)
+
+        // Request reveal BEFORE older row "0" has been applied to the snapshot.
+        controller.revealRow("0", animated: false)
+
+        // Now apply the older page containing row "0".
+        for i in 0..<5 { texts["\(i)"] = "Row \(i): " + String(repeating: "older history text ", count: 8) }
+        let expandedRows = (0..<25).map { TranscriptRow(id: "\($0)", value: texts["\($0)"]!) }
+        controller.apply(expandedRows)
+        try await Task.sleep(for: .seconds(0.3))
+
+        let visibleIDs = cv.indexPathsForVisibleItems.map(\.item)
+        #expect(visibleIDs.contains(0), "expected row 0 to be visible, saw \(visibleIDs) at offset \(cv.contentOffset.y)")
+        #expect(cv.contentOffset.y < bottomOffset,
+                "expected pending reveal to scroll above initial bottom \(bottomOffset), got \(cv.contentOffset.y)")
     }
 }

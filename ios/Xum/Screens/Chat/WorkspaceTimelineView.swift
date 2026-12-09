@@ -674,7 +674,7 @@ private struct TimelinePreviewCard: View {
         .padding(12)
         .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(XumColor.border))
-        .task {
+        .task(id: anchor) {
             guard let anchor, anchor.hasTranscriptTarget else {
                 previewState = .unavailable
                 return

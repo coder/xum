@@ -18,10 +18,15 @@ final class TranscriptController {
     func scrollToEnd(animated: Bool) { viewController?.scrollToEnd(animated: animated) }
     /// Stops following and keeps the visible rows in place (before older messages are added).
     func holdPlace() { viewController?.holdPlace() }
-    /// Scrolls the transcript so the row with `id` is visible; returns false when the row is not in the collection.
-    @discardableResult
-    func revealRow(_ id: String, animated: Bool = true) -> Bool {
-        viewController?.revealRow(id, animated: animated) ?? false
+    /// Scrolls the transcript so the row with `id` is visible. If the row is not yet in the
+    /// collection view's applied snapshot (e.g. just loaded via `loadOlder()`), retains it as
+    /// pending and performs the reveal as soon as `apply(_:)` lands it.
+    func revealRow(_ id: String, animated: Bool = true) {
+        viewController?.revealRow(id, animated: animated)
+    }
+    /// Cancels any pending reveal waiting for a snapshot apply.
+    func cancelPendingReveal() {
+        viewController?.cancelPendingReveal()
     }
 }
 
@@ -137,6 +142,8 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     /// An animated `revealRow` scroll: layout passes along the way must not pull it back to the
     /// pre-reveal anchor, and once it finishes (or times out) the scroller re-anchors at the destination.
     private var isAnimatingReveal = false
+    /// A row reveal waiting for `apply(_:)` to land that row in the diffable snapshot (no sleep).
+    private var pendingReveal: (id: String, animated: Bool)?
     /// The status bar tap's scroll: rows measured on the way must not pull it back.
     private var isScrollingToTop = false
     /// When an animated scroll that has not reported its end counts as over. UIKit drops
@@ -260,6 +267,14 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         isApplying = true
         dataSource.apply(snapshot, animatingDifferences: false)
         isApplying = false
+        if let pending = pendingReveal, dataSource.indexPath(for: pending.id) != nil {
+            pendingReveal = nil
+            // Lay out the new snapshot while holding place (or pinning) first so `lastLayout`
+            // reflects the new content size and `performReveal` scrolls against settled geometry
+            // rather than being undone by the immediately following layout pass.
+            collectionView.layoutIfNeeded()
+            performReveal(pending.id, animated: pending.animated)
+        }
     }
 
     // MARK: Commands
@@ -267,6 +282,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func scrollToEnd(animated: Bool) {
         isAnimatingToEnd = false
         isAnimatingReveal = false
+        pendingReveal = nil
         // Stops a fling, so the jump does not race the deceleration.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         scroller.scrollToEnd(animated: animated)
@@ -280,14 +296,29 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         reportScrolled()
     }
 
-    @discardableResult
-    func revealRow(_ id: String, animated: Bool) -> Bool {
-        guard let indexPath = dataSource.indexPath(for: id) else { return false }
+    func cancelPendingReveal() {
+        pendingReveal = nil
+    }
+
+    func revealRow(_ id: String, animated: Bool) {
+        if dataSource.indexPath(for: id) != nil {
+            pendingReveal = nil
+            performReveal(id, animated: animated)
+        } else {
+            pendingReveal = (id, animated)
+        }
+    }
+
+    private func performReveal(_ id: String, animated: Bool) {
+        guard let indexPath = dataSource.indexPath(for: id) else { return }
         isAnimatingToEnd = false
         isScrollingToTop = false
         isAnimatingReveal = false
         // Stop any in-flight deceleration before scrolling to the target.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
+        // Leave `.following` immediately before scrolling: otherwise a layout pass that runs
+        // synchronously inside `scrollToItem` (or right after while self-sizing) pins back to the end.
+        scroller.holdPlace()
         if animated {
             let beforeY = collectionView.contentOffset.y
             isAnimatingReveal = true
@@ -305,12 +336,15 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
                 }
             }
         } else {
+            // Suppress `handleLayout` restoring the pre-reveal anchor while UIKit lays out the target.
+            isAnimatingReveal = true
+            programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
             collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
             collectionView.layoutIfNeeded()
+            isAnimatingReveal = false
             scroller.holdPlace()
         }
         reportScrolled()
-        return true
     }
 
     private func userToggled(_ id: String, revealEnd: Bool) {
@@ -471,6 +505,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         dragDismissed = false
         isAnimatingToEnd = false
         isAnimatingReveal = false
+        pendingReveal = nil
         isScrollingToTop = false
     }
 

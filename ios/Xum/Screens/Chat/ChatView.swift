@@ -269,39 +269,44 @@ struct ChatView: View {
     }
 
     /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
-    /// anchored message/tool is loaded, then scrolls the transcript to it.
+    /// anchored message/tool is loaded, expands any collapsed Hyper work bundle containing the
+    /// target tool, and schedules the collection view reveal (applied immediately if already in the
+    /// snapshot, or as soon as `apply(_:)` lands the newly loaded row).
     private func revealTimelineAnchor(_ anchor: TimelineAnchor) async -> TimelineRevealOutcome {
         guard let store else { return .error }
 
-        func findMessageId() -> String? {
+        func findMessage() -> ChatMessage? {
             if let toolCallId = anchor.toolCallId {
-                return store.messages.first { $0.tools.contains { $0.id == toolCallId } }?.id
+                return store.messages.first { $0.tools.contains { $0.id == toolCallId } }
             }
-            if let messageId = anchor.messageId, store.messages.contains(where: { $0.id == messageId }) {
-                return messageId
+            if let messageId = anchor.messageId, let m = store.messages.first(where: { $0.id == messageId }) {
+                return m
             }
             if let seq = anchor.historySequence {
-                return store.messages.first { $0.historySequence == seq }?.id
+                return store.messages.first { $0.historySequence == seq }
             }
             return nil
         }
 
-        if let id = findMessageId() {
+        func finishReveal(_ message: ChatMessage) -> TimelineRevealOutcome {
+            if anchor.toolCallId != nil {
+                workBundleExpanded[message.id] = true
+            }
             if sizeClass != .regular { showInfo = false }
-            _ = transcript.revealRow(id, animated: true)
+            transcript.revealRow(message.id, animated: true)
             return .revealed
+        }
+
+        if let message = findMessage() {
+            return finishReveal(message)
         }
 
         for _ in 0..<10 {
             guard store.hasOlder else { return .notFound }
             let previousFirst = store.messages.first?.id
             await store.loadOlder()
-            if let id = findMessageId() {
-                if sizeClass != .regular { showInfo = false }
-                // Give SwiftUI/UICollectionView one tick to apply the newly loaded rows before scrolling.
-                try? await Task.sleep(for: .milliseconds(50))
-                _ = transcript.revealRow(id, animated: true)
-                return .revealed
+            if let message = findMessage() {
+                return finishReveal(message)
             }
             if store.messages.first?.id == previousFirst {
                 return store.hasOlder ? .error : .notFound
