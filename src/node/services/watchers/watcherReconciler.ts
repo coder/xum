@@ -120,6 +120,15 @@ async function readMatchedLines(outputDir: string, spec: WatcherSpec): Promise<s
     .filter((line) => line.length > 0 && pattern.test(line) !== spec.monitor.filterExclude);
 }
 
+/**
+ * "killed" is a kill through Xum: its own timeout is a failed run, any other kill (a session
+ * cleanup, shutdown) is not one.
+ */
+function interruptedByXum(record: WatcherRecord, proc: BackgroundProcess, upMs: number): boolean {
+  const timeoutSecs = record.spec.timeoutSecs;
+  return proc.status === "killed" && !(timeoutSecs != null && upMs >= timeoutSecs * 1000);
+}
+
 /** Digest of a run's matched lines; undefined for a run without one, so the next match wakes. */
 function matchedDigest(lines: readonly string[]): string | undefined {
   return lines.length === 0
@@ -379,23 +388,15 @@ export class WatcherReconciler {
     now: number
   ): Promise<void> {
     const upMs = (proc.exitTime ?? now) - proc.startTime;
-    const timeoutSecs = record.spec.timeoutSecs;
-    // "killed" is a kill through Xum: its own timeout is a failed run, any other kill (a session
-    // cleanup, shutdown) is not one.
-    if (proc.status === "killed" && !(timeoutSecs != null && upMs >= timeoutSecs * 1000)) {
+    if (interruptedByXum(record, proc, upMs)) {
       await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
       await this.retrySoon(workspaceId, record, now);
       return;
     }
-    let lastDigest = record.status.lastDigest;
-    if (record.spec.everySecs != null) {
-      const matched = await readMatchedLines(proc.outputDir, record.spec);
-      lastDigest = matchedDigest(matched);
-      // A scheduled check prints the present state each run: only a change needs the agent.
-      if (lastDigest != null && lastDigest !== record.status.lastDigest) {
-        await this.owe(workspaceId, record, "match", matched);
-      }
-    }
+    const lastDigest =
+      record.spec.everySecs != null
+        ? await this.oweChangedMatch(workspaceId, record, proc)
+        : record.status.lastDigest;
     await this.patchStatus(workspaceId, record.name, () => ({ run: undefined, lastDigest }));
     const healthy = record.spec.everySecs == null && upMs >= KEEP_ALIVE_HEALTHY_MS;
     await this.afterRun(
@@ -404,6 +405,23 @@ export class WatcherReconciler {
       proc.exitCode ?? -1,
       now
     );
+  }
+
+  /**
+   * A scheduled check prints the present state each run: only a change needs the agent. Returns
+   * the digest of this run's matched lines.
+   */
+  private async oweChangedMatch(
+    workspaceId: string,
+    record: WatcherRecord,
+    proc: BackgroundProcess
+  ): Promise<string | undefined> {
+    const matched = await readMatchedLines(proc.outputDir, record.spec);
+    const digest = matchedDigest(matched);
+    if (digest != null && digest !== record.status.lastDigest) {
+      await this.owe(workspaceId, record, "match", matched);
+    }
+    return digest;
   }
 
   /** A run that Xum interrupted is not counted: the watcher runs again soon. */

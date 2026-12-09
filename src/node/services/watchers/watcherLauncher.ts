@@ -39,13 +39,21 @@ export interface WatcherLauncherDeps {
   ): Promise<Record<string, string> | undefined>;
 }
 
+/**
+ * `refused`: Xum is stopping the workspace's processes (startup session cleanup, shutdown,
+ * archive); not a failed run. `script-missing`: the saved script file is gone.
+ */
+type WatcherLaunchFailure = { ok: false; error: string; reason?: "refused" | "script-missing" };
+
 export type WatcherLaunchResult =
   | { ok: true; processId: string; outputDir: string }
-  /**
-   * `refused`: Xum is stopping the workspace's processes (startup session cleanup, shutdown,
-   * archive); not a failed run. `script-missing`: the saved script file is gone.
-   */
-  | { ok: false; error: string; reason?: "refused" | "script-missing" };
+  | WatcherLaunchFailure;
+
+function spawnFailure(error: string): WatcherLaunchFailure {
+  return error === SPAWN_REFUSED_WHILE_SEALED_ERROR
+    ? { ok: false, error, reason: "refused" }
+    : { ok: false, error };
+}
 
 /**
  * Starts one run of a watcher with no turn: the same env as the bash tool (scratch dir, secrets,
@@ -95,9 +103,7 @@ export class WatcherLauncher {
       !projectAutomationDisabled();
     const xumEnv = {
       ...getXumEnv(metadata.projectPath, runtimeType, metadata.name, { workspaceId, scratchDir }),
-      ...(trusted
-        ? await this.deps.aiProxyEnv?.(workspaceId, runtimeType, Object.keys(secrets))
-        : undefined),
+      ...(await this.aiProxyEnv(trusted, workspaceId, runtimeType, secrets)),
     };
     const launchEnv = await resolveBashLaunchEnv({
       runtime,
@@ -105,13 +111,8 @@ export class WatcherLauncher {
       trusted,
       projects: getProjects(metadata),
     });
-    let script: string;
-    try {
-      script = await this.deps.store.readScript(workspaceId, record.spec);
-    } catch (error) {
-      if (!isErrnoWithCode(error, "ENOENT")) throw error;
-      return { ok: false, error: getErrorMessage(error), reason: "script-missing" };
-    }
+    const script = await this.readScript(workspaceId, record);
+    if (typeof script !== "string") return script;
     const spawned = await this.deps.processes.spawn(
       runtime,
       workspaceId,
@@ -128,16 +129,31 @@ export class WatcherLauncher {
         watcher: { name: record.name, generation },
       }
     );
-    if (!spawned.success) {
-      return {
-        ok: false,
-        error: spawned.error,
-        ...(spawned.error === SPAWN_REFUSED_WHILE_SEALED_ERROR
-          ? { reason: "refused" as const }
-          : {}),
-      };
-    }
+    if (!spawned.success) return spawnFailure(spawned.error);
     return { ok: true, processId: spawned.processId, outputDir: spawned.outputDir };
+  }
+
+  /** Only a trusted workspace gets the AI proxy pair, as in the bash tool. */
+  private async aiProxyEnv(
+    trusted: boolean,
+    workspaceId: string,
+    runtimeType: ReturnType<typeof getRuntimeType>,
+    secrets: Record<string, string>
+  ): Promise<Record<string, string> | undefined> {
+    if (!trusted) return undefined;
+    return this.deps.aiProxyEnv?.(workspaceId, runtimeType, Object.keys(secrets));
+  }
+
+  private async readScript(
+    workspaceId: string,
+    record: WatcherRecord
+  ): Promise<string | WatcherLaunchFailure> {
+    try {
+      return await this.deps.store.readScript(workspaceId, record.spec);
+    } catch (error) {
+      if (!isErrnoWithCode(error, "ENOENT")) throw error;
+      return { ok: false, error: getErrorMessage(error), reason: "script-missing" };
+    }
   }
 }
 
