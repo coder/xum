@@ -85,28 +85,44 @@ enum MemoryDreamSettings {
     }
 }
 
-/// Global memory files (MemoryBrowser with `workspaceId: null`).
+/// Memory files (MemoryBrowser). `workspaceId` nil is the Settings surface, which serves global
+/// memory only; a workspace id resolves its project, workspace and session scopes.
 enum MemoryCalls {
-    static let list = SettingsCall("memory/list", ["workspaceId": .null])
+    static func list(_ workspaceId: String?) -> SettingsCall {
+        SettingsCall("memory/list", ["workspaceId": .optional(workspaceId)])
+    }
 
-    static func read(_ path: String) -> SettingsCall {
-        SettingsCall("memory/read", ["workspaceId": .null, "path": .string(path)])
+    static func read(_ workspaceId: String?, _ path: String) -> SettingsCall {
+        SettingsCall("memory/read", ["workspaceId": .optional(workspaceId), "path": .string(path)])
     }
 
     /// `expectedSha256: null` creates a new file; a stale sha is refused as a conflict.
-    static func save(_ path: String, content: String, expectedSha256: String?) -> SettingsCall {
-        SettingsCall("memory/save", ["workspaceId": .null, "path": .string(path), "content": .string(content),
+    static func save(_ workspaceId: String?, _ path: String, content: String, expectedSha256: String?) -> SettingsCall {
+        SettingsCall("memory/save", ["workspaceId": .optional(workspaceId), "path": .string(path), "content": .string(content),
                                      "expectedSha256": .optional(expectedSha256)])
     }
 
-    static func delete(_ path: String) -> SettingsCall {
-        SettingsCall("memory/delete", ["workspaceId": .null, "path": .string(path)])
+    static func delete(_ workspaceId: String?, _ path: String) -> SettingsCall {
+        SettingsCall("memory/delete", ["workspaceId": .optional(workspaceId), "path": .string(path)])
     }
 
-    static let globalPrefix = "/memories/global/"
+    static func consolidationStatus(_ workspaceId: String) -> SettingsCall {
+        SettingsCall("memory/consolidationStatus", ["workspaceId": .string(workspaceId)])
+    }
 
-    static func setPinned(_ path: String, _ pinned: Bool) -> SettingsCall {
-        SettingsCall("memory/setPinned", ["workspaceId": .null, "path": .string(path), "pinned": .bool(pinned)])
+    static func consolidate(_ workspaceId: String) -> SettingsCall {
+        SettingsCall("memory/consolidate", ["workspaceId": .string(workspaceId)])
+    }
+
+    /// The file name shown in a list: the path relative to its scope root
+    /// (`/memories/<scope>/...`, MEMORY_VIRTUAL_ROOT on the web).
+    static func scopeRelativeName(_ path: String) -> String {
+        guard path.hasPrefix("/memories/"), let rest = path.dropFirst("/memories/".count).range(of: "/") else { return path }
+        return String(path[rest.upperBound...])
+    }
+
+    static func setPinned(_ workspaceId: String?, _ path: String, _ pinned: Bool) -> SettingsCall {
+        SettingsCall("memory/setPinned", ["workspaceId": .optional(workspaceId), "path": .string(path), "pinned": .bool(pinned)])
     }
 }
 

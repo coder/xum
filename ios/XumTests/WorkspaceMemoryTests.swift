@@ -43,9 +43,9 @@ struct WorkspaceMemoryTests {
         // Reads, pins and deletes through the workspace reach it.
         #expect(try await client.call("memory/read", ["workspaceId": .string(ws), "path": .string(path)])["data"]?["content"]?.string == "Ship the limiter.\n")
         try await client.call("memory/setPinned", ["workspaceId": .string(ws), "path": .string(path), "pinned": true])
-        #expect(try await client.call("memory/list", ["workspaceId": .string(ws)])["data"]?["files"]?.contains { $0["path"]?.string == path && $0["pinned"]?.bool == true } == true)
+        #expect(try await client.call("memory/list", ["workspaceId": .string(ws)])["data"]?["files"]?.array?.contains { $0["path"]?.string == path && $0["pinned"]?.bool == true } == true)
         try await client.call("memory/delete", ["workspaceId": .string(ws), "path": .string(path)])
-        #expect(try await client.call("memory/list", ["workspaceId": .string(ws)])["data"]?["files"]?.contains { $0["path"]?.string == path } == false)
+        #expect(try await client.call("memory/list", ["workspaceId": .string(ws)])["data"]?["files"]?.array?.contains { $0["path"]?.string == path } == false)
     }
 
     @Test func theMemoryTabOffersConsolidation() async throws {

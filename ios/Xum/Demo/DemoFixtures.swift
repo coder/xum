@@ -23,6 +23,8 @@ nonisolated struct DemoFixtures: Sendable {
     var mcp: [String: JSONValue] = [:]
     var sandbox: JSONValue = .null
     var limits: JSONValue = .null
+    /// One seeded memory file per scope (path, content, pinned), served once the experiment is on.
+    var memory: JSONValue = []
     /// Answers no demo write changes the shape of, by procedure.
     var reads: [String: JSONValue] = [:]
 
@@ -45,6 +47,7 @@ nonisolated struct DemoFixtures: Sendable {
         f.mcp = server?["mcp"]?.object ?? [:]
         f.sandbox = server?["sandbox"] ?? .null
         f.limits = server?["limits"] ?? .null
+        f.memory = server?["memory"] ?? []
         f.reads = server?["reads"]?.object ?? [:]
         f.chats = (moved(json("demo-chats", bundle))?.object ?? [:]).mapValues { $0.array ?? [] }
         f.scripts = (json("demo-turns", bundle)?["scripts"]?.array ?? []).compactMap(DemoScript.init(json:))

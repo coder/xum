@@ -32,21 +32,30 @@ struct WorkspaceInfoView: View {
         case artifacts = "Artifacts"
         case timeline = "Timeline"
         case workflows = "Workflows"
+        case memory = "Memory"
     }
 
     enum Detail: Hashable {
         case artifact(ArtifactEntry)
         case file(ChangedFile)
+        case memory(MemoryFile)
 
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
             case .file(let f): (f.path as NSString).lastPathComponent
+            case .memory(let f): f.name
             }
         }
     }
 
     private var workspace: Workspace? { model.list?.workspace(store.workspaceId) }
+
+    /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
+    private var tabs: [Tab] {
+        let memoryOn = model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true
+        return Tab.allCases.filter { $0 != .memory || memoryOn }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -56,13 +65,17 @@ struct WorkspaceInfoView: View {
                     switch detail {
                     case .artifact(let e): ArtifactPreview(store: store, entry: e)
                     case .file(let f): FileDiffView(store: store, file: f)
+                    case .memory(let f):
+                        MemoryFileView(workspaceId: store.workspaceId, file: f, inNavigationStack: false,
+                                       changed: { await store.loadMemory() },
+                                       onDeleted: { withAnimation(.easeOut(duration: 0.2)) { detail = nil } })
                     }
                 }
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
                 Picker("Workspace info", selection: $tab) {
-                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(tabs, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -84,6 +97,7 @@ struct WorkspaceInfoView: View {
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
                             case .workflows: WorkflowsTab(store: store.workflows)
+                            case .memory: MemoryTab(store: store) { open(.memory($0)) }
                             }
                         }
                         .padding(.horizontal, 16)
@@ -211,6 +225,9 @@ struct WorkspaceInfoView: View {
         case .timeline: break
         // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
         case .workflows: break
+        case .memory:
+            await store.loadMemory()
+            if model.serverConfig?["experiments"]?["memory-consolidation"]?.bool == true { await store.loadConsolidation() }
         }
     }
 }

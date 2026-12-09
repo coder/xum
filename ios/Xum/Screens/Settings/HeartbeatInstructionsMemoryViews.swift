@@ -182,7 +182,7 @@ struct MemorySettingsView: View {
 
     private func load() async {
         do {
-            let res = try await model.serverSettings.perform(MemoryCalls.list)
+            let res = try await model.serverSettings.perform(MemoryCalls.list(nil))
             files = (res["data"]?["files"]?.array ?? []).compactMap(MemoryFile.init(json:)).filter { $0.scope == "global" }
             listError = nil
         } catch {
@@ -222,7 +222,7 @@ struct MemoryFile: Identifiable, Hashable {
     let description: String
     let pinned: Bool
 
-    var name: String { path.hasPrefix(MemoryCalls.globalPrefix) ? String(path.dropFirst(MemoryCalls.globalPrefix.count)) : path }
+    var name: String { MemoryCalls.scopeRelativeName(path) }
 
     init?(json: JSONValue) {
         guard let path = json["path"]?.string else { return nil }
@@ -234,11 +234,18 @@ struct MemoryFile: Identifiable, Hashable {
 }
 
 /// One memory file: read, edit with the sha precondition, pin, delete after a confirmation.
+/// Settings opens it in a navigation stack (nil workspaceId); the Workspace Info panel pushes it
+/// without one (the chat's workspaceId), where the Save button renders in the list instead.
 struct MemoryFileView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let file: MemoryFile
+    /// The chat's workspace id; nil keeps the Settings surface's global-only scope rules.
+    let workspaceId: String?
     let changed: () async -> Void
+    var inNavigationStack = true
+    /// Runs after a delete; nil dismisses (a Settings NavigationLink pop).
+    var onDeleted: (() -> Void)? = nil
     @State private var content: String?
     @State private var sha: String?
     @State private var draft: String?
@@ -268,9 +275,12 @@ struct MemoryFileView: View {
                     }
                 }
                 Section {
+                    if !inNavigationStack {
+                        Button("Save") { Task { await save() } }.disabled(draft == nil || draft == content || saving).surfaceListRow()
+                    }
                     SettingSwitch(title: "Pinned", isOn: pinned ?? file.pinned) { on in
                         do {
-                            _ = try await s.perform(MemoryCalls.setPinned(file.path, on))
+                            _ = try await s.perform(MemoryCalls.setPinned(workspaceId, file.path, on))
                             pinned = on
                             await changed()
                         } catch { self.error = error.localizedDescription }
@@ -294,17 +304,19 @@ struct MemoryFileView: View {
         .navigationTitle(file.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { Task { await save() } }.disabled(draft == nil || draft == content || saving)
+            if inNavigationStack {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { Task { await save() } }.disabled(draft == nil || draft == content || saving)
+                }
             }
         }
         .confirmationDialog("Delete \(file.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
                 Task {
                     do {
-                        _ = try await s.perform(MemoryCalls.delete(file.path))
+                        _ = try await s.perform(MemoryCalls.delete(workspaceId, file.path))
                         await changed()
-                        dismiss()
+                        if let onDeleted { onDeleted() } else { dismiss() }
                     } catch { self.error = error.localizedDescription }
                 }
             }
@@ -314,7 +326,7 @@ struct MemoryFileView: View {
 
     private func load() async {
         do {
-            let res = try await s.perform(MemoryCalls.read(file.path))
+            let res = try await s.perform(MemoryCalls.read(workspaceId, file.path))
             content = res["data"]?["content"]?.string ?? ""
             sha = res["data"]?["sha256"]?.string
             draft = nil
@@ -330,7 +342,7 @@ struct MemoryFileView: View {
         saving = true
         defer { saving = false }
         do {
-            let res = try await s.performResult(MemoryCalls.save(file.path, content: d, expectedSha256: sha))
+            let res = try await s.performResult(MemoryCalls.save(workspaceId, file.path, content: d, expectedSha256: sha))
             if res["success"]?.bool == false {
                 if res["error"]?["kind"]?.string == "conflict" { conflict = true } else { error = APIClient.resultError(res["error"]) }
                 return
