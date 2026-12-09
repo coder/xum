@@ -162,8 +162,9 @@ extension AppModel {
 
     /// ArchivedWorkspaces.handleDelete: a plain `workspace.remove`, then the force dialog with
     /// what the server reported.
-    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init()) async {
-        guard let list else { return }
+    /// `list`: the workspace's server, when the request started before a server switch.
+    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init(), on list: WorkspaceListStore? = nil) async {
+        guard let list = list ?? self.list else { return }
         do {
             let r = try await list.actions.remove(w.id, options)
             if r.success {

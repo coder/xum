@@ -60,6 +60,9 @@ struct ChatView: View {
     @State private var planFile: (toolId: String, content: String)?
     /// A response fork is in flight: a second tap would make a second workspace.
     @State private var forking = false
+    /// The /side chat shown over this one, and the server it lives on (closing it discards it there).
+    @State private var sideChat: Workspace?
+    @State private var openedSideChat: (workspace: Workspace, list: WorkspaceListStore?)?
     /// The typed /clear waiting for its confirmation.
     @State private var confirmingClear: String?
     @State private var confirmingBoundaryEdit = false
@@ -166,6 +169,7 @@ struct ChatView: View {
             // the active workspace (WorkspaceStore.ts onChatControllers); the transcript stays
             // on screen through the replay when it is opened again.
             store?.viewerDisappeared()
+            sideChatClosed()
             if (store?.viewers ?? 0) == 0, model.visibleChatId == workspaceId { model.visibleChatId = nil }
             if let list = model.list {
                 list.markRead(workspaceId)
@@ -204,6 +208,9 @@ struct ChatView: View {
                 .presentationDetents([.medium, .large])
                 .presentationBackground(XumColor.surfacePrimary)
             }
+        }
+        .sheet(item: $sideChat, onDismiss: sideChatClosed) { w in
+            SideChatSheet(workspace: w, parentId: workspaceId, onClose: { sideChat = nil })
         }
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
@@ -1313,6 +1320,10 @@ struct ChatView: View {
         // Read from the text as typed, so `/skill … $other` names both and the slash ref wins.
         let inline = InlineSkills.refs(in: text, skills: store.skills)
         let inlineMetadata = InlineSkills.metadata(nil, adding: inline)
+        if workspace?.isSideChat == true, SlashCommands.refusedInSideChat(text) {
+            store.report(SlashCommands.sideChatRefusal)
+            return
+        }
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
             markPickSent()
@@ -1358,6 +1369,8 @@ struct ChatView: View {
             Task { await forkOrCreate(store, typed: typed, message: message, fork: true) }
         case .new(let message)?:
             Task { await forkOrCreate(store, typed: typed, message: message, fork: false) }
+        case .side?:
+            Task { await openSideChat(store, typed: typed) }
         case .idle(let hours)?:
             if let projectPath = workspace?.projectPath {
                 Task { await store.setIdle(hours: hours, projectPath: projectPath, typed: typed) }
@@ -1429,6 +1442,28 @@ struct ChatView: View {
             store.draft.restore(typed)
             store.report("\(fork ? "Fork Failed" : "Create Failed"): \(error.localizedDescription)")
         }
+    }
+
+    /// /side and /btw (chatCommands.handleSideCommand): the side chat opens over this chat and
+    /// the typed command comes back if it cannot.
+    private func openSideChat(_ store: ChatStore, typed: String) async {
+        store.draft.setText("")
+        do {
+            let w = try await model.openSideChat(from: workspaceId)
+            openedSideChat = (w, model.list)
+            sideChat = w
+        } catch {
+            store.draft.restore(typed)
+            store.report("Side Chat Failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func sideChatClosed() {
+        guard let opened = openedSideChat else { return }
+        openedSideChat = nil
+        sideChat = nil
+        if model.visibleChatId == opened.workspace.id || model.visibleChatId == nil { model.visibleChatId = workspaceId }
+        Task { await model.discardSideChat(opened.workspace, on: opened.list) }
     }
 
     // MARK: - Toolbar
