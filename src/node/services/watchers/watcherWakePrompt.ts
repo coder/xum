@@ -1,4 +1,4 @@
-import type { MuxMessageMetadata } from "@/common/types/message";
+import type { MuxMessageMetadata, WatcherWakeOutput } from "@/common/types/message";
 
 import { toWatcherTaskId } from "@/node/services/tools/taskId";
 
@@ -6,6 +6,9 @@ import type { WatcherWake } from "./watcherStore";
 
 export const WATCHER_RESET_BOUNDARY_MESSAGE =
   "Watcher wake context reset. Earlier chat history is preserved on disk, but this wake and the requests after it start from this boundary. Use the watcher's note to find what you need.";
+
+/** The call a watcher wake's matched lines reach the model through (see replayWatcherOutputAsToolResults). */
+export const WATCHER_OUTPUT_TOOL_NAME = "read_watcher_output";
 
 /** Why a watcher ended, in the words its wake shows. */
 const END_CAUSE_TEXT: Record<string, string> = {
@@ -21,8 +24,7 @@ function describeWake(wake: WatcherWake): string {
     const code = wake.exitCode != null ? ` (last exit code ${wake.exitCode})` : "";
     return `${head} ended: ${cause}${code}. Arm it again if you still need it.`;
   }
-  const dropped = wake.dropped > 0 ? `\n(${wake.dropped} more matched lines dropped)` : "";
-  return `${head} matched output in run ${wake.run}:\n${wake.lines.join("\n")}${dropped}`;
+  return `${head} matched output in run ${wake.run}. Its lines are in the ${WATCHER_OUTPUT_TOOL_NAME} result.`;
 }
 
 /** The note each watcher left itself, once per watcher, in wake order. */
@@ -74,6 +76,16 @@ export function buildWatcherWakeMetadata(
           }
         : {}),
     })),
+    watcherOutput: wakes
+      .filter((wake) => wake.kind === "match")
+      .map(
+        (wake): WatcherWakeOutput => ({
+          watcher: wake.watcher,
+          run: wake.run,
+          lines: wake.lines,
+          dropped: wake.dropped,
+        })
+      ),
   };
 }
 

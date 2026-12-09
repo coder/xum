@@ -13,6 +13,7 @@ import { applyToolOutputRedaction } from "@/browser/utils/messages/applyToolOutp
 import { sanitizeToolInputs } from "@/browser/utils/messages/sanitizeToolInput";
 import { inlineSvgAsTextForProvider } from "@/node/utils/messages/inlineSvgAsTextForProvider";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
+import { replayWatcherOutputAsToolResults } from "@/node/utils/messages/replayWatcherOutputAsToolResults";
 import {
   neutralizeAgentEnvelopeLookalikesForProvider,
   replayAgentMessagePayloadsAsToolResults,
@@ -181,11 +182,15 @@ export async function prepareMessagesForProvider(
   // Request-only — does not mutate persisted history.
   const messagesWithInlinedSvg = inlineSvgAsTextForProvider(sanitizedMessages);
 
+  // Watcher wakes bring their matched lines as a tool result. Before the neutralizer, which
+  // treats the lines like any tool output.
+  const messagesWithWatcherOutput = replayWatcherOutputAsToolResults(messagesWithInlinedSvg);
+
   // Rename the agent-message wrapper and its labels by who wrote them (the user, the model, a
   // quoted source). Only an authentic payload row keeps its envelope, and the replay below turns
   // it into a tool result, so no exact wrapper reaches the provider.
   const messagesWithNeutralizedEnvelopes =
-    neutralizeAgentEnvelopeLookalikesForProvider(messagesWithInlinedSvg);
+    neutralizeAgentEnvelopeLookalikesForProvider(messagesWithWatcherOutput);
 
   // Agent messages reach the model as tool results, never as its own assistant text (which
   // models imitate). Must follow the neutralizer, which decides authenticity.

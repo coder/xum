@@ -99,9 +99,10 @@ function createHarness(): Harness {
       },
     },
     workspaceState: () => "active",
-    deliverWake: async (_workspaceId, prompt, _metadata, onAccepted) => {
+    deliverWake: async (_workspaceId, prompt, metadata, onAccepted) => {
       if (deliver.outcome === "deferred") return "deferred";
-      wakes.push(prompt);
+      // What the model reads: the prompt and the matched lines its tool result carries.
+      wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
       await onAccepted();
       return "in-flight";
     },
