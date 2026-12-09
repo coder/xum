@@ -245,6 +245,49 @@ describe("WatcherReconciler", () => {
     expect(h.wakes).toEqual([]);
   });
 
+  test.each([
+    { everySecs: 60, delays: [120, 240, 480] },
+    { everySecs: 1800, delays: [3600, 3600, 3600] },
+    // The backoff never runs a failed check sooner than its cadence.
+    { everySecs: 7200, delays: [7200, 7200, 7200] },
+  ])(
+    "a scheduled check every $everySecs s runs again after $delays s following 1..3 failed runs",
+    async ({ everySecs, delays }) => {
+      const h = createHarness();
+      await h.reconciler.arm(WORKSPACE, armInput({ everySecs }));
+      let now = T0;
+      const observed: number[] = [];
+      for (let run = 1; run <= delays.length; run++) {
+        const [due] = (await h.store.read(WORKSPACE)).watchers;
+        now = Date.parse(due.status.nextRunAt);
+        h.setNow(now);
+        await h.reconciler.reconcile(WORKSPACE);
+        h.processes.exit(`bash_ci_${run}`, 1);
+        await h.reconciler.reconcile(WORKSPACE);
+        const [record] = (await h.store.read(WORKSPACE)).watchers;
+        observed.push((Date.parse(record.status.nextRunAt) - now) / 1000);
+      }
+      expect(observed).toEqual(delays);
+    }
+  );
+
+  test("a kept-alive watcher restarts after 2, 4 and 8 s following 1..3 failed runs", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    let now = T0;
+    const observed: number[] = [];
+    for (let run = 1; run <= 3; run++) {
+      h.processes.exit(`bash_ci_${run}`, 1);
+      await h.reconciler.reconcile(WORKSPACE);
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      observed.push((Date.parse(record.status.nextRunAt) - now) / 1000);
+      now = Date.parse(record.status.nextRunAt);
+      h.setNow(now);
+      await h.reconciler.reconcile(WORKSPACE);
+    }
+    expect(observed).toEqual([2, 4, 8]);
+  });
+
   test("a deleted script ends the watcher at once, and the wake and timeline name it", async () => {
     const h = createHarness();
     h.launchFailures.push("script-missing");

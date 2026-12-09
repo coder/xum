@@ -484,7 +484,7 @@ export class WatcherReconciler {
       return;
     }
     const base = record.spec.everySecs ?? KEEP_ALIVE_BACKOFF_BASE_SECS;
-    const delaySecs = ok ? base : Math.min(base * 2 ** failures, MAX_BACKOFF_SECS);
+    const delaySecs = ok ? base : Math.max(base, Math.min(base * 2 ** failures, MAX_BACKOFF_SECS));
     await this.patchStatus(workspaceId, record.name, () => ({
       failures,
       lastExit: { code: exitCode, at: iso(now) },
