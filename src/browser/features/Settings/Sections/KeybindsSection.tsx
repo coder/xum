@@ -19,6 +19,7 @@ export const KEYBIND_LABELS: Record<keyof typeof KEYBINDS, string> = {
   OPEN_TODO_PANEL: "Open TODO list",
   OPEN_SUB_AGENTS_PANEL: "Open sub-agents",
   OPEN_REVIEWS_PANEL: "Open reviews",
+  OPEN_WATCHERS_PANEL: "Open watchers",
   BACKGROUND_PROCESS_NEXT: "Next background process",
   BACKGROUND_PROCESS_PREV: "Previous background process",
   BACKGROUND_PROCESS_VIEW_OUTPUT: "View background process output",
@@ -237,6 +238,7 @@ export const KEYBIND_GROUPS: Array<{
       "OPEN_TODO_PANEL",
       "OPEN_SUB_AGENTS_PANEL",
       "OPEN_REVIEWS_PANEL",
+      "OPEN_WATCHERS_PANEL",
     ],
   },
   {

@@ -4,6 +4,7 @@ import { BackgroundProcessesBanner } from "../BackgroundProcessesBanner/Backgrou
 import { PinnedTodoList } from "../PinnedTodoList/PinnedTodoList";
 import { ReviewsBanner } from "../ReviewsBanner/ReviewsBanner";
 import { SubAgentTasksDecoration } from "../SubAgentTasksDecoration/SubAgentTasksDecoration";
+import { WatchersList } from "../WatchersList/WatchersList";
 import { ChatActivityOverflowChip } from "./ChatInputDecoration";
 import { ChatDockSurface } from "./chatDockColumn";
 import { ChatActivityPanelsProvider } from "./chatActivityPanels";
@@ -23,9 +24,9 @@ interface ChatActivityLineProps {
 
 /**
  * The composer's live line: turn status and Stop, plus one chip per kind of activity (TODO,
- * sub-agents, background bashes, reviews, Chat Instructions). It replaces one full-width row per
- * kind above the composer, which took a large share of the screen on phones; each chip opens its
- * list in a panel above the line instead. Without a live turn and without chips it renders nothing.
+ * sub-agents, background bashes, watchers, reviews, Chat Instructions). It replaces one full-width
+ * row per kind above the composer, which took a large share of the screen on phones; each chip
+ * opens its list in a panel above the line instead. Without a live turn and without chips it renders nothing.
  */
 export function ChatActivityLine(props: ChatActivityLineProps) {
   // No keys on the chips: the provider's key below remounts them per workspace, and siblings that
@@ -37,6 +38,7 @@ export function ChatActivityLine(props: ChatActivityLineProps) {
           sidebar rows. */}
       <SubAgentTasksDecoration workspaceId={props.workspaceId} />
       <BackgroundProcessesBanner workspaceId={props.workspaceId} />
+      <WatchersList workspaceId={props.workspaceId} />
       {props.showReviews && <ReviewsBanner workspaceId={props.workspaceId} />}
       {/* Self-gating: renders nothing when the scratchpad is empty or disabled. */}
       <ChatInstructionsChatDecoration workspaceId={props.workspaceId} />

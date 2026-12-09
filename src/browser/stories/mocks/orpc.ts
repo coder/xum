@@ -2376,6 +2376,13 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
         },
         sendToBackground: () => Promise.resolve({ success: true, data: undefined }),
       },
+      watchers: {
+        subscribe: async function* () {
+          yield { watchers: [] };
+          await new Promise<void>(() => undefined);
+        },
+        stop: () => Promise.resolve({ success: true, data: undefined }),
+      },
       reviewState: createMockReviewStateApi(),
       stats: {
         subscribe: async function* (input: { workspaceId: string }) {
