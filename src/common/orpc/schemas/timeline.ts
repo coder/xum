@@ -25,6 +25,7 @@ export const TIMELINE_EVENT_KINDS = [
   "heartbeat.configured",
   "heartbeat.dispatched",
   "heartbeat.skipped",
+  "watcher.ended",
   "goal.set",
   "goal.completed",
   "goal.budget_limited",

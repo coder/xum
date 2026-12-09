@@ -10,6 +10,7 @@ import type {
   MonitorMatchPayload,
 } from "@/node/services/backgroundProcessManager";
 import { log } from "@/node/services/log";
+import type { TimelineRecorder } from "@/node/services/timelineRecorder";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 
 import type { WatcherLaunchResult } from "./watcherLauncher";
@@ -75,6 +76,8 @@ export interface WatcherReconcilerDeps {
     /** Used when the prompt cache is cold; a warm one always keeps the full context. */
     context: WatcherWake["wake"]["context"]
   ): Promise<"in-flight" | "deferred">;
+  /** Records a "watcher.ended" row, the one trace of an end that wakes nobody. */
+  timeline?: Pick<TimelineRecorder, "record">;
   nowMs?: () => number;
 }
 
@@ -497,6 +500,12 @@ export class WatcherReconciler {
       if (wakes) file.wakes.push(newWake(record, "ended", [], { cause, exitCode }));
     });
     await this.deps.store.removeScript(workspaceId, record.spec);
+    this.deps.timeline?.record(workspaceId, {
+      kind: "watcher.ended",
+      source: { system: "agent", key: `watcher-ended:${record.name}:${record.spec.createdAt}` },
+      status: cause === "failed" || cause === "script_missing" ? "failed" : "completed",
+      data: { title: record.name, reason: cause.replace("_", " ") },
+    });
     log.info("[watchers] ended", { workspaceId, watcher: record.name, cause });
   }
 

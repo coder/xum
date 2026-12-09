@@ -59,6 +59,8 @@ interface Harness {
   setNow(ms: number): void;
   deliver: { outcome: "in-flight" | "deferred" };
   workspace: { state: "active" | "archived" };
+  /** "watcher.ended" rows as `<status>: <reason>`. */
+  timeline: string[];
 }
 
 let root: string;
@@ -88,6 +90,7 @@ function createHarness(): Harness {
   const wakes: string[] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight" };
   const workspace: Harness["workspace"] = { state: "active" };
+  const timeline: string[] = [];
   let now = T0;
   const reconciler = new WatcherReconciler({
     store,
@@ -117,6 +120,11 @@ function createHarness(): Harness {
       await onAccepted();
       return "in-flight";
     },
+    timeline: {
+      record: (_workspaceId, draft) => {
+        if (draft.kind === "watcher.ended") timeline.push(`${draft.status}: ${draft.data?.reason}`);
+      },
+    },
     nowMs: () => now,
   });
   return {
@@ -128,6 +136,7 @@ function createHarness(): Harness {
     wakes,
     deliver,
     workspace,
+    timeline,
     setNow: (ms) => {
       now = ms;
     },
@@ -230,7 +239,7 @@ describe("WatcherReconciler", () => {
     expect(h.wakes).toEqual([]);
   });
 
-  test("a deleted script ends the watcher at once and the wake names it", async () => {
+  test("a deleted script ends the watcher at once, and the wake and timeline name it", async () => {
     const h = createHarness();
     h.launchFailures.push("script-missing");
     await h.reconciler.arm(WORKSPACE, armInput());
@@ -238,6 +247,7 @@ describe("WatcherReconciler", () => {
     expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
     expect(h.wakes).toHaveLength(1);
     expect(h.wakes[0]).toContain("script file was deleted");
+    expect(h.timeline).toEqual(["failed: script missing"]);
   });
 
   test("a scheduled check wakes with only the matched lines of its run", async () => {
@@ -376,7 +386,7 @@ describe("WatcherReconciler", () => {
     expect(h.wakes[0]).toContain("it expired");
   });
 
-  test("task_stop ends the watcher without waking the agent", async () => {
+  test("task_stop ends the watcher without waking the agent, leaving only a timeline row", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
     expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(true);
@@ -385,6 +395,7 @@ describe("WatcherReconciler", () => {
     expect(h.processes.terminated).toEqual(["bash_ci_1"]);
     expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
     expect(h.wakes).toEqual([]);
+    expect(h.timeline).toEqual(["completed: stopped"]);
     expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(false);
   });
 });

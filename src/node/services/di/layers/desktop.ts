@@ -522,6 +522,7 @@ function createWatcherReconciler(deps: {
   aiService: AIService;
   workspaceService: WorkspaceService;
   bashAiProxy: BashAiProxyService;
+  timeline: TimelineService;
 }): WatcherReconciler {
   const { config, secretsStore, store } = deps;
   const launcher = new WatcherLauncher({
@@ -554,6 +555,7 @@ function createWatcherReconciler(deps: {
     workspaceState: (workspaceId) => deps.workspaceService.getWatcherWorkspaceState(workspaceId),
     deliverWake: (workspaceId, prompt, metadata, onAccepted, context) =>
       deps.workspaceService.dispatchWatcherWake(workspaceId, prompt, metadata, onAccepted, context),
+    timeline: deps.timeline,
   });
 }
 
@@ -709,6 +711,7 @@ export const WorkersLive: Layer.Layer<
       aiService,
       workspaceService,
       bashAiProxy,
+      timeline: timelineService,
     });
     return Context.empty().pipe(
       Context.add(BashAiProxy, bashAiProxy),
