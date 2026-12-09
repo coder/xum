@@ -203,6 +203,9 @@ struct WorkspaceListTests {
         // Coder runs over SSH, so its availability is SSH's.
         #expect(IsolationChoice(runOn: .coder, isolation: .worktree).disabledReason(availability: availability) == "Unavailable")
         #expect(IsolationChoice(runOn: .local, isolation: .none).disabledReason(availability: availability) == nil)
+        // SSH's availability is the local repository a worktree syncs from; SSH + None needs none.
+        #expect(IsolationChoice(runOn: .ssh, isolation: .worktree).disabledReason(availability: availability) == "Unavailable")
+        #expect(IsolationChoice(runOn: .ssh, isolation: .none).disabledReason(availability: availability) == nil)
     }
 
     /// #8401: every pair the server can run is creatable from the phone.
@@ -251,7 +254,7 @@ struct WorkspaceListTests {
     /// ChatInput/utils.ts validateCreationRuntime and devcontainerSelection.ts.
     @Test func sendWaitsForWhatThePickedRuntimeNeeds() {
         let none = DevcontainerPick(path: nil, configs: [])
-        func missing(_ r: RunOn, _ i: Isolation, _ o: RuntimeOptions, presets: Int = 0, dc: DevcontainerPick? = nil) -> Bool {
+        func missing(_ r: RunOn, _ i: Isolation, _ o: RuntimeOptions, presets: Int? = 0, dc: DevcontainerPick? = nil) -> Bool {
             IsolationChoice(runOn: r, isolation: i).missingOption(o, devcontainer: dc ?? none, coderPresetCount: presets) != nil
         }
         var o = RuntimeOptions()
@@ -261,6 +264,7 @@ struct WorkspaceListTests {
         #expect(!missing(.ssh, .worktree, o) && missing(.ssh, .none, o))
         o.coder.template = "k8s"
         #expect(!missing(.coder, .worktree, o, presets: 1) && missing(.coder, .worktree, o, presets: 2))
+        #expect(missing(.coder, .worktree, o, presets: nil))
         o.coder.existingWorkspace = true
         #expect(missing(.coder, .worktree, o))
 

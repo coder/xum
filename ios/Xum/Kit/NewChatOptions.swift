@@ -76,7 +76,10 @@ struct IsolationChoice: Hashable {
     /// (`projects.runtimeAvailability`), or for Coder, the server's Coder CLI state.
     func disabledReason(availability: JSONValue?, coderUnavailable: String? = nil) -> String? {
         if let r = unsupportedReason { return r }
-        if let id = runtimeId, let status = availability?[id == "coder" ? "ssh" : id], status["available"]?.bool == false {
+        // SSH availability is about the local repository a worktree syncs from; SSH + None runs
+        // in an existing directory on the host (CreationControls runtimeUnavailableReason).
+        if let id = runtimeId, self != IsolationChoice(runOn: .ssh, isolation: .none),
+           let status = availability?[id == "coder" ? "ssh" : id], status["available"]?.bool == false {
             return status["reason"]?.string ?? "Unavailable"
         }
         return runOn == .coder ? coderUnavailable : nil
@@ -103,7 +106,8 @@ struct IsolationChoice: Hashable {
     }
 
     /// ChatInput/utils.ts validateCreationRuntime: what the user still has to fill in.
-    func missingOption(_ o: RuntimeOptions, devcontainer: DevcontainerPick, coderPresetCount: Int) -> String? {
+    /// `coderPresetCount` nil while the template's presets load (ChatInput coderPresetsLoading).
+    func missingOption(_ o: RuntimeOptions, devcontainer: DevcontainerPick, coderPresetCount: Int?) -> String? {
         switch (runOn, isolation) {
         case (.local, .docker): return o.dockerImage.trimmed.isEmpty ? "Enter a Docker image." : nil
         case (.local, .devcontainer): return devcontainer.path == nil ? "Choose a dev container config." : nil
@@ -114,7 +118,8 @@ struct IsolationChoice: Hashable {
             let c = o.coder
             if c.existingWorkspace { return (c.workspaceName ?? "").trimmed.isEmpty ? "Choose a Coder workspace." : nil }
             if (c.template ?? "").trimmed.isEmpty { return "Choose a Coder template." }
-            return coderPresetCount >= 2 && (c.preset ?? "").trimmed.isEmpty ? "Choose a Coder preset." : nil
+            guard let count = coderPresetCount else { return "Loading Coder presets..." }
+            return count >= 2 && (c.preset ?? "").trimmed.isEmpty ? "Choose a Coder preset." : nil
         default: return nil
         }
     }

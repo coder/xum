@@ -182,9 +182,10 @@ struct NewChatRuntimeFields: View {
         let c = options.coder
         guard !c.existingWorkspace, let template = c.template, let client = model.servers.currentClient else { return }
         let call = RuntimeCalls.coderPresets(template: template, org: c.templateOrg)
-        guard let r = try? await client.call(call.procedure, call.body), model.servers.currentID == server,
-              options.coder.template == template, options.coder.templateOrg == c.templateOrg else { return }
-        let presets = r["presets"]?.array ?? []
+        let r = try? await client.call(call.procedure, call.body)
+        guard model.servers.currentID == server, options.coder.template == template, options.coder.templateOrg == c.templateOrg else { return }
+        // A failed list is empty, so it cannot hold Send back for good.
+        let presets = r?["presets"]?.array ?? []
         coder.presets = presets
         options.coder = CoderLists.pickPreset(options.coder, presets: presets)
     }

@@ -216,7 +216,9 @@ struct NewChatView: View {
                     optionButton(i.label, subtitle: reason ?? i.subtitle, checked: i == choice.isolation, disabled: reason != nil) { choice = c }
                 }
             }
+            // A project switch reloads the Coder lists, which select() clears.
             NewChatRuntimeFields(choice: choice, options: $options, coder: $coder, devcontainer: devcontainer)
+                .id(selectedPath)
             if choice.needsTrunk { branchRow }
         } header: {
             SectionLabel("Where it runs")
@@ -234,7 +236,7 @@ struct NewChatView: View {
     }
 
     private var missingOption: String? {
-        choice.missingOption(options, devcontainer: devcontainer, coderPresetCount: coder.presets?.count ?? 0)
+        choice.missingOption(options, devcontainer: devcontainer, coderPresetCount: coder.presets?.count)
     }
 
     private func optionMenu<Items: View>(title: String, subtitle: String, value: String, @ViewBuilder items: () -> Items) -> some View {
@@ -402,7 +404,7 @@ struct NewChatView: View {
 
     /// The options this workspace was made with become the project's remembered ones
     /// (useDraftWorkspaceSettings writes them as they change; the phone writes what it created).
-    private func remember(_ path: String, devcontainerPath: String?) {
+    private func remember(_ options: RuntimeOptions, _ choice: IsolationChoice, _ path: String, devcontainerPath: String?) {
         let s = model.serverSettings
         guard let patch = options.rememberPatch(model.serverConfig?["userPreferences"], projectPath: path, choice: choice,
                                                 devcontainerPath: devcontainerPath) else { return }
@@ -430,11 +432,12 @@ struct NewChatView: View {
                 id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
             case .workspace:
                 guard let project = selectedProject else { return }
-                let devcontainerPath = devcontainer.path
-                id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: choice.runtimeConfig(options, devcontainerPath: devcontainerPath),
+                // The form stays editable while this runs: remember what was submitted.
+                let (submitted, submittedChoice, devcontainerPath) = (options, choice, devcontainer.path)
+                id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
-                remember(project.path, devcontainerPath: devcontainerPath)
+                remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath)
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.
