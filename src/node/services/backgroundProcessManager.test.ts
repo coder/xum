@@ -22,13 +22,18 @@ import {
 } from "./backgroundProcessManager";
 import { shellQuote } from "@/node/runtime/backgroundCommands";
 import { localBgWorkspaceDir, spawnProcess } from "./backgroundProcessExecutor";
-import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
+import {
+  getSelfIdentity,
+  linuxBirth,
+  setSelfIdentityForTests,
+} from "@/node/utils/concurrency/processLiveness";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "fs/promises";
+import * as fsPromisesForSpy from "node:fs/promises";
 import * as path from "path";
 import * as os from "os";
 import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
@@ -3384,6 +3389,178 @@ describe("BackgroundProcessManager", () => {
       const exitCode = procAfter?.exitCode;
       expect(exitCode).not.toBeNull();
       expect(exitCode).toBeGreaterThanOrEqual(128); // Signal exit code
+    });
+  });
+
+  describe("killOrphanRecord", () => {
+    it("kills a crash orphan that a restarted manager does not track, and only that", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const proc = await manager.getProcess(result.processId);
+      const pid = proc?.pid ?? -1;
+
+      // A restarted backend: a fresh manager has no handle for the process.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await manager.killOrphanRecord(result.processId, result.outputDir)).toBe("tracked");
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe("killed");
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe("settled");
+    });
+
+    it("kills an orphan by its record when its id now names another tracked run", async () => {
+      const orphan = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(orphan.success).toBe(true);
+      if (!orphan.success) return;
+      const orphanPid = (await manager.getProcess(orphan.processId))?.pid ?? -1;
+
+      // After a restart ids start over: the new manager's run of another workspace holds the id.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const other = await restarted.spawn(runtime, "other-workspace", "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "other",
+      });
+      expect(other.success).toBe(true);
+      if (!other.success) return;
+      try {
+        expect(await restarted.killOrphanRecord(other.processId, orphan.outputDir)).toBe("killed");
+        expect(() => process.kill(orphanPid, 0)).toThrow();
+        expect((await restarted.getProcess(other.processId))?.status).toBe("running");
+      } finally {
+        await restarted.terminateAll();
+      }
+    });
+
+    it("calls an orphan it may not signal unknown, never settled", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "unsignalable-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const proc = await manager.getProcess(result.processId);
+      const pid = proc?.pid ?? -1;
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const realKill = process.kill.bind(process);
+      const kill = spyOn(process, "kill").mockImplementation((target, signal) => {
+        if (target === -pid) {
+          throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+        }
+        return realKill(target, signal);
+      });
+      try {
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe(
+          "unknown"
+        );
+      } finally {
+        kill.mockRestore();
+      }
+      expect(() => process.kill(pid, 0)).not.toThrow();
+    });
+
+    it("never signals a pid named by a legacy record without an identity", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "legacy-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const metaPath = path.join(result.outputDir, "meta.json");
+      const { identity: _identity, ...legacy } = JSON.parse(
+        await fs.readFile(metaPath, "utf-8")
+      ) as { identity?: unknown; pid: number };
+      await fs.writeFile(metaPath, JSON.stringify(legacy));
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe("unknown");
+      expect(() => process.kill(legacy.pid, 0)).not.toThrow();
+    });
+
+    // macOS records no comparable birth: the pid's own start time must match the record's.
+    describe("on a host whose identity has no birth", () => {
+      const birthless = {
+        birth: null,
+        bootId: null,
+        pidNs: null,
+        machineId: null,
+        platform: process.platform,
+        hostname: null,
+      };
+
+      beforeEach(() => setSelfIdentityForTests(birthless));
+      afterEach(() => setSelfIdentityForTests(undefined));
+
+      it.each([
+        { label: "its own start time", startedMsAgo: 0, outcome: "killed", alive: false },
+        {
+          label: "an hour earlier (pid reuse)",
+          startedMsAgo: 3_600_000,
+          outcome: "unknown",
+          alive: true,
+        },
+      ])("a record started at $label is $outcome", async (row) => {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+          cwd: process.cwd(),
+          displayName: "birthless-orphan",
+        });
+        expect(result.success).toBe(true);
+        if (!result.success) return;
+        const metaPath = path.join(result.outputDir, "meta.json");
+        const meta = JSON.parse(await fs.readFile(metaPath, "utf-8")) as {
+          pid: number;
+          startTime: number;
+        };
+        await fs.writeFile(
+          metaPath,
+          JSON.stringify({
+            ...meta,
+            identity: birthless,
+            startTime: meta.startTime - row.startedMsAgo,
+          })
+        );
+
+        const restarted = new BackgroundProcessManager(bgOutputDir);
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe(
+          row.outcome
+        );
+        const alive = (() => {
+          try {
+            process.kill(meta.pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        })();
+        expect(alive).toBe(row.alive);
+      });
+    });
+
+    it("a record dir that cannot be inspected is unknown, never settled", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "unreadable-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const denied = Object.assign(new Error("permission denied"), { code: "EACCES" });
+      const stat = spyOn(fsPromisesForSpy, "stat").mockImplementation((() =>
+        Promise.reject(denied)) as typeof fsPromisesForSpy.stat);
+
+      try {
+        const restarted = new BackgroundProcessManager(bgOutputDir);
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir)).toBe(
+          "unknown"
+        );
+      } finally {
+        stat.mockRestore();
+      }
     });
   });
 
