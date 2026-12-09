@@ -86,7 +86,8 @@ enum GoalFormat {
         if let m = s.wholeMatch(of: /(\d+)[cC]/) { return Int(m.1).map { .value($0) } ?? .invalid }
         guard let m = s.wholeMatch(of: /\$?(\d+)(?:\.(\d{1,2}))?/), let dollars = Int(m.1) else { return .invalid }
         let cents = m.2.map { Int(String($0).padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 } ?? 0
-        return .value(dollars * 100 + cents)
+        let (scaled, overflow) = dollars.multipliedReportingOverflow(by: 100)
+        return overflow ? .invalid : .value(scaled + cents)
     }
 
     /// parseGoalTurnCapInput: a positive whole number; blank means no cap.
@@ -102,7 +103,7 @@ enum GoalFormat {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let n = s.hasPrefix("$") ? String(s.dropFirst()) : s
         guard n.wholeMatch(of: /\d+(?:\.\d{0,2})?/) != nil, let d = Double(n) else { return nil }
-        return Int((d * 100).rounded())
+        return Int(exactly: (d * 100).rounded())
     }
 
     static let budgetError = "Enter a budget like $5 or 500c. Use 0 or blank for no budget."
@@ -279,15 +280,21 @@ final class GoalStore {
             "defaultTurnCap": next.defaultTurnCap.map { .number(Double($0)) } ?? .null,
             "alwaysRequireExplicitBudget": next.alwaysRequireExplicitBudget.map(JSONValue.bool) ?? .null,
         ]) { $1 })
+        let prior = override
         overrideWrite = Task {
             await previous?.value
-            _ = await run { _ = try await self.client.call("workspace/goalDefaults/set", body) }
+            let ok = await run { _ = try await self.client.call("workspace/goalDefaults/set", body) }
+            // A refused write must not leave unsaved defaults for the next create; a later
+            // edit that already replaced this value keeps its own.
+            if !ok, self.override == next { self.override = prior }
         }
     }
 
     func setGlobalDefaults(_ next: GoalDefaults) async {
+        let prior = globalDefaults
         globalDefaults = next
-        _ = await run { _ = try await self.client.call("config/updateGoalDefaults", ["goalDefaults": next.json]) }
+        let ok = await run { _ = try await self.client.call("config/updateGoalDefaults", ["goalDefaults": next.json]) }
+        if !ok, globalDefaults == next { globalDefaults = prior }
     }
 
     private func run(_ body: @escaping () async throws -> Void) async -> Bool {

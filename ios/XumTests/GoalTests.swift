@@ -60,6 +60,8 @@ struct GoalStoreTests {
         #expect(GoalFormat.budget(" ") == .value(nil))
         #expect(GoalFormat.budget("5.255") == .invalid)
         #expect(GoalFormat.budget("five") == .invalid)
+        #expect(GoalFormat.budget("100000000000000000") == .invalid)
+        #expect(GoalFormat.defaultBudget("100000000000000000") == nil)
         #expect(GoalFormat.turnCap("12") == .value(12))
         #expect(GoalFormat.turnCap("") == .value(nil))
         #expect(GoalFormat.turnCap("0") == .invalid)
@@ -124,5 +126,20 @@ struct GoalStoreTests {
         #expect(await store.create(objective: "Ship it", budget: .some(0), turnCap: .some(nil)))
         body = server.body("workspace/setGoal")
         #expect(body?["budgetCents"]?.isNull == true && body?.object?.keys.contains("turnCap") == false)
+    }
+
+    /// A refused defaults write leaves the saved defaults in effect for the next create.
+    @Test func aRefusedDefaultsWriteKeepsTheSavedDefaults() async {
+        let server = GoalServer()
+        server.reply = { p in
+            p == "config/updateGoalDefaults" ? #"{"success":false,"error":"disk full"}"# : #"{"success":true}"#
+        }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        let saved = store.defaults
+        var next = saved
+        next.alwaysRequireExplicitBudget = false
+        await store.setGlobalDefaults(next)
+        #expect(store.defaults == saved)
+        #expect(store.error != nil)
     }
 }
