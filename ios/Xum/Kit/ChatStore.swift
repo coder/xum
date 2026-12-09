@@ -1134,12 +1134,7 @@ final class ChatStore {
         let parts = attachments.compactMap(\.filePart)
         if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
         let startsTurn = !isStreaming
-        if startsTurn {
-            awaitingStart = true
-            startingTurn = true
-            startingSendId = nil
-            updateTurnClock()
-        }
+        if startsTurn { beginStartingTurn() }
         let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
         var shownId: String?
         do {
@@ -1159,6 +1154,14 @@ final class ChatStore {
             reportNotSent(error.localizedDescription)
             throw error
         }
+    }
+
+    /// A send that starts a turn: "Starting…" from the tap until the server reports the turn.
+    private func beginStartingTurn(sendId: String? = nil, at tap: Date? = nil) {
+        awaitingStart = true
+        startingTurn = true
+        startingSendId = sendId
+        updateTurnClock(start: tap)
     }
 
     private func startingSendArrived() {
@@ -1199,18 +1202,22 @@ final class ChatStore {
     }
 
     /// A new chat's first message, which AppModel sends without the draft: shown as sending
-    /// from the moment the chat opens until its row arrives.
-    func showFirstSend(_ sendId: String, text: String) {
+    /// from the moment the chat opens until its row arrives, and starting a turn as `send` does,
+    /// with the clock from the New Chat sheet's Send tap.
+    func showFirstSend(_ sendId: String, text: String, tappedAt: Date) {
         firstSendIds.insert(sendId)
         sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", text)],
                                            timestamp: Date(), sendingId: sendId))
+        if !isStreaming { beginStartingTurn(sendId: sendId, at: tappedAt) }
     }
 
     /// The first send's request ended. A refused one's row goes (its text goes back to the
     /// composer); an accepted one's stays until its row arrives, as a draft send's does.
     func endFirstSend(_ sendId: String, accepted: Bool) {
         firstSendIds.remove(sendId)
-        if !accepted { dropSending([sendId]) }
+        guard !accepted else { return }
+        if sendId == startingSendId { endStartingTurn() }
+        dropSending([sendId])
     }
 
     func report(_ error: String) { lastError = error }
@@ -1539,6 +1546,11 @@ final class ChatStore {
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
         await draft.abortRetries()
+        // A new chat's first message still on its way (no draft entry) is fenced the same way:
+        // looked up first, so one that has not arrived is refused instead of starting after Stop.
+        if !firstSendIds.isEmpty {
+            _ = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(firstSendIds.map { .string($0) })])
+        }
         if isStreaming { interrupting = true }
         do {
             _ = try await call("workspace/interruptStream", [
