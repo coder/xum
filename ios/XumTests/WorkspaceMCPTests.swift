@@ -37,6 +37,15 @@ struct WorkspaceMCPTests {
         #expect(o.toolAllowlist["fs"] == nil)
     }
 
+    @Test func aRetiredToolInTheAllowlistDoesNotUnlockACurrentOne() {
+        let tools = ["read", "write"]
+        var o = WorkspaceMCPOverrides(["toolAllowlist": ["fs": ["retired_tool", "read"]]])
+        o.setTool("read", allowed: false, server: "fs", tools: tools)
+        o.setTool("read", allowed: true, server: "fs", tools: tools)
+        #expect(o.toolAllowlist["fs"] == ["retired_tool", "read"])
+        #expect(!o.allowedTools("fs", tools: tools).contains("write"))
+    }
+
     @Test func theSavedFormLeavesEmptyListsOutAndKeepsAnEmptyAllowlist() {
         var o = WorkspaceMCPOverrides(["disabledServers": ["docs"], "enabledServers": [], "toolAllowlist": ["fs": []]])
         #expect(o.json == ["disabledServers": ["docs"], "toolAllowlist": ["fs": []]])

@@ -51,7 +51,8 @@ struct WorkspaceMCPOverrides: Equatable {
     func allowedTools(_ server: String, tools: [String]) -> [String] { toolAllowlist[server] ?? tools }
 
     /// toggleToolAllowed: the first disallowed tool starts a list of the other tools, and a list
-    /// that holds every tool is dropped again.
+    /// that holds every tool is dropped again. Membership, not length, decides that: a saved list
+    /// can name tools the server has since retired.
     mutating func setTool(_ tool: String, allowed: Bool, server: String, tools: [String]) {
         let current = toolAllowlist[server]
         var next: [String]
@@ -61,7 +62,7 @@ struct WorkspaceMCPOverrides: Equatable {
         } else {
             next = (current ?? tools).filter { $0 != tool }
         }
-        toolAllowlist[server] = next.count == tools.count ? nil : next
+        toolAllowlist[server] = tools.allSatisfy(next.contains) ? nil : next
     }
 
     mutating func allowAllTools(_ server: String) { toolAllowlist[server] = nil }
