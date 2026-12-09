@@ -11,9 +11,13 @@ import { cutLine } from "@/node/services/monitorLineCut";
 
 import { WATCHER_FILTER_LINE_MAX_CHARS } from "./watcherFilter";
 import { fileOutput } from "./watcherReconciler.testHarness";
-import { addOwedWake, matchedDigest, readMatchedLines } from "./watcherWakeLedger";
+import { addOwedWake, matchedDigest, newWake, readMatchedLines } from "./watcherWakeLedger";
 import type { WatcherRecord, WatcherSpec, WatchersFile } from "./watcherStore";
-import { buildWatcherWakePrompt } from "./watcherWakePrompt";
+import {
+  buildWatcherWakeMetadata,
+  buildWatcherWakePrompt,
+  WATCHER_OUTPUT_TOOL_NAME,
+} from "./watcherWakePrompt";
 
 let outputDir: string;
 
@@ -150,6 +154,67 @@ test("a busy workspace's owed wakes stay bounded however many runs match, and co
   expect(file.wakes.at(-1)?.lines).toEqual([`FAIL run ${runs}`]);
   expect(file.wakes.length).toBeLessThanOrEqual(201);
   expect(buildWatcherWakePrompt(file.wakes).length).toBeLessThan(100_000);
+});
+
+test("a wake that counts the dropped lines of earlier runs names the first of them", () => {
+  const file: WatchersFile = { version: 1, watchers: [], wakes: [] };
+  const owe = (generation: number, line: string) =>
+    addOwedWake(
+      file,
+      {
+        name: "ci",
+        spec: spec("FAIL"),
+        status: {
+          state: "active",
+          generation,
+          nextRunAt: "2026-12-01T00:00:00.000Z",
+          failures: 0,
+          wakeTimes: [],
+          wakes: 0,
+          matches: 0,
+        },
+      },
+      "match",
+      [line],
+      { extraDropped: 0, offered: new Set(), now: 0 }
+    );
+  for (let generation = 1; generation <= 201; generation++) owe(generation, `FAIL ${generation}`);
+  owe(201, "FAIL again");
+
+  const newest = file.wakes.at(-1);
+  expect({ firstRun: newest?.firstRun, run: newest?.run, dropped: newest?.dropped }).toEqual({
+    firstRun: 1,
+    run: 201,
+    dropped: 2,
+  });
+  expect(buildWatcherWakeMetadata(file.wakes).watcherOutput?.at(-1)).toMatchObject({
+    firstRun: 1,
+    run: 201,
+  });
+  expect(file.wakes.find((wake) => wake.run === 3)?.firstRun).toBeUndefined();
+});
+
+test("a wake that kept none of its lines does not point the model at them", () => {
+  const record: WatcherRecord = {
+    name: "ci",
+    spec: spec("FAIL"),
+    status: {
+      state: "active",
+      generation: 1,
+      nextRunAt: "2026-12-01T00:00:00.000Z",
+      failures: 0,
+      wakeTimes: [],
+      wakes: 0,
+      matches: 0,
+    },
+  };
+
+  expect(buildWatcherWakePrompt([newWake(record, "match", [], 0, { dropped: 3 })])).not.toContain(
+    WATCHER_OUTPUT_TOOL_NAME
+  );
+  expect(buildWatcherWakePrompt([newWake(record, "match", ["FAIL"], 0, {})])).toContain(
+    WATCHER_OUTPUT_TOOL_NAME
+  );
 });
 
 test("a busy workspace's owed line text stays within one prompt's budget, dropping whole oldest lines", () => {

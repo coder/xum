@@ -17,6 +17,7 @@ const END_CAUSE_TEXT: Record<WatcherEndCause, string> = {
   failed: "its script failed 5 runs in a row",
   exited: "its process exited with code 0",
   expired: "it expired",
+  max_events: "it reached its max_events limit",
   script_missing: "its saved script file was deleted",
   invalid_filter: "its saved filter is not a valid RE2 filter",
   unsupported_host:
@@ -46,7 +47,31 @@ function describeWake(wake: WatcherWake): string {
         : "Arm it again if you still need it.";
     return `${head} ended: ${cause}${code}. ${next}`;
   }
-  return `${head} matched output in run ${wake.run}. Its lines are in the ${WATCHER_OUTPUT_TOOL_NAME} result.`;
+  return describeMatch(head, wake);
+}
+
+function describeMatch(head: string, wake: WatcherWake): string {
+  const runs =
+    wake.firstRun != null && wake.firstRun < wake.run
+      ? `runs ${wake.firstRun} to ${wake.run}`
+      : `run ${wake.run}`;
+  if (wake.lines.length === 0) {
+    return `${head} matched output in ${runs}. ${allDropped(wake.dropped)}`;
+  }
+  const dropped = wake.dropped > 0 ? ` Its ${droppedLines(wake.dropped, "older ")}` : "";
+  return `${head} matched output in ${runs}. Its lines are in the ${WATCHER_OUTPUT_TOOL_NAME} result.${dropped}`;
+}
+
+function allDropped(count: number): string {
+  return count === 1
+    ? `Its ${droppedLines(1, "")}`
+    : `All ${count} of its matched lines were dropped.`;
+}
+
+function droppedLines(count: number, older: string): string {
+  return count === 1
+    ? `1 ${older}matched line was dropped.`
+    : `${count} ${older}matched lines were dropped.`;
 }
 
 /** The note each watcher left itself, once per watcher, in wake order. */
@@ -97,6 +122,7 @@ export function buildWatcherWakeMetadata(
           run: wake.run,
           lines: wake.lines,
           dropped: wake.dropped,
+          ...(wake.firstRun != null ? { firstRun: wake.firstRun } : {}),
         })
       ),
   };

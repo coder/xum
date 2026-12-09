@@ -6,7 +6,13 @@ import { stripAnsiControlChars } from "@/node/utils/ansi";
 
 import { compileWatcherFilter, WATCHER_FILTER_LINE_MAX_CHARS } from "./watcherFilter";
 import { iso } from "./watcherRunPolicy";
-import type { WatcherRecord, WatcherSpec, WatcherWake, WatchersFile } from "./watcherStore";
+import type {
+  WatcherRecord,
+  WatcherSpec,
+  WatcherStatus,
+  WatcherWake,
+  WatchersFile,
+} from "./watcherStore";
 
 /** A scheduled check's matched lines are read from the tail of its output. */
 const MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
@@ -77,6 +83,13 @@ function capOwedLines(wakes: WatcherWake[]): void {
   }
 }
 
+/** Counts an emptied wake's dropped lines, and its runs, in the newer `target`. */
+function absorbEmptied(target: WatcherWake, emptied: WatcherWake): void {
+  target.dropped += emptied.dropped;
+  const firstRun = Math.min(target.firstRun ?? target.run, emptied.firstRun ?? emptied.run);
+  if (firstRun < target.run) target.firstRun = firstRun;
+}
+
 /**
  * Merges each watcher's owed match wakes that capOwedLines emptied into its newest owed match
  * wake, adding their dropped counts, so the number of wakes stays as bounded as their lines. A
@@ -92,7 +105,7 @@ function mergeEmptiedMatches(
     const owed = wake.kind === "match" && !offered.has(wake.id);
     const target = owed ? newest.get(wake.watcher) : undefined;
     if (target != null && wake.lines.length === 0) {
-      target.dropped += wake.dropped;
+      absorbEmptied(target, wake);
       continue;
     }
     if (owed && target == null) newest.set(wake.watcher, wake);
@@ -106,7 +119,13 @@ export function newWake(
   kind: WatcherWake["kind"],
   lines: string[],
   now: number,
-  extra: { dropped?: number; cause?: string; exitCode?: number; scriptPath?: string }
+  extra: {
+    dropped?: number;
+    firstRun?: number;
+    cause?: string;
+    exitCode?: number;
+    scriptPath?: string;
+  }
 ): WatcherWake {
   return {
     id: randomUUID(),
@@ -115,6 +134,7 @@ export function newWake(
     run: record.status.generation,
     lines,
     dropped: extra.dropped ?? 0,
+    ...(extra.firstRun != null ? { firstRun: extra.firstRun } : {}),
     ...(extra.cause != null ? { cause: extra.cause } : {}),
     ...(extra.exitCode != null ? { exitCode: extra.exitCode } : {}),
     ...(extra.scriptPath != null ? { scriptPath: extra.scriptPath } : {}),
@@ -142,6 +162,7 @@ export function addOwedWake(
   const bounded = wakeLines([...merged.lines, ...lines]);
   const wake = newWake(record, kind, bounded.lines, owing.now, {
     dropped: merged.dropped + bounded.dropped + owing.extraDropped,
+    firstRun: file.wakes[index]?.firstRun,
   });
   // The merged wake moves to the end: capOwedLines drops lines in array order, and its new lines
   // are the newest owed output.
@@ -196,4 +217,16 @@ export function countDeliveredWake(file: WatchersFile, wakes: readonly WatcherWa
     if (!names.has(record.name)) continue;
     record.status = { ...record.status, wakes: record.status.wakes + 1 };
   }
+}
+
+/** The watcher's match count across its runs, after its current run reports runMatches. */
+export function countRunMatches(
+  status: WatcherStatus,
+  runMatches: number
+): Partial<WatcherStatus> & { matches: number } {
+  const run = status.run;
+  return {
+    matches: status.matches + Math.max(0, runMatches - (run?.matches ?? 0)),
+    ...(run != null ? { run: { ...run, matches: runMatches } } : {}),
+  };
 }

@@ -653,6 +653,8 @@ export interface WatcherWakeOutput {
   lines: string[];
   /** Matched lines beyond the wake's line cap. */
   dropped: number;
+  /** The earliest run whose dropped lines `dropped` counts, when before `run`. */
+  firstRun?: number;
 }
 
 /**

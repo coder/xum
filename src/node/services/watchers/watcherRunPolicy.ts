@@ -18,6 +18,8 @@ const KEEP_ALIVE_HEALTHY_MS = 60_000;
 export const INTERRUPTED_RETRY_MS = 5_000;
 /** A scheduled check has no monitor, so nothing reports its exit: a pass polls it this often. */
 const SCHEDULED_RUN_EXIT_POLL_MS = 1_000;
+/** How long after its exit a run's monitor may still flush its last matches. */
+const MONITOR_SETTLE_GRACE_MS = 10_000;
 
 export type { WatcherEndCause };
 
@@ -27,6 +29,11 @@ export function iso(ms: number): string {
 
 export function isRunning(proc: BackgroundProcess | null): proc is BackgroundProcess {
   return proc?.status === "running";
+}
+
+/** An exited kept-alive run whose monitor has not yet flushed the matches printed before the exit. */
+export function monitorSettling(proc: BackgroundProcess, now: number): boolean {
+  return proc.monitor?.stopped === false && now - (proc.exitTime ?? now) < MONITOR_SETTLE_GRACE_MS;
 }
 
 /** The bash tool checks the filter; a hand-edited watchers.json can still hold a bad one. */
@@ -41,6 +48,10 @@ export function pendingEnd(
 ): NonNullable<WatcherStatus["ending"]> | undefined {
   if (record.status.ending != null) return record.status.ending;
   if (!validFilter(record.spec)) return { cause: "invalid_filter" };
+  // The match that reached the limit is counted before the watcher ends: a restart between the
+  // two finds the count already there.
+  const maxEvents = record.spec.monitor.maxEvents;
+  if (maxEvents != null && record.status.matches >= maxEvents) return { cause: "max_events" };
   if (record.spec.expiresAt != null && Date.parse(record.spec.expiresAt) <= now) {
     return { cause: "expired" };
   }

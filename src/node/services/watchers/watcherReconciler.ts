@@ -3,6 +3,7 @@ import { getErrorMessage } from "@/common/utils/errors";
 import type {
   BackgroundProcess,
   BackgroundProcessManager,
+  MonitorMatchPayload,
 } from "@/node/services/backgroundProcessManager";
 import { log } from "@/node/services/log";
 import type { TimelineRecorder } from "@/node/services/timelineRecorder";
@@ -19,6 +20,7 @@ import {
   isRunning,
   iso,
   keptAliveHealthy,
+  monitorSettling,
   nextRunDelaySecs,
   pendingEnd,
   watcherDueAt,
@@ -34,6 +36,7 @@ import type {
 import {
   addOwedWake,
   countDeliveredWake,
+  countRunMatches,
   matchedDigest,
   newWake,
   readMatchedLines,
@@ -96,8 +99,18 @@ export class WatcherReconciler {
   private cancelTick: (() => void) | undefined;
   /** Set at shutdown: the processes it then kills must not count as failed runs. */
   private disposed = false;
+  /**
+   * Monitor matches being recorded, with the process each came from: shutdown waits for them
+   * (see drain), and a pass settles a run only after them (see settlesLater).
+   */
+  private readonly matchWrites = new Map<Promise<void>, string>();
 
-  constructor(private readonly deps: WatcherReconcilerDeps) {}
+  constructor(private readonly deps: WatcherReconcilerDeps) {
+    // Subscribed at once, not in start(): a headless server takes turns before its startup
+    // housekeeping starts the reconciler, and a watcher armed then must not lose its matches.
+    deps.processes.on("change", this.onProcessChange);
+    deps.processes.on("monitor:match", this.onMonitorMatch);
+  }
 
   private now(): number {
     return clockOf(this.deps).nowMs();
@@ -107,8 +120,19 @@ export class WatcherReconciler {
     if (this.known.has(workspaceId)) this.poke(workspaceId);
   };
 
+  private readonly onMonitorMatch = (workspaceId: string, payload: MonitorMatchPayload): void => {
+    if (!this.known.has(workspaceId) || payload.lines.length === 0) return;
+    const write = this.recordMatch(workspaceId, payload).catch((error: unknown) => {
+      log.warn("[watchers] failed to record a match", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    });
+    this.matchWrites.set(write, payload.processId);
+    void write.then(() => this.matchWrites.delete(write));
+  };
+
   async start(): Promise<void> {
-    this.deps.processes.on("change", this.onProcessChange);
     const workspaceIds = await this.deps.store.listWorkspaceIds();
     if (this.disposed) return;
     for (const workspaceId of workspaceIds) {
@@ -130,9 +154,15 @@ export class WatcherReconciler {
     );
   }
 
+  /** Resolves once every match write started so far has finished; after dispose() they write nothing. */
+  async drain(): Promise<void> {
+    await Promise.all(this.matchWrites.keys());
+  }
+
   dispose(): void {
     this.disposed = true;
     this.deps.processes.off("change", this.onProcessChange);
+    this.deps.processes.off("monitor:match", this.onMonitorMatch);
     this.cancelTick?.();
     for (const cancel of this.dueTimers.values()) cancel();
     this.dueTimers.clear();
@@ -290,6 +320,7 @@ export class WatcherReconciler {
     // pass already in flight, is Xum's own kill. The next Xum process starts the run again.
     if (this.disposed) return true;
     if (isRunning(proc)) return true;
+    if (proc != null && this.settlesLater(workspaceId, run.processId, proc, now)) return true;
     if (proc != null) {
       await this.afterExit(workspaceId, record, proc, now);
       return true;
@@ -297,6 +328,26 @@ export class WatcherReconciler {
     // Started by an earlier Xum process: a restart, not a failed run. While it may still be up,
     // keep it (a later pass retries) rather than start a second run beside it.
     return !(await this.stopRun(workspaceId, record));
+  }
+
+  /**
+   * True when a later pass counts this exited run's exit. The settlement's match and its "change"
+   * event each start that pass. A match of the run still being recorded may wait for this pass's
+   * lock and would find the run already settled, so the pass after its write settles the run.
+   */
+  private settlesLater(
+    workspaceId: string,
+    processId: string,
+    proc: BackgroundProcess,
+    now: number
+  ): boolean {
+    if (monitorSettling(proc, now)) return true;
+    const pending = [...this.matchWrites]
+      .filter(([, writer]) => writer === processId)
+      .map(([write]) => write);
+    if (pending.length === 0) return false;
+    void Promise.all(pending).then(() => this.poke(workspaceId));
+    return true;
   }
 
   private async launch(workspaceId: string, record: WatcherRecord, now: number): Promise<void> {
@@ -505,6 +556,47 @@ export class WatcherReconciler {
     return proc?.workspaceId === workspaceId && proc.outputDir === run.outputDir ? proc : null;
   }
 
+  /**
+   * Takes the lock before any await: the pass that the "change" event right after a match
+   * starts must see the match owed, and that pass alone offers it.
+   */
+  private async recordMatch(workspaceId: string, payload: MonitorMatchPayload): Promise<void> {
+    await this.locks.withLock(workspaceId, async () => {
+      if (this.disposed) return;
+      const record = await this.currentRunOwner(workspaceId, payload.processId);
+      if (record == null) return;
+      const counted = countRunMatches(record.status, payload.totalMatches);
+      // One write per match: the owed wake and the match count land together.
+      await this.deps.store.update(workspaceId, (file) => {
+        addOwedWake(
+          file,
+          record,
+          "match",
+          payload.lines,
+          this.owing(workspaceId, payload.droppedLines ?? 0)
+        );
+        applyStatusPatch(file, record.name, () => counted);
+      });
+      const matches = counted.matches;
+      const maxEvents = record.spec.monitor.maxEvents;
+      if (maxEvents != null && matches >= maxEvents) {
+        await this.end(workspaceId, record, "max_events");
+      }
+    });
+  }
+
+  /** The watcher whose current run is this process; a pass that stopped the run (archive) keeps the generation. */
+  private async currentRunOwner(
+    workspaceId: string,
+    processId: string
+  ): Promise<WatcherRecord | undefined> {
+    const tag = (await this.deps.processes.getProcess(processId))?.watcher;
+    if (tag == null) return undefined;
+    const record = await this.find(workspaceId, tag.name);
+    if (record?.status.generation !== tag.generation) return undefined;
+    return record.status.run?.processId === processId ? record : undefined;
+  }
+
   private async owe(
     workspaceId: string,
     record: WatcherRecord,
@@ -523,6 +615,20 @@ export class WatcherReconciler {
     return { extraDropped, offered, now: this.now() };
   }
 
+  /**
+   * Reads the owed wakes and marks them offered under the lock that match writes take, so a
+   * match cannot merge into a wake this delivery already read.
+   */
+  private async claimOwedWakes(workspaceId: string, ids: Set<string>): Promise<WatcherWake[]> {
+    return this.locks.withLock(workspaceId, async () => {
+      const file = await this.deps.store.read(workspaceId);
+      // A shutdown during the read: the wakes stay owed for the next Xum process.
+      if (this.disposed || this.deps.workspaceState(workspaceId) !== "active") return [];
+      for (const wake of file.wakes) ids.add(wake.id);
+      return file.wakes;
+    });
+  }
+
   /** Offers every owed wake as one turn. A busy workspace keeps them owed for the next pass. */
   async deliverOwed(workspaceId: string): Promise<void> {
     if (this.disposed || this.delivering.has(workspaceId)) return;
@@ -530,12 +636,8 @@ export class WatcherReconciler {
     const ids = new Set<string>();
     this.delivering.set(workspaceId, ids);
     try {
-      const file = await this.deps.store.read(workspaceId);
-      const wakes = file.wakes;
-      // A shutdown during the read: the wakes stay owed for the next Xum process.
-      if (this.disposed) return;
-      if (wakes.length === 0 || this.deps.workspaceState(workspaceId) !== "active") return;
-      for (const wake of wakes) ids.add(wake.id);
+      const wakes = await this.claimOwedWakes(workspaceId, ids);
+      if (wakes.length === 0) return;
       await this.deps.deliverWake(
         workspaceId,
         buildWatcherWakePrompt(wakes),
@@ -545,6 +647,8 @@ export class WatcherReconciler {
             current.wakes = current.wakes.filter((wake) => !ids.has(wake.id));
             countDeliveredWake(current, wakes);
           });
+          // The next pass offers a match owed during this delivery.
+          this.poke(workspaceId);
         },
         watcherWakeContext(wakes)
       );

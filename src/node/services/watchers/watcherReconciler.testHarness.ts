@@ -112,6 +112,27 @@ export interface Harness {
   timeline: string[];
   /** Timers the reconciler armed and has not cancelled; a test fires them. */
   timers: Set<{ fn: () => void; ms: number }>;
+  /** Resolve once that many deliveries were offered, or accepted: signalled, never polled. */
+  deliveries: { offered(count: number): Promise<void>; accepted(count: number): Promise<void> };
+}
+
+/** A count that resolves a wait for each value it reaches. */
+function signalledCount(): { bump(): void; reached(count: number): Promise<void> } {
+  let value = 0;
+  const waiters: Array<{ count: number; resolve: () => void }> = [];
+  return {
+    bump() {
+      value++;
+      for (const waiter of waiters.filter((w) => w.count <= value)) {
+        waiters.splice(waiters.indexOf(waiter), 1);
+        waiter.resolve();
+      }
+    },
+    reached(count) {
+      if (value >= count) return Promise.resolve();
+      return new Promise((resolve) => waiters.push({ count, resolve }));
+    },
+  };
 }
 
 let root: string;
@@ -135,6 +156,11 @@ export function setUpTempRoot(): void {
   });
 }
 
+/** The current test's temp dir. */
+export function tempRoot(): string {
+  return root;
+}
+
 export function createHarness(): Harness {
   const store = new WatcherStore({ sessionsDir: root });
   const processes = new FakeProcesses();
@@ -145,6 +171,8 @@ export function createHarness(): Harness {
   const wakeContexts: WatcherWakeContext[] = [];
   const offeredWakes: Harness["offeredWakes"] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight", offers: 0 };
+  const offered = signalledCount();
+  const accepted = signalledCount();
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
   let now = T0;
@@ -174,6 +202,7 @@ export function createHarness(): Harness {
     workspaceState: () => workspace.state,
     deliverWake: async (workspaceId, prompt, metadata, onAccepted, wakeContext) => {
       deliver.offers++;
+      offered.bump();
       if (deliver.outcome === "deferred") return "deferred";
       await deliver.held;
       offeredWakes.push(
@@ -188,6 +217,7 @@ export function createHarness(): Harness {
       wakeCards.push(metadata.records);
       wakeContexts.push(wakeContext);
       await onAccepted();
+      accepted.bump();
       return "in-flight";
     },
     timeline: {
@@ -223,6 +253,10 @@ export function createHarness(): Harness {
       now = ms;
     },
     timers,
+    deliveries: {
+      offered: (count) => offered.reached(count),
+      accepted: (count) => accepted.reached(count),
+    },
   };
 }
 
@@ -239,4 +273,15 @@ export function armInput(overrides: Partial<WatcherArmInput["spec"]> = {}): Watc
       ...overrides,
     },
   };
+}
+
+/** A monitor flush as the BackgroundProcessManager sends it: the match, then a change event. */
+export function emitMatch(
+  h: Harness,
+  processId: string,
+  lines: string[],
+  totalMatches: number
+): void {
+  h.processes.emit("monitor:match", WORKSPACE, { processId, lines, totalMatches });
+  h.processes.emit("change", WORKSPACE);
 }

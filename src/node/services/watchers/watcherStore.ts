@@ -73,6 +73,7 @@ const WatcherEndCauseSchema = z.enum([
   "expired",
   "failed",
   "exited",
+  "max_events",
   "script_missing",
   "invalid_filter",
   "unsupported_host",
@@ -117,6 +118,8 @@ const WatcherWakeSchema = z
     run: z.number().int().nonnegative(),
     lines: z.array(z.string()),
     dropped: z.number().int().nonnegative(),
+    /** The earliest run whose dropped lines a merged match wake counts, when before `run`. */
+    firstRun: z.number().int().nonnegative().optional(),
     /** Why an "ended" wake ended its watcher. */
     cause: z.string().optional(),
     exitCode: z.number().int().optional(),
