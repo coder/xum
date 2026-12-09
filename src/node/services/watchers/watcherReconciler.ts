@@ -620,9 +620,7 @@ export class WatcherReconciler {
       if (tag == null) return;
       const record = await this.find(workspaceId, tag.name);
       if (record?.status.generation !== tag.generation) return;
-      const run = record.status.run;
-      const matches =
-        record.status.matches + Math.max(0, payload.totalMatches - (run?.matches ?? 0));
+      const counted = countRunMatches(record.status, payload.totalMatches);
       // One write per match: the owed wake and the match count land together.
       await this.deps.store.update(workspaceId, (file) => {
         this.addOwedWake(
@@ -633,11 +631,9 @@ export class WatcherReconciler {
           payload.lines,
           payload.droppedLines ?? 0
         );
-        applyStatusPatch(file, record.name, () => ({
-          matches,
-          ...(run != null ? { run: { ...run, matches: payload.totalMatches } } : {}),
-        }));
+        applyStatusPatch(file, record.name, () => counted);
       });
+      const matches = counted.matches;
       const maxEvents = record.spec.monitor.maxEvents;
       if (maxEvents != null && matches >= maxEvents) {
         await this.end(workspaceId, record, "max_events");
@@ -784,4 +780,16 @@ function applyStatusPatch(
   if (record.status.run === undefined) delete record.status.run;
   if (record.status.lastDigest === undefined) delete record.status.lastDigest;
   if (record.status.pausedBy === undefined) delete record.status.pausedBy;
+}
+
+/** The watcher's match count across its runs, after its current run reports runMatches. */
+function countRunMatches(
+  status: WatcherStatus,
+  runMatches: number
+): Partial<WatcherStatus> & { matches: number } {
+  const run = status.run;
+  return {
+    matches: status.matches + Math.max(0, runMatches - (run?.matches ?? 0)),
+    ...(run != null ? { run: { ...run, matches: runMatches } } : {}),
+  };
 }
