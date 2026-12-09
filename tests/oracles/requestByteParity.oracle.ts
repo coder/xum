@@ -847,6 +847,23 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       { thinking: true }
     ),
   },
+  // The receipt strips the rows before it and keeps the turns after it.
+  "a rejected thinking signature in a later turn": {
+    enters: ["a rejected thinking signature"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed" })], {
+          final: { reasoning: "signed", text: 0 },
+        }),
+        turn([
+          step(["bash"], { reasoning: "signed" }),
+          step(["bash"], { reasoning: "signed", repair: true }),
+        ]),
+        turn([], { trigger: 2, final: { reasoning: "signed", text: 0 } }),
+      ],
+      { thinking: true }
+    ),
+  },
   "a row over 1 MB, and tool media": {
     enters: ["a row over 1 MB", "tool media"],
     history: chat([turn([step(["file_read_huge", "attach_file"])])]),
