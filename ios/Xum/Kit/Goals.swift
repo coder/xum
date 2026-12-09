@@ -247,6 +247,7 @@ final class GoalStore {
 
     /// handleGoalCreate: blank fields take the effective defaults.
     func create(objective: String, budget: Int??, turnCap: Int??) async -> Bool {
+        if !defaultsLoaded { await loadDefaults() }
         let r = defaults.resolve(budget: budget, turnCap: turnCap)
         var f: [String: JSONValue] = ["objective": .string(objective), "budgetCents": r.budgetCents.map { .number(Double($0)) } ?? .null]
         if let cap = r.turnCap { f["turnCap"] = .number(Double(cap)) }

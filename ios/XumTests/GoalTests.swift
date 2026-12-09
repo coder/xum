@@ -128,6 +128,22 @@ struct GoalStoreTests {
         #expect(body?["budgetCents"]?.isNull == true && body?.object?.keys.contains("turnCap") == false)
     }
 
+    /// A create sent before the tab loaded the defaults still resolves against the saved ones.
+    @Test func createBeforeDefaultsLoadUsesTheSavedDefaults() async {
+        let server = GoalServer()
+        server.reply = { p in
+            switch p {
+            case "config/getConfig": #"{"goalDefaults":{"defaultBudgetCents":5000,"defaultTurnCap":3,"alwaysRequireExplicitBudget":true}}"#
+            case "workspace/goalDefaults/get": "null"
+            default: #"{"success":true}"#
+            }
+        }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        #expect(await store.create(objective: "Ship it", budget: nil, turnCap: nil))
+        let body = server.body("workspace/setGoal")
+        #expect(body?["budgetCents"]?.int == 5000 && body?["turnCap"]?.int == 3)
+    }
+
     /// A refused defaults write leaves the saved defaults in effect for the next create.
     @Test func aRefusedDefaultsWriteKeepsTheSavedDefaults() async {
         let server = GoalServer()
