@@ -55,6 +55,7 @@ import {
   TOOL_KINDS,
   WORKSPACE_ID,
   imageData,
+  isSyntheticTrigger,
   repliesOf,
   toolResultOf,
   type Reply,
@@ -322,18 +323,39 @@ function bodyText(init: RequestInit | undefined): string {
   throw new Error("scripted provider: a request without a JSON body");
 }
 
+/** True when an Anthropic body sends a thinking block that carries replay data. */
+function sendsAnthropicThinking(body: unknown): boolean {
+  const messages = (body as { messages?: { content?: unknown }[] }).messages ?? [];
+  return messages.some(
+    (message) =>
+      Array.isArray(message.content) &&
+      (message.content as { type?: string; signature?: unknown }[]).some(
+        (block) =>
+          block.type === "redacted_thinking" ||
+          (block.type === "thinking" && block.signature != null)
+      )
+  );
+}
+
 function createScriptedProvider(wire: Wire): ScriptedProvider {
   const bodies: unknown[] = [];
   let queue: ScriptEntry[] = [];
+  // The signature rejection a repair answers, until the repaired request arrives.
+  let rejected: Extract<ScriptEntry, { kind: "error" }> | null = null;
   let onHung: () => void = () => undefined;
   let hungPromise = Promise.resolve();
   const eventsFor = wire === "anthropic" ? anthropicEvents : openaiEvents;
   const stream = (text: string) =>
     new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
   const baseFetch = (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    bodies.push(JSON.parse(bodyText(init)) as unknown);
-    const entry = queue.shift();
+    const sent = JSON.parse(bodyText(init)) as unknown;
+    bodies.push(sent);
+    // A signature repair strips every thinking block of the namespace ("Strip every block of
+    // the namespace, not just the one the error names", StreamRetries.ts): a block it kept is
+    // rejected again.
+    const entry = rejected !== null && sendsAnthropicThinking(sent) ? rejected : queue.shift();
     if (entry === undefined) return Promise.reject(new Error("scripted provider: no entry left"));
+    rejected = entry.kind === "error" && entry.repair ? entry : null;
     if (entry.kind === "error") {
       const error = { type: "invalid_request_error", message: entry.message };
       return Promise.resolve(
@@ -482,7 +504,7 @@ const userRow = (session: Session, text: string, parts?: MuxMessage["parts"]): M
     `user-${session.next}`,
     "user",
     text,
-    { timestamp: 1_000 + session.next },
+    { timestamp: 1_000 + session.next, ...(isSyntheticTrigger(text) ? { synthetic: true } : {}) },
     parts
   );
 
@@ -755,12 +777,16 @@ export async function driveChat(
   const tools = toolsFor(plan.wire, registry);
   const provider = createScriptedProvider(plan.wire);
   try {
-    // A row edited by hand: readable, but without the metadata every row Xum writes has.
+    // An exchange edited by hand: readable rows, without the metadata every row Xum writes has.
     if (plan.handEdited) {
       const dir = path.join(config.sessionsDir, WORKSPACE_ID);
       await files.ensurePrivateDir(dir);
-      const row = { id: "hand-edited", role: "user", parts: [{ type: "text", text: "Edited." }] };
-      await files.promises.appendFile(path.join(dir, "chat.jsonl"), `${JSON.stringify(row)}\n`);
+      const rows = [
+        { id: "hand-edited-ask", role: "user", parts: [{ type: "text", text: "Edited." }] },
+        { id: "hand-edited-reply", role: "assistant", parts: [{ type: "text", text: "Edited." }] },
+      ];
+      const lines = rows.map((row) => `${JSON.stringify(row)}\n`).join("");
+      await files.promises.appendFile(path.join(dir, "chat.jsonl"), lines);
     }
     for (const turn of plan.turns) {
       if (turn.workflow) await appendWorkflowCommand(session);

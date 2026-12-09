@@ -214,7 +214,12 @@ export const TRIGGERS = [
   "Now the next part.",
   // An image sent without text.
   "",
+  // A goal continuation: a synthetic row the UI hides, so session_history hides it too.
+  "Keep going toward the goal.",
 ] as const;
+
+/** A trigger Xum writes as a synthetic row (workspaceGoalService's continuation). */
+export const isSyntheticTrigger = (text: string): boolean => text === TRIGGERS[4];
 
 /** The row that arrives while a turn's request is built. */
 export const LATE_TEXT = "[bash monitor] A second job finished.";
@@ -260,7 +265,7 @@ export interface ChatHistory {
    * or null while no app is open. It replaces `appContext`.
    */
   zooms?: (number | null)[];
-  /** The no-throw property only: chat.jsonl starts with a row edited by hand, without metadata. */
+  /** The no-throw property only: chat.jsonl starts with an exchange edited by hand (no metadata). */
   handEdited?: boolean;
 }
 
@@ -608,7 +613,7 @@ export const contextChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
   ),
 });
 
-/** The no-throw property's chats: some start with a row edited by hand (absent reads false). */
+/** The no-throw property's chats: some start with an exchange edited by hand (absent: none). */
 export const handEditedChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record(
   {
     ...chatFields,
@@ -918,8 +923,10 @@ function rowSequences(plan: ChatPlan, t: number): { user: number; late: number }
  * A user row's text block. The item-id tag goes last ("user messages end with an `[id: ...]`
  * marker", turnContextAssembler.ts), and names the row's history sequence.
  */
+/** A user row's text, with its item-id tag; rows session_history hides get none. */
 function userTextEntry(plan: ChatPlan, text: string, sequence: number): Entry {
-  return textEntry(plan, [text, ...(plan.tagIds ? [`[id: ${sequence}]`] : [])].join("\n"));
+  const tagged = plan.tagIds && !isSyntheticTrigger(text);
+  return textEntry(plan, [text, ...(tagged ? [`[id: ${sequence}]`] : [])].join("\n"));
 }
 
 const textEntry = (plan: ChatPlan, text: string): Entry => ({
