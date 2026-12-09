@@ -556,16 +556,20 @@ async function readHistory(historyService: HistoryService): Promise<MuxMessage[]
   return result.data;
 }
 
-/** What one build of the request returned: the request, or the error it threw. */
+/** What one build of the request returned: the request and its view, or the error it threw. */
 type Built =
-  | { history: MuxMessage[]; payload: Awaited<ReturnType<typeof assemblePromptPayload>> }
+  | {
+      history: MuxMessage[];
+      payload: Awaited<ReturnType<typeof assemblePromptPayload>>;
+      view: unknown;
+    }
   | { threw: string };
 
 /**
  * Builds the turn's first request. A live build also records what the request sent before it goes
  * out, as turnRequestBuilder does after every build: where the MCP Apps context rode, and which
  * partial rows the request sends [CONTINUE] after. A throw there fails the build, as it fails the
- * request in production.
+ * request in production, and so does a payload the request cannot be read from.
  */
 async function build(
   historyService: HistoryService,
@@ -613,23 +617,28 @@ async function build(
         payload.interruptedSentinelRows
       );
     }
-    return { history, payload };
+    return { history, payload, view: payloadView(payload) };
   } catch (error) {
-    return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+    return { threw: errorText(error) };
   }
 }
 
+const errorText = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
 /** A build as data: the messages and system it would send, and the tools it advertises. */
-function builtView(built: Built): unknown {
-  if ("threw" in built) return { threw: built.threw };
+function payloadView(payload: Awaited<ReturnType<typeof assemblePromptPayload>>): unknown {
   return JSON.parse(
     JSON.stringify({
-      messages: built.payload.messages,
-      system: built.payload.system ?? null,
-      tools: Object.keys(built.payload.tools ?? {}).sort(),
+      messages: payload.messages,
+      system: payload.system ?? null,
+      tools: Object.keys(payload.tools ?? {}).sort(),
     })
   ) as unknown;
 }
+
+const builtView = (built: Built): unknown =>
+  "threw" in built ? { threw: built.threw } : built.view;
 
 function scriptOf(turn: TurnPlan): ScriptEntry[] {
   return repliesOf(turn).map((reply) =>
@@ -744,7 +753,10 @@ async function runTurn(
   // is an engine event, and the step streams them in order.
   const applied = turn.ending.kind === "stop" ? appliedSignal(streamManager, turn) : null;
   let error: string | null = null;
-  const started = await streamManager.startStream(options);
+  // A start that throws fails the turn as one that returns an error does (aiService's catch).
+  const started = await streamManager
+    .startStream(options)
+    .catch((thrown: unknown) => ({ success: false as const, error: errorText(thrown) }));
   if (!started.success) {
     error = `start: ${JSON.stringify(started.error)}`;
   } else {
