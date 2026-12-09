@@ -1561,6 +1561,11 @@ final class ChatStore {
             var followUpOptions = options
             followUpOptions["model"] = nested["model"] ?? options["model"]
             followUpOptions["agentId"] = nested["agentId"] ?? options["agentId"]
+            // A restricted turn's toolPolicy rides its nested follow-up; recovery must not
+            // redispatch the retry allow-all (the web's pickPreservedSendOptions only fills
+            // fields the composer actually carries, and omits the rest).
+            if options["toolPolicy"] == nil, let p = nested["toolPolicy"] { followUpOptions["toolPolicy"] = p }
+            if options["thinkingLevel"] == nil, let t = nested["thinkingLevel"] { followUpOptions["thinkingLevel"] = t }
             await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
                           continueMessage: nested["text"]?.string, typed: "", attachments: files,
                           options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"])

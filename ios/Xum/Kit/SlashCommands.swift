@@ -360,6 +360,9 @@ nonisolated enum SlashCommands {
             f["model"] = base["model"]
             f["agentId"] = base["agentId"] ?? "exec"
             if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
+            // Security: a restricted send that triggers a compaction must not redispatch its
+            // follow-up allow-all (the web's pickPreservedSendOptions carries toolPolicy).
+            if let p = base["toolPolicy"] { f["toolPolicy"] = p }
             // The refs ride the follow-up, not the compaction request: snapshots the /compact turn
             // persisted would land before the boundary and be summarized away. A retried row keeps
             // its original metadata (the web's buildFollowUpFromSource preserves skill refs).

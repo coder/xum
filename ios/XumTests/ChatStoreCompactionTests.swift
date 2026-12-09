@@ -167,6 +167,24 @@ struct ChatStoreCompactionTests {
         #expect(followUp["agentId"]?.string == "planner")
         server.finishSend()
         _ = await task.result
+    }/// A retried failed /compact keeps the nested follow-up's tool policy, so a restricted turn's
+    /// retry is not redispatched allow-all (the web's pickPreservedSendOptions preserves it).
+    @Test func compactRetryKeepsTheNestedFollowUpsToolPolicy() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let policy: JSONValue = .array([.object(["regex_match": .string(".*"), "action": .string("disable")])])
+        s.apply(row("req", role: "user", seq: 0, text: "Summarize this conversation…",
+                    metadata: ["synthetic": true, "muxMetadata": ["type": "compaction-request", "rawCommand": "/compact",
+                                                                  "parsed": ["followUpContent": ["text": .string("Continue the refactor"),
+                                                                                                 "toolPolicy": policy]]]]))
+        let task = Task { await s.compactAndRetry(options: [:]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["toolPolicy"] == policy)
+        server.finishSend()
+        _ = await task.result
     }
 
     /// A context-budget warning row is never the trigger: the request it warns about is re-sent
