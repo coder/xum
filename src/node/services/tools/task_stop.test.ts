@@ -5,6 +5,7 @@ import type { ToolExecutionOptions } from "ai";
 import { createTaskStopTool } from "./task_stop";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
 import type { TaskService } from "@/node/services/taskService";
+import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { Err, Ok, type Result } from "@/common/types/result";
 
 const mockToolCallOptions: ToolExecutionOptions<unknown> = {
@@ -468,6 +469,100 @@ describe("task_stop tool", () => {
           error: expect.stringContaining("Workflow service not available"),
         },
       ],
+    });
+  });
+
+  describe("durable watchers", () => {
+    function watchersConfig(tempDir: TestTempDir, names: string[]) {
+      const stop = mock((_workspaceId: string, name: string) =>
+        Promise.resolve(names.includes(name))
+      );
+      const watchers = { stop, arm: mock(), list: mock() } as unknown as NonNullable<
+        ToolConfiguration["watchers"]
+      >;
+      return {
+        stop,
+        config: {
+          ...createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" }),
+          taskService: {} as unknown as TaskService,
+          watchers,
+        },
+      };
+    }
+
+    it("ends a watcher by its watch: task id and reports an unknown name as not_found", async () => {
+      using tempDir = new TestTempDir("test-task-stop-watcher");
+      const { stop, config } = watchersConfig(tempDir, ["ci"]);
+
+      const result: unknown = await Promise.resolve(
+        createTaskStopTool(config).execute!(
+          { task_ids: ["watch:ci", "watch:gone"] },
+          mockToolCallOptions
+        )
+      );
+
+      expect(stop.mock.calls).toEqual([
+        ["root-workspace", "ci"],
+        ["root-workspace", "gone"],
+      ]);
+      expect(result).toEqual({
+        results: [
+          { status: "stopped", taskId: "watch:ci", stoppedTaskIds: ["watch:ci"] },
+          { status: "not_found", taskId: "watch:gone" },
+        ],
+      });
+    });
+
+    it("errors on a watch: task id where durable watchers are not available", async () => {
+      using tempDir = new TestTempDir("test-task-stop-watcher-missing");
+      const tool = createTaskStopTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" }),
+        taskService: {} as unknown as TaskService,
+      });
+
+      const result: unknown = await Promise.resolve(
+        tool.execute!({ task_ids: ["watch:ci"] }, mockToolCallOptions)
+      );
+
+      expect(result).toEqual({
+        results: [
+          {
+            status: "error",
+            taskId: "watch:ci",
+            error: expect.stringContaining("Durable watchers are not available"),
+          },
+        ],
+      });
+    });
+
+    it("ends the watcher, not just its process, when stopped by the bash: id of its run", async () => {
+      using tempDir = new TestTempDir("test-task-stop-watcher-process");
+      const { stop, config } = watchersConfig(tempDir, ["ci"]);
+      const terminate = mock(() => Promise.resolve({ success: true as const }));
+      const backgroundProcessManager = {
+        getProcess: () =>
+          Promise.resolve({
+            id: "bash_7",
+            workspaceId: "root-workspace",
+            status: "running",
+            watcher: { name: "ci", generation: 3 },
+          }),
+        terminate,
+      } as unknown as NonNullable<ToolConfiguration["backgroundProcessManager"]>;
+
+      const result = (await Promise.resolve(
+        createTaskStopTool({ ...config, backgroundProcessManager }).execute!(
+          { task_ids: ["bash:bash_7"] },
+          mockToolCallOptions
+        )
+      )) as { results: Array<{ status: string; stoppedTaskIds?: string[]; note?: string }> };
+
+      expect(stop.mock.calls).toEqual([["root-workspace", "ci"]]);
+      expect(result.results[0]).toMatchObject({
+        status: "stopped",
+        stoppedTaskIds: ["bash:bash_7", "watch:ci"],
+      });
+      expect(result.results[0].note).toContain("watch:ci");
     });
   });
 });

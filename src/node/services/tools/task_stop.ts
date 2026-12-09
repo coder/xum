@@ -9,7 +9,7 @@ import { TASK_TERMINATION_TOOL_TIMEOUT_MS } from "@/constants/terminationTimeout
 import { log } from "@/node/services/log";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
-import { fromBashTaskId, fromWatcherTaskId, isWorkflowRunTaskId } from "./taskId";
+import { fromBashTaskId, fromWatcherTaskId, isWorkflowRunTaskId, toWatcherTaskId } from "./taskId";
 import {
   dedupeStrings,
   parseToolResult,
@@ -110,6 +110,12 @@ async function stopBashTask(
     return { status: "invalid_scope" as const, taskId };
   }
 
+  // The watcher reconciler restarts a killed run: stopping the run means ending its watcher.
+  if (proc.watcher != null) {
+    const ended = await stopWatcherOfProcess(config, proc.workspaceId, taskId, proc.watcher.name);
+    if (ended != null) return ended;
+  }
+
   const terminateResult = await config.backgroundProcessManager.terminate(processId, {
     monitorDisposition: "discard",
   });
@@ -134,6 +140,23 @@ async function stopWatcher(
   return stopped
     ? { status: "stopped" as const, taskId, stoppedTaskIds: [taskId] }
     : { status: "not_found" as const, taskId };
+}
+
+/** Ends the watcher that owns a process; null when no watcher of that name is left. */
+async function stopWatcherOfProcess(
+  config: ToolConfiguration,
+  workspaceId: string,
+  taskId: string,
+  name: string
+) {
+  if (config.watchers == null || !(await config.watchers.stop(workspaceId, name))) return null;
+  const watcherTaskId = toWatcherTaskId(name);
+  return {
+    status: "stopped" as const,
+    taskId,
+    stoppedTaskIds: [taskId, watcherTaskId],
+    note: `This process was a run of durable watcher "${name}"; the watcher (${watcherTaskId}) is ended too, so it does not start again.`,
+  };
 }
 
 export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
