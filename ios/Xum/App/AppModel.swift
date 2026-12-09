@@ -166,8 +166,13 @@ final class AppModel {
         NotifyPreferences.autoEnable(serverConfig, scope)
     }
 
-    /// Sends a preferences patch, optimistically applied like Settings writes.
+    /// Sends a preferences patch, optimistically applied like Settings writes. The snapshot must
+    /// be loaded for this server first: before Settings ever opened, `serverConfig` ignores the
+    /// patched snapshot and the bell would keep its old value until the next config reload.
     private func sendNotifyPatch(_ patch: JSONValue) async {
+        if serverSettings.loadedServerID != servers.currentID {
+            await serverSettings.load(serverID: servers.currentID)
+        }
         await serverSettings.send(SettingsCalls.preferences(patch)) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }
