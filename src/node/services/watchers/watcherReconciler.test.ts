@@ -392,6 +392,23 @@ describe("WatcherReconciler", () => {
     }
   });
 
+  test("a pass in flight at shutdown offers no owed wake", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    h.processes.exit("bash_ci_1", 0);
+    h.deliver.outcome = "deferred";
+    await h.reconciler.reconcile(WORKSPACE);
+    expect((await h.store.read(WORKSPACE)).wakes).toHaveLength(1);
+
+    h.deliver.outcome = "in-flight";
+    const pass = h.reconciler.reconcile(WORKSPACE);
+    h.reconciler.dispose();
+    await pass;
+
+    expect(h.wakes).toEqual([]);
+    expect((await h.store.read(WORKSPACE)).wakes).toHaveLength(1);
+  });
+
   test("archive pauses a watcher and stops its run; unarchive resumes it", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());

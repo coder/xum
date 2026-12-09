@@ -576,7 +576,7 @@ export class WatcherReconciler {
 
   /** Offers every owed wake as one turn. A busy workspace keeps them owed for the next pass. */
   async deliverOwed(workspaceId: string): Promise<void> {
-    if (this.delivering.has(workspaceId)) return;
+    if (this.disposed || this.delivering.has(workspaceId)) return;
     const file = await this.deps.store.read(workspaceId);
     const wakes = file.wakes;
     if (wakes.length === 0 || this.deps.workspaceState(workspaceId) !== "active") return;
