@@ -37,6 +37,25 @@ struct SlashCommandsRunTests {
         #expect(parse("/side") == .unavailable("/side is not available in the iOS app."))
     }
 
+    /// registry.ts parseSideCommand: /btw is /side, and neither takes a message.
+    @Test func sideAndBtwOpenASideChatWithoutArguments() {
+        #expect(parse("/side") == .side)
+        #expect(parse("  /btw  ") == .side)
+        #expect(parse("/side what is this?") == .invalid("'what is this?' is not valid for /side. Usage: /side"))
+        #expect(parse("/btw what is this?") == .invalid("'what is this?' is not valid for /btw. Usage: /btw"))
+    }
+
+    /// SIDE_CHAT_DISALLOWED_COMMAND_KEYS: a side chat cannot start work or change its workspace,
+    /// invalid parses included; model picks, one-shots and skills still run there.
+    @Test func aSideChatRefusesTheWebsWorkspaceCommands() {
+        for text in ["/clear", "/compact", "/fork x", "/new", "/side", "/btw now", "/plan", "/heartbeat 30", "/idle 2", "/workflow ./w.js", "/goal x", "/dream", "/refine"] {
+            #expect(SlashCommands.refusedInSideChat(text), "\(text)")
+        }
+        for text in ["/model sonnet", "/sonnet hi", "/debug-llm-request", "/code-review", "hello /fork"] {
+            #expect(!SlashCommands.refusedInSideChat(text), "\(text)")
+        }
+    }
+
     @Test func gatedCommandsShowOnlyWithTheirExperiments() {
         func shown(_ experiments: Set<String>) -> [String] {
             SlashCommands.suggestions("/", skills: [], plugins: [], experiments: experiments).map(\.id)
