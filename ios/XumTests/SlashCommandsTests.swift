@@ -28,7 +28,7 @@ struct SlashCommandsTests {
 
     @Test func commandsComeFirstThenSkillsThenPluginCommands() {
         let all = ids("/")
-        #expect(all.prefix(SlashCommands.builtins.count).allSatisfy { $0.hasPrefix("command:") })
+        #expect(all.prefix(SlashCommands.builtins.filter(\.experiments.isEmpty).count).allSatisfy { $0.hasPrefix("command:") })
         // A skill named like a built-in, and one that is not user-invocable, are not offered.
         #expect(!all.contains("skill:compact"))
         #expect(!all.contains("skill:hidden"))

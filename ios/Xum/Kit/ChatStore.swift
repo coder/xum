@@ -1293,7 +1293,9 @@ final class ChatStore {
     private(set) var commandNotice: (id: Int, text: String)?
     private var noticeSeq = 0
 
+    /// A command's success also ends the error a failed command left (not a turn's failure).
     func notice(_ text: String) {
+        if !lastErrorFromStream { lastError = nil }
         noticeSeq += 1
         commandNotice = (noticeSeq, text)
     }
@@ -1431,7 +1433,7 @@ final class ChatStore {
         }
     }
 
-    var commandSheet: CommandSheet?
+    var commandSheet: CommandSheet? { didSet { if commandSheet != nil, !lastErrorFromStream { lastError = nil } } }
 
     /// /plan: the plan file, read now (handlePlanShowCommand).
     func showPlan(typed: String) async {

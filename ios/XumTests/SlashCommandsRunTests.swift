@@ -101,6 +101,9 @@ struct SlashCommandsRunTests {
         #expect(s.draft.text == "/idle 3")
         #expect(s.lastError == "Project not found")
         #expect(s.commandNotice == nil)
+        server.failures = [:]
+        await s.setIdle(hours: 3, projectPath: "/p", typed: "/idle 3")
+        #expect(s.lastError == nil)
     }
 
     @Test func workflowStartsInTheBackgroundWithTheSendOptions() async {
