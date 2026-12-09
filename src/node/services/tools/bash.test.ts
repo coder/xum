@@ -2664,6 +2664,16 @@ describe("bash tool - background execution", () => {
         "sub-agent",
       ],
       [
+        "a multi-project workspace",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.projects = [
+            { projectPath: config.cwd, projectName: "a" },
+            { projectPath: path.join(config.cwd, "b"), projectName: "b" },
+          ];
+        },
+        "multi-project",
+      ],
+      [
         "a remote runtime",
         (config: ReturnType<typeof createTestToolConfig>) => {
           config.runtime = new ShellRemoteRuntime(config.cwd);

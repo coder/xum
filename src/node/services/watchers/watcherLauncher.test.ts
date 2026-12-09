@@ -168,6 +168,27 @@ describe("WatcherLauncher", () => {
     expect(calls).toEqual([]);
   });
 
+  test("a multi-project workspace launches nothing, with the reason the bash tool gives", async () => {
+    const { calls, spawn } = fakeSpawn();
+    const launcher = new WatcherLauncher({
+      ...launcherDeps(spawn),
+      getWorkspace: () =>
+        Promise.resolve({
+          ...metadata(),
+          projects: [
+            { projectPath, projectName: "project" },
+            { projectPath: path.join(root, "other"), projectName: "other" },
+          ],
+        }),
+    });
+
+    const result = await launcher.launch(WORKSPACE, await savedRecord(), 1);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(!result.ok && result.error).toContain("multi-project");
+    expect(calls).toEqual([]);
+  });
+
   test("a launch that throws is a failed launch, not a thrown error", async () => {
     const { spawn } = fakeSpawn();
     const launcher = new WatcherLauncher({

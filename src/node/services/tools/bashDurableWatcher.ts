@@ -3,6 +3,7 @@ import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { getErrorMessage } from "@/common/utils/errors";
 import { nodeClock } from "@/node/utils/hostClock";
+import { watcherHostRefusal } from "@/node/services/watchers/watcherLauncher";
 import type { WatcherArmInput } from "@/node/services/watchers/watcherReconciler";
 import {
   MAX_WATCHER_SCRIPT_BYTES,
@@ -27,10 +28,8 @@ function refusal(config: ToolConfiguration, script: string): string | null {
   if (config.enableAgentReport === true) {
     return "Durable watchers are not available in sub-agent workspaces. Use a plain monitor, or ask the parent to arm the watcher.";
   }
-  // A devcontainer is a LocalBaseRuntime too, but its processes run in a container.
-  if (config.runtime?.location !== "local") {
-    return "Durable watchers run only on local and worktree runtimes. Use a plain monitor on this runtime.";
-  }
+  const hostRefusal = watcherHostRefusal(config.runtime, config.projects?.length ?? 1);
+  if (hostRefusal != null) return hostRefusal;
   if (Buffer.byteLength(script, "utf8") > MAX_WATCHER_SCRIPT_BYTES) {
     return `A durable watcher script must be at most ${MAX_WATCHER_SCRIPT_BYTES} bytes; put the logic in a script file.`;
   }

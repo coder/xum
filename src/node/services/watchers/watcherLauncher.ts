@@ -5,6 +5,7 @@ import type { ProjectsConfig } from "@/common/types/project";
 import { getErrorMessage } from "@/common/utils/errors";
 import { getProjects, isMultiProject } from "@/common/utils/multiProject";
 import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
+import type { Runtime } from "@/node/runtime/Runtime";
 import { createRuntimeForWorkspace } from "@/node/runtime/runtimeHelpers";
 import {
   ensureScratchDirForSpec,
@@ -36,6 +37,24 @@ export interface WatcherLauncherDeps {
     runtimeType: ReturnType<typeof getRuntimeType>,
     secretKeys: readonly string[]
   ): Promise<Record<string, string> | undefined>;
+}
+
+/**
+ * Why a durable watcher cannot run on this host, or null when it can: the bash tool refuses to
+ * arm it and the launcher refuses to start it with the same words.
+ */
+export function watcherHostRefusal(
+  runtime: Pick<Runtime, "location"> | undefined,
+  projectCount: number
+): string | null {
+  if (projectCount > 1) {
+    return "Durable watchers do not run in multi-project workspaces yet. Use a plain monitor.";
+  }
+  // A devcontainer is a LocalBaseRuntime too, but its processes run in a container.
+  if (runtime?.location !== "local") {
+    return "Durable watchers run only on local and worktree runtimes. Use a plain monitor on this runtime.";
+  }
+  return null;
 }
 
 /**
@@ -86,9 +105,8 @@ export class WatcherLauncher {
     const metadata = await this.deps.getWorkspace(workspaceId);
     if (metadata == null) return { ok: false, error: "workspace not found" };
     const runtime = createRuntimeForWorkspace(metadata);
-    if (runtime.location !== "local") {
-      return { ok: false, error: "durable watchers run only on local and worktree runtimes" };
-    }
+    const refused = watcherHostRefusal(runtime, getProjects(metadata).length);
+    if (refused != null) return { ok: false, error: refused };
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
     const scratchDir = await ensureScratchDirForSpec(
       runtime,
