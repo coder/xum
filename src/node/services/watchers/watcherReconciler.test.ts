@@ -65,6 +65,8 @@ interface Harness {
   /** Launch failures to return, in order, before launches succeed again. */
   launchFailures: Array<"refused" | "script-missing">;
   wakes: string[];
+  /** The wake card records of each delivered wake. */
+  wakeCards: Array<Array<{ filter?: string; filterExclude?: boolean }>>;
   setNow(ms: number): void;
   /** `held`: a delivery that waits for it before its wake is accepted. */
   deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void>; offers: number };
@@ -100,6 +102,7 @@ function createHarness(): Harness {
   const launches: string[] = [];
   const launchFailures: Harness["launchFailures"] = [];
   const wakes: string[] = [];
+  const wakeCards: Harness["wakeCards"] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight", offers: 0 };
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
@@ -132,6 +135,7 @@ function createHarness(): Harness {
       await deliver.held;
       // What the model reads: the prompt and the matched lines its tool result carries.
       wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
+      wakeCards.push(metadata.records);
       await onAccepted();
       return "in-flight";
     },
@@ -158,6 +162,7 @@ function createHarness(): Harness {
     launches,
     launchFailures,
     wakes,
+    wakeCards,
     deliver,
     workspace,
     timeline,
@@ -555,6 +560,25 @@ describe("WatcherReconciler", () => {
       expect(h.wakes).toHaveLength(1);
       const [record] = (await h.store.read(WORKSPACE)).watchers;
       expect(record.status.wakes).toBe(1);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("the wake card of a filter_exclude watcher says its filter excludes", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(
+        WORKSPACE,
+        armInput({
+          monitor: { filter: "^ok$", filterExclude: true, cooldownMs: 1000, wakeOnExit: true },
+        })
+      );
+      emitMatch(h, "bash_ci_1", ["boom"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 1));
+
+      expect(h.wakeCards).toMatchObject([[{ filter: "^ok$", filterExclude: true }]]);
     } finally {
       h.reconciler.dispose();
     }

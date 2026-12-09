@@ -92,6 +92,7 @@ const WatcherWakeSchema = z
     cause: z.string().optional(),
     exitCode: z.number().int().optional(),
     filter: z.string(),
+    filterExclude: z.boolean().default(false),
     wake: WatcherSpecSchema.shape.wake,
     createdAt: z.string().min(1),
   })

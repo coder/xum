@@ -1805,6 +1805,7 @@ describe("watcher wake output in built provider requests", () => {
     ],
     dropped: 2,
     filter: "FAIL",
+    filterExclude: false,
     wake: { context: "reset" },
     createdAt: "2026-12-09T00:00:00.000Z",
   };

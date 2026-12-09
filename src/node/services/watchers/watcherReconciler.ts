@@ -736,6 +736,7 @@ function newWake(
     ...(extra.cause != null ? { cause: extra.cause } : {}),
     ...(extra.exitCode != null ? { exitCode: extra.exitCode } : {}),
     filter: record.spec.monitor.filter,
+    filterExclude: record.spec.monitor.filterExclude,
     wake: record.spec.wake,
     createdAt: iso(now),
   };

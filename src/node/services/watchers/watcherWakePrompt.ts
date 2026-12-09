@@ -67,7 +67,7 @@ export function buildWatcherWakeMetadata(
       kind: "match" as const,
       displayName: wake.watcher,
       filter: wake.filter,
-      filterExclude: false,
+      filterExclude: wake.filterExclude,
       ...(wake.kind === "ended"
         ? {
             terminal: {
