@@ -1803,6 +1803,14 @@ describe("redactSecretLike", () => {
         `curl -H 'Cookie: [redacted]\npassword=[redacted]" -o out.txt\nnext line`,
         `"\\"curl -H 'Cookie: [redacted]`,
       ],
+      // The argument closes behind the header's name, and a key's value opens at the close of a
+      // segment glued behind it (Codex's security review of 7dc597e15): the shared read ends at
+      // the `'` behind the key's value, and main's read of the key pass's output reads on.
+      [
+        `curl -H 'Cookie:''password='\\n'' CorrectHorseBatteryStaple\nnext line`,
+        `curl -H 'Cookie:[redacted]\nnext line`,
+        `"\\"curl -H 'Cookie:[redacted]`,
+      ],
     ])(
       "redacts %j in a single-quoted argument as %j, and escaped twice as %j",
       (raw, redacted, escapedTwice) => {
@@ -1811,6 +1819,21 @@ describe("redactSecretLike", () => {
         expect(redactSecretLike(JSON.stringify(JSON.stringify(raw)))).toBe(escapedTwice);
       }
     );
+
+    // Codex's text as a tool result reads it: the value takes the rest of the string.
+    it("redacts a single-quoted curl cookie behind a glued segment's key in a tool result", () => {
+      const redacted = redactSecretLike(
+        JSON.stringify({
+          success: true,
+          output: "curl -H 'Cookie:''password='\\n'' CorrectHorseBatteryStaple",
+        })
+      );
+
+      expect(redacted).not.toContain("CorrectHorse");
+      expect(redacted.startsWith(`{"success":true,"output":"curl -H 'Cookie:[redacted]`)).toBe(
+        true
+      );
+    });
 
     // A key's quoted value that opens at a quote of the argument's kind: the header's value reads on
     // behind it to the argument's next close, or to the end of the line, whichever quotes a shell
@@ -2537,6 +2560,11 @@ describe("redactSecretLike", () => {
     [
       "raw names in quoted cookie values on one line",
       repeated('x "Cookie: a"b Cookie: c" ', 4_000),
+    ],
+    // Main's read of each value goes on behind the key's marker, past where the shared read ends.
+    [
+      "single-quoted curl cookies whose keys open at a glued segment's close",
+      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 3_000),
     ],
     [
       "curl cookies in a JSON string that each take the next name",
