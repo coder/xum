@@ -165,6 +165,12 @@ function armInput(overrides: Partial<WatcherArmInput["spec"]> = {}): WatcherArmI
   };
 }
 
+/** A monitor flush as the BackgroundProcessManager sends it: the match, then a change event. */
+function emitMatch(h: Harness, processId: string, lines: string[], totalMatches: number): void {
+  h.processes.emit("monitor:match", WORKSPACE, { processId, lines, totalMatches });
+  h.processes.emit("change", WORKSPACE);
+}
+
 describe("WatcherReconciler", () => {
   test("after a restart it kills the old run's orphan and starts a new run without counting a failure", async () => {
     const before = createHarness();
@@ -245,7 +251,7 @@ describe("WatcherReconciler", () => {
     expect(h.wakes).toEqual([]);
   });
 
-  test.each([
+  test.each<{ everySecs: number; delays: number[] }>([
     { everySecs: 60, delays: [120, 240, 480] },
     { everySecs: 1800, delays: [3600, 3600, 3600] },
     // The backoff never runs a failed check sooner than its cadence.
@@ -439,6 +445,88 @@ describe("WatcherReconciler", () => {
     expect(h.launches).toEqual(["bash_other_1"]);
     expect(h.timeline).toEqual(["failed: invalid filter"]);
     expect(h.wakes).toHaveLength(1);
+  });
+
+  test("max_events ends a kept-alive watcher at its limit", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(
+        WORKSPACE,
+        armInput({
+          monitor: {
+            filter: "FAIL",
+            filterExclude: false,
+            cooldownMs: 1000,
+            wakeOnExit: false,
+            maxEvents: 2,
+          },
+        })
+      );
+      emitMatch(h, "bash_ci_1", ["FAIL 1"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 1));
+      expect((await h.store.read(WORKSPACE)).watchers).toHaveLength(1);
+
+      emitMatch(h, "bash_ci_1", ["FAIL 2"], 2);
+      await waitFor(async () => (await h.store.read(WORKSPACE)).watchers.length === 0);
+      expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+      expect(h.timeline).toEqual(["completed: max events"]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("max_events counts the matches of every run, not only the current one", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(
+        WORKSPACE,
+        armInput({
+          monitor: {
+            filter: "FAIL",
+            filterExclude: false,
+            cooldownMs: 1000,
+            wakeOnExit: false,
+            maxEvents: 2,
+          },
+        })
+      );
+      emitMatch(h, "bash_ci_1", ["FAIL 1"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 1));
+      h.processes.exit("bash_ci_1", 1);
+      await h.reconciler.reconcile(WORKSPACE);
+      h.setNow(T0 + 60_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+
+      emitMatch(h, "bash_ci_2", ["FAIL 2"], 1);
+      await waitFor(async () => (await h.store.read(WORKSPACE)).watchers.length === 0);
+      expect(h.timeline).toEqual(["completed: max events"]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("a match from an earlier run is ignored", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput());
+      h.processes.exit("bash_ci_1", 1);
+      await h.reconciler.reconcile(WORKSPACE);
+      h.setNow(T0 + 60_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+
+      emitMatch(h, "bash_ci_1", ["FAIL stale"], 1);
+      emitMatch(h, "bash_ci_2", ["FAIL fresh"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 1));
+      expect(h.wakes[0]).toContain("FAIL fresh");
+      expect(h.wakes[0]).not.toContain("FAIL stale");
+    } finally {
+      h.reconciler.dispose();
+    }
   });
 
   test("archive pauses a watcher and stops its run; unarchive resumes it", async () => {

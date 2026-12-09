@@ -50,6 +50,8 @@ const WatcherRunSchema = z
     outputDir: z.string().min(1),
     generation: z.number().int().nonnegative(),
     startedAt: z.string().min(1),
+    /** The run's monitor match count as last seen. */
+    matches: z.number().int().nonnegative().default(0),
   })
   .strict();
 
@@ -67,6 +69,8 @@ const WatcherStatusSchema = z
     lastDigest: z.string().optional(),
     wakeTimes: z.array(z.number()),
     wakes: z.number().int().nonnegative(),
+    /** Matches across all runs, for max_events. */
+    matches: z.number().int().nonnegative().default(0),
     /** The process of the current run; kept so a crash orphan can be killed after a restart. */
     run: WatcherRunSchema.optional(),
   })
@@ -221,7 +225,7 @@ export class WatcherStore {
     workspaceId: string,
     name: string,
     spec: WatcherSpec,
-    status: Omit<WatcherStatus, "generation" | "run">,
+    status: Omit<WatcherStatus, "generation" | "run" | "matches">,
     script: string
   ): Promise<{ record: WatcherRecord; replaced?: WatcherRecord }> {
     assert(Buffer.byteLength(script, "utf8") <= MAX_WATCHER_SCRIPT_BYTES, "watcher script too big");
@@ -236,6 +240,7 @@ export class WatcherStore {
         spec,
         status: {
           ...status,
+          matches: 0,
           generation: replaced?.status.generation ?? 0,
           ...(replaced?.status.run != null ? { run: replaced.status.run } : {}),
         },

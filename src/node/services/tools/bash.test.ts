@@ -2565,6 +2565,7 @@ describe("bash tool - background execution", () => {
               failures: 0,
               wakeTimes: [],
               wakes: 0,
+              matches: 0,
             },
           });
         },

@@ -40,7 +40,7 @@ function spec(name: string): WatcherSpec {
   };
 }
 
-const STATUS: Omit<WatcherStatus, "generation" | "run"> = {
+const STATUS: Omit<WatcherStatus, "generation" | "run" | "matches"> = {
   state: "active",
   nextRunAt: "2026-12-01T00:00:00.000Z",
   failures: 0,
