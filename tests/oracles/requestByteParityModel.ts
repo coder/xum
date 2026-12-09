@@ -840,12 +840,14 @@ export function userRowEntries(plan: ChatPlan, t: number): Entry[] {
   const text = [turn.trigger, ...(plan.tagIds ? [`[id: ${userRowSequence(plan, t)}]`] : [])].join(
     "\n"
   );
-  const textBlock = (body: string) =>
-    anthropic ? { type: "text", text: body } : { type: "input_text", text: body };
+  const textEntry = (body: string): Entry => ({
+    role: "user",
+    block: anthropic ? { type: "text", text: body } : { type: "input_text", text: body },
+  });
   const entries: Entry[] = [
     // The context stays on the row it first rode on (D4), as its own block or item (D8).
-    ...(plan.appContext && t === 0 ? [{ role: "user", block: textBlock(appContextText()) }] : []),
-    { role: "user", block: textBlock(text) },
+    ...(plan.appContext && t === 0 ? [textEntry(appContextText())] : []),
+    textEntry(text),
   ];
   if (turn.image) {
     entries.push({
