@@ -10,12 +10,31 @@ struct ModelPicker: View {
     /// Models hidden in Settings > Models: listed only after "Show all models", as on the web.
     var hidden: [String] = []
     let defaultModel: String
+    /// The auto model routing experiment is on: the picker pins an Auto row above the models.
+    var autoRouting: Bool = false
+    /// Auto routing is active for the model dimension: the Auto row is marked selected.
+    var autoActive: Bool = false
+    var onPickAuto: (() -> Void)? = nil
 
     @State private var query = ""
     @State private var showAll = false
 
     private var shownCatalog: [String] { showAll ? catalog + hidden : catalog }
-    private var rows: [String] { ModelCatalog.filtered(shownCatalog, query: query) }
+    private var matchingModels: [String] { ModelCatalog.filtered(shownCatalog, query: query) }
+
+    /// One row of the picker's list in display order: the Auto entry pinned above the models while
+    /// the routing experiment is on, then the models. `selected` is the checkmark the user sees.
+    enum Row: Equatable {
+        case auto(active: Bool)
+        case model(id: String, selected: Bool)
+    }
+
+    var rows: [Row] {
+        var result: [Row] = []
+        if autoRouting { result.append(.auto(active: autoActive)) }
+        for id in matchingModels { result.append(.model(id: id, selected: id == modelId && !autoActive)) }
+        return result
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -60,11 +79,16 @@ struct ModelPicker: View {
     }
 
     private var list: some View {
-        let shared = ModelCatalog.sharedNames(rows)
+        let shared = ModelCatalog.sharedNames(matchingModels)
         return LazyVStack(spacing: 0) {
-            ForEach(rows, id: \.self) { id in
-                row(id, showProvider: shared.contains(ModelName.modelPart(id)))
-                    .id(id)
+            ForEach(Array(rows.enumerated()), id: \.offset) { entry in
+                switch entry.element {
+                case .auto(let active):
+                    autoRow(active: active)
+                case .model(let id, let selected):
+                    row(id, selected: selected, showProvider: shared.contains(ModelName.modelPart(id)))
+                        .id(id)
+                }
                 Divider().padding(.leading, 16)
             }
             if !hidden.isEmpty {
@@ -84,9 +108,34 @@ struct ModelPicker: View {
         }
     }
 
-    private func row(_ id: String, showProvider: Bool) -> some View {
-        let selected = id == modelId
-        return Button {
+    /// The web pins an Auto row above the models (ModelSelector): routes each prompt by difficulty,
+    /// with the picker's model as its fallback. A concrete pick below ends Auto (the owner clears it).
+    private func autoRow(active: Bool) -> some View {
+        Button {
+            onPickAuto?()
+        } label: {
+            HStack(spacing: 10) {
+                Text("Auto").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text("Route by difficulty").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                Spacer(minLength: 8)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(active ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("model-picker-auto")
+        .accessibilityLabel("Auto, route by difficulty")
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func row(_ id: String, selected: Bool, showProvider: Bool) -> some View {
+        Button {
             modelId = id
             thinking = ThinkingPolicy.clamp(thinking, for: id)
         } label: {
