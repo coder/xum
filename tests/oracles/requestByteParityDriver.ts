@@ -57,8 +57,10 @@ import {
   WORKSPACE_ID,
   imageData,
   isSyntheticTrigger,
+  legacyExchange,
   repliesOf,
   toolResultOf,
+  type Legacy,
   type Reply,
   type ChatPlan,
   type StepPlan,
@@ -559,6 +561,22 @@ async function appendUser(session: Session, turn: TurnPlan): Promise<void> {
   await appendRow(session, userRow(session, turn.trigger, turn.image ? image : undefined));
 }
 
+/** The exchange an older Xum wrote, appended as it appended its rows (legacyExchange). */
+async function appendLegacyExchange(session: Session, legacy: Legacy): Promise<void> {
+  const exchange = legacyExchange(legacy);
+  await appendRow(session, userRow(session, exchange.question));
+  await appendRow(session, {
+    id: `assistant-${session.next}`,
+    role: "assistant",
+    parts: exchange.parts as unknown as MuxMessage["parts"],
+    metadata: {
+      timestamp: 1_000 + session.next,
+      model: MODELS.anthropic.modelString,
+      ...exchange.metadata,
+    },
+  });
+}
+
 /** The two rows a `/workflow` command writes, as WorkspaceService.appendWorkflowRunInvocation does. */
 async function appendWorkflowCommand(session: Session): Promise<void> {
   const runId = `run-${session.next}`;
@@ -874,6 +892,7 @@ export async function driveChat(
       const lines = rows.map((row) => `${JSON.stringify(row)}\n`).join("");
       await files.promises.appendFile(path.join(dir, "chat.jsonl"), lines);
     }
+    if (plan.legacy !== null) await appendLegacyExchange(session, plan.legacy);
     for (const turn of plan.turns) {
       try {
         if (turn.workflow) await appendWorkflowCommand(session);

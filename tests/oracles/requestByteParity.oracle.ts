@@ -89,6 +89,9 @@ import {
   isSyntheticTrigger,
   isThinking,
   lateRowEntries,
+  legacyChatArbitrary,
+  legacyEntries,
+  legacyReceiptStrips,
   owedContextPlaces,
   repliesOf,
   resolveChat,
@@ -188,10 +191,11 @@ function compareEntries(
 
 /**
  * How a boundary compares thinking: exactly; not at all (a segment with an Anthropic native
- * server tool, decision D2); or removed as a whole where a thinking-strip receipt applies, so
- * the rebuild may drop the earliest thinking blocks, never one block among them.
+ * server tool, decision D2); removed as a whole where a thinking-strip receipt applies, so the
+ * rebuild may drop the earliest thinking blocks, never one block among them; or removed entirely,
+ * where an older Xum's receipt strips the whole segment.
  */
-type ThinkingRule = "exact" | "ignored" | "whole";
+type ThinkingRule = "exact" | "ignored" | "whole" | "stripped";
 
 /** What one boundary's rebuild owes, or why the trace cannot say. */
 type Owed =
@@ -223,7 +227,11 @@ function owedRepeats(plan: ChatPlan, observations: readonly Observation[]): Owed
         ...userRowEntries(plan, t),
       ],
       head: headOf(plan, last),
-      thinking: searchedBefore(plan, t) ? "ignored" : "exact",
+      thinking: searchedBefore(plan, t)
+        ? "ignored"
+        : legacyReceiptStrips(plan, t)
+          ? "stripped"
+          : "exact",
     };
   });
 }
@@ -271,7 +279,9 @@ function checkRebuilds(
             withoutThinking(actual),
             withoutThinking(boundary.entries)
           )
-        : compareEntries(checkpoint, law, actual, boundary.entries);
+        : boundary.thinking === "stripped"
+          ? compareEntries(checkpoint, law, actual, withoutThinking(boundary.entries))
+          : compareEntries(checkpoint, law, actual, boundary.entries);
     if (
       verdict &&
       !(boundary.thinking === "whole" && thinkingRemovedAsWhole(actual, boundary.entries))
@@ -406,7 +416,14 @@ function checkSteps(
 function owedConversations(plan: ChatPlan, observations: readonly Observation[]): Owed[] {
   const run = runOf(observations);
   const owed: Owed[] = [];
-  const entries: Entry[] = [];
+  // An exchange an older Xum wrote opens every request; its results are read from the first.
+  const first = run.sent.get(0)?.[0];
+  const firstEntries = first === undefined ? [] : entriesOf(plan, first);
+  const prelude = legacyEntries(plan, (callId) =>
+    firstEntries.find((entry) => resultCallId(entry) === callId)
+  );
+  if (typeof prelude === "string") return [{ t: 1, missing: prelude }];
+  const entries: Entry[] = [...prelude];
   for (const turn of plan.turns) {
     const t = turn.index;
     if (t > 0) {
@@ -414,7 +431,11 @@ function owedConversations(plan: ChatPlan, observations: readonly Observation[])
         t,
         entries: [...entries, ...userRowEntries(plan, t)],
         head: null,
-        thinking: plan.turns.slice(0, t).some(stripsThinking) ? "whole" : "exact",
+        thinking: legacyReceiptStrips(plan, t)
+          ? "stripped"
+          : plan.turns.slice(0, t).some(stripsThinking)
+            ? "whole"
+            : "exact",
       });
     }
     entries.push(...userRowEntries(plan, t));
@@ -482,6 +503,29 @@ function checkNoThrow(plan: ChatPlan, observations: readonly Observation[]): Ver
       );
   }
   return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rows an older Xum wrote: L5, L1 and L3.
+// ---------------------------------------------------------------------------------------------
+
+/** What a chat that starts with rows an older Xum wrote owes: L1's repeats, L3's conversations. */
+interface LegacyOwed {
+  repeats: Owed[];
+  conversations: Owed[];
+}
+
+function checkLegacyRows(
+  plan: ChatPlan,
+  observations: readonly Observation[],
+  owed: LegacyOwed
+): Verdict {
+  const noThrow = checkNoThrow(plan, observations);
+  if (noThrow !== pass) return noThrow;
+  const repeats = checkRebuilds(plan, observations, owed.repeats, L1);
+  if (repeats !== pass) return repeats;
+  const system = checkSystemSections(plan, observations);
+  return system === pass ? checkRebuilds(plan, observations, owed.conversations, L3) : system;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -642,6 +686,9 @@ const STATES: StateTable = {
     plan.tagIds &&
     plan.turns.some((turn) => turn.start === "message" && isSyntheticTrigger(turn.trigger)),
   "rows edited by hand": (plan) => plan.handEdited,
+  "an older row without step boundaries": (plan) => plan.legacy === "no step boundaries",
+  "an older receipt without its point": (plan) => plan.legacy === "a receipt without its point",
+  "an older top-level signature": (plan) => plan.legacy === "a top-level signature",
   // The resume sent the sentinel after the partial row, and its reply left no block (F16).
   "a resume that adds no block, then a user row": (plan) =>
     plan.turns.some(
@@ -1104,6 +1151,37 @@ const CONTEXT_CONSTRUCTED: Record<string, { enters: string[]; history: ChatHisto
   },
 };
 
+/** The legacy-rows property's histories: one per shape an older Xum wrote, then a turn. */
+const LEGACY_CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = {
+  "an older row without step boundaries": {
+    enters: ["an older row without step boundaries"],
+    history: chat([turn([step(["bash"])]), turn([])], {
+      thinking: true,
+      legacy: "no step boundaries",
+    }),
+  },
+  // The turn's own thinking goes with the segment's while the older receipt is the latest.
+  "an older receipt without its point": {
+    enters: ["an older receipt without its point"],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed" })], {
+          final: { reasoning: "signed", text: 1 },
+        }),
+        turn([]),
+      ],
+      { thinking: true, legacy: "a receipt without its point" }
+    ),
+  },
+  "an older top-level signature": {
+    enters: ["an older top-level signature"],
+    history: chat([turn([step(["bash"])]), turn([])], {
+      thinking: true,
+      legacy: "a top-level signature",
+    }),
+  },
+};
+
 /**
  * A property's constructed histories. Each names only the states the property requires: a state
  * it merely counts is measured, and a constructed history may name only required ones.
@@ -1132,6 +1210,59 @@ function rewriteUnchanged(trace: readonly Observation[], t: number): readonly Ob
     return { ...observation, value: [...writes, { row, changed: false }] };
   });
 }
+
+/** The trace with every request's body replaced by `edit(body)`. */
+function editEveryBody(
+  trace: readonly Observation[],
+  edit: (body: Record<string, unknown>) => Record<string, unknown>
+): readonly Observation[] {
+  return trace.map((observation) =>
+    observation.checkpoint.startsWith("sent ")
+      ? {
+          ...observation,
+          value: (observation.value as Record<string, unknown>[]).map((body) =>
+            edit(structuredClone(body))
+          ),
+        }
+      : observation
+  );
+}
+
+/** An Anthropic body without the blocks `drops` names. */
+const withoutBlocks =
+  (drops: (block: Record<string, unknown>) => boolean) =>
+  (body: Record<string, unknown>): Record<string, unknown> => ({
+    ...body,
+    messages: (body.messages as { content: unknown }[]).map((message) => ({
+      ...message,
+      content: Array.isArray(message.content)
+        ? (message.content as Record<string, unknown>[]).filter((block) => !drops(block))
+        : message.content,
+    })),
+  });
+/** An Anthropic body whose first assistant message opens with a signed thinking block. */
+function withFirstThinking(body: Record<string, unknown>): Record<string, unknown> {
+  const messages = body.messages as { role: string; content: unknown }[];
+  const first = messages.findIndex((message) => message.role === "assistant");
+  return {
+    ...body,
+    messages: messages.map((message, i) =>
+      i === first && Array.isArray(message.content)
+        ? {
+            ...message,
+            content: [
+              { type: "thinking", thinking: "kept", signature: "kept" },
+              ...(message.content as unknown[]),
+            ],
+          }
+        : message
+    ),
+  };
+}
+const withoutSignedThinking = (signature: string) =>
+  withoutBlocks((block) => block.type === "thinking" && block.signature === signature);
+const withoutResult = (callId: string) =>
+  withoutBlocks((block) => block.type === "tool_result" && block.tool_use_id === callId);
 
 /** The trace with turn `t`'s last request sent once more. */
 function resendLast(trace: readonly Observation[], t: number): readonly Observation[] {
@@ -1708,6 +1839,73 @@ oracleProperty({
       law: L7,
       history: { constructed: "MCP Apps context (F5)" },
       corrupt: (trace) => rewriteUnchanged(trace, 0),
+    },
+  ],
+});
+
+const LEGACY_REQUIRED = [
+  "an older row without step boundaries",
+  "an older receipt without its point",
+  "an older top-level signature",
+];
+
+oracleProperty({
+  id: "request-byte-parity-legacy-rows",
+  owns: [
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+  ],
+  law: {
+    statement:
+      "For every chat whose chat.jsonl starts with an exchange an older Xum wrote (an assistant row without step boundaries, a thinking-strip receipt without its point, a thinking signature in the reasoning part's own field), building each request returns and the turn starts (L5), the next request repeats the last (L1), and each rebuild shows the same conversation (L3), with that exchange as the older Xum rebuilt it: a step ends after each answered call, the older receipt strips the whole segment's thinking until a newer receipt follows it, and the older signature replays its thinking.",
+    authority: `AGENTS.md: "critical flows must allow upgrade↔downgrade without friction"; insertStepStartPartsForSdk.ts: "A row without indices ... splits where a step must have ended (see legacyStepStarts)"; anthropicThinkingReplay.ts: "Before this point existed, a receipt stripped the whole segment"; reasoningProviderOptions.ts: "plus the legacy top-level \`signature\` field from old histories". ${LEAD_LATER}: rows an older Xum wrote are judged, by L1, L3 and L5.`,
+    limits:
+      "The older exchange is generated at the start of chat.jsonl, on Anthropic with thinking only: an older receipt and an older signature bind Anthropic thinking alone, and the step split is one function on every wire. While the older receipt is the segment's latest, L1 and L3 owe each rebuild without any thinking.",
+  },
+  histories: {
+    arbitrary: legacyChatArbitrary,
+    runs: RUNS,
+    fixedSeeds: [24],
+    bases: 1,
+    ...statesFor(LEGACY_REQUIRED),
+    constructed: constructedFor(
+      Object.keys(LEGACY_CONSTRUCTED),
+      LEGACY_REQUIRED,
+      LEGACY_CONSTRUCTED
+    ),
+  },
+  ...shared,
+  model: (plan, observations): LegacyOwed => ({
+    repeats: owedRepeats(plan, observations),
+    conversations: owedConversations(plan, observations),
+  }),
+  check: checkLegacyRows,
+  calibrations: [
+    {
+      name: "a build that throws on an older row",
+      law: L5,
+      history: { constructed: "an older row without step boundaries" },
+      corrupt: (trace) =>
+        editBuild(trace, 0, (build) => ({ ...build, live: { threw: "TypeError: no parts" } })),
+    },
+    {
+      name: "a rebuild that drops an older row's result",
+      law: L1,
+      history: { constructed: "an older row without step boundaries" },
+      corrupt: (trace) => editBody(trace, 1, 0, withoutResult("legacy_call_0")),
+    },
+    {
+      name: "a rebuild that keeps thinking under an older receipt",
+      law: L1,
+      history: { constructed: "an older receipt without its point" },
+      corrupt: (trace) => editBody(trace, 1, 0, withFirstThinking),
+    },
+    {
+      name: "every request without the older signature's thinking",
+      law: L3,
+      history: { constructed: "an older top-level signature" },
+      corrupt: (trace) => editEveryBody(trace, withoutSignedThinking("legacy-signature")),
     },
   ],
 });

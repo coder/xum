@@ -267,7 +267,22 @@ export interface ChatHistory {
   zooms?: (number | null)[];
   /** The no-throw property only: chat.jsonl starts with an exchange edited by hand (no metadata). */
   handEdited?: boolean;
+  /** The legacy-rows property only: chat.jsonl starts with an exchange an older Xum wrote. */
+  legacy?: Legacy;
 }
+
+/**
+ * What an older Xum wrote that this one still reads (upgrade compatibility, AGENTS.md): an
+ * assistant row without step boundaries (stepStartPartIndices), a thinking-strip receipt without
+ * its point (anthropicThinkingReplayFromStep), and a thinking signature in the reasoning part's
+ * own `signature` field instead of its provider options.
+ */
+export const LEGACIES = [
+  "no step boundaries",
+  "a receipt without its point",
+  "a top-level signature",
+] as const;
+export type Legacy = (typeof LEGACIES)[number];
 
 // ---------------------------------------------------------------------------------------------
 // The plan: the history with the provider's ids and the produced parts of every step.
@@ -328,6 +343,7 @@ export interface ChatPlan {
   appContext: boolean;
   tagIds: boolean;
   handEdited: boolean;
+  legacy: Legacy | null;
   /** The history's turns, then a final monitor wake that shows the last boundary's rebuild. */
   turns: TurnPlan[];
 }
@@ -429,8 +445,12 @@ function endingPlan(ending: Ending, unsigned: boolean): EndingPlan {
 export function resolveChat(history: ChatHistory): ChatPlan {
   const { wire, thinking } = history;
   const anthropic = wire === "anthropic";
-  // Whether the next turn's first request replays a signed or redacted block (see carriedAfter).
-  let carried = false;
+  const legacy = history.legacy ?? null;
+  // Whether the next turn's first request replays a signed or redacted block (see carriedAfter):
+  // an older Xum's top-level signature replays as a signed block.
+  let carried = legacy === "a top-level signature" && anthropic;
+  // An older Xum's receipt strips the whole segment's thinking until a newer receipt follows it.
+  let legacyReceipt = legacy === "a receipt without its point";
   const turns: TurnPlan[] = history.turns.map((turn, t): TurnPlan => {
     // A rejected signature is repaired by stripping the request's thinking, once per turn: legal
     // only where the step's request sends a signed or redacted block ("or null when ... a retry
@@ -508,7 +528,10 @@ export function resolveChat(history: ChatHistory): ChatPlan {
           : []),
       ],
     };
-    carried = carriedAfter(carried, [...steps, final], turn.ending);
+    legacyReceipt &&= !steps.some(
+      (step) => step.repair || step.parts.some((part) => part.type === "search")
+    );
+    carried = !legacyReceipt && carriedAfter(carried, [...steps, final], turn.ending);
     // A resume needs a turn to resume: the first turn, and a turn after a complete one, begin
     // with a user row.
     const previous = history.turns[t - 1];
@@ -552,6 +575,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     appContext: history.appContext,
     tagIds: history.tagIds,
     handEdited: history.handEdited === true,
+    legacy,
     turns: [...turns, wake],
   };
 }
@@ -564,7 +588,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
 // reach them every run.
 const commonKinds = TOOL_KINDS.filter((kind) => kind !== "file_read_huge");
 
-const stepArbitrary: fc.Arbitrary<StepHistory> = fc.record({
+const stepFields = {
   reasoning: fc.constantFrom(...REASONINGS),
   text: fc.integer({ min: -1, max: STEP_TEXTS.length - 1 }),
   calls: fc.array(
@@ -582,7 +606,8 @@ const stepArbitrary: fc.Arbitrary<StepHistory> = fc.record({
     { weight: 9, arbitrary: fc.constant(false) },
     { weight: 1, arbitrary: fc.constant(true) }
   ),
-});
+};
+const stepArbitrary: fc.Arbitrary<StepHistory> = fc.record(stepFields);
 
 const turnFields = {
   start: fc.constantFrom("message" as const, "resume" as const),
@@ -657,6 +682,144 @@ export const handEditedChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record(
   },
   { requiredKeys: ["wire", "thinking", "appContext", "tagIds", "turns"] }
 );
+
+/**
+ * The legacy-rows property's chats: Anthropic with thinking, each starting with one exchange an
+ * older Xum wrote. An older receipt and an older signature bind Anthropic thinking only, and the
+ * step split is one function on every wire.
+ */
+export const legacyChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
+  ...chatFields,
+  wire: fc.constant("anthropic" as const),
+  thinking: fc.constant(true),
+  // The later turns call bash alone and search nothing: the other tools and the native search
+  // are the other properties' (and parity-class1's) subject, not the older rows'.
+  turns: fc.array(
+    fc.record({
+      ...turnFields,
+      steps: fc.array(
+        fc.record({
+          ...stepFields,
+          calls: fc.array(fc.constant("bash" as const), { minLength: 1, maxLength: 2 }),
+          search: fc.constant(false),
+        }),
+        { maxLength: 3 }
+      ),
+    }),
+    { minLength: 1, maxLength: 3 }
+  ),
+  legacy: fc.constantFrom(...LEGACIES),
+});
+
+// ---------------------------------------------------------------------------------------------
+// The exchange an older Xum wrote.
+// ---------------------------------------------------------------------------------------------
+
+/** The exchange's rows as an older Xum persisted them (the driver appends them first). */
+export interface LegacyExchange {
+  question: string;
+  /** The assistant row's parts, in the persisted form. */
+  parts: Record<string, unknown>[];
+  /** The assistant row's metadata beyond its timestamp. */
+  metadata: Record<string, unknown>;
+}
+
+const LEGACY_QUESTION = "An older question.";
+const LEGACY_THINKING = { text: "An older plan.", signature: "legacy-signature" } as const;
+/** Three steps: a text and a call; a text and two calls (parallel); a closing text. */
+const LEGACY_STEPS = [
+  { text: "First a look.", calls: [["legacy_call_0", "ls"]] },
+  {
+    text: "Then two more.",
+    calls: [
+      ["legacy_call_1", "pwd"],
+      ["legacy_call_2", "date"],
+    ],
+  },
+  { text: "All done.", calls: [] },
+] as const;
+
+/**
+ * The exchange for `legacy`. Without step boundaries a row carries no reasoning, and splits where
+ * a step must have ended: after an answered call, keeping a call that follows a call in the same
+ * step (insertStepStartPartsForSdk.ts, legacyStepStarts). The other two carry signed thinking in
+ * their first step and the boundaries a newer Xum writes.
+ */
+export function legacyExchange(legacy: Legacy): LegacyExchange {
+  const thinking =
+    legacy === "a top-level signature"
+      ? { type: "reasoning", text: LEGACY_THINKING.text, signature: LEGACY_THINKING.signature }
+      : {
+          type: "reasoning",
+          text: LEGACY_THINKING.text,
+          providerOptions: { anthropic: { signature: LEGACY_THINKING.signature } },
+        };
+  const parts: Record<string, unknown>[] = legacy === "no step boundaries" ? [] : [thinking];
+  const starts: number[] = [];
+  for (const step of LEGACY_STEPS) {
+    starts.push(parts.length);
+    parts.push({ type: "text", text: step.text, state: "done" });
+    for (const [id, script] of step.calls)
+      parts.push({
+        type: "dynamic-tool",
+        toolCallId: id,
+        toolName: "bash",
+        state: "output-available",
+        input: { script },
+        output: { success: true, output: `ran ${script}`, exitCode: 0 },
+      });
+  }
+  starts[0] = 0;
+  return {
+    question: LEGACY_QUESTION,
+    parts,
+    metadata: {
+      ...(legacy === "no step boundaries" ? {} : { stepStartPartIndices: starts }),
+      ...(legacy === "a receipt without its point" ? { anthropicThinkingReplay: "off" } : {}),
+    },
+  };
+}
+
+/**
+ * The entries the exchange an older Xum wrote adds to every request, as that Xum rebuilt it: its
+ * question (tagged with its history sequence, 0), then each step's blocks and, right after them,
+ * the results the request renders for its calls (`resultOf`, read from a request). The older
+ * receipt strips the thinking with the rest of the segment's; that is the thinking rule's part.
+ */
+export function legacyEntries(
+  plan: ChatPlan,
+  resultOf: (callId: string) => Entry | undefined
+): Entry[] | string {
+  if (plan.legacy === null) return [];
+  const entries: Entry[] = [userTextEntry(plan, LEGACY_QUESTION, 0)];
+  if (plan.legacy !== "no step boundaries")
+    entries.push({
+      role: "assistant",
+      block: {
+        type: "thinking",
+        thinking: LEGACY_THINKING.text,
+        signature: LEGACY_THINKING.signature,
+      },
+    });
+  for (const step of LEGACY_STEPS) {
+    entries.push(assistantText(step.text));
+    for (const [id, script] of step.calls)
+      entries.push({
+        role: "assistant",
+        block: { type: "tool_use", id, name: "bash", input: { script } },
+      });
+    for (const [id] of step.calls) {
+      const result = resultOf(id);
+      if (result === undefined) return `the request renders no result for ${id}`;
+      entries.push(result);
+    }
+  }
+  return entries;
+}
+
+/** True while an older Xum's receipt is the segment's latest at turn `t`'s request. */
+export const legacyReceiptStrips = (plan: ChatPlan, t: number): boolean =>
+  plan.legacy === "a receipt without its point" && !plan.turns.slice(0, t).some(stripsThinking);
 
 // ---------------------------------------------------------------------------------------------
 // The wire, normalized: one entry per block the request renders, in order.
@@ -942,7 +1105,8 @@ export function finalResponseEntries(plan: ChatPlan, turn: TurnPlan): Entry[] {
  * taken when an empty errored reply is deleted).
  */
 function rowSequences(plan: ChatPlan, t: number): { user: number; late: number } {
-  let sequence = 0;
+  // The exchange an older Xum wrote holds sequences 0 and 1.
+  let sequence = plan.legacy === null ? 0 : 2;
   for (const turn of plan.turns.slice(0, t)) {
     sequence += (turn.workflow ? 2 : 0) + (turn.start === "message" ? 1 : 0);
     sequence += (turn.late === null ? 0 : 1) + 1;
