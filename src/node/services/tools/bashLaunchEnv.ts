@@ -76,7 +76,7 @@ async function resolveHooksEnv(input: BashLaunchEnvInput): Promise<Record<string
   return combineGitNoRepoAutomationEnvs(repoEnvs);
 }
 
-export interface BashLaunchEnvInput {
+interface BashLaunchEnvInput {
   runtime: Runtime | undefined;
   cwd: string;
   trusted: boolean | undefined;
