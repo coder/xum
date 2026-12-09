@@ -94,6 +94,7 @@ import {
   foregroundModel,
   foregroundReached,
   measuredBesides,
+  NEXT_CALL,
   NO_THROW,
   OVER,
   OVER_HISTORIES,
@@ -610,6 +611,26 @@ oracleProperty({
         ),
       },
       {
+        // A CR-only progress line of 65540 bytes, the shape of seed 703533985: the running read
+        // gives its first 16384 bytes, then an empty page, and the exited reads give the rest.
+        name: "65540 bytes of CR-ended progress while running",
+        enters: ["an unended line over the read window while running"],
+        build: backgroundBuilt(
+          [bgSegment([], 16383, END.cr, 4), bgSegment([], 1, END.cr, 2)],
+          WHILE_RUNNING,
+          TASK_AWAIT
+        ),
+      },
+      {
+        name: "a 16384-byte line, then a line with no end, while running",
+        enters: ["a line of exactly a page"],
+        build: backgroundBuilt(
+          [bgSegment([], 16384, END.lf, 1), bgSegment([PIECE.word], 0, END.none, 1)],
+          WHILE_RUNNING,
+          TASK_AWAIT
+        ),
+      },
+      {
         name: "a 16385-byte line and an emoji across the cut while running",
         enters: ["a line one byte over a page", "a character across the cut"],
         build: backgroundBuilt(
@@ -679,6 +700,22 @@ oracleProperty({
               }),
             },
           };
+        }),
+    },
+    {
+      // The page after the cut is empty, as a running read gives it, and the next line follows:
+      // a check that read the line on past the empty page would measure 16388 bytes.
+      name: "a cut of a line that fits, across an empty running page",
+      law: CUTS,
+      difference: "cuts a line of 16384 bytes",
+      history: { constructed: "a 16384-byte line, then a line with no end, while running" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "pages") return observation;
+          const [first, ...rest] = (observation.value as { returned: Page[] }).returned;
+          const note = `Read the next part with ${NEXT_CALL.task_await}. The next part continues the current line.`;
+          const empty = { ...first, output: "", note: null };
+          return { ...observation, value: { returned: [{ ...first, note }, empty, ...rest] } };
         }),
     },
   ],

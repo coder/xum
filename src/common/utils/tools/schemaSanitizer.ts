@@ -1,12 +1,18 @@
 import { type Tool } from "ai";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 
+/** A schema keyword read as a list: its items when it is an array, else none. */
+export function listOf(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
 /**
- * JSON Schema properties that are not permitted by OpenAI's Responses API.
+ * JSON Schema keywords stripped from MCP tool schemas for OpenAI's Responses API.
  *
  * OpenAI's Structured Outputs has stricter JSON Schema validation than other providers.
- * MCP tools may have schemas with these properties which work fine with Anthropic
- * but fail with OpenAI. We strip these properties to ensure compatibility.
+ * MCP tools may have schemas with these keywords which work fine with Anthropic
+ * but fail with OpenAI. The guide lists pattern, format, the numeric bounds, multipleOf,
+ * minItems and maxItems as supported, so those stay (the workflow path keeps them too).
  *
  * @see https://platform.openai.com/docs/guides/structured-outputs
  * @see https://github.com/vercel/ai/discussions/5164
@@ -15,17 +21,7 @@ const OPENAI_UNSUPPORTED_SCHEMA_PROPERTIES = new Set([
   // String validation
   "minLength",
   "maxLength",
-  "pattern",
-  "format",
-  // Number validation
-  "minimum",
-  "maximum",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-  "multipleOf",
   // Array validation
-  "minItems",
-  "maxItems",
   "uniqueItems",
   // Object validation
   "minProperties",
@@ -36,132 +32,129 @@ const OPENAI_UNSUPPORTED_SCHEMA_PROPERTIES = new Set([
   "deprecated",
   "readOnly",
   "writeOnly",
-  // Composition (partially supported - strip from items/properties)
-  // Note: oneOf/anyOf at root level may work, but not in nested contexts
 ]);
 
 /**
  * Recursively strip unsupported schema properties for OpenAI compatibility.
  * This mutates the schema in place for efficiency.
+ *
+ * Only positions where deleting a keyword widens the schema are walked: properties, items,
+ * additionalProperties, anyOf, allOf, definitions and $defs. Inside oneOf, not or if/then/else a
+ * deletion can narrow it instead (two oneOf branches that differ only by a bound become equal,
+ * and then accept nothing), so those stay as the server wrote them.
  */
 function stripUnsupportedProperties(schema: unknown): void {
-  if (typeof schema !== "object" || schema === null) {
+  if (!isPlainObject(schema)) {
     return;
   }
-
-  const obj = schema as Record<string, unknown>;
-
-  // Remove unsupported properties at this level
   for (const prop of OPENAI_UNSUPPORTED_SCHEMA_PROPERTIES) {
-    if (prop in obj) {
-      delete obj[prop];
+    delete schema[prop];
+  }
+  for (const subSchema of [
+    ...Object.values(isPlainObject(schema.properties) ? schema.properties : {}),
+    ...[schema.items].flat(),
+    schema.additionalProperties,
+    ...listOf(schema.anyOf),
+    ...listOf(schema.allOf),
+    ...Object.values(isPlainObject(schema.definitions) ? schema.definitions : {}),
+    ...Object.values(isPlainObject(schema.$defs) ? schema.$defs : {}),
+  ]) {
+    stripUnsupportedProperties(subSchema);
+  }
+}
+
+/**
+ * Drop `propertyNames` from every subschema: @ai-sdk/openai throws
+ * UnsupportedFunctionalityError for a boolean or non-string one before the request is sent,
+ * which would break every OpenAI turn that offers the tool.
+ */
+function dropPropertyNames(schema: unknown): void {
+  // A work list rather than recursion: this walk must reach as deep as JSON.stringify does.
+  const pending: unknown[] = [schema];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (Array.isArray(node)) {
+      pending.push(...listOf(node));
+      continue;
     }
-  }
-
-  // Recursively process nested schemas
-  if (obj.properties && typeof obj.properties === "object") {
-    for (const propSchema of Object.values(obj.properties as Record<string, unknown>)) {
-      stripUnsupportedProperties(propSchema);
-    }
-  }
-
-  if (obj.items) {
-    if (Array.isArray(obj.items)) {
-      for (const itemSchema of obj.items) {
-        stripUnsupportedProperties(itemSchema);
-      }
-    } else {
-      stripUnsupportedProperties(obj.items);
-    }
-  }
-
-  if (obj.additionalProperties && typeof obj.additionalProperties === "object") {
-    stripUnsupportedProperties(obj.additionalProperties);
-  }
-
-  // Handle anyOf/oneOf/allOf
-  for (const keyword of ["anyOf", "oneOf", "allOf"]) {
-    if (Array.isArray(obj[keyword])) {
-      for (const subSchema of obj[keyword] as unknown[]) {
-        stripUnsupportedProperties(subSchema);
-      }
-    }
-  }
-
-  // Handle definitions/defs (JSON Schema draft-07 and later)
-  for (const defsKey of ["definitions", "$defs"]) {
-    if (obj[defsKey] && typeof obj[defsKey] === "object") {
-      for (const defSchema of Object.values(obj[defsKey] as Record<string, unknown>)) {
-        stripUnsupportedProperties(defSchema);
+    if (!isPlainObject(node)) continue;
+    delete node.propertyNames;
+    for (const [key, value] of Object.entries(node)) {
+      if (TOOL_SUBSCHEMA_KEY.test(key)) {
+        pending.push(value);
+      } else if (TOOL_SCHEMA_MAP_KEY.test(key) && isPlainObject(value)) {
+        pending.push(...Object.values(value));
       }
     }
   }
 }
 
+/** Whether each keyword, where a schema holds it, lets `null` through. */
+const NULL_READERS: Record<string, (value: unknown, schema: Record<string, unknown>) => boolean> = {
+  type: (type) => type === "null" || (Array.isArray(type) && type.includes("null")),
+  enum: (values) => !Array.isArray(values) || values.includes(null),
+  const: (value) => value === null,
+  not: (inner) => !schemaAcceptsNull(inner),
+  allOf: (branches) => !Array.isArray(branches) || branches.every(schemaAcceptsNull),
+  anyOf: (branches) => !Array.isArray(branches) || branches.some(schemaAcceptsNull),
+  oneOf: (branches) => !Array.isArray(branches) || branches.filter(schemaAcceptsNull).length === 1,
+  if: (condition, schema) => {
+    const branch = schemaAcceptsNull(condition) ? schema.then : schema.else;
+    return branch === undefined || schemaAcceptsNull(branch);
+  },
+};
+
 /**
- * Whether a schema admits `null` under every constraint it declares (`type`,
- * `enum`, `anyOf`/`oneOf`). A schema with none of those constraints reports
- * false so that makeNullable and its inverse in mcpServerManager agree.
+ * Whether draft-07 JSON Schema accepts `null` for this schema. The one null reader for
+ * makeNullable and both inverses (mcpServerManager's argument strip and the workflow host), so
+ * a null the provider schema offers for an optional field is dropped exactly where the original
+ * schema rejects it. A `$ref` is not resolved and reads as rejecting null.
  */
 export function schemaAcceptsNull(schema: unknown): boolean {
-  if (!isPlainObject(schema)) {
-    return false;
+  if (typeof schema === "boolean") {
+    return schema;
   }
-  const checks: boolean[] = [];
-  if (schema.type !== undefined) {
-    checks.push(
-      schema.type === "null" || (Array.isArray(schema.type) && schema.type.includes("null"))
-    );
-  }
-  if (Array.isArray(schema.enum)) {
-    checks.push(schema.enum.includes(null));
-  }
-  for (const keyword of ["anyOf", "oneOf"] as const) {
-    const options = schema[keyword];
-    if (Array.isArray(options)) {
-      checks.push(options.some(schemaAcceptsNull));
-    }
-  }
-  return checks.length > 0 && checks.every(Boolean);
+  return (
+    isPlainObject(schema) &&
+    schema.$ref === undefined &&
+    Object.entries(NULL_READERS).every(
+      ([keyword, accepts]) => !Object.hasOwn(schema, keyword) || accepts(schema[keyword], schema)
+    )
+  );
 }
 
 /**
- * Widen a schema so it also admits `null`, mutating and returning it. Every
- * declared constraint is widened together (e.g. `{ type: "string", enum }`
- * needs both `"null"` in `type` and `null` in `enum`), otherwise strict-mode
- * validation still rejects the null.
+ * A schema that also admits `null`. Every declared constraint is widened together (e.g.
+ * `{ type: "string", enum }` needs both `"null"` in `type` and `null` in `enum`), otherwise
+ * strict-mode validation still rejects the null; a schema that cannot be widened in place
+ * (`const`, `allOf`, `not`, a oneOf whose branches already admit null) is wrapped as
+ * `{ anyOf: [schema, { type: "null" }] }`.
  */
 export function makeNullable(schema: unknown): unknown {
   if (schemaAcceptsNull(schema)) {
     return schema;
   }
-  if (!isPlainObject(schema)) {
-    return { anyOf: [schema, { type: "null" }] };
-  }
-  let widened = false;
-  const types: unknown[] | undefined = Array.isArray(schema.type) ? schema.type : undefined;
-  if (typeof schema.type === "string") {
-    schema.type = [schema.type, "null"];
-    widened = true;
-  } else if (types !== undefined && !types.includes("null")) {
-    schema.type = [...types, "null"];
-    widened = true;
-  }
-  const enumValues: unknown[] | undefined = Array.isArray(schema.enum) ? schema.enum : undefined;
-  if (enumValues !== undefined && !enumValues.includes(null)) {
-    schema.enum = [...enumValues, null];
-    widened = true;
-  }
-  for (const keyword of ["anyOf", "oneOf"] as const) {
-    const options: unknown[] | undefined = Array.isArray(schema[keyword])
-      ? schema[keyword]
-      : undefined;
-    if (options !== undefined && !options.some(schemaAcceptsNull)) {
-      schema[keyword] = [...options, { type: "null" }];
-      widened = true;
+  if (isPlainObject(schema)) {
+    const widened: Record<string, unknown> = { ...schema };
+    const types: unknown[] = schema.type === undefined ? [] : [schema.type].flat();
+    if (types.length > 0 && !types.includes("null")) {
+      widened.type = [...types, "null"];
+    }
+    const values: unknown[] | undefined = Array.isArray(schema.enum) ? schema.enum : undefined;
+    if (values !== undefined && !values.includes(null)) {
+      widened.enum = [...values, null];
+    }
+    for (const keyword of ["anyOf", "oneOf"] as const) {
+      const options = schema[keyword];
+      if (Array.isArray(options) && !options.some(schemaAcceptsNull)) {
+        widened[keyword] = [...listOf(options), { type: "null" }];
+      }
+    }
+    if (schemaAcceptsNull(widened)) {
+      return widened;
     }
   }
-  return widened ? schema : { anyOf: [schema, { type: "null" }] };
+  return { anyOf: [schema, { type: "null" }] };
 }
 
 // Recurse only into subschemas: const, enum, default and examples hold data. Draft-07
@@ -201,9 +194,8 @@ export function requiredPropertyNames(schema: unknown): Set<string> {
   }
   if (Array.isArray(schema.required)) {
     for (const key of schema.required) {
-      if (typeof key === "string") {
-        required.add(key);
-      }
+      // Ajv reads a non-string entry by its string form (a 1 requires "1").
+      required.add(String(key));
     }
   }
   if (Array.isArray(schema.allOf)) {
@@ -251,6 +243,7 @@ function widenOptionalProperties(schema: unknown): void {
  */
 export function sanitizeJsonSchemaForOpenAI<T>(schema: T): T {
   const clonedSchema = JSON.parse(JSON.stringify(schema)) as T;
+  dropPropertyNames(clonedSchema);
   stripUnsupportedProperties(clonedSchema);
   widenOptionalProperties(clonedSchema);
   return clonedSchema;
@@ -268,6 +261,10 @@ const OPENAI_WORKFLOW_REPORT_UNSUPPORTED_SCHEMA_PROPERTIES = new Set([
   "else",
   "examples",
   "if",
+  // The host still enforces these, and the model writes null for an omitted field, so a bound
+  // on the provider schema would count fields the host then drops.
+  "maxProperties",
+  "minProperties",
   "not",
   "readOnly",
   "then",
@@ -288,59 +285,69 @@ export function sanitizeWorkflowAgentReportSchemaForOpenAI<T>(schema: T): T {
   return clonedSchema;
 }
 
-function mergeSchemaRecords(left: unknown, right: unknown): unknown {
-  if (
-    left != null &&
-    typeof left === "object" &&
-    !Array.isArray(left) &&
-    right != null &&
-    typeof right === "object" &&
-    !Array.isArray(right)
-  ) {
-    return { ...(left as Record<string, unknown>), ...(right as Record<string, unknown>) };
-  }
-  return right;
+/**
+ * The schema of a name an allOf branch declares, merged into the node's own declaration of it:
+ * the branch's keywords on top of the node's, so a branch that adds nothing (`true`, `{}`) keeps
+ * the node's schema and every keyword OpenAI supports on it.
+ */
+function mergeSchemaRecords(own: unknown, branch: unknown): unknown {
+  return isPlainObject(own) ? { ...own, ...(branch as object) } : branch;
 }
 
+/** Whether a JSON Schema `type` admits objects. */
+export const isObjectType = (type: unknown): boolean =>
+  type === "object" || (Array.isArray(type) && type.includes("object"));
+
+/** Merge one allOf branch's object type and properties into the node the branch constrains. */
+function mergeAllOfBranch(schema: Record<string, unknown>, branch: Record<string, unknown>): void {
+  mergeAllOfObjectProperties(branch);
+  if (isObjectType(branch.type) && schema.type == null) {
+    schema.type = branch.type;
+  }
+  if (!isPlainObject(branch.properties)) {
+    return;
+  }
+  schema.properties ??= {};
+  if (!isPlainObject(schema.properties)) {
+    return;
+  }
+  const properties = schema.properties;
+  for (const [propertyName, propertySchema] of Object.entries(branch.properties)) {
+    // Own keys only, and defined rather than assigned: a property named `__proto__` would
+    // otherwise read Object.prototype and set the map's prototype instead of a key.
+    Object.defineProperty(properties, propertyName, {
+      value: mergeSchemaRecords(
+        Object.hasOwn(properties, propertyName) ? properties[propertyName] : undefined,
+        propertySchema
+      ),
+      enumerable: true,
+      writable: true,
+    });
+  }
+}
+
+/**
+ * Merge each allOf branch into the node. Required names are not merged: the caller reads them
+ * through requiredPropertyNames, which already walks allOf.
+ */
 function mergeAllOfObjectProperties(schema: Record<string, unknown>): void {
   if (!Array.isArray(schema.allOf)) {
     return;
   }
-  for (const subSchema of schema.allOf) {
-    if (subSchema == null || typeof subSchema !== "object" || Array.isArray(subSchema)) {
-      continue;
+  for (const branch of schema.allOf) {
+    if (isPlainObject(branch)) {
+      mergeAllOfBranch(schema, branch);
     }
-    const subSchemaRecord = subSchema as Record<string, unknown>;
-    mergeAllOfObjectProperties(subSchemaRecord);
-    if (subSchemaRecord.type === "object" && schema.type == null) {
-      schema.type = "object";
-    }
-    if (subSchemaRecord.properties != null) {
-      if (
-        typeof subSchemaRecord.properties !== "object" ||
-        Array.isArray(subSchemaRecord.properties)
-      ) {
-        continue;
-      }
-      schema.properties ??= {};
-      if (typeof schema.properties !== "object" || Array.isArray(schema.properties)) {
-        continue;
-      }
-      const properties = schema.properties as Record<string, unknown>;
-      for (const [propertyName, propertySchema] of Object.entries(
-        subSchemaRecord.properties as Record<string, unknown>
-      )) {
-        properties[propertyName] = mergeSchemaRecords(properties[propertyName], propertySchema);
-      }
-    }
-  }
-  const required = requiredPropertyNames(schema);
-  if (required.size > 0) {
-    schema.required = [...required];
   }
 }
 
-function sanitizeWorkflowAgentReportSchemaNode(schema: unknown): void {
+/**
+ * Sanitize one node in place. `strict: false` leaves the node itself as open as its author wrote
+ * it: a composition branch that declares no properties, beside an object that does (or inside
+ * such a branch), constrains that same object, and making it strict would forbid the parent's
+ * own properties. The gate reports a branch there that declares properties.
+ */
+function sanitizeWorkflowAgentReportSchemaNode(schema: unknown, strict = true): void {
   if (typeof schema !== "object" || schema === null) {
     return;
   }
@@ -349,25 +356,19 @@ function sanitizeWorkflowAgentReportSchemaNode(schema: unknown): void {
   mergeAllOfObjectProperties(obj);
   const requiredBeforeSanitizing = requiredPropertyNames(obj);
   for (const prop of OPENAI_WORKFLOW_REPORT_UNSUPPORTED_SCHEMA_PROPERTIES) {
-    if (prop in obj) {
-      delete obj[prop];
-    }
+    delete obj[prop];
   }
 
+  // Strict mode has no oneOf; the gate reports a node that also holds an anyOf.
   if (Array.isArray(obj.oneOf)) {
-    if (!Array.isArray(obj.anyOf)) {
-      obj.anyOf = obj.oneOf;
-    }
+    obj.anyOf = obj.oneOf;
     delete obj.oneOf;
   }
 
-  const properties =
-    obj.properties != null && typeof obj.properties === "object" && !Array.isArray(obj.properties)
-      ? (obj.properties as Record<string, unknown>)
-      : null;
+  const properties = isPlainObject(obj.properties) ? obj.properties : null;
   if (properties != null) {
     const originallyRequired = new Set(
-      [...requiredBeforeSanitizing].filter((key) => key in properties)
+      [...requiredBeforeSanitizing].filter((key) => Object.hasOwn(properties, key))
     );
     obj.additionalProperties = false;
     obj.required = Object.keys(properties);
@@ -377,26 +378,20 @@ function sanitizeWorkflowAgentReportSchemaNode(schema: unknown): void {
         properties[propertyName] = makeNullable(propSchema);
       }
     }
-  } else if (obj.type === "object") {
+  } else if (strict && isObjectType(obj.type)) {
+    // No properties, so nothing to require: the gate reports a strict object that requires a
+    // name it does not declare.
     obj.additionalProperties = false;
-    if (!Array.isArray(obj.required)) {
-      obj.required = [];
-    }
+    obj.required = [];
   }
 
-  if (Array.isArray(obj.items)) {
-    for (const itemSchema of obj.items) {
-      sanitizeWorkflowAgentReportSchemaNode(itemSchema);
-    }
-  } else if (obj.items != null) {
-    sanitizeWorkflowAgentReportSchemaNode(obj.items);
+  for (const itemSchema of [obj.items].flat()) {
+    sanitizeWorkflowAgentReportSchemaNode(itemSchema);
   }
 
-  for (const keyword of ["anyOf"] as const) {
-    if (Array.isArray(obj[keyword])) {
-      for (const subSchema of obj[keyword]) {
-        sanitizeWorkflowAgentReportSchemaNode(subSchema);
-      }
+  if (Array.isArray(obj.anyOf)) {
+    for (const subSchema of obj.anyOf) {
+      sanitizeWorkflowAgentReportSchemaNode(subSchema, strict && properties == null);
     }
   }
 }
@@ -476,9 +471,8 @@ export function sanitizeToolSchemaForOpenAI(tool: Tool): Tool {
 export const UNSANITIZED_TOOL = Symbol.for("xum.unsanitizedTool");
 
 /** The tool before sanitizeToolSchemaForOpenAI, or the tool itself. */
-export function unsanitizedTool(tool: unknown): unknown {
-  if (tool === null || typeof tool !== "object" || !(UNSANITIZED_TOOL in tool)) return tool;
-  return (tool as Record<symbol, unknown>)[UNSANITIZED_TOOL];
+export function unsanitizedTool(tool: Tool): unknown {
+  return UNSANITIZED_TOOL in tool ? (tool as Record<symbol, unknown>)[UNSANITIZED_TOOL] : tool;
 }
 
 /**
