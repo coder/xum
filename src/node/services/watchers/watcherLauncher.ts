@@ -5,7 +5,6 @@ import type { ProjectsConfig } from "@/common/types/project";
 import { getErrorMessage } from "@/common/utils/errors";
 import { getProjects, isMultiProject } from "@/common/utils/multiProject";
 import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
-import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
 import { createRuntimeForWorkspace } from "@/node/runtime/runtimeHelpers";
 import {
   ensureScratchDirForSpec,
@@ -43,7 +42,11 @@ export interface WatcherLauncherDeps {
  * `refused`: Xum is stopping the workspace's processes (startup session cleanup, shutdown,
  * archive); not a failed run. `script-missing`: the saved script file is gone.
  */
-type WatcherLaunchFailure = { ok: false; error: string; reason?: "refused" | "script-missing" };
+interface WatcherLaunchFailure {
+  ok: false;
+  error: string;
+  reason?: "refused" | "script-missing";
+}
 
 export type WatcherLaunchResult =
   | { ok: true; processId: string; outputDir: string }
@@ -83,7 +86,7 @@ export class WatcherLauncher {
     const metadata = await this.deps.getWorkspace(workspaceId);
     if (metadata == null) return { ok: false, error: "workspace not found" };
     const runtime = createRuntimeForWorkspace(metadata);
-    if (!isLocalBaseRuntime(runtime)) {
+    if (runtime.location !== "local") {
       return { ok: false, error: "durable watchers run only on local and worktree runtimes" };
     }
     const runtimeType = getRuntimeType(metadata.runtimeConfig);

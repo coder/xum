@@ -2,7 +2,6 @@ import type { BashToolResult } from "@/common/types/tools";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
 import { nodeClock } from "@/node/utils/hostClock";
 import type { WatcherArmInput } from "@/node/services/watchers/watcherReconciler";
 import {
@@ -28,7 +27,8 @@ function refusal(config: ToolConfiguration, script: string): string | null {
   if (config.enableAgentReport === true) {
     return "Durable watchers are not available in sub-agent workspaces. Use a plain monitor, or ask the parent to arm the watcher.";
   }
-  if (!isLocalBaseRuntime(config.runtime)) {
+  // A devcontainer is a LocalBaseRuntime too, but its processes run in a container.
+  if (config.runtime?.location !== "local") {
     return "Durable watchers run only on local and worktree runtimes. Use a plain monitor on this runtime.";
   }
   if (Buffer.byteLength(script, "utf8") > MAX_WATCHER_SCRIPT_BYTES) {
