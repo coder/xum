@@ -46,7 +46,11 @@ struct GoalTab: View {
             TextField(editorPlaceholder, text: $draft)
                 .keyboardType(editor == .turnCap ? .numberPad : editor == .budget ? .decimalPad : .default)
             Button("Cancel", role: .cancel) {}
-            Button(editor == .complete ? "Complete" : "Save") { Task { await commit() } }
+            Button(editor == .complete ? "Complete" : "Save") {
+                // The alert clears `editor` as it dismisses, before the task runs.
+                let e = editor
+                Task { await commit(e) }
+            }
         }
         .sheet(isPresented: $showDefaults) { GoalDefaultsSheet(store: store) }
     }
@@ -197,7 +201,7 @@ struct GoalTab: View {
         editor = e
     }
 
-    private func commit() async {
+    private func commit(_ editor: Editor?) async {
         guard let goal else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         switch editor {
