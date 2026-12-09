@@ -189,6 +189,51 @@ struct ChatStoreCompactionTests {
         _ = await task.result
     }
 
+    /// The compact agent's reasoning override applies to the compaction turn only: the follow-up
+    /// keeps the caller's reasoning mode (the web builds the follow-up before
+    /// applyCompactionOverrides).
+    @Test func compactionOverrideDoesNotLeakIntoTheFollowUpsReasoningMode() async throws {
+        let server = FakeServer()
+        server.answers["config/getConfig"] = ["agentAiDefaults": ["compact": ["reasoningMode": .string("pro")]]]
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(row("u", role: "user", seq: 0, text: "Fix the flaky test"))
+        s.apply(row("a", role: "assistant", seq: 1, text: "",
+                    metadata: ["error": "Context length exceeded", "errorType": "context_exceeded"]))
+        let task = Task { await s.compactAndRetry(options: ["reasoningMode": .string("standard")]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        #expect(body["options"]?["reasoningMode"]?.string == "pro")
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["reasoningMode"]?.string == "standard")
+        server.finishSend()
+        _ = await task.result
+    }
+
+    /// A retried failed /compact keeps the nested follow-up's automatic-turn provenance, so the
+    /// backend still revalidates goal state and blocks set_goal for the resumed turn (the web's
+    /// prepareCompactionMessage preserves the whole nested content).
+    @Test func compactRetryKeepsTheNestedFollowUpsAutomaticTurnProvenance() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(row("req", role: "user", seq: 0, text: "Summarize this conversation…",
+                    metadata: ["synthetic": true, "muxMetadata": ["type": "compaction-request", "rawCommand": "/compact",
+                                                                  "parsed": ["followUpContent": ["text": .string("Continue the refactor"),
+                                                                                                 "goalKind": .string("goal"),
+                                                                                                 "goalId": .string("g1"),
+                                                                                                 "taskTurnKind": .string("goal-work")]]]]))
+        let task = Task { await s.compactAndRetry(options: [:]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["goalKind"]?.string == "goal")
+        #expect(followUp["goalId"]?.string == "g1")
+        #expect(followUp["taskTurnKind"]?.string == "goal-work")
+        server.finishSend()
+        _ = await task.result
+    }
+
     /// A retried failed /compact keeps the nested follow-up's tool policy, so a restricted turn's
     /// retry is not redispatched allow-all (the web's pickPreservedSendOptions preserves it).
     @Test func compactRetryKeepsTheNestedFollowUpsToolPolicy() async throws {

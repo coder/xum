@@ -1507,7 +1507,8 @@ final class ChatStore {
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
                  fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
-                 followUpMetadata: JSONValue? = nil, reviews: JSONValue? = nil) async {
+                 followUpMetadata: JSONValue? = nil, reviews: JSONValue? = nil,
+                 nestedFollowUp: JSONValue? = nil) async {
         // One at a time: a second Send while this one starts would compact twice.
         guard !compacting else { return }
         compacting = true
@@ -1518,6 +1519,9 @@ final class ChatStore {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        // The web builds the follow-up from the caller's options before applyCompactionOverrides:
+        // the compact agent's reasoning must not leak into the resumed task's execution mode.
+        let followUpSendOptions = JSONValue.object(options)
         // applyCompactionOverrides: the compact agent's Settings reasoning (or its implicit Exec
         // base's) outranks the chat's.
         if let mode = AgentDefaults.configured(config, agentId: "compact", bases: [:]).reasoningMode {
@@ -1526,7 +1530,8 @@ final class ChatStore {
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs,
-                                                   followUpMetadata: followUpMetadata, reviews: reviews)
+                                                   followUpMetadata: followUpMetadata, reviews: reviews,
+                                                   nestedFollowUp: nestedFollowUp, followUpSendOptions: followUpSendOptions)
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
@@ -1570,7 +1575,7 @@ final class ChatStore {
             await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
                           continueMessage: nested["text"]?.string, typed: "", attachments: files,
                           options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"],
-                          reviews: nested["reviews"])
+                          reviews: nested["reviews"], nestedFollowUp: parsed["followUpContent"])
             return
         }
         let source = messages.last {

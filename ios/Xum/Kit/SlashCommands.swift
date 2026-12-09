@@ -350,23 +350,30 @@ nonisolated enum SlashCommands {
     static func compactionRequest(workspaceId: String, maxOutputTokens: Int?, model: String?, continueMessage: String?,
                                   attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?,
                                   skillRefs: [InlineSkills.Ref] = [], followUpMetadata: JSONValue? = nil,
-                                  reviews: JSONValue? = nil) -> JSONValue {
+                                  reviews: JSONValue? = nil, nestedFollowUp: JSONValue? = nil,
+                                  followUpSendOptions: JSONValue? = nil) -> JSONValue {
         let staged = attachments.filter { if case .staged = $0.kind { true } else { false } }
         let parts = attachments.compactMap(\.filePart)
         let hasReviews = !(reviews?.array ?? []).isEmpty
-        let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty || hasReviews
+        let hasContent = nestedFollowUp != nil || continueMessage != nil || !parts.isEmpty || !staged.isEmpty || hasReviews
         var followUp: [String: JSONValue]?
         if hasContent {
-            var f: [String: JSONValue] = ["text": .string(StagedAttachmentNotice.append(continueMessage ?? "", staged))]
+            // The web's fc spread keeps the whole nested follow-up (a retried failed /compact's
+            // stored content, including reviews and automatic-turn provenance) and fills in only
+            // what it lacks; a whitelist rebuild would silently drop fields the backend reads.
+            var f: [String: JSONValue] = nestedFollowUp?.object ?? [:]
+            f["text"] = .string(StagedAttachmentNotice.append(continueMessage ?? "", staged))
             if !parts.isEmpty { f["fileParts"] = .array(parts.map(\.json)) }
             if hasReviews { f["reviews"] = reviews }
             f["model"] = base["model"]
             f["agentId"] = base["agentId"] ?? "exec"
             // Security: a restricted send's preserved options ride the follow-up (the web's
             // pickPreservedSendOptions); recovery must not redispatch it allow-all or with
-            // workspace agents the original turn excluded.
+            // workspace agents the original turn excluded. Captured before the compact agent's
+            // overrides, so they do not leak into the resumed task (the web builds fc from the
+            // caller's options before applyCompactionOverrides).
             for key in followUpSendOptionKeys {
-                if let v = base[key] { f[key] = v }
+                if let v = followUpSendOptions?[key] ?? base[key] { f[key] = v }
             }
             // The refs ride the follow-up, not the compaction request: snapshots the /compact turn
             // persisted would land before the boundary and be summarized away. A retried row keeps
