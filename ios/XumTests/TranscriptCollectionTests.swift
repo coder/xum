@@ -283,6 +283,8 @@ struct TranscriptCollectionTests {
         let topFiller = "Short intro."
         let bottomFiller = (0..<30).map { "Trailing \($0): " + String(repeating: "filler text ", count: 12) }.joined(separator: "\n\n")
         let targetTool = ToolCall(id: "tc-expire", name: "bash", input: ["script": "ls -1"], output: nil, state: .done)
+        // A lone call has no card to collapse, so a second call keeps this card collapsed.
+        let otherTool = ToolCall(id: "tc-other", name: "bash", input: ["script": "pwd"], output: nil, state: .done)
 
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
         let window = UIWindow(windowScene: scene)
@@ -294,7 +296,7 @@ struct TranscriptCollectionTests {
             return AnyView(
                 VStack(alignment: .leading, spacing: 10) {
                     AssistantTextView(text: topFiller)
-                    ToolGroupCard(tools: [targetTool],
+                    ToolGroupCard(tools: [targetTool, otherTool],
                                   revealedTool: expand ? ToolRevealRequest(toolId: "tc-expire", nonce: 1) : nil,
                                   isLatestTurn: false)
                     AssistantTextView(text: bottomFiller)
@@ -326,7 +328,9 @@ struct TranscriptCollectionTests {
         expandTool = true
         controller.apply([TranscriptRow(id: "m1", value: "v-expanded")])
         try await Task.sleep(for: .seconds(0.4))
-        #expect(abs(cv.contentOffset.y - offsetAfterExpiry) < 50,
+        // The card grows above the viewport by its two rows, which can push the offset down; a
+        // surprise scroll would pull it up toward the tool instead.
+        #expect(cv.contentOffset.y > offsetAfterExpiry - 50,
                 "expected no surprise scroll after reveal expired; was \(offsetAfterExpiry), now \(cv.contentOffset.y)")
     }
 

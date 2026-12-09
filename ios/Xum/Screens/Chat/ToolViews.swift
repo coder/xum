@@ -191,43 +191,10 @@ struct ToolGroupCard: View {
         let segments = StepSegment.of(tools)
         let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll || containsRevealedTool)
         VStack(spacing: 0) {
-            Button {
-                layoutIntent?()
-                userExpanded = !expanded
-            } label: { headerRow }
-                .buttonStyle(.plain)
-                .accessibilityLabel(headerAccessibility)
-                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            if expanded {
-                VStack(spacing: 0) {
-                    if hidden > 0 {
-                        Button {
-                            layoutIntent?()
-                            showAll = true
-                        } label: {
-                            Text(StepWindow.earlierLabel(hidden))
-                                .textStyle(.callout)
-                                .foregroundStyle(XumColor.contentLink)
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    ForEach(segments.suffix(segments.count - hidden)) { segment in
-                        switch segment {
-                        case .tool(let tool):
-                            toolRow(tool)
-                        case .polls(let polls):
-                            let containsRevealed = revealedToolId.map { id in polls.tools.contains { $0.id == id } } ?? false
-                            let open = polls.alwaysExpanded || containsRevealed || (pollsExpanded[segment.id] ?? false)
-                            TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
-                            if open {
-                                ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
-                            }
-                        }
-                    }
-                }
-                .padding(.bottom, 4)
+            if case .bare(let tool) = StepCardLayout.of(tools) {
+                toolRow(tool)
+            } else {
+                card(segments: segments, hidden: hidden)
             }
         }
         .padding(.horizontal, 14)
@@ -241,6 +208,47 @@ struct ToolGroupCard: View {
                     pollsExpanded[segment.id] = true
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func card(segments: [StepSegment], hidden: Int) -> some View {
+        Button {
+            layoutIntent?()
+            userExpanded = !expanded
+        } label: { headerRow }
+            .buttonStyle(.plain)
+            .accessibilityLabel(headerAccessibility)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        if expanded {
+            VStack(spacing: 0) {
+                if hidden > 0 {
+                    Button {
+                        layoutIntent?()
+                        showAll = true
+                    } label: {
+                        Text(StepWindow.earlierLabel(hidden))
+                            .textStyle(.callout)
+                            .foregroundStyle(XumColor.contentLink)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(segments.suffix(segments.count - hidden)) { segment in
+                    switch segment {
+                    case .tool(let tool):
+                        toolRow(tool)
+                    case .polls(let polls):
+                        let containsRevealed = revealedToolId.map { id in polls.tools.contains { $0.id == id } } ?? false
+                        let open = polls.alwaysExpanded || containsRevealed || (pollsExpanded[segment.id] ?? false)
+                        TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
+                        if open {
+                            ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 4)
         }
     }
 

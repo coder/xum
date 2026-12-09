@@ -55,13 +55,14 @@ enum StepKind: Equatable {
     }
 }
 
-/// Whether a run of tool calls gets the steps card header or renders as its lone row.
+/// A lone call renders as its row: a header and chevron over one row save nothing (#8440).
 enum StepCardLayout: Equatable {
     case bare(ToolCall)
     case card
 
     static func of(_ tools: [ToolCall]) -> StepCardLayout {
-        .card
+        if tools.count == 1, let only = tools.first { return .bare(only) }
+        return .card
     }
 }
 
