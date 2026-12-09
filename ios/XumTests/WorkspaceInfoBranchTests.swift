@@ -1,0 +1,154 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// The Workspace Info branch picker runs the web BranchSelector's exact git commands through
+/// `workspace/executeBash`: a repo probe, the current branch, the local list capped like the
+/// web, expandable remote lists with their pseudo-refs hidden, and an argv checkout whose
+/// remote rows check out the short name. A failed checkout surfaces git's own error text.
+@MainActor
+struct WorkspaceInfoBranchTests {
+    nonisolated final class Server: @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var bodies: [[String: Any]] = []
+        var current = "main"
+        var locals: [String] = ["feature/a", "main"]
+        var remoteRefs: [String] = ["origin/HEAD", "origin/main", "origin/feature/b"]
+        /// A checkout of this branch fails like a dirty tree would.
+        var blockedCheckout = "feature/a"
+
+        func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
+            let path = req.url?.path() ?? ""
+            guard path.hasSuffix("executeBash") else {
+                return (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let body = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data())) as? [String: Any] ?? [:]
+            lock.withLock { bodies.append(body) }
+            let script = body["script"] as? String ?? ""
+            let command = body["command"] as? String ?? ""
+            let args = (body["args"] as? [Any])?.compactMap { $0 as? String } ?? []
+            func ok(_ out: String) -> Data {
+                try! JSONSerialization.data(withJSONObject: ["success": true, "output": out])
+            }
+            func commandFailed(_ text: String) -> Data {
+                try! JSONSerialization.data(withJSONObject: ["success": true, "data": ["success": false, "output": text]])
+            }
+            let out: Data
+            if script == "git rev-parse --is-inside-work-tree" {
+                out = ok("true\n")
+            } else if script.contains("branch --show-current") {
+                out = ok("\(current)\n")
+            } else if script.contains("branch --sort=-committerdate") {
+                out = ok(locals.map { "\($0)\n" }.joined())
+            } else if script.contains("git remote") {
+                out = ok(remoteRefs.isEmpty ? "" : "origin\n")
+            } else if command == "git", args.first == "for-each-ref" {
+                out = ok(remoteRefs.map { "\($0)\n" }.joined())
+            } else if command == "git", args.first == "checkout", args.count == 3, args.last == "--" {
+                let target = args[1]
+                if target == blockedCheckout {
+                    out = commandFailed("error: Your local changes to the following files would be overwritten by checkout:\n\tfile.ts\nPlease commit your changes or stash them before you switch branches.")
+                } else {
+                    lock.withLock { current = target }
+                    out = ok("Switched to branch '\(target)'")
+                }
+            } else {
+                out = commandFailed("unexpected command: \(command) \(args) \(script)")
+            }
+            return (out, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        func checkoutBodies() -> [[String: Any]] {
+            lock.withLock { bodies.filter { ($0["command"] as? String) == "git" && (($0["args"] as? [Any])?.first as? String) == "checkout" } }
+        }
+    }
+
+    private func store(_ server: Server) -> WorkspaceInfoStore {
+        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
+        return WorkspaceInfoStore(workspaceId: "w", client: client)
+    }
+
+    @Test func loadBranchesFetchesTheCurrentBranchListAndRemotesLikeTheWeb() async throws {
+        let server = Server()
+        let s = store(server)
+        await s.loadBranches()
+        #expect(s.branchIsGit == true)
+        #expect(s.branch == "main")
+        // The web prepends the current branch when the list (sorted by committerdate) lacks it.
+        #expect(s.localBranches == ["feature/a", "main"])
+        #expect(s.localBranchesTruncated == false)
+        #expect(s.remotes == ["origin"])
+    }
+
+    @Test func checkoutRunsGitsArgvCheckoutAndRefreshesTheBranch() async throws {
+        let server = Server()
+        let s = store(server)
+        await s.loadBranches()
+        await s.loadRemoteBranches("origin")
+        #expect(s.remoteBranches["origin"] == ["origin/main", "origin/feature/b"])
+        await s.checkoutBranch("origin/feature/b", isRemote: true)
+        #expect(s.branch == "feature/b")
+        #expect(s.checkoutError == nil)
+        // The branch name reaches git as an opaque argv element, never shell text.
+        let checkout = try #require(server.checkoutBodies().last)
+        #expect(checkout["command"] as? String == "git")
+        #expect((checkout["args"] as? [Any]).map { $0.compactMap { $0 as? String } } == ["checkout", "feature/b", "--"])
+        #expect((checkout["options"] as? [String: Any])?["timeout_secs"] as? Double == 30)
+        // The refreshed current branch agrees with the optimistic write: a second --show-current ran.
+        let showCurrent = server.bodies.filter { (($0["script"] as? String)?.contains("branch --show-current")) == true }
+        #expect(showCurrent.count >= 2)
+    }
+
+    @Test func checkoutTheCurrentBranchRunsNothing() async throws {
+        let server = Server()
+        let s = store(server)
+        await s.loadBranches()
+        let before = server.bodies.count
+        await s.checkoutBranch("main")
+        #expect(server.bodies.count == before)
+        #expect(s.checkoutError == nil)
+    }
+
+    @Test func aFailedCheckoutSurfacesGitsErrorAndKeepsTheBranch() async throws {
+        let server = Server()
+        let s = store(server)
+        await s.loadBranches()
+        await s.checkoutBranch("feature/a")
+        #expect(s.checkoutError?.contains("local changes") == true)
+        #expect(s.branch == "main")
+        #expect(s.isSwitchingBranch == false)
+    }
+
+    @Test func aWorkspaceOutsideGitIsNotOfferedTheSelector() async throws {
+        let server = Server()
+        server.current = ""
+        server.locals = []
+        server.remoteRefs = []
+        let s = store(server)
+        await s.loadBranches()
+        #expect(s.branchIsGit == false)
+        #expect(s.localBranches.isEmpty)
+    }
+
+    @Test func theLocalListIsCappedLikeTheWeb() async throws {
+        let server = Server()
+        server.locals = (0..<102).map { "b\($0)" }
+        let s = store(server)
+        await s.loadBranches()
+        #expect(s.localBranches.count == 100)
+        #expect(s.localBranchesTruncated == true)
+    }
+
+    @Test func remoteBranchListsHideTheRemoteAndItsHeadPseudoRef() async throws {
+        let server = Server()
+        server.remoteRefs = ["origin", "origin/HEAD", "origin/main", "origin/feature/b"]
+        let s = store(server)
+        await s.loadBranches()
+        await s.loadRemoteBranches("origin")
+        #expect(s.remoteBranches["origin"] == ["origin/main", "origin/feature/b"])
+        #expect(s.remotesFetched("origin") == true)
+        // An already fetched remote is not refetched while the picker stays open.
+        await s.loadRemoteBranches("origin")
+        #expect(server.bodies.filter { (($0["args"] as? [Any])?.first as? String) == "for-each-ref" }.count == 1)
+    }
+}
