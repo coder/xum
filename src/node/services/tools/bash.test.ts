@@ -11,6 +11,7 @@ import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import type { WatcherArmInput } from "@/node/services/watchers/watcherReconciler";
 import * as path from "path";
 import * as fs from "fs";
 import { execFileSync } from "child_process";
@@ -2591,6 +2592,67 @@ describe("bash tool - background execution", () => {
         { name: "ci", script: "gh run watch", spec: { everySecs: 60, cwd: tempDir.path } },
       ]);
       tempDir[Symbol.dispose]();
+    });
+
+    it("saves a kept-alive watcher in the sandbox, with the monitor defaults and a 7 day expiry", async () => {
+      const { tempDir, config, armed } = durableSetup();
+      const before = Date.now();
+
+      const result = (await createBashTool(config).execute!(
+        { ...durableArgs, monitor: { filter: "FAIL", durable: { note: "read ci.log" } } },
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      const after = Date.now();
+      expect(result.success).toBe(true);
+      const [input] = armed as WatcherArmInput[];
+      const expiresAt = input.spec.expiresAt ?? "";
+      expect(input).toEqual({
+        name: "ci",
+        script: "gh run watch",
+        spec: {
+          cwd: tempDir.path,
+          sandbox: "inside",
+          monitor: { filter: "FAIL", filterExclude: false, cooldownMs: 1000, wakeOnExit: true },
+          wake: { context: "reset", note: "read ci.log" },
+          expiresAt,
+          wakeCapPerDay: 24,
+        },
+      });
+      const weekMs = 7 * 24 * 3600 * 1000;
+      const expiresAtMs = Date.parse(expiresAt);
+      expect(expiresAtMs).toBeGreaterThanOrEqual(before + weekMs);
+      expect(expiresAtMs).toBeLessThanOrEqual(after + weekMs);
+      tempDir[Symbol.dispose]();
+    });
+
+    it("refuses a filter that is not a valid regex and arms nothing", async () => {
+      const { tempDir, config, armed } = durableSetup();
+
+      const result = (await createBashTool(config).execute!(
+        { ...durableArgs, monitor: { filter: "(", durable: {} } },
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error).toContain("Invalid monitor filter regex");
+      expect(armed).toEqual([]);
+      tempDir[Symbol.dispose]();
+    });
+
+    it.each([
+      ["every_secs 29", { every_secs: 29 }, false],
+      ["every_secs 30", { every_secs: 30 }, true],
+      ["expires_in_secs -1", { expires_in_secs: -1 }, false],
+      ["expires_in_secs 0", { expires_in_secs: 0 }, true],
+      ["a 501 character note", { note: "x".repeat(501) }, false],
+      ["a 500 character note", { note: "x".repeat(500) }, true],
+    ])("the durable schema given %s accepts it: %p", (_label, durable, accepted) => {
+      const parsed = TOOL_DEFINITIONS.bash.schema.safeParse({
+        ...durableArgs,
+        monitor: { filter: "FAIL", durable },
+      });
+      expect(parsed.success).toBe(accepted);
     });
 
     it.each([
