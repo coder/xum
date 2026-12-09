@@ -1425,8 +1425,12 @@ oracleProperty({
       name: "a refusal that rejects with undefined",
       law: "a refused patch says why",
       history: { constructed: "unknown enum value, beside a valid field" },
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- the wrong answer is a reason that is no Error
-      driver: refusalDriver(() => Promise.reject(undefined)),
+      driver: refusalDriver(() => {
+        // The wrong answer is a reason that is no Error, so it is planted through a deferred.
+        const refusal = Promise.withResolvers<void>();
+        refusal.reject(undefined);
+        return refusal.promise;
+      }),
     },
   ],
 });
