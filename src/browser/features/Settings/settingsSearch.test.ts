@@ -140,6 +140,11 @@ describe("searchSettings", () => {
     expect(result?.entry.expandProvider).toBe("anthropic");
   });
 
+  test("the watchers panel's stop key is listed among the shortcuts", () => {
+    const shortcuts = search("stop watcher").filter((r) => r.entry.kind === "keybind");
+    expect(shortcuts.map((r) => r.entry.label)).toContain("Stop watcher");
+  });
+
   test("a setting outranks a shortcut that matches the same word", () => {
     const results = search("archive");
     const firstSetting = results.findIndex((r) => r.entry.kind === "setting");

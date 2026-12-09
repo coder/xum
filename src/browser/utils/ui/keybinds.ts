@@ -583,8 +583,9 @@ export const KEYBINDS = {
    */
   STOP_COMPUTER_USE: { key: "Escape", ctrl: true, shift: true },
 
-  // Open the live line's background bashes, TODO, sub-agents or reviews panel and focus it; again
-  // (or Esc) closes it. All four share one modifier pair so the chips' chords read as one family.
+  // Open the live line's background bashes, TODO, sub-agents, watchers or reviews panel and focus
+  // it; again (or Esc) closes it. All five share one modifier pair so the chips' chords read as
+  // one family.
   // Ctrl/Cmd+Alt, like NEW_SIDEBAR_TAB: Ctrl/Cmd+Shift has no free letters left for them, and
   // Ctrl+Alt+T is GNOME's terminal. Matched by `code`: Option+letter is a dead key on macOS.
   // The VS Code webview forwards every keydown to the workbench: avoid VS Code's global chords
@@ -594,12 +595,16 @@ export const KEYBINDS = {
   OPEN_TODO_PANEL: { key: "o", code: "KeyO", ctrl: true, alt: true },
   OPEN_SUB_AGENTS_PANEL: { key: "a", code: "KeyA", ctrl: true, alt: true },
   OPEN_REVIEWS_PANEL: { key: "r", code: "KeyR", ctrl: true, alt: true },
+  // K for "kept alive": Safari binds Cmd+Option+W to closing the other tabs.
+  OPEN_WATCHERS_PANEL: { key: "k", code: "KeyK", ctrl: true, alt: true },
   // Scoped to a focused row of the background processes strip.
   BACKGROUND_PROCESS_NEXT: { key: "ArrowDown" },
   BACKGROUND_PROCESS_PREV: { key: "ArrowUp" },
   BACKGROUND_PROCESS_VIEW_OUTPUT: { key: "Enter" },
   // Backspace, not Delete: macOS keyboards' delete key reports Backspace.
   BACKGROUND_PROCESS_TERMINATE: { key: "Backspace" },
+  // Scoped to a focused row of the watchers panel, like BACKGROUND_PROCESS_TERMINATE.
+  WATCHER_STOP: { key: "Backspace" },
 
   /** Focus chat input from anywhere */
   // Works even when focus is already in an input field
