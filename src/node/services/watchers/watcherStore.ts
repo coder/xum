@@ -91,6 +91,8 @@ const WatcherWakeSchema = z
     /** Why an "ended" wake ended its watcher. */
     cause: z.string().optional(),
     exitCode: z.number().int().optional(),
+    /** The deleted script of a "script_missing" end. */
+    scriptPath: z.string().optional(),
     filter: z.string(),
     filterExclude: z.boolean().default(false),
     wake: WatcherSpecSchema.shape.wake,

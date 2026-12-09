@@ -559,7 +559,13 @@ export class WatcherReconciler {
     if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
     await this.deps.store.update(workspaceId, (file) => {
       file.watchers = file.watchers.filter((watcher) => watcher.name !== record.name);
-      if (wakes) file.wakes.push(newWake(record, "ended", [], this.now(), { cause, exitCode }));
+      if (wakes) {
+        const scriptPath =
+          cause === "script_missing"
+            ? this.deps.store.scriptPath(workspaceId, record.spec)
+            : undefined;
+        file.wakes.push(newWake(record, "ended", [], this.now(), { cause, exitCode, scriptPath }));
+      }
     });
     await this.deps.store.removeScript(workspaceId, record.spec);
     this.deps.timeline?.record(workspaceId, {
@@ -725,7 +731,7 @@ function newWake(
   kind: WatcherWake["kind"],
   lines: string[],
   now: number,
-  extra: { dropped?: number; cause?: string; exitCode?: number }
+  extra: { dropped?: number; cause?: string; exitCode?: number; scriptPath?: string }
 ): WatcherWake {
   return {
     id: randomUUID(),
@@ -736,6 +742,7 @@ function newWake(
     dropped: extra.dropped ?? 0,
     ...(extra.cause != null ? { cause: extra.cause } : {}),
     ...(extra.exitCode != null ? { exitCode: extra.exitCode } : {}),
+    ...(extra.scriptPath != null ? { scriptPath: extra.scriptPath } : {}),
     filter: record.spec.monitor.filter,
     filterExclude: record.spec.monitor.filterExclude,
     wake: record.spec.wake,

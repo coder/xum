@@ -356,7 +356,9 @@ describe("WatcherReconciler", () => {
 
     expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
     expect(h.wakes).toHaveLength(1);
-    expect(h.wakes[0]).toContain("script file was deleted");
+    expect(h.wakes[0]).toContain(
+      h.store.scriptPath(WORKSPACE, { scriptFile: watcherScriptFileName("ci") })
+    );
     expect(h.timeline).toEqual(["failed: script missing"]);
   });
 

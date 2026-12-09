@@ -22,15 +22,19 @@ const END_CAUSE_TEXT: Record<WatcherEndCause, string> = {
   invalid_filter: "its saved filter is not a valid regex",
 };
 
-function endCauseText(cause: string | undefined): string {
+function endCauseText(wake: WatcherWake): string {
+  const cause = wake.cause;
   if (cause == null) return "it ended";
+  if (cause === "script_missing" && wake.scriptPath != null) {
+    return `its saved script file ${wake.scriptPath} was deleted`;
+  }
   return Object.hasOwn(END_CAUSE_TEXT, cause) ? END_CAUSE_TEXT[cause as WatcherEndCause] : cause;
 }
 
 function describeWake(wake: WatcherWake): string {
   const head = `Watcher "${wake.watcher}" (task id ${toWatcherTaskId(wake.watcher)})`;
   if (wake.kind === "ended") {
-    const cause = endCauseText(wake.cause);
+    const cause = endCauseText(wake);
     const code = wake.exitCode != null ? ` (last exit code ${wake.exitCode})` : "";
     return `${head} ended: ${cause}${code}. Arm it again if you still need it.`;
   }
