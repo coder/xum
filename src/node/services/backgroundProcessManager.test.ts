@@ -29,6 +29,7 @@ import {
 } from "@/node/utils/concurrency/processLiveness";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
+import { cutLine } from "./monitorLineCut";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -751,6 +752,86 @@ describe("BackgroundProcessManager", () => {
       expect(event.payload.filter).toBe("READY");
       expect(event.payload.filterExclude).toBe(false);
       expect(event.payload.terminal).toEqual({ status: "exited", exitCode: 0 });
+    });
+
+    it("tests a capped monitor's filter against only the start of each line", async () => {
+      const eventPromise = waitForMonitorMatch(manager);
+      const result = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        "printf 'xxxxxxxxxx HIT past the cap\\nHIT here\\n'",
+        {
+          cwd: process.cwd(),
+          displayName: "monitor-capped-line",
+          monitor: {
+            filter: "HIT",
+            pattern: /HIT/,
+            exclude: false,
+            cooldownMs: 0,
+            matchLineMaxChars: 10,
+          },
+        }
+      );
+
+      expect(result.success).toBe(true);
+      const event = await eventPromise;
+      expect(event.payload.lines).toEqual(["HIT here"]);
+      expect(event.payload.totalMatches).toBe(1);
+    });
+
+    it("tests a capped monitor's filter against the start of a long line however it arrives", async () => {
+      const lines: string[] = [];
+      const settled = new Promise<void>((resolve) => {
+        manager.on("monitor:match", (_workspaceId: string, payload: MonitorMatchPayload) => {
+          lines.push(...payload.lines);
+          if (payload.terminal != null) resolve();
+        });
+      });
+      // Each long line arrives in two polls, and each is longer than the monitor buffers.
+      const script = [
+        "x() { head -c \"$1\" /dev/zero | tr '\\0' x; }",
+        "x 100; printf HIT; x 1010000; sleep 1; printf '\\n'",
+        "x 11000; printf HIT; x 999000; sleep 1; printf '\\n'",
+        "echo 'HIT in reach'",
+      ].join("\n");
+      const result = await manager.spawn(runtime, testWorkspaceId, script, {
+        cwd: process.cwd(),
+        displayName: "monitor-capped-long-line",
+        monitor: {
+          filter: "HIT",
+          pattern: /HIT/,
+          exclude: false,
+          cooldownMs: 0,
+          matchLineMaxChars: 4096,
+        },
+      });
+
+      expect(result.success).toBe(true);
+      await settled;
+      expect(lines.map((line) => line.slice(0, 103))).toEqual([
+        `${"x".repeat(100)}HIT`,
+        "HIT in reach",
+      ]);
+    });
+
+    it("keeps as much of a capped monitor's matched line as its filter tested, and marks the cut", async () => {
+      const eventPromise = waitForMonitorMatch(manager);
+      const line = `${"x".repeat(3000)}HIT${"y".repeat(2000)}`;
+      const result = await manager.spawn(runtime, testWorkspaceId, `echo '${line}'`, {
+        cwd: process.cwd(),
+        displayName: "monitor-capped-wake-line",
+        monitor: {
+          filter: "HIT",
+          pattern: /HIT/,
+          exclude: false,
+          cooldownMs: 0,
+          matchLineMaxChars: 4096,
+        },
+      });
+
+      expect(result.success).toBe(true);
+      const event = await eventPromise;
+      expect(event.payload.lines).toEqual([cutLine(line, 4096)]);
     });
 
     it("coalesces burst matches within the cooldown window", async () => {

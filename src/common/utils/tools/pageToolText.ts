@@ -20,11 +20,14 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+/** Whether `offset` sits between the halves of a surrogate pair, so a cut there splits it. */
+export function splitsSurrogatePair(text: string, offset: number): boolean {
+  return isHighSurrogate(text.charCodeAt(offset - 1)) && isLowSurrogate(text.charCodeAt(offset));
+}
+
 /** `offset`, or one unit earlier when it sits between the halves of a surrogate pair. */
 function pairSafeStart(text: string, offset: number): number {
-  const insidePair =
-    isHighSurrogate(text.charCodeAt(offset - 1)) && isLowSurrogate(text.charCodeAt(offset));
-  return insidePair ? offset - 1 : offset;
+  return splitsSurrogatePair(text, offset) ? offset - 1 : offset;
 }
 
 /**

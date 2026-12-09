@@ -91,7 +91,11 @@ export interface BashLaunchEnv {
   pathEnv: Record<string, string> | undefined;
 }
 
-/** The env a bash script launch needs beyond the Xum env and secrets. */
+/**
+ * The env a bash script launch needs beyond the Xum env and secrets. The bash tool and the
+ * durable watcher launcher (which starts scripts with no turn) share it, so a watcher started
+ * after a restart runs in the same environment as the bash call that armed it.
+ */
 export async function resolveBashLaunchEnv(input: BashLaunchEnvInput): Promise<BashLaunchEnv> {
   // Skip for untrusted projects: tool_env is repo-controlled code.
   const toolEnvPath =

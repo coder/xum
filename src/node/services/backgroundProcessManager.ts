@@ -23,6 +23,7 @@ import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "./log";
+import { cutLine, lineHead } from "./monitorLineCut";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { stripAnsiControlChars } from "@/node/utils/ansi";
@@ -73,7 +74,7 @@ const RUNTIME_SPAWN_CLAIM_MARKER_FILENAME = ".spawn-claim";
 // is not; archive and removal must then fail closed and keep the checkout instead of waiting as
 // long as that call hangs.
 const PENDING_ADMISSION_DRAIN_TIMEOUT_MS = 60_000;
-const SPAWN_REFUSED_WHILE_SEALED_ERROR =
+export const SPAWN_REFUSED_WHILE_SEALED_ERROR =
   "This workspace's background processes are being stopped (archive, removal or session cleanup); the process was not started.";
 const MONITOR_POLL_INTERVAL_MS_LOCAL = 100;
 const MONITOR_POLL_INTERVAL_MS_REMOTE = 1_000;
@@ -220,10 +221,13 @@ export interface BackgroundProcessMeta {
 
 export interface BackgroundProcessMonitorConfig {
   filter: string;
-  pattern: RegExp;
+  /** The compiled filter: a RegExp, or the linear-time RE2 matcher of a durable watcher. */
+  pattern: { test(line: string): boolean };
   exclude: boolean;
   maxEvents?: number;
   cooldownMs: number;
+  /** Test the filter against at most this many characters of each line, which bounds its cost. */
+  matchLineMaxChars?: number;
   /**
    * Also wake when the monitored process settles (exit, kill, timeout), not only on matching
    * lines. An armed monitor means "wake me on this condition — and always at settlement,
@@ -322,6 +326,14 @@ export interface MonitorArmedPayload {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /** Set when a durable watcher owns the process; the watcher subsystem owns its wakes. */
+  watcher?: BackgroundProcessWatcherTag;
+}
+
+/** Names the durable watcher run a process belongs to. */
+export interface BackgroundProcessWatcherTag {
+  name: string;
+  generation: number;
 }
 
 /** Matched output that must survive failed monitor retirement. */
@@ -469,6 +481,8 @@ export interface BackgroundProcess {
   lastReadCapped?: boolean;
   /** Optional write-time monitor that wakes the agent on matching output lines. */
   monitor?: BackgroundProcessMonitorState;
+  /** Set when a durable watcher started this process. */
+  watcher?: BackgroundProcessWatcherTag;
 }
 
 /**
@@ -1669,11 +1683,19 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     return stripAnsiControlChars(line);
   }
 
-  private truncateMonitorLine(line: string): string {
+  private truncateMonitorLine(line: string, matchLineMaxChars?: number): string {
+    // A capped monitor's filter tested the line's start, so its wake keeps that start: a middle
+    // cut to the prompt line size could drop the part that matched.
+    if (matchLineMaxChars != null) return cutLine(line, matchLineMaxChars);
     return this.truncateUtf8Middle(line, MONITOR_MAX_PROMPT_LINE_BYTES);
   }
 
-  private boundMonitorIncompleteLineBuffer(line: string): string {
+  private boundMonitorIncompleteLineBuffer(line: string, matchLineMaxChars?: number): string {
+    if (matchLineMaxChars != null) {
+      // A capped monitor tests only the line's start, so keep that and drop the rest: whether the
+      // line arrives in one poll or several must not change what the filter sees.
+      return cutLine(line, matchLineMaxChars);
+    }
     if (Buffer.byteLength(line, "utf8") <= MONITOR_MAX_INCOMPLETE_MATCH_BYTES) return line;
 
     // Keep the newest suffix for still-growing long lines so a token near the eventual end of a
@@ -1706,7 +1728,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       return;
     }
 
-    const boundedLine = this.truncateMonitorLine(line);
+    const boundedLine = this.truncateMonitorLine(line, monitor.matchLineMaxChars);
     monitor.matchesCount++;
     monitor.pendingLines.push(boundedLine);
     monitor.lastLines.push(boundedLine);
@@ -1740,8 +1762,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   }
 
   private monitorMatchesLine(monitor: BackgroundProcessMonitorState, line: string): boolean {
-    monitor.pattern.lastIndex = 0;
-    const matched = monitor.pattern.test(line);
+    if (monitor.pattern instanceof RegExp) monitor.pattern.lastIndex = 0;
+    const matched = monitor.pattern.test(
+      monitor.matchLineMaxChars != null ? lineHead(line, monitor.matchLineMaxChars) : line
+    );
     return monitor.exclude ? !matched : matched;
   }
 
@@ -1784,7 +1808,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     } else {
       const rawTrailingIncomplete = hasTrailingNewline ? "" : (allLines[allLines.length - 1] ?? "");
       monitor.incompleteLineBuffer = this.boundMonitorIncompleteLineBuffer(
-        this.sanitizeMonitorLine(rawTrailingIncomplete)
+        this.sanitizeMonitorLine(rawTrailingIncomplete),
+        monitor.matchLineMaxChars
       );
     }
 
@@ -2291,6 +2316,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
       sandbox?: "off";
+      /** Set when a durable watcher starts this process. */
+      watcher?: BackgroundProcessWatcherTag;
     }
   ): Promise<
     | { success: true; processId: string; outputDir: string; pid: number }
@@ -2470,6 +2497,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       outputLock: new AsyncMutex(),
       getOutputCallCount: 0,
       incompleteLineBuffer: "",
+      watcher: config.watcher,
     };
 
     // Write meta.json with process info
@@ -3350,6 +3378,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: proc.script,
         // Record time: wall clock until #7282 moves its consumers to HostClock.
         createdAt: new Date(nodeClock.nowMs()).toISOString(),
+        watcher: proc.watcher,
       };
       proc.monitor = this.createMonitorState(config.monitor, { pollIntervalMs, armMetadata });
       this.startMonitorTail(proc);
