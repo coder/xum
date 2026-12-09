@@ -80,8 +80,8 @@ const seqOf = (message: MuxMessage) => message.metadata?.historySequence;
  * format (sqlite.org/fileformat.html): a 32-byte header holding the page size at byte 8, then
  * frames of a 24-byte header and one page, whose bytes 4..8 are non-zero on a commit frame.
  */
-function walCommitPrefixes(walPath: string): Buffer[] {
-  const wal = fs.readFileSync(walPath);
+async function walCommitPrefixes(walPath: string): Promise<Buffer[]> {
+  const wal = await fs.promises.readFile(walPath);
   const frameBytes = 24 + wal.readUInt32BE(8);
   const prefixes: Buffer[] = [];
   for (let end = 32 + frameBytes; end <= wal.length; end += frameBytes) {
@@ -388,7 +388,7 @@ describe("HistoryIndexStore catch-up", () => {
     const creatingPath = path.join(path.dirname(dbPath), "creating.sqlite");
     const creator = HistoryIndexStore.open(creatingPath);
     try {
-      const prefixes = walCommitPrefixes(`${creatingPath}-wal`);
+      const prefixes = await walCommitPrefixes(`${creatingPath}-wal`);
       expect(prefixes.length).toBeGreaterThan(0);
       for (const [i, prefix] of prefixes.entries()) {
         const seen = path.join(path.dirname(dbPath), `seen-${i}.sqlite`);
