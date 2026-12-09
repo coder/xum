@@ -1115,7 +1115,8 @@ final class ChatStore {
         }
         options["muxMetadata"] = .object(meta)
         let parts = attachments.compactMap(\.filePart)
-        if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
+        // An edit without fileParts keeps the original message's files: one that removed them all says so.
+        if !parts.isEmpty || editing != nil { options["fileParts"] = .array(parts.map(\.json)) }
         let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
         if let editing { return await sendEdit(editing, message: sent, options: options) }
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
@@ -1218,7 +1219,7 @@ final class ChatStore {
         /// the re-read transcript catches up and it is captured again: no send goes unfenced.
         var precondition: JSONValue?
         /// A compaction summary or context reset comes after the row: the send discards it, so Send asks first.
-        let crossesBoundary: Bool
+        var crossesBoundary: Bool
         /// The composer's draft from before the edit, back after the send or Cancel.
         let preEditText: String
         let preEditAttachments: [DraftAttachment]
@@ -1244,12 +1245,7 @@ final class ChatStore {
         guard let precondition = evidence.precondition(editing: m.id, streamingId: streamingMessageId) else {
             return report(HistoryEdit.notHeld)
         }
-        let crossesBoundary = rows.contains { row in
-            guard (row.historySequence ?? -1) > seq else { return false }
-            if case .summary? = row.compaction { return true }
-            if case .contextBoundary? = row.special { return true }
-            return false
-        }
+        let crossesBoundary = boundary(after: seq)
         // Switching to another message keeps the draft from before the first edit.
         editing = MessageEdit(messageId: m.id, historySequence: seq, precondition: precondition, crossesBoundary: crossesBoundary,
                               preEditText: editing?.preEditText ?? draft.text,
@@ -1257,6 +1253,15 @@ final class ChatStore {
         let shown = StagedAttachmentNotice.parse(text)
         draft.setText(shown.text)
         draft.setAttachments(m.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } + shown.attachments)
+    }
+
+    private func boundary(after seq: Int) -> Bool {
+        rows.contains { row in
+            guard (row.historySequence ?? -1) > seq else { return false }
+            if case .summary? = row.compaction { return true }
+            if case .contextBoundary? = row.special { return true }
+            return false
+        }
     }
 
     func cancelEdit() {
@@ -1289,9 +1294,10 @@ final class ChatStore {
         do {
             _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)])
         } catch APIError.rejected(let reason) {
-            refusal = reason
+            // Other refusals can come after the server already replaced the history (a later
+            // step failed): the send's status decides, as for a lost reply.
+            if reason == "history-changed" { refusal = reason } else if !(await sendAccepted(sendId)) { refusal = reason }
         } catch {
-            // The reply was lost, not necessarily the send.
             if !(await sendAccepted(sendId)) { refusal = error.localizedDescription }
         }
         guard let refusal else {
@@ -1330,6 +1336,8 @@ final class ChatStore {
         guard caughtUp, let e = editing, e.precondition == nil, !pagingToEdit else { return }
         if let p = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
             editing?.precondition = p
+            // A compaction or reset that came meanwhile is in the new fence: Send asks again.
+            editing?.crossesBoundary = boundary(after: e.historySequence)
             return
         }
         // The replay holds the latest epoch only: an edit of an older one pages back to it first.

@@ -662,22 +662,32 @@ struct ChatView: View {
         } else if m.role == .user {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
+            let onEdit: (() -> Void)? = m.editText == nil || m.sendingId != nil ? nil : {
+                store.beginEdit(m)
+                if store.editing?.messageId == m.id { composerFocus.focus() }
+            }
+            let editDisabled = !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting
             VStack(spacing: 6) {
                 if !shown.text.isEmpty {
                     UserBubble(text: shown.text, sending: m.sendingId != nil, unconfirmed: value.unconfirmed,
-                               onEdit: m.editText == nil || m.sendingId != nil ? nil : {
-                                   store.beginEdit(m)
-                                   if store.editing?.messageId == m.id { composerFocus.focus() }
-                               },
-                               editDisabled: !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting)
+                               onEdit: onEdit, editDisabled: editDisabled)
                 }
-                if !images.isEmpty {
-                    ImageThumbnailRow(parts: images)
-                        .frame(maxWidth: 300, alignment: .trailing)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                VStack(spacing: 6) {
+                    if !images.isEmpty {
+                        ImageThumbnailRow(parts: images)
+                            .frame(maxWidth: 300, alignment: .trailing)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                    ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
                 }
-                ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
-                ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
+                // A message of files only has no bubble: its files carry the Edit action instead.
+                .contextMenu {
+                    if shown.text.isEmpty, let onEdit {
+                        Button(action: onEdit) { Label("Edit", systemImage: "pencil") }
+                            .disabled(editDisabled)
+                    }
+                }
                 if value.unconfirmed { UnconfirmedSendFooter { store.draft.triggerResolution(afterStop: true) } }
             }
         } else {

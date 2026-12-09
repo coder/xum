@@ -257,4 +257,54 @@ struct HistoryEditTests {
         #expect(s.editing?.precondition?["rangeFingerprint"] == "2e5970e6")
         #expect(s.lastError == nil)
     }
+
+    @Test func anEditTheServerKeptBeforeFailingIsDone() async throws {
+        let server = FakeServer()
+        server.failures["workspace/sendMessage"] = APIError.rejected("goal sync failed")
+        server.holdLookups = true
+        let s = await store(server)
+        s.draft.setText("before")
+        s.beginEdit(try message(s, "u0"))
+        s.draft.setText("rewritten")
+        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        let sendId = try #require(server.bodies("workspace/sendMessage").first?["options"]?["sendId"]?.string)
+        server.statuses[sendId] = "accepted"
+        server.releaseLookups()
+        try await send.value
+        #expect(s.editing == nil)
+        #expect(s.draft.text == "before")
+    }
+
+    @Test func anEditThatRemovedEveryFileSaysSo() async throws {
+        let server = FakeServer()
+        let s = await store(server)
+        s.beginEdit(try message(s, "u1"))
+        s.draft.setAttachments([])
+        let send = Task { try await s.send(s.draft.text, attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        server.finishSend()
+        try await send.value
+        #expect(server.bodies("workspace/sendMessage").first?["options"]?["fileParts"] == .array([]))
+    }
+
+    @Test func aBoundaryThatCameMeanwhileAsksOnTheNextSend() async throws {
+        let server = FakeServer()
+        server.failures["workspace/sendMessage"] = APIError.rejected("history-changed")
+        let s = await store(server)
+        s.beginEdit(try message(s, "u0"))
+        #expect(s.editing?.crossesBoundary == false)
+        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        server.finishSend()
+        try await send.value
+
+        s.beginReplay()
+        for row in rows { s.apply(row.setting("type", "message")) }
+        s.apply(["type": "message", "id": "c1", "role": "assistant", "parts": [["type": "text", "text": "summary"]],
+                 "metadata": ["historySequence": 6, "compacted": "user"]])
+        s.apply(["type": "caught-up"])
+        #expect(s.editing?.precondition != nil)
+        #expect(s.editing?.crossesBoundary == true)
+    }
 }
