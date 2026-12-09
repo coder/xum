@@ -1790,7 +1790,10 @@ describe("redactSecretLike", () => {
     // A single-quoted segment outside the argument's quotes holds its quotes as text: one that holds
     // the quote the key's value opens at makes the key's value and what follows it the argument's
     // word, and one that closes before it leaves the count as it was, so behind an odd number the
-    // text behind the blank after the key's value stays.
+    // text behind the blank after the key's value stays. Outside a single-quoted argument's quotes a
+    // double-quoted segment holds its `'` as text, but JSON.stringify escapes `"` and never `'`, so
+    // behind a `"` there the value reads on to its frame's end (Codex's security review of
+    // 3632e6e8a). Inside the argument's quotes a `"` is text, and outside them an escaped quote is.
     it.each(
       [
         [
@@ -1799,6 +1802,18 @@ describe("redactSecretLike", () => {
         ],
         [
           `curl -H "Cookie: a'b"c'd'password="\\nSEKRIT" -o out.txt\nnext line`,
+          `curl -H "Cookie: [redacted] -o out.txt\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a'b"c'd"'password='\\nbar' SEKRIT' https://example.com\nnext line`,
+          `curl -H 'Cookie: [redacted]' https://example.com\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a"b'password='\\nSEKRIT' -o out.txt\nnext line`,
+          `curl -H 'Cookie: [redacted] -o out.txt\nnext line`,
+        ],
+        [
+          `curl -H "Cookie: a"\\"password="\\nSEKRIT" -o out.txt\nnext line`,
           `curl -H "Cookie: [redacted] -o out.txt\nnext line`,
         ],
       ].flatMap(([text, redacted]) => [0, 1, 2].map((layers) => [text, redacted, layers] as const))

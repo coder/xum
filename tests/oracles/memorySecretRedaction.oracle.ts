@@ -567,6 +567,30 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `password="Cookie: a"; curl -H "Cookie: b"":"${s}" -o out.txt`,
     kept: { before: "password=", after: " -o out.txt" },
   },
+  // Outside a single-quoted argument's quotes a double-quoted segment holds its `'` as text, so
+  // the quote behind the segment opens the argument again, and the one the key's value opens at
+  // closes it: the shell glues `\nbar` and the quoted text behind it onto the argument (Codex's
+  // security review of 3632e6e8a). Main's reader read on behind the key's marker.
+  {
+    name: "single-quoted curl cookie holding a key whose quoted value opens at its argument's close behind a double-quoted segment",
+    render: (s) => `curl -H 'Cookie: a'b"c'd"'password='\\nbar' ${s}' https://example.com`,
+    kept: { before: "curl -H 'Cookie: ", after: "' https://example.com" },
+  },
+  // Inside a single-quoted argument's quotes a `"` is text: behind an odd number of the argument's
+  // quotes the key's value is a quoted segment of the word, and the text behind the blank after it
+  // stays.
+  {
+    name: "single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote",
+    render: (s) => `curl -H 'Cookie: a"b'password='\\n${s}' -o out.txt`,
+    kept: { before: "curl -H 'Cookie: ", after: " -o out.txt" },
+  },
+  // Outside the argument's quotes an escaped quote is text, which neither closes nor opens it: the
+  // same.
+  {
+    name: "curl cookie holding a key whose quoted value opens behind its argument's close and an escaped quote",
+    render: (s) => `curl -H "Cookie: a"\\"password="\\n${s}" -o out.txt`,
+    kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
+  },
 ];
 const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
 const API_KEY_PAIR = SHAPES.findIndex((shape) => shape.name === "api key pair");
@@ -613,6 +637,7 @@ const KEYS_AT_ARGUMENT_QUOTES = [
       "curl cookie holding a key whose quoted value opens at its argument's close",
       "curl cookie holding a key whose quoted value opens behind its argument's close",
       "curl cookie holding a key whose quoted value opens at its argument's close behind a single-quoted quote",
+      "curl cookie holding a key whose quoted value opens behind its argument's close and an escaped quote",
     ],
   },
   {
@@ -628,6 +653,13 @@ const KEYS_AT_ARGUMENT_QUOTES = [
       "curl cookie holding a key whose quoted value closes behind its argument's close before a double-quoted segment",
       "curl cookie holding a key whose quoted value closes behind its argument's close before a single-quoted segment",
       "curl cookie holding a key whose quoted value closes behind its argument's close before a quoted segment and a word",
+    ],
+  },
+  {
+    where: "in single-quoted arguments, with double quotes in and behind them",
+    shapes: [
+      "single-quoted curl cookie holding a key whose quoted value opens at its argument's close behind a double-quoted segment",
+      "single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote",
     ],
   },
 ];
@@ -1040,7 +1072,7 @@ oracleProperty({
       "memorySecretRedaction.ts: redactSecretLike's JSDoc (\"Replaces common credential shapes with `[redacted]`\") and the shape comments on STANDALONE_SECRET_PATTERNS, SECRET_KEY_VALUE_PATTERN and the cookie header. The nested key: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word." +
       JSON_AUTHORITY,
     limits:
-      "No word character, `_` or `-` right before a credential (\"ordinary text stays\" owns those that stay readable). No more than two JSON layers. In a curl argument in single quotes, a key's quoted value that opens at the argument's close behind a double-quoted segment that holds a `'`: JSON.stringify escapes `\"` but never `'`, so the depth of a `'` argument, and so which `\"` opens a segment of it, is not known from its quote (the reader pairs a `'` frame's quotes as if no segment held one).",
+      'No word character, `_` or `-` right before a credential ("ordinary text stays" owns those that stay readable). No more than two JSON layers.',
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -1194,8 +1226,9 @@ oracleProperty({
         build: (): NoteHistory => linesOfShapes(KEYS_QUOTED_LIKE_THEIR_FRAMES, layers),
       })),
       // A key's quoted value at a quote of a curl argument's kind, behind an even and an odd number
-      // of them, or inside a single-quoted segment: the value goes whether the shell glues it to the
-      // argument or quotes it as a segment.
+      // of them, inside a single-quoted segment, or behind a double-quoted one in a single-quoted
+      // argument: the value goes whether the shell glues it to the argument or quotes it as a
+      // segment.
       ...KEYS_AT_ARGUMENT_QUOTES.flatMap((group) =>
         [0, 1, 2].map((layers) => ({
           name: `keys at the quotes of curl arguments, ${group.where}, escaped ${layers} times`,
@@ -1551,7 +1584,8 @@ oracleProperty({
       // value starts, a key's quoted value opens at the argument's close, and the text behind the
       // close the key's value reopens stays. Behind an odd number the argument is closed, the key's
       // value is a quoted segment glued to the word, and the text behind the blank after it stays. A
-      // single-quoted segment outside the argument's quotes holds its quotes as text.
+      // single-quoted segment outside the argument's quotes holds its quotes as text, and so does a
+      // double-quoted one outside a single-quoted argument's; an escaped quote is text too.
       ...KEYS_AT_ARGUMENT_QUOTES.flatMap((group) =>
         [0, 1, 2].map((layers) => ({
           name: `keys at the quotes of curl arguments, ${group.where}, before more lines, escaped ${layers} times`,
