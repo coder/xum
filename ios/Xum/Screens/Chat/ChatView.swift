@@ -920,10 +920,10 @@ struct ChatView: View {
                     modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick() }),
                     thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
-                    // The Auto row returns to the agent's fallback model and turns Auto back on.
+                    // The Auto row turns Auto back on and keeps the current model as the fallback.
                     autoRouting: autoRoutingOn,
                     autoActive: autoRoutingOn && selection.autoModel,
-                    onPickAuto: { pickedModel = nil; selection.autoModel = true; rememberPick() },
+                    onPickAuto: { selection.autoModel = true; rememberPick() },
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
                     contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },

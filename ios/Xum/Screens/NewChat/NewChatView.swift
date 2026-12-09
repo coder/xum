@@ -32,7 +32,7 @@ struct NewChatView: View {
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
-    /// The user picked Auto routing in the composer: overrides an agent default that names a model.
+    /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
     @State private var pickedAutoModel = false
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
     @State private var agents: [AgentDescriptor]?
@@ -98,7 +98,7 @@ struct NewChatView: View {
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
                     autoRouting: autoRoutingOn,
                     autoActive: autoRoutingOn && selection.autoModel,
-                    onPickAuto: { pickedModel = nil; pickedAutoModel = true },
+                    onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
                     ready: ready, onSend: { Task { await send() } }, onStop: {}
                 )
@@ -347,7 +347,7 @@ struct NewChatView: View {
     }
 
     /// The scoped creation defaults (no saved bucket yet), resolved again for each agent, project
-    /// and Scratch scope; a pick ends Auto for its dimension.
+    /// and Scratch scope; a pick ends Auto for its dimension, picking Auto re-enables it.
     private var selection: AgentDefaults.Selection {
         var s = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: startFrom == .scratch ? nil : selectedPath,
                                         bases: AgentDescriptor.bases(agents), saved: nil)
