@@ -7,6 +7,7 @@ import { afterEach, beforeEach } from "bun:test";
 
 import type { BackgroundHandle } from "@/node/runtime/Runtime";
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
+import type { DeliveredWakeRecord } from "@/node/services/bashMonitorWakeReconciler";
 
 import { watcherOwnerLease, type WatcherOwnerLease } from "./watcherOwnerLease";
 import { WatcherReconciler, type WatcherWorkspaceState } from "./watcherReconciler";
@@ -116,12 +117,18 @@ export interface Harness {
     held?: Promise<void>;
     offers: number;
     acceptTwice?: boolean;
+    /** Each delivery reports that a compaction for its wakes started. */
+    prepare?: boolean;
+    /** Xum exits after a delivery wrote its wake row and before the row's turn accepted it. */
+    crashAfterRow?: boolean;
   };
   workspace: { state: WatcherWorkspaceState };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
   /** Timers the reconciler armed and has not cancelled; a test fires them. */
   timers: Set<{ fn: () => void; ms: number }>;
+  /** The wake records of the rows delivered so far, shared across a restart. */
+  transcript: DeliveredWakeRecord[];
   /**
    * Resolve once that many deliveries were offered, called their acceptance (which may still be
    * writing), or finished it: signalled, never polled.
@@ -198,7 +205,9 @@ function recordedLease(lease: WatcherOwnerLease, onRelease: () => void): Watcher
 }
 
 /** `lease`: the reconciler runs watchers only while it holds the temp dir's owner lease. */
-export function createHarness(options: { lease?: boolean } = {}): Harness {
+export function createHarness(
+  options: { transcript?: DeliveredWakeRecord[]; now?: number; lease?: boolean } = {}
+): Harness {
   const store = new WatcherStore({ sessionsDir: root });
   const processes = new FakeProcesses();
   const launches: string[] = [];
@@ -216,7 +225,8 @@ export function createHarness(options: { lease?: boolean } = {}): Harness {
   const accepted = signalledCount();
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
-  let now = T0;
+  const transcript = options.transcript ?? [];
+  let now = options.now ?? T0;
   const timers = new Set<{ fn: () => void; ms: number }>();
   const reconciler = new WatcherReconciler({
     store,
@@ -252,6 +262,8 @@ export function createHarness(options: { lease?: boolean } = {}): Harness {
     deliverWake: async (workspaceId, prompt, metadata, onAccepted, wakeContext) => {
       deliver.offers++;
       offered.bump();
+      wakeContexts.push(wakeContext);
+      if (deliver.prepare === true) await wakeContext.onContextPrepared();
       if (deliver.outcome === "deferred") return "deferred";
       await deliver.held;
       offeredWakes.push(
@@ -264,7 +276,10 @@ export function createHarness(options: { lease?: boolean } = {}): Harness {
       // What the model reads: the prompt and the matched lines its tool result carries.
       wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
       wakeCards.push(metadata.records);
-      wakeContexts.push(wakeContext);
+      transcript.push(
+        ...metadata.records.map(({ processId, wakeUpdatedAt }) => ({ processId, wakeUpdatedAt }))
+      );
+      if (deliver.crashAfterRow === true) return "in-flight";
       const acceptance = onAccepted();
       accepting.bump();
       await acceptance;
@@ -273,6 +288,7 @@ export function createHarness(options: { lease?: boolean } = {}): Harness {
       accepted.bump();
       return "in-flight";
     },
+    deliveredWakes: () => Promise.resolve(transcript),
     timeline: {
       record: (_workspaceId, draft) => {
         if (draft.kind === "watcher.ended") {
@@ -308,6 +324,7 @@ export function createHarness(options: { lease?: boolean } = {}): Harness {
       now = ms;
     },
     timers,
+    transcript,
     deliveries: {
       offered: (count) => offered.reached(count),
       accepting: (count) => accepting.reached(count),

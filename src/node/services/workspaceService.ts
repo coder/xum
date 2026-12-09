@@ -480,6 +480,10 @@ import {
   type WatcherReconciler,
   type WatcherWorkspaceState,
 } from "@/node/services/watchers/watcherReconciler";
+import {
+  WATCHER_WAKE_SYSTEM_INSTRUCTION,
+  type WatcherWakeContext,
+} from "@/node/services/watchers/watcherWakePrompt";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -569,6 +573,8 @@ import {
   upsertSubagentTranscriptArtifactIndexEntry,
 } from "@/node/services/subagentTranscriptArtifacts";
 import { getErrorMessage } from "@/common/utils/errors";
+import { promptCacheWarmUntil } from "@/common/utils/tokens/cacheHealth";
+import { readUsageTokens, type AiSdkUsageLike } from "@/common/utils/tokens/usageHelpers";
 import type { PlanReviewError } from "@/common/types/errors";
 import type { PlanReviewState } from "@/common/utils/planReview/planReviewState";
 import {
@@ -888,6 +894,51 @@ interface HeartbeatExecutionRequest {
   firingStale: () => boolean;
   /** Records heartbeat.dispatched once, when the heartbeat's send is accepted. */
   onAccepted: () => void;
+}
+
+/** A finished model turn: a row without duration (streaming, legacy, synthetic) vouches for no request. */
+function finishedModelTurn(
+  message: MuxMessage
+): { timestamp: number; lastStepStartedAt?: number; model: string } | undefined {
+  const meta = message.role === "assistant" ? message.metadata : undefined;
+  if (meta?.duration == null || meta.timestamp == null || meta.model == null) return undefined;
+  return {
+    timestamp: meta.timestamp,
+    lastStepStartedAt: meta.lastStepStartedAt,
+    model: meta.model,
+  };
+}
+
+/** How many history rows a prompt cache check reads back at most; past them it reads cold. */
+const PROMPT_CACHE_SCAN_MAX_ROWS = 1_000;
+
+/** Until when the prompt cache of `message` stays warm, when it is a finished model turn. */
+function modelTurnWarmUntil(message: MuxMessage): number | undefined {
+  const turn = finishedModelTurn(message);
+  if (turn == null) return undefined;
+  const usage = message.metadata?.usage;
+  const cacheCreate1h =
+    usage != null ? readUsageTokens(usage, message.metadata?.providerMetadata).cacheCreate1h : 0;
+  return promptCacheWarmUntil({
+    timestamp: turn.timestamp,
+    lastStepStartedAt: turn.lastStepStartedAt,
+    modelString: turn.model,
+    cacheCreate1h,
+  });
+}
+
+/** A send that first compacts or resets the context: a heartbeat or a durable watcher wake. */
+interface ContextModeDispatch {
+  /** Names the sender in errors and logs. */
+  label: string;
+  followUp: CompactionFollowUpRequest;
+  resetBoundaryText: string;
+  compactingStatus: { emoji: string; message: string };
+  /** True once the send must not start. */
+  admissionStale?: () => boolean;
+  onAccepted: () => Promise<void> | void;
+  /** Runs once the follow-up's own row is durable, even if its stream then fails to start. */
+  onFollowUpAccepted?: () => Promise<void>;
 }
 
 type WorktreeArchiveSnapshotLifecycleService = Pick<
@@ -2463,6 +2514,24 @@ function extractUserPromptText(message: MuxMessage): string {
 }
 
 /**
+ * The send options with the wake's system instruction added once: options carried over from an
+ * earlier wake turn (a delegated continuation's) may hold it already.
+ */
+function withWakeSystemInstruction(
+  options: SendMessageOptions,
+  dispatch: Pick<BashMonitorWakeDispatch, "systemInstruction">
+): SendMessageOptions {
+  const added = dispatch.systemInstruction;
+  const existing = options.additionalSystemInstructions;
+  if (added == null || existing?.includes(added) === true) return options;
+  return {
+    ...options,
+    additionalSystemInstructions:
+      existing != null && existing.trim() !== "" ? `${existing}\n\n${added}` : added,
+  };
+}
+
+/**
  * Canonical whitelist for options replayed from a persisted delegated-turn row
  * (see getDelegatedTurnContinuationSendOptions). History metadata stores
  * retrySendOptions as an untyped blob, so a malformed or tampered row must be
@@ -3120,7 +3189,7 @@ export class WorkspaceService
    * window the model sees. A failed read rejects so the reconciler holds dispatch in its retry
    * backoff instead of risking a duplicate row.
    */
-  private async listDeliveredBashMonitorWakes(
+  async listDeliveredBashMonitorWakes(
     ownerWorkspaceId: string,
     sinceMs: number
   ): Promise<readonly DeliveredWakeRecord[]> {
@@ -3254,6 +3323,22 @@ export class WorkspaceService
     });
   }
 
+  /** True when the owner is busy; a turn that will end retries the wake after idle. */
+  private deferBashMonitorWakeWhileBusy(ownerWorkspaceId: string): boolean {
+    const hasPendingTurn = this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId);
+    // Pending mid-stream compaction counts as turn work: the session reads idle between the
+    // stopped stream and its compaction request, which the session sends directly.
+    const hasSessionBackedBusyState =
+      this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true;
+    // Cancelable attention must not cut a turn that can consume it in its current tool call.
+    // Keep it outside the queue so later manual tool-end input cannot be held behind it.
+    if (hasPendingTurn || hasSessionBackedBusyState) {
+      this.scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId);
+      return true;
+    }
+    return this.aiService.isStreaming(ownerWorkspaceId);
+  }
+
   /** Idle/eligibility checks for a wake dispatch; runs under the owner's history lock. */
   private async gateBashMonitorWake(
     dispatch: BashMonitorWakeDispatch
@@ -3273,21 +3358,7 @@ export class WorkspaceService
     ) {
       return "deferred";
     }
-    const hasPendingTurn = this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId);
-    // Pending mid-stream compaction counts as turn work: the session reads idle between the
-    // stopped stream and its compaction request, which the session sends directly.
-    const hasSessionBackedBusyState =
-      this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true;
-    const hasAiServiceStream = this.aiService.isStreaming(ownerWorkspaceId);
-    // Cancelable attention must not cut a turn that can consume it in its current tool call.
-    // Keep it outside the queue so later manual tool-end input cannot be held behind it.
-    if (hasPendingTurn || hasSessionBackedBusyState) {
-      this.scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId);
-      return "deferred";
-    }
-    if (hasAiServiceStream) {
-      return "deferred";
-    }
+    if (this.deferBashMonitorWakeWhileBusy(ownerWorkspaceId)) return "deferred";
     // Retained Stop waits for manual replacement; an already-idle retry would spin.
     if (await this.sessions.get(ownerWorkspaceId)?.isAutomaticSendBlocked()) return "deferred";
     const sendOptions =
@@ -3318,35 +3389,40 @@ export class WorkspaceService
   }> {
     const ownerWorkspaceId = dispatch.ownerWorkspaceId;
     let accepted = false;
-    const send = this.sendMessage(ownerWorkspaceId, message, options, {
-      acceptanceOrigin: "automatic",
-      agentInitiated: true,
-      ...internal,
-      // A wake never queues (see gateBashMonitorWake), even when the continuation found the
-      // workspace busy after the gate: the failed send defers the wake and retries after idle.
-      requireIdle: true,
-      skipAutoResumeReset: true,
-      synthetic: true,
-      cancelSignal: dispatch.cancelSignal,
-      withdrawAcceptedOnCancel: true,
-      onAccepted: async () => {
-        await internal?.onAccepted?.();
-        accepted = true;
-        await dispatch.onAccepted();
-        this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
-      },
-      onAcceptedPreStreamFailure: async (error) => {
-        await internal?.onAcceptedPreStreamFailure?.(error);
-        if (accepted) await dispatch.onAccepted();
-      },
-      onCanceled: async (reason) => {
-        await internal?.onCanceled?.(reason);
-        if (!accepted) {
-          await dispatch.onDeferred();
-          this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
-        }
-      },
-    });
+    const send = this.sendMessage(
+      ownerWorkspaceId,
+      message,
+      withWakeSystemInstruction(options, dispatch),
+      {
+        acceptanceOrigin: "automatic",
+        agentInitiated: true,
+        ...internal,
+        // A wake never queues (see gateBashMonitorWake), even when the continuation found the
+        // workspace busy after the gate: the failed send defers the wake and retries after idle.
+        requireIdle: true,
+        skipAutoResumeReset: true,
+        synthetic: true,
+        cancelSignal: dispatch.cancelSignal,
+        withdrawAcceptedOnCancel: true,
+        onAccepted: async () => {
+          await internal?.onAccepted?.();
+          accepted = true;
+          await dispatch.onAccepted();
+          this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
+        },
+        onAcceptedPreStreamFailure: async (error) => {
+          await internal?.onAcceptedPreStreamFailure?.(error);
+          if (accepted) await dispatch.onAccepted();
+        },
+        onCanceled: async (reason) => {
+          await internal?.onCanceled?.(reason);
+          if (!accepted) {
+            await dispatch.onDeferred();
+            this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
+          }
+        },
+      }
+    );
     // Published so a hard Stop that withdraws this wake can join it (see interruptStream).
     this.inFlightBashMonitorWakeSendsByOwner.set(ownerWorkspaceId, send);
     let result: Awaited<typeof send>;
@@ -3396,6 +3472,7 @@ export class WorkspaceService
   private refinePassCanceller?: { cancelInFlightRefinePass(workspaceId: string): Promise<void> };
   /** Prompt-cache keep-warm: a history change that replaces the prompt drops its prefix. */
   private promptCacheKeepWarm?: { forget(workspaceId: string): void };
+  private readonly promptCacheRefreshWarmUntil = new Map<string, number>();
   /** Aborts a running status page agent pass before removal deletes the session dir; wired post-construction. */
   private statusPageAgentCanceller: { cancelInFlightPass(workspaceId: string): Promise<void> } = {
     cancelInFlightPass: () => Promise.resolve(),
@@ -3437,16 +3514,161 @@ export class WorkspaceService
     workspaceId: string,
     prompt: string,
     muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
-    onAccepted: () => Promise<void>
+    onAccepted: () => Promise<void>,
+    wakeContext: WatcherWakeContext
   ): Promise<BashMonitorWakeDispatchOutcome> {
-    return this.dispatchBashMonitorWake({
+    const context = wakeContext.mode;
+    const dispatch: BashMonitorWakeDispatch = {
       ownerWorkspaceId: workspaceId,
       prompt,
       muxMetadata,
+      systemInstruction: WATCHER_WAKE_SYSTEM_INSTRUCTION,
       cancelSignal: new AbortController().signal,
       onAccepted,
       onDeferred: () => Promise.resolve(),
+    };
+    // A busy workspace keeps the wake owed before any history read.
+    if (this.deferBashMonitorWakeWhileBusy(workspaceId)) return "deferred";
+    // While the prompt cache is warm the full context costs little: reset or compact only a cold
+    // one. An inactive sub-agent's wake must reactivate its task, which only the plain path does.
+    // A compaction for this wake already ran when its context is prepared: the compacted context
+    // reads cold.
+    if (
+      context === "normal" ||
+      wakeContext.contextPrepared ||
+      this.isInactiveAgentTask(workspaceId) ||
+      (await this.isPromptCacheWarm(workspaceId))
+    ) {
+      return this.dispatchBashMonitorWake(dispatch);
+    }
+    const shrunk = await this.bashMonitorHistoryLocks.withLock(workspaceId, () =>
+      this.shrinkContextForWatcherWake(dispatch, wakeContext)
+    );
+    // The wake follows the compaction, or skips it, as its own turn through the same gate as any
+    // wake, which reads the send options of the current turn at send time.
+    return shrunk === "send" ? this.dispatchBashMonitorWake(dispatch) : shrunk;
+  }
+
+  /**
+   * Compacts or resets a cold context for a watcher wake; runs under the owner's history lock.
+   * The wake stays owed until its own turn is accepted: a follow-up the workspace skipped because
+   * it was no longer idle never fires, and its wake must not be lost with it.
+   */
+  private async shrinkContextForWatcherWake(
+    dispatch: BashMonitorWakeDispatch,
+    wakeContext: WatcherWakeContext
+  ): Promise<BashMonitorWakeDispatchOutcome | "send"> {
+    const workspaceId = dispatch.ownerWorkspaceId;
+    const gate = await this.gateBashMonitorWake(dispatch);
+    if (typeof gate === "string") return gate;
+    // An open delegated turn keeps its context: a compaction would send the wake after it under
+    // options no longer bound to that turn, and a reset boundary would hide the turn's
+    // correlation, so the wake would settle the parent's handle as interrupted.
+    if (await this.hasOpenDelegatedTurn(workspaceId)) return "send";
+    const label = "watcher wake";
+    // The wake row is durable once its follow-up is accepted: a turn that then fails to start
+    // retries on its own, and the wake must not be owed (and sent) again.
+    let accepted = false;
+    const onFollowUpAccepted = async () => {
+      accepted = true;
+      await dispatch.onAccepted();
+    };
+    try {
+      if (wakeContext.mode === "compact") {
+        await this.dispatchCompactionBeforeFollowUp(workspaceId, {
+          label,
+          compactingStatus: { emoji: "👀", message: "Compacting before a watcher wake..." },
+          onAccepted: () => wakeContext.onContextPrepared(),
+        });
+        return "send";
+      }
+      const dispatched = await this.dispatchAfterResetBoundary(workspaceId, {
+        label,
+        followUp: {
+          text: dispatch.prompt,
+          model: gate.sendOptions.model,
+          agentId: gate.sendOptions.agentId,
+          ...pickPreservedSendOptions(withWakeSystemInstruction(gate.sendOptions, dispatch)),
+          agentInitiated: true,
+          muxMetadata: dispatch.muxMetadata,
+          dispatchOptions: { requireIdle: true },
+        },
+        resetBoundaryText: wakeContext.resetBoundaryText,
+        onAccepted: () => undefined,
+        onFollowUpAccepted,
+      });
+      if (!dispatched) {
+        this.scheduleBashMonitorWakeReconcileAfterIdle(workspaceId);
+        return "deferred";
+      }
+    } catch (error: unknown) {
+      if (accepted) {
+        log.warn("Watcher wake turn failed after acceptance", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        return "in-flight";
+      }
+      log.info("Watcher wake deferred", { workspaceId, error: getErrorMessage(error) });
+      return "deferred";
+    }
+    if (!accepted) await dispatch.onAccepted();
+    return "in-flight";
+  }
+
+  /** Whether a delegated workspace turn is still open (see getDelegatedTurnContinuationSendOptions). */
+  private async hasOpenDelegatedTurn(workspaceId: string): Promise<boolean> {
+    const history = await this.historyService.getHistoryFromLatestBoundary(workspaceId);
+    return history.success && inheritOpenWorkspaceTurnMetadata(history.data) != null;
+  }
+
+  /** A reported or interrupted sub-agent, whose wake reactivates its task. */
+  private isInactiveAgentTask(workspaceId: string): boolean {
+    const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    return (
+      workspace?.parentWorkspaceId != null &&
+      (workspace.taskStatus === "reported" || workspace.taskStatus === "interrupted")
+    );
+  }
+
+  /**
+   * Whether the workspace's prompt cache is still warm: from its last model turn, or from a
+   * keep-warm refresh of that prefix since.
+   */
+  private async isPromptCacheWarm(workspaceId: string): Promise<boolean> {
+    const refreshedUntil = this.promptCacheRefreshWarmUntil.get(workspaceId);
+    if (refreshedUntil != null && Date.now() < refreshedUntil) return true;
+    // Rows without a model request (plan-review records) can follow the last turn in
+    // any number, so the scan pages backward to that turn, up to a bound.
+    let scanned = 0;
+    let warmUntil: number | undefined;
+    const read = await this.historyService.iterateFullHistory(workspaceId, "backward", (rows) => {
+      // Each chunk is newest first.
+      for (const row of rows) {
+        warmUntil = modelTurnWarmUntil(row);
+        if (warmUntil != null) return false;
+      }
+      scanned += rows.length;
+      return scanned < PROMPT_CACHE_SCAN_MAX_ROWS;
     });
+    return read.success && warmUntil != null && Date.now() < warmUntil;
+  }
+
+  /** Records a keep-warm refresh of the workspace's cached prefix, which keeps it warm. */
+  recordPromptCacheRefresh(
+    workspaceId: string,
+    modelString: string,
+    usage: AiSdkUsageLike,
+    providerMetadata: Record<string, unknown>
+  ): void {
+    this.promptCacheRefreshWarmUntil.set(
+      workspaceId,
+      promptCacheWarmUntil({
+        timestamp: Date.now(),
+        modelString,
+        cacheCreate1h: readUsageTokens(usage, providerMetadata).cacheCreate1h,
+      })
+    );
   }
 
   /**
@@ -4230,6 +4452,7 @@ export class WorkspaceService
    */
   private forgetPromptCachePrefix(workspaceId: string): void {
     this.promptCacheKeepWarm?.forget(workspaceId);
+    this.promptCacheRefreshWarmUntil.delete(workspaceId);
   }
 
   /**
@@ -21519,42 +21742,77 @@ export class WorkspaceService
       agentId: heartbeatRequest.sendOptions.agentId,
     });
 
-    switch (heartbeatRequest.contextMode) {
-      case "normal":
-        await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
-        return;
-      case "compact":
-        await this.dispatchHeartbeatCompactionRequest(workspaceId, heartbeatRequest);
-        return;
-      case "reset": {
-        const appendResult = await session.appendHeartbeatContextResetBoundary({
-          boundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
-          pendingFollowUp: heartbeatRequest.followUp,
-          // Re-checked across the append's awaits, up to the boundary's publication.
-          heartbeatOff: heartbeatRequest.firingStale,
-        });
-        if (!appendResult.success) {
-          throw new Error(`Failed to execute heartbeat: ${appendResult.error}`);
-        }
-        // The published boundary is this heartbeat's first effect.
-        heartbeatRequest.onAccepted();
+    if (heartbeatRequest.contextMode === "normal") {
+      await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
+      return;
+    }
+    await this.dispatchWithContextMode(workspaceId, heartbeatRequest.contextMode, {
+      label: "heartbeat",
+      followUp: heartbeatRequest.followUp,
+      resetBoundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
+      compactingStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      // The compaction or the reset boundary is the heartbeat's work: refuse it once the
+      // heartbeat is off. A compaction's follow-up turn is re-checked at its own dispatch.
+      admissionStale: heartbeatRequest.firingStale,
+      onAccepted: heartbeatRequest.onAccepted,
+    });
+  }
 
-        const dispatched = await session.dispatchPendingCompactionFollowUpIfNeeded(
-          appendResult.data.summaryMessageId
-        );
-        if (!dispatched) {
-          log.info("Skipped heartbeat follow-up after reset boundary", {
-            workspaceId,
-            contextMode: heartbeatRequest.contextMode,
-          });
-        }
+  /**
+   * Sends a follow-up after shrinking the context: "compact" summarizes the history first,
+   * "reset" appends a boundary the model sees as the start of the context. Shared by
+   * heartbeats and durable watcher wakes; both refuse a busy workspace and never queue.
+   */
+  private async dispatchWithContextMode(
+    workspaceId: string,
+    mode: Exclude<HeartbeatContextMode, "normal">,
+    dispatch: ContextModeDispatch
+  ): Promise<void> {
+    switch (mode) {
+      case "compact":
+        await this.dispatchCompactionBeforeFollowUp(workspaceId, dispatch);
         return;
-      }
+      case "reset":
+        await this.dispatchAfterResetBoundary(workspaceId, dispatch);
+        return;
       default: {
-        const exhaustiveContextMode: never = heartbeatRequest.contextMode;
-        throw new Error(`Unhandled heartbeat context mode: ${String(exhaustiveContextMode)}`);
+        const exhaustiveContextMode: never = mode;
+        throw new Error(`Unhandled context mode: ${String(exhaustiveContextMode)}`);
       }
     }
+  }
+
+  /**
+   * Appends the reset boundary, then sends the follow-up after it. Returns false when the
+   * follow-up was skipped (the workspace was no longer idle); it never fires later.
+   */
+  private async dispatchAfterResetBoundary(
+    workspaceId: string,
+    dispatch: Omit<ContextModeDispatch, "compactingStatus">
+  ): Promise<boolean> {
+    const session = this.getOrCreateSession(workspaceId);
+    const appendResult = await session.appendHeartbeatContextResetBoundary({
+      boundaryText: dispatch.resetBoundaryText,
+      pendingFollowUp: dispatch.followUp,
+      // Re-checked across the append's awaits, up to the boundary's publication.
+      heartbeatOff: dispatch.admissionStale,
+    });
+    if (!appendResult.success) {
+      throw new Error(`Failed to execute ${dispatch.label}: ${appendResult.error}`);
+    }
+    // The published boundary is the send's first effect.
+    await dispatch.onAccepted();
+
+    const { summaryMessageId } = appendResult.data;
+    const dispatched = await (dispatch.onFollowUpAccepted == null
+      ? session.dispatchPendingCompactionFollowUpIfNeeded(summaryMessageId)
+      : session.dispatchPendingCompactionFollowUpIfNeeded(summaryMessageId, false, {
+          onAccepted: dispatch.onFollowUpAccepted,
+        }));
+    if (!dispatched) {
+      log.info(`Skipped ${dispatch.label} follow-up after reset boundary`, { workspaceId });
+    }
+    return dispatched;
   }
 
   private async buildHeartbeatRequest(
@@ -21729,9 +21987,11 @@ export class WorkspaceService
     }
   }
 
-  private async dispatchHeartbeatCompactionRequest(
+  private async dispatchCompactionBeforeFollowUp(
     workspaceId: string,
-    heartbeatRequest: HeartbeatExecutionRequest
+    dispatch: Omit<ContextModeDispatch, "followUp" | "resetBoundaryText"> & {
+      followUp?: CompactionFollowUpRequest;
+    }
   ): Promise<void> {
     const compactionSendOptions = await this.buildIdleCompactionSendOptions(workspaceId);
     const compactionMuxMetadata: MuxMessageMetadata = {
@@ -21740,16 +22000,16 @@ export class WorkspaceService
       commandPrefix: "/compact",
       parsed: {
         model: compactionSendOptions.model,
-        followUpContent: heartbeatRequest.followUp,
+        followUpContent: dispatch.followUp,
       },
       requestedModel: compactionSendOptions.model,
       source: "idle-compaction",
-      displayStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      displayStatus: dispatch.compactingStatus,
     };
 
     const sendResult = await this.sendMessage(
       workspaceId,
-      buildCompactionMessageText({ followUpContent: heartbeatRequest.followUp }),
+      buildCompactionMessageText({ followUpContent: dispatch.followUp }),
       {
         ...compactionSendOptions,
         muxMetadata: compactionMuxMetadata,
@@ -21759,16 +22019,14 @@ export class WorkspaceService
         skipAutoResumeReset: true,
         synthetic: true,
         requireIdle: true,
-        // The compaction itself is the heartbeat's work: refuse it once the heartbeat is off.
-        // Its follow-up heartbeat turn is re-checked at its own dispatch (AgentSession).
-        admissionStale: heartbeatRequest.firingStale,
-        onAccepted: heartbeatRequest.onAccepted,
+        admissionStale: dispatch.admissionStale,
+        onAccepted: dispatch.onAccepted,
       }
     );
 
     if (!sendResult.success) {
       throw new Error(
-        `Failed to execute heartbeat: ${this.formatSendMessageError(sendResult.error)}`
+        `Failed to execute ${dispatch.label}: ${this.formatSendMessageError(sendResult.error)}`
       );
     }
   }

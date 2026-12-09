@@ -5,6 +5,7 @@ import type {
   BackgroundProcessManager,
   MonitorMatchPayload,
 } from "@/node/services/backgroundProcessManager";
+import { wakeKey, type DeliveredWakeRecord } from "@/node/services/bashMonitorWakeReconciler";
 import { log } from "@/node/services/log";
 import type { TimelineRecorder } from "@/node/services/timelineRecorder";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
@@ -88,6 +89,8 @@ export interface WatcherReconcilerDeps {
     onAccepted: () => Promise<void>,
     wakeContext: WatcherWakeContext
   ): Promise<"in-flight" | "deferred">;
+  /** The wake records of the transcript's wake rows written since `sinceMs`. */
+  deliveredWakes(workspaceId: string, sinceMs: number): Promise<readonly DeliveredWakeRecord[]>;
   /** Records a "watcher.ended" row, the one trace of an end that wakes nobody. */
   timeline?: Pick<TimelineRecorder, "record">;
   clock?: HostClock;
@@ -145,8 +148,11 @@ export class WatcherReconciler {
   private readonly deliveries = new Set<Promise<void>>();
   /** arm() and stop() calls in flight, joined by shutdown: one may still wait for the lease. */
   private readonly admissions = new Set<Promise<void>>();
+  /** Only a wake owed before this instance can have a row that no acceptance removed. */
+  private readonly constructedAtMs: number;
 
   constructor(private readonly deps: WatcherReconcilerDeps) {
+    this.constructedAtMs = this.now();
     // Subscribed at once, not in start(): a headless server takes turns before its startup
     // housekeeping starts the reconciler, and a watcher armed then must not lose its matches.
     deps.processes.on("change", this.onProcessChange);
@@ -842,7 +848,11 @@ export class WatcherReconciler {
   }
 
   private async deliverClaimed(workspaceId: string, ids: Set<string>): Promise<void> {
-    const file = await this.claimOwedWakes(workspaceId, ids);
+    let file = await this.claimOwedWakes(workspaceId, ids);
+    if (file != null && (await this.acceptDeliveredRows(workspaceId, file.wakes))) {
+      ids.clear();
+      file = await this.claimOwedWakes(workspaceId, ids);
+    }
     // A shutdown since the claim: the wakes stay owed for the next owner.
     if (file == null || this.disposed) return;
     const wakes = file.wakes;
@@ -851,8 +861,50 @@ export class WatcherReconciler {
       buildWatcherWakePrompt(wakes, wakeCapsReached(file, wakes, this.now())),
       buildWatcherWakeMetadata(wakes),
       () => this.acceptWakes(workspaceId, ids),
-      watcherWakeContext(wakes)
+      watcherWakeContext(wakes, () => this.markContextPrepared(workspaceId, ids))
     );
+  }
+
+  /**
+   * Accepts the owed wakes the transcript already has a row for, and tells whether there were any.
+   * Xum can exit after a wake's row is written and before its turn accepts it (a reset boundary
+   * published before its follow-up is sent, which startup recovery then sends without the
+   * acceptance). Checked on each offer, not cached, so a row that recovery writes later still
+   * counts.
+   */
+  private async acceptDeliveredRows(
+    workspaceId: string,
+    wakes: readonly WatcherWake[]
+  ): Promise<boolean> {
+    // Persisted ages are unvalidated: an unparseable one counts as recovered.
+    const ages = wakes.map((wake) => Date.parse(wake.createdAt));
+    const recovered = ages.filter((ms) => !(ms >= this.constructedAtMs));
+    if (recovered.length === 0) return false;
+    const sinceMs = recovered.every(Number.isFinite) ? Math.min(...recovered) : -Infinity;
+    const rows = await this.deps.deliveredWakes(workspaceId, sinceMs);
+    const keyOf = (row: DeliveredWakeRecord) =>
+      row.processId != null && row.wakeUpdatedAt != null
+        ? wakeKey(row.processId, row.wakeUpdatedAt)
+        : undefined;
+    const inTranscript = new Set(rows.map(keyOf));
+    // The records map the wakes one to one, with the identity each wake row carries.
+    const records = buildWatcherWakeMetadata(wakes).records;
+    const delivered = wakes.filter((_, index) => {
+      const key = keyOf(records[index]);
+      return key != null && inTranscript.has(key);
+    });
+    if (delivered.length === 0) return false;
+    await this.acceptWakes(workspaceId, new Set(delivered.map((wake) => wake.id)));
+    return true;
+  }
+
+  /** A compaction for these offered wakes started; see WatcherWake.contextPrepared. */
+  private async markContextPrepared(workspaceId: string, ids: ReadonlySet<string>): Promise<void> {
+    await this.deps.store.update(workspaceId, (current) => {
+      for (const wake of current.wakes) {
+        if (ids.has(wake.id)) wake.contextPrepared = true;
+      }
+    });
   }
 
   /** A turn accepted these owed wakes: they leave the ledger and count toward the wake caps. */

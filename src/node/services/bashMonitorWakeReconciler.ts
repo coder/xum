@@ -109,6 +109,8 @@ export interface BashMonitorWakeDispatch {
   ownerWorkspaceId: string;
   prompt: string;
   muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>;
+  /** Added once to the wake turn's system instructions, after any its send options carry. */
+  systemInstruction?: string;
   cancelSignal: AbortSignal;
   onAccepted(): Promise<void>;
   onDeferred(): Promise<void>;
@@ -200,7 +202,7 @@ function wakeUpdatedAt(signal: DerivedSignal): string {
   );
 }
 
-function wakeKey(processId: string, updatedAt: string): string {
+export function wakeKey(processId: string, updatedAt: string): string {
   return processId + "\u0000" + updatedAt;
 }
 

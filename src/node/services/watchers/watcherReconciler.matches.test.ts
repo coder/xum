@@ -85,6 +85,33 @@ describe("WatcherReconciler matches", () => {
     }
   });
 
+  test("a match that merges into a wake whose context a delivery prepared keeps it prepared", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(
+        WORKSPACE,
+        armInput({ monitor: MONITOR, wake: { context: "compact" } })
+      );
+      h.deliver.outcome = "deferred";
+      h.deliver.prepare = true;
+      emitMatch(h, "bash_ci_1", ["FAIL 1"], 1);
+      await h.reconciler.drain();
+      h.deliver.prepare = false;
+      emitMatch(h, "bash_ci_1", ["FAIL 2"], 2);
+      await h.reconciler.drain();
+      h.deliver.outcome = "in-flight";
+      await h.reconciler.reconcile(WORKSPACE);
+      await h.deliveries.accepted(1);
+
+      expect(h.wakes).toHaveLength(1);
+      expect(h.wakes[0]).toContain("FAIL 1\nFAIL 2");
+      expect(h.wakeContexts.at(-1)?.contextPrepared).toBe(true);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
   test("a busy workspace owes one wake per watcher, keeping only the newest matched lines", async () => {
     const h = createHarness();
     await h.reconciler.start();
@@ -458,6 +485,7 @@ describe("WatcherReconciler with a real BackgroundProcessManager", () => {
         },
       },
       workspaceState: () => "active",
+      deliveredWakes: () => Promise.resolve([]),
       deliverWake: async (_workspaceId, _prompt, metadata, onAccepted) => {
         deliveries.push(metadata);
         await onAccepted();

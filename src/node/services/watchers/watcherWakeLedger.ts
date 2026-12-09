@@ -89,6 +89,7 @@ function absorbEmptied(target: WatcherWake, emptied: WatcherWake): void {
   target.dropped += emptied.dropped;
   const firstRun = Math.min(target.firstRun ?? target.run, emptied.firstRun ?? emptied.run);
   if (firstRun < target.run) target.firstRun = firstRun;
+  if (emptied.contextPrepared === true) target.contextPrepared = true;
 }
 
 /**
@@ -165,6 +166,8 @@ export function addOwedWake(
     dropped: merged.dropped + bounded.dropped + owing.extraDropped,
     firstRun: file.wakes[index]?.firstRun,
   });
+  // The compaction already started for the wake it extends; its new lines need no second one.
+  if (file.wakes[index]?.contextPrepared === true) wake.contextPrepared = true;
   // The merged wake moves to the end: capOwedLines drops lines in array order, and its new lines
   // are the newest owed output.
   if (index !== -1) file.wakes.splice(index, 1);

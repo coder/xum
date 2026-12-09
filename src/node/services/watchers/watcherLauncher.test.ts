@@ -238,6 +238,7 @@ describe("WatcherLauncher", () => {
       processes: manager,
       launcher: new WatcherLauncher(launcherDeps(manager.spawn.bind(manager))),
       workspaceState: () => "active",
+      deliveredWakes: () => Promise.resolve([]),
       deliverWake: () => Promise.resolve("deferred"),
     });
     await reconciler.start();

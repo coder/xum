@@ -259,4 +259,36 @@ describe("WatcherReconciler end and scheduled-check wakes", () => {
 
     expect(h.wakeContexts.map((context) => context.mode)).toEqual([row.mode]);
   });
+
+  test("a wake whose row was written before a crash is not offered again after the restart", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+    before.processes.exit("bash_ci_1", 0);
+    before.deliver.crashAfterRow = true;
+    await before.reconciler.reconcile(WORKSPACE);
+    expect(before.deliver.offers).toBe(1);
+    before.reconciler.dispose();
+
+    const after = createHarness({ transcript: before.transcript, now: T0 + 60_000 });
+    await after.reconciler.reconcile(WORKSPACE);
+
+    expect(after.deliver.offers).toBe(0);
+    expect((await after.store.read(WORKSPACE)).wakes).toEqual([]);
+    expect(after.transcript).toHaveLength(1);
+  });
+
+  test("a wake whose context a delivery prepared is offered again as prepared", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ wake: { context: "compact" } }));
+    h.processes.exit("bash_ci_1", 0);
+    h.deliver.outcome = "deferred";
+    h.deliver.prepare = true;
+    await h.reconciler.reconcile(WORKSPACE);
+    h.deliver.outcome = "in-flight";
+    h.deliver.prepare = false;
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.wakeContexts.map((context) => context.contextPrepared)).toEqual([false, true]);
+    expect((await h.store.read(WORKSPACE)).wakes).toEqual([]);
+  });
 });

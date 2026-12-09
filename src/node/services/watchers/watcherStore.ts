@@ -138,6 +138,8 @@ const WatcherWakeSchema = z
     filter: z.string(),
     filterExclude: z.boolean().default(false),
     wake: WatcherSpecSchema.shape.wake,
+    /** Set once a compaction for this wake started: the wake is then sent without another. */
+    contextPrepared: z.literal(true).optional(),
     createdAt: z.string().min(1),
   })
   .strict();

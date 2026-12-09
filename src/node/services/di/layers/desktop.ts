@@ -549,8 +549,16 @@ function createWatcherReconciler(deps: {
     launcher,
     processes: deps.processes,
     workspaceState: (workspaceId) => deps.workspaceService.getWatcherWorkspaceState(workspaceId),
-    deliverWake: (workspaceId, prompt, metadata, onAccepted) =>
-      deps.workspaceService.dispatchWatcherWake(workspaceId, prompt, metadata, onAccepted),
+    deliverWake: (workspaceId, prompt, metadata, onAccepted, wakeContext) =>
+      deps.workspaceService.dispatchWatcherWake(
+        workspaceId,
+        prompt,
+        metadata,
+        onAccepted,
+        wakeContext
+      ),
+    deliveredWakes: (workspaceId, sinceMs) =>
+      deps.workspaceService.listDeliveredBashMonitorWakes(workspaceId, sinceMs),
     timeline: deps.timeline,
     ownerLease: watcherOwnerLease(path.join(config.rootDir, "watchers.owner.lock")),
   });
@@ -873,6 +881,12 @@ export const DesktopWiringLive: Layer.Layer<
       heartbeatContextMode: (workspaceId) =>
         workspaceService.getHeartbeatSettings(workspaceId)?.contextMode ?? undefined,
       recordUsage: async (workspaceId, modelString, usage, providerMetadata) => {
+        workspaceService.recordPromptCacheRefresh(
+          workspaceId,
+          modelString,
+          usage,
+          providerMetadata
+        );
         const recorded = await keepWarmUsage.recordHeadlessUsage(
           workspaceId,
           modelString,

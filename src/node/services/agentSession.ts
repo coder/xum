@@ -558,6 +558,17 @@ function isHeartbeatTriggerMetadata(muxMetadata: MuxMessageMetadata | undefined)
  */
 class FollowUpReadError extends Error {}
 
+interface FollowUpDispatchInternal {
+  /**
+   * Task-attempt obligation bound by a startup re-drive for exactly the attempt it rotated
+   * (see TaskWorkspaceSeam.dispatchPendingCompactionFollowUp); rides the send as its token
+   * and staleness probe. Absent for the session's own stream-end dispatch.
+   */
+  turnAdmission?: TurnAdmissionToken;
+  /** Runs once the follow-up's row is durable, before its stream starts or fails. */
+  onAccepted?: () => Promise<void> | void;
+}
+
 /**
  * A user row the chat model itself would replay. Context-budget-rejected prompts and model-hidden
  * records stay in history for the UI but never reach a provider, so routing (evaluator context,
@@ -12765,10 +12776,7 @@ export class AgentSession {
     summaryMessageId?: string,
     cancelResume?: () => boolean,
     startStreamInBackground = false,
-    // Task-attempt obligation bound by a startup re-drive for exactly the attempt it rotated
-    // (see TaskWorkspaceSeam.dispatchPendingCompactionFollowUp); rides the send as its token
-    // and staleness probe. Absent for the session's own stream-end dispatch.
-    turnAdmission?: TurnAdmissionToken
+    internal: FollowUpDispatchInternal = {}
   ): Promise<boolean> {
     // The retry keeps this call's Stop identity: a Stop after this call cancels the retry too.
     const stopGeneration = this.compactionStopGeneration;
@@ -12779,14 +12787,16 @@ export class AgentSession {
         summaryMessageId,
         canceled,
         startStreamInBackground,
-        turnAdmission
+        internal
       );
     } catch (error) {
       // A task re-drive's admission token is disposed by its caller once this throws, and that
       // caller owns its own retry: only the session's own dispatches are retried here.
-      if (error instanceof FollowUpReadError && turnAdmission == null) {
+      if (error instanceof FollowUpReadError && internal.turnAdmission == null) {
         this.retryFollowUpAfterReadFailure(() =>
-          this.dispatchPendingFollowUpOnce(summaryMessageId, canceled, true, undefined)
+          this.dispatchPendingFollowUpOnce(summaryMessageId, canceled, true, {
+            onAccepted: internal.onAccepted,
+          })
         );
       }
       throw error;
@@ -12857,7 +12867,7 @@ export class AgentSession {
     summaryMessageId: string | undefined,
     cancelResume: () => boolean,
     startStreamInBackground: boolean,
-    turnAdmission: TurnAdmissionToken | undefined
+    { turnAdmission, onAccepted }: FollowUpDispatchInternal
   ): Promise<boolean> {
     if (this.coordinator.disposed || this.coordinator.closing) {
       return false;
@@ -13336,6 +13346,7 @@ export class AgentSession {
       // redispatched goal turn (see buildGoalRedispatchAdmission above).
       admissionStale: followUpAdmissionStale,
       turnAdmission,
+      onAccepted,
       compactionFollowUpSummary: lastMessage,
       // The diverted send already ran the prompt hooks.
       ...(followUp.pluginSendHooksApplied === true
@@ -14384,14 +14395,14 @@ export class AgentSession {
   async dispatchPendingCompactionFollowUpIfNeeded(
     summaryMessageId?: string,
     startStreamInBackground = false,
-    internal?: { turnAdmission?: TurnAdmissionToken }
+    internal?: FollowUpDispatchInternal
   ): Promise<boolean> {
     this.assertNotDisposed("dispatchPendingCompactionFollowUpIfNeeded");
     return this.dispatchPendingFollowUp(
       summaryMessageId,
       undefined,
       startStreamInBackground,
-      internal?.turnAdmission
+      internal
     );
   }
 
