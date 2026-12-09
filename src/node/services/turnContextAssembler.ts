@@ -151,16 +151,13 @@ function placeRowsAfterTheTurnThatMissedThem(messages: MuxMessage[]): MuxMessage
   return ordered;
 }
 
-/** Rows directly before an assistant row that its request did not include (0 for other rows). */
+/**
+ * Rows directly before an assistant row that its request did not include (0 for other rows:
+ * only an assistant row records the sequence its request read, requestHistorySequence).
+ */
 function countRowsTheRequestMissed(messages: MuxMessage[], index: number): number {
   const { requestHistorySequence, historySequence } = messages[index].metadata ?? {};
-  if (
-    messages[index].role !== "assistant" ||
-    requestHistorySequence == null ||
-    historySequence == null
-  ) {
-    return 0;
-  }
+  if (requestHistorySequence == null || historySequence == null) return 0;
   // History is in sequence order, so the missed rows sit directly before the assistant row.
   let count = 0;
   while (
