@@ -364,6 +364,9 @@ final class WorkspaceInfoStore {
 
     /// The workspace's project, for its review base.
     var projectPath: String?
+    /// The trunk a sub-agent task was created from (`taskTrunkBranch`), which the desktop prefers
+    /// over the project default and the detected trunk.
+    var taskTrunkBranch: String?
 
     // The desktop Review panel's base and filter (ReviewPanel.tsx): the workspace's own pick (kept
     // on this device, as the desktop keeps it in local storage), else the project's default
@@ -384,6 +387,9 @@ final class WorkspaceInfoStore {
         projectBase = projectPath.flatMap { prefs?["defaultBaseByProject"]?[$0]?.string }
         if let picked = defaults.string(forKey: baseKey) {
             diffBase = picked
+        } else if let trunk = Self.metadataBase(taskTrunkBranch) {
+            diffBase = trunk
+            defaults.set(trunk, forKey: baseKey)
         } else if let projectBase {
             diffBase = projectBase
         } else if let projectPath {
@@ -393,6 +399,13 @@ final class WorkspaceInfoStore {
                 defaults.set(detected, forKey: baseKey)
             }
         }
+    }
+
+    /// ReviewPanel toMetadataDiffBase: the branch name, without a `refs/heads/` prefix.
+    static func metadataBase(_ trunk: String?) -> String? {
+        guard var t = trunk?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        if t.hasPrefix("refs/heads/") { t.removeFirst("refs/heads/".count) }
+        return t.isEmpty ? nil : t
     }
 
     /// The recommended trunk's origin copy when that ref exists, else the local branch.

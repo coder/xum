@@ -1049,7 +1049,8 @@ private struct FileDiffView: View {
     }
 
     private func noteRow(_ note: ReviewNote) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        // Stacked so the status stays on screen: the rows are wider than the phone and scroll sideways.
+        VStack(alignment: .leading, spacing: 0) {
             ReviewNoteChip(data: note.data, maxWidth: 300)
             Menu {
                 if note.status == .attached {
@@ -1065,7 +1066,7 @@ private struct FileDiffView: View {
                     .frame(minHeight: 32)
             }
         }
-        .padding(.leading, 76)
+        .padding(.leading, 12)
         .padding(.vertical, 4)
     }
 
@@ -1074,8 +1075,8 @@ private struct FileDiffView: View {
         return HStack(spacing: 10) {
             Text(count == 1 ? "1 line" : "\(count) lines").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
             Spacer()
-            Button("Clear") { selection = nil }.buttonStyle(.bordered)
-            Button { draft = "" } label: { Label("Comment", systemImage: "text.bubble") }.buttonStyle(.borderedProminent)
+            Button("Clear") { selection = nil }.buttonStyle(OutlineActionButtonStyle(border: XumColor.border, minHeight: 36))
+            Button { draft = "" } label: { Label("Comment", systemImage: "text.bubble") }.buttonStyle(PrimaryActionButtonStyle())
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

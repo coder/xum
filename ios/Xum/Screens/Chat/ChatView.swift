@@ -144,6 +144,7 @@ struct ChatView: View {
         // The project's review base needs its path, which late metadata brings too.
         .onChange(of: workspace?.projectPath) {
             info?.projectPath = workspace?.projectPath
+            info?.taskTrunkBranch = workspace?.raw["taskTrunkBranch"]?.string
             if let info, info.changesLoaded { Task { await info.loadChanges() } }
         }
         // Opening a chat does not answer it: rescan so a question or plan stays in the Inbox.
@@ -306,6 +307,7 @@ struct ChatView: View {
         takeUnsentFirstMessage()
         info = model.servers.currentClient.map { WorkspaceInfoStore(workspaceId: workspaceId, client: $0) }
         info?.projectPath = workspace?.projectPath
+        info?.taskTrunkBranch = workspace?.raw["taskTrunkBranch"]?.string
         lineStore = model.servers.currentClient.map { ActivityLineStore(workspaceId: workspaceId, client: $0) }
         seedSettings()
     }

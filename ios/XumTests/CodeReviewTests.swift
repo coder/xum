@@ -180,6 +180,23 @@ struct CodeReviewTests {
         #expect(UserDefaults.standard.string(forKey: "review.diffBase.\(workspace)") == "origin/trunk")
     }
 
+    @Test func aTasksTrunkBranchComesBeforeTheProjectDefault() async throws {
+        let server = Server { procedure, _ in
+            switch procedure {
+            case "config/getConfig": return ["userPreferences": ["review": ["defaultBaseByProject": ["/p": "main"]]]]
+            case "workspace/executeBash": return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t0\ta.txt\u{0}UNTRACKED\u{0}")
+            default: return [:]
+            }
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        store.projectPath = "/p"
+        store.taskTrunkBranch = "refs/heads/release"
+        await store.loadChanges()
+        #expect(store.diffBase == "release" && defaults.string(forKey: "review.diffBase.w") == "release")
+        #expect(server.scripts.last?.contains("git diff 'release'...HEAD") == true)
+    }
+
     @Test func thePickedBaseAndUncommittedFilterReachTheDiffAndThePreferences() async throws {
         let server = Server { procedure, body in
             switch procedure {
