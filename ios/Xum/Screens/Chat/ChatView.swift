@@ -1012,6 +1012,7 @@ struct ChatView: View {
                            onSendNow: { Task { await store.sendQueuedNow() } },
                            onRemove: { Task { await store.removeQueued() } },
                            onEdit: { Task { await store.editQueued() } },
+                           editDisabled: store.editing != nil || store.editSending,
                            onMode: { mode in Task { await store.setQueueDispatchMode(mode) } })
             }
         case .notSent:

@@ -980,6 +980,8 @@ final class ChatStore {
             let older = page.compactMap(persistedMessage).filter { !known.contains($0.id) }
             rows.insert(contentsOf: older, at: 0)
             hasOlder = res["hasOlder"]?.bool ?? false
+            // A retried page can bring an unfenced edit's message back.
+            recaptureEdit()
         } catch {
             lastError = error.localizedDescription
         }
@@ -1364,7 +1366,8 @@ final class ChatStore {
     /// The clear races the dispatch and its reply can be lost, so the sends' status decides:
     /// one the agent already got is not restored, one the clear took is restored either way.
     func editQueued() async {
-        guard let q = queued, !q.isArtifactSend else { return }
+        // The queued text would land in a sent message's edit, under its target and fence.
+        guard let q = queued, !q.isArtifactSend, editing == nil, !editSending else { return }
         let failure = await clearQueue()
         if let failure, case APIError.rejected = failure {
             queuedActionError = (q.id, failure.localizedDescription)

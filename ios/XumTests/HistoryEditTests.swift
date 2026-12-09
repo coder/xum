@@ -307,4 +307,40 @@ struct HistoryEditTests {
         #expect(s.editing?.precondition != nil)
         #expect(s.editing?.crossesBoundary == true)
     }
+
+    @Test func aQueuedMessageIsNotEditedIntoAnOpenEdit() async throws {
+        let server = FakeServer()
+        let s = await store(server)
+        s.apply(["type": "queued-message-changed", "workspaceId": "ws", "hasQueuedMessages": true,
+                 "queuedMessages": ["from elsewhere"], "displayText": "from elsewhere", "sendIds": [], "fileParts": []])
+        s.beginEdit(try message(s, "u0"))
+        await s.editQueued()
+        #expect(!server.procedures().contains("workspace/clearQueue"))
+        #expect(s.editing?.messageId == "u0")
+        #expect(s.draft.text == "first")
+    }
+
+    @Test func aRetriedOlderPageFencesTheEditAgain() async throws {
+        let server = FakeServer()
+        server.failures["workspace/sendMessage"] = APIError.rejected("history-changed")
+        let s = await store(server)
+        s.beginEdit(try message(s, "u0"))
+        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        server.finishSend()
+        try await send.value
+
+        // The page back to the edited message fails once.
+        server.failures["workspace/history/loadMore"] = APIError.rejected("offline")
+        s.beginReplay()
+        for row in rows.dropFirst(3) { s.apply(row.setting("type", "message")) }
+        s.apply(["type": "caught-up", "hasOlderHistory": true])
+        await settle()
+        #expect(s.editing?.precondition == nil)
+
+        server.failures["workspace/history/loadMore"] = nil
+        server.answers["workspace/history/loadMore"] = ["messages": .array(Array(rows.prefix(3))), "hasOlder": false]
+        await s.loadOlder()
+        #expect(s.editing?.precondition?["rangeFingerprint"] == "2e5970e6")
+    }
 }
