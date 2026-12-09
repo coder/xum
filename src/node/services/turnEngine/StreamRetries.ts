@@ -206,7 +206,7 @@ export interface StreamRetriesDeps {
   readonly moveAnthropicThinkingReplayPoint: (
     streamInfo: WorkspaceStreamInfo,
     point: AnthropicThinkingReplayPoint
-  ) => boolean;
+  ) => void;
   readonly flushPartialWrite: (
     workspaceId: WorkspaceId,
     streamInfo: WorkspaceStreamInfo

@@ -179,32 +179,23 @@ export function turnReplayOffAfterServerTool(streamInfo: StepStream): void {
  * Write or move this row's thinking-replay receipt (MuxMetadata.anthropicThinkingReplay).
  * A second strip in the same turn moves the point forward: it removed everything the
  * earlier one did, and its later blocks are bound to the new prefix. initialMetadata feeds
- * the partial, error partial and final row alike. Returns whether anything changed; the
- * caller persists it.
+ * the partial, error partial and final row alike; the caller persists it.
  */
 export function moveAnthropicThinkingReplayPoint(
   streamInfo: StepStream,
   point: AnthropicThinkingReplayPoint
-): boolean {
+): void {
   const current = streamInfo.initialMetadata;
-  const next = laterAnthropicThinkingReplayPoint(
-    current?.anthropicThinkingReplay === "off"
-      ? current.anthropicThinkingReplayFromStep
-      : undefined,
-    point
-  );
-  if (
-    current?.anthropicThinkingReplay === "off" &&
-    current.anthropicThinkingReplayFromStep === next
-  ) {
-    return false;
-  }
   streamInfo.initialMetadata = {
     ...current,
     anthropicThinkingReplay: "off",
-    anthropicThinkingReplayFromStep: next,
+    anthropicThinkingReplayFromStep: laterAnthropicThinkingReplayPoint(
+      current?.anthropicThinkingReplay === "off"
+        ? current.anthropicThinkingReplayFromStep
+        : undefined,
+      point
+    ),
   };
-  return true;
 }
 
 const MAX_ORPHAN_TOOL_RESULT_WARNINGS_PER_STREAM = 3;
@@ -597,9 +588,8 @@ export class StepApply {
     // prepareStep may already have prepared a later step: wait until that step started.
     if (stripStep == null || stripStep >= streamInfo.streamStepOrdinals.length) return;
     streamInfo.stepTracker.anthropicThinkingStripStep = undefined;
-    if (moveAnthropicThinkingReplayPoint(streamInfo, streamInfo.streamStepOrdinals[stripStep])) {
-      await this.deps.schedulePartialWrite(workspaceId, streamInfo);
-    }
+    moveAnthropicThinkingReplayPoint(streamInfo, streamInfo.streamStepOrdinals[stripStep]);
+    await this.deps.schedulePartialWrite(workspaceId, streamInfo);
   }
 
   private async emitToolCallDeltaIfPresent(

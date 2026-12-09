@@ -216,7 +216,7 @@ export interface RefusalFallbackDeps {
   readonly moveAnthropicThinkingReplayPoint: (
     streamInfo: WorkspaceStreamInfo,
     point: AnthropicThinkingReplayPoint
-  ) => boolean;
+  ) => void;
   /** The stream's usage and provider metadata, as StreamManager.getStreamMetadata reads them. */
   readonly getStreamMetadata: (streamInfo: WorkspaceStreamInfo) => Promise<{
     totalUsage?: LanguageModelV2Usage;

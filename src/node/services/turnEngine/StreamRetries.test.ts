@@ -46,7 +46,7 @@ describe("StreamRetries.resetStreamStateForRetry", () => {
       createStreamResult: () => {
         throw new Error("a reset starts no stream");
       },
-      moveAnthropicThinkingReplayPoint: () => false,
+      moveAnthropicThinkingReplayPoint: () => undefined,
       flushPartialWrite: () => Promise.resolve(),
     });
   });
