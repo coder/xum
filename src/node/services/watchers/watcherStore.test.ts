@@ -51,7 +51,11 @@ const STATUS: Omit<WatcherStatus, "generation" | "run"> = {
 test("a workspace ID that is not one session dir name is refused before any file is touched", async () => {
   const store = new WatcherStore({ sessionsDir });
   for (const workspaceId of ["..", ".", "../outside", "a/b"]) {
-    await expect(store.upsert(workspaceId, "w", spec("w"), STATUS, "echo hi\n")).rejects.toThrow();
+    const outcome = await store.upsert(workspaceId, "w", spec("w"), STATUS, "echo hi\n").then(
+      () => "saved",
+      () => "refused"
+    );
+    expect(outcome).toBe("refused");
   }
   expect(await fsPromises.readdir(root)).toEqual(["sessions"]);
   expect(await fsPromises.readdir(sessionsDir)).toEqual([WORKSPACE]);

@@ -122,7 +122,9 @@ function createHarness(): Harness {
     },
     timeline: {
       record: (_workspaceId, draft) => {
-        if (draft.kind === "watcher.ended") timeline.push(`${draft.status}: ${draft.data?.reason}`);
+        if (draft.kind === "watcher.ended") {
+          timeline.push(`${draft.status ?? "none"}: ${draft.data?.reason ?? "none"}`);
+        }
       },
     },
     nowMs: () => now,
