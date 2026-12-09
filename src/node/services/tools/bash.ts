@@ -26,6 +26,13 @@ import { toBashTaskId } from "./taskId";
 import { migrateToBackground } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { resolveBashLaunchEnv } from "./bashLaunchEnv";
+import {
+  armDurableWatcher,
+  durableOutsideSandboxRefusal,
+  type BashMonitorArgs,
+  compileMonitorFilter,
+  monitorSpec,
+} from "./bashDurableWatcher";
 import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -1178,6 +1185,36 @@ function backgroundTimeoutSecs(requested: number | null | undefined): number | u
   return requested ?? undefined;
 }
 
+type BashMonitorResult = NonNullable<
+  Extract<BashToolResult, { success: true; taskId: string }>["monitor"]
+>;
+
+function failedBashResult(error: string): BashToolResult {
+  return { success: false, error, exitCode: -1, wall_duration_ms: 0 };
+}
+
+/** The process monitor of a plain background call, and the monitor its result reports. */
+function resolveBackgroundMonitor(
+  monitor: BashMonitorArgs | null | undefined
+):
+  | { monitorConfig?: BackgroundProcessMonitorConfig; monitorResult?: BashMonitorResult }
+  | { error: string } {
+  if (monitor == null) return {};
+  const compiled = compileMonitorFilter(monitor.filter);
+  if ("error" in compiled) return compiled;
+  const { filterExclude, ...spec } = monitorSpec(monitor);
+  return {
+    monitorConfig: { ...spec, pattern: compiled.pattern, exclude: filterExclude },
+    monitorResult: {
+      filter: monitor.filter,
+      filter_exclude: filterExclude,
+      cooldown_ms: spec.cooldownMs,
+      wake_on_exit: spec.wakeOnExit,
+      ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
+    },
+  };
+}
+
 /**
  * Bash execution tool factory for AI assistant
  * Creates a bash tool that can execute commands with a configurable timeout
@@ -1257,6 +1294,9 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         });
       }
 
+      const outsideRefusal = durableOutsideSandboxRefusal(config, monitor, outside_sandbox_reason);
+      if (outsideRefusal != null) return withNotice(outsideRefusal);
+
       // One wait for both paths. It comes before exec(), so timeout_secs does not count it.
       // Stop denies. With no user to ask (xum run, ACP), the request is denied at once.
       const approval = await requestSandboxApproval(
@@ -1286,46 +1326,9 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           });
         }
 
-        let monitorConfig: BackgroundProcessMonitorConfig | undefined;
-        let monitorResult:
-          | NonNullable<Extract<BashToolResult, { success: true; taskId: string }>["monitor"]>
-          | undefined;
-        if (monitor != null) {
-          let pattern: RegExp;
-          try {
-            pattern = new RegExp(monitor.filter);
-          } catch (error) {
-            return withNotice({
-              success: false,
-              error: `Invalid monitor filter regex: ${getErrorMessage(error)}`,
-              exitCode: -1,
-              wall_duration_ms: 0,
-            });
-          }
-
-          const filterExclude = monitor.filter_exclude ?? false;
-          const cooldownMs = monitor.cooldown_ms ?? 1000;
-          const wakeOnExit = monitor.wake_on_exit ?? true;
-          monitorConfig = {
-            filter: monitor.filter,
-            pattern,
-            exclude: filterExclude,
-            cooldownMs,
-            wakeOnExit,
-            ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-          };
-          monitorResult = {
-            filter: monitor.filter,
-            filter_exclude: filterExclude,
-            cooldown_ms: cooldownMs,
-            wake_on_exit: wakeOnExit,
-            ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
-          };
-        }
-
-        // B2: a stopped stream (archive, removal) must not start a background process. Checked
-        // right before spawn(), whose admission runs synchronously, so a stop that lands later
-        // finds this spawn pending (cleanup waits for it) or the workspace sealed.
+        // B2: a stopped stream (archive, removal) must not start a background process or arm a
+        // watcher. Checked right before spawn(), whose admission runs synchronously, so a stop
+        // that lands later finds this spawn pending (cleanup waits for it) or the workspace sealed.
         if (abortSignal?.aborted) {
           return withNotice({
             success: false,
@@ -1334,6 +1337,20 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             wall_duration_ms: 0,
           });
         }
+        if (monitor?.durable != null) {
+          return withNotice(
+            await armDurableWatcher(config, {
+              name: safeDisplayName,
+              script: nulRedirectRewrite.script,
+              timeoutSecs: backgroundTimeoutSecs(timeout_secs),
+              monitor,
+            })
+          );
+        }
+        const resolvedMonitor = resolveBackgroundMonitor(monitor);
+        if ("error" in resolvedMonitor) return withNotice(failedBashResult(resolvedMonitor.error));
+        const { monitorConfig, monitorResult } = resolvedMonitor;
+
         const startTime = performance.now();
         const spawnResult = await config.backgroundProcessManager.spawn(
           config.runtime,

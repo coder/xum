@@ -1877,6 +1877,47 @@ const BashMonitorSchema = z
       .boolean()
       .nullish()
       .describe("Also wake when the process settles, even without a match (default true)."),
+    durable: z
+      .object({
+        every_secs: z
+          .number()
+          .int()
+          .min(30)
+          .nullish()
+          .describe(
+            "Run the script again this long after each run ends. Omitted: keep one process alive."
+          ),
+        expires_in_secs: z
+          .number()
+          .int()
+          .min(0)
+          .nullish()
+          .describe("Default 7 days. 0: never expires."),
+        wake_cap_per_day: z
+          .number()
+          .int()
+          .min(0)
+          .nullish()
+          .describe("Most wakes in 24 h before the watcher pauses. Default 24. 0: no cap."),
+        context: z
+          .enum(["reset", "normal", "compact"])
+          .nullish()
+          .describe(
+            "Context of the wake turn. Default reset: a wake after the prompt cache expires starts fresh and sees only note. Put what it needs in note or set normal."
+          ),
+        note: z
+          .string()
+          .max(500)
+          .nullish()
+          .describe(
+            "Your instruction to yourself for the wake: what to do and which files to read."
+          ),
+      })
+      .strict()
+      .nullish()
+      .describe(
+        "Save it in the backend (key: display_name). Xum restarts it after a crash or restart, which does not wake; its matching output does, so print only new events."
+      ),
   })
   .strict();
 

@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, it, expect, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, it, expect, mock, spyOn } from "bun:test";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { ShellRemoteRuntime } from "@/node/runtime/testRemoteRuntime";
+import { DevcontainerRuntime } from "@/node/runtime/DevcontainerRuntime";
 import type { ExecOptions, ExecStream, Runtime } from "@/node/runtime/Runtime";
 import { buildBashToolDescription, createBashTool } from "./bash";
 import type { BashOutputEvent } from "@/common/types/stream";
@@ -10,6 +11,14 @@ import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import {
+  WatcherLimitError,
+  WatcherWakeCapError,
+  type WatcherArmInput,
+} from "@/node/services/watchers/watcherStore";
+import type { AgentSandboxPolicy } from "@/node/runtime/sandbox/agentSandboxTargets";
+import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
+import { DURABLE_OUTSIDE_SANDBOX_REFUSAL } from "./bashDurableWatcher";
 import * as path from "path";
 import * as fs from "fs";
 import { execFileSync } from "child_process";
@@ -2511,7 +2520,10 @@ describe("bash tool - background execution", () => {
 
   // B2: an archive or removal stops the stream before it stops the workspace's background
   // processes; a tool call of that stream must not start a new one afterwards.
-  it("does not start a background process once the tool call was aborted", async () => {
+  it.each([
+    { label: "background process", monitor: undefined },
+    { label: "durable watcher", monitor: { filter: "FAIL", durable: {} } },
+  ])("does not start a $label once the tool call was aborted", async (row) => {
     const tempDir = new TestTempDir("test-bash-bg-aborted");
     const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
     const workspaceId = path.basename(tempDir.path);
@@ -2519,19 +2531,300 @@ describe("bash tool - background execution", () => {
     config.backgroundProcessManager = manager;
     // Trusted: untrusted repos run an abortable git-automation probe that would fail first.
     config.trusted = true;
+    const arm = mock(() => Promise.reject(new Error("armed")));
+    config.watchers = { arm, stop: () => Promise.resolve(false), list: () => Promise.resolve([]) };
     const spawn = spyOn(manager, "spawn");
     const abortController = new AbortController();
     abortController.abort();
 
     const result = (await createBashTool(config).execute!(
-      { script: "sleep 30", timeout_secs: 60, run_in_background: true, display_name: "late" },
+      {
+        script: "sleep 30",
+        timeout_secs: 60,
+        run_in_background: true,
+        display_name: "late",
+        ...(row.monitor != null ? { monitor: row.monitor } : {}),
+      },
       { ...mockToolCallOptions, abortSignal: abortController.signal }
     )) as BashToolResult;
 
     expect(result).toMatchObject({ success: false, error: "Command execution was aborted" });
     expect(spawn).not.toHaveBeenCalled();
+    expect(arm).not.toHaveBeenCalled();
     expect(await manager.list(workspaceId)).toEqual([]);
     tempDir[Symbol.dispose]();
+  });
+
+  describe("monitor.durable", () => {
+    const durableArgs: BashToolArgs = {
+      script: "gh run watch",
+      run_in_background: true,
+      display_name: "ci",
+      monitor: { filter: "FAIL", durable: { every_secs: 60 } },
+    };
+
+    const SANDBOX_POLICY: AgentSandboxPolicy = {
+      writeRoots: [],
+      gitCommonDirs: [],
+      denyWrite: [],
+      denyRead: [],
+      allowRead: [],
+      network: "loopback",
+      allowedHosts: [],
+      allowLocalBinding: true,
+    };
+
+    function durableSetup(configure?: (config: ReturnType<typeof createTestToolConfig>) => void) {
+      const tempDir = new TestTempDir("test-bash-durable");
+      const config = createTestToolConfig(tempDir.path, {
+        workspaceId: path.basename(tempDir.path),
+      });
+      const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
+      config.backgroundProcessManager = manager;
+      config.trusted = true;
+      const armed: unknown[] = [];
+      config.watchers = {
+        arm: (_workspaceId, input) => {
+          armed.push(input);
+          return Promise.resolve({
+            name: input.name,
+            spec: { ...input.spec, scriptFile: "x.sh", createdAt: "2026-12-01T00:00:00.000Z" },
+            status: {
+              state: "active",
+              generation: 0,
+              nextRunAt: "2026-12-01T00:01:00.000Z",
+              failures: 0,
+              wakeTimes: [],
+              wakes: 0,
+              matches: 0,
+            },
+          });
+        },
+        stop: () => Promise.resolve(false),
+        list: () => Promise.resolve([]),
+      };
+      configure?.(config);
+      return { tempDir, config, manager, armed };
+    }
+
+    it("saves a watcher instead of starting a process", async () => {
+      const { tempDir, config, manager, armed } = durableSetup();
+      const spawn = spyOn(manager, "spawn");
+
+      const result = (await createBashTool(config).execute!(
+        durableArgs,
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result.success).toBe(true);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(armed).toMatchObject([
+        { name: "ci", script: "gh run watch", spec: { everySecs: 60, cwd: tempDir.path } },
+      ]);
+      tempDir[Symbol.dispose]();
+    });
+
+    it("saves a kept-alive watcher in the sandbox, with the monitor defaults and a 7 day expiry", async () => {
+      const { tempDir, config, armed } = durableSetup();
+      const before = Date.now();
+
+      const result = (await createBashTool(config).execute!(
+        { ...durableArgs, monitor: { filter: "FAIL", durable: { note: "read ci.log" } } },
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      const after = Date.now();
+      expect(result.success).toBe(true);
+      const [input] = armed as WatcherArmInput[];
+      const expiresAt = input.spec.expiresAt ?? "";
+      expect(input).toEqual({
+        name: "ci",
+        script: "gh run watch",
+        spec: {
+          cwd: tempDir.path,
+          monitor: { filter: "FAIL", filterExclude: false, cooldownMs: 1000, wakeOnExit: true },
+          wake: { context: "reset", note: "read ci.log" },
+          expiresAt,
+          wakeCapPerDay: 24,
+        },
+      });
+      const weekMs = 7 * 24 * 3600 * 1000;
+      const expiresAtMs = Date.parse(expiresAt);
+      expect(expiresAtMs).toBeGreaterThanOrEqual(before + weekMs);
+      expect(expiresAtMs).toBeLessThanOrEqual(after + weekMs);
+      tempDir[Symbol.dispose]();
+    });
+
+    it.each([
+      ["omitted", 24, undefined],
+      ["null", 24, null],
+      ["0", null, 0],
+      ["100", 100, 100],
+    ])(
+      "a watcher armed with wake_cap_per_day %s saves the daily wake cap %p",
+      async (_label, saved, cap) => {
+        const { tempDir, config, armed } = durableSetup();
+
+        const result = (await createBashTool(config).execute!(
+          {
+            ...durableArgs,
+            monitor: {
+              filter: "FAIL",
+              durable: cap === undefined ? {} : { wake_cap_per_day: cap },
+            },
+          },
+          mockToolCallOptions
+        )) as BashToolResult;
+
+        expect(result.success).toBe(true);
+        expect((armed as WatcherArmInput[])[0]?.spec.wakeCapPerDay).toBe(saved);
+        tempDir[Symbol.dispose]();
+      }
+    );
+
+    it.each([
+      ["the workspace already has the most watchers it may", new WatcherLimitError(["a", "b"])],
+      ["the watcher is at its daily wake limit", new WatcherWakeCapError("ci", 24, Date.now())],
+    ])("tells the agent why arming is refused when %s", async (_case, refusal) => {
+      const { tempDir, config } = durableSetup((config) => {
+        config.watchers!.arm = () => Promise.reject(refusal);
+      });
+
+      const result = (await createBashTool(config).execute!(
+        durableArgs,
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result).toMatchObject({ success: false, error: refusal.message });
+      tempDir[Symbol.dispose]();
+    });
+
+    it.each([
+      ["^(a+)+$", true],
+      ["^(FAIL|ERROR):", true],
+      ["(", false],
+      ["(FAIL)\\1", false],
+      ["FAIL(?=:)", false],
+      ["a{1001}", false],
+    ])(
+      "arms a watcher whose filter is %p only when RE2 compiles it within the limit: %p",
+      async (filter, armable) => {
+        const { tempDir, config, armed } = durableSetup();
+
+        const result = (await createBashTool(config).execute!(
+          { ...durableArgs, monitor: { filter, durable: {} } },
+          mockToolCallOptions
+        )) as BashToolResult;
+
+        expect({ success: result.success, armed: armed.length }).toEqual({
+          success: armable,
+          armed: armable ? 1 : 0,
+        });
+        tempDir[Symbol.dispose]();
+      }
+    );
+
+    it.each([
+      ["every_secs 29", { every_secs: 29 }, false],
+      ["every_secs 30", { every_secs: 30 }, true],
+      ["expires_in_secs -1", { expires_in_secs: -1 }, false],
+      ["expires_in_secs 0", { expires_in_secs: 0 }, true],
+      ["a 501 character note", { note: "x".repeat(501) }, false],
+      ["a 500 character note", { note: "x".repeat(500) }, true],
+      ["wake_cap_per_day -1", { wake_cap_per_day: -1 }, false],
+      ["wake_cap_per_day 0", { wake_cap_per_day: 0 }, true],
+      ["wake_cap_per_day 1.5", { wake_cap_per_day: 1.5 }, false],
+    ])("the durable schema given %s accepts it: %p", (_label, durable, accepted) => {
+      const parsed = TOOL_DEFINITIONS.bash.schema.safeParse({
+        ...durableArgs,
+        monitor: { filter: "FAIL", durable },
+      });
+      expect(parsed.success).toBe(accepted);
+    });
+
+    it.each([
+      { sandbox: "on", policy: SANDBOX_POLICY, armed: 0 },
+      { sandbox: "off", policy: null, armed: 1 },
+    ])(
+      "with the sandbox $sandbox, a durable call asking to run outside never asks the user and arms $armed watchers",
+      async (row) => {
+        class PolicyRuntime extends LocalRuntime {
+          override agentSandboxPolicy(): AgentSandboxPolicy | null {
+            return row.policy;
+          }
+        }
+        const { tempDir, config, armed } = durableSetup((config) => {
+          config.runtime = new PolicyRuntime(config.cwd);
+        });
+        const request = spyOn(sandboxApprovalManager, "request").mockImplementation(() =>
+          Promise.resolve("approved")
+        );
+
+        try {
+          const result = (await createBashTool(config).execute!(
+            { ...durableArgs, outside_sandbox_reason: "needs the login keychain" },
+            mockToolCallOptions
+          )) as BashToolResult;
+
+          expect(request).not.toHaveBeenCalled();
+          expect(armed).toHaveLength(row.armed);
+          expect(result.success).toBe(row.armed === 1);
+          if (!result.success) expect(result.error).toBe(DURABLE_OUTSIDE_SANDBOX_REFUSAL);
+        } finally {
+          request.mockRestore();
+          tempDir[Symbol.dispose]();
+        }
+      }
+    );
+
+    it.each([
+      [
+        "a sub-agent",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.enableAgentReport = true;
+        },
+        "sub-agent",
+      ],
+      [
+        "a multi-project workspace",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.projects = [
+            { projectPath: config.cwd, projectName: "a" },
+            { projectPath: path.join(config.cwd, "b"), projectName: "b" },
+          ];
+        },
+        "multi-project",
+      ],
+      [
+        "a remote runtime",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.runtime = new ShellRemoteRuntime(config.cwd);
+        },
+        "local and worktree runtimes",
+      ],
+      [
+        "a devcontainer runtime",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.runtime = new DevcontainerRuntime({
+            srcBaseDir: config.cwd,
+            configPath: ".devcontainer/devcontainer.json",
+          });
+        },
+        "local and worktree runtimes",
+      ],
+    ])("refuses in %s and arms nothing", async (_label, configure, reason) => {
+      const { tempDir, config, armed } = durableSetup(configure);
+
+      const result = (await createBashTool(config).execute!(
+        durableArgs,
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error).toContain(reason);
+      expect(armed).toEqual([]);
+      tempDir[Symbol.dispose]();
+    });
   });
 
   it("should accept timeout with background mode for auto-termination", async () => {

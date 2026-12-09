@@ -5614,7 +5614,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "root exec",
         agentId: "exec",
         overrides: {},
-        toolChars: 46_000,
+        // The bash monitor.durable schema (measured 46931).
+        toolChars: 47_000,
         // The memory guidance asks for transcript sources (measured 6524).
         systemChars: 6_600,
       },
@@ -5622,24 +5623,26 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "explore sub-agent",
         agentId: "explore",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "explore" },
-        // The task_await wake-cost sentence (about 26530 in CI).
-        toolChars: 26_600,
+        // The task_await wake-cost sentence and the bash monitor.durable schema (measured 27582).
+        toolChars: 27_600,
         systemChars: 6_500,
       },
       {
         label: "exec sub-agent",
         agentId: "exec",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "exec" },
-        // The task_await wake-cost sentence plus the memory view page note (about 42065 in CI).
-        toolChars: 42_100,
+        // The task_await wake-cost sentence, the memory view page note and the bash
+        // monitor.durable schema (measured 43014).
+        toolChars: 43_100,
         systemChars: 8_300,
       },
       {
         label: "root scratch",
         agentId: "exec",
         overrides: { kind: "scratch" as const },
-        // The task_await and heartbeat wake-cost sentences (about 44020 in CI).
-        toolChars: 44_100,
+        // The task_await and heartbeat wake-cost sentences and the bash monitor.durable schema
+        // (measured 45072).
+        toolChars: 45_100,
         // The memory guidance asks for transcript sources (measured 6703).
         systemChars: 6_800,
         // A scratch chat has no repository, and its sub-agents never return patches.

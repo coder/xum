@@ -58,6 +58,33 @@ Rules for `bash.monitor`:
 - A monitored process wakes the owner at settlement (exit, kill, timeout) even if the filter never matched, so a watcher script that dies unexpectedly cannot strand the agent. Pass `wake_on_exit: false` only when the exit itself is genuinely uninteresting. Monitors retired by `max_events` stop watching entirely and do not exit-wake, and explicit cancellation (`task_stop`, terminate without flush, workspace cleanup) deliberately produces no settlement wake — do not stop a task and then wait on its wake.
 - Do not use `bash.monitor` for GitHub checks, mergeability, review state, deploy APIs, or any state that requires polling separate commands. Use a background task/workflow monitor for those.
 
+### Durable watcher
+
+Add `durable` to a bash monitor when the watch must outlive this Xum process: a CI run, a deploy or a queue that can take hours or days. Xum saves the watcher in the backend, starts it again after a restart or a crash, and wakes you only for matched lines or when the watcher ends on its own. The restart itself does not wake you, but matched lines the restarted script prints do, so prefer a script that prints only new events (not `tail -F` of an old log).
+
+```ts
+bash({
+  // Prints "FAILED <check>" for each failing check.
+  script: "./scripts/pr-checks.sh 123",
+  display_name: "pr-123-checks",
+  run_in_background: true,
+  monitor: {
+    filter: "^FAILED ",
+    durable: { every_secs: 300, note: "Read the failing check log and fix the cause." },
+  },
+});
+```
+
+- With `every_secs`, the script is a check that runs again that long after each run ends; its matched lines wake you. Without it, Xum keeps one process alive and restarts it when it fails.
+- `display_name` is the watcher's key: the same name replaces the old watcher. `task_stop` with its `watch:<name>` task ID ends it.
+- The wake shows the matched lines. Write in `note` what the wake should do: with the default `context: "reset"`, a wake after the prompt cache expired starts fresh and sees only the note.
+- Durable watchers run on local and worktree runtimes in single-project workspaces only, never in sub-agents, and expire after 7 days unless `expires_in_secs` says otherwise.
+- They always run inside the sandbox: a durable call with `outside_sandbox_reason` is refused.
+- Their filter is an RE2 regex, matched in linear time, not the JavaScript regex of a plain monitor. Backreferences (`\1`), lookarounds (`(?=...)`), `\u00e9` and `[^]` are refused, and a filter must compile to at most 1000 RE2 instructions, so counted repeats stay small (`a{999}` is already refused). A few classes differ: `\s` does not match U+00A0 or U+2028, `.` matches U+2028, and `[[:alpha:]]` is a POSIX class. The filter sees only the first 4096 characters of a line, and a wake marks a line it cut there.
+- A workspace keeps at most 8 durable watchers; stop one with `task_stop` before arming another.
+- A watcher wakes you at most 24 times in 24 hours, then pauses until you arm it again. `wake_cap_per_day` sets another cap (0: none); arming a paused watcher with a larger cap keeps it going.
+- A watcher ends after its script fails 5 runs in a row; a kept-alive watcher also ends when it exits with code 0.
+
 ### Ad-hoc task monitor
 
 Use a background `exec` task when the watch is specific to the current conversation:
@@ -120,7 +147,7 @@ A heartbeat is a backstop, not a liveness check. Xum wakes you when a monitored 
 - Use the monitor to wake promptly when the condition changes.
 - Never set a heartbeat only to check that a monitor still runs.
 - If you want a backstop, set one heartbeat at 24 hours with `contextMode: "reset"`. Each beat is a full model turn, and on an idle workspace it has no prompt cache.
-- If a heartbeat polls something, move the poll into a monitored script. Then the model runs only when the script prints a line.
+- If a heartbeat polls something, move the poll into a monitored script, or a durable watcher when it must outlive a restart. Then the model runs only when the script prints a line.
 
 ## Avoid these traps
 
