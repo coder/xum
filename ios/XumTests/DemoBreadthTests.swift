@@ -227,6 +227,13 @@ struct DemoBreadthTests {
         #expect(try await perform(SecretCalls.get(project)) == [secret])
         #expect(try await perform(SecretCalls.get(nil)) == [])
 
+        let idle = IdleCompactionStore(projectPath: project) { try await perform($0) }
+        await idle.setEnabled(true)
+        let reread = IdleCompactionStore(projectPath: project) { try await perform($0) }
+        await reread.load()
+        #expect(reread.hours == CompactionSettings.defaultIdleHours)
+        #expect(await refused(client, "projects/idleCompaction/set", ["projectPath": .string(project), "hours": 0]) != nil)
+
         try await perform(InstructionsCalls.set(projectPath: project, "Prefer small commits."))
         try await perform(SandboxCalls.setTrust(project, false))
         let projects = try await client.call("projects/list")

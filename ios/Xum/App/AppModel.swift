@@ -130,6 +130,8 @@ final class AppModel {
     /// the previous server's, which this one may not route.
     private(set) var modelsLoaded = false
     var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
+    /// The current server's `providers.getConfig` from the last catalog load.
+    private(set) var providersConfig: JSONValue?
     /// The current server's `config.getConfig` from the last catalog load.
     private var loadedConfig: JSONValue?
     /// The current server's config: Settings edit the shared copy, so it is the newer one once
@@ -213,6 +215,7 @@ final class AppModel {
     }
 
     private func applyCatalog(_ providers: JSONValue, serverDefault: String?, adoptServerDefault: Bool) {
+        providersConfig = providers
         var models = ModelName.catalog(providers: providers)
         // The server's own default is valid by its routing even when this catalog misses it.
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
@@ -545,6 +548,7 @@ final class AppModel {
         list = l
         l.start()
         serverModels = []
+        providersConfig = nil
         loadedConfig = nil
         modelsLoaded = false
         startLoadingModels()

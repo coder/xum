@@ -164,7 +164,8 @@ struct ChatView: View {
         }
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
             if let info {
-                WorkspaceInfoView(store: info, chat: store, onClose: { showInfo = false }, onCompact: compactFromInfo)
+                WorkspaceInfoView(store: info, chat: store, onClose: { showInfo = false }, onCompact: compactFromInfo,
+                                  composerModel: modelId)
                     .presentationDetents([.medium, .large])
                     .presentationBackground(XumColor.surfacePrimary)
             }
@@ -196,7 +197,8 @@ struct ChatView: View {
                     ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
                 }
             } else if showInfo, let info {
-                WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo)
+                WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo,
+                                  composerModel: modelId)
             } else if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
                                 onNavigate: { selectedToolId = $0.id })
