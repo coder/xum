@@ -185,12 +185,33 @@ final class WorkspaceListStore {
         projects = (p.array ?? []).compactMap { pair in
             guard let path = pair[0]?.string else { return nil }
             configs[path] = pair[1] ?? .null
-            let custom = pair[1]?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
-            return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+            return Self.project(path, pair[1])
         }
         projectConfigs = configs
         // An older project list must not hide a workspace whose project was made since it was read.
         workspaces.forEach(addProject(of:))
+    }
+
+    private static func project(_ path: String, _ config: JSONValue?) -> Project {
+        let custom = config?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
+        return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+    }
+
+    /// ProjectContext.addProject: a project the server just added is listed at once, so a chat
+    /// can start in it before the next `projects/list`.
+    func added(_ added: ProjectManagement.Added) {
+        projectConfigs[added.path] = added.config
+        let p = Self.project(added.path, added.config)
+        if let i = projects.firstIndex(where: { $0.path == added.path }) { projects[i] = p } else { projects.append(p) }
+    }
+
+    /// The web's removal: `projects.remove`, then the projects and workspaces read again (a
+    /// forced removal deleted the project's workspaces too).
+    func removeProject(_ path: String, force: Bool) async throws {
+        try await ProjectManagement.remove(client, path: path, force: force)
+        projects.removeAll { $0.path == path }
+        projectConfigs[path] = nil
+        await refresh()
     }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }

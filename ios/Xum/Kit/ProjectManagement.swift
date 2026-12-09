@@ -1,0 +1,187 @@
+import Foundation
+
+/// Adding, cloning, git-initializing and removing a server's projects with the web's requests
+/// and messages (ProjectCreateModal.tsx, GitInitBanner.tsx, ProjectSidebar's removal).
+enum ProjectManagement {
+    struct Added: Equatable, Sendable {
+        var path: String
+        var config: JSONValue
+    }
+
+    /// A refusal to show as it is.
+    struct Failure: Error, LocalizedError, Equatable {
+        var message: String
+        var errorDescription: String? { message }
+    }
+
+    /// ProjectCreateForm.handleSelect: `projects.create`; a path the list already had (the
+    /// server may normalize the input to one) is refused. `initGit` is the New project mode.
+    static func create(_ client: APIClient, path: String, initGit: Bool = false) async throws -> Added {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw Failure(message: "Please enter a project name or path") }
+        do {
+            let existing = Set((try await client.call("projects/list").array ?? []).compactMap { $0[0]?.string })
+            var body: [String: JSONValue] = ["projectPath": .string(trimmed)]
+            if initGit { body["initGit"] = true }
+            let res = try await client.call("projects/create", .object(body))
+            guard let normalized = res["data"]?["normalizedPath"]?.string else { throw APIError.decoding }
+            guard !existing.contains(normalized) else { throw Failure(message: "This project has already been added.") }
+            return Added(path: normalized, config: res["data"]?["projectConfig"] ?? [:])
+        } catch let e as Failure {
+            throw e
+        } catch APIError.rejected(let message) {
+            throw Failure(message: message)
+        } catch {
+            throw Failure(message: "Failed to add project: \(error.localizedDescription)")
+        }
+    }
+
+    enum CloneOutcome: Equatable {
+        case added(Added)
+        /// `existingPath`: the destination already exists and can be added instead.
+        case failed(String, existingPath: String?)
+        case cancelled
+    }
+
+    /// ProjectCloneForm.handleClone over the `projects.clone` event stream. Cancelling the
+    /// calling task closes the stream, which aborts the clone on the server.
+    static func clone(_ client: APIClient, repoUrl: String, parentDir: String,
+                      onProgress: @MainActor (String) -> Void) async -> CloneOutcome {
+        let url = repoUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return .failed("Please enter a repository URL", existingPath: nil) }
+        var body: [String: JSONValue] = ["repoUrl": .string(url)]
+        let parent = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !parent.isEmpty { body["cloneParentDir"] = .string(parent) }
+        do {
+            for try await event in client.subscribe("projects/clone", .object(body)) {
+                if Task.isCancelled { return .cancelled }
+                switch event["type"]?.string {
+                case "progress":
+                    await onProgress(event["line"]?.string ?? "")
+                case "success":
+                    guard let path = event["normalizedPath"]?.string else { continue }
+                    return .added(Added(path: path, config: event["projectConfig"] ?? [:]))
+                case "error":
+                    let code = event["code"]?.string ?? ""
+                    return .failed(cloneError(code: code, error: event["error"]?.string ?? ""),
+                                   existingPath: code == "destination_exists" ? event["normalizedPath"]?.string : nil)
+                default:
+                    continue
+                }
+            }
+            return Task.isCancelled ? .cancelled : .failed("Clone did not return a completion event", existingPath: nil)
+        } catch {
+            if Task.isCancelled || APIClient.isCancellation(error) { return .cancelled }
+            return .failed("Failed to clone project: \(error.localizedDescription)", existingPath: nil)
+        }
+    }
+
+    /// formatCloneError.
+    static func cloneError(code: String, error: String) -> String {
+        switch code {
+        case "ssh_host_key_rejected": "SSH host key was rejected. The clone was cancelled."
+        case "ssh_credential_cancelled": "SSH authentication was cancelled."
+        case "ssh_prompt_timeout": "SSH authentication timed out."
+        case "destination_exists": error.isEmpty ? "Destination already exists" : error
+        default: error.isEmpty ? "Failed to clone project" : error
+        }
+    }
+
+    /// processTerminalOutput: on each line only the text after its last carriage return shows,
+    /// or the last non-empty part while a progress line is still being rewritten.
+    /// Splits scalars, not Characters: Swift reads "\r\n" as one Character.
+    static func terminalOutput(_ raw: String) -> String {
+        raw.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            line.split(separator: "\r", omittingEmptySubsequences: false).last { !$0.isEmpty }.map { String(String.UnicodeScalarView($0)) } ?? ""
+        }.joined(separator: "\n")
+    }
+
+    /// getRepoNameFromUrl: the last path segment without a query, fragment or `.git`.
+    static func repoName(_ repoUrl: String) -> String {
+        var s = repoUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let i = s.firstIndex(where: { $0 == "?" || $0 == "#" }) { s = String(s[..<i]) }
+        while s.hasSuffix("/") { s.removeLast() }
+        if s.hasSuffix(".git") { s.removeLast(4) }
+        return s.split(whereSeparator: { $0 == "/" || $0 == ":" }).last.map(String.init) ?? ""
+    }
+
+    /// buildCloneDestinationPreview.
+    static func destination(parentDir: String, repoName: String) -> String {
+        var parent = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !repoName.isEmpty, !parent.isEmpty else { return "" }
+        while parent.hasSuffix("/") || parent.hasSuffix("\\") { parent.removeLast() }
+        let separator = parent.contains("\\") && !parent.contains("/") ? "\\" : "/"
+        return parent + separator + repoName
+    }
+
+    /// GitInitBanner: `projects.gitInit`, its refusal shown as the server words it.
+    static func gitInit(_ client: APIClient, path: String) async throws {
+        do {
+            try await client.call("projects/gitInit", ["projectPath": .string(path)])
+        } catch APIError.rejected(let message) {
+            throw Failure(message: message)
+        }
+    }
+
+    struct Blockers: Equatable {
+        var active = 0
+        var archived = 0
+        var total: Int { active + archived }
+    }
+
+    /// The read-only preflight the web asks before a removal (`projects.getRemovalBlockers`).
+    static func blockers(_ client: APIClient, path: String) async throws -> Blockers {
+        let res = try await client.call("projects/getRemovalBlockers", ["projectPath": .string(path)])
+        return Blockers(active: res["activeCount"]?.int ?? 0, archived: res["archivedCount"]?.int ?? 0)
+    }
+
+    /// `projects.remove`; `force` deletes the project's workspaces too, as the web's confirmed
+    /// Delete does. Throws the web's toast text for a refusal.
+    static func remove(_ client: APIClient, path: String, force: Bool) async throws {
+        var body: [String: JSONValue] = ["projectPath": .string(path)]
+        if force { body["force"] = true }
+        let res = try await WorkspaceActions(client: client).callResult("projects/remove", .object(body))
+        if res["success"]?.bool == false { throw Failure(message: removeError(res["error"])) }
+    }
+
+    /// showProjectRemoveError.
+    static func removeError(_ error: JSONValue?) -> String {
+        switch error?["type"]?.string {
+        case "workspace_blockers":
+            let parts = [(error?["activeCount"]?.int ?? 0, "active"), (error?["archivedCount"]?.int ?? 0, "archived")]
+                .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
+            return "Has \(parts.joined(separator: " and ")) workspace(s)"
+        case "project_not_found": return "Project not found"
+        default: return error?["message"]?.string ?? error?.string ?? "Failed to remove project"
+        }
+    }
+
+    /// ProjectDeleteConfirmationModal's warning.
+    static func deleteWarning(_ b: Blockers) -> String {
+        let split = b.active > 0 && b.archived > 0 ? " (\(b.active) active, \(b.archived) archived)" : ""
+        return "This will permanently delete \(b.total) workspace\(b.total == 1 ? "" : "s")\(split). All chat transcripts and worktrees will be lost."
+    }
+
+    struct Folder: Equatable {
+        var path: String
+        var children: [String]
+    }
+
+    /// The web's directory picker (`general.listDirectory`): the folder's resolved path and its
+    /// visible subfolders by name.
+    static func listDirectory(_ client: APIClient, path: String) async throws -> Folder {
+        let res: JSONValue
+        do {
+            res = try await client.call("general/listDirectory", ["path": .string(path)])
+        } catch APIError.rejected(let message) {
+            let missing = message.contains("ENOENT") || message.contains("no such file or directory")
+            throw Failure(message: missing ? "Folder doesn't exist." : "Failed to load directory: \(message)")
+        }
+        guard let data = res["data"], let resolved = data["path"]?.string else { throw APIError.decoding }
+        let names = (data["children"]?.array ?? []).compactMap { c -> String? in
+            guard c["isDirectory"]?.bool == true, let name = c["name"]?.string, !name.hasPrefix(".") else { return nil }
+            return name
+        }
+        return Folder(path: resolved, children: names.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+    }
+}

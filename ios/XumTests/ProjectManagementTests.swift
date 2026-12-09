@@ -1,0 +1,208 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// A server whose `projects/clone` stream sends `frames` (SSE `data:` payloads), then stays
+/// open until the test ends it or the client goes away.
+@MainActor
+private final class CloneServer {
+    var frames: [String] = []
+    var finishes = true
+    var bodies: [JSONValue] = []
+    var streamEnded = false
+    private var streams: [AsyncThrowingStream<Data, Error>.Continuation] = []
+
+    var transport: HTTPTransport {
+        HTTPTransport(stream: { req in await self.open(req) }) { req in
+            (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+
+    private func open(_ req: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
+        bodies.append(req.httpBody.flatMap(JSONValue.parse) ?? .null)
+        let (body, c) = AsyncThrowingStream<Data, Error>.makeStream()
+        c.onTermination = { _ in Task { @MainActor in self.streamEnded = true } }
+        for f in frames { c.yield(Data("event: message\ndata: \(f)\n\n".utf8)) }
+        if finishes { c.finish() }
+        streams.append(c)
+        return (body, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!)
+    }
+}
+
+@MainActor
+struct ProjectManagementTests {
+    private func client(_ transport: HTTPTransport) -> APIClient {
+        APIClient(baseURL: URL(string: "https://projects.invalid/")!, credential: nil, transport: transport)
+    }
+
+    // MARK: - Add
+
+    @Test func addingAPathTheServerAlreadyListsIsRefused() async throws {
+        let net = fakeNet { req in
+            switch req.url?.path() {
+            case "/api/projects/list": (200, #"[["/home/me/app",{}]]"#)
+            case "/api/projects/create": (200, #"{"success":true,"data":{"normalizedPath":"/home/me/app","projectConfig":{}}}"#)
+            default: nil
+            }
+        }
+        await #expect(throws: ProjectManagement.Failure(message: "This project has already been added.")) {
+            try await ProjectManagement.create(client(net), path: "~/app/")
+        }
+    }
+
+    @Test func addSendsTheTrimmedPathAndShowsTheServersRefusal() async throws {
+        let sent = SentBodies()
+        let net = fakeNet { req in
+            switch req.url?.path() {
+            case "/api/projects/list": return (200, "[]")
+            case "/api/projects/create":
+                sent.add(req.httpBody.flatMap(JSONValue.parse))
+                return (200, #"{"success":false,"error":"Path does not exist: /nope"}"#)
+            default: return nil
+            }
+        }
+        await #expect(throws: ProjectManagement.Failure(message: "Path does not exist: /nope")) {
+            try await ProjectManagement.create(client(net), path: "  /nope \n", initGit: true)
+        }
+        #expect(sent.all == [["projectPath": "/nope", "initGit": true]])
+        await #expect(throws: ProjectManagement.Failure(message: "Please enter a project name or path")) {
+            try await ProjectManagement.create(client(net), path: "   ")
+        }
+        #expect(sent.all.count == 1)
+    }
+
+    @Test func anAddedProjectCanStartAChatBeforeTheListIsReadAgain() async throws {
+        let list = WorkspaceListStore(client: client(fakeNet { _ in nil }), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
+        list.added(ProjectManagement.Added(path: "/srv/new-app", config: ["trusted": true]))
+        #expect(list.creatableProjects.map(\.path) == ["/srv/new-app"])
+        #expect(list.creatableProjects.first?.name == "new-app")
+        #expect(list.isTrusted("/srv/new-app") == true)
+        list.added(ProjectManagement.Added(path: "/srv/new-app", config: ["displayName": "New App"]))
+        #expect(list.creatableProjects.map(\.name) == ["New App"])
+    }
+
+    // MARK: - Clone
+
+    @Test func aCloneReportsItsProgressThenTheProject() async throws {
+        let server = CloneServer()
+        server.frames = [
+            #"{"type":"progress","line":"Cloning into 'repo'...\n"}"#,
+            #"{"type":"progress","line":"Receiving objects:  50%\r"}"#,
+            #"{"type":"progress","line":"Receiving objects: 100%\r\n"}"#,
+            #"{"type":"success","normalizedPath":"/src/repo","projectConfig":{"trusted":false}}"#,
+        ]
+        var raw = ""
+        let outcome = await ProjectManagement.clone(client(server.transport), repoUrl: " owner/repo ", parentDir: "/src") { raw += $0 }
+        #expect(outcome == .added(.init(path: "/src/repo", config: ["trusted": false])))
+        #expect(server.bodies == [["repoUrl": "owner/repo", "cloneParentDir": "/src"]])
+        #expect(ProjectManagement.terminalOutput(raw) == "Cloning into 'repo'...\nReceiving objects: 100%\n")
+    }
+
+    @Test func aCloneIntoAnExistingFolderOffersThatFolder() async throws {
+        let server = CloneServer()
+        server.frames = [#"{"type":"error","code":"destination_exists","error":"Destination already exists: /src/repo","normalizedPath":"/src/repo"}"#]
+        let outcome = await ProjectManagement.clone(client(server.transport), repoUrl: "owner/repo", parentDir: "") { _ in }
+        #expect(outcome == .failed("Destination already exists: /src/repo", existingPath: "/src/repo"))
+        #expect(server.bodies == [["repoUrl": "owner/repo"]])
+
+        server.frames = [#"{"type":"error","code":"ssh_prompt_timeout","error":"timeout"}"#]
+        #expect(await ProjectManagement.clone(client(server.transport), repoUrl: "git@h:o/r", parentDir: "") { _ in }
+            == .failed("SSH authentication timed out.", existingPath: nil))
+
+        server.frames = []
+        #expect(await ProjectManagement.clone(client(server.transport), repoUrl: "git@h:o/r", parentDir: "") { _ in }
+            == .failed("Clone did not return a completion event", existingPath: nil))
+    }
+
+    @Test func cancellingACloneClosesItsStream() async throws {
+        let server = CloneServer()
+        server.frames = [#"{"type":"progress","line":"Cloning...\n"}"#]
+        server.finishes = false
+        var lines = 0
+        let c = client(server.transport)
+        let task = Task { await ProjectManagement.clone(c, repoUrl: "owner/repo", parentDir: "") { _ in lines += 1 } }
+        await demoWait { lines == 1 }
+        task.cancel()
+        #expect(await task.value == .cancelled)
+        await demoWait { server.streamEnded }
+        #expect(server.streamEnded)
+    }
+
+    @Test func theClonePreviewNamesTheFolderTheRepositoryLandsIn() {
+        #expect(ProjectManagement.repoName("https://github.com/coder/xum.git/") == "xum")
+        #expect(ProjectManagement.repoName("git@github.com:coder/xum.git?x=1") == "xum")
+        #expect(ProjectManagement.repoName("coder/xum#readme") == "xum")
+        #expect(ProjectManagement.destination(parentDir: "/home/me/src/", repoName: "xum") == "/home/me/src/xum")
+        #expect(ProjectManagement.destination(parentDir: "C:\\src", repoName: "xum") == "C:\\src\\xum")
+        #expect(ProjectManagement.destination(parentDir: " ", repoName: "xum").isEmpty)
+    }
+
+    // MARK: - Remove
+
+    @Test func aRefusedRemovalSaysWhatBlocksIt() async throws {
+        let net = fakeNet { req in
+            req.url?.path() == "/api/projects/remove"
+                ? (200, #"{"success":false,"error":{"type":"workspace_blockers","activeCount":2,"archivedCount":1}}"#) : nil
+        }
+        await #expect(throws: ProjectManagement.Failure(message: "Has 2 active and 1 archived workspace(s)")) {
+            try await ProjectManagement.remove(client(net), path: "/p", force: false)
+        }
+        #expect(ProjectManagement.removeError(["type": "project_not_found"]) == "Project not found")
+        #expect(ProjectManagement.deleteWarning(.init(active: 2, archived: 1))
+            == "This will permanently delete 3 workspaces (2 active, 1 archived). All chat transcripts and worktrees will be lost.")
+        #expect(ProjectManagement.deleteWarning(.init(active: 0, archived: 1))
+            == "This will permanently delete 1 workspace. All chat transcripts and worktrees will be lost.")
+    }
+
+    // MARK: - Demo
+
+    private func demoClient() -> APIClient {
+        APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: DemoServer(pace: .instant).transport)
+    }
+
+    @Test func theDemoAddsAFolderGitInitsItAndRemovesIt() async throws {
+        let c = demoClient()
+        let folder = try await ProjectManagement.listDirectory(c, path: "~/src")
+        #expect(folder.path == "/home/demo/src")
+        #expect(folder.children.contains("sketches"))
+        let added = try await ProjectManagement.create(c, path: "/home/demo/src/sketches")
+        #expect(added.path == "/home/demo/src/sketches")
+        let listed = try await c.call("projects/list").array?.compactMap { $0[0]?.string } ?? []
+        #expect(listed.contains(added.path))
+        #expect(try await c.call("projects/listBranches", ["projectPath": .string(added.path)])["branches"]?.array?.isEmpty == true)
+        try await ProjectManagement.gitInit(c, path: added.path)
+        #expect(try await c.call("projects/listBranches", ["projectPath": .string(added.path)])["branches"]?.array?.isEmpty == false)
+        await #expect(throws: ProjectManagement.Failure(message: "This project has already been added.")) {
+            try await ProjectManagement.create(c, path: "/home/demo/src/sketches")
+        }
+
+        #expect(try await ProjectManagement.blockers(c, path: added.path) == .init())
+        try await ProjectManagement.remove(c, path: added.path, force: false)
+        #expect(try await c.call("projects/list").array?.contains { $0[0]?.string == added.path } == false)
+    }
+
+    @Test func theDemoClonesARepositoryAndGuardsAProjectWithWorkspaces() async throws {
+        let c = demoClient()
+        var raw = ""
+        let outcome = await ProjectManagement.clone(c, repoUrl: "https://github.com/demo/reef.git", parentDir: "/home/demo/src") { raw += $0 }
+        #expect(outcome == .added(.init(path: "/home/demo/src/reef", config: [:])))
+        #expect(!raw.isEmpty)
+        let again = await ProjectManagement.clone(c, repoUrl: "demo/reef", parentDir: "/home/demo/src") { _ in }
+        #expect(again == .failed("Destination already exists: /home/demo/src/reef", existingPath: "/home/demo/src/reef"))
+
+        let busy = "/home/demo/src/harbor-api"
+        let blockers = try await ProjectManagement.blockers(c, path: busy)
+        #expect(blockers.total > 0)
+        await #expect(throws: ProjectManagement.Failure.self) { try await ProjectManagement.remove(c, path: busy, force: false) }
+        try await ProjectManagement.remove(c, path: busy, force: true)
+        #expect(try await c.call("projects/list").array?.contains { $0[0]?.string == busy } == false)
+        #expect(try await c.call("workspace/list", [:]).array?.contains { $0["projectPath"]?.string == busy } == false)
+    }
+}
+
+nonisolated private final class SentBodies: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [JSONValue] = []
+    func add(_ b: JSONValue?) { lock.withLock { bodies.append(b ?? .null) } }
+    var all: [JSONValue] { lock.withLock { bodies } }
+}
