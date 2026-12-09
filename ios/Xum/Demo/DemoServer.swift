@@ -401,6 +401,8 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+    var branchCheckout: [String: String] = [:]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures

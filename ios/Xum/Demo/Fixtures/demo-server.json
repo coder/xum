@@ -739,6 +739,14 @@
   "changes": {
     "4b1e9a70c2": {
       "base": "3f9c2a71d0b4e58c6a17f2d94b0e3c5a7d861f20",
+      "branches": {
+        "current": "rate-limit",
+        "local": ["main", "rate-limit-v2"],
+        "remotes": ["origin"],
+        "remoteBranches": {
+          "origin": ["origin/HEAD", "origin/main", "origin/rate-limit", "origin/rate-limit-v2"]
+        }
+      },
       "files": [
         {
           "path": "src/server/routes.ts",
@@ -765,6 +773,14 @@
     },
     "c7a2185e0f": {
       "base": "8a41d6e0c93b7f25d1a0e64c2b9f73508de1c4a6",
+      "branches": {
+        "current": "settings-dark-mode",
+        "local": ["main"],
+        "remotes": ["origin"],
+        "remoteBranches": {
+          "origin": ["origin/HEAD", "origin/main", "origin/settings-dark-mode"]
+        }
+      },
       "files": [
         {
           "path": "src/styles/tokens.css",
