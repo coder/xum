@@ -404,11 +404,16 @@ struct NewChatView: View {
 
     /// The options this workspace was made with become the project's remembered ones
     /// (useDraftWorkspaceSettings writes them as they change; the phone writes what it created).
-    private func remember(_ options: RuntimeOptions, _ choice: IsolationChoice, _ path: String, devcontainerPath: String?) {
+    /// They belong to the server the workspace was made on: after a switch they are dropped.
+    private func remember(_ options: RuntimeOptions, _ choice: IsolationChoice, _ path: String, devcontainerPath: String?, serverID: String?) {
+        guard model.servers.currentID == serverID else { return }
         let s = model.serverSettings
         guard let patch = options.rememberPatch(model.serverConfig?["userPreferences"], projectPath: path, choice: choice,
                                                 devcontainerPath: devcontainerPath) else { return }
-        Task { await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) } }
+        Task {
+            guard model.servers.currentID == serverID else { return }
+            await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+        }
     }
 
     private func send() async {
@@ -437,7 +442,7 @@ struct NewChatView: View {
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
-                remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath)
+                remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.
