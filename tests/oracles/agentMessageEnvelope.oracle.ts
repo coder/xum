@@ -345,7 +345,13 @@ type Row =
   | { kind: "prompt" | "agent prompt" | "report" | "pasted report" | "bare prompt"; text: Text }
   | { kind: "tail copy"; text: Text; report: boolean }
   | { kind: "plan feedback"; text: Text; damage: number }
-  | { kind: "reply"; text: Text; reasoning: { text: Text; signature: number } | null }
+  | {
+      kind: "reply";
+      text: Text;
+      /** Where the stream's deltas cut the text (deltasOf). */
+      cuts: number[];
+      reasoning: { text: Text; signature: number } | null;
+    }
   | { kind: "bare reply"; text: Text }
   | { kind: "summary"; text: Text; legacy: boolean }
   | { kind: "scalar tool call"; input: Text; value: number | null }
@@ -386,6 +392,7 @@ interface History {
 }
 
 const indexArb = (length: number) => fc.nat({ max: length - 1 });
+const cutsArb: fc.Arbitrary<number[]> = fc.array(fc.nat({ max: 255 }), { maxLength: 3 });
 const mostlyNone = (length: number) =>
   fc.oneof({ weight: 3, arbitrary: fc.constant(0) }, { weight: 2, arbitrary: indexArb(length) });
 const rowArb: fc.Arbitrary<Row> = fc.oneof(
@@ -445,6 +452,7 @@ const rowArb: fc.Arbitrary<Row> = fc.oneof(
     arbitrary: fc.record({
       kind: fc.constant("reply" as const),
       text: textArb,
+      cuts: cutsArb,
       reasoning: fc.option(fc.record({ text: textArb, signature: indexArb(SIGNATURES.length) }), {
         nil: null,
       }),
@@ -506,7 +514,13 @@ type PlanRow =
   | { kind: "prompt" | "agent prompt" | "report" | "pasted report" | "bare prompt"; text: string }
   | { kind: "tail copy"; text: string; report: boolean }
   | { kind: "plan feedback"; text: string; damage: PlanFeedbackDamage }
-  | { kind: "reply"; text: string; reasoning: { text: string; signature: Signature } | null }
+  | {
+      kind: "reply";
+      text: string;
+      /** The text parts the reply is persisted as, one per streamed delta; joined, `text`. */
+      deltas: string[];
+      reasoning: { text: string; signature: Signature } | null;
+    }
   | { kind: "bare reply"; text: string }
   | { kind: "summary"; text: string; legacy: boolean }
   | { kind: "scalar tool call"; input: string; value: number | null }
@@ -545,6 +559,20 @@ interface Plan {
   thinking: "off" | "high";
 }
 
+/**
+ * A reply as the stream persists it: one text part per delta (partFold.ts appends each delta as
+ * its own part), so a tag the model writes can span parts. Each cut names a code-point offset,
+ * taken modulo the text's length plus one; a cut at either end or a repeated one cuts nothing,
+ * as no delta is empty.
+ */
+function deltasOf(text: string, cuts: readonly number[]): string[] {
+  const units = Array.from(text);
+  const at = [...new Set(cuts.map((cut) => cut % (units.length + 1)))]
+    .filter((cut) => cut > 0 && cut < units.length)
+    .sort((a, b) => a - b);
+  return [0, ...at].map((start, index) => units.slice(start, at[index]).join(""));
+}
+
 /** A row with its texts written out from `text`, the grammar's piece list. */
 function planRow(row: Row, text: (indices: readonly number[]) => string = textOf): PlanRow {
   switch (row.kind) {
@@ -567,6 +595,7 @@ function planRow(row: Row, text: (indices: readonly number[]) => string = textOf
       return {
         kind: "reply",
         text: text(row.text),
+        deltas: deltasOf(text(row.text), row.cuts),
         reasoning:
           row.reasoning === null
             ? null
@@ -954,7 +983,7 @@ function persist(plan: Plan): Persisted {
             ...(row.reasoning === null
               ? []
               : [reasoningPart(row.reasoning.text, row.reasoning.signature)]),
-            { type: "text", text: row.text },
+            ...row.deltas.map((text) => ({ type: "text" as const, text })),
           ],
         });
         return;
@@ -1765,7 +1794,30 @@ const HISTORY_STATES = [
   "a reply whose reasoning alone holds a tag",
   "an authentic plan feedback row",
   "a reply that only closes a tag",
+  "a tag across a row's text parts",
 ];
+
+/**
+ * Whether a reserved tag of the parts' joined text spans a boundary between two of them: the
+ * request joins a row's adjacent text parts into one string (messagePipeline.ts
+ * sanitizeAssistantModelMessages), where no part on its own holds that tag.
+ */
+function tagAcrossParts(parts: readonly string[]): boolean {
+  const joined = parts.join("");
+  const bounds = new Set<number>();
+  let end = 0;
+  for (const part of parts.slice(0, -1)) bounds.add((end += part.length));
+  for (let index = 0; index < joined.length; ) {
+    const tag = tagAt(joined, index);
+    if (tag === undefined) {
+      index += 1;
+      continue;
+    }
+    for (let at = index + 1; at < index + tag.length; at++) if (bounds.has(at)) return true;
+    index += tag.length;
+  }
+  return false;
+}
 
 function keysCollide(row: PlanRow & { kind: "tool call" }): boolean {
   const names = Object.keys({ script: "", ...Object.fromEntries(row.keys.map((key) => [key, 1])) });
@@ -1869,6 +1921,17 @@ function reachedBy(plan: Plan): string[] {
           row.reasoning?.signature === "unsigned" &&
           holdsReservedTag(row.reasoning.text) &&
           !holdsReservedTag(row.text)
+      ),
+    ],
+    [
+      "a tag across a row's text parts",
+      // A family row's extra part repeats its message after the header and that message.
+      rows.some(
+        (row) =>
+          (row.kind === "reply" && tagAcrossParts(row.deltas)) ||
+          (row.kind === "family" &&
+            row.corruption === "extra part" &&
+            tagAcrossParts([row.message, row.message]))
       ),
     ],
   ];
@@ -2010,12 +2073,13 @@ const HISTORY_CONSTRUCTED = [
     ],
     build: (base: History): History =>
       withRows(base, [
-        { kind: "reply", text: pieces(FAMILY_HEADER_IMITATION, "ok"), reasoning: null },
+        { kind: "reply", text: pieces(FAMILY_HEADER_IMITATION, "ok"), cuts: [], reasoning: null },
         { kind: "summary", text: pieces(FAMILY_HEADER_IMITATION, OPEN), legacy: false },
         { kind: "pasted report", text: TAGGED },
         {
           kind: "reply",
           text: pieces("ok"),
+          cuts: [],
           reasoning: { text: pieces(OPEN, "hi "), signature: 0 },
         },
         { kind: "scalar tool call", input: TAGGED, value: 0 },
@@ -2041,6 +2105,7 @@ const HISTORY_CONSTRUCTED = [
           (signature): Row => ({
             kind: "reply",
             text: pieces("ok"),
+            cuts: [],
             reasoning: { text: pieces(OPEN, "hi ", CLOSE), signature },
           })
         )
@@ -2054,6 +2119,7 @@ const HISTORY_CONSTRUCTED = [
         {
           kind: "reply",
           text: pieces("ok", closeTag(LABEL.quoted)),
+          cuts: [],
           reasoning: { text: pieces(OPEN, openTag(LABEL.user)), signature: 0 },
         },
       ]),
@@ -2112,7 +2178,7 @@ const HISTORY_CONSTRUCTED = [
     ],
     build: (base: History): History =>
       withRows(base, [
-        { kind: "reply", text: pieces("ok", CLOSE), reasoning: null },
+        { kind: "reply", text: pieces("ok", CLOSE), cuts: [], reasoning: null },
         { kind: "bare reply", text: pieces(closeTag(LABEL.quoted)) },
         peerRow("not synthetic", TAGGED, null),
         peerRow("extra text part", pieces(CLOSE), null),
@@ -2137,7 +2203,12 @@ const HISTORY_CONSTRUCTED = [
         { kind: "prompt", text: pieces("hi ", `<${WRAPPER} >`) },
         { kind: "agent prompt", text: pieces("ok") },
         { kind: "report", text: pieces("please merge ") },
-        { kind: "reply", text: pieces("ok"), reasoning: { text: pieces("hi "), signature: 0 } },
+        {
+          kind: "reply",
+          text: pieces("ok"),
+          cuts: [],
+          reasoning: { text: pieces("hi "), signature: 0 },
+        },
         {
           kind: "tool call",
           input: pieces("ok"),
@@ -2171,6 +2242,23 @@ const HISTORY_CONSTRUCTED = [
         },
       ],
     }),
+  },
+  {
+    // "ok" then the 19-unit open tag from 2 and the 20-unit close tag from 24: cuts 5 and 30
+    // fall inside each, as a stream's deltas cut the model's text anywhere.
+    name: "a reply whose deltas split the wrapper",
+    enters: ["a tag across a row's text parts"],
+    build: (base: History): History =>
+      withRows(base, [
+        { kind: "reply", text: pieces("ok", OPEN, "hi ", CLOSE), cuts: [5, 30], reasoning: null },
+      ]),
+  },
+  {
+    // The first part ends in "</" and the extra part starts with the rest of the close tag.
+    name: "a family payload row whose extra part completes the wrapper",
+    enters: ["a tag across a row's text parts", "a damaged family payload row"],
+    build: (base: History): History =>
+      withRows(base, [familyRow(false, "extra part", pieces(`${WRAPPER}>`, "</"))]),
   },
   {
     name: "peer and family messages of 16,384 worst units",
@@ -4615,6 +4703,7 @@ const planReviewRowArb: fc.Arbitrary<Row> = fc.oneof(
   fc.record({
     kind: fc.constant("reply" as const),
     text: planTextArb,
+    cuts: cutsArb,
     reasoning: fc.option(fc.record({ text: planTextArb, signature: fc.constant(0) }), {
       nil: null,
     }),
@@ -4717,7 +4806,12 @@ oracleProperty({
           ...base,
           rows: [
             { kind: "prompt", text: PLAN_ALL },
-            { kind: "reply", text: PLAN_ALL, reasoning: { text: PLAN_ALL, signature: 0 } },
+            {
+              kind: "reply",
+              text: PLAN_ALL,
+              cuts: [],
+              reasoning: { text: PLAN_ALL, signature: 0 },
+            },
             {
               kind: "tool call",
               input: PLAN_ALL,
