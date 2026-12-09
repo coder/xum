@@ -7,8 +7,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   WatcherStore,
   watcherScriptFileName,
+  type ArmedStatusInput,
   type WatcherSpec,
-  type WatcherStatus,
 } from "./watcherStore";
 
 const WORKSPACE = "ws-1";
@@ -40,7 +40,7 @@ function spec(name: string): WatcherSpec {
   };
 }
 
-const STATUS: Omit<WatcherStatus, "generation" | "run" | "matches" | "wakeTimes" | "wakes"> = {
+const STATUS: ArmedStatusInput = {
   state: "active",
   nextRunAt: "2026-12-01T00:00:00.000Z",
   failures: 0,

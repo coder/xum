@@ -112,6 +112,11 @@ export type WatcherStatus = z.infer<typeof WatcherStatusSchema>;
 export type WatcherRecord = z.infer<typeof WatcherRecordSchema>;
 export type WatcherWake = z.infer<typeof WatcherWakeSchema>;
 export type WatchersFile = z.infer<typeof WatchersFileSchema>;
+/** What arming sets; the rest of the status is kept from the replaced watcher or starts empty. */
+export type ArmedStatusInput = Omit<
+  WatcherStatus,
+  "generation" | "run" | "matches" | "wakeTimes" | "wakes"
+>;
 
 const WatchersFileShapeSchema = z
   .object({ version: z.literal(1), watchers: z.array(z.unknown()), wakes: z.array(z.unknown()) })
@@ -144,6 +149,19 @@ function validItems<T>(items: unknown[], schema: z.ZodType<T>): T[] {
     const parsed = schema.safeParse(item);
     return parsed.success ? [parsed.data] : [];
   });
+}
+
+/** The status of a newly armed watcher; it carries over what the watcher it replaces must keep. */
+function armedStatus(status: ArmedStatusInput, replaced: WatcherStatus | undefined): WatcherStatus {
+  if (replaced == null) return { ...status, matches: 0, generation: 0, wakeTimes: [], wakes: 0 };
+  return {
+    ...status,
+    matches: 0,
+    generation: replaced.generation,
+    wakeTimes: replaced.wakeTimes,
+    wakes: replaced.wakes,
+    ...(replaced.run != null ? { run: replaced.run } : {}),
+  };
 }
 
 function emptyFile(): WatchersFile {
@@ -256,7 +274,7 @@ export class WatcherStore {
     workspaceId: string,
     name: string,
     spec: WatcherSpec,
-    status: Omit<WatcherStatus, "generation" | "run" | "matches" | "wakeTimes" | "wakes">,
+    status: ArmedStatusInput,
     script: string
   ): Promise<{ record: WatcherRecord; replaced?: WatcherRecord }> {
     assert(Buffer.byteLength(script, "utf8") <= MAX_WATCHER_SCRIPT_BYTES, "watcher script too big");
@@ -266,18 +284,7 @@ export class WatcherStore {
       await writeFileAtomic(scriptPath, script);
       const file = await this.read(workspaceId);
       const replaced = file.watchers.find((watcher) => watcher.name === name);
-      const record: WatcherRecord = {
-        name,
-        spec,
-        status: {
-          ...status,
-          matches: 0,
-          generation: replaced?.status.generation ?? 0,
-          wakeTimes: replaced?.status.wakeTimes ?? [],
-          wakes: replaced?.status.wakes ?? 0,
-          ...(replaced?.status.run != null ? { run: replaced.status.run } : {}),
-        },
-      };
+      const record: WatcherRecord = { name, spec, status: armedStatus(status, replaced?.status) };
       file.watchers = [...file.watchers.filter((watcher) => watcher !== replaced), record];
       await this.write(workspaceId, file);
       return { record, ...(replaced != null ? { replaced } : {}) };
