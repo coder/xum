@@ -123,12 +123,30 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
 
     /// formatReviewForModel: the block the agent reads.
     static func forModel(_ data: JSONValue) -> String {
+        if let artifact = data["artifact"], artifact != .null { return artifactAnnotation(data, anchor: artifact["anchor"]) }
         // The code is the checkout's text, not the user's: it cannot close its fence or the block.
         let code = (data["selectedCode"]?.string ?? "").replacingOccurrences(of: "</review>", with: "<\\/review>")
         let longestRun = code.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
         let fence = String(repeating: "`", count: max(3, longestRun + 1))
         let note = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return "<review>\nRe \(location(data))\n\(fence)\n\(code)\n\(fence)\n> \(note)\n</review>"
+    }
+
+    /// formatReviewForModel's artifact branch: only what the review card shows (the quote, or the
+    /// pin position) and the comment, as JSON, so neither can close the tag.
+    private static func artifactAnnotation(_ data: JSONValue, anchor source: JSONValue?) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        func json(_ v: JSONValue) -> String { String(decoding: (try? encoder.encode(v)) ?? Data("null".utf8), as: UTF8.self) }
+        let kind = source?["kind"] ?? .null
+        let anchor = kind.string == "text"
+            ? "{\"kind\":\(json(kind)),\"quote\":\(json(source?["quote"] ?? .null))}"
+            : "{\"kind\":\(json(kind)),\"x\":\(json(source?["x"] ?? .null)),\"y\":\(json(source?["y"] ?? .null))}"
+        let comment = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = "{\"anchor\":\(anchor),\"comment\":\(json(.string(comment)))}".replacingOccurrences(of: "<", with: "\\u003c")
+        let path = (data["filePath"]?.string ?? "").replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&apos;")
+        return "<artifact_annotation artifact=\"\(path)\">\(body)</artifact_annotation>"
     }
 
     /// Where the note points, as the `Re` line and the composer chip show it: a path from the
@@ -309,14 +327,14 @@ final class ReviewStateStore {
         let suffix = String((0..<7).map { _ in "0123456789abcdefghijklmnopqrstuvwxyz".randomElement()! })
         let id = "review-\(Int(Self.now))-\(suffix)"
         let review: JSONValue = ["id": .string(id), "data": data, "status": "attached", "createdAt": .number(Self.now)]
-        guard await update(["reviews": ["set": [id: review]]]) else { return false }
-        if reviews[id] == nil, let note = ReviewNote(json: review) { reviews[id] = note }
-        return true
+        return await update(["reviews": ["set": [id: review]]])
     }
 
     /// Status changes and deletes, like `add`, show only once the backend has them: a change the
     /// backend lost would come back with the next snapshot, and a note shown as detached could then
-    /// ride along with an unrelated message. False: nothing changed, and `error` says why.
+    /// ride along with an unrelated message. False: nothing changed, and `error` says why. The
+    /// write's reply (or a newer snapshot, which includes the write) is what shows it: a reply
+    /// older than the feed must not overwrite what the feed has since shown.
     @discardableResult
     func setStatus(_ ids: [String], _ status: ReviewNote.Status) async -> Bool {
         var changed: [String: ReviewNote] = [:]
@@ -329,16 +347,12 @@ final class ReviewStateStore {
             changed[id] = note
         }
         guard !changed.isEmpty else { return true }
-        guard await update(["reviews": ["set": .object(changed.mapValues(\.json))]]) else { return false }
-        for (id, note) in changed where reviews[id] != nil && reviews[id]?.status != status { reviews[id] = note }
-        return true
+        return await update(["reviews": ["set": .object(changed.mapValues(\.json))]])
     }
 
     @discardableResult
     func delete(_ id: String) async -> Bool {
-        guard await update(["reviews": ["delete": [.string(id)]]]) else { return false }
-        reviews[id] = nil
-        return true
+        return await update(["reviews": ["delete": [.string(id)]]])
     }
 
     func setRead(_ hunkId: String, _ read: Bool) async {

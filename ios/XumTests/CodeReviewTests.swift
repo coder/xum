@@ -94,6 +94,16 @@ struct CodeReviewTests {
         #expect(ReviewNote.typedText(ReviewNote.message([data], text: "go"), reviews: [data]) == "go")
     }
 
+    @Test func anArtifactNoteIsResentAsTheDesktopFormatsIt() {
+        let point: JSONValue = ["filePath": "a&b\".html", "lineRange": "", "selectedCode": "", "userNote": " look </x> ",
+                                "artifact": ["anchor": ["kind": "point", "x": .number(0.25), "y": .number(0.75), "selector": "#s"]]]
+        // Expected strings from the web's formatReviewForModel on the same data.
+        #expect(ReviewNote.forModel(point) == #"<artifact_annotation artifact="a&amp;b&quot;.html">{"anchor":{"kind":"point","x":0.25,"y":0.75},"comment":"look \u003c/x>"}</artifact_annotation>"#)
+        let text: JSONValue = ["filePath": "a.html", "lineRange": "", "selectedCode": "", "userNote": "q",
+                               "artifact": ["anchor": ["kind": "text", "quote": "hi/there", "context": "c"]]]
+        #expect(ReviewNote.forModel(text) == #"<artifact_annotation artifact="a.html">{"anchor":{"kind":"text","quote":"hi/there"},"comment":"q"}</artifact_annotation>"#)
+    }
+
     @Test func editingADesktopMessageKeepsOnlyItsTypedText() {
         let plan: JSONValue = ["filePath": ".mux/plans/p.md", "lineRange": "+2", "selectedCode": "x", "userNote": "why"]
         let sent = "<review>\nRe Plan:L2\n```\nx\n```\n> why\n</review>\n\n<artifact_annotation artifact=\"a.html\">{}</artifact_annotation>\n\nplease check"
@@ -205,6 +215,24 @@ struct CodeReviewTests {
         #expect(server.bodies("workspace/reviewState/update").last?["delta"]?["readState"]?["delete"] == ["hunk-1"])
     }
 
+    @Test func aStatusReplyOlderThanTheFeedDoesNotUndoIt() async {
+        let feed = Feed()
+        let store = ReviewStateStore(workspaceId: "w", client: feed.client)
+        let follow = Task { await store.follow() }
+        defer { follow.cancel() }
+        await eventually { feed.opened == 1 }
+        feed.snapshot(revision: 1, attached: ["r1"])
+        await eventually { store.attached.count == 1 }
+        feed.reply = { _ in
+            // The feed shows a newer state (r1 checked) before the reply to this write arrives.
+            ["sections": ["reviews": ["r1": ["id": "r1", "status": "pending", "createdAt": 0, "data": ["filePath": "a.txt"]]]], "revision": 2]
+        }
+        feed.beforeReply = { feed.snapshot(revision: 3, checked: ["r1"]) }
+        #expect(await store.setStatus(["r1"], .pending))
+        await eventually { store.notes.first?.status == .checked }
+        #expect(store.notes.map(\.status) == [.checked])
+    }
+
     @Test func aWriteReplyOlderThanTheFeedIsIgnored() {
         let store = ReviewStateStore(workspaceId: "w", client: client(Server { _, _ in [:] }))
         store.apply(["sections": ["readState": ["h2": ["hunkId": "h2", "isRead": true, "timestamp": 1]]]], revision: 5, first: true)
@@ -218,10 +246,11 @@ struct CodeReviewTests {
         private var streams: [AsyncThrowingStream<Data, Error>.Continuation] = []
         var opened: Int { streams.count }
 
+        var reply: (JSONValue?) -> JSONValue = { _ in [:] }
+        var beforeReply: () -> Void = {}
+
         var client: APIClient {
-            let transport = HTTPTransport(stream: { req in await self.open(req) }, send: { req in
-                (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-            })
+            let transport = HTTPTransport(stream: { req in await self.open(req) }, send: { req in await self.answer(req) })
             return APIClient(baseURL: URL(string: "http://127.0.0.1:1/")!, credential: nil, transport: transport)
         }
 
@@ -231,9 +260,18 @@ struct CodeReviewTests {
             return (body, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!)
         }
 
-        func snapshot(revision: Int, read: [String] = [], attached: [String] = []) {
-            let reviews = Dictionary(uniqueKeysWithValues: attached.enumerated().map { i, id in
-                (id, ["id": .string(id), "status": "attached", "createdAt": .number(Double(i)), "data": ["filePath": "a.txt", "lineRange": "+1"]] as JSONValue)
+        private func answer(_ req: URLRequest) async -> (Data, URLResponse) {
+            beforeReply()
+            // Let the feed's event land before the reply does.
+            try? await Task.sleep(for: .milliseconds(100))
+            let out = (try? JSONEncoder().encode(reply(req.httpBody.flatMap(JSONValue.parse)))) ?? Data("{}".utf8)
+            return (out, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        func snapshot(revision: Int, read: [String] = [], attached: [String] = [], checked: [String] = []) {
+            let notes = attached.map { ($0, "attached") } + checked.map { ($0, "checked") }
+            let reviews = Dictionary(uniqueKeysWithValues: notes.enumerated().map { i, n in
+                (n.0, ["id": .string(n.0), "status": .string(n.1), "createdAt": .number(Double(i)), "data": ["filePath": "a.txt", "lineRange": "+1"]] as JSONValue)
             })
             let readState = Dictionary(uniqueKeysWithValues: read.map { ($0, ["hunkId": .string($0), "isRead": true, "timestamp": 1] as JSONValue) })
             let event: JSONValue = ["type": "snapshot", "revision": .number(Double(revision)),
