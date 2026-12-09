@@ -64,10 +64,22 @@ struct CompactionSettingsTests {
         }
     }
 
+    @Test func aGatewayModelUsesItsUpstreamWindowAndACustomWindowWins() {
+        let providers: JSONValue = ["coder": ["isConfigured": true],
+                                    "ollama": ["models": [["id": "qwen-9", "contextWindowTokens": 32_000]]]]
+        let upstream = ModelName.knownContextWindow("anthropic:claude-opus-5-5")
+        #expect(upstream != nil)
+        #expect(CompactionSettings.contextLimit("coder:anthropic/claude-opus-5-5", providers: providers, use1M: false) == upstream)
+        #expect(CompactionSettings.contextLimit("ollama:qwen-9", providers: providers, use1M: false) == 32_000)
+        #expect(CompactionSettings.contextLimit("anthropic:claude-opus-5-5", providers: providers, use1M: true) == 1_000_000)
+        // An unknown window hides the threshold, 1M or not.
+        #expect(CompactionSettings.contextLimit("ollama:mystery", providers: providers, use1M: true) == nil)
+    }
+
     // MARK: Idle compaction
 
     private func idle(_ net: HeldCalls) -> IdleCompactionStore {
-        IdleCompactionStore(projectPath: "/p") { try await net.call($0.procedure, $0.body) }
+        IdleCompactionStore(projectPath: "/p", isCurrent: { net.current == "A" }) { try await net.call($0.procedure, $0.body) }
     }
 
     @Test func turningIdleCompactionOnSavesTheDefaultHoursThenTheLastHours() async throws {
@@ -125,6 +137,45 @@ struct CompactionSettingsTests {
         try await net.answer(server: "A", "projects/idleCompaction/set", ["success": true])
         await second
         #expect(store.hours == 14)
+
+        // Both quick steps fail: the server's value shows, not the first step's.
+        async let third: Void = store.set(15)
+        try await net.waitFor(server: "A", "projects/idleCompaction/set")
+        async let fourth: Void = store.set(16)
+        for _ in 0..<200 where store.hours != 16 { await Task.yield() }
+        try await net.fail(server: "A", "projects/idleCompaction/set", APIError.rejected("busy"))
+        await third
+        try await net.fail(server: "A", "projects/idleCompaction/set", APIError.rejected("busy"))
+        await fourth
+        #expect(store.hours == 14)
+    }
+
+    @Test func aQueuedIdleWriteNeverReachesAServerPickedSince() async throws {
+        let net = HeldCalls()
+        let store = idle(net)
+        async let first: Void = store.set(6)
+        try await net.waitFor(server: "A", "projects/idleCompaction/set")
+        async let second: Void = store.set(7)
+        for _ in 0..<200 where store.hours != 7 { await Task.yield() }
+        net.current = "B"
+        try await net.answer(server: "A", "projects/idleCompaction/set", ["success": true])
+        await first
+        // Unblock a leaked write so the test fails instead of hanging.
+        try await net.waitFor(server: "B", "projects/idleCompaction/set")
+        if net.pending.contains(where: { $0.server == "B" }) {
+            try await net.answer(server: "B", "projects/idleCompaction/set", ["success": true])
+        }
+        await second
+        #expect(net.sent.map(\.server) == ["A"])
+    }
+
+    @Test func aHugeStoredIdleTimerReadsAsAYear() async throws {
+        let net = HeldCalls()
+        let store = idle(net)
+        async let load: Void = store.load()
+        try await net.answer(server: "A", "projects/idleCompaction/get", ["hours": .number(1e20)])
+        await load
+        #expect(store.hours == CompactionSettings.maxIdleHours)
     }
 
     @Test func idleHoursBelowOneSaveAsOne() async throws {

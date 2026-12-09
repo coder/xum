@@ -11,6 +11,8 @@ enum CompactionSettings {
     static let defaultThreshold = 70
     static let step = 5
     static let defaultIdleHours = 24
+    /// The hours stepper's top, a year; a larger stored value reads as this.
+    static let maxIdleHours = 8_760
 
     /// The slider's stops: 0, 5, ... 90, then Off (the web's drag to the end).
     static let offStop = maxThreshold / step + 1
@@ -74,6 +76,15 @@ enum CompactionSettings {
         return threshold < disabledThreshold ? "Auto-compact at \(threshold)%" : "Auto-compact disabled"
     }
 
+    /// getEffectiveContextLimit (contextLimit.ts): a custom window, else the metadata model's
+    /// known one; the 1M beta applies only over a known window.
+    static func contextLimit(_ model: String, providers: JSONValue?, use1M: Bool) -> Int? {
+        let custom = ModelSettings.customRows(providers).first { $0.fullId == model }?.contextWindowTokens
+        guard let base = custom ?? ModelName.knownContextWindow(ModelIdentity.resolveModelForMetadata(model, providers: providers))
+        else { return nil }
+        return use1M ? 1_000_000 : base
+    }
+
     static func getIdle(_ projectPath: String) -> SettingsCall {
         SettingsCall("projects/idleCompaction/get", ["projectPath": .string(projectPath)])
     }
@@ -92,7 +103,8 @@ enum CompactionSettings {
 }
 
 /// The project's idle compaction hours (useIdleCompactionHours.ts): optimistic writes, sent in
-/// order, and a failed write reverts unless a newer one replaced it.
+/// order to the server it was made for, and a failed write shows the server's value again
+/// unless a newer one replaced it.
 @MainActor
 @Observable
 final class IdleCompactionStore {
@@ -105,11 +117,16 @@ final class IdleCompactionStore {
     /// The last hours it was on with, for the switch to turn back on with.
     private(set) var lastHours: Int?
     private let call: Call
+    /// False once the app switched away from the server this store was made for.
+    private let isCurrent: @MainActor () -> Bool
+    /// The value the server last confirmed.
+    private var saved: Int?
     private var latest = 0
     private var chain: Task<Void, Never>?
 
-    init(projectPath: String, call: @escaping Call) {
+    init(projectPath: String, isCurrent: @escaping @MainActor () -> Bool = { true }, call: @escaping Call) {
         self.projectPath = projectPath
+        self.isCurrent = isCurrent
         self.call = call
     }
 
@@ -117,7 +134,9 @@ final class IdleCompactionStore {
         guard let r = try? await call(CompactionSettings.getIdle(projectPath)) else { return }
         // A write made while the read ran is newer.
         guard latest == 0 else { return }
-        apply(r["hours"]?.double.flatMap { $0.isFinite && $0 >= 1 ? Int($0.rounded()) : nil })
+        let stored = r["hours"]?.double.flatMap { $0.isFinite && $0 >= 1 ? Int(min($0, Double(CompactionSettings.maxIdleHours)).rounded()) : nil }
+        saved = stored
+        apply(stored)
         loaded = true
     }
 
@@ -130,16 +149,17 @@ final class IdleCompactionStore {
         guard value != hours else { return }
         latest += 1
         let request = latest
-        let previous = hours
         apply(value)
         let before = chain
         let task = Task { [call, projectPath] in
             await before?.value
             do {
+                guard self.isCurrent() else { throw CancellationError() }
                 _ = try await call(CompactionSettings.setIdle(projectPath, hours: value))
+                self.saved = value
             } catch {
                 guard request == self.latest else { return }
-                self.apply(previous)
+                self.apply(self.saved)
             }
         }
         chain = task

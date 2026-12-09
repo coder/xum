@@ -20,13 +20,8 @@ struct CompactionSettingsCard: View {
     private var supports1M: Bool { model.map { ModelSettings.supports1MContext($0, providers) } ?? false }
     private var uses1M: Bool { supports1M && model.map { ModelSettings.has1MContext(preferences, $0, providers) } == true }
 
-    /// The limit the web's meter uses (getEffectiveContextLimit): 1M when on, else a custom
-    /// model's window or the built-in table's.
     private var contextLimit: Int? {
-        guard let model else { return nil }
-        if uses1M { return 1_000_000 }
-        let custom = ModelSettings.customRows(providers).first { $0.fullId == model }
-        return custom?.contextWindowTokens ?? ModelName.knownContextWindow(custom?.mappedToModel ?? model)
+        model.flatMap { CompactionSettings.contextLimit($0, providers: providers, use1M: uses1M) }
     }
 
     private var shownThreshold: Int {
@@ -67,7 +62,10 @@ struct CompactionSettingsCard: View {
         }
         .task(id: projectPath) {
             guard let projectPath else { idle = nil; return }
-            let store = IdleCompactionStore(projectPath: projectPath) { [settings] in try await settings.perform($0) }
+            let server = app.servers.currentID
+            let store = IdleCompactionStore(projectPath: projectPath, isCurrent: { [app] in app.servers.currentID == server }) {
+                [settings] in try await settings.perform($0)
+            }
             idle = store
             await store.load()
         }
@@ -120,7 +118,7 @@ struct CompactionSettingsCard: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         if let hours = idle.hours {
-            Stepper(value: Binding(get: { hours }, set: { h in Task { await idle.set(h) } }), in: 1...8_760) {
+            Stepper(value: Binding(get: { hours }, set: { h in Task { await idle.set(h) } }), in: 1...CompactionSettings.maxIdleHours) {
                 Text("After \(hours) \(hours == 1 ? "hour" : "hours")")
                     .textStyle(.callout, size: 15)
                     .monospacedDigit()
