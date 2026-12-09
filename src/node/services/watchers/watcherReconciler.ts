@@ -595,7 +595,7 @@ export class WatcherReconciler {
 
   /**
    * Takes the lock before any await: the pass that the "change" event right after a match
-   * starts must see the match owed.
+   * starts must see the match owed, and that pass alone offers it.
    */
   private async recordMatch(workspaceId: string, payload: MonitorMatchPayload): Promise<void> {
     await this.locks.withLock(workspaceId, async () => {
@@ -610,7 +610,6 @@ export class WatcherReconciler {
         await this.end(workspaceId, record, "max_events");
       }
     });
-    await this.deliverOwed(workspaceId);
   }
 
   /** Adds a run's new matches to the watcher's count; returns the count of all its runs. */

@@ -67,7 +67,7 @@ interface Harness {
   wakes: string[];
   setNow(ms: number): void;
   /** `held`: a delivery that waits for it before its wake is accepted. */
-  deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void> };
+  deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void>; offers: number };
   workspace: { state: WatcherWorkspaceState };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
@@ -100,7 +100,7 @@ function createHarness(): Harness {
   const launches: string[] = [];
   const launchFailures: Harness["launchFailures"] = [];
   const wakes: string[] = [];
-  const deliver: Harness["deliver"] = { outcome: "in-flight" };
+  const deliver: Harness["deliver"] = { outcome: "in-flight", offers: 0 };
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
   let now = T0;
@@ -127,6 +127,7 @@ function createHarness(): Harness {
     },
     workspaceState: () => workspace.state,
     deliverWake: async (_workspaceId, prompt, metadata, onAccepted) => {
+      deliver.offers++;
       if (deliver.outcome === "deferred") return "deferred";
       await deliver.held;
       // What the model reads: the prompt and the matched lines its tool result carries.
@@ -403,11 +404,7 @@ describe("WatcherReconciler", () => {
     try {
       await h.reconciler.arm(WORKSPACE, armInput({ wakeCapPerDay: 3 }));
       for (let match = 1; match <= 3; match++) {
-        h.processes.emit("monitor:match", WORKSPACE, {
-          processId: "bash_ci_1",
-          lines: [`FAIL ${match}`],
-          totalMatches: match,
-        });
+        emitMatch(h, "bash_ci_1", [`FAIL ${match}`], match);
         await waitFor(() => Promise.resolve(h.wakes.length === match));
       }
       await waitFor(() => Promise.resolve(h.processes.terminated.includes("bash_ci_1")));
@@ -429,11 +426,7 @@ describe("WatcherReconciler", () => {
     try {
       await h.reconciler.arm(WORKSPACE, armInput());
       h.deliver.outcome = "deferred";
-      h.processes.emit("monitor:match", WORKSPACE, {
-        processId: "bash_ci_1",
-        lines: ["FAIL deploy"],
-        totalMatches: 1,
-      });
+      emitMatch(h, "bash_ci_1", ["FAIL deploy"], 1);
       await waitFor(async () => (await h.store.read(WORKSPACE)).wakes.length === 1);
       expect(h.wakes).toEqual([]);
 
@@ -442,6 +435,28 @@ describe("WatcherReconciler", () => {
       expect(h.wakes).toHaveLength(1);
       expect(h.wakes[0]).toContain("FAIL deploy");
       expect((await h.store.read(WORKSPACE)).wakes).toEqual([]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("each match of a busy workspace offers its owed wakes once", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput());
+      h.deliver.outcome = "deferred";
+      const offersBefore = h.deliver.offers;
+      for (let match = 1; match <= 3; match++) {
+        emitMatch(h, "bash_ci_1", [`FAIL ${match}`], match);
+        await waitFor(
+          async () => (await h.store.read(WORKSPACE)).watchers[0]?.status.matches === match
+        );
+        await h.reconciler.reconcile(WORKSPACE);
+      }
+
+      // Three match passes and the three asked for here.
+      expect(h.deliver.offers - offersBefore).toBe(6);
     } finally {
       h.reconciler.dispose();
     }
