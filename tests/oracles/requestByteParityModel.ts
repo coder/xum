@@ -259,7 +259,10 @@ export interface ChatHistory {
 export interface CallPlan {
   id: string;
   kind: ToolKind;
+  /** The input as the model streamed it. */
   input: { script: string };
+  /** The input as every request must send it. */
+  sent: { script: string };
 }
 
 /** One block a step streams, in produced order. */
@@ -335,12 +338,29 @@ function reasoningParts(
   return [
     {
       type: "thinking",
-      text: label,
+      // A reserved tag in signed thinking stays as written: "Signed reasoning keeps its bytes:
+      // the provider checks the signature over them" (the envelope neutralizer's history pass).
+      text: `${label} ${tag(AGENT_TAG, "a thought")}`,
       signature: shape === "signed" ? `sig-${label}` : null,
       itemId: `rs_${label}`,
       encryptedContent: `enc-${label}`,
     },
   ];
+}
+
+/**
+ * A call's input as written and as sent. Polls repeat one input, as a poll loop does; every other
+ * call has its own. The model passes a reserved tag on to the lookalike tool, and a request sends
+ * it with the self label: "self_written_undelivered for the model's text and its tool-call
+ * inputs" (agentMessageEnvelope.oracle.ts, "labels name the writer").
+ */
+function callInput(kind: ToolKind, script: string): Pick<CallPlan, "input" | "sent"> {
+  if (kind === "task_await") return { input: { script: "poll t1" }, sent: { script: "poll t1" } };
+  if (kind !== "agent_lookalike") return { input: { script }, sent: { script } };
+  return {
+    input: { script: tag(AGENT_TAG, script) },
+    sent: { script: tag(`self_written_undelivered_${AGENT_TAG}`, script) },
+  };
 }
 
 /** The plan of a history. Legality lives here: what a wire or a chat without thinking cannot do. */
@@ -366,8 +386,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
         (kind, c): CallPlan => ({
           id: `call_${t}_${s}_${c}`,
           kind,
-          // Polls repeat one input, as a poll loop does; every other call has its own.
-          input: kind === "task_await" ? { script: "poll t1" } : { script: `run ${label}-${c}` },
+          ...callInput(kind, `run ${label}-${c}`),
         })
       );
       return {
@@ -764,12 +783,12 @@ export function responseEntries(plan: ChatPlan, step: StepPlan): Entry[] {
         entries.push({
           role: "assistant",
           block: anthropic
-            ? { type: "tool_use", id: part.call.id, name: part.call.kind, input: part.call.input }
+            ? { type: "tool_use", id: part.call.id, name: part.call.kind, input: part.call.sent }
             : {
                 type: "function_call",
                 call_id: part.call.id,
                 name: part.call.kind,
-                arguments: JSON.stringify(part.call.input),
+                arguments: JSON.stringify(part.call.sent),
               },
         });
         break;

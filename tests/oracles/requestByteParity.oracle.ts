@@ -524,6 +524,16 @@ const STATES: StateTable = {
         withCalls(step) && step.parts.some((p) => p.type === "thinking" || p.type === "text")
     ),
   "OpenAI with store false": (plan) => plan.wire === "openai-store-false",
+  "a lookalike tag in a call's input after unchanged text": (plan) =>
+    stepsOf(plan).some(
+      (step) =>
+        step.parts.some((p) => p.type === "text" && p.sent === p.text) &&
+        step.parts.some((p) => p.type === "call" && p.call.kind === "agent_lookalike")
+    ),
+  "a lookalike tag in signed thinking": (plan) =>
+    stepsOf(plan).some((step) =>
+      step.parts.some((p) => p.type === "thinking" && p.signature != null)
+    ),
   "a row that arrives while the request is built": (plan) =>
     plan.turns.some((turn) => turn.late !== null),
   "a /workflow command between turns": (plan) => plan.turns.some((turn) => turn.workflow),
@@ -756,6 +766,18 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       ],
       { wire: "openai" }
     ),
+  },
+  // The step pass relabels the call's input and must keep the text before it (F13's pass).
+  "a lookalike tag in a call's input after unchanged text": {
+    enters: ["a lookalike tag in a call's input after unchanged text"],
+    history: chat([turn([step(["agent_lookalike"], { text: TEXT.plain }), step(["bash"])])]),
+  },
+  "a lookalike tag in signed thinking on OpenAI": {
+    enters: ["a lookalike tag in signed thinking", "an OpenAI reference"],
+    history: chat([turn([step(["bash"], { reasoning: "signed", text: TEXT.plain })])], {
+      wire: "openai",
+      thinking: true,
+    }),
   },
   // The monitor wake gets a lower sequence than the reply its request never held.
   "a monitor wake while the request is built": {
@@ -1024,6 +1046,8 @@ oracleProperty({
       "parallel calls after text",
       "an OpenAI reference",
       "a provider error, then a retry",
+      "a lookalike tag in a call's input after unchanged text",
+      "a lookalike tag in signed thinking",
     ],
     [
       "a rejected thinking signature",
@@ -1035,6 +1059,8 @@ oracleProperty({
       "parallel calls after text (F2)",
       "a thrown tool error on OpenAI (F3)",
       "a provider error, then a retry",
+      "a lookalike tag in a call's input after unchanged text",
+      "a lookalike tag in signed thinking on OpenAI",
     ]
   ),
   ...shared,

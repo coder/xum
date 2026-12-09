@@ -528,10 +528,17 @@ type Built =
   | { history: MuxMessage[]; payload: Awaited<ReturnType<typeof assemblePromptPayload>> }
   | { threw: string };
 
+/**
+ * Builds the turn's first request. A live build also records what the request sent before it goes
+ * out, as turnRequestBuilder does after every build: where the MCP Apps context rode, and which
+ * partial rows the request sends [CONTINUE] after. A throw there fails the build, as it fails the
+ * request in production.
+ */
 async function build(
   historyService: HistoryService,
   plan: ChatPlan,
-  tools: Record<string, Tool>
+  tools: Record<string, Tool>,
+  record: boolean
 ): Promise<Built> {
   try {
     const history = await readHistory(historyService);
@@ -558,6 +565,20 @@ async function build(
           }
         : {}),
     });
+    if (record) {
+      await persistRequestContextAnchor(
+        historyService,
+        WORKSPACE_ID,
+        history,
+        payload.requestContextAnchor
+      );
+      await persistInterruptedSentinelMarks(
+        historyService,
+        WORKSPACE_ID,
+        history,
+        payload.interruptedSentinelRows
+      );
+    }
     return { history, payload };
   } catch (error) {
     return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
@@ -733,25 +754,9 @@ export async function driveChat(
       if (turn.start === "message") await appendUser(session, turn);
       // aiService commits the partial row before it builds the request.
       await historyService.commitPartial(WORKSPACE_ID);
-      const live = await build(historyService, plan, tools);
-      // turnRequestBuilder records where the MCP Apps context rode, and which partial rows the
-      // request sends [CONTINUE] after, before the request goes out.
-      if (!("threw" in live)) {
-        await persistRequestContextAnchor(
-          historyService,
-          WORKSPACE_ID,
-          live.history,
-          live.payload.requestContextAnchor
-        );
-        await persistInterruptedSentinelMarks(
-          historyService,
-          WORKSPACE_ID,
-          live.history,
-          live.payload.interruptedSentinelRows
-        );
-      }
+      const live = await build(historyService, plan, tools, true);
       // A reload: a fresh HistoryService over the same files, built the same way.
-      const reloaded = await build(new HistoryService(config, files, locks), plan, tools);
+      const reloaded = await build(new HistoryService(config, files, locks), plan, tools, false);
       observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
       if ("threw" in live) return;
       const { bodies, error } = await runTurn(session, provider, plan, turn, registry, live);
