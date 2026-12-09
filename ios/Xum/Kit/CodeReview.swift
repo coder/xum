@@ -71,9 +71,14 @@ enum ReviewDiff {
 
     /// buildGitDiffCommand (diffParser.ts): the same refs and flags as the desktop Review panel.
     /// The base is quoted (it is user text), except the two keywords the web gives meaning to.
-    static func command(base: String, includeUncommitted: Bool, numstat: Bool, path: String? = nil) -> String {
-        let flags = numstat ? " -M --numstat -z" : " -M"
-        let filter = path.map { " -- " + WorkspaceInfoStore.shellQuoted($0) } ?? ""
+    /// `paths` is a file's, both of a rename's so `-M` can pair them.
+    static func command(base: String, includeUncommitted: Bool, output: Output, paths: [String] = []) -> String {
+        let flags = switch output {
+        case .patch: " -M"
+        case .numstat: " -M --numstat -z"
+        case .names: " -M --name-only -z"
+        }
+        let filter = paths.isEmpty ? "" : " --" + paths.map { " " + WorkspaceInfoStore.shellQuoted($0) }.joined()
         switch base {
         case "--staged":
             return "git diff --staged\(flags)\(filter)" + (includeUncommitted ? " && git diff HEAD\(flags)\(filter)" : "")
@@ -85,6 +90,43 @@ enum ReviewDiff {
                 ? "git diff \"$(git merge-base \(ref) HEAD)\"\(flags)\(filter)"
                 : "git diff \(ref)...HEAD\(flags)\(filter)"
         }
+    }
+
+    enum Output { case patch, numstat, names }
+
+    /// DiffRenderer's inlineReviewsByAnchor: each note shows after the last line of the hunk its
+    /// range covers (parseReviewLineRange: `-a-b` old lines, `+c-d` new lines, a bare range both).
+    static func noteAnchors(_ lines: [ReviewDiffLine], notes: [ReviewNote]) -> [Int: [ReviewNote]] {
+        var anchored: [Int: [ReviewNote]] = [:]
+        for note in notes {
+            guard let range = lineRange(note.lineRange) else { continue }
+            let anchor = lines.indices.last { i in
+                range.old.map { r in lines[i].oldLine.map(r.contains) ?? false } == true
+                    || range.new.map { r in lines[i].newLine.map(r.contains) ?? false } == true
+            }
+            if let anchor { anchored[anchor, default: []].append(note) }
+        }
+        return anchored
+    }
+
+    static func lineRange(_ text: String) -> (old: ClosedRange<Int>?, new: ClosedRange<Int>?)? {
+        func numbers(_ s: Substring) -> ClosedRange<Int>? {
+            guard let m = s.wholeMatch(of: /(\d+)(?:-(\d+))?/), let a = Int(m.1) else { return nil }
+            let b = m.2.flatMap { Int($0) } ?? a
+            return min(a, b)...max(a, b)
+        }
+        var old: ClosedRange<Int>?, new: ClosedRange<Int>?
+        for token in text.split(whereSeparator: \.isWhitespace) {
+            if token.hasPrefix("-"), token.count > 1 {
+                if let r = numbers(token.dropFirst()) { old = r }
+            } else if token.hasPrefix("+"), token.count > 1 {
+                if let r = numbers(token.dropFirst()) { new = r }
+            } else if let r = numbers(token) {
+                old = old ?? r
+                new = new ?? r
+            }
+        }
+        return old == nil && new == nil ? nil : (old, new)
     }
 
     /// A base git would read as an option (other than `--staged`) is refused.
@@ -109,8 +151,6 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
     var filePath: String { data["filePath"]?.string ?? "" }
     var lineRange: String { data["lineRange"]?.string ?? "" }
     var userNote: String { data["userNote"]?.string ?? "" }
-    var newStart: Int? { data["newStart"]?.int }
-    var oldStart: Int? { data["oldStart"]?.int }
     /// Notes on an artifact or plan belong to other screens.
     var isDiffNote: Bool { data["artifact"] == nil && !filePath.isEmpty }
 
@@ -150,12 +190,23 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
         return "<artifact_annotation artifact=\"\(path)\">\(body)</artifact_annotation>"
     }
 
-    /// Where the note points, as the `Re` line and the composer chip show it: a path from the
-    /// checkout cannot close the block with markup either.
+    /// Where the note points, as the `Re` line gives it: a path from the checkout cannot close
+    /// the block with markup either.
     static func location(_ data: JSONValue) -> String {
         let raw = "\(data["filePath"]?.string ?? ""):\(data["lineRange"]?.string ?? "")"
         return oneLine(raw).replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// formatReviewLocationLabel: the card's label, `path:L10-12` (new lines, else old), or the
+    /// artifact's path. The message keeps the raw range (formatReviewForModel).
+    static func label(_ data: JSONValue) -> String {
+        let path = oneLine(data["filePath"]?.string ?? "")
+        if let artifact = data["artifact"], artifact != .null { return path }
+        let range = data["lineRange"]?.string ?? ""
+        let compact = (range.firstMatch(of: /(?:^|\s)\+(\d+(?:-\d+)?)/)?.1 ?? range.firstMatch(of: /(?:^|\s)-(\d+(?:-\d+)?)/)?.1)
+            .map(String.init) ?? oneLine(range)
+        return "\(path):L\(compact)"
     }
 
     /// The header line takes a file path as data: a newline or other control character in a path

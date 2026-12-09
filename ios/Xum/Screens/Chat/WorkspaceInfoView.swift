@@ -842,6 +842,9 @@ private struct ChangesTab: View {
             ProgressView().frame(maxWidth: .infinity).padding(40)
         } else {
             ReviewBaseBar(store: store)
+            if let error = store.preferenceError {
+                EmptyNote(icon: "exclamationmark.triangle", text: error)
+            }
             if let error = store.changesError {
                 EmptyNote(icon: "exclamationmark.triangle", text: error)
             } else if store.changes.isEmpty {
@@ -969,10 +972,11 @@ private struct FileDiffView: View {
                                 let read = reviews.readHunks.contains(hunk.id)
                                 header(hunk, read: read)
                                 if !read || unfolded.contains(hunk.id) {
+                                    let anchored = ReviewDiff.noteAnchors(hunk.lines, notes: reviews.notes(for: file.path))
                                     ForEach(Array(hunk.lines.enumerated()), id: \.offset) { i, line in
                                         row(line, selected: selected(hunk.id, i))
                                             .onTapGesture { tap(hunk.id, i) }
-                                        ForEach(notes(at: line)) { note in noteRow(note) }
+                                        ForEach(anchored[i] ?? []) { note in noteRow(note) }
                                     }
                                 }
                             }
@@ -1033,13 +1037,6 @@ private struct FileDiffView: View {
                 saveError = reviews.error ?? "Unknown error"
                 draft = note
             }
-        }
-    }
-
-    /// A note shows under the first line it covers.
-    private func notes(at line: ReviewDiffLine) -> [ReviewNote] {
-        reviews.notes(for: file.path).filter { n in
-            n.lineRange.contains("+") ? line.newLine != nil && n.newStart == line.newLine : line.oldLine != nil && n.oldStart == line.oldLine
         }
     }
 

@@ -11,8 +11,12 @@ struct CodeReviewTests {
         private let lock = NSLock()
         private var log: [(String, JSONValue)] = []
         let reply: @Sendable (String, JSONValue) -> JSONValue
+        let status: @Sendable (String) -> Int
 
-        init(reply: @escaping @Sendable (String, JSONValue) -> JSONValue) { self.reply = reply }
+        init(status: @escaping @Sendable (String) -> Int = { _ in 200 }, reply: @escaping @Sendable (String, JSONValue) -> JSONValue) {
+            self.status = status
+            self.reply = reply
+        }
 
         func bodies(_ procedure: String) -> [JSONValue] { lock.withLock { log.filter { $0.0 == procedure }.map(\.1) } }
         var scripts: [String] { bodies("workspace/executeBash").compactMap { $0["script"]?.string } }
@@ -22,7 +26,7 @@ struct CodeReviewTests {
             let body = (try? JSONDecoder().decode(JSONValue.self, from: req.httpBody ?? Data())) ?? .null
             lock.withLock { log.append((procedure, body)) }
             let out = try JSONEncoder().encode(reply(procedure, body))
-            return (out, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            return (out, HTTPURLResponse(url: req.url!, statusCode: status(procedure), httpVersion: nil, headerFields: nil)!)
         }
     }
 
@@ -337,27 +341,78 @@ struct CodeReviewTests {
         let server = Server { procedure, body in
             guard procedure == "workspace/executeBash" else { return [:] }
             let script = body["script"]?.string ?? ""
-            if script.contains("--numstat") { return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t1\ta.txt\u{0}1\t1\tb.txt\u{0}UNTRACKED\u{0}") }
-            return CodeReviewTests.bash(script.hasSuffix("'a.txt'") ? a : b)
+            // The list is stale (b before a); git's own order puts b last.
+            if script.contains("--numstat") { return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t1\tb.txt\u{0}1\t1\ta.txt\u{0}UNTRACKED\u{0}") }
+            return CodeReviewTests.bash((script.contains("-M -- 'a.txt'") ? a : b) + "\u{0}FILES\u{0}a.txt\u{0}b.txt\u{0}")
         }
         let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
         defaults.set("main", forKey: "review.diffBase.w")
         let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
         await store.loadChanges()
-        #expect(store.changes.map(\.path) == ["a.txt", "b.txt"])
+        #expect(store.changes.map(\.path) == ["b.txt", "a.txt"])
         // Expected ids from the web's parseDiff on a + b, the desktop Review panel's whole diff.
         var ids: [[String]] = []
         for file in store.changes { ids.append(ReviewDiff.parse(try await store.diff(file), path: file.path).map(\.id)) }
-        #expect(ids == [["hunk-747b3aa9"], ["hunk-3943c008"]])
+        #expect(ids == [["hunk-3943c008"], ["hunk-747b3aa9"]])
+    }
+
+    /// A rename's diff names both paths, so git pairs them into one rename hunk as the web's whole diff does.
+    @Test func aRenamedFilesDiffNamesBothPaths() async throws {
+        let server = Server { procedure, body in
+            guard procedure == "workspace/executeBash" else { return [:] }
+            if body["script"]?.string?.contains("--numstat") == true {
+                return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t1\t\u{0}old.txt\u{0}new.txt\u{0}UNTRACKED\u{0}")
+            }
+            return CodeReviewTests.bash("")
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        defaults.set("main", forKey: "review.diffBase.w")
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        await store.loadChanges()
+        let file = try #require(store.changes.first)
+        #expect(file.path == "new.txt" && file.oldPath == "old.txt")
+        _ = try await store.diff(file)
+        let script = try #require(server.bodies("workspace/executeBash").last?["script"]?.string)
+        #expect(script.hasPrefix(#"git diff 'main'...HEAD -M -- 'old.txt' 'new.txt' && "#))
+    }
+
+    /// formatReviewLocationLabel: new lines first, else old, else the range as written.
+    @Test func aNotesLabelIsTheWebsCompactLocation() {
+        func label(_ range: String, artifact: JSONValue? = nil) -> String {
+            var data: [String: JSONValue] = ["filePath": "src/a.ts", "lineRange": .string(range)]
+            if let artifact { data["artifact"] = artifact }
+            return ReviewNote.label(.object(data))
+        }
+        #expect(label("-10-14 +10-15") == "src/a.ts:L10-15")
+        #expect(label("-5") == "src/a.ts:L5")
+        #expect(label("82-83") == "src/a.ts:L82-83")
+        #expect(label("+3", artifact: ["path": "x"]) == "src/a.ts")
+    }
+
+    /// inlineReviewsByAnchor: a note shows after the last diff line its range covers.
+    @Test func aNoteIsAnchoredAfterTheLastLineItCovers() throws {
+        let lines = [
+            ReviewDiffLine(raw: " a", oldLine: 1, newLine: 1),
+            ReviewDiffLine(raw: "-b", oldLine: 2, newLine: nil),
+            ReviewDiffLine(raw: "+B", oldLine: nil, newLine: 2),
+            ReviewDiffLine(raw: "+C", oldLine: nil, newLine: 3),
+            ReviewDiffLine(raw: " d", oldLine: 3, newLine: 4),
+        ]
+        func note(_ id: String, _ range: String) throws -> ReviewNote {
+            try #require(ReviewNote(json: ["id": .string(id), "status": "pending", "data": ["filePath": "f", "lineRange": .string(range)]]))
+        }
+        let notes = try [note("new", "+2-3"), note("old", "-2"), note("both", "-1-2 +1-2"), note("none", "x")]
+        let anchors = ReviewDiff.noteAnchors(lines, notes: notes).mapValues { $0.map(\.id) }
+        #expect(anchors == [3: ["new"], 1: ["old"], 2: ["both"]])
     }
 
     // MARK: - Diff base
 
     @Test func theDiffCommandsAreTheDesktops() {
-        #expect(ReviewDiff.command(base: "origin/main", includeUncommitted: false, numstat: false) == "git diff 'origin/main'...HEAD -M")
-        #expect(ReviewDiff.command(base: "main", includeUncommitted: true, numstat: false, path: "a b") == #"git diff "$(git merge-base 'main' HEAD)" -M -- 'a b'"#)
-        #expect(ReviewDiff.command(base: "HEAD", includeUncommitted: true, numstat: true) == "git diff HEAD -M --numstat -z")
-        #expect(ReviewDiff.command(base: "--staged", includeUncommitted: true, numstat: false) == "git diff --staged -M && git diff HEAD -M")
+        #expect(ReviewDiff.command(base: "origin/main", includeUncommitted: false, output: .patch) == "git diff 'origin/main'...HEAD -M")
+        #expect(ReviewDiff.command(base: "main", includeUncommitted: true, output: .patch, paths: ["a b"]) == #"git diff "$(git merge-base 'main' HEAD)" -M -- 'a b'"#)
+        #expect(ReviewDiff.command(base: "HEAD", includeUncommitted: true, output: .numstat) == "git diff HEAD -M --numstat -z")
+        #expect(ReviewDiff.command(base: "--staged", includeUncommitted: true, output: .patch) == "git diff --staged -M && git diff HEAD -M")
         #expect(!ReviewDiff.isUsableBase("--output=x") && ReviewDiff.isUsableBase("--staged"))
     }
 
@@ -455,6 +510,26 @@ struct CodeReviewTests {
         await store.makeProjectDefault()
         #expect(server.bodies("config/updateUserPreferences").last == ["patches": [["review": ["defaultBaseByProject": ["/p": "HEAD"]]]]])
         _ = try await store.diff(ChangedFile(path: "a.txt", added: 1, removed: 0, untracked: false))
-        #expect(server.scripts.last == "git diff HEAD -M -- 'a.txt'")
+        #expect(server.scripts.last?.hasPrefix("git diff HEAD -M -- 'a.txt' && ") == true)
+    }
+
+    /// A failed write leaves the toggle where it was and says so, instead of flipping back on the next refresh.
+    @Test func aFailedUncommittedWriteKeepsTheToggleAndSaysSo() async throws {
+        let server = Server(status: { $0 == "config/updateUserPreferences" ? 500 : 200 }) { procedure, _ in
+            switch procedure {
+            case "workspace/executeBash": return CodeReviewTests.bash("BASE abcdef1234\u{0}UNTRACKED\u{0}")
+            case "config/updateUserPreferences": return ["error": "disk full"]
+            default: return [:]
+            }
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        defaults.set("main", forKey: "review.diffBase.w")
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        await store.loadChanges()
+        let loads = server.scripts.count
+        await store.setIncludeUncommitted(true)
+        #expect(!store.includeUncommitted)
+        #expect(store.preferenceError?.contains("disk full") == true)
+        #expect(server.scripts.count == loads)
     }
 }

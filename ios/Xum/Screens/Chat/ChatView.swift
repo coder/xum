@@ -1357,6 +1357,21 @@ struct ChatView: View {
         return []
     }
 
+    /// A message, a skill's message or a one-shot: the notes it takes are held until the backend settles it.
+    private func sendMessage(_ store: ChatStore, typed: String, message: String? = nil, metadata: JSONValue?, attachments: [DraftAttachment],
+                             editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, oneShot: SlashCommands.OneShot? = nil) {
+        preparingSend = true
+        Task {
+            let reviews = await reviewsForSend(store, editReviews: editReviews)
+            holdSent(reviews, store)
+            let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
+                                             model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot,
+                                             selection: selectionOptions, settled: { await settleSent(reviews, store, accepted: $0) })
+            if sent != true { await settleSent(reviews, store, accepted: false) }
+            preparingSend = false
+        }
+    }
+
     /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
     /// a message (the draft takes it out of the composer and puts it back if it was not sent).
     /// The draft takes the text as typed and trims what it sends, as the web composer does: a
@@ -1386,16 +1401,7 @@ struct ChatView: View {
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
             markPickSent()
-            preparingSend = true
-            Task {
-                let reviews = await reviewsForSend(store, editReviews: editReviews)
-                holdSent(reviews, store)
-                let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data),
-                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions,
-                                                 settled: { await settleSent(reviews, store, accepted: $0) })
-                if sent != true { await settleSent(reviews, store, accepted: false) }
-                preparingSend = false
-            }
+            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch)
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
         case .clear(let soft)?:
@@ -1415,29 +1421,11 @@ struct ChatView: View {
             let metadata = InlineSkills.metadata(SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments),
                                                  adding: inline)
             markPickSent()
-            preparingSend = true
-            Task {
-                let reviews = await reviewsForSend(store, editReviews: editReviews)
-                holdSent(reviews, store)
-                let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
-                                                 model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions,
-                                                 settled: { await settleSent(reviews, store, accepted: $0) })
-                if sent != true { await settleSent(reviews, store, accepted: false) }
-                preparingSend = false
-            }
+            sendMessage(store, typed: typed, message: message, metadata: metadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch)
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
-            preparingSend = true
-            Task {
-                let reviews = await reviewsForSend(store, editReviews: editReviews)
-                holdSent(reviews, store)
-                let sent = try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, reviews: reviews.map(\.data), model: modelId,
-                                                 agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions,
-                                                 settled: { await settleSent(reviews, store, accepted: $0) })
-                if sent != true { await settleSent(reviews, store, accepted: false) }
-                preparingSend = false
-            }
+            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, oneShot: oneShot)
         case .modelSet(let newModel)?:
             Task { await setModel(newModel, store: store, typed: typed) }
         case .planShow?:

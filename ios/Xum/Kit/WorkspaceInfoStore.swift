@@ -115,6 +115,8 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
     var added: Int
     var removed: Int
     var untracked: Bool
+    /// A rename's old path.
+    var oldPath: String? = nil
 }
 
 /// The right-sidebar data of one workspace (desktop's Costs, Stats, Artifacts and Review tabs),
@@ -456,10 +458,20 @@ final class WorkspaceInfoStore {
         if (try? await client.call(call.procedure, call.body)) != nil { projectBase = diffBase }
     }
 
+    /// A review preference write that failed, shown over the Changes list until the next write.
+    private(set) var preferenceError: String?
+
+    /// The toggle moves only once the preference is saved: every refresh reads it back.
     func setIncludeUncommitted(_ on: Bool) async {
         let call = SettingsCalls.preference(["review", "includeUncommitted"], .bool(on))
+        do {
+            _ = try await client.call(call.procedure, call.body)
+        } catch {
+            preferenceError = "Could not save the uncommitted filter: \(error.localizedDescription)"
+            return
+        }
+        preferenceError = nil
         includeUncommitted = on
-        _ = try? await client.call(call.procedure, call.body)
         await loadChanges()
     }
 
@@ -493,7 +505,7 @@ final class WorkspaceInfoStore {
             let untracked = uncommitted || base == "HEAD"
                 ? #" && git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"# : ""
             let out = try await bash(head + #" && printf 'BASE %s\0' "$b" && "#
-                                     + ReviewDiff.command(base: base, includeUncommitted: uncommitted, numstat: true)
+                                     + ReviewDiff.command(base: base, includeUncommitted: uncommitted, output: .numstat)
                                      + #" && printf 'UNTRACKED\0'"# + untracked)
             guard load == changesLoad else { return }
             loadedBase = (base, uncommitted)
@@ -521,12 +533,15 @@ final class WorkspaceInfoStore {
         while let record = fields.popFirst(), record != "UNTRACKED" {
             let cols = record.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             guard cols.count == 3 else { continue }
-            var path = cols[2]
+            var path = cols[2], oldPath: String?
             if path.isEmpty {
-                _ = fields.popFirst()
+                oldPath = fields.popFirst()
                 path = fields.popFirst() ?? ""
             }
-            if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false)) }
+            if !path.isEmpty {
+                files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false,
+                                         oldPath: oldPath.flatMap { $0.isEmpty || $0 == path ? nil : $0 }))
+            }
         }
         while let lines = fields.popFirst(), let path = fields.popFirst() {
             if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(lines) ?? 0, removed: 0, untracked: true)) }
@@ -541,12 +556,22 @@ final class WorkspaceInfoStore {
         let quoted = Self.shellQuoted(file.path)
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
         let loaded = loadedBase ?? (diffBase ?? "origin/main", includeUncommitted)
-        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, numstat: false, path: file.path))
-        // The desktop's Review panel parses one diff of every file, where only the last file ends
-        // in the final newline that becomes a context line; hunk ids (read marks) hash that line,
-        // so another file's diff drops it to get the same ids.
-        let lastTracked = changes.last { !$0.untracked }?.path
-        return lastTracked == nil || lastTracked == file.path || !out.hasSuffix("\n") ? out : String(out.dropLast())
+        let paths = [file.oldPath, file.path].compactMap { $0 }
+        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .patch, paths: paths)
+                                 + #" && printf '\0FILES\0' && "#
+                                 + ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .names))
+        return Self.webFileDiff(out, path: file.path)
+    }
+
+    /// The desktop's Review panel parses one diff of every file, where only the last file ends in
+    /// the final newline that becomes a context line; hunk ids (read marks) hash that line, so any
+    /// other file's diff drops it. `out` is the file's diff, then `FILES` and the whole diff's
+    /// files in git's order, so the answer does not hang on a list that may be stale.
+    static func webFileDiff(_ out: String, path: String) -> String {
+        guard let marker = out.range(of: "\0FILES\0") else { return out }
+        let patch = String(out[..<marker.lowerBound])
+        let last = out[marker.upperBound...].split(separator: "\0").last.map(String.init)
+        return last == path || !patch.hasSuffix("\n") ? patch : String(patch.dropLast())
     }
 
     // MARK: - Timeline (`workspace/timeline/*`)

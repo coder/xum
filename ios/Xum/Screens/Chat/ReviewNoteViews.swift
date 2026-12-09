@@ -9,9 +9,8 @@ struct ReviewNoteChip: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 Image(systemName: "text.bubble").font(.system(size: 11)).foregroundStyle(XumColor.highlightSky)
-                // The whole location the message sends, not just the file name: the folders come
-                // from the checkout too.
-                Text(ReviewNote.location(data))
+                // The whole path, not just the file name: the folders come from the checkout too.
+                Text(ReviewNote.label(data))
                     .textStyle(.code, size: 11.5)
                     .foregroundStyle(XumColor.contentSecondary)
                     .lineLimit(3)
