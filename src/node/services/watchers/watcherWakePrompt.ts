@@ -22,10 +22,30 @@ function describeWake(wake: WatcherWake): string {
   return `${head} matched output in run ${wake.run}:\n${wake.lines.join("\n")}${dropped}`;
 }
 
-export function buildWatcherWakePrompt(wakes: readonly WatcherWake[]): string {
+/** The note each watcher left itself, once per watcher, in wake order. */
+function describeNotes(wakes: readonly WatcherWake[]): string[] {
+  const notes = new Map<string, string>();
+  for (const wake of wakes) {
+    if (wake.wake.note != null && wake.wake.note.length > 0)
+      notes.set(wake.watcher, wake.wake.note);
+  }
+  return [...notes].map(([watcher, note]) => `Note for "${watcher}": ${note}`);
+}
+
+/** `capsReached`: the watchers this wake pauses, with their wake cap. */
+export function buildWatcherWakePrompt(
+  wakes: readonly WatcherWake[],
+  capsReached: ReadonlyMap<string, number> = new Map()
+): string {
+  const paused = [...capsReached].map(
+    ([watcher, cap]) =>
+      `Watcher "${watcher}" is paused after ${cap} wakes in 24 h. Fix its filter, then arm it again.`
+  );
   return [
     "A durable watcher needs you. Continue from this event.",
     ...wakes.map(describeWake),
+    ...describeNotes(wakes),
+    ...paused,
   ].join("\n\n");
 }
 

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 
@@ -20,6 +20,7 @@ import {
   type WatcherStatus,
   type WatcherStore,
   type WatcherWake,
+  type WatchersFile,
 } from "./watcherStore";
 import { buildWatcherWakeMetadata, buildWatcherWakePrompt } from "./watcherWakePrompt";
 
@@ -31,6 +32,7 @@ const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
 const MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
 const MAX_WAKE_LINES = 50;
 const MAX_WAKE_LINE_BYTES = 2048;
+const DAY_MS = 24 * 3600 * 1000;
 
 export type WatcherEndCause = "stopped" | "expired" | "failed" | "exited" | "max_events";
 
@@ -100,6 +102,50 @@ async function readMatchedLines(outputDir: string, spec: WatcherSpec): Promise<s
   return text
     .split("\n")
     .filter((line) => line.length > 0 && pattern.test(line) !== spec.monitor.filterExclude);
+}
+
+/** Digest of a run's matched lines; undefined for a run without one, so the next match wakes. */
+function matchedDigest(lines: readonly string[]): string | undefined {
+  return lines.length === 0
+    ? undefined
+    : createHash("sha256").update(lines.join("\n")).digest("hex");
+}
+
+function recentWakeTimes(status: WatcherStatus, now: number): number[] {
+  return status.wakeTimes.filter((at) => at > now - DAY_MS);
+}
+
+/** The cap of each watcher that this delivery brings to its wake cap. */
+function wakeCapsReached(
+  file: WatchersFile,
+  wakes: readonly WatcherWake[],
+  now: number
+): Map<string, number> {
+  const names = new Set(wakes.map((wake) => wake.watcher));
+  const reached = new Map<string, number>();
+  for (const record of file.watchers) {
+    const cap = record.spec.wakeCapPerDay;
+    if (names.has(record.name) && recentWakeTimes(record.status, now).length + 1 >= cap) {
+      reached.set(record.name, cap);
+    }
+  }
+  return reached;
+}
+
+/** Counts one delivered wake turn for each watcher in it; one at its cap pauses. */
+function countDeliveredWake(file: WatchersFile, wakes: readonly WatcherWake[], now: number): void {
+  const names = new Set(wakes.map((wake) => wake.watcher));
+  for (const record of file.watchers) {
+    if (!names.has(record.name)) continue;
+    const wakeTimes = [...recentWakeTimes(record.status, now), now];
+    const capped = wakeTimes.length >= record.spec.wakeCapPerDay;
+    record.status = {
+      ...record.status,
+      wakeTimes,
+      wakes: record.status.wakes + 1,
+      ...(capped ? { state: "paused" as const, pausedBy: "wake-cap" as const } : {}),
+    };
+  }
 }
 
 /**
@@ -314,11 +360,16 @@ export class WatcherReconciler {
     proc: BackgroundProcess,
     now: number
   ): Promise<void> {
+    let lastDigest = record.status.lastDigest;
     if (record.spec.everySecs != null) {
       const matched = await readMatchedLines(proc.outputDir, record.spec);
-      if (matched.length > 0) await this.owe(workspaceId, record, "match", matched);
+      lastDigest = matchedDigest(matched);
+      // A scheduled check prints the present state each run: only a change needs the agent.
+      if (lastDigest != null && lastDigest !== record.status.lastDigest) {
+        await this.owe(workspaceId, record, "match", matched);
+      }
     }
-    await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
+    await this.patchStatus(workspaceId, record.name, () => ({ run: undefined, lastDigest }));
     await this.afterRun(workspaceId, record, proc.exitCode ?? -1, now);
   }
 
@@ -424,19 +475,23 @@ export class WatcherReconciler {
   /** Offers every owed wake as one turn. A busy workspace keeps them owed for the next pass. */
   async deliverOwed(workspaceId: string): Promise<void> {
     if (this.delivering.has(workspaceId)) return;
-    const wakes = (await this.deps.store.read(workspaceId)).wakes;
+    const file = await this.deps.store.read(workspaceId);
+    const wakes = file.wakes;
     if (wakes.length === 0 || this.deps.workspaceState(workspaceId) !== "active") return;
     this.delivering.add(workspaceId);
     try {
       const ids = new Set(wakes.map((wake) => wake.id));
       await this.deps.deliverWake(
         workspaceId,
-        buildWatcherWakePrompt(wakes),
+        buildWatcherWakePrompt(wakes, wakeCapsReached(file, wakes, this.now())),
         buildWatcherWakeMetadata(wakes),
         async () => {
-          await this.deps.store.update(workspaceId, (file) => {
-            file.wakes = file.wakes.filter((wake) => !ids.has(wake.id));
+          await this.deps.store.update(workspaceId, (current) => {
+            current.wakes = current.wakes.filter((wake) => !ids.has(wake.id));
+            countDeliveredWake(current, wakes, this.now());
           });
+          // A watcher the wake cap paused must lose its process.
+          this.poke(workspaceId);
         }
       );
     } finally {
@@ -458,6 +513,7 @@ export class WatcherReconciler {
       if (record == null) return;
       record.status = { ...record.status, ...patch(record.status) };
       if (record.status.run === undefined) delete record.status.run;
+      if (record.status.lastDigest === undefined) delete record.status.lastDigest;
     });
   }
 

@@ -196,6 +196,50 @@ describe("WatcherReconciler", () => {
     expect(record.status.nextRunAt).toBe(new Date(T0 + 121_000).toISOString());
   });
 
+  test("a scheduled check wakes only when its matched lines change, and again after a run without one", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 60 }));
+    const outputs = ["FAIL build\n", "ok\nFAIL build\n", "ok\n", "FAIL build\n", "FAIL lint\n"];
+    for (const [index, output] of outputs.entries()) {
+      const run = index + 1;
+      h.setNow(T0 + run * 61_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      const proc = h.processes.procs.get(`bash_ci_${run}`)!;
+      await fsPromises.writeFile(path.join(proc.outputDir, "output.log"), output);
+      h.processes.exit(`bash_ci_${run}`, 0);
+      await h.reconciler.reconcile(WORKSPACE);
+    }
+
+    expect(h.launches).toHaveLength(outputs.length);
+    expect(h.wakes.map((wake) => wake.match(/in run (\d+)/)?.[1])).toEqual(["1", "4", "5"]);
+  });
+
+  test("a watcher pauses at its wake cap, loses its process and says so in the last wake", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ wakeCapPerDay: 3 }));
+      for (let match = 1; match <= 3; match++) {
+        h.processes.emit("monitor:match", WORKSPACE, {
+          processId: "bash_ci_1",
+          lines: [`FAIL ${match}`],
+          totalMatches: match,
+        });
+        await waitFor(() => Promise.resolve(h.wakes.length === match));
+      }
+      await waitFor(async () => h.processes.terminated.includes("bash_ci_1"));
+
+      expect(h.wakes.slice(0, 2).some((wake) => wake.includes("paused"))).toBe(false);
+      expect(h.wakes[2]).toContain('Watcher "ci" is paused after 3 wakes in 24 h');
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status).toMatchObject({ state: "paused", pausedBy: "wake-cap", wakes: 3 });
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.launches).toEqual(["bash_ci_1"]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
   test("a kept-alive watcher's match wakes the agent and stays owed while the workspace is busy", async () => {
     const h = createHarness();
     await h.reconciler.start();
