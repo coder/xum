@@ -413,7 +413,13 @@ function requestContextIndex(history: MuxMessage[], hash: string): number {
   const anchor = history.findLastIndex(
     (message) => message.role === "user" && message.metadata?.mcpAppContextHash != null
   );
-  if (anchor !== -1 && history[anchor].metadata?.mcpAppContextHash === hash) return anchor;
+  // No anchor reads index -1, which holds no row.
+  const anchored = history[anchor] as MuxMessage | undefined;
+  return anchored?.metadata?.mcpAppContextHash === hash ? anchor : newestRequestIndex(history);
+}
+
+/** Before the trailing user message, or the request a trailing partial answers; else the end. */
+function newestRequestIndex(history: MuxMessage[]): number {
   const last = history.at(-1);
   if (last?.role === "user") return history.length - 1;
   if (last?.role !== "assistant" || last.metadata?.partial !== true) return history.length;
