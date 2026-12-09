@@ -223,25 +223,30 @@ final class ReviewStateStore {
         }
     }
 
-    private func update(_ delta: JSONValue) async {
+    @discardableResult
+    private func update(_ delta: JSONValue) async -> Bool {
         do {
             let r = try await client.call("workspace/reviewState/update", ["workspaceId": .string(workspaceId), "delta": delta])
             error = nil
             apply(r, revision: r["revision"]?.double, fromFeed: false)
+            return true
         } catch {
             self.error = error.localizedDescription
+            return false
         }
     }
 
     private static var now: Double { (Date().timeIntervalSince1970 * 1000).rounded() }
 
-    /// addReview: a new note goes straight to the composer.
-    func add(_ data: JSONValue) async {
+    /// addReview: a new note goes straight to the composer. It shows only once the backend has it,
+    /// since the next snapshot would drop an unsaved one; false leaves the comment with the caller.
+    func add(_ data: JSONValue) async -> Bool {
         let suffix = String((0..<7).map { _ in "0123456789abcdefghijklmnopqrstuvwxyz".randomElement()! })
         let id = "review-\(Int(Self.now))-\(suffix)"
         let review: JSONValue = ["id": .string(id), "data": data, "status": "attached", "createdAt": .number(Self.now)]
-        if let note = ReviewNote(json: review) { reviews[id] = note }
-        await update(["reviews": ["set": [id: review]]])
+        guard await update(["reviews": ["set": [id: review]]]) else { return false }
+        if reviews[id] == nil, let note = ReviewNote(json: review) { reviews[id] = note }
+        return true
     }
 
     func setStatus(_ ids: [String], _ status: ReviewNote.Status) async {

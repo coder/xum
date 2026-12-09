@@ -1240,6 +1240,9 @@ final class ChatStore {
         /// The composer's draft from before the edit, back after the send or Cancel.
         let preEditText: String
         let preEditAttachments: [DraftAttachment]
+        /// The message's review notes (ReviewNoteData), sent again with the edit unless removed,
+        /// as the web's edit draft keeps them; the Changes tab's attached notes wait meanwhile.
+        var reviews: [JSONValue] = []
     }
 
     private(set) var editing: MessageEdit?
@@ -1266,7 +1269,8 @@ final class ChatStore {
         // Switching to another message keeps the draft from before the first edit.
         editing = MessageEdit(messageId: m.id, historySequence: seq, precondition: precondition, crossesBoundary: crossesBoundary,
                               preEditText: editing?.preEditText ?? draft.text,
-                              preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments)
+                              preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments,
+                              reviews: m.reviews)
         let shown = StagedAttachmentNotice.parse(text)
         draft.setText(shown.text)
         draft.setAttachments(m.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } + shown.attachments)
@@ -1279,6 +1283,11 @@ final class ChatStore {
             if case .contextBoundary? = row.special { return true }
             return false
         }
+    }
+
+    func removeEditReview(at index: Int) {
+        guard editing?.reviews.indices.contains(index) == true else { return }
+        editing?.reviews.remove(at: index)
     }
 
     func cancelEdit() {

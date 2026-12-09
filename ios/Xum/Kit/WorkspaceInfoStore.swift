@@ -525,6 +525,11 @@ final class WorkspaceInfoStore {
         let quoted = Self.shellQuoted(file.path)
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
         let loaded = loadedBase ?? (diffBase ?? "origin/main", includeUncommitted)
-        return try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, numstat: false, path: file.path))
+        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, numstat: false, path: file.path))
+        // The desktop's Review panel parses one diff of every file, where only the last file ends
+        // in the final newline that becomes a context line; hunk ids (read marks) hash that line,
+        // so another file's diff drops it to get the same ids.
+        let lastTracked = changes.last { !$0.untracked }?.path
+        return lastTracked == nil || lastTracked == file.path || !out.hasSuffix("\n") ? out : String(out.dropLast())
     }
 }

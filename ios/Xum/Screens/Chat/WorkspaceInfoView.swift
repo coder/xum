@@ -932,6 +932,7 @@ private struct FileDiffView: View {
     @State private var error: String?
     @State private var selection: (hunk: String, anchor: Int, end: Int)?
     @State private var draft: String?
+    @State private var saveError: String?
     /// Read hunks opened again on this screen.
     @State private var unfolded: Set<String> = []
 
@@ -969,12 +970,12 @@ private struct FileDiffView: View {
         }
         .background(XumColor.surfacePrimary)
         .safeAreaInset(edge: .bottom) { if let selection { selectionBar(selection) } }
-        .alert("Comment", isPresented: Binding(get: { draft != nil }, set: { if !$0 { draft = nil } })) {
+        .alert("Comment", isPresented: Binding(get: { draft != nil }, set: { if !$0 { draft = nil; saveError = nil } })) {
             TextField("Note for the agent", text: Binding(get: { draft ?? "" }, set: { draft = $0 }), axis: .vertical)
             Button("Cancel", role: .cancel) {}
             Button("Add to message") { addNote() }
         } message: {
-            Text("The note goes into your next message with the selected lines.")
+            Text(saveError.map { "The note was not saved: \($0)" } ?? "The note goes into your next message with the selected lines.")
         }
         .task {
             do {
@@ -1002,8 +1003,16 @@ private struct FileDiffView: View {
         guard let s = selection, let note = draft?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty,
               let hunk = hunks?.first(where: { $0.id == s.hunk }) else { return }
         let lines = Array(hunk.lines[min(s.anchor, s.end)...max(s.anchor, s.end)])
-        selection = nil
-        Task { await reviews.add(ReviewNote.data(filePath: file.path, lines: lines, note: note)) }
+        Task {
+            if await reviews.add(ReviewNote.data(filePath: file.path, lines: lines, note: note)) {
+                saveError = nil
+                if selection?.hunk == s.hunk { selection = nil }
+            } else {
+                // Reopen the form with the typed note, so a dropped connection loses nothing.
+                saveError = reviews.error ?? "Unknown error"
+                draft = note
+            }
+        }
     }
 
     /// A note shows under the first line it covers.

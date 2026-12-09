@@ -110,6 +110,40 @@ struct CodeReviewTests {
         server.finishSend()
     }
 
+    @Test func anEditSendsTheMessagesNotesAgainUnlessRemoved() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let note = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "why?")
+        let other = ReviewNote.data(filePath: "b.txt", lines: [ReviewDiffLine(raw: "-y", oldLine: 3, newLine: nil)], note: "gone?")
+        let sent = ReviewNote.message([note, other], text: "please check")
+        s.apply(["type": "message", "id": "u0", "role": "user", "parts": [["type": "text", "text": .string(sent)]],
+                 "metadata": ["historySequence": 0, "muxMetadata": ["type": "normal", "reviews": [note, other]]]])
+        s.apply(["type": "caught-up"])
+        await s.draft.load()
+        s.beginEdit(try #require(s.rows.first { $0.id == "u0" }))
+        #expect(s.draft.text == "please check")
+        #expect(s.editing?.reviews == [note, other])
+        s.removeEditReview(at: 1)
+
+        let send = Task { try await s.send("please check", reviews: s.editing?.reviews ?? [], model: "m", agentId: "exec", thinking: nil) }
+        for _ in 0..<40 { await Task.yield() }
+        server.finishSend()
+        _ = try await send.value
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        #expect(body["message"]?.string == ReviewNote.message([note], text: "please check"))
+        #expect(body["options"]?["editMessageId"] == "u0")
+        #expect(body["options"]?["muxMetadata"]?["reviews"] == [note])
+    }
+
+    @Test func aNoteTheBackendDidNotSaveIsNotShown() async {
+        let offline = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil,
+                                transport: HTTPTransport { _ in throw URLError(.notConnectedToInternet) })
+        let store = ReviewStateStore(workspaceId: "w", client: offline)
+        let saved = await store.add(ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 1)], note: "n"))
+        #expect(!saved && store.notes.isEmpty && store.error != nil)
+    }
+
     @Test func notesAndReadMarksAreWrittenAsReviewStateDeltas() async throws {
         let server = Server { procedure, body in
             // The reply echoes the write, as the backend's snapshot after it would.
@@ -143,6 +177,26 @@ struct CodeReviewTests {
         store.apply(["sections": ["readState": ["h2": ["hunkId": "h2", "isRead": true, "timestamp": 1]]]], revision: 5, fromFeed: true)
         store.apply(["sections": ["readState": [:]]], revision: 4, fromFeed: false)
         #expect(store.readHunks == ["h2"])
+    }
+
+    @Test func eachFilesHunkIdsMatchTheDesktopsWholeDiff() async throws {
+        let a = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n x\n-y\n+z\n"
+        let b = "diff --git a/b.txt b/b.txt\nindex 1..2 100644\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-p\n+q\n"
+        let server = Server { procedure, body in
+            guard procedure == "workspace/executeBash" else { return [:] }
+            let script = body["script"]?.string ?? ""
+            if script.contains("--numstat") { return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t1\ta.txt\u{0}1\t1\tb.txt\u{0}UNTRACKED\u{0}") }
+            return CodeReviewTests.bash(script.hasSuffix("'a.txt'") ? a : b)
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        defaults.set("main", forKey: "review.diffBase.w")
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        await store.loadChanges()
+        #expect(store.changes.map(\.path) == ["a.txt", "b.txt"])
+        // Expected ids from the web's parseDiff on a + b, the desktop Review panel's whole diff.
+        var ids: [[String]] = []
+        for file in store.changes { ids.append(ReviewDiff.parse(try await store.diff(file), path: file.path).map(\.id)) }
+        #expect(ids == [["hunk-747b3aa9"], ["hunk-3943c008"]])
     }
 
     // MARK: - Diff base
