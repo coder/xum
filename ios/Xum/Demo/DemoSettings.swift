@@ -282,6 +282,7 @@ extension DemoServer {
         }
         let path = body?["path"]?.string
         switch procedure {
+        case "memory/consolidate": return .success(["ops": []])
         case "memory/list":
             let files = state.memory.sorted { $0.key < $1.key }.map { path, file -> JSONValue in
                 ["path": .string(path), "scope": "global", "description": "", "pinned": .bool(file.pinned), "accessCount": 1,

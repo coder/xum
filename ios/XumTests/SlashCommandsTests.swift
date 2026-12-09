@@ -28,7 +28,7 @@ struct SlashCommandsTests {
 
     @Test func commandsComeFirstThenSkillsThenPluginCommands() {
         let all = ids("/")
-        #expect(all.prefix(SlashCommands.builtins.count).allSatisfy { $0.hasPrefix("command:") })
+        #expect(all.prefix(SlashCommands.builtins.filter(\.experiments.isEmpty).count).allSatisfy { $0.hasPrefix("command:") })
         // A skill named like a built-in, and one that is not user-invocable, are not offered.
         #expect(!all.contains("skill:compact"))
         #expect(!all.contains("skill:hidden"))
@@ -62,7 +62,7 @@ struct SlashCommandsTests {
         #expect(clear.replacement == "/clear")
         #expect(clear.available)
         #expect(rows.first { $0.id == "command:compact" }?.replacement == "/compact ")
-        #expect(rows.first { $0.id == "command:fork" }?.available == false)
+        #expect(rows.first { $0.id == "command:side" }?.available == false)
         let review = try #require(rows.first { $0.id == "skill:code-review" })
         #expect(review.display == "/code-review [pr]")
         #expect(review.replacement == "/code-review ")
@@ -96,7 +96,7 @@ struct SlashCommandsTests {
             == .invalid("Invalid model format: \"nope\". Use an alias or provider:model-id."))
         #expect(SlashCommands.parse("/compact -t 0", skills: skills) == .invalid("Unknown command: /compact -t requires a positive number, got 0"))
         #expect(SlashCommands.parse("/compact now", skills: skills) == .invalid("Unknown command: /compact Unexpected argument: now"))
-        #expect(SlashCommands.parse("/fork try this", skills: skills) == .unavailable("/fork is not available in the iOS app."))
+        #expect(SlashCommands.parse("/side try this", skills: skills) == .unavailable("/side is not available in the iOS app."))
         #expect(SlashCommands.parse("/nope x", skills: skills) == .invalid("Unknown command: /nope x"))
         #expect(SlashCommands.parse("/hidden", skills: skills) == .invalid("Unknown command: /hidden"))
     }

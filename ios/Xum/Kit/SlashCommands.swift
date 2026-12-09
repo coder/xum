@@ -84,28 +84,39 @@ nonisolated enum SlashCommands {
         var appendSpace = true
         /// The iOS app runs it the way the web does.
         var supported = false
+        /// Experiments that must all be on for the menu to offer it (experimentVisibility.ts).
+        var experiments: [String] = []
     }
 
-    /// The registry in its order; /dream and /refine are behind experiments the app cannot read.
+    /// The registry in its order.
     static let builtins: [Builtin] = [
         Builtin(key: "clear", description: "Clear history, or use --soft to reset context while preserving history", appendSpace: false, supported: true),
         Builtin(key: "compact", description: "Compact conversation history using AI summarization. Use -t <tokens> to set max output tokens, -m <model> to set compaction model. Add continue message on lines after the command.", supported: true),
-        Builtin(key: "model", description: "Select AI model"),
-        Builtin(key: "plan", description: "Show or edit the current plan", appendSpace: false),
-        Builtin(key: "fork", description: "Fork workspace. Optionally include a start message."),
-        Builtin(key: "new", description: "Create a new workspace from the project's trunk branch. Optionally include a start message."),
+        Builtin(key: "dream", description: "Consolidate this workspace's agent memory now (merge duplicates, prune stale facts)", supported: true,
+                experiments: ["memory-consolidation", "memory"]),
+        Builtin(key: "refine", description: "Distill durable lessons from this workspace's trajectory into staged memory/skill edits; approve them with '/refine apply'",
+                supported: true, experiments: ["rlm-mode", "programmatic-tool-calling"]),
+        Builtin(key: "model", description: "Select AI model", supported: true),
+        Builtin(key: "plan", description: "Show or edit the current plan", appendSpace: false, supported: true),
+        Builtin(key: "fork", description: "Fork workspace. Optionally include a start message.", supported: true),
+        Builtin(key: "new", description: "Create a new workspace from the project's trunk branch. Optionally include a start message.", supported: true),
         Builtin(key: "side", description: "Open a new side chat next to this chat. Closing it discards it.", appendSpace: false),
         Builtin(key: "btw", description: "Alias for /side.", appendSpace: false),
         Builtin(key: "vim", description: "Toggle Vim mode for the chat input", appendSpace: false),
         Builtin(key: "fast", description: "Toggle Fast mode (faster responses at higher cost)", appendSpace: false),
         Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false),
-        Builtin(key: "idle", description: "Configure idle compaction for this project. Usage: /idle <hours>|off", appendSpace: false),
-        Builtin(key: "heartbeat", description: "Configure workspace heartbeats. Usage: /heartbeat <minutes>|off", appendSpace: false),
+        Builtin(key: "idle", description: "Configure idle compaction for this project. Usage: \(idleUsage)", appendSpace: false, supported: true),
+        Builtin(key: "heartbeat", description: "Configure workspace heartbeats. Usage: \(heartbeatUsage)", appendSpace: false, supported: true),
         Builtin(key: "goal", description: "Create, view, or clear a workspace goal. Usage: /goal [-b <amount>] [--turns <n>] <objective>|budget <amount>|clear", appendSpace: false),
-        Builtin(key: "workflow", description: "Run an explicit workflow by script path"),
-        Builtin(key: "debug-llm-request", description: "Show the last LLM request sent (debug)", appendSpace: false),
+        Builtin(key: "workflow", description: "Run an explicit workflow by script path", supported: true),
+        Builtin(key: "debug-llm-request", description: "Show the last LLM request sent (debug)", appendSpace: false, supported: true),
     ]
-    static let builtinKeys = Set(builtins.map(\.key) + ["dream", "refine"])
+    static let builtinKeys = Set(builtins.map(\.key))
+    static let idleUsage = "/idle <hours>|off"
+    static let heartbeatUsage = "/heartbeat <minutes>|off"
+    static let workflowUsage = "/workflow <script_path> [json_args]"
+    /// HEARTBEAT_MIN_INTERVAL_MS and HEARTBEAT_MAX_INTERVAL_MS, in minutes.
+    static let heartbeatMinutes = 5...1440
     static let unavailableNote = "Not available in the iOS app"
 
     /// matchesNameBySegmentPrefix: a case-insensitive prefix of the name or of one of its
@@ -131,12 +142,16 @@ nonisolated enum SlashCommands {
     /// The menu for the composer text: only while it starts with "/" and the first word is
     /// still being typed. Built-in commands, then skills, then plugin commands; name matches
     /// come first, then rows found only by their shown description (selectMatchingSuggestions).
-    static func suggestions(_ input: String, skills: [InvocableSkill], plugins: [PluginSlashCommand]) -> [SlashSuggestion] {
+    /// `experiments` are the IDs the server has on.
+    static func suggestions(_ input: String, skills: [InvocableSkill], plugins: [PluginSlashCommand],
+                            experiments: Set<String> = []) -> [SlashSuggestion] {
         guard input.hasPrefix("/") else { return [] }
         let rest = input.dropFirst()
-        if rest.first == " " || rest.contains(where: \.isWhitespace) { return [] }
+        if rest.first == " " { return [] }
+        if let m = rest.wholeMatch(of: /model +(\S*)/) { return modelArgumentSuggestions(String(m.output.1)) }
+        if rest.contains(where: \.isWhitespace) { return [] }
         let partial = String(rest)
-        let commands = builtins.map { b in
+        let commands = builtins.filter { $0.experiments.allSatisfy(experiments.contains) }.map { b in
             (b.key, SlashSuggestion(id: "command:\(b.key)", display: "/\(b.key)",
                                     description: b.supported ? b.description : "\(b.description) (\(unavailableNote))",
                                     replacement: "/\(b.key)\(b.appendSpace ? " " : "")", available: b.supported))
@@ -165,6 +180,20 @@ nonisolated enum SlashCommands {
         return (byName + byDescription).map(\.1)
     }
 
+    /// The /model definition's stage-1 suggestions: the aliases the typed partial starts.
+    private static func modelArgumentSuggestions(_ partial: String) -> [SlashSuggestion] {
+        let p = partial.lowercased()
+        return ModelIdentity.aliases.keys.sorted().filter { p.isEmpty || $0.lowercased().hasPrefix(p) }.map { alias in
+            SlashSuggestion(id: "command:model:\(alias)", display: alias, description: ModelIdentity.aliases[alias] ?? "",
+                            replacement: "/model \(alias)")
+        }
+    }
+
+    /// A picked row replaces the whole composer text; the caret goes after it.
+    static func apply(_ suggestion: SlashSuggestion) -> (text: String, cursor: Int) {
+        (suggestion.replacement, suggestion.replacement.count)
+    }
+
     enum Command: Equatable, Sendable {
         case clear(soft: Bool)
         case compact(maxOutputTokens: Int?, model: String?, continueMessage: String?)
@@ -176,7 +205,36 @@ nonisolated enum SlashCommands {
         case invalid(String)
         /// `/<alias>[+level] message`: this message only, with that model and/or thinking level.
         case modelOneShot(OneShot)
+        /// `/model <alias|provider:model>`: the composer's model from now on.
+        case modelSet(String)
+        case planShow
+        case fork(startMessage: String?)
+        case new(startMessage: String?)
+        /// nil turns it off.
+        case idle(hours: Int?)
+        case heartbeat(minutes: Int?)
+        case workflow(scriptPath: String, args: JSONValue)
+        case debugLlmRequest
+        case dream
+        /// `apply` approves the staged proposal the chat shows.
+        case refine(apply: Bool)
     }
+
+    static func missingArgs(_ command: String, usage: String) -> Command {
+        .invalid("/\(command) requires arguments. Usage: \(usage)")
+    }
+
+    static func invalidArgs(_ command: String, input: String, usage: String) -> Command {
+        .invalid("'\(input)' is not valid for /\(command). Usage: \(usage)")
+    }
+
+    static func unknown(_ command: String, _ sub: String?) -> Command {
+        .invalid("Unknown command: /\(command)\(sub.map { " \($0)" } ?? "")")
+    }
+
+    static let invalidModelFormat = "Invalid model format: expected \"provider:model\""
+    /// WORKFLOW_FREEFORM_ARGS_ERROR_MESSAGE.
+    static let workflowFreeformArgs = "Freeform workflow arguments are unsupported. Use JSON args or ask the agent to run the workflow."
 
     struct OneShot: Equatable, Sendable {
         /// The alias's model, nil for a thinking-only `/+level`.
@@ -244,6 +302,49 @@ nonisolated enum SlashCommands {
             return .invalid("Unknown command: /clear \(args[0])")
         case "compact":
             return parseCompact(raw)
+        case "dream":
+            return .dream
+        case "refine":
+            // Only the exact word approves: a mistyped approval must not start a fresh run that
+            // replaces the staged proposal.
+            let arg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if arg.isEmpty { return .refine(apply: false) }
+            return arg == "apply" ? .refine(apply: true) : unknown("refine", arg)
+        case "model":
+            guard let token = args.first else { return .invalid(modelHelp) }
+            if args.count > 1 { return unknown("model", args[1]) }
+            return ModelIdentity.normalizeModelInput(token).map { .modelSet($0) } ?? .invalid(invalidModelFormat)
+        case "plan":
+            if args.first == "open" { return .unavailable("/plan open is not available in the iOS app.") }
+            return args.isEmpty ? .planShow : unknown("plan", args[0])
+        case "fork", "new":
+            let message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return key == "fork" ? .fork(startMessage: message.isEmpty ? nil : message) : .new(startMessage: message.isEmpty ? nil : message)
+        case "idle":
+            guard let arg = args.first?.lowercased() else { return missingArgs("idle", usage: idleUsage) }
+            if ["off", "disable", "0"].contains(arg) { return .idle(hours: nil) }
+            // parseInt: the leading digits count.
+            guard let hours = Int(arg.prefix(while: { $0.isASCII && $0.isNumber })), hours >= 1 else { return invalidArgs("idle", input: arg, usage: idleUsage) }
+            return .idle(hours: hours)
+        case "heartbeat":
+            guard !args.isEmpty else { return missingArgs("heartbeat", usage: heartbeatUsage) }
+            let input = args.joined(separator: " ")
+            let arg = args[0].lowercased()
+            guard args.count == 1 else { return invalidArgs("heartbeat", input: input, usage: heartbeatUsage) }
+            if ["off", "disable", "0"].contains(arg) { return .heartbeat(minutes: nil) }
+            guard arg.allSatisfy({ $0.isASCII && $0.isNumber }), let minutes = Int(arg), heartbeatMinutes.contains(minutes) else {
+                return invalidArgs("heartbeat", input: input, usage: heartbeatUsage)
+            }
+            return .heartbeat(minutes: minutes)
+        case "workflow":
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return missingArgs("workflow", usage: workflowUsage) }
+            let split = trimmed.firstIndex(where: \.isWhitespace) ?? trimmed.endIndex
+            let argsText = trimmed[split...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard argsText.isEmpty || JSONValue.parse(Data(argsText.utf8)) != nil else { return .invalid(workflowFreeformArgs) }
+            return .workflow(scriptPath: String(trimmed[..<split]), args: argsText.isEmpty ? [:] : JSONValue.parse(Data(argsText.utf8)) ?? [:])
+        case "debug-llm-request":
+            return .debugLlmRequest
         case _ where builtinKeys.contains(key):
             return .unavailable("/\(key) is not available in the iOS app.")
         default:
@@ -304,6 +405,38 @@ nonisolated enum SlashCommands {
         let c = flags["c"]?.trimmingCharacters(in: .whitespaces)
         let continueMessage = c.flatMap { $0.isEmpty ? nil : $0 } ?? (rest.isEmpty ? nil : rest)
         return .compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage)
+    }
+
+    /// What /model does with `model` (provider:model-id) given `providers.getConfig`, as the
+    /// web's model-set handler decides it.
+    enum ModelSet: Equatable {
+        case refuse(String)
+        /// `save`: the provider's model list with the new ID appended, for a custom model the
+        /// provider does not list yet.
+        case apply(save: (provider: String, models: [JSONValue])?)
+
+        static func == (a: ModelSet, b: ModelSet) -> Bool {
+            switch (a, b) {
+            case (.refuse(let x), .refuse(let y)): x == y
+            case (.apply(let x), .apply(let y)): x?.provider == y?.provider && x?.models == y?.models
+            default: false
+            }
+        }
+    }
+
+    static func modelSet(_ model: String, providers: JSONValue?, providersLoadFailed: Bool) -> ModelSet {
+        let provider = ModelName.provider(model)
+        let modelId = String(model.dropFirst(provider.count + 1))
+        let config = providers?[provider]
+        guard ProviderDefinitions.all[provider] != nil || ModelIdentity.isCustomProvider(config) else {
+            return .refuse(providersLoadFailed ? "Could not verify provider \"\(provider)\": backend unreachable. Please retry."
+                                               : "Unknown provider \"\(provider)\"")
+        }
+        guard providers != nil, !ModelName.builtIn.contains(ModelIdentity.normalizeToCanonical(model)),
+              ModelIdentity.explicitGatewayPrefix(model) == nil else { return .apply(save: nil) }
+        let existing = config?["models"]?.array ?? []
+        if existing.contains(where: { ModelIdentity.modelEntryId($0) == modelId }) { return .apply(save: nil) }
+        return .apply(save: (provider, existing + [.string(modelId)]))
     }
 
     /// Words and "quoted strings" (the parser's tokenizeSlashCommandTokens).
