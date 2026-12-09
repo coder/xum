@@ -121,8 +121,9 @@ struct APIClient: Sendable {
         // silent longer than the default idle timeout.
         "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
         "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
-        // /dream and /refine answer only after their LLM pass.
-        "memory/consolidate", "refinements/run", "refinements/apply",
+        // /dream and /refine answer only after their LLM pass, and a /workflow start waits for
+        // the running turn to end.
+        "memory/consolidate", "refinements/run", "refinements/apply", "workflows/start",
     ]
     nonisolated private static let turnSession: URLSession = {
         let c = configuration()
