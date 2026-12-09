@@ -160,9 +160,9 @@ interface Frame {
   size: number;
   next: number;
   /** Every value from the first one that is not its child itself; undefined while all are. */
-  values: unknown[] | undefined;
+  values?: unknown[];
   /** The container maps to itself in outputs (markOpen). */
-  open: boolean;
+  open?: true;
 }
 
 function openFrame(container: Container): Frame {
@@ -172,8 +172,6 @@ function openFrame(container: Container): Frame {
     keys,
     size: keys === undefined ? (container as unknown[]).length : keys.length,
     next: 0,
-    values: undefined,
-    open: false,
   };
 }
 
