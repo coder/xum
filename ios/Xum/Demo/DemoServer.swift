@@ -185,7 +185,7 @@ actor DemoServer {
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
-        default: return workspaceReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
+        default: return workspaceReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
 
@@ -401,6 +401,10 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.
+    var goals: [String: JSONValue] = [:]
+    var goalBoards: [String: [JSONValue]] = [:]
+    var goalOverrides: [String: JSONValue] = [:]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures

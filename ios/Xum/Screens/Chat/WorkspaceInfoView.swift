@@ -27,6 +27,7 @@ struct WorkspaceInfoView: View {
         case changes = "Changes"
         case artifacts = "Artifacts"
         case workflows = "Workflows"
+        case goal = "Goal"
     }
 
     enum Detail: Hashable {
@@ -71,6 +72,8 @@ struct WorkspaceInfoView: View {
                         case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                         case .changes: ChangesTab(store: store) { open(.file($0)) }
                         case .workflows: WorkflowsTab(store: store.workflows)
+                        case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
+                                            isChild: workspace?.raw["parentWorkspaceId"]?.string != nil)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -196,6 +199,8 @@ struct WorkspaceInfoView: View {
         case .changes: await store.loadChanges()
         // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
         case .workflows: break
+        // The goal comes from the activity stream; the board reloads with it.
+        case .goal: await store.goals.loadBoard()
         }
     }
 }
