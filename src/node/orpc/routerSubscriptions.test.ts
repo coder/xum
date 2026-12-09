@@ -7,7 +7,11 @@ import { TestClock } from "effect/testing";
 import { SUBSCRIPTION_HEARTBEAT_INTERVAL_MS } from "@/constants/orpcSubscriptions";
 import { disposeAppRuntime, makeAppRuntime } from "@/node/services/di/appRuntime";
 import { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
-import { WatcherStore, type WatcherSpec } from "@/node/services/watchers/watcherStore";
+import {
+  WatcherStore,
+  watcherScriptFileName,
+  type WatcherSpec,
+} from "@/node/services/watchers/watcherStore";
 import { stopWatcher } from "@/node/services/workspaceOperations";
 import type { ORPCContext } from "./context";
 import {
@@ -262,7 +266,7 @@ test("the watchers subscription sends the full list on connect and after each ch
     deliverWake: () => Promise.reject(new Error("no wakes in this test")),
   });
   const spec = (name: string): WatcherSpec => ({
-    scriptFile: `${name}.sh`,
+    scriptFile: watcherScriptFileName(name),
     cwd: sessionsDir,
     sandbox: "inside",
     everySecs: 600,

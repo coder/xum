@@ -17,7 +17,8 @@ export const MAX_WATCHER_SCRIPT_BYTES = 64 * 1024;
 
 const WatcherSpecSchema = z
   .object({
-    scriptFile: z.string().min(1),
+    // Always watcherScriptFileName(): a path must never leave the watchers dir.
+    scriptFile: z.string().regex(/^[0-9a-f]{16}\.sh$/),
     cwd: z.string().min(1),
     sandbox: z.enum(["inside", "outside"]),
     everySecs: z.number().int().positive().optional(),
@@ -107,6 +108,15 @@ export type WatcherRecord = z.infer<typeof WatcherRecordSchema>;
 export type WatcherWake = z.infer<typeof WatcherWakeSchema>;
 export type WatchersFile = z.infer<typeof WatchersFileSchema>;
 
+function parseWatchersFile(raw: string): WatchersFile | undefined {
+  try {
+    const parsed = WatchersFileSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function emptyFile(): WatchersFile {
   return { version: 1, watchers: [], wakes: [] };
 }
@@ -129,7 +139,13 @@ export class WatcherStore {
   constructor(private readonly config: Pick<WorkspaceSessionLocator, "sessionsDir">) {}
 
   private dir(workspaceId: string): string {
-    assert(workspaceId.trim().length > 0, "WatcherStore requires a workspaceId");
+    assert(
+      workspaceId.trim().length > 0 &&
+        workspaceId !== "." &&
+        workspaceId !== ".." &&
+        path.basename(workspaceId) === workspaceId,
+      "WatcherStore requires a workspaceId that names one session dir"
+    );
     return path.join(this.config.sessionsDir, workspaceId);
   }
 
@@ -141,7 +157,10 @@ export class WatcherStore {
     return path.join(this.dir(workspaceId), WATCHER_SCRIPTS_DIR, spec.scriptFile);
   }
 
-  /** A malformed file reads as empty (self-healing): it must never brick the workspace. */
+  /**
+   * A malformed file reads as empty (self-healing): it must never brick the workspace. It is
+   * moved aside first, so the next write cannot destroy what it held.
+   */
   async read(workspaceId: string): Promise<WatchersFile> {
     let raw: string;
     try {
@@ -150,14 +169,21 @@ export class WatcherStore {
       if (isErrnoWithCode(error, "ENOENT")) return emptyFile();
       throw error;
     }
-    try {
-      const parsed = WatchersFileSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) return parsed.data;
-      log.warn("[watchers] ignoring malformed watchers.json", { workspaceId });
-    } catch {
-      log.warn("[watchers] ignoring unparseable watchers.json", { workspaceId });
-    }
+    const parsed = parseWatchersFile(raw);
+    if (parsed != null) return parsed;
+    await this.moveAside(workspaceId);
     return emptyFile();
+  }
+
+  private async moveAside(workspaceId: string): Promise<void> {
+    const backup = path.join(this.dir(workspaceId), `watchers.corrupt-${Date.now()}.json`);
+    try {
+      await fsPromises.rename(this.filePath(workspaceId), backup);
+      log.warn("[watchers] moved an unreadable watchers.json aside", { workspaceId, backup });
+    } catch (error) {
+      // A concurrent read moved it first.
+      if (!isErrnoWithCode(error, "ENOENT")) throw error;
+    }
   }
 
   /** Calls `listener` with the workspace ID after each write of its file; returns the unsubscribe. */
