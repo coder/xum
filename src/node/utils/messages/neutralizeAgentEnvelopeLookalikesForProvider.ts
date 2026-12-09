@@ -4,6 +4,7 @@ import {
   isAgentMessageSendRow,
   isFamilyMessagePayloadRow,
   neutralizeAgentEnvelopeLookalikes,
+  neutralizeAgentEnvelopeLookalikesAcross,
   neutralizeAgentEnvelopeLookalikesInOwnText,
   type AgentEnvelopeLookalikeSource,
   type AgentMessageEnvelope,
@@ -12,8 +13,9 @@ import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelo
 import {
   getAuthenticPlanReviewRecord,
   neutralizePlanReviewEnvelopeLookalikes,
+  neutralizePlanReviewEnvelopeLookalikesAcross,
 } from "@/common/utils/planReview/planReviewEnvelope";
-import type { MuxMessage, MuxToolPart } from "@/common/types/message";
+import type { MuxMessage, MuxTextPart, MuxToolPart } from "@/common/types/message";
 import { parseFamilyMessageSender } from "@/node/services/agentPeerMessageBroker";
 import type {
   AssistantModelMessage,
@@ -40,7 +42,8 @@ import type {
  *
  * Notes:
  * - Request-only: does not mutate persisted history/UI.
- * - Scope: text parts of user and assistant rows that are not authentic payload rows, plus
+ * - Scope: text parts of user and assistant rows that are not authentic payload rows, each run
+ *   of adjacent ones renamed as the one string the request joins (renameTextRuns), plus
  *   string-bearing tool parts (input/output/errorText). Tool results carry attacker-controlled
  *   repository content (file_read, bash, ...), so a wrapper inside them must be neutralized too
  *   or repository text could masquerade as a protocol message in provider tool content.
@@ -57,17 +60,20 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
     const isAuthenticPlanReviewRow = getAuthenticPlanReviewRecord(msg) !== null;
     const source = textSourceOf(msg);
 
+    const renamedTextParts = renameTextRuns(msg.parts, (texts) => {
+      let next = texts;
+      if (!isAuthenticPeerRow) next = neutralizeAgentEnvelopeLookalikesAcross(next, source);
+      if (!isAuthenticPlanReviewRow) {
+        next = neutralizePlanReviewEnvelopeLookalikesAcross(next, source);
+      }
+      return next;
+    });
+
     let msgChanged = false;
-    const nextParts = msg.parts.map((part) => {
+    const nextParts = renamedTextParts.map((part, index) => {
       if (part.type === "text") {
-        let text = part.text;
-        if (!isAuthenticPeerRow) text = neutralizeAgentEnvelopeLookalikes(text, source);
-        if (!isAuthenticPlanReviewRow) text = neutralizePlanReviewEnvelopeLookalikes(text, source);
-        if (text === part.text) {
-          return part;
-        }
-        msgChanged = true;
-        return { ...part, text };
+        if (part !== msg.parts[index]) msgChanged = true;
+        return part;
       }
       if (part.type === "reasoning") {
         // Signed reasoning keeps its bytes: the provider checks the signature over them (E-D2).
@@ -110,6 +116,35 @@ export function neutralizeAgentEnvelopeLookalikesForProvider(messages: MuxMessag
   });
 
   return didChange ? result : messages;
+}
+
+/**
+ * `parts` with each run of adjacent text parts renamed as one string, the rest as given. The
+ * stream persists a reply one text part per delta, and the request joins such a run into one
+ * text (sanitizeAssistantModelMessages), so a rename that saw each part alone would let a tag
+ * the deltas split reach the provider whole. A part whose text stays the same keeps its identity.
+ */
+function renameTextRuns(
+  parts: MuxMessage["parts"],
+  rename: (texts: readonly string[]) => readonly string[]
+): MuxMessage["parts"] {
+  const next = [...parts];
+  let run: MuxTextPart[] = [];
+  // The run just before `end`, the first part after it or the row's end.
+  const renameRun = (end: number) => {
+    const texts = rename(run.map((part) => part.text));
+    for (const [offset, part] of run.entries()) {
+      const text = texts[offset];
+      if (text !== part.text) next[end - run.length + offset] = { ...part, text };
+    }
+    run = [];
+  };
+  for (const [index, part] of parts.entries()) {
+    if (part.type === "text") run.push(part);
+    else if (run.length > 0) renameRun(index);
+  }
+  if (run.length > 0) renameRun(parts.length);
+  return next;
 }
 
 /**

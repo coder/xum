@@ -236,6 +236,57 @@ export function neutralizeAgentEnvelopeLookalikes(
   return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
 }
 
+/**
+ * neutralizeAgentEnvelopeLookalikes over strings the request joins into one, such as a reply's
+ * streamed deltas (replaceAcrossStrings).
+ */
+export function neutralizeAgentEnvelopeLookalikesAcross(
+  texts: readonly string[],
+  source: AgentEnvelopeLookalikeSource
+): string[] {
+  const label = LOOKALIKE_TAG_BY_SOURCE[source];
+  return replaceAcrossStrings(texts, RESERVED_TAG_PATTERN, (slash) => `<${slash}${label}>`);
+}
+
+/**
+ * Each match of `pattern` (global, its first group the close tag's slash) in `texts` joined,
+ * replaced, and the result cut back into as many strings, each keeping its own characters: a
+ * replaced match that spans a cut goes whole into the string where it starts. The request joins
+ * an assistant row's adjacent text parts into one string, and the stream persists a reply one
+ * part per delta, so a rename that saw each part alone would miss a tag the deltas split.
+ */
+export function replaceAcrossStrings(
+  texts: readonly string[],
+  pattern: RegExp,
+  replace: (slash: string) => string
+): string[] {
+  const joined = texts.join("");
+  const ends: number[] = [];
+  let end = 0;
+  for (const text of texts) ends.push((end += text.length));
+  const out = texts.map(() => "");
+  let at = 0;
+  // Characters [at, to) go back to the strings that held them.
+  const copy = (to: number) => {
+    for (const [index, stop] of ends.entries()) {
+      if (at >= to) return;
+      if (stop <= at) continue;
+      out[index] += joined.slice(at, Math.min(to, stop));
+      at = Math.min(to, stop);
+    }
+  };
+  for (const match of joined.matchAll(pattern)) {
+    const replacement = replace(match[1]);
+    // A tag that keeps its name keeps its characters where they are, so its parts stay as given.
+    if (replacement === match[0]) continue;
+    copy(match.index);
+    out[ends.findIndex((stop) => stop > match.index)] += replacement;
+    at = match.index + match[0].length;
+  }
+  copy(joined.length);
+  return out;
+}
+
 /** The tags the model's own text in a turn must not keep: the wrapper and the user's label. */
 const OWN_TEXT_RENAMED_TAG_PATTERN = new RegExp(
   `<(/?)(?:${ROOT_TAG}|${LOOKALIKE_TAG_BY_SOURCE.user})>`,
