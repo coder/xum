@@ -1,10 +1,10 @@
 /**
  * This oracle owns the JSON merge patch and the canonical JSON string the app builds on:
  * `applyMergePatch` gives RFC 7396's result and leaves its inputs alone, the preference writers
- * keep every field a patch does not name and refuse an invalid one, and `stableStringify` gives
- * one string per JSON value. It owns `applyMergePatch` with `isPlainObject`, `stableStringify`,
- * `applyUserPreferencesPatches` (the step `Config.updateUserPreferences` writes) and
- * `AppConfigStore`'s `applyPatches`.
+ * keep every field a patch does not name and refuse an invalid one, saying why, and
+ * `stableStringify` gives one string per JSON value. It owns `applyMergePatch` with
+ * `isPlainObject`, `stableStringify`, `applyUserPreferencesPatches` (the step
+ * `Config.updateUserPreferences` writes) and `AppConfigStore`'s `applyPatches`.
  *
  * ```ts
  * applyMergePatch({ a: "b", c: { d: "e", f: "g" } }, { a: "z", c: { f: null } })
@@ -12,7 +12,8 @@
  * applyMergePatch(applyMergePatch(t, p), p) // → the same value as applyMergePatch(t, p)
  * await config.updateUserPreferences([{ appearance: { theme: "dark" } }])
  *   // → appearance.vimEnabled stays as stored; the client showed this result before the write
- * await config.updateUserPreferences([{ appearance: { theme: "neon" } }]) // → BAD_REQUEST, config.json as it was
+ * await config.updateUserPreferences([{ appearance: { theme: "neon" } }])
+ *   // → BAD_REQUEST, its message saying the patch is invalid, config.json as it was
  * stableStringify({ b: 1, a: [2] }) === stableStringify({ a: [2], b: 1 }) // → true
  * JSON.parse(stableStringify(JSON.parse('{"__proto__":1}'))) // → {"__proto__":1} again
  * ```
@@ -40,10 +41,12 @@
  * shows once `Config` has stored the patches ("writers keep what the patch does not name"). A
  * sequence whose merged result fails the strict schema (a wrong type, an unknown enum value, a
  * value loading would discard) is refused with BAD_REQUEST, and config.json keeps every byte
- * ("writers refuse an invalid patch"). For every JSON value, `stableStringify` gives one string
- * whatever the member order ("canonical"); parsing it gives the value back and it holds no lone
- * surrogate, so no two values share a string, and `undefined` gives `"undefined"`, which is no
- * JSON text ("round trip"); and it returns up to depth 1,000 ("stringify returns").
+ * ("writers refuse an invalid patch"), and the error's message says why: the preferences patch is
+ * invalid ("a refused patch says why"; Decision by the oracle program lead under delegation from
+ * Thomas Kosiewski (GitHub ThomasK33), 2026-12-09). For every JSON value, `stableStringify` gives
+ * one string whatever the member order ("canonical"); parsing it gives the value back and it holds
+ * no lone surrogate, so no two values share a string, and `undefined` gives `"undefined"`, which is
+ * no JSON text ("round trip"); and it returns up to depth 1,000 ("stringify returns").
  *
  * The model is the generated tree itself: MergePatch folded over the patches, the leaf view
  * folded over the preference patches, and the tree as the round trip's answer. None of it calls
@@ -69,6 +72,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ORPCError } from "@orpc/server";
 import { oracleProperty, pass, violation, type Observation } from "@tanstack/oracles";
 import type { APIClient } from "@/browser/contexts/API";
 import { AppConfigStore, type UserPreferencesPatch } from "@/browser/stores/AppConfigStore";
@@ -143,6 +147,8 @@ import {
 const DECISION_1206 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const LEAD_DECISION =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
+const REFUSAL_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 const MERGE_AUTHORITY =
   'applyMergePatch.ts JSDoc ("RFC 7386 JSON merge patch: objects merge recursively, `null` deletes, anything else replaces"); RFC 7396 §2 ("if Value is null: if Name exists in Target: remove the Name/Value pair from Target ... else: Target[Name] = MergePatch(Target[Name], Value)") and Appendix A; api.ts updateUserPreferences ("RFC 7386 merge patches against the stored userPreferences, applied in order").';
 const STRINGIFY_AUTHORITY =
@@ -972,11 +978,14 @@ const errorCode = (error: unknown) =>
   error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
     ? error.code
     : describeError(error);
-type Settled = { resolved: true } | { rejected: string };
+const errorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : describeError(error);
+/** How a write settled: the code and the message of a rejection. */
+type Settled = { resolved: true } | { rejected: string; message: string };
 const settled = (promise: Promise<unknown>): Promise<Settled> =>
   promise.then(
     () => ({ resolved: true }),
-    (error: unknown) => ({ rejected: errorCode(error) })
+    (error: unknown) => ({ rejected: errorCode(error), message: errorMessage(error) })
   );
 
 type Write = (config: Config, patches: unknown[]) => Promise<void>;
@@ -1333,6 +1342,91 @@ oracleProperty({
           ),
         }))
       ),
+    },
+  ],
+});
+
+// The words that say why a patch is refused: the patch, or the preferences it makes, is invalid
+// (RegExp sources, read without case).
+const REFUSAL_WORDS = ["\\binvalid\\b", "\\bpreferences?\\b|\\bpatch(es)?\\b"];
+
+oracleProperty({
+  id: "preference-writers-refusal-says-why",
+  owns: ["src/node/config/userPreferencesPatch.ts#applyUserPreferencesPatches"],
+  law: {
+    statement:
+      "For every valid stored preferences and every patch sequence whose merged result fails the strict UserPreferencesSchema, Config.updateUserPreferences rejects with an error whose message is not empty and says why: the preferences patch is invalid.",
+    authority: `${REFUSAL_DECISION}: for every patch the writers refuse, the error is non-empty and names the cause the caller can act on. router.test.ts "the size refusal reaches the client with its message, so it is not retried" and "a structural mutation's refusal reaches the client with its message (#4476)"; workflowOrpcError.test.ts "preserves workflow bad-request messages".`,
+    limits:
+      "Only the words that say the preferences patch is invalid are read: which field broke the schema is not named, and the code is the refusal law's.",
+  },
+  histories: {
+    arbitrary: refusalHistory,
+    runs: 15,
+    fixedSeeds: [1],
+    bases: 1,
+    states: ["wrong type", "unknown enum value", "value loading discards"],
+    constructed: (["wrong type", "unknown enum value", "value loading discards"] as const).map(
+      (kind) => ({
+        name: `${kind}, beside a valid field`,
+        enters: [kind],
+        build: (base: RefusalHistory): RefusalHistory => ({
+          ...base,
+          before: [],
+          beside: opsWith({ "review.includeUncommitted": 0 }),
+          invalid: invalidAt(kind),
+        }),
+      })
+    ),
+  },
+  resolve: resolveRefusal,
+  reached: (plan) => [plan.kind],
+  model: () => REFUSAL_WORDS,
+  driver: refusalDriver(serverWrite),
+  check: (_plan, observations, words) => {
+    const law = "a refused patch says why";
+    const write = observed<Settled>(observations, "write");
+    if (write === undefined || !("rejected" in write))
+      return violation(
+        "write",
+        `the call ${write === undefined ? "was not recorded" : "resolved"}`,
+        law
+      );
+    const unnamed = words.filter((word) => !new RegExp(word, "i").test(write.message));
+    return unnamed.length === 0
+      ? pass
+      : violation(
+          "write",
+          `the refusal's message ${JSON.stringify(write.message)} does not say why: no ${unnamed.join(", no ")}`,
+          law
+        );
+  },
+  calibrations: [
+    {
+      // The refusal userPreferencesPatch.ts throws, without its message.
+      name: "a refusal without its message",
+      law: "a refused patch says why",
+      history: { constructed: "unknown enum value, beside a valid field" },
+      driver: refusalDriver(() => Promise.reject(new ORPCError("BAD_REQUEST"))),
+    },
+    {
+      name: "a refusal with an empty message",
+      law: "a refused patch says why",
+      history: { constructed: "wrong type, beside a valid field" },
+      driver: refusalDriver(() => Promise.reject(new ORPCError("BAD_REQUEST", { message: "" }))),
+    },
+    {
+      name: "a refusal with a generic message",
+      law: "a refused patch says why",
+      history: { constructed: "value loading discards, beside a valid field" },
+      driver: refusalDriver(() => Promise.reject(new Error("Request failed"))),
+    },
+    {
+      name: "a refusal that rejects with undefined",
+      law: "a refused patch says why",
+      history: { constructed: "unknown enum value, beside a valid field" },
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- the wrong answer is a reason that is no Error
+      driver: refusalDriver(() => Promise.reject(undefined)),
     },
   ],
 });
