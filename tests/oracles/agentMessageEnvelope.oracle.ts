@@ -3157,6 +3157,39 @@ oracleProperty({
           })
         ),
     },
+    {
+      // The renamed open tag starts the second delta. Moved onto the end of the first ("ok"),
+      // the joined text is the same, but a part no renamed tag overlaps came back rebuilt.
+      name: "a renamed tag moved into the untouched delta before it",
+      law: L7,
+      history: { constructed: deltaReplyHistory("openai") },
+      corrupt: (trace) =>
+        replaced(
+          trace,
+          "history pass",
+          mapReturned((returned) => {
+            const rows = returned.rows as MuxMessage[];
+            const identity = returned.identity as Identity;
+            const own = openTag(LABEL.self);
+            // The reply's parts: its reasoning, then the deltas "ok", the open tag onward, ...
+            const parts = rows[0].parts.map((part, slot) => {
+              if (part.type !== "text") return part;
+              if (slot === 1) return { ...part, text: part.text + own };
+              return slot === 2 ? { ...part, text: part.text.slice(own.length) } : part;
+            });
+            return {
+              ...returned,
+              rows: [{ ...rows[0], parts }, ...rows.slice(1)],
+              identity: {
+                ...identity,
+                parts: identity.parts.map((same, index) =>
+                  index === 0 ? same.map((kept, slot) => kept && slot !== 1) : same
+                ),
+              },
+            };
+          })
+        ),
+    },
   ],
 });
 
