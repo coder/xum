@@ -407,6 +407,38 @@ nonisolated enum SlashCommands {
         return .compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage)
     }
 
+    /// What /model does with `model` (provider:model-id) given `providers.getConfig`, as the
+    /// web's model-set handler decides it.
+    enum ModelSet: Equatable {
+        case refuse(String)
+        /// `save`: the provider's model list with the new ID appended, for a custom model the
+        /// provider does not list yet.
+        case apply(save: (provider: String, models: [JSONValue])?)
+
+        static func == (a: ModelSet, b: ModelSet) -> Bool {
+            switch (a, b) {
+            case (.refuse(let x), .refuse(let y)): x == y
+            case (.apply(let x), .apply(let y)): x?.provider == y?.provider && x?.models == y?.models
+            default: false
+            }
+        }
+    }
+
+    static func modelSet(_ model: String, providers: JSONValue?, providersLoadFailed: Bool) -> ModelSet {
+        let provider = ModelName.provider(model)
+        let modelId = String(model.dropFirst(provider.count + 1))
+        let config = providers?[provider]
+        guard ProviderDefinitions.all[provider] != nil || ModelIdentity.isCustomProvider(config) else {
+            return .refuse(providersLoadFailed ? "Could not verify provider \"\(provider)\": backend unreachable. Please retry."
+                                               : "Unknown provider \"\(provider)\"")
+        }
+        guard providers != nil, !ModelName.builtIn.contains(ModelIdentity.normalizeToCanonical(model)),
+              ModelIdentity.explicitGatewayPrefix(model) == nil else { return .apply(save: nil) }
+        let existing = config?["models"]?.array ?? []
+        if existing.contains(where: { ModelIdentity.modelEntryId($0) == modelId }) { return .apply(save: nil) }
+        return .apply(save: (provider, existing + [.string(modelId)]))
+    }
+
     /// Words and "quoted strings" (the parser's tokenizeSlashCommandTokens).
     private static func tokenize(_ s: String) -> [String] {
         s.matches(of: /(?:[^\s"]+|"[^"]*")+/).map { String($0.output) }

@@ -969,6 +969,32 @@ final class AppModel {
         return id
     }
 
+    /// /new (createNewWorkspace): a workspace from the project's recommended trunk, opened, with
+    /// the start message sent in it. Only a local-without-isolation default applies; any other
+    /// default needs choices /new cannot ask for, so it gets the server's worktree default.
+    func createFromTrunk(projectPath: String, message: String?, model: String, agentId: String, thinking: ThinkingLevel,
+                         selection: [String: JSONValue] = [:]) async throws {
+        guard let c = servers.currentClient, let list else { throw APIError.unauthorized }
+        let serverID = servers.currentID
+        let tappedAt = Date()
+        let branches = try await c.call("projects/listBranches", ["projectPath": .string(projectPath)])
+        var body: [String: JSONValue] = ["projectPath": .string(projectPath), "trunkBranch": .string(branches["recommendedTrunk"]?.string ?? "main"),
+                                         "pendingAutoTitle": .bool(message != nil)]
+        let projects = try? await c.call("projects/list", nil)
+        let project = projects?.array?.first { $0[0]?.string == projectPath }?[1]
+        let isolation = project?["defaultIsolation"] ?? serverConfig?["defaultIsolation"]
+        if isolation?["project"]?.string == "local", isolation?["workspace"]?.string == "none" { body["runtimeConfig"] = ["type": "local"] }
+        let res = try await c.call("workspace/create", .object(body))
+        guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Failed to create workspace") }
+        guard servers.currentID == serverID, self.list === list else { return }
+        open(id)
+        if let message {
+            startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
+        } else {
+            Task { await list.refresh() }
+        }
+    }
+
     func createScratch(projectPath: String?, message: String, model: String, agentId: String, thinking: ThinkingLevel,
                        selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }

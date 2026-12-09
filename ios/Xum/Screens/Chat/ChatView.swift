@@ -410,6 +410,12 @@ struct ChatView: View {
         // Its top is the bars' bottom edge, the ceiling for the slash and skill menus.
         .coordinateSpace(.named(Self.chatSpace))
         .task { await store.loadSlashSources() }
+        .sheet(item: Binding(get: { store.commandSheet }, set: { store.commandSheet = $0 })) { sheet in
+            switch sheet {
+            case .plan(let title, let content): PlanReader(title: title, markdown: content)
+            case .llmRequest(let snapshot): LlmRequestSheet(snapshot: snapshot)
+            }
+        }
         .alert("Clear Chat History?", isPresented: Binding(get: { confirmingClear != nil }, set: { if !$0 { confirmingClear = nil } })) {
             Button("Clear", role: .destructive) {
                 let typed = confirmingClear ?? ""
@@ -881,7 +887,7 @@ struct ChatView: View {
                 let inlineToken = fileToken == nil && pickedInline != text ? caret.flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
                 let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
                 let slash = fileToken == nil && inlineToken == nil && pickedSlash != text
-                    ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands) : []
+                    ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands, experiments: experiments) : []
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     selection: $composerSelection,
@@ -918,22 +924,19 @@ struct ChatView: View {
                     let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
                     if let fileToken, !fileRows.isEmpty {
                         SlashMenu(suggestions: fileRows, maxHeight: room) { s in
-                            let picked = FileCompletions.apply(s, token: fileToken, to: text)
                             fileCompletions.clear()
-                            store.draft.setText(picked.text)
-                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                            setComposer(store, FileCompletions.apply(s, token: fileToken, to: text))
                         }
                     } else if let inlineToken, !inlineRows.isEmpty {
                         SlashMenu(suggestions: inlineRows, maxHeight: room) { s in
                             let picked = InlineSkills.apply(s, token: inlineToken, to: text)
                             pickedInline = picked.text
-                            store.draft.setText(picked.text)
-                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                            setComposer(store, picked)
                         }
                     } else if !slash.isEmpty {
                         SlashMenu(suggestions: slash, maxHeight: room) { s in
                             pickedSlash = s.replacement
-                            store.draft.setText(s.replacement)
+                            setComposer(store, SlashCommands.apply(s))
                         }
                     }
                 }
@@ -1097,6 +1100,18 @@ struct ChatView: View {
 
     /// Where the caret sits in `text`, in Characters: the end before the field reports one, nil
     /// while a range is selected.
+    /// A menu pick's text, with the caret where the pick puts it: a text change alone leaves
+    /// the caret where it was, so typing went into the middle of the picked word (#8422).
+    private func setComposer(_ store: ChatStore, _ picked: (text: String, cursor: Int)) {
+        store.draft.setText(picked.text)
+        composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+    }
+
+    /// The experiments the server has on, for the slash menu's gated commands.
+    private var experiments: Set<String> {
+        Set((model.serverConfig?["experiments"]?.object ?? [:]).filter { $0.value.bool == true }.keys)
+    }
+
     private func cursorOffset(in text: String) -> Int? {
         guard let indices = composerSelection?.indices else { return text.count }
         guard case .selection(let range) = indices, range.isEmpty else { return nil }
@@ -1159,8 +1174,79 @@ struct ChatView: View {
                 try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent,
                                       thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
             }
+        case .modelSet(let newModel)?:
+            Task { await setModel(newModel, store: store, typed: typed) }
+        case .planShow?:
+            Task { await store.showPlan(typed: typed) }
+        case .fork(let message)?:
+            Task { await forkOrCreate(store, typed: typed, message: message, fork: true) }
+        case .new(let message)?:
+            Task { await forkOrCreate(store, typed: typed, message: message, fork: false) }
+        case .idle(let hours)?:
+            if let projectPath = workspace?.projectPath {
+                Task { await store.setIdle(hours: hours, projectPath: projectPath, typed: typed) }
+            } else {
+                store.report("No project selected")
+            }
+        case .heartbeat(let minutes)?:
+            Task { await store.setHeartbeat(minutes: minutes, typed: typed) }
+        case .workflow(let scriptPath, let args)?:
+            Task { await store.startWorkflow(scriptPath: scriptPath, args: args, options: options, typed: typed) }
+        case .debugLlmRequest?:
+            Task { await store.showLastLlmRequest() }
+        case .dream?:
+            Task { await store.dream() }
+        case .refine(let apply)?:
+            Task { await store.refine(apply: apply) }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
+        }
+    }
+
+    /// /model: the composer's model from now on (the web's model-set), with a custom model
+    /// added to its provider's list so the pickers offer it.
+    private func setModel(_ newModel: String, store: ChatStore, typed: String) async {
+        guard let c = model.servers.currentClient else { return }
+        store.draft.setText("")
+        let providers = try? await c.call("providers/getConfig", nil)
+        switch SlashCommands.modelSet(newModel, providers: providers, providersLoadFailed: providers == nil) {
+        case .refuse(let reason):
+            store.draft.restore(typed)
+            store.report(reason)
+        case .apply(let save):
+            if let save {
+                let call = ModelCalls.setModels(save.provider, save.models)
+                if (try? await c.call(call.procedure, call.body)) != nil, let fresh = try? await c.call("providers/getConfig", nil) {
+                    model.providersChanged(fresh)
+                }
+            }
+            pickedModel = newModel
+            selection.autoModel = false
+            rememberPick()
+            store.notice("Model changed to \(newModel)")
+        }
+    }
+
+    /// /fork and /new: the new workspace opens, with the start message sent there. The draft is
+    /// saved first because a fork copies it.
+    private func forkOrCreate(_ store: ChatStore, typed: String, message: String?, fork: Bool) async {
+        store.draft.setText("")
+        do {
+            if fork, message == nil {
+                try await model.forkAndOpen(workspaceId)
+            } else if fork, let message {
+                await store.draft.flush()
+                let id = try await model.fork(workspaceId, message: message, model: modelId, agentId: agent, thinking: effectiveThinking,
+                                              selection: selectionOptions)
+                model.open(id)
+            } else {
+                guard let projectPath = workspace?.projectPath else { throw APIError.rejected("Failed to get workspace info") }
+                try await model.createFromTrunk(projectPath: projectPath, message: message, model: modelId, agentId: agent,
+                                                thinking: effectiveThinking, selection: selectionOptions)
+            }
+        } catch {
+            store.draft.restore(typed)
+            store.report("\(fork ? "Fork Failed" : "Create Failed"): \(error.localizedDescription)")
         }
     }
 
