@@ -2,14 +2,16 @@
  * This oracle owns the promise that the stage which turns a chat's model messages into a provider
  * request (`sanitizeAssistantModelMessages`, then `transformModelMessages`) builds a request the
  * provider accepts and replays each response as it was sent. It checks the request body that the
- * real Anthropic and OpenAI SDKs build from the stage's output, and owns both functions and the
+ * real Anthropic and OpenAI SDKs build from the stage's output, and for other providers, which no
+ * SDK here builds a request for, the stage's output itself. It owns both functions and the
  * transform's passes.
  *
  * ```ts
  * stage(history, config) // → a request body the SDK builds without throwing
  * stage([user, step(P1, A, P2, B), results(A, B)]) // → assistant[P1, A, P2, B] user[result A, result B]
  * stage([step(A), user, step(B), results(B, A)]) // → B and its result only: A was not answered in place
- * stage([user("a"), user("b")]) // → user text "a\nb"
+ * stage([user("a"), user("b")]) // → blocks "a", "b" of one Anthropic message; two OpenAI items
+ * stage([user("a"), user("b")], "google") // → one user message, text "a\nb"
  * stage([user, step(text, P1, A), results(A)], "manual") // → assistant[P1, text, A]
  * stage([user, step(text, P1, A), results(A)], "adaptive") // → assistant[text, P1, A]
  * stage([poll(t1), waiting(t1), poll(t1), waiting(t1)]) // → the last poll(t1) and its result only
@@ -40,7 +42,9 @@
  * empty and no text block is empty or, in assistant text, whitespace only, the final assistant
  * message excepted ("no empty block"); every user text and file reaches the wire whole and in order,
  * and user messages that meet stay apart: separate blocks of one Anthropic message, separate OpenAI
- * input items ("user text stays"); with Anthropic thinking on, the thinking and redacted_thinking blocks are exactly the
+ * input items ("user text stays"); for other providers, user messages that meet become one message
+ * of the stage's output, texts joined with "\n" where text meets text ("other providers merge user
+ * messages that meet"); with Anthropic thinking on, the thinking and redacted_thinking blocks are exactly the
  * history's replayable blocks, with their text, signature and order ("thinking goes back
  * unchanged"); each step reaches the wire as the SDK sent it within its turn, minus what the stage
  * removes, with its tool results first in the next message, and only manual thinking moves the
@@ -71,8 +75,8 @@
  *
  * Limits: a row persisted without step boundaries (`stepStartPartIndices`) is split before
  * conversion, outside this stage. Whitespace-only user text is kept as written. A call ID is used
- * once. Reasoning-only messages and user messages that meet are judged for OpenAI and Anthropic,
- * not for other providers.
+ * once. Reasoning-only messages are judged for OpenAI and Anthropic, not for other providers; for
+ * those, only their user messages are judged, at the stage's output, with Google standing for all.
  * Provider-executed tool calls and results inside an assistant message are not generated, nor is a
  * `backgrounded` task in a poll's result.
  */
@@ -121,7 +125,15 @@ const CONFIGS = [
   "openai",
   "openai zdr",
 ] as const;
-type Config = (typeof CONFIGS)[number];
+/** The configs whose request a real SDK here builds: every law but one judges that request. */
+type WireConfig = (typeof CONFIGS)[number];
+/**
+ * A provider other than Anthropic and OpenAI, Google standing for every one of them: the stage
+ * treats them alike (the merge of user messages that meet, every reasoning part kept). No SDK here
+ * builds its request, so its law reads the stage's output.
+ */
+const OTHER = "google";
+type Config = WireConfig | typeof OTHER;
 
 /**
  * OpenAI with server-side storage (the SDK's default `store`) sends each reasoning item as an
@@ -142,6 +154,7 @@ const STAGE_THINKING = {
   "anthropic adaptive": "adaptive",
   openai: undefined,
   "openai zdr": undefined,
+  google: undefined,
 } as const satisfies Record<Config, string | undefined>;
 
 /** The stage under test: what messagePipeline.ts runs between conversion and cache control. */
@@ -149,7 +162,7 @@ function stage(messages: ModelMessage[], config: Config): ModelMessage[] {
   const anthropicThinking = STAGE_THINKING[config];
   return transformModelMessages(
     sanitizeAssistantModelMessages(messages),
-    isOpenAI(config) ? "openai" : "anthropic",
+    config === OTHER ? OTHER : isOpenAI(config) ? "openai" : "anthropic",
     anthropicThinking === undefined ? undefined : { anthropicThinking }
   );
 }
@@ -205,7 +218,7 @@ function thrown(error: unknown): { threw: string } {
  * The messages (Anthropic) or input items (OpenAI) of the request body that the real SDK builds
  * for `messages`, captured by a fetch that answers every request with a fixed reply.
  */
-async function wireOf(messages: ModelMessage[], config: Config): Promise<Outcome<unknown>> {
+async function wireOf(messages: ModelMessage[], config: WireConfig): Promise<Outcome<unknown>> {
   let body: { messages?: unknown; input?: unknown } = {};
   const reply = isOpenAI(config) ? OPENAI_REPLY : ANTHROPIC_REPLY;
   const fetch = ((_url: unknown, init?: { body?: unknown }) => {
@@ -501,19 +514,23 @@ const promptArb: fc.Arbitrary<PromptGen> = fc.record({
   file: fc.boolean(),
   asString: fc.boolean(),
 });
-const historyArb: fc.Arbitrary<History> = fc.record({
-  config: fc.constantFrom(...CONFIGS),
-  turns: fc.array(fc.record({ prompt: promptArb, rows: fc.array(rowArb, { maxLength: 4 }) }), {
-    minLength: 1,
-    maxLength: 3,
-  }),
-  ending: fc.constantFrom("new prompt" as const, "in turn" as const),
-  opening: fc.oneof(
-    { arbitrary: fc.constant("nothing" as const), weight: 12 },
-    { arbitrary: fc.constant("an orphan tool message" as const), weight: 1 },
-    { arbitrary: fc.constant("a summary row" as const), weight: 1 }
-  ),
-});
+const historyArbFor = (config: fc.Arbitrary<Config>): fc.Arbitrary<History> =>
+  fc.record({
+    config,
+    turns: fc.array(fc.record({ prompt: promptArb, rows: fc.array(rowArb, { maxLength: 4 }) }), {
+      minLength: 1,
+      maxLength: 3,
+    }),
+    ending: fc.constantFrom("new prompt" as const, "in turn" as const),
+    opening: fc.oneof(
+      { arbitrary: fc.constant("nothing" as const), weight: 12 },
+      { arbitrary: fc.constant("an orphan tool message" as const), weight: 1 },
+      { arbitrary: fc.constant("a summary row" as const), weight: 1 }
+    ),
+  });
+const historyArb = historyArbFor(fc.constantFrom(...CONFIGS));
+/** Histories for a provider other than Anthropic and OpenAI. */
+const otherHistoryArb = historyArbFor(fc.constant(OTHER));
 
 // ---------------------------------------------------------------------------------------------
 // The plan: the history's rows, each block with its identity (`n`) and every call with a unique ID.
@@ -909,9 +926,12 @@ function answeredInPlace(rows: readonly Row[]): ReadonlySet<string> {
   return answered;
 }
 
-/** Whether the stage keeps a thinking block: every OpenAI item; signed and redacted Anthropic blocks unless stripping. */
+/**
+ * Whether the stage keeps a thinking block: every OpenAI item, every part for other providers
+ * (no reasoning handling, P-DQ4's limit); signed and redacted Anthropic blocks unless stripping.
+ */
 function replayable(block: ThinkingBlock, config: Config): boolean {
-  if (isOpenAI(config)) return true;
+  if (isOpenAI(config) || config === OTHER) return true;
   if (config === "anthropic strip") return false;
   return block.kind === "signed" || block.kind === "redacted";
 }
@@ -949,9 +969,9 @@ function keptRow(
       });
       if (blocks.length === 0) return undefined;
       // Decision P-DQ4 A: no reasoning-only assistant message for OpenAI and Anthropic without
-      // thinking; with thinking on, the signed blocks stay.
+      // thinking; with thinking on, the signed blocks stay, and other providers keep the message.
       const reasoningOnly = blocks.every((block) => block.type === "thinking");
-      return reasoningOnly && !THINKING_ON.has(plan.config)
+      return reasoningOnly && !THINKING_ON.has(plan.config) && plan.config !== OTHER
         ? undefined
         : { role: "assistant", blocks };
     }
@@ -1084,6 +1104,32 @@ function model(plan: Plan): Expected {
     thinking,
     input: JSON.stringify(inputOf(plan)),
   };
+}
+
+/**
+ * Other providers' user messages, each as its texts and files: user rows that meet merge into one,
+ * every part of each in order, and where one ends in text and the next starts with text the two
+ * texts join with "\n" (decision P-DQ6 B, which D8's limit keeps for these providers).
+ */
+function otherUserMessages(rows: readonly KeptRow[]): UserPart[][] {
+  const messages: UserPart[][] = [];
+  rows.forEach((row, index) => {
+    if (row.role !== "user") return;
+    const last = rows[index - 1]?.role === "user" ? messages.at(-1) : undefined;
+    if (last === undefined) {
+      messages.push([...row.parts]);
+      return;
+    }
+    const before = last.at(-1);
+    const [after, ...rest] = row.parts;
+    if (before?.type === "text" && after?.type === "text") {
+      last[last.length - 1] = { type: "text", text: `${before.text}\n${after.text}` };
+      last.push(...rest);
+    } else {
+      last.push(...row.parts);
+    }
+  });
+  return messages;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1277,6 +1323,7 @@ function openaiWireOf(rows: readonly KeptRow[], config: Config): WireItem[] {
 const INPUT = "input after the call";
 const STAGE = "stage";
 const WIRE = "wire";
+const STAGE_USER = "stage user messages";
 
 async function drive(
   plan: Plan,
@@ -1300,7 +1347,31 @@ async function drive(
   }
   // Array.from reads a hole as undefined: a sparse list is no observation data.
   observe(STAGE, { returned: Array.from(output, shapeOf) });
+  // No SDK here builds an other provider's request: its law reads the stage's user messages.
+  if (plan.config === OTHER) {
+    observe(STAGE_USER, stageUserMessages(Array.from(output)));
+    return;
+  }
   observe(WIRE, await wireOf(output as ModelMessage[], plan.config));
+}
+
+/**
+ * The user messages of the stage's output, each as its texts and files (string content is one
+ * text); a part of another type is recorded by its type.
+ */
+function stageUserMessages(messages: readonly unknown[]): unknown[][] {
+  return messages.flatMap((message) => {
+    if (field(message, "role") !== "user") return [];
+    const content = field(message, "content");
+    if (typeof content === "string") return [[{ type: "text", text: content }]];
+    if (!Array.isArray(content)) return [[{ type: `${typeof content} content` }]];
+    return [
+      Array.from(content, (part: unknown) => {
+        const type = field(part, "type");
+        return type === "text" ? { type, text: text(part) } : { type: String(type) };
+      }),
+    ];
+  });
 }
 
 /**
@@ -1542,6 +1613,27 @@ function checkUserText(
       sent,
       owed,
       "the user texts on the wire differ, or a message holds other user rows"
+    ) ?? pass
+  );
+}
+
+const OTHER_LAW = "other providers merge user messages that meet";
+
+/**
+ * "other providers merge user messages that meet": the stage's user messages for an other
+ * provider, against the model's rows merged where they meet.
+ */
+function checkOtherUserMessages(observations: readonly Observation[], expected: Expected): Verdict {
+  const staged = observed(observations, STAGE) as Outcome<StageMessage[]> | undefined;
+  if (staged === undefined) return violation(STAGE, "the driver recorded no stage call", OTHER_LAW);
+  if ("threw" in staged) return violation(STAGE, `the stage threw ${staged.threw}`, OTHER_LAW);
+  return (
+    differs(
+      STAGE_USER,
+      OTHER_LAW,
+      observed(observations, STAGE_USER),
+      otherUserMessages(expected.rows),
+      'the stage\'s user messages differ: messages that meet stay apart, or a text joins another without "\\n"'
     ) ?? pass
   );
 }
@@ -2280,26 +2372,95 @@ const DOCUMENTED_SHAPES: readonly Construction[] = SHAPES.flatMap((shape) =>
   )
 );
 
+/** The other-provider law's states, and the constructions that enter them for Google. */
+const OTHER_STATES: readonly State[] = [
+  "three user messages next to a file",
+  "an empty row",
+  "string content",
+  "an interrupted step before [CONTINUE]",
+];
+const OTHER_CONSTRUCTED: readonly Construction[] = [
+  {
+    // The step's media row meets the next prompt: a file ends it, so no text joins.
+    name: "a tool step with media before the next prompt (google)",
+    enters: ["a step with calls"],
+    build: (generated) =>
+      oneTurn(generated, [step({ text: 0, calls: [null], media: true })], { config: OTHER }),
+  },
+  {
+    name: "three user messages next to a file (google)",
+    enters: ["three user messages next to a file"],
+    build: () => ({
+      config: OTHER,
+      turns: [{ prompt: { texts: [0, 1, 2], file: true, asString: false }, rows: [] }],
+      ending: "new prompt",
+      opening: "nothing",
+    }),
+  },
+  {
+    name: "an empty assistant row between two prompts of string content (google)",
+    enters: ["an empty row", "string content"],
+    build: () => ({
+      config: OTHER,
+      turns: [
+        {
+          prompt: { texts: [0, 5], file: false, asString: true },
+          rows: [{ kind: "empty row", form: 1 }],
+        },
+        { prompt: { texts: [1], file: false, asString: true }, rows: [] },
+      ],
+      ending: "in turn",
+      opening: "nothing",
+    }),
+  },
+  {
+    name: "an empty user row between two prompts (google)",
+    enters: ["an empty row"],
+    build: (generated) =>
+      oneTurn(generated, [{ kind: "empty row", form: EMPTY_USER_ROW }], { config: OTHER }),
+  },
+  {
+    // Other providers keep every reasoning part, so the step stays between the two user rows.
+    name: "an interrupted reasoning-only step before [CONTINUE] (google)",
+    enters: ["an interrupted step before [CONTINUE]"],
+    build: (generated) =>
+      oneTurn(generated, [{ kind: "interrupted", deltas: 2, text: null }], {
+        config: OTHER,
+        ending: "in turn",
+      }),
+  },
+];
+
 /** The constructions that enter one of `states`, each declaring only the states the property names. */
 const constructedFor = (states: readonly State[], constructions: readonly Construction[]) =>
   constructions.flatMap((construction) => {
     const enters = construction.enters.filter((state) => states.includes(state));
     return enters.length === 0 ? [] : [{ ...construction, enters }];
   });
-/** A property's histories: every law needs a step with calls, so each declares that state. */
-const histories = (lawStates: readonly State[], extra: readonly Construction[] = []) => {
+/**
+ * A property's histories: every law needs a step with calls, so each declares that state. The
+ * wire configs' laws draw from every wire config and the shared constructions.
+ */
+const histories = (
+  lawStates: readonly State[],
+  extra: readonly Construction[] = [],
+  draw: { arbitrary: fc.Arbitrary<History>; constructions: readonly Construction[] } = {
+    arbitrary: historyArb,
+    constructions: CONSTRUCTED,
+  }
+) => {
   const states: readonly State[] = [
     "a step with calls",
     ...lawStates.filter((state) => state !== "a step with calls"),
   ];
   return {
-    arbitrary: historyArb,
+    arbitrary: draw.arbitrary,
     runs: 100,
     fixedSeeds: [1],
     bases: 2,
     states,
     measured: ALL_STATES.filter((state) => !states.includes(state)),
-    constructed: constructedFor(states, [...CONSTRUCTED, ...extra]),
+    constructed: constructedFor(states, [...draw.constructions, ...extra]),
   };
 };
 
@@ -2527,7 +2688,7 @@ oracleProperty({
     statement:
       "For every history and config, every user text and file reaches the request whole and in order, and user messages that meet once the stage drops what stood between them (an empty reply, an interrupted step before [CONTINUE]) stay apart: separate blocks of one Anthropic message, separate OpenAI input items.",
     authority: `${DECISION_D8} (D8 A, replacing P-DQ6 B for user messages): "when an empty reply is dropped, the next user row joins the earlier user message as a separate text block, so the earlier block keeps its bytes and the prefix extends", and "user rows that meet become separate blocks of one message". ${LEAD}: for OpenAI, separate input items. ${MESSAGES_DOC}: "Consecutive user or assistant turns in your request will be combined into a single turn". ${DECISION}: every user text stays, whole and in order (L4).`,
-    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A). Other providers keep the merge, their texts joined with "\\n" (transformModelMessages), and are not judged.`,
+    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A). Other providers keep the merge, their texts joined with "\\n" (transformModelMessages): "${OTHER_LAW}" judges them, at the stage's output.`,
   },
   histories: histories(
     [
@@ -2578,6 +2739,67 @@ oracleProperty({
       law: "user text stays",
       history: { constructed: "an interrupted reasoning-only step before [CONTINUE] (openai)" },
       corrupt: (trace) => withWire(trace, oneUserItem),
+    },
+  ],
+});
+
+/** Consecutive user messages as one message each, their parts side by side: no text joins. */
+function userMessagesSideBySide(messages: ModelMessage[]): ModelMessage[] {
+  return messages.reduce<ModelMessage[]>((merged, message) => {
+    const last = merged.at(-1);
+    if (message.role !== "user" || last?.role !== "user") return [...merged, message];
+    const parts = (content: typeof message.content) =>
+      typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+    merged[merged.length - 1] = {
+      role: "user",
+      content: [...parts(last.content), ...parts(message.content)],
+    };
+    return merged;
+  }, []);
+}
+
+/** The stage as it runs for OpenAI, where user messages that meet stay apart (D8). */
+const stageAsForOpenAI = (messages: ModelMessage[]) =>
+  transformModelMessages(sanitizeAssistantModelMessages(messages), "openai");
+
+oracleProperty({
+  id: "provider-request-other-providers-merge-user-messages",
+  owns: [
+    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
+    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
+    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
+  ],
+  law: {
+    statement:
+      'For every history and a provider other than Anthropic and OpenAI, user messages that meet once the stage drops what stood between them (an empty row) become one message of the stage\'s output: every part of each in order, and where one ends in text and the next starts with text, the two texts join with "\\n". Every other user message stays as it is.',
+    authority: `${DECISION} (P-DQ6 B): user messages that meet merge, their texts joined with "\\n" where text meets text (modelMessageTransform.ts, mergeConsecutiveUserMessages). ${DECISION_D8} (D8 A) keeps them apart for Anthropic and OpenAI only. ${LEAD}: other providers keep the merge (D8's limit), judged at the stage's output.`,
+    limits:
+      "Google stands for every other provider: the stage treats them alike. No SDK here builds their request, so the stage's output is judged, not the request. The stage keeps every reasoning part for them, so a reasoning-only step stays between the user messages around it.",
+  },
+  histories: histories(OTHER_STATES, [], {
+    arbitrary: otherHistoryArb,
+    constructions: OTHER_CONSTRUCTED,
+  }),
+  resolve,
+  model,
+  reached: (plan, _trace, expected) => reached(plan, expected),
+  driver: (plan, observe) => drive(plan, observe),
+  check: (_plan, observations, expected) => checkOtherUserMessages(observations, expected),
+  calibrations: [
+    {
+      name: "user messages that meet stay apart, as D8 sends them for Anthropic and OpenAI",
+      law: OTHER_LAW,
+      history: { constructed: "three user messages next to a file (google)" },
+      driver: (plan, observe) => drive(plan, observe, stageAsForOpenAI),
+    },
+    {
+      name: "user messages that meet become one message of separate blocks, no text joined",
+      law: OTHER_LAW,
+      history: {
+        constructed: "an empty assistant row between two prompts of string content (google)",
+      },
+      driver: (plan, observe) =>
+        drive(plan, observe, (messages) => userMessagesSideBySide(stageAsForOpenAI(messages))),
     },
   ],
 });
