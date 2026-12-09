@@ -134,6 +134,8 @@ struct QueuedDock: View {
     var onSendNow: () -> Void
     var onRemove: () -> Void
     var onEdit: () -> Void
+    /// While a sent message is open for editing.
+    var editDisabled = false
     var onMode: (QueuedMessage.DispatchMode) -> Void
 
     var body: some View {
@@ -149,6 +151,7 @@ struct QueuedDock: View {
                         if !queued.isArtifactSend {
                             Divider()
                             Button(action: onEdit) { Label("Edit", systemImage: "pencil") }
+                                .disabled(editDisabled)
                         }
                     } label: {
                         DockCaption(text: "Queued · \(queued.dispatchMode.statusLabel)")

@@ -59,6 +59,7 @@ struct ChatView: View {
     @State private var forking = false
     /// The typed /clear waiting for its confirmation.
     @State private var confirmingClear: String?
+    @State private var confirmingBoundaryEdit = false
     /// The slash pick that set the composer text: its menu stays closed until the text changes.
     @State private var pickedSlash: String?
     /// The composer text right after an inline `$skill` pick: its menu stays closed until the text changes.
@@ -432,6 +433,12 @@ struct ChatView: View {
         } message: {
             Text("This will remove all messages from the conversation. This action cannot be undone.")
         }
+        .alert("Edit Message Before Context Boundary?", isPresented: $confirmingBoundaryEdit) {
+            Button("Edit and Send", role: .destructive) { send(store, boundaryConfirmed: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Sending this edit will discard the latest compaction or reset summary and every message after the edited one, then continue from the rewritten history.")
+        }
     }
 
     /// What a message row shows besides its message: a change reconfigures its cell.
@@ -667,15 +674,32 @@ struct ChatView: View {
         } else if m.role == .user {
             let shown = StagedAttachmentNotice.parse(m.text)
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
+            let onEdit: (() -> Void)? = m.editText == nil || m.sendingId != nil ? nil : {
+                store.beginEdit(m)
+                if store.editing?.messageId == m.id { composerFocus.focus() }
+            }
+            let editDisabled = !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting
             VStack(spacing: 6) {
-                if !shown.text.isEmpty { UserBubble(text: shown.text, sending: m.sendingId != nil, unconfirmed: value.unconfirmed) }
-                if !images.isEmpty {
-                    ImageThumbnailRow(parts: images)
-                        .frame(maxWidth: 300, alignment: .trailing)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                if !shown.text.isEmpty {
+                    UserBubble(text: shown.text, sending: m.sendingId != nil, unconfirmed: value.unconfirmed,
+                               onEdit: onEdit, editDisabled: editDisabled)
                 }
-                ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
-                ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
+                VStack(spacing: 6) {
+                    if !images.isEmpty {
+                        ImageThumbnailRow(parts: images)
+                            .frame(maxWidth: 300, alignment: .trailing)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                    ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
+                }
+                // A message of files only has no bubble: its files carry the Edit action instead.
+                .contextMenu {
+                    if shown.text.isEmpty, let onEdit {
+                        Button(action: onEdit) { Label("Edit", systemImage: "pencil") }
+                            .disabled(editDisabled)
+                    }
+                }
                 if value.unconfirmed { UnconfirmedSendFooter { store.draft.triggerResolution(afterStop: true) } }
             }
         } else {
@@ -916,6 +940,7 @@ struct ChatView: View {
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
+                    onCancelEdit: store.editing == nil ? nil : { store.cancelEdit() },
                     focusRequester: composerFocus,
                     onContext: { openInfo() }
                 )
@@ -996,6 +1021,7 @@ struct ChatView: View {
                            onSendNow: { Task { await store.sendQueuedNow() } },
                            onRemove: { Task { await store.removeQueued() } },
                            onEdit: { Task { await store.editQueued() } },
+                           editDisabled: store.editing != nil || store.editSending,
                            onMode: { mode in Task { await store.setQueueDispatchMode(mode) } })
             }
         case .notSent:
@@ -1129,7 +1155,7 @@ struct ChatView: View {
     /// a message (the draft takes it out of the composer and puts it back if it was not sent).
     /// The draft takes the text as typed and trims what it sends, as the web composer does: a
     /// trimmed take would not match the composer text the backend removes it from.
-    private func send(_ store: ChatStore, dispatch: QueuedMessage.DispatchMode = .toolEnd) {
+    private func send(_ store: ChatStore, dispatch: QueuedMessage.DispatchMode = .toolEnd, boundaryConfirmed: Bool = false) {
         let typed = store.draft.text
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
@@ -1139,6 +1165,10 @@ struct ChatView: View {
             return
         }
         guard modelReady(store) else { return }
+        if store.editing?.crossesBoundary == true, !boundaryConfirmed {
+            confirmingBoundaryEdit = true
+            return
+        }
         store.deferredSend = nil
         revisingPlan = false
         let options = sendOptions
@@ -1152,6 +1182,8 @@ struct ChatView: View {
                 try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking,
                                       dispatch: dispatch, selection: selectionOptions)
             }
+        case .clear? where store.editing != nil, .compact? where store.editing != nil:
+            store.report("Cancel editing to run this command.")
         case .clear(let soft)?:
             if attachments.contains(where: { if case .staged = $0.kind { true } else { false } }) {
                 store.report("This command cannot include staged files. Remove them or send a normal message.")
