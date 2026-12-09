@@ -282,7 +282,6 @@ jobs:
     uses: ./.github/workflows/_npm-publish.yml
     with:
       channel: latest
-      ref: ${{ github.sha }}
       release_tag: ${{ inputs.version }}
 
   publish:

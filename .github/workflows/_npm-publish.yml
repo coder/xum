@@ -24,10 +24,6 @@ on:
         description: "Publish channel: 'latest' for stable releases, 'next' for prerelease"
         required: true
         type: string
-      ref:
-        description: "Git ref to checkout (tag, branch, or SHA)"
-        required: true
-        type: string
       release_tag:
         description: "Release tag (e.g., v0.19.0). With 'latest', the packages must be at this version."
         required: false
@@ -35,7 +31,7 @@ on:
         default: ""
 
 concurrency:
-  group: npm-publish-${{ inputs.channel }}-${{ inputs.ref }}
+  group: npm-publish-${{ inputs.channel }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -49,7 +45,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.ref }}
           fetch-depth: 0 # Required for git describe to find tags
           persist-credentials: false
 
@@ -336,7 +331,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
