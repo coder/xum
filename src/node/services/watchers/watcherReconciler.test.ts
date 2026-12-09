@@ -58,6 +58,7 @@ interface Harness {
   wakes: string[];
   setNow(ms: number): void;
   deliver: { outcome: "in-flight" | "deferred" };
+  workspace: { state: "active" | "archived" };
 }
 
 let root: string;
@@ -86,6 +87,7 @@ function createHarness(): Harness {
   const launchFailures: Harness["launchFailures"] = [];
   const wakes: string[] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight" };
+  const workspace: Harness["workspace"] = { state: "active" };
   let now = T0;
   const reconciler = new WatcherReconciler({
     store,
@@ -107,7 +109,7 @@ function createHarness(): Harness {
         return { ok: true, processId, outputDir };
       },
     },
-    workspaceState: () => "active",
+    workspaceState: () => workspace.state,
     deliverWake: async (_workspaceId, prompt, metadata, onAccepted) => {
       if (deliver.outcome === "deferred") return "deferred";
       // What the model reads: the prompt and the matched lines its tool result carries.
@@ -125,6 +127,7 @@ function createHarness(): Harness {
     launchFailures,
     wakes,
     deliver,
+    workspace,
     setNow: (ms) => {
       now = ms;
     },
@@ -328,6 +331,25 @@ describe("WatcherReconciler", () => {
     } finally {
       h.reconciler.dispose();
     }
+  });
+
+  test("archive pauses a watcher and stops its run; unarchive resumes it", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    h.workspace.state = "archived";
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    const [archived] = (await h.store.read(WORKSPACE)).watchers;
+    expect(archived.status).toMatchObject({ state: "paused", pausedBy: "archive" });
+
+    h.workspace.state = "active";
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+    const [resumed] = (await h.store.read(WORKSPACE)).watchers;
+    expect(resumed.status.state).toBe("active");
+    expect(resumed.status.pausedBy).toBeUndefined();
   });
 
   test("arming the same name replaces the watcher and stops its old run", async () => {

@@ -1892,7 +1892,7 @@ const BashMonitorSchema = z
           .int()
           .min(0)
           .nullish()
-          .describe("Default 7 days. 0: until the workspace is archived."),
+          .describe("Default 7 days. 0: never expires."),
         context: z
           .enum(["reset", "normal", "compact"])
           .nullish()

@@ -323,7 +323,18 @@ export class WatcherReconciler {
       await this.end(workspaceId, record, "expired");
       return;
     }
-    if (archived || record.status.state === "paused") {
+    if (archived && record.status.state === "active") {
+      await this.patchStatus(workspaceId, record.name, () => ({
+        state: "paused",
+        pausedBy: "archive",
+      }));
+    }
+    if (!archived && record.status.pausedBy === "archive") {
+      await this.patchStatus(workspaceId, record.name, () => ({
+        state: "active",
+        pausedBy: undefined,
+      }));
+    } else if (archived || record.status.state === "paused") {
       if (record.status.run != null) await this.stopRun(workspaceId, record);
       return;
     }
@@ -574,6 +585,7 @@ export class WatcherReconciler {
       record.status = { ...record.status, ...patch(record.status) };
       if (record.status.run === undefined) delete record.status.run;
       if (record.status.lastDigest === undefined) delete record.status.lastDigest;
+      if (record.status.pausedBy === undefined) delete record.status.pausedBy;
     });
   }
 
