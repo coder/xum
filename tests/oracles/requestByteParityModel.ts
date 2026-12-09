@@ -390,24 +390,44 @@ function contextAt(history: ChatHistory, t: number): string | null {
   return zoom === null ? null : appContextText(zoom);
 }
 
+const isReplayable = (part: PartPlan): boolean =>
+  part.type === "redacted" || (part.type === "thinking" && part.signature != null);
+
+/**
+ * Whether the request after a turn still replays a signed or redacted block, from `carried` (the
+ * turn's first request did) and the turn's steps. A receipt strips the thinking before its point
+ * and keeps the rest (anthropicThinkingReplay.ts: "Its row's steps before the point and every row
+ * before it lose their thinking ..., the rest keeps it"): after a repair only the repaired step and
+ * the steps after it replay. A native server tool strips the whole segment (D2). Only a complete
+ * turn counts: a Stop or an error leaves a partial row this plan does not follow.
+ */
+function carriedAfter(carried: boolean, steps: StepPlan[], ending: Ending): boolean {
+  if (ending !== "complete" || steps.some((step) => step.parts.some((p) => p.type === "search")))
+    return false;
+  const repaired = steps.findIndex((step) => step.repair);
+  const replayed = repaired === -1 ? steps : steps.slice(repaired);
+  return (repaired === -1 && carried) || replayed.some((step) => step.parts.some(isReplayable));
+}
+
 /** The plan of a history. Legality lives here: what a wire or a chat without thinking cannot do. */
 export function resolveChat(history: ChatHistory): ChatPlan {
   const { wire, thinking } = history;
   const anthropic = wire === "anthropic";
+  // Whether the next turn's first request replays a signed or redacted block (see carriedAfter).
+  let carried = false;
   const turns: TurnPlan[] = history.turns.map((turn, t): TurnPlan => {
-    // A rejected signature is repaired by stripping the turn's thinking, once per turn: legal only
-    // where an earlier step of the turn sent a signed or redacted block ("or null when ... a retry
-    // here would ... change nothing", StreamRetries.ts planReasoningReplayRetry).
-    let replayable = false;
+    // A rejected signature is repaired by stripping the request's thinking, once per turn: legal
+    // only where the step's request sends a signed or redacted block ("or null when ... a retry
+    // here would ... change nothing", StreamRetries.ts planReasoningReplayRetry), from an earlier
+    // step of the turn or, at its first step, from the turns before it.
+    let replayable = carried;
     let repaired = false;
     const steps: StepPlan[] = turn.steps.map((step, s): StepPlan => {
       const label = `${t}-${s}`;
       const reasoning = reasoningParts(wire, thinking, step.reasoning, `plan-${label}`, false);
       const repair = anthropic && thinking && step.repair && replayable && !repaired;
       repaired ||= repair;
-      replayable ||= reasoning.some(
-        (part) => part.type === "redacted" || (part.type === "thinking" && part.signature != null)
-      );
+      replayable ||= reasoning.some(isReplayable);
       const text = step.text >= 0 ? STEP_TEXTS[step.text] : undefined;
       const calls = step.calls.map(
         (kind, c): CallPlan => ({
@@ -472,6 +492,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
           : []),
       ],
     };
+    carried = carriedAfter(carried, [...steps, final], turn.ending);
     // A resume needs a turn to resume: the first turn, and a turn after a complete one, begin
     // with a user row.
     const previous = history.turns[t - 1];

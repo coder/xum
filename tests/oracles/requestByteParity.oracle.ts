@@ -521,6 +521,8 @@ const STATES: StateTable = {
   "a native web search": (plan) =>
     stepsOf(plan).some((step) => step.parts.some((p) => p.type === "search")),
   "a rejected thinking signature": (plan) => stepsOf(plan).some((step) => step.repair),
+  "a rejected thinking signature at a turn's first step": (plan) =>
+    plan.turns.some((turn) => turn.steps[0].repair),
   "MCP Apps context": (plan) => plan.appContext,
   "item-id tags": (plan) => plan.tagIds,
   "a user image": (plan) => plan.turns.some((turn) => turn.image),
@@ -858,6 +860,27 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
         turn([
           step(["bash"], { reasoning: "signed" }),
           step(["bash"], { reasoning: "signed", repair: true }),
+        ]),
+        turn([], { trigger: 2, final: { reasoning: "signed", text: 0 } }),
+      ],
+      { thinking: true }
+    ),
+  },
+  // The earlier turn's thinking fails the later turn's first request: the receipt's point is
+  // step 0, so its own row keeps every step's thinking.
+  "a rejected thinking signature at a later turn's first step": {
+    enters: [
+      "a rejected thinking signature",
+      "a rejected thinking signature at a turn's first step",
+    ],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed" })], {
+          final: { reasoning: "signed", text: 0 },
+        }),
+        turn([
+          step(["bash"], { reasoning: "signed", repair: true }),
+          step(["bash"], { reasoning: "signed" }),
         ]),
         turn([], { trigger: 2, final: { reasoning: "signed", text: 0 } }),
       ],
@@ -1209,6 +1232,7 @@ oracleProperty({
       "a native web search",
       "a model echo of a quoted label",
       "a rejected thinking signature",
+      "a rejected thinking signature at a turn's first step",
       "a row over 1 MB",
       "a resume that adds no block, then a user row",
       "a row that arrives while the request is built",
@@ -1281,6 +1305,7 @@ oracleProperty({
     ],
     [
       "a rejected thinking signature",
+      "a rejected thinking signature at a later turn's first step",
       "a native web search (F1)",
       "whitespace-only text before calls (F6)",
       "a model echo of a quoted label (F13)",
