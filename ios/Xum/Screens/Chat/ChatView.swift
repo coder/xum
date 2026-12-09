@@ -64,6 +64,7 @@ struct ChatView: View {
     @State private var sideChat: Workspace?
     @State private var openedSideChat: (workspace: Workspace, list: WorkspaceListStore?)?
     @State private var isShown = false
+    @State private var sideChatOpening = false
     /// The typed /clear waiting for its confirmation.
     @State private var confirmingClear: String?
     @State private var confirmingBoundaryEdit = false
@@ -1450,6 +1451,11 @@ struct ChatView: View {
     /// /side and /btw (chatCommands.handleSideCommand): the side chat opens over this chat and
     /// the typed command comes back if it cannot.
     private func openSideChat(_ store: ChatStore, typed: String) async {
+        // One side chat at a time (the web's sending state): a second would take the only slot
+        // and leave the first with no sheet to close it.
+        guard !sideChatOpening, openedSideChat == nil else { return }
+        sideChatOpening = true
+        defer { sideChatOpening = false }
         store.draft.setText("")
         do {
             let w = try await model.openSideChat(from: workspaceId)
