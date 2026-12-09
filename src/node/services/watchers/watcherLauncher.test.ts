@@ -42,7 +42,7 @@ function metadata(): WorkspaceMetadata {
     projectPath,
     projectName: "project",
     runtimeConfig: { type: "local" },
-  } as WorkspaceMetadata;
+  };
 }
 
 function launcherDeps(spawn: (...args: SpawnArgs) => Promise<SpawnResult>): WatcherLauncherDeps {
