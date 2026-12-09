@@ -63,11 +63,14 @@ struct AlertTracker {
     /// A live observation. `turnEnded` is true when this client saw the workspace stop streaming;
     /// false for changes seen while it still streams (a blocking question, a sandbox approval).
     mutating func observe(_ workspaceId: String, _ now: WorkspaceObservation, turnEnded: Bool,
-                          workspace: Workspace?, onScreen: Bool, enabled: Set<AlertKind>) -> LocalAlert? {
+                          workspace: Workspace?, onScreen: Bool, enabled: Set<AlertKind>,
+                          notify: Bool = true) -> LocalAlert? {
         let known = seen[workspaceId]
         seen[workspaceId] = .some(now.attention)
         // Without a turn end, an unseen workspace's state is not news: record it as a snapshot.
         guard turnEnded || known != nil else { return nil }
+        // The workspace's notify-on-response (WorkspaceMenuBar) gates every kind, like the web.
+        guard notify else { return nil }
         let previous = known ?? nil
         guard let kind = Self.kind(previous: previous, now: now, turnEnded: turnEnded) else { return nil }
         // Side chats and sub-agents are part of another chat's flow (App.tsx skips side chats).

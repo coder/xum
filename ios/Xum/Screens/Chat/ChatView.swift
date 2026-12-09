@@ -1454,6 +1454,9 @@ struct ChatView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             HStack(spacing: 2) {
+                if let workspace, workspace.parentWorkspaceId == nil {
+                    WorkspaceNotifyMenu(workspace: workspace)
+                }
                 Button {
                     if showInfo { withAnimation { showInfo = false } } else { openInfo() }
                 } label: {
@@ -1525,6 +1528,37 @@ struct ChatView: View {
 private struct ObservationScope<Content: View>: View {
     @ViewBuilder let content: () -> Content
     var body: some View { content() }
+}
+
+/// The web workspace menu bar's bell (WorkspaceMenuBar.tsx): the two toggles of its popover as a
+/// toolbar menu. The label shows the workspace's own state: watched (bell) or muted (bell.slash).
+private struct WorkspaceNotifyMenu: View {
+    @Environment(AppModel.self) private var model
+    let workspace: Workspace
+
+    private var notify: Binding<Bool> {
+        Binding(get: { model.notifyOnResponse(workspace.id) },
+                set: { on in Task { await model.setNotifyOnResponse(workspace.id, on) } })
+    }
+    private var autoEnable: Binding<Bool> {
+        Binding(get: { model.notifyAutoEnable(NotifyPreferences.autoEnableScope(workspace)) },
+                set: { on in Task { await model.setNotifyAutoEnable(NotifyPreferences.autoEnableScope(workspace), on) } })
+    }
+
+    var body: some View {
+        Menu {
+            Toggle("Notify on all responses", isOn: notify)
+            Toggle("Auto-enable for new workspaces in this project", isOn: autoEnable)
+        } label: {
+            Image(systemName: notify.wrappedValue ? "bell.fill" : "bell.slash")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .foregroundStyle(notify.wrappedValue ? XumColor.contentPrimary : XumColor.contentSecondary)
+        .accessibilityLabel("Notifications")
+        .accessibilityValue(notify.wrappedValue ? "Notify on all responses: on" : "Notify on all responses: off")
+    }
 }
 
 private struct ChatObservers: ViewModifier {

@@ -154,6 +154,32 @@ final class AppModel {
             Task { @MainActor in self?.trackListPreferences() }
         }
         list?.preferences = prefs
+    }list?.preferences = prefs
+    }
+
+    /// The web's notify-on-response for one workspace (WorkspaceMenuBar.tsx): off unless set true.
+    func notifyOnResponse(_ workspaceId: String) -> Bool {
+        NotifyPreferences.workspaceEnabled(serverConfig, workspaceId)
+    }
+
+    /// The project scope's auto-enable for new workspaces (WorkspaceMenuBar's bell popover).
+    func notifyAutoEnable(_ scope: String) -> Bool {
+        NotifyPreferences.autoEnable(serverConfig, scope)
+    }
+
+    /// Sends a preferences patch, optimistically applied like Settings writes.
+    private func sendNotifyPatch(_ patch: JSONValue) async {
+        await serverSettings.send(SettingsCalls.preferences(patch)) { c in
+            c = c.mergePatched(with: ["userPreferences": patch])
+        }
+    }
+
+    func setNotifyOnResponse(_ workspaceId: String, _ enabled: Bool) async {
+        await sendNotifyPatch(NotifyPreferences.setWorkspacePatch(workspaceId, enabled))
+    }
+
+    func setNotifyAutoEnable(_ scope: String, _ enabled: Bool) async {
+        await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled))
     }
 
     @ObservationIgnored private var configTask: Task<Void, Never>?
@@ -554,6 +580,7 @@ final class AppModel {
         startLoadingModels()
         followConfig(c, serverID: serverId)
         l.preferences = listPreferences
+        l.workspaceNotify = { [weak self] in self?.notifyOnResponse($0) == true }
     }
 
     func switchServer(_ id: String) {
@@ -896,6 +923,10 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create workspace")
         }
+        // useCreationWorkspace syncCreationPreferences: the project's auto-enable starts it watched.
+        if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, projectPath) {
+            Task { await setNotifyOnResponse(id, true) }
+        }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
     }
@@ -1015,6 +1046,10 @@ final class AppModel {
         let res = try await c.call("workspace/createScratch", ["title": .string(String(message.prefix(48)))])
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
+        }
+        // The web creates scratch chats under the `_scratch` scope too (ScratchPage.tsx).
+        if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, NotifyPreferences.scratchScope) {
+            Task { await setNotifyOnResponse(id, true) }
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
