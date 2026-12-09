@@ -812,7 +812,10 @@ final class AppModel {
     func openSideChat(from parentId: String) async throws -> Workspace {
         guard let list else { throw APIError.unauthorized }
         let w = try await list.actions.createSideChat(parentId)
-        guard self.list === list else { throw APIError.rejected("The server changed before the side chat opened.") }
+        guard self.list === list else {
+            await discardSideChat(w, on: list)
+            throw APIError.rejected("The server changed before the side chat opened.")
+        }
         list.upsert(w)
         if var pick = ComposerChoiceMemory.picks[parentId] {
             pick.sent = nil
