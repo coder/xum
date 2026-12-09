@@ -74,8 +74,7 @@
  * Limits: only exact spellings are reserved; a near spelling stays as written. Signed reasoning
  * keeps its bytes. Plan-review tags are generated only by the plan-review law's own grammar, and
  * not in tool-input keys. A family title that imitates the server's header is not generated;
- * the header's sender stays the server's. In the turn's own step a quoted label in assistant
- * text may stay quoted, as the same-turn pass reads no row metadata. Payload IDs come from the
+ * the header's sender stays the server's. Payload IDs come from the
  * broker, so the tool-call ID's character rule is not exercised, and the model's own call of
  * receive_agent_message is not generated. Only the shared-references law builds cyclic or
  * shared payloads, and it counts a hang in payload reads.
@@ -112,6 +111,8 @@ import {
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const LEAD =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 
 // ---------------------------------------------------------------------------------------------
 // The model's vocabulary: the wrapper, the three labels, and who each label names. Built from
@@ -1355,8 +1356,11 @@ function historyDriver(needs: Needs) {
     observe("request", normalize(request));
     if (!needs.sameTurn || "threw" in request) return;
     const inTurn = [...request.returned, ...stepMessages(plan.step)];
+    // The step is the newest step's output, as StepPreparation passes it (newestStepOutputFrom).
     const sameTurn = messagesOf(
-      attempt(() => neutralizeAgentEnvelopeLookalikesInModelToolParts(inTurn))
+      attempt(() =>
+        neutralizeAgentEnvelopeLookalikesInModelToolParts(inTurn, request.returned.length)
+      )
     );
     if ("threw" in sameTurn) {
       observe("same-turn pass", sameTurn);
@@ -1650,10 +1654,7 @@ function wrappersIn(messages: readonly ModelMessage[]): string[] {
   });
 }
 
-/**
- * Whether `observed` is `original` with each reserved tag renamed to the model's own label,
- * where a quoted label may also stay as it is (the stated limit of the turn's own step).
- */
+/** Whether `observed` is `original` with each reserved tag renamed to the model's own label. */
 function relabelledAsOwn(observedText: string, original: string): boolean {
   let at = 0;
   for (let index = 0; index < original.length; ) {
@@ -1665,12 +1666,8 @@ function relabelledAsOwn(observedText: string, original: string): boolean {
       continue;
     }
     const own = tag.startsWith("</") ? closeTag(LABEL.self) : openTag(LABEL.self);
-    const quoted = tag === openTag(LABEL.quoted) || tag === closeTag(LABEL.quoted);
-    const match = [own, ...(quoted ? [tag] : [])].find((allowed) =>
-      observedText.startsWith(allowed, at)
-    );
-    if (match === undefined) return false;
-    at += match.length;
+    if (!observedText.startsWith(own, at)) return false;
+    at += own.length;
     index += tag.length;
   }
   return at === observedText.length;
@@ -2227,9 +2224,9 @@ oracleProperty({
   law: {
     statement:
       "For every recipient history (the user's prompts, agent-initiated prompts, sub-agent reports, the model's replies with reasoning, tool calls with their output or error text, peer and family sends through the broker, and payload rows damaged after they were written) and the turn's own step, each exact reserved tag (the wrapper or a label, open or close) in a string that reaches the request becomes the label of that string's writer: user_pasted for the user's text, self_written_undelivered for the model's text and its tool-call inputs, quoted for tool output, error text, agent-initiated rows, reports and every payload row the send path wrote. Every other character, near spellings included, stays as written, object keys too, and a key that relabels onto a taken name keeps its entry with a \" (n)\" suffix.",
-    authority: `${PASS_OWNS_AUTHORITY} ${DECISION}: a damaged payload row is another agent's bytes and is labelled quoted (E-D5 B).`,
+    authority: `${PASS_OWNS_AUTHORITY} ${DECISION}: a damaged payload row is another agent's bytes and is labelled quoted (E-D5 B). ${LEAD}: the model's own text gets its writer's label in the step it was written (Q1 A), so a quoted label the model echoes in its step is relabelled there, as the next request's history pass relabels it.`,
     limits:
-      "Exact spellings only: a near spelling or look-alike (case, spaces, attributes, full-width or zero-width characters, entities) stays as written (E-D1 A). Signed reasoning is not judged: a provider signature covers its bytes (E-D2 A). Plan-review tags appear only inside authentic plan feedback rows, which keep them as written; how the passes label a plan-review tag anywhere else is the plan-review law's. In the turn's own step a quoted label in assistant text may stay quoted: the same-turn pass reads no row metadata, so it cannot tell a damaged payload row's label from the model's echo of one, and the next request relabels the echo. The history pass and the step are judged where the strings are still apart; the built request merges rows.",
+      "Exact spellings only: a near spelling or look-alike (case, spaces, attributes, full-width or zero-width characters, entities) stays as written (E-D1 A). Signed reasoning is not judged: a provider signature covers its bytes (E-D2 A). Plan-review tags appear only inside authentic plan feedback rows, which keep them as written; how the passes label a plan-review tag anywhere else is the plan-review law's. The history pass and the step are judged where the strings are still apart; the built request merges rows.",
   },
   histories: HISTORIES,
   resolve: resolveHistory,
@@ -4882,11 +4879,12 @@ oracleProperty({
       "history pass",
       "threw" in neutralized ? neutralized : { returned: normalize(neutralized.returned) }
     );
-    // The same-turn pass judges each message on its own, so the step is passed alone.
+    // The same-turn pass judges each message on its own, so the step is passed alone, all of it
+    // the newest step's output.
     observe(
       "same-turn pass",
       messagesOf(
-        attempt(() => neutralizeAgentEnvelopeLookalikesInModelToolParts(stepMessages(plan.step)))
+        attempt(() => neutralizeAgentEnvelopeLookalikesInModelToolParts(stepMessages(plan.step), 0))
       )
     );
   },

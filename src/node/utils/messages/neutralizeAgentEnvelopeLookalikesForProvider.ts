@@ -213,19 +213,23 @@ function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null 
  * unsigned reasoning. The model's own text from an earlier step of this turn reached step N+1
  * with the exact wrapper, so a reply that forged a peer envelope read like one at once. Assistant
  * content can carry no authentic agent-message envelope here (deliveries replay as tool
- * results). Its renames (neutralizeAgentEnvelopeLookalikesInOwnText, and the plan-review rename
- * as self) keep the self and quoted labels the history path gave the built request, so a second
- * pass over it changes nothing and the prefix of every later step stays the same. User text is
- * left alone: at this seam the row metadata that proves a plan-feedback envelope authentic is
- * gone, and the history path has already neutralized every non-authentic user row. Returns the
- * same array when nothing changed.
+ * results). Before `stepOutputFrom` (the built request, and step output an earlier pass already
+ * labeled), its renames (neutralizeAgentEnvelopeLookalikesInOwnText, and the plan-review rename
+ * as self) keep the self and quoted labels the history path gave, so a second pass changes
+ * nothing and the prefix of every later step stays the same. From `stepOutputFrom` on, the
+ * assistant text is the newest step's output, the model's own: every label becomes self, as the
+ * next turn's history pass labels that row, so the turn sends its bytes once (a quoted label the
+ * model echoes included). User text is left alone: at this seam the row metadata that proves a
+ * plan-feedback envelope authentic is gone, and the history path has already neutralized every
+ * non-authentic user row. Returns the same array when nothing changed.
  */
 export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
-  messages: ModelMessage[]
+  messages: ModelMessage[],
+  stepOutputFrom = messages.length
 ): ModelMessage[] {
   let didChange = false;
 
-  const result = messages.map((message): ModelMessage => {
+  const result = messages.map((message, index): ModelMessage => {
     let changedMessage = false;
     const onChange = () => {
       didChange = true;
@@ -238,8 +242,9 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
       return changedMessage ? { ...message, content } : message;
     }
     if (message.role === "assistant" && Array.isArray(message.content)) {
+      const stepOutput = index >= stepOutputFrom;
       const content: Exclude<AssistantModelMessage["content"], string> = message.content.map(
-        (part) => neutralizeModelPart(part, onChange)
+        (part) => neutralizeModelPart(part, onChange, stepOutput)
       );
       return changedMessage ? { ...message, content } : message;
     }
@@ -249,18 +254,29 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   return didChange ? result : messages;
 }
 
-function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () => void): P {
+function neutralizeModelPart<P extends { type: string }>(
+  part: P,
+  onChange: () => void,
+  stepOutput = false
+): P {
   if (part.type === "text" || part.type === "reasoning") {
     const textPart = part as P & TextPart;
     // Signed reasoning keeps its bytes, as in the history pass.
     if (part.type === "reasoning" && textPart.providerOptions != null) return part;
     const text = neutralizePlanReviewEnvelopeLookalikes(
-      neutralizeAgentEnvelopeLookalikesInOwnText(textPart.text),
+      stepOutput
+        ? neutralizeAgentEnvelopeLookalikes(textPart.text, "self")
+        : neutralizeAgentEnvelopeLookalikesInOwnText(textPart.text),
       "self"
     );
     if (text === textPart.text) return part;
     onChange();
-    return { ...part, text };
+    // A renamed part leaves its stored item: with an item ID (OpenAI with store on) the SDK sends
+    // an item_reference, which renders the bytes the provider stored, so the model would read
+    // the unrenamed text and the next turn's rebuild, which sends the text inline, would differ.
+    return textPart.providerOptions == null
+      ? { ...part, text }
+      : { ...part, text, providerOptions: withoutItemIds(textPart.providerOptions) };
   }
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
@@ -277,6 +293,17 @@ function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () =
   if (output === toolResult.output) return part;
   onChange();
   return { ...part, output: output as ToolResultPart["output"] };
+}
+
+/** Each provider's options without the `itemId` that names the provider's stored item. */
+type PartProviderOptions = NonNullable<TextPart["providerOptions"]>;
+function withoutItemIds(providerOptions: PartProviderOptions): PartProviderOptions {
+  return Object.fromEntries(
+    Object.entries(providerOptions).map(([provider, options]) => {
+      const { itemId: _stored, ...rest } = options;
+      return [provider, rest];
+    })
+  );
 }
 
 /** Unknown-first widening so tool-part payload fields can be read without cross-shape casts. */

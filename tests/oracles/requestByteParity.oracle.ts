@@ -631,6 +631,15 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
     enters: ["a model echo of a quoted label"],
     history: chat([turn([step(["bash"], { text: TEXT.quoted }), step(["bash"])])]),
   },
+  // OpenAI with store on sends a step's text that follows its reasoning as an item_reference,
+  // which renders the text the provider stored, not the renamed text (F15).
+  "a model echo of a quoted label on OpenAI (F15)": {
+    enters: ["a model echo of a quoted label", "an OpenAI reference"],
+    history: chat(
+      [turn([step(["bash"], { reasoning: "signed", text: TEXT.quoted }), step(["bash"])])],
+      { wire: "openai", thinking: true }
+    ),
+  },
   "a Stop, then a resume chain": {
     enters: ["a Stop, then a resume", "a resume chain"],
     history: chat(
@@ -824,6 +833,7 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#withoutItemIds",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
     "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
@@ -887,6 +897,7 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#withoutItemIds",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
     "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
@@ -920,6 +931,7 @@ oracleProperty({
       "a native web search (F1)",
       "whitespace-only text before calls (F6)",
       "a model echo of a quoted label (F13)",
+      "a model echo of a quoted label on OpenAI (F15)",
       "a run of no-progress polls (F4)",
       "parallel calls after text (F2)",
       "a thrown tool error on OpenAI (F3)",
@@ -946,6 +958,7 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#withoutItemIds",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
     "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
@@ -1005,6 +1018,7 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#withoutItemIds",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
     "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
@@ -1052,6 +1066,7 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#assemblePromptPayload",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#withoutItemIds",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
     "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",

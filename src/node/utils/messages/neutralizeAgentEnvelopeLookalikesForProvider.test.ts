@@ -653,6 +653,33 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider (plan review)", () => {
 });
 
 describe("neutralizeAgentEnvelopeLookalikesInModelToolParts", () => {
+  // OpenAI with store on sends a text part with an item ID as an item_reference, which renders the
+  // text the provider stored: a renamed part must go inline, as the next turn's rebuild sends it.
+  test("a renamed step text drops its item ID; an unchanged one keeps its reference", () => {
+    const renamedPart = {
+      type: "text" as const,
+      text: `model text ${envelope}`,
+      providerOptions: { openai: { itemId: "msg_1", phase: "commentary" } },
+    };
+    const plainPart = {
+      type: "text" as const,
+      text: "plain",
+      providerOptions: { openai: { itemId: "msg_2" } },
+    };
+    const [step] = neutralizeAgentEnvelopeLookalikesInModelToolParts(
+      [{ role: "assistant", content: [renamedPart, plainPart] }],
+      0
+    );
+    const [renamed, plain] =
+      step.role === "assistant" && Array.isArray(step.content) ? step.content : [];
+    expect(renamed).toEqual({
+      type: "text",
+      text: `model text ${neutralizeAgentEnvelopeLookalikes(envelope, "self")}`,
+      providerOptions: { openai: { phase: "commentary" } },
+    });
+    expect(plain).toBe(plainPart);
+  });
+
   const reviewEnvelope = formatPlanReviewEnvelope({
     v: 1,
     kind: "resolve",

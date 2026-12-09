@@ -72,14 +72,54 @@ export type { StepMessageTracker } from "@/node/services/turnEngine/types";
  * already-transformed prefix. The settled-step budget floor reuses it so it measures exactly the
  * request the next step's preflight will check. Native tool_reference dedupe is NOT part of
  * this transform: it must run after a prefix swap (see prepareStep), which replaces the prefix
- * the projection is decided against.
+ * the projection is decided against. `stepOutputFrom` is where the newest step's response
+ * starts (newestStepOutputFrom); the default, the end, marks no message as that output.
  */
-export function transformStepMessages(messages: ModelMessage[]): Promise<ModelMessage[]> {
+export function transformStepMessages(
+  messages: ModelMessage[],
+  stepOutputFrom = messages.length
+): Promise<ModelMessage[]> {
   return extractToolMediaAsUserMessagesFromModelMessages(
     neutralizeAgentEnvelopeLookalikesInModelToolParts(
-      blankInvalidToolCallInputs(stripWorkflowRunRecordsFromModelMessages(messages))
+      dropWhitespaceOnlyText(
+        blankInvalidToolCallInputs(stripWorkflowRunRecordsFromModelMessages(messages))
+      ),
+      stepOutputFrom
     )
   );
+}
+
+/**
+ * Where the newest step's response starts in a step's messages. The SDK builds each step's input
+ * from the messages the previous prepareStep returned (recordStepMessages keeps them as
+ * latestMessages), then that step's response; a stream's first step has no response yet.
+ */
+export function newestStepOutputFrom(
+  stepTracker: Pick<StepMessageTracker, "latestMessages"> | undefined,
+  messages: ModelMessage[]
+): number {
+  return stepTracker?.latestMessages?.length ?? messages.length;
+}
+
+/**
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (D3): no whitespace-only text block
+ * reaches a step's request, as none reaches the request the next turn rebuilds
+ * (sanitizeAssistantModelMessages: Anthropic rejects such a block), so the turn sends each
+ * step's message in the form the next turn repeats. Returns the same array when nothing changed,
+ * so prepareStep sends the SDK's own messages for such a step.
+ */
+function dropWhitespaceOnlyText(messages: ModelMessage[]): ModelMessage[] {
+  let changed = false;
+  const kept = messages.map((message) => {
+    if (message.role !== "assistant" || typeof message.content === "string") return message;
+    const content = message.content.filter(
+      (part) => part.type !== "text" || part.text.trim().length > 0
+    );
+    if (content.length === message.content.length) return message;
+    changed = true;
+    return { ...message, content };
+  });
+  return changed ? kept : messages;
 }
 
 function sendsBetweenToolsThinking(providerOptions: Record<string, unknown> | undefined): boolean {
@@ -599,7 +639,10 @@ export class StepPreparation {
     const { request, abortController, stepTracker } = context;
     const { messages: stepMessages, stepNumber } = step;
     // streamText runs multiple internal LLM calls (steps) when tools are enabled.
-    const rewritten = await transformStepMessages(stepMessages);
+    const rewritten = await transformStepMessages(
+      stepMessages,
+      newestStepOutputFrom(stepTracker, stepMessages)
+    );
     let effectiveMessages = rewritten === stepMessages ? stepMessages : rewritten;
     if (stepTracker?.prefixSwapInvalidated) {
       // Cross-family fallback must not send the old provider's cached prefix.

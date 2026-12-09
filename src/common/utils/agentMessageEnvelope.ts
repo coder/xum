@@ -246,8 +246,8 @@ const OWN_TEXT_RENAMED_TAG_PATTERN = new RegExp(
  * The same-turn rename of assistant text and unsigned reasoning: the wrapper and the user's label
  * become the model's own label, and the self and quoted labels stay. That text may already carry
  * the history pass's labels (a damaged payload row's text is quoted), and keeping both leaves a
- * built request unchanged from one step to the next. Limit: a quoted label the model echoes
- * during the turn stays quoted until the next turn's history pass labels its row self.
+ * built request unchanged from one step to the next. The newest step's own output gets every
+ * label renamed self instead (neutralizeAgentEnvelopeLookalikesInModelToolParts).
  */
 export function neutralizeAgentEnvelopeLookalikesInOwnText(text: string): string {
   return text.replace(OWN_TEXT_RENAMED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE.self}>`);
