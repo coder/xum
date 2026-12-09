@@ -55,6 +55,22 @@ struct ComposerChoiceMemoryTests {
         #expect(ComposerChoiceMemory.picks[ws] == nil)
     }
 
+    /// A re-pick whose tier the saved settings already show retires at the send: whatever the
+    /// send must still carry about it (aiSelectionIntent) has to be captured before markSent.
+    @Test func aRepickedSavedTierRetiresAtTheSend() {
+        let (agent, _) = saved("plan", "m", "high")
+        let byAgent = ["plan": ["model": .string("m"), "thinkingLevel": .string("high"),
+                                "serviceTier": .string("priority")]] as JSONValue?
+        ComposerChoiceMemory.picks[ws] = .init(agent: "plan", model: "m", thinking: .high)
+        var repick = ComposerChoiceMemory.picks[ws]
+        repick?.selection.serviceTier = "priority"
+        repick?.tierPicked = true
+        ComposerChoiceMemory.picks[ws] = repick
+        ComposerChoiceMemory.markSent(ws, pick: repick, model: "m", thinking: .high,
+                                      agentId: agent, aiSettingsByAgent: byAgent)
+        #expect(ComposerChoiceMemory.picks[ws] == nil)
+    }
+
     @Test func aPickMadeAfterTheSendIsNotMarkedSentAndAMatchingSendRetiresAtOnce() {
         let (oldAgent, old) = saved("exec", "m", "low")
         ComposerChoiceMemory.picks[ws] = .init(agent: "plan", model: "m", thinking: .high)

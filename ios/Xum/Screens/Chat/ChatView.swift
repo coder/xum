@@ -1225,10 +1225,14 @@ struct ChatView: View {
         let inlineMetadata = InlineSkills.metadata(nil, adding: inline)
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
+            // Captured before markPickSent: a re-pick equal to the saved settings retires the
+            // pick at once, and its deliberate intent must still ride the send (the web
+            // captures the intent before it consumes the pick).
+            let intent = tierIntent
             markPickSent()
             Task {
                 try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking,
-                                      dispatch: dispatch, selection: selectionOptions, aiSelectionIntent: tierIntent)
+                                      dispatch: dispatch, selection: selectionOptions, aiSelectionIntent: intent)
             }
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
