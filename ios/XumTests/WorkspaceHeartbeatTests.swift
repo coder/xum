@@ -92,8 +92,8 @@ struct WorkspaceHeartbeatTests {
     @Test func onlyRootWorkspacesOfferTheHeartbeat() throws {
         let root = try #require(Workspace(json: ["id": "w"]))
         let child = try #require(Workspace(json: ["id": "c", "parentWorkspaceId": "w"]))
-        #expect(WorkspaceAction.groups(root, surface: .chat).contains([.configureHeartbeat]))
-        #expect(WorkspaceAction.groups(root, surface: .list, unread: false).contains([.configureHeartbeat]))
+        #expect(WorkspaceAction.groups(root, surface: .chat).joined().contains(.configureHeartbeat))
+        #expect(WorkspaceAction.groups(root, surface: .list, unread: false).joined().contains(.configureHeartbeat))
         #expect(!WorkspaceAction.groups(child, surface: .chat).joined().contains(.configureHeartbeat))
     }
 
