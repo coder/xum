@@ -21,7 +21,11 @@ import {
 import { countToolReferences } from "@/common/utils/tools/toolCatalog";
 import type { StreamManager, TurnEngineEvent, TurnExecutionOptions } from "./streamManager";
 import { createStreamManagerForTests, fakeStreamText } from "./streamManager.testHarness";
-import { prepareStepForTests, type PreparedStepForTests } from "./streamManager.suite.testHarness";
+import {
+  prepareStepForTests,
+  stepSettingsForTests,
+  type PreparedStepForTests,
+} from "./streamManager.suite.testHarness";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
 import { createTestHistoryService } from "./testHistoryService";
 import {
@@ -234,6 +238,16 @@ describe("continuous prefix prepareStep and journal", () => {
     expect(turn.manager.setPrefixSwap(workspaceId, fixture.swap)).toBe(true);
     expect(turn.swapState()).toBe("pending");
     return { ...fixture, ...turn };
+  }
+
+  /** The step sends the messages it was given, as the SDK assembled them, and sets nothing else. */
+  async function expectUnswapped(
+    step: Promise<PreparedStepForTests>,
+    messages: ai.ModelMessage[] = originalMessages
+  ) {
+    const prepared = await step;
+    expect(stepSettingsForTests(prepared)).toBeUndefined();
+    expect(prepared?.messages).toEqual(messages);
   }
 
   it("cannot overwrite or clear a foreign journal revision in the same generation", async () => {
@@ -555,7 +569,7 @@ describe("continuous prefix prepareStep and journal", () => {
     expect(swapState()).toBe("consumed");
     expect(swap.consumed).toBe(true);
     const write = spyOn(store, "write");
-    expect(await run(result.messages, 2)).toBeUndefined();
+    await expectUnswapped(run(result.messages, 2), result.messages);
     expect(write).not.toHaveBeenCalled();
     expect(latestMessages()).toEqual(result.messages);
   });
@@ -732,8 +746,8 @@ describe("continuous prefix prepareStep and journal", () => {
   for (const tail of [[], originalMessages.slice(4)]) {
     it("drops a missing/non-assistant locator without slicing or writing", async () => {
       const { run, latestMessages, swapState, store } = await setupLiveSwap();
-      expect(await run(tail)).toBeUndefined();
-      expect(latestMessages()).toBe(tail);
+      await expectUnswapped(run(tail), tail);
+      expect(latestMessages()).toEqual(tail);
       expect(swapState()).toBe("none");
       expect(await store.read()).toBeNull();
     });
@@ -743,9 +757,9 @@ describe("continuous prefix prepareStep and journal", () => {
     const { run, latestMessages, swapState, store } = await setupLiveSwap({
       thinkingOverrideState: { pending: "off" },
     });
-    expect(await run(originalMessages, 0)).toBeUndefined();
+    await expectUnswapped(run(originalMessages, 0));
     expect(swapState()).toBe("none");
-    expect(latestMessages()).toBe(originalMessages);
+    expect(latestMessages()).toEqual(originalMessages);
     expect(await store.read()).toBeNull();
   });
 
@@ -770,7 +784,7 @@ describe("continuous prefix prepareStep and journal", () => {
               originalMessages[4],
             ];
       const write = spyOn(store, "write");
-      expect(await run(messages)).toBeUndefined();
+      await expectUnswapped(run(messages), messages);
       expect(latestMessages()).toEqual(messages);
       expect(swapState()).toBe("none");
       expect(write).not.toHaveBeenCalled();
@@ -941,7 +955,7 @@ describe("continuous prefix prepareStep and journal", () => {
     });
     expect(highTurn.manager.setPrefixSwap(workspaceId, swap)).toBe(true);
     state.applied = "off";
-    expect(await highTurn.run()).toBeUndefined();
+    await expectUnswapped(highTurn.run());
     expect(highTurn.swapState()).toBe("none");
     expect(swap.consumed).toBeUndefined();
     expect(await store.read()).toBeNull();
@@ -1269,8 +1283,8 @@ describe("continuous prefix prepareStep and journal", () => {
         sync: atomicWrite.default.sync,
       })
     );
-    expect(await run()).toBeUndefined();
-    expect(latestMessages()).toBe(originalMessages);
+    await expectUnswapped(run());
+    expect(latestMessages()).toEqual(originalMessages);
     expect(swapState()).toBe("none");
     expect(swap.consumed).toBeUndefined();
     expect(await store.read()).toBeNull();
@@ -1310,7 +1324,7 @@ describe("continuous prefix prepareStep and journal", () => {
         controller.abort();
       }
       release();
-      expect(await preparing).toBeUndefined();
+      await expectUnswapped(preparing);
       await cleared;
       expect(await store.read()).toBeNull();
       expect(swap.consumed).toBeUndefined();
@@ -1321,7 +1335,7 @@ describe("continuous prefix prepareStep and journal", () => {
     const { run, swapState, swap, store } = await setupLiveSwap();
     // A request-affecting function is intentionally outside the SDK's JSON option contract.
     Reflect.set(swap.prefix[0], "unknownRequestField", () => "must not disappear");
-    expect(await run()).toBeUndefined();
+    await expectUnswapped(run());
     expect(swapState()).toBe("none");
     expect(swap.consumed).toBeUndefined();
     expect(await store.read()).toBeNull();
@@ -1406,7 +1420,8 @@ describe("continuous prefix prepareStep and journal", () => {
       // The retry resends the step transcript it had: the swapped view, or full context.
       expect(turn.calls[1]?.messages).toEqual(consumed ? first.step?.messages : originalMessages);
       // A discarded pending swap is not consumed by the retried step.
-      expect(retried.retryStep).toBeUndefined();
+      expect(stepSettingsForTests(retried.retryStep)).toBeUndefined();
+      expect(retried.retryStep?.messages).toEqual(turn.calls[1]?.messages);
       expect(swap.consumed).toBe(consumed ? true : undefined);
     });
   }

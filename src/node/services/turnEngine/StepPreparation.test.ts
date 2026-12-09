@@ -336,8 +336,7 @@ describe("buildContextBudgetRequest", () => {
 
 describe("buildPrepareStepResult", () => {
   const stepMessages: ModelMessage[] = [{ role: "user", content: "go" }];
-  const unchanged = {
-    stepMessages,
+  const plain = {
     effectiveMessages: stepMessages,
     rebuiltFirstStepMessages: undefined,
     forceFirstStepTools: undefined,
@@ -345,19 +344,15 @@ describe("buildPrepareStepResult", () => {
     thinkingOverride: undefined,
   };
 
-  test("returns undefined when the step sends what the SDK assembled", () => {
-    expect(buildPrepareStepResult(unchanged)).toBeUndefined();
+  test("sends the prepared messages and nothing else for a plain step", () => {
+    expect(buildPrepareStepResult(plain)).toEqual({ messages: stepMessages });
   });
 
-  test("sends rewritten messages, preferring a step-0 rebuild", () => {
-    const rewritten: ModelMessage[] = [{ role: "user", content: "rewritten" }];
+  test("a step-0 rebuild replaces the prepared messages", () => {
     const rebuilt: ModelMessage[] = [{ role: "user", content: "rebuilt" }];
-    expect(buildPrepareStepResult({ ...unchanged, effectiveMessages: rewritten })).toEqual({
-      messages: rewritten,
-    });
     expect(
       buildPrepareStepResult({
-        ...unchanged,
+        ...plain,
         rebuiltFirstStepMessages: rebuilt,
         thinkingOverride: { anthropic: {} },
       })
@@ -366,9 +361,12 @@ describe("buildPrepareStepResult", () => {
 
   test("forced tools require a tool call; scoped tools and options ride along", () => {
     expect(
-      buildPrepareStepResult({ ...unchanged, forceFirstStepTools: ["bash"], activeTools: ["bash"] })
-    ).toEqual({ toolChoice: "required", activeTools: ["bash"] });
-    expect(buildPrepareStepResult({ ...unchanged, activeTools: [] })).toEqual({ activeTools: [] });
+      buildPrepareStepResult({ ...plain, forceFirstStepTools: ["bash"], activeTools: ["bash"] })
+    ).toEqual({ messages: stepMessages, toolChoice: "required", activeTools: ["bash"] });
+    expect(buildPrepareStepResult({ ...plain, activeTools: [] })).toEqual({
+      messages: stepMessages,
+      activeTools: [],
+    });
   });
 });
 

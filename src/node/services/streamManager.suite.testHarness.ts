@@ -323,6 +323,18 @@ export type PreparedStepForTests = Awaited<
 >;
 
 /**
+ * A step's settings besides its messages, which every prepareStep result carries; undefined when
+ * the step overrides nothing else.
+ */
+export function stepSettingsForTests(
+  step: PreparedStepForTests
+): Omit<NonNullable<PreparedStepForTests>, "messages"> | undefined {
+  if (step == null) return undefined;
+  const { messages: _messages, ...settings } = step;
+  return Object.keys(settings).length === 0 ? undefined : settings;
+}
+
+/**
  * Plays one SDK step preparation against the prepareStep StreamManager handed
  * to the injected streamText. StreamManager reads only `messages` and
  * `stepNumber`; the remaining fields satisfy the SDK's callback type.

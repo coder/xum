@@ -105,21 +105,21 @@ export function newestStepOutputFrom(
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (D3): no whitespace-only text block
  * reaches a step's request, as none reaches the request the next turn rebuilds
  * (sanitizeAssistantModelMessages: Anthropic rejects such a block), so the turn sends each
- * step's message in the form the next turn repeats. Returns the same array when nothing changed,
- * so prepareStep sends the SDK's own messages for such a step.
+ * step's message in the form the next turn repeats. Always copies the assistants: an unchanged
+ * copy sends the same request bytes, so no identity shortcut is kept (decision by the oracle
+ * program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09).
  */
 function dropWhitespaceOnlyText(messages: ModelMessage[]): ModelMessage[] {
-  let changed = false;
-  const kept = messages.map((message) => {
-    if (message.role !== "assistant" || typeof message.content === "string") return message;
-    const content = message.content.filter(
-      (part) => part.type !== "text" || part.text.trim().length > 0
-    );
-    if (content.length === message.content.length) return message;
-    changed = true;
-    return { ...message, content };
-  });
-  return changed ? kept : messages;
+  return messages.map((message) =>
+    message.role !== "assistant" || typeof message.content === "string"
+      ? message
+      : {
+          ...message,
+          content: message.content.filter(
+            (part) => part.type !== "text" || part.text.trim().length > 0
+          ),
+        }
+  );
 }
 
 function sendsBetweenToolsThinking(providerOptions: Record<string, unknown> | undefined): boolean {
@@ -525,9 +525,13 @@ async function enforceContextBudgetPreflight(
   }
 }
 
-/** prepareStep's return: undefined when the step sends what the SDK assembled. */
+/**
+ * prepareStep's return. Every step sends the messages prepareStep made: transformStepMessages
+ * copies them even when it changes nothing, and an unchanged copy sends the bytes the SDK
+ * assembled, so no "unchanged" result is kept (decision by the oracle program lead under
+ * delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09).
+ */
 export function buildPrepareStepResult(step: {
-  stepMessages: ModelMessage[];
   effectiveMessages: ModelMessage[];
   rebuiltFirstStepMessages: ModelMessage[] | undefined;
   forceFirstStepTools: string[] | undefined;
@@ -535,26 +539,14 @@ export function buildPrepareStepResult(step: {
   thinkingOverride: Record<string, unknown> | undefined;
 }): PrepareStepResult<ToolSet> {
   const {
-    stepMessages,
     effectiveMessages,
     rebuiltFirstStepMessages,
     forceFirstStepTools,
     activeTools,
     thinkingOverride,
   } = step;
-  if (
-    effectiveMessages === stepMessages &&
-    activeTools === undefined &&
-    thinkingOverride === undefined
-  ) {
-    return undefined;
-  }
   return {
-    ...(rebuiltFirstStepMessages != null
-      ? { messages: rebuiltFirstStepMessages }
-      : effectiveMessages === stepMessages
-        ? {}
-        : { messages: effectiveMessages }),
+    messages: rebuiltFirstStepMessages ?? effectiveMessages,
     ...(forceFirstStepTools !== undefined ? { toolChoice: "required" as const } : {}),
     ...(activeTools !== undefined ? { activeTools } : {}),
     // Defense in depth: the in-place request mutation is authoritative
@@ -639,11 +631,10 @@ export class StepPreparation {
     const { request, abortController, stepTracker } = context;
     const { messages: stepMessages, stepNumber } = step;
     // streamText runs multiple internal LLM calls (steps) when tools are enabled.
-    const rewritten = await transformStepMessages(
+    let effectiveMessages = await transformStepMessages(
       stepMessages,
       newestStepOutputFrom(stepTracker, stepMessages)
     );
-    let effectiveMessages = rewritten === stepMessages ? stepMessages : rewritten;
     if (stepTracker?.prefixSwapInvalidated) {
       // Cross-family fallback must not send the old provider's cached prefix.
       // Release only on the session's stop, after fallback reset/locks have completed.
@@ -703,7 +694,7 @@ export class StepPreparation {
     staged: StagedStepMessages
   ): Promise<PrepareStepResult<ToolSet>> {
     const { request, stepTracker, agentToolsDisabled, replayBoundary } = context;
-    const { messages: stepMessages, stepNumber, steps } = step;
+    const { stepNumber, steps } = step;
     const { escalation, escalationState, overrideState } = staged;
     let { effectiveMessages } = staged;
     const { forceFirstStepTools, activeTools } = selectStepActiveTools(
@@ -785,7 +776,6 @@ export class StepPreparation {
       );
     }
     return buildPrepareStepResult({
-      stepMessages,
       effectiveMessages,
       rebuiltFirstStepMessages,
       forceFirstStepTools,

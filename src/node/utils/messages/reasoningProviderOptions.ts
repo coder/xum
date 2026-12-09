@@ -148,7 +148,10 @@ export function attachReasoningReplayMetadata(messages: MuxMessage[]): MuxMessag
   return messages.map((message) => {
     if (message.role !== "assistant") return message;
 
-    let changed = false;
+    // Always copies an assistant and bridges every part with replay data, even data the drops
+    // below empty: an unchanged copy, or empty options, send the same request bytes, so no
+    // identity shortcut is kept (decision by the oracle program lead under delegation from
+    // Thomas Kosiewski (GitHub ThomasK33), 2026-12-09).
     const parts = message.parts.map((part) => {
       if (part.type !== "reasoning") return part;
 
@@ -191,9 +194,6 @@ export function attachReasoningReplayMetadata(messages: MuxMessage[]): MuxMessag
         const { itemId: _omit, ...rest } = replayMetadata.openai;
         replayMetadata.openai = rest;
       }
-      if (Object.keys(replayMetadata).length === 0) return part;
-
-      changed = true;
       const bridged: ReasoningPartWithReplayMetadata = {
         ...part,
         providerMetadata: replayMetadata,
@@ -201,7 +201,7 @@ export function attachReasoningReplayMetadata(messages: MuxMessage[]): MuxMessag
       return bridged;
     });
 
-    return changed ? { ...message, parts } : message;
+    return { ...message, parts };
   });
 }
 

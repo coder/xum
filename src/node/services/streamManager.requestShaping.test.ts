@@ -32,6 +32,7 @@ import {
   createStreamResultForTests,
   prepareStepForTests,
   type PreparedStepForTests,
+  stepSettingsForTests,
   type TurnOptionsWith,
 } from "./streamManager.suite.testHarness";
 
@@ -331,8 +332,11 @@ describe("StreamManager - tool search activeTools scoping", () => {
     });
 
     const prepareStep = capturePrepareStep(streamTextSpy);
-    // Feature-off path must stay byte-identical to today's behavior.
-    expect(await prepareStep({ messages })).toBeUndefined();
+    // Feature-off path must stay byte-identical to today's behavior: the SDK's messages, no other
+    // setting.
+    const step = await prepareStep({ messages });
+    expect(stepSettingsForTests(step)).toBeUndefined();
+    expect(step?.messages).toEqual(messages);
   });
 
   test("scopes activeTools to core + activated deferred tools, reflecting live activations", async () => {
@@ -357,8 +361,8 @@ describe("StreamManager - tool search activeTools scoping", () => {
 
     const firstStep = await prepareStep({ messages });
     expect(firstStep?.activeTools).toEqual(["bash", "tool_catalog_search"]);
-    // Messages were unchanged, so no messages key should be introduced.
-    expect(firstStep && "messages" in firstStep).toBe(false);
+    // Messages were unchanged, so the step sends what the SDK assembled.
+    expect(firstStep?.messages).toEqual(messages);
 
     // Simulate tool_catalog_search.execute activating a tool mid-stream: the next
     // prepareStep call must advertise it without rebuilding the request. This
@@ -385,9 +389,9 @@ describe("StreamManager - tool search activeTools scoping", () => {
 
     // Every step sends the request's full tools record: a scoped list would
     // rewrite the cached tools block after each search.
-    expect(await prepareStep({ messages })).toBeUndefined();
+    expect(stepSettingsForTests(await prepareStep({ messages }))).toBeUndefined();
     toolSearchState.activatedToolNames.add("slack_send_message");
-    expect(await prepareStep({ messages })).toBeUndefined();
+    expect(stepSettingsForTests(await prepareStep({ messages }))).toBeUndefined();
   });
 
   test("per-step transform drops a native tool_reference an earlier result already sent", async () => {
@@ -815,7 +819,7 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
     expect(stepMessages).toEqual(before);
   });
 
-  test("leaves user text untouched and keeps tag-free steps reference-identical", async () => {
+  test("leaves user text and tag-free steps unchanged", async () => {
     const prepareStep = await capturePrepareStep();
     // Authentic feedback rows (user) were validated against their metadata by the history-level
     // neutralizer. Metadata is gone at this seam, so user text must never be rewritten here,
@@ -840,8 +844,11 @@ describe("StreamManager - same-turn envelope lookalike neutralization", () => {
         ],
       },
     ];
-    // Nothing to rewrite → prepareStep reports "no change" exactly as before this seam existed.
-    expect(await prepareStep({ messages: stepMessages, stepNumber: 1 })).toBeUndefined();
+    // Nothing to rewrite → the step sends its messages as they were, and no other setting.
+    const before = structuredClone(stepMessages);
+    const step = await prepareStep({ messages: stepMessages, stepNumber: 1 });
+    expect(stepSettingsForTests(step)).toBeUndefined();
+    expect(step?.messages).toEqual(before);
     expect(JSON.stringify(stepMessages)).toContain("<mux_plan_review>");
   });
 
@@ -1006,7 +1013,11 @@ describe("StreamManager - mid-turn thinking override", () => {
     return async function* (options) {
       for (const step of steps) {
         step.before?.();
-        results.push(await prepareStepForTests(options, step.messages, step.stepNumber ?? 1));
+        results.push(
+          stepSettingsForTests(
+            await prepareStepForTests(options, step.messages, step.stepNumber ?? 1)
+          )
+        );
       }
       yield* answer();
     };
