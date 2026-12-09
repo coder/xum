@@ -196,21 +196,127 @@ struct WorkspaceListTests {
         #expect(IsolationChoice(runOn: .local, isolation: .docker).needsTrunk)
     }
 
-    @Test func disabledReasonPrefersUnsupportedThenUnavailableThenNotOnPhone() {
+    @Test func disabledReasonPrefersUnsupportedThenUnavailable() {
         let availability: JSONValue = ["worktree": ["available": false, "reason": "Not a git repo"], "ssh": ["available": false]]
         #expect(IsolationChoice(runOn: .coder, isolation: .none).disabledReason(availability: availability) == "Not yet supported on Coder projects")
         #expect(IsolationChoice.default.disabledReason(availability: availability) == "Not a git repo")
         // Coder runs over SSH, so its availability is SSH's.
         #expect(IsolationChoice(runOn: .coder, isolation: .worktree).disabledReason(availability: availability) == "Unavailable")
-        #expect(IsolationChoice(runOn: .local, isolation: .docker).disabledReason(availability: nil) == IsolationChoice.notOnPhone)
         #expect(IsolationChoice(runOn: .local, isolation: .none).disabledReason(availability: availability) == nil)
+        // SSH's availability is the local repository a worktree syncs from; SSH + None needs none.
+        #expect(IsolationChoice(runOn: .ssh, isolation: .worktree).disabledReason(availability: availability) == "Unavailable")
+        #expect(IsolationChoice(runOn: .ssh, isolation: .none).disabledReason(availability: availability) == nil)
     }
 
-    @Test func projectDefaultFallsBackToWhatThePhoneCanCreate() {
+    /// #8401: every pair the server can run is creatable from the phone.
+    @Test func everySupportedPairTheServerRunsCanBePicked() {
+        for runOn in RunOn.allCases {
+            for isolation in Isolation.allCases {
+                let c = IsolationChoice(runOn: runOn, isolation: isolation)
+                #expect(c.disabledReason(availability: nil) == c.unsupportedReason, "\(c)")
+            }
+        }
+        let docker: JSONValue = ["defaultIsolation": ["project": "local", "workspace": "docker"]]
+        #expect(IsolationChoice.projectDefault(docker) == IsolationChoice(runOn: .local, isolation: .docker))
+        let ssh: JSONValue = ["defaultIsolation": ["project": "ssh", "workspace": "none"]]
+        #expect(IsolationChoice.projectDefault(ssh) == IsolationChoice(runOn: .ssh, isolation: .none))
+    }
+
+    @Test func projectDefaultFallsBackToWhatTheServerCanRun() {
         let none = IsolationChoice(runOn: .local, isolation: .none)
         #expect(IsolationChoice.projectDefault(["defaultIsolation": ["project": "local", "workspace": "none"]]) == none)
-        #expect(IsolationChoice.projectDefault(["defaultIsolation": ["project": "local", "workspace": "docker"]]) == .default)
         #expect(IsolationChoice.projectDefault(nil, availability: ["worktree": ["available": false]]) == none)
+        let docker: JSONValue = ["defaultIsolation": ["project": "local", "workspace": "docker"]]
+        #expect(IsolationChoice.projectDefault(docker, availability: ["docker": ["available": false, "reason": "Docker daemon not running"]]) == .default)
+    }
+
+    /// runtime.ts buildRuntimeConfig: what workspace.create gets for each pair.
+    @Test func runtimeConfigMatchesTheWebCreationRequest() {
+        var o = RuntimeOptions()
+        o.sshHost = " dev@box "
+        o.sshProjectDir = " ~/src/app "
+        o.dockerImage = " node:20 "
+        o.dockerShareCredentials = true
+        o.coder = RuntimeSettings.CoderConfig(existingWorkspace: false, workspaceName: "old", template: "k8s", templateOrg: "eng", preset: "big")
+        func config(_ r: RunOn, _ i: Isolation) -> JSONValue? { IsolationChoice(runOn: r, isolation: i).runtimeConfig(o, devcontainerPath: " .devcontainer/a.json ") }
+        #expect(config(.local, .none) == ["type": "local"])
+        #expect(config(.local, .worktree) == nil)
+        #expect(config(.local, .docker) == ["type": "docker", "image": "node:20", "shareCredentials": true])
+        #expect(config(.local, .devcontainer) == ["type": "devcontainer", "configPath": ".devcontainer/a.json", "shareCredentials": false])
+        #expect(config(.ssh, .worktree) == ["type": "ssh", "host": "dev@box", "srcBaseDir": "~/mux"])
+        #expect(config(.ssh, .none) == ["type": "ssh", "host": "dev@box", "srcBaseDir": "~/mux", "workspaceIsolation": "none", "projectDir": "~/src/app"])
+        #expect(config(.coder, .worktree) == ["type": "ssh", "host": "coder://", "srcBaseDir": "~/mux",
+                                               "coder": ["existingWorkspace": false, "template": "k8s", "templateOrg": "eng", "preset": "big"]])
+        o.coder.existingWorkspace = true
+        #expect(config(.coder, .worktree)?["coder"] == ["existingWorkspace": true, "workspaceName": "old"])
+    }
+
+    /// ChatInput/utils.ts validateCreationRuntime and devcontainerSelection.ts.
+    @Test func sendWaitsForWhatThePickedRuntimeNeeds() {
+        let none = DevcontainerPick(path: nil, configs: [])
+        func missing(_ r: RunOn, _ i: Isolation, _ o: RuntimeOptions, presets: Int? = 0, dc: DevcontainerPick? = nil) -> Bool {
+            IsolationChoice(runOn: r, isolation: i).missingOption(o, devcontainer: dc ?? none, coderPresetCount: presets) != nil
+        }
+        var o = RuntimeOptions()
+        #expect(!missing(.local, .worktree, o) && !missing(.local, .none, o))
+        #expect(missing(.local, .docker, o) && missing(.ssh, .worktree, o) && missing(.local, .devcontainer, o))
+        o.sshHost = "box"
+        #expect(!missing(.ssh, .worktree, o) && missing(.ssh, .none, o))
+        o.coder.template = "k8s"
+        #expect(!missing(.coder, .worktree, o, presets: 1) && missing(.coder, .worktree, o, presets: 2))
+        #expect(missing(.coder, .worktree, o, presets: nil))
+        o.coder.existingWorkspace = true
+        #expect(missing(.coder, .worktree, o))
+
+        let loaded: JSONValue = ["devcontainer": ["available": true, "configs": [["path": "a.json", "label": "A"], ["path": "b.json", "label": "B"]]]]
+        #expect(DevcontainerPick.resolve(selected: "b.json", availability: loaded, failed: false).path == "b.json")
+        #expect(DevcontainerPick.resolve(selected: "gone.json", availability: loaded, failed: false).path == "a.json")
+        #expect(DevcontainerPick.resolve(selected: "", availability: nil, failed: false).path == nil)
+        #expect(DevcontainerPick.resolve(selected: "", availability: nil, failed: true).path == DevcontainerPick.defaultPath)
+        #expect(DevcontainerPick.resolve(selected: "x", availability: ["devcontainer": ["available": true, "configs": []]], failed: false).path == nil)
+    }
+
+    /// runtimeOptionDefaults.ts: the project's remembered options seed the form, and creating
+    /// remembers only what changed, never an empty field or the Coder host as the SSH host.
+    @Test func optionsAreRememberedPerProject() throws {
+        let prefs: JSONValue = ["workspaceCreation": ["byProject": ["/p": ["lastRuntimeConfig": [
+            "ssh": ["host": "coder://", "projectDir": "~/app"], "docker": ["image": "node:20", "shareCredentials": true]]]]]]
+        var o = RuntimeOptions(remembered: RuntimeSettings.lastRuntimeConfig(prefs, "/p"))
+        #expect(o.sshHost == "" && o.sshProjectDir == "~/app" && o.dockerImage == "node:20" && o.dockerShareCredentials)
+        #expect(o.rememberPatch(prefs, projectPath: "/p", choice: IsolationChoice(runOn: .local, isolation: .docker), devcontainerPath: nil) == nil)
+        o.dockerImage = ""
+        o.sshHost = "box"
+        #expect(o.rememberPatch(prefs, projectPath: "/p", choice: IsolationChoice(runOn: .local, isolation: .docker), devcontainerPath: nil) == nil)
+        let ssh = try #require(o.rememberPatch(prefs, projectPath: "/p", choice: IsolationChoice(runOn: .ssh, isolation: .worktree), devcontainerPath: nil))
+        #expect(RuntimeSettings.lastRuntimeConfig(ssh, "/p") == ["ssh": ["host": "box", "coderEnabled": false]])
+    }
+
+    /// useCoderWorkspace: a template is picked once listed, and its presets settle the preset.
+    @Test func coderPicksATemplateAndPreset() {
+        let templates: [JSONValue] = [["name": "k8s", "organizationName": "eng"], ["name": "vm"]]
+        let picked = CoderLists.pickTemplate(RuntimeSettings.CoderConfig(template: "gone", preset: "p"), templates: templates)
+        #expect(picked.template == "k8s" && picked.templateOrg == "eng" && picked.preset == nil)
+        let kept = RuntimeSettings.CoderConfig(template: "vm")
+        #expect(CoderLists.pickTemplate(kept, templates: templates) == kept)
+        let presets: [JSONValue] = [["name": "small"], ["name": "big", "isDefault": true]]
+        #expect(CoderLists.pickPreset(kept, presets: presets).preset == "big")
+        #expect(CoderLists.pickPreset(RuntimeSettings.CoderConfig(template: "vm", preset: "small"), presets: presets).preset == "small")
+        #expect(CoderLists.pickPreset(kept, presets: [["name": "only"]]).preset == "only")
+        #expect(CoderLists.pickPreset(RuntimeSettings.CoderConfig(template: "vm", preset: "x"), presets: []).preset == nil)
+    }
+
+    /// sshHostMatches.ts suggestSshHosts.
+    @Test func sshHostSuggestionsKeepTheTypedUser() {
+        let hosts = ["prod-db", "dev-box", "box", "boxer", "devbox-2", "sandbox"]
+        #expect(NewChatRuntimeFields.suggestSshHosts(hosts, typed: "me@box") == ["me@boxer", "me@dev-box", "me@devbox-2", "me@sandbox"])
+        #expect(NewChatRuntimeFields.suggestSshHosts(hosts, typed: "").count == 4)
+    }
+
+    /// useWorkspaceName.ts buildFallbackWorkspaceIdentity.
+    @Test func aWorkspaceNamedWithoutTheModelIsNamedAfterTheMessage() {
+        #expect(AppModel.fallbackWorkspaceName("/Fix the SSH login, please!") == "fix-the-ssh-login-please")
+        #expect(AppModel.fallbackWorkspaceName("???") == "workspace")
+        #expect(AppModel.fallbackWorkspaceName(String(repeating: "ab ", count: 30)).count <= 48)
     }
 
     /// creationDraftProject.ts projectDefaultIsolation: the project's default, else the global

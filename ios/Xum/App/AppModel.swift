@@ -871,17 +871,26 @@ final class AppModel {
     }
 
     /// Creates a workspace and starts sending its first message; returns the new ID.
-    func createWorkspace(projectPath: String, runtime: RuntimeKind, trunk: String?, message: String,
+    /// `runtimeConfig` nil is a worktree under the server's default directory.
+    func createWorkspace(projectPath: String, runtimeConfig: JSONValue?, trunk: String?, message: String,
                          model: String, agentId: String, thinking: ThinkingLevel, selection: [String: JSONValue] = [:]) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let tappedAt = Date()
         var body: [String: JSONValue] = ["projectPath": .string(projectPath)]
         if let trunk { body["trunkBranch"] = .string(trunk) }
-        // Worktree needs a server-side srcBaseDir, so omit it and let the project default apply.
-        if runtime == .local { body["runtimeConfig"] = ["type": "local"] }
-        if runtime == .worktree {
-            body["nameGeneration"] = ["message": .string(message), "candidates": [.string(model)]]
+        let naming: JSONValue = ["message": .string(message), "candidates": [.string(model)]]
+        if let runtimeConfig {
+            // Only a local worktree is renamed after it opens, so the rest are named first
+            // (useCreationWorkspace), falling back to a name made from the message.
+            body["runtimeConfig"] = runtimeConfig
+            let named = try? await c.call("nameGeneration/generate", naming)
+            let identity = named?["success"]?.bool == true ? named?["data"] : nil
+            let name = identity?["name"]?.string ?? Self.fallbackWorkspaceName(message)
+            body["branchName"] = .string(name)
+            body["title"] = .string(identity?["title"]?.string ?? name)
+        } else {
+            body["nameGeneration"] = naming
         }
         let res = try await c.call("workspace/create", .object(body))
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
@@ -889,6 +898,15 @@ final class AppModel {
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
+    }
+
+    /// useWorkspaceName.ts buildFallbackWorkspaceIdentity's name.
+    nonisolated static func fallbackWorkspaceName(_ message: String) -> String {
+        var s = message.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "/" }.lowercased()
+        s = s.replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        s = String(s.prefix(48)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return s.isEmpty ? "workspace" : s
     }
 
     /// A first message that did not send: why, and its text, which the chat puts back in the

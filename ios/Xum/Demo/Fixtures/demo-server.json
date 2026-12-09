@@ -2585,6 +2585,9 @@
         "main"
       ]
     },
+    "projects/listSshConfigHosts": {
+      "hosts": []
+    },
     "projects/runtimeAvailability": {
       "local": {
         "available": true

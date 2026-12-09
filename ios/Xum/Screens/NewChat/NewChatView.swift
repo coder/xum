@@ -14,6 +14,12 @@ struct NewChatView: View {
     @State private var branches: Branches = .loading
     /// `projects.runtimeAvailability` of the selected project, nil until it answers.
     @State private var availability: JSONValue?
+    @State private var availabilityFailed = false
+    /// The picked runtime's options, seeded from the project's remembered ones.
+    @State private var options = RuntimeOptions()
+    @State private var coder = CoderLists()
+    /// The server's `coder.getInfo`, nil until it answers.
+    @State private var coderInfo: JSONValue?
     @State private var forkSourceId: String?
     @State private var message = ""
     @State private var composerSelection: TextSelection?
@@ -143,6 +149,7 @@ struct NewChatView: View {
                 select(projects.first { $0.path == projectPath }?.path ?? projects.first?.path)
             }
         }
+        .task(id: model.servers.currentID) { await loadCoderInfo() }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
@@ -215,6 +222,9 @@ struct NewChatView: View {
         selectedPath = path
         forkSourceId = nil
         availability = nil
+        availabilityFailed = false
+        coder = CoderLists()
+        options = RuntimeOptions(remembered: model.serverConfig?["userPreferences"].flatMap { RuntimeSettings.lastRuntimeConfig($0, path) })
         choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
@@ -237,23 +247,38 @@ struct NewChatView: View {
             optionMenu(title: "Run on", subtitle: choice.runOn.subtitle, value: choice.runOn.label) {
                 ForEach(RunOn.allCases, id: \.self) { r in
                     let c = IsolationChoice(runOn: r, isolation: r == .coder ? .worktree : choice.isolation)
-                    optionButton(r.label, subtitle: c.disabledReason(availability: availability) ?? r.subtitle,
-                                 checked: r == choice.runOn, disabled: c.disabledReason(availability: availability) != nil) { choice = c }
+                    let reason = disabledReason(c)
+                    optionButton(r.label, subtitle: reason ?? r.subtitle, checked: r == choice.runOn, disabled: reason != nil) { choice = c }
                 }
             }
             optionMenu(title: "Isolation", subtitle: choice.isolation.subtitle, value: choice.isolation.label) {
                 ForEach(Isolation.allCases, id: \.self) { i in
                     let c = IsolationChoice(runOn: choice.runOn, isolation: i)
-                    optionButton(i.label, subtitle: c.disabledReason(availability: availability) ?? i.subtitle,
-                                 checked: i == choice.isolation, disabled: c.disabledReason(availability: availability) != nil) { choice = c }
+                    let reason = disabledReason(c)
+                    optionButton(i.label, subtitle: reason ?? i.subtitle, checked: i == choice.isolation, disabled: reason != nil) { choice = c }
                 }
             }
+            // A project switch reloads the Coder lists, which select() clears.
+            NewChatRuntimeFields(choice: choice, options: $options, coder: $coder, devcontainer: devcontainer)
+                .id(selectedPath)
             if choice.needsTrunk { branchRow }
         } header: {
             SectionLabel("Where it runs")
         } footer: {
-            Text("Same choices as Xum on desktop. Pairs a project does not support stay visible and say why. The new branch is named for you.")
+            Text(missingOption ?? "Same choices as Xum on desktop. Pairs a project does not support stay visible and say why. The new branch is named for you.")
         }
+    }
+
+    private func disabledReason(_ c: IsolationChoice) -> String? {
+        c.disabledReason(availability: availability, coderUnavailable: RuntimeSettings.coderUnavailableReason(coderInfo))
+    }
+
+    private var devcontainer: DevcontainerPick {
+        DevcontainerPick.resolve(selected: options.devcontainerConfigPath, availability: availability, failed: availabilityFailed)
+    }
+
+    private var missingOption: String? {
+        choice.missingOption(options, devcontainer: devcontainer, coderPresetCount: coder.presets?.count)
     }
 
     private func optionMenu<Items: View>(title: String, subtitle: String, value: String, @ViewBuilder items: () -> Items) -> some View {
@@ -345,8 +370,7 @@ struct NewChatView: View {
         case .fork: return forkSource != nil
         case .workspace:
             guard selectedProject != nil, let names = branchNames else { return false }
-            return choice.phoneRuntime != nil && choice.disabledReason(availability: availability) == nil
-                && (!choice.needsTrunk || !names.isEmpty)
+            return disabledReason(choice) == nil && missingOption == nil && (!choice.needsTrunk || !names.isEmpty)
         }
     }
 
@@ -375,14 +399,27 @@ struct NewChatView: View {
 
     private func loadAvailability(_ path: String) async {
         let server = model.servers.currentID
-        guard let client = model.servers.currentClient,
-              let res = try? await client.call("projects/runtimeAvailability", ["projectPath": .string(path)]),
-              selectedPath == path, model.servers.currentID == server else { return }
+        guard let client = model.servers.currentClient else { return }
+        let res = try? await client.call("projects/runtimeAvailability", ["projectPath": .string(path)])
+        guard selectedPath == path, model.servers.currentID == server else { return }
+        guard let res else {
+            availabilityFailed = true
+            return
+        }
         availability = res
         // An unavailable default falls back to a pair the server can run.
         if choice.disabledReason(availability: res) != nil {
             choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig, availability: res)
         }
+    }
+
+    private func loadCoderInfo() async {
+        coderInfo = nil
+        let server = model.servers.currentID
+        guard let client = model.servers.currentClient else { return }
+        let info = try? await client.call(RuntimeCalls.coderInfo.procedure, RuntimeCalls.coderInfo.body)
+        guard model.servers.currentID == server else { return }
+        coderInfo = info ?? ["state": "unavailable", "reason": ["kind": "error", "message": "Could not check the Coder CLI"]]
     }
 
     private var trustBinding: Binding<Bool> {
@@ -407,6 +444,20 @@ struct NewChatView: View {
         await send()
     }
 
+    /// The options this workspace was made with become the project's remembered ones
+    /// (useDraftWorkspaceSettings writes them as they change; the phone writes what it created).
+    /// They belong to the server the workspace was made on: after a switch they are dropped.
+    private func remember(_ options: RuntimeOptions, _ choice: IsolationChoice, _ path: String, devcontainerPath: String?, serverID: String?) {
+        guard model.servers.currentID == serverID else { return }
+        let s = model.serverSettings
+        guard let patch = options.rememberPatch(model.serverConfig?["userPreferences"], projectPath: path, choice: choice,
+                                                devcontainerPath: devcontainerPath) else { return }
+        Task {
+            guard model.servers.currentID == serverID else { return }
+            await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+        }
+    }
+
     private func send() async {
         guard !sending else { return }
         error = nil
@@ -427,10 +478,13 @@ struct NewChatView: View {
             case .scratch:
                 id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
             case .workspace:
-                guard let project = selectedProject, let runtime = choice.phoneRuntime else { return }
-                id = try await model.createWorkspace(projectPath: project.path, runtime: runtime,
+                guard let project = selectedProject else { return }
+                // The form stays editable while this runs: remember what was submitted.
+                let (submitted, submittedChoice, devcontainerPath) = (options, choice, devcontainer.path)
+                id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
+                remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.

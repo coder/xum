@@ -117,6 +117,9 @@ extension DemoServer {
         let exists = id.flatMap(state.workspace) != nil
         switch procedure {
         case "workspace/create": return create(body)
+        case "nameGeneration/generate":
+            guard let message = body?["message"]?.string else { return .badRequest }
+            return .success(["name": .string(Self.workspaceName()), "title": .string(Self.title(from: message)), "modelUsed": "demo"])
         case "workspace/createScratch": return createScratch(body)
         case "workspace/fork": return fork(body)
         case "workspace/updateTitle":

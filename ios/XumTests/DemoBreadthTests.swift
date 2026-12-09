@@ -34,7 +34,7 @@ struct DemoBreadthTests {
 
     @Test func aNewChatTakesItsFirstMessageAndIsNamedAfterIt() async throws {
         let (app, list, seen) = try await entered()
-        let id = try await app.createWorkspace(projectPath: project, runtime: .local, trunk: "main", message: "Add a health check endpoint",
+        let id = try await app.createWorkspace(projectPath: project, runtimeConfig: ["type": "local"], trunk: "main", message: "Add a health check endpoint",
                                                model: app.defaultModel, agentId: "exec", thinking: .medium)
         let chat = try #require(app.chatStore(id))
         await demoWait { chat.caughtUp && !chat.isStreaming && chat.messages.count == 2 && list.workspace(id)?.title != nil }
