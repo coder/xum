@@ -1,0 +1,161 @@
+import Foundation
+import Testing
+@testable import Xum
+
+/// A server for the workspace list: unary calls answer from `replies`, every `onMetadata`
+/// subscription opens with `snapshot` like the real one, and no stream ends unless the client
+/// lets go of it.
+@MainActor
+private final class ListServer {
+    var replies: [String: JSONValue] = [:]
+    var snapshot: [JSONValue] = []
+    private var streams: [String: [AsyncThrowingStream<Data, Error>.Continuation]] = [:]
+    private var ended: [String: Int] = [:]
+
+    func opened(_ procedure: String) -> Int { streams[procedure]?.count ?? 0 }
+    func closed(_ procedure: String) -> Int { ended[procedure] ?? 0 }
+
+    var transport: HTTPTransport {
+        HTTPTransport(stream: { req in await self.open(req) }, send: { req in await self.answer(req) })
+    }
+
+    private func procedure(_ req: URLRequest) -> String { String(req.url!.path.dropFirst("/api/".count)) }
+
+    private func answer(_ req: URLRequest) -> (Data, URLResponse) {
+        let body = replies[procedure(req)] ?? .null
+        return ((try? JSONEncoder().encode(body)) ?? Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+
+    private func open(_ req: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
+        let p = procedure(req)
+        let (body, c) = AsyncThrowingStream<Data, Error>.makeStream()
+        c.onTermination = { _ in Task { @MainActor in self.ended[p, default: 0] += 1 } }
+        streams[p, default: []].append(c)
+        if p == "workspace/onMetadata" { send(p, ["type": "snapshot", "workspaces": .array(snapshot)]) }
+        return (body, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!)
+    }
+
+    /// Writes an event to the newest stream of `procedure` as an SSE message.
+    func send(_ procedure: String, _ ev: JSONValue) {
+        let json = String(decoding: (try? JSONEncoder().encode(ev)) ?? Data(), as: UTF8.self)
+        streams[procedure]?.last?.yield(Data("event: message\ndata: \(json)\n\n".utf8))
+    }
+}
+
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct WorkspaceListWatchdogTests {
+    private let activity = "workspace/activity/subscribe"
+    private let metadata = "workspace/onMetadata"
+    private let heartbeat: JSONValue = ["type": "heartbeat"]
+
+    /// A list with workspace `a` running a turn, both streams open.
+    private func openList(_ server: ListServer, _ clock: ManualClock) async -> WorkspaceListStore {
+        server.snapshot = [workspaceJSON("a")]
+        server.replies = ["workspace/list": .array(server.snapshot), "workspace/activity/list": ["a": ["recency": 1, "streaming": true]]]
+        let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://127.0.0.1:1/")!, credential: nil, transport: server.transport),
+                                   defaults: UserDefaults(suiteName: "test.\(UUID().uuidString)")!, clock: clock.clock)
+        // Replays reach caught-up and then stay open, so scans finish and watchers wait.
+        s.openChat = { _ in AsyncThrowingStream { $0.yield(["type": "caught-up"]) } }
+        s.start()
+        await until { server.opened(activity) == 1 && server.opened(metadata) == 1 && s.loaded && s.isActive("a") }
+        return s
+    }
+
+    /// While the streams were silent, `a`'s turn ended and `b` was created.
+    private func changeWhileSilent(_ server: ListServer) {
+        server.replies["workspace/activity/list"] = ["a": ["recency": 2, "streaming": false]]
+        server.snapshot = [workspaceJSON("a"), workspaceJSON("b")]
+    }
+
+    /// Waits for the streams' hops off the main actor; the clock never moves on its own.
+    private func until(_ done: () -> Bool) async {
+        let end = Date().addingTimeInterval(5)
+        while !done(), Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
+        await settle()
+    }
+
+    private func settle() async {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        for _ in 0..<20 { await Task.yield() }
+    }
+
+    /// Moves the clock in heartbeat-sized steps, letting the watchdog run at each.
+    private func pass(_ seconds: Int, _ clock: ManualClock, beat: (() -> Void)? = nil) async {
+        for _ in 0..<(seconds / 5) {
+            clock.advance(5)
+            await settle()
+            beat?()
+            await settle()
+        }
+    }
+
+    @Test func aSilentActivityStreamRestartsBothStreamsAndCatchesTheListUp() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        server.send(activity, heartbeat)
+        await settle()
+        changeWhileSilent(server)
+
+        await pass(25, clock)
+        await until { server.opened(activity) == 2 && server.opened(metadata) == 2 && !s.isActive("a") && s.workspace("b") != nil }
+
+        #expect(server.opened(activity) == 2)
+        // onMetadata sends no heartbeat: it is restarted with the activity stream, and its snapshot brings `b`.
+        #expect(server.opened(metadata) == 2)
+        #expect(!s.isActive("a"))
+        #expect(s.workspace("b") != nil)
+        s.stop()
+    }
+
+    @Test func heartbeatsKeepTheListStreamsOpen() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        await pass(60, clock) { server.send(activity, heartbeat) }
+        #expect(server.opened(activity) == 1)
+        #expect(server.opened(metadata) == 1)
+        s.stop()
+    }
+
+    @Test func aServerWithoutActivityHeartbeatsKeepsItsStreams() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        await pass(60, clock)
+        #expect(server.opened(activity) == 1)
+        #expect(server.opened(metadata) == 1)
+        s.stop()
+    }
+
+    @Test func theForegroundCheckRestartsOnlyAStaleStream() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        server.send(activity, heartbeat)
+        await settle()
+        changeWhileSilent(server)
+
+        // Suspended: no watchdog ran while the time passed.
+        clock.jump(10)
+        s.checkStreams()
+        await settle()
+        #expect(server.closed(activity) == 0)
+
+        clock.jump(10)
+        s.checkStreams()
+        await until { server.closed(activity) == 1 && server.closed(metadata) == 1 }
+        #expect(server.closed(activity) == 1)
+        #expect(server.closed(metadata) == 1)
+
+        // The reconnect wait.
+        await pass(5, clock)
+        await until { server.opened(activity) == 2 && server.opened(metadata) == 2 && s.workspace("b") != nil }
+        #expect(server.opened(activity) == 2)
+        #expect(server.opened(metadata) == 2)
+        #expect(!s.isActive("a"))
+        #expect(s.workspace("b") != nil)
+        s.stop()
+    }
+}
