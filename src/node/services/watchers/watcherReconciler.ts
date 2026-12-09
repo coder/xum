@@ -491,8 +491,7 @@ export class WatcherReconciler {
     exitCode?: number
   ): Promise<void> {
     const wakes =
-      cause === "failed" ||
-      cause === "script_missing" ||
+      endedByFault(cause) ||
       ((cause === "expired" || cause === "exited") && record.spec.monitor.wakeOnExit);
     if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
     await this.deps.store.update(workspaceId, (file) => {
@@ -503,7 +502,7 @@ export class WatcherReconciler {
     this.deps.timeline?.record(workspaceId, {
       kind: "watcher.ended",
       source: { system: "agent", key: `watcher-ended:${record.name}:${record.spec.createdAt}` },
-      status: cause === "failed" || cause === "script_missing" ? "failed" : "completed",
+      status: endedByFault(cause) ? "failed" : "completed",
       data: { title: record.name, reason: cause.replace("_", " ") },
     });
     log.info("[watchers] ended", { workspaceId, watcher: record.name, cause });
@@ -624,6 +623,11 @@ export class WatcherReconciler {
     timer.unref?.();
     this.dueTimers.set(workspaceId, timer);
   }
+}
+
+/** An end the agent did not ask for and its script did not choose. */
+function endedByFault(cause: WatcherEndCause): boolean {
+  return cause === "failed" || cause === "script_missing";
 }
 
 function newWake(
