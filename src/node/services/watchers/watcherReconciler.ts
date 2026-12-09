@@ -620,28 +620,29 @@ export class WatcherReconciler {
       if (tag == null) return;
       const record = await this.find(workspaceId, tag.name);
       if (record?.status.generation !== tag.generation) return;
-      await this.owe(workspaceId, record, "match", payload.lines, payload.droppedLines ?? 0);
-      const matches = await this.countMatches(workspaceId, record, payload.totalMatches);
+      const run = record.status.run;
+      const matches =
+        record.status.matches + Math.max(0, payload.totalMatches - (run?.matches ?? 0));
+      // One write per match: the owed wake and the match count land together.
+      await this.deps.store.update(workspaceId, (file) => {
+        this.addOwedWake(
+          file,
+          workspaceId,
+          record,
+          "match",
+          payload.lines,
+          payload.droppedLines ?? 0
+        );
+        applyStatusPatch(file, record.name, () => ({
+          matches,
+          ...(run != null ? { run: { ...run, matches: payload.totalMatches } } : {}),
+        }));
+      });
       const maxEvents = record.spec.monitor.maxEvents;
       if (maxEvents != null && matches >= maxEvents) {
         await this.end(workspaceId, record, "max_events");
       }
     });
-  }
-
-  /** Adds a run's new matches to the watcher's count; returns the count of all its runs. */
-  private async countMatches(
-    workspaceId: string,
-    record: WatcherRecord,
-    runMatches: number
-  ): Promise<number> {
-    const run = record.status.run;
-    const matches = record.status.matches + Math.max(0, runMatches - (run?.matches ?? 0));
-    await this.patchStatus(workspaceId, record.name, () => ({
-      matches,
-      ...(run != null ? { run: { ...run, matches: runMatches } } : {}),
-    }));
-    return matches;
   }
 
   private async owe(
@@ -652,17 +653,28 @@ export class WatcherReconciler {
     extraDropped = 0
   ): Promise<void> {
     await this.deps.store.update(workspaceId, (file) => {
-      const offered = this.delivering.get(workspaceId) ?? new Set<string>();
-      const index = kind === "match" ? owedMatchIndex(file.wakes, record.name, offered) : -1;
-      const merged = file.wakes[index] ?? { lines: [], dropped: 0 };
-      const bounded = wakeLines([...merged.lines, ...lines]);
-      const wake = newWake(record, kind, bounded.lines, this.now(), {
-        dropped: merged.dropped + bounded.dropped + extraDropped,
-      });
-      if (index === -1) file.wakes.push(wake);
-      else file.wakes[index] = wake;
-      capOwedLines(file.wakes);
+      this.addOwedWake(file, workspaceId, record, kind, lines, extraDropped);
     });
+  }
+
+  private addOwedWake(
+    file: WatchersFile,
+    workspaceId: string,
+    record: WatcherRecord,
+    kind: WatcherWake["kind"],
+    lines: readonly string[],
+    extraDropped: number
+  ): void {
+    const offered = this.delivering.get(workspaceId) ?? new Set<string>();
+    const index = kind === "match" ? owedMatchIndex(file.wakes, record.name, offered) : -1;
+    const merged = file.wakes[index] ?? { lines: [], dropped: 0 };
+    const bounded = wakeLines([...merged.lines, ...lines]);
+    const wake = newWake(record, kind, bounded.lines, this.now(), {
+      dropped: merged.dropped + bounded.dropped + extraDropped,
+    });
+    if (index === -1) file.wakes.push(wake);
+    else file.wakes[index] = wake;
+    capOwedLines(file.wakes);
   }
 
   /** Offers every owed wake as one turn. A busy workspace keeps them owed for the next pass. */
@@ -704,14 +716,7 @@ export class WatcherReconciler {
     name: string,
     patch: (status: WatcherStatus) => Partial<WatcherStatus>
   ): Promise<void> {
-    await this.deps.store.update(workspaceId, (file) => {
-      const record = file.watchers.find((watcher) => watcher.name === name);
-      if (record == null) return;
-      record.status = { ...record.status, ...patch(record.status) };
-      if (record.status.run === undefined) delete record.status.run;
-      if (record.status.lastDigest === undefined) delete record.status.lastDigest;
-      if (record.status.pausedBy === undefined) delete record.status.pausedBy;
-    });
+    await this.deps.store.update(workspaceId, (file) => applyStatusPatch(file, name, patch));
   }
 
   /** Wakes the workspace's next pass at its earliest due run or exit poll, sooner than the tick. */
@@ -766,4 +771,17 @@ function newWake(
     wake: record.spec.wake,
     createdAt: iso(now),
   };
+}
+
+function applyStatusPatch(
+  file: WatchersFile,
+  name: string,
+  patch: (status: WatcherStatus) => Partial<WatcherStatus>
+): void {
+  const record = file.watchers.find((watcher) => watcher.name === name);
+  if (record == null) return;
+  record.status = { ...record.status, ...patch(record.status) };
+  if (record.status.run === undefined) delete record.status.run;
+  if (record.status.lastDigest === undefined) delete record.status.lastDigest;
+  if (record.status.pausedBy === undefined) delete record.status.pausedBy;
 }
