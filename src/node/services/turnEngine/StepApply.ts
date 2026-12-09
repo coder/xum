@@ -154,7 +154,7 @@ export function turnReplayOffAfterServerTool(streamInfo: StepStream): void {
   const serverToolIds = streamInfo.anthropicServerToolCallIds;
   if (
     serverToolIds == null ||
-    streamInfo.initialMetadata?.anthropicThinkingReplayFromStep === "end"
+    streamInfo.initialMetadata.anthropicThinkingReplayFromStep === "end"
   ) {
     return;
   }
@@ -190,7 +190,7 @@ export function moveAnthropicThinkingReplayPoint(
     ...current,
     anthropicThinkingReplay: "off",
     anthropicThinkingReplayFromStep: laterAnthropicThinkingReplayPoint(
-      current?.anthropicThinkingReplay === "off"
+      current.anthropicThinkingReplay === "off"
         ? current.anthropicThinkingReplayFromStep
         : undefined,
       point

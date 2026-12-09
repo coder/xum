@@ -205,11 +205,16 @@ export function attachReasoningReplayMetadata(messages: MuxMessage[]): MuxMessag
   });
 }
 
+/** A reasoning part that carries some provider's replay data. */
+type ReplayedReasoningPart = ReasoningModelPart & {
+  providerOptions: NonNullable<ReasoningModelPart["providerOptions"]>;
+};
+
 /** True for a reasoning part that replays `namespace` reasoning data. */
 function isReasoningReplayOf(
   part: AssistantModelPart,
   namespace: "openai" | "anthropic"
-): part is ReasoningModelPart {
+): part is ReplayedReasoningPart {
   return part.type === "reasoning" && part.providerOptions?.[namespace] != null;
 }
 
@@ -224,7 +229,7 @@ function isReasoningReplayOf(
 export function stripReasoningReplay(
   messages: ModelMessage[],
   namespace: "openai" | "anthropic",
-  onlyIf: (part: ReasoningModelPart) => boolean = () => true
+  onlyIf: (part: ReplayedReasoningPart) => boolean = () => true
 ): ModelMessage[] {
   let changed = false;
   const stripped: ModelMessage[] = [];

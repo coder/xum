@@ -56,7 +56,8 @@ export interface TurnState {
   // consumer has stored the matching dynamic-tool part. Keep the execution-start timestamp
   // and apply it as soon as the part lands.
   pendingToolExecutionStarts: Map<string, number>;
-  initialMetadata?: Partial<MuxMetadata>;
+  /** The turn's row metadata; `{}` when the caller sent none (createStreamInfo). */
+  initialMetadata: Partial<MuxMetadata>;
   // Provider streams must prove semantic completion with a terminal SDK finish part.
   // A clean EOF can be a proxy/provider drop and must not finalize partial assistant text.
   receivedTerminalEvent: boolean;

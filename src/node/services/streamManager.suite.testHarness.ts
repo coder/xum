@@ -153,6 +153,7 @@ export function createStreamInfoForTests(overrides: StreamInfoFixture = {}): Str
     model,
     metadataModel: overrides.metadataModel ?? model,
     historySequence: 1,
+    initialMetadata: {},
     request: { model: createTestLanguageModel(), messages: [], providerOptions: undefined },
     toolModelUsages: [],
     parts: [],

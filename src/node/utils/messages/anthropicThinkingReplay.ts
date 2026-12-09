@@ -135,7 +135,7 @@ function stripMarkedAnthropicThinking(messages: ModelMessage[]): ModelMessage[] 
   return stripReasoningReplay(
     messages,
     "anthropic",
-    (part) => part.providerOptions?.mux?.[STRIP_MARKER] === true
+    (part) => part.providerOptions.mux?.[STRIP_MARKER] === true
   );
 }
 

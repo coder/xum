@@ -17,6 +17,7 @@ describe("buildStreamStartEvent", () => {
     model: "anthropic:claude-sonnet-4-5",
     metadataModel: "anthropic:claude-sonnet-4-5",
     startTime: 100,
+    initialMetadata: {},
   };
 
   test("a bare stream carries only the required fields", () => {

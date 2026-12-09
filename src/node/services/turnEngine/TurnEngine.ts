@@ -228,7 +228,9 @@ export function createStreamInfo(
     model: modelString,
     metadataModel,
     thinkingLevel,
-    initialMetadata,
+    // Every turn Xum starts sends metadata (TurnRequestBuilder); `{}` keeps the readers of a turn
+    // without it (tests, the type's optional field) from guarding each read.
+    initialMetadata: initialMetadata ?? {},
     didRetryPreviousResponseIdAtStep: false,
     didRetryAfterEmptyOutput: false,
     ...(modelFallback && modelFallback.chain.length > 0
