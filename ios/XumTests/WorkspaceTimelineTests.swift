@@ -109,6 +109,26 @@ struct WorkspaceTimelineTests {
         #expect(kept.first?.anchor?.toolCallId == "tc5")
         #expect(kept.first?.anchor?.historySequence == 5)
         #expect(kept.first?.anchor?.childWorkspaceId == "c1")
+
+        // Emoji / multi-UTF-16-unit strings must match JS UTF-16 slice truncation semantics so
+        // an already-truncated mapper progress digest dedupes against TaskService's longer report digest.
+        let longEmoji = String(repeating: "🚀abc", count: 40) // 5 UTF-16 units per repeat (200 total)
+        let jsTruncated = (longEmoji as NSString).substring(to: 117) + "..."
+        let emojiProgress = TimelineEvent(
+            id: "ep1", seq: 10, ts: 10_000, kind: "task.progress",
+            source: TimelineSource(system: "task", key: nil),
+            anchor: TimelineAnchor(taskId: "t-emoji"), epoch: nil, status: nil,
+            data: TimelineEventData(digest: jsTruncated)
+        )
+        let emojiReported = TimelineEvent(
+            id: "ep2", seq: 11, ts: 11_000, kind: "task.reported",
+            source: TimelineSource(system: "task", key: nil),
+            anchor: TimelineAnchor(taskId: "t-emoji"), epoch: nil, status: "completed",
+            data: TimelineEventData(digest: longEmoji)
+        )
+        let emojiKept = TimelineFeed.dropSupersededTaskRows([emojiReported, emojiProgress])
+        #expect(emojiKept.map(\.id) == ["ep2"])
+        #expect(TimelinePresentation.excerptCovers(longEmoji, jsTruncated))
     }
 
     @Test func collapsesMachineryRunsAndDropsRedundantAbandonedRetry() {

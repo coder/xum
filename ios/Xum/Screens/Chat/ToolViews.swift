@@ -144,6 +144,13 @@ extension StepGroupState {
     }
 }
 
+/// A single Timeline Reveal request for a specific tool call; `nonce` changes on every tap so
+/// repeating a reveal for the same tool re-expands a steps card the reader collapsed in between.
+struct ToolRevealRequest: Hashable, Sendable {
+    var toolId: String
+    var nonce: Int
+}
+
 /// One collapsible steps card for the consecutive tool calls of a message (docs/02 §3.2).
 struct ToolGroupCard: View {
     let tools: [ToolCall]
@@ -151,7 +158,7 @@ struct ToolGroupCard: View {
     var inspectedId: String?
     /// A tool call requested by Timeline Reveal: forces the card (and any collapsed window/polls
     /// group containing it) open so the row renders and reports its frame.
-    var revealedToolId: String?
+    var revealedTool: ToolRevealRequest?
     /// Older turns start collapsed; the latest turn and a running group start expanded.
     var isLatestTurn = true
     var bashSummaryMode: BashSummaryMode = .intentCommand
@@ -166,6 +173,7 @@ struct ToolGroupCard: View {
     @Environment(\.transcriptToolFrameReporter) private var toolFrameReporter
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
+    private var revealedToolId: String? { revealedTool?.toolId }
     private var containsRevealedTool: Bool {
         guard let revealedToolId else { return false }
         return tools.contains { $0.id == revealedToolId }
@@ -224,10 +232,14 @@ struct ToolGroupCard: View {
         }
         .padding(.horizontal, 14)
         .card(radius: 18)
-        .onChange(of: revealedToolId) { _, newId in
-            if let newId, tools.contains(where: { $0.id == newId }) {
-                userExpanded = true
-                showAll = true
+        .onChange(of: revealedTool) { _, newRequest in
+            guard let id = newRequest?.toolId, tools.contains(where: { $0.id == id }) else { return }
+            userExpanded = true
+            showAll = true
+            for segment in StepSegment.of(tools) {
+                if case .polls(let polls) = segment, polls.tools.contains(where: { $0.id == id }) {
+                    pollsExpanded[segment.id] = true
+                }
             }
         }
     }

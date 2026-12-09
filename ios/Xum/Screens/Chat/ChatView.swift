@@ -67,8 +67,10 @@ struct ChatView: View {
     @State private var sourceShown: Set<String> = []
     /// The reader's own toggles of hyper density's work bundles, by message id.
     @State private var workBundleExpanded: [String: Bool] = [:]
-    /// Tool call requested by Timeline Reveal so its ToolGroupCard expands and reports its frame.
-    @State private var revealedToolId: String?
+    /// Tool call requested by Timeline Reveal (with a monotonic nonce so repeated reveals of the
+    /// same tool re-expand a steps card the reader collapsed in between).
+    @State private var revealedTool: ToolRevealRequest?
+    @State private var revealNonce = 0
     /// The reply whose Start Here waits for its confirmation.
     @State private var startHereTarget: ChatMessage?
     @State private var startingHere = false
@@ -293,9 +295,10 @@ struct ChatView: View {
         func finishReveal(_ message: ChatMessage) -> TimelineRevealOutcome {
             if let toolCallId = anchor.toolCallId {
                 workBundleExpanded[message.id] = true
-                revealedToolId = toolCallId
+                revealNonce += 1
+                revealedTool = ToolRevealRequest(toolId: toolCallId, nonce: revealNonce)
             } else {
-                revealedToolId = nil
+                revealedTool = nil
             }
             if sizeClass != .regular { showInfo = false }
             transcript.revealRow(message.id, toolCallId: anchor.toolCallId, animated: true)
@@ -528,7 +531,7 @@ struct ChatView: View {
         /// The transcript's last tool call when it is a plan: its work bundle opens by default.
         var tailPlanToolId: String?
         /// Tool call being revealed from the Timeline tab, so its steps card expands and reports its frame.
-        var revealedToolId: String?
+        var revealedTool: ToolRevealRequest?
     }
 
     struct LatestUserRow: Equatable {
@@ -565,7 +568,7 @@ struct ChatView: View {
             bashSummaryMode: model.bashSummaryMode,
             density: model.transcriptDensity,
             tailPlanToolId: messages.last(where: { !$0.tools.isEmpty })?.tools.last.flatMap { $0.name == "propose_plan" ? $0.id : nil },
-            revealedToolId: revealedToolId
+            revealedTool: revealedTool
         )
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
@@ -752,7 +755,7 @@ struct ChatView: View {
                 }
                 ForEach(elements[bundle?.shown(elements.count, expanded: expanded) ?? 0..<elements.count]) { element in
                     elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode,
-                                revealedToolId: value.context.revealedToolId, store: store)
+                                revealedTool: value.context.revealedTool, store: store)
                 }
                 if value.footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
@@ -843,7 +846,7 @@ struct ChatView: View {
     }
 
     @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, bashSummaryMode: BashSummaryMode,
-                                         revealedToolId: String?, store: ChatStore) -> some View {
+                                         revealedTool: ToolRevealRequest?, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
             if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
@@ -851,7 +854,7 @@ struct ChatView: View {
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
-                          revealedToolId: revealedToolId,
+                          revealedTool: revealedTool,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false

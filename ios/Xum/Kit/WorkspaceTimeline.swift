@@ -553,9 +553,11 @@ enum TimelinePresentation {
     }
 
     /// Preview dedupe helpers matching `stripTruncationSuffix` and `excerptCovers` in TimelinePanel.tsx.
+    /// Uses UTF-16 code unit counts to match JavaScript's `String.prototype.length` / `slice`.
     static func excerptCovers(_ excerpt: String, _ text: String?) -> Bool {
         guard let text, !text.isEmpty else { return false }
-        let truncated = text.hasSuffix("...") && (text.count == rowDigestMaxLength || text.count == textMaxLength)
+        let utf16Len = text.utf16.count
+        let truncated = text.hasSuffix("...") && (utf16Len == rowDigestMaxLength || utf16Len == textMaxLength)
         let prefix = truncated ? String(text.dropLast(3)) : text
         return excerpt.hasPrefix(prefix)
     }
@@ -634,11 +636,16 @@ enum TimelineFeed {
         title.range(of: #"^Subagent \(.+\) (?:update|report)$"#, options: .regularExpression) != nil
     }
 
+    /// Matches JS `truncateTimelineRowDigest` (`src/common/orpc/schemas/timeline.ts`):
+    /// normalizes whitespace, measures length in UTF-16 code units, and slices at `maxLength - 3`
+    /// UTF-16 code units (converting via NSString so a slice boundary inside a surrogate pair
+    /// matches JavaScript's exact UTF-16 `slice`, and falls back safely to Swift String).
     private static func truncateRowDigest(_ value: String) -> String {
         let normalized = value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalized.count > TimelinePresentation.rowDigestMaxLength else { return normalized }
-        return String(normalized.prefix(TimelinePresentation.rowDigestMaxLength - 3)) + "..."
+        let ns = normalized as NSString
+        guard ns.length > TimelinePresentation.rowDigestMaxLength else { return normalized }
+        return ns.substring(to: TimelinePresentation.rowDigestMaxLength - 3) + "..."
     }
 
     private static func taskRowContentKey(_ event: TimelineEvent) -> String {

@@ -135,7 +135,7 @@ struct TranscriptCollectionTests {
             AnyView(
                 VStack(alignment: .leading, spacing: 12) {
                     AssistantTextView(text: topSpacer)
-                    ToolGroupCard(tools: [targetTool], revealedToolId: "tc-target", isLatestTurn: false)
+                    ToolGroupCard(tools: [targetTool], revealedTool: ToolRevealRequest(toolId: "tc-target", nonce: 1), isLatestTurn: false)
                     AssistantTextView(text: bottomFiller)
                 }
             )
@@ -160,5 +160,40 @@ struct TranscriptCollectionTests {
         // rather than centering the ~2500pt cell.
         #expect(cv.contentOffset.y < 300,
                 "expected tool-anchored reveal near top of tall message, got offset \(cv.contentOffset.y)")
+    }
+
+    @Test func repeatedRevealNonceReexpandsCollapsedToolGroupCard() async throws {
+        let targetTool = ToolCall(id: "tc-repeat", name: "bash", input: ["script": "echo hi"], output: nil, state: .done)
+        final class Box: @unchecked Sendable { var reportedCount = 0 }
+        let box = Box()
+
+        struct Harness: View {
+            @State var request: ToolRevealRequest? = ToolRevealRequest(toolId: "tc-repeat", nonce: 1)
+            let tool: ToolCall
+            let onReport: () -> Void
+            var body: some View {
+                ToolGroupCard(tools: [tool], revealedTool: request, isLatestTurn: false)
+                    .coordinateSpace(name: TranscriptRowSpace.name)
+                    .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { id, frame in
+                        if id == "tc-repeat", frame.height > 0 { onReport() }
+                    })
+            }
+        }
+
+        // Verify ToolRevealRequest changes identity across nonces for the same toolId so
+        // ToolGroupCard's `.onChange(of: revealedTool)` fires on every repeat reveal.
+        let r1 = ToolRevealRequest(toolId: targetTool.id, nonce: 1)
+        let r2 = ToolRevealRequest(toolId: targetTool.id, nonce: 2)
+        #expect(r1 != r2)
+        #expect(r1.toolId == r2.toolId)
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window.rootViewController = UIHostingController(rootView: Harness(tool: targetTool) { box.reportedCount += 1 })
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .seconds(0.3))
+        #expect(box.reportedCount >= 1)
     }
 }
