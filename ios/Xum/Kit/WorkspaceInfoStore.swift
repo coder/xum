@@ -334,9 +334,24 @@ final class WorkspaceInfoStore {
                 guard !Task.isCancelled else { return }
                 switch ev["type"]?.string {
                 case "snapshot":
-                    timelineEvents = (ev["events"]?.array ?? []).compactMap(TimelineEvent.init(json:))
-                    timelineNextCursor = ev["nextCursor"]?.int
-                    timelineHasOlder = ev["hasOlder"]?.bool ?? false
+                    let incoming = (ev["events"]?.array ?? []).compactMap(TimelineEvent.init(json:))
+                    let incomingNextCursor = ev["nextCursor"]?.int
+                    let incomingHasOlder = ev["hasOlder"]?.bool ?? false
+                    // Reopening the Timeline sheet re-subscribes and receives a fresh head snapshot.
+                    // When the reader already paged further back and the stream overlaps, keep the
+                    // older pages and tail cursor instead of resetting pagination back to "Load older".
+                    if timelineInitialized,
+                       let incomingOldest = incoming.last?.seq,
+                       let existingOldest = timelineEvents.last?.seq,
+                       let existingNewest = timelineEvents.first?.seq,
+                       existingOldest < incomingOldest,
+                       existingNewest >= incomingOldest - 1 {
+                        timelineEvents = TimelineFeed.merge(preferred: incoming, fallback: timelineEvents)
+                    } else {
+                        timelineEvents = incoming
+                        timelineNextCursor = incomingNextCursor
+                        timelineHasOlder = incomingHasOlder
+                    }
                     timelineInitialized = true
                     timelineLoadingOlder = false
                     timelineError = nil

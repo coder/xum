@@ -178,6 +178,183 @@ struct TranscriptCollectionTests {
                 "expected tool-anchored reveal after width change to scroll back near top, got \(cv.contentOffset.y) vs bottom \(narrowBottom)")
     }
 
+
+    @Test func farUnmeasuredToolRevealLandsOnTargetWithTallRowsAboveAndOnRepeat() async throws {
+        // Reproduce UAT Bug 1: far, unmeasured tool target with tall unmeasured rows above and below,
+        // exercising the same order ChatView.finishReveal uses (revealRow followed on the next tick
+        // by apply(_:) reconfiguring rows with the new ToolRevealRequest nonce).
+        let tallProse = (0..<18).map { "Paragraph \($0): " + String(repeating: "quicksort partition pivot recursion ", count: 8) }.joined(separator: "\n\n")
+        let targetTool = ToolCall(id: "tool-bash-ls", name: "bash", input: ["script": "ls -1"], output: nil, state: .done)
+        let targetRowIndex = 6
+        let totalRows = 20
+
+        func makeRows(nonce: Int) -> [TranscriptRow] {
+            (0..<totalRows).map { i in TranscriptRow(id: "\(i)", value: "\(i)-n\(nonce)") }
+        }
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let controller = TranscriptViewController()
+        var currentRevealedTool: ToolRevealRequest? = nil
+        var reportedToolFrame: CGRect? = nil
+
+        controller.content = { id in
+            let idx = Int(id) ?? 0
+            if idx == targetRowIndex {
+                let req = currentRevealedTool
+                return AnyView(
+                    VStack(alignment: .leading, spacing: 10) {
+                        AssistantTextView(text: "Before tool\n\n" + tallProse)
+                        ToolGroupCard(tools: [targetTool], revealedTool: req, isLatestTurn: false)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
+                                reportedToolFrame = frame
+                            }
+                        AssistantTextView(text: "Directory listing:\n- README.md\n- package.json\n- src\n\n" + tallProse)
+                    }
+                )
+            }
+            return AnyView(AssistantTextView(text: "Turn \(idx)\n\n" + tallProse))
+        }
+        controller.topSafeArea = 100
+        controller.bottomSafeArea = 110
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        controller.apply(makeRows(nonce: 0))
+        try await Task.sleep(for: .seconds(0.5))
+
+        let cv = try #require(controller.view as? UICollectionView)
+        #expect(cv.contentOffset.y > 500)
+
+        func assertToolVisible(label: String) throws {
+            let indexPath = IndexPath(item: targetRowIndex, section: 0)
+            let visibleItems = cv.indexPathsForVisibleItems.map(\.item)
+            #expect(visibleItems.contains(targetRowIndex),
+                    "\(label): expected target row \(targetRowIndex) visible, saw \(visibleItems) at offset \(cv.contentOffset.y)")
+            let cellFrame = try #require(cv.layoutAttributesForItem(at: indexPath)?.frame)
+            let toolFrame = try #require(reportedToolFrame, "\(label): tool card never reported frame")
+            let geom = controller.geometry
+            let toolTop = cellFrame.minY + toolFrame.minY
+            let toolBottom = cellFrame.minY + toolFrame.maxY
+            let visibleTop = geom.visibleTop
+            let visibleBottom = geom.visibleTop + geom.visibleHeight
+            #expect(toolTop >= visibleTop - 4 && toolBottom <= visibleBottom + 4,
+                    "\(label): tool [\(toolTop)..\(toolBottom)] outside visible [\(visibleTop)..\(visibleBottom)] (cellFrame=\(cellFrame), offset=\(geom.offset))")
+        }
+
+        // First reveal: ChatView.finishReveal sets revealedTool, calls revealRow(animated: true),
+        // and SwiftUI's updateUIViewController calls apply(_:) on the next runloop tick.
+        currentRevealedTool = ToolRevealRequest(toolId: "tool-bash-ls", nonce: 1)
+        controller.revealRow("\(targetRowIndex)", toolCallId: "tool-bash-ls", animated: true)
+        try await Task.sleep(for: .milliseconds(16))
+        controller.apply(makeRows(nonce: 1))
+        try await Task.sleep(for: .seconds(1.2))
+        try assertToolVisible(label: "first reveal")
+
+        // Jump back to bottom with animated scroll (matching JumpToEndButton), then repeat reveal.
+        controller.scrollToEnd(animated: true)
+        try await Task.sleep(for: .seconds(0.8))
+        #expect(cv.contentOffset.y > 500)
+
+        // Repeat reveal: target row already has a cached frameInRow from the first reveal,
+        // and ChatView calls revealRow BEFORE apply(_:) invalidates cached frames.
+        currentRevealedTool = ToolRevealRequest(toolId: "tool-bash-ls", nonce: 2)
+        controller.revealRow("\(targetRowIndex)", toolCallId: "tool-bash-ls", animated: true)
+        try await Task.sleep(for: .milliseconds(16))
+        controller.apply(makeRows(nonce: 2))
+        try await Task.sleep(for: .seconds(1.2))
+        try assertToolVisible(label: "repeat reveal")
+
+        // Also test a far reveal of an unmeasured row NEAR THE TOP (index 1) from the bottom when
+        // all intermediate rows between index 1 and the bottom have unmeasured 120pt estimates.
+        controller.scrollToEnd(animated: false)
+        try await Task.sleep(for: .seconds(0.3))
+        controller.revealRow("1", animated: true)
+        try await Task.sleep(for: .seconds(1.0))
+        let visibleAfterRow1 = cv.indexPathsForVisibleItems.map(\.item)
+        #expect(visibleAfterRow1.contains(1),
+                "far non-tool reveal of row 1: expected row 1 visible, saw \(visibleAfterRow1) at offset \(cv.contentOffset.y)")
+    }
+    @Test func laterToolFrameReportAfterRevealExpiresDoesNotScrollUnexpectedly() async throws {
+        // After a tool reveal's timeout expires, a later geometry report from that tool (e.g.
+        // reader manually expanding a card later) must NOT hijack scroll position.
+        let topFiller = "Short intro."
+        let bottomFiller = (0..<30).map { "Trailing \($0): " + String(repeating: "filler text ", count: 12) }.joined(separator: "\n\n")
+        let targetTool = ToolCall(id: "tc-expire", name: "bash", input: ["script": "ls -1"], output: nil, state: .done)
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 678)
+        let controller = TranscriptViewController()
+        var expandTool = false
+        controller.content = { _ in
+            let expand = expandTool
+            return AnyView(
+                VStack(alignment: .leading, spacing: 10) {
+                    AssistantTextView(text: topFiller)
+                    ToolGroupCard(tools: [targetTool],
+                                  revealedTool: expand ? ToolRevealRequest(toolId: "tc-expire", nonce: 1) : nil,
+                                  isLatestTurn: false)
+                    AssistantTextView(text: bottomFiller)
+                }
+            )
+        }
+        controller.bottomSafeArea = 100
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        controller.apply([TranscriptRow(id: "m1", value: "v-collapsed")])
+        try await Task.sleep(for: .seconds(0.4))
+
+        let cv = try #require(controller.view as? UICollectionView)
+        let prevTimeout = TranscriptViewController.toolRevealTimeout
+        TranscriptViewController.toolRevealTimeout = 0.05
+        defer { TranscriptViewController.toolRevealTimeout = prevTimeout }
+
+        // Reveal while card is collapsed: centers the tall cell (~1200pt, far from the tool at ~30pt),
+        // arms activeReveal for tc-expire with 50ms expiry, and no tool frame arrives yet.
+        controller.revealRow("m1", toolCallId: "tc-expire", animated: false)
+        try await Task.sleep(for: .milliseconds(120))
+        let offsetAfterExpiry = cv.contentOffset.y
+        #expect(offsetAfterExpiry > 400, "expected cell-centered offset far below top tool, got \(offsetAfterExpiry)")
+
+        // Expand the card AFTER expiry: toolFrameReporter reports tc-expire near y~30pt,
+        // which would jump offset to ~0 if activeReveal had not expired.
+        expandTool = true
+        controller.apply([TranscriptRow(id: "m1", value: "v-expanded")])
+        try await Task.sleep(for: .seconds(0.4))
+        #expect(abs(cv.contentOffset.y - offsetAfterExpiry) < 50,
+                "expected no surprise scroll after reveal expired; was \(offsetAfterExpiry), now \(cv.contentOffset.y)")
+    }
+
+    @Test func userDragCancelsPendingRevealAndNotifiesCallback() async throws {
+        let texts = (0..<12).map { "Row \($0): " + String(repeating: "sample text ", count: 10) }
+        let host = HostedTranscript(texts: texts)
+        defer { host.close() }
+        try await Task.sleep(for: .seconds(0.4))
+
+        var dragCount = 0
+        host.controller.onUserDrag = { dragCount += 1 }
+        let cv = try #require(host.controller.view as? UICollectionView)
+
+        // Queue a pending reveal for a row not yet in the snapshot, then simulate a user drag.
+        host.controller.revealRow("future-row", animated: false)
+        host.controller.scrollViewWillBeginDragging(cv)
+        #expect(dragCount == 1)
+
+        let offsetBeforeApply = cv.contentOffset.y
+        // Landing the row afterwards must NOT jump to it because the drag cancelled the pending reveal.
+        var extended = texts.indices.map { TranscriptRow(id: "\($0)", value: texts[$0]) }
+        extended.insert(TranscriptRow(id: "future-row", value: "Future row at top"), at: 0)
+        host.controller.apply(extended)
+        try await Task.sleep(for: .seconds(0.3))
+        #expect(cv.contentOffset.y >= offsetBeforeApply - 50,
+                "expected cancelled pending reveal not to jump to top; before=\(offsetBeforeApply), now=\(cv.contentOffset.y)")
+    }
+
     @Test func repeatedRevealNonceReexpandsCollapsedToolGroupCard() async throws {
         let targetTool = ToolCall(id: "tc-repeat", name: "bash", input: ["script": "echo hi"], output: nil, state: .done)
         final class Box: @unchecked Sendable { var reportedCount = 0 }

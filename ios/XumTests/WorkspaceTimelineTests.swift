@@ -276,6 +276,15 @@ struct WorkspaceTimelineTests {
         #expect(store.timelineEvents.map(\.seq) == [5, 4, 3, 2, 1])
         #expect(store.timelineHasOlder == false)
 
+        // Re-subscribing (e.g. closing and reopening the Timeline sheet) sends a fresh head snapshot
+        // [4, 3] with hasOlder=true; previously paged older events and hasOlder=false must survive.
+        follow.cancel()
+        let follow2 = Task { await store.followTimeline() }
+        defer { follow2.cancel() }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(store.timelineEvents.map(\.seq) == [5, 4, 3, 2, 1])
+        #expect(store.timelineHasOlder == false)
+
         // Preview fetches anchor excerpt.
         let anchor = try #require(store.timelineEvents.first(where: { $0.id == "e3" })?.anchor)
         let preview = try await store.loadTimelinePreview(anchor: anchor)
@@ -369,6 +378,37 @@ struct WorkspaceTimelineTests {
         #expect(store.timelineError == "page timeout")
         #expect(store.timelineErrorKind == .pagination)
         #expect(store.timelineHasOlder == true)
+    }
+
+    @Test func loadAnchorMessageStopsWhenCancelledMidPagination() async throws {
+        var loadedPages = 0
+        var cancelled = false
+        var loadedMessages: [ChatMessage] = [
+            ChatMessage(id: "m10", role: .assistant, parts: [.text(id: "t10", "latest")], historySequence: 10),
+        ]
+
+        let result = await ChatView.loadAnchorMessage(
+            TimelineAnchor(messageId: "m1"),
+            messages: { loadedMessages },
+            hasOlder: { loadedPages < 5 },
+            loadOlder: {
+                loadedPages += 1
+                loadedMessages.insert(
+                    ChatMessage(id: "m\(10 - loadedPages)", role: .assistant, parts: [.text(id: "t\(loadedPages)", "page \(loadedPages)")], historySequence: 10 - loadedPages),
+                    at: 0
+                )
+                // Reader drags the transcript during page 2 load.
+                if loadedPages == 2 { cancelled = true }
+            },
+            isCancelled: { cancelled }
+        )
+
+        #expect(loadedPages == 2)
+        if case .cancelled = result {
+            // expected
+        } else {
+            Issue.record("expected .cancelled when user drags mid-pagination, got \(result)")
+        }
     }
 }
 

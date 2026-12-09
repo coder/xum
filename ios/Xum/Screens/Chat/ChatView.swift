@@ -71,6 +71,9 @@ struct ChatView: View {
     /// same tool re-expand a steps card the reader collapsed in between).
     @State private var revealedTool: ToolRevealRequest?
     @State private var revealNonce = 0
+    /// Bumped whenever the reader drags the transcript or starts a new reveal so an in-flight
+    /// `revealTimelineAnchor` history-loading loop stops instead of snapping back after the drag.
+    @State private var revealGeneration = 0
     /// The reply whose Start Here waits for its confirmation.
     @State private var startHereTarget: ChatMessage?
     @State private var startingHere = false
@@ -273,26 +276,75 @@ struct ChatView: View {
     }
 
     /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
+    /// anchored message/tool is loaded, stopping early if the reader drags the transcript or starts
+    /// another reveal. Extracted so the pagination-and-cancel loop is directly unit-testable.
+    static func loadAnchorMessage(
+        _ anchor: TimelineAnchor,
+        messages: () -> [ChatMessage],
+        hasOlder: () -> Bool,
+        loadOlder: () async -> Void,
+        isCancelled: () -> Bool,
+        maxPages: Int = 10
+    ) async -> TimelineAnchorLoadResult {
+        func findMessage() -> ChatMessage? {
+            let current = messages()
+            if let toolCallId = anchor.toolCallId {
+                return current.first { $0.tools.contains { $0.id == toolCallId } }
+            }
+            if let messageId = anchor.messageId, let m = current.first(where: { $0.id == messageId }) {
+                return m
+            }
+            if let seq = anchor.historySequence {
+                return current.first { $0.historySequence == seq }
+            }
+            return nil
+        }
+
+        if isCancelled() { return .cancelled }
+        if let message = findMessage() { return .found(message) }
+
+        for _ in 0..<maxPages {
+            if isCancelled() { return .cancelled }
+            guard hasOlder() else { return .notFound }
+            let previousFirst = messages().first?.id
+            await loadOlder()
+            if isCancelled() { return .cancelled }
+            if let message = findMessage() { return .found(message) }
+            if messages().first?.id == previousFirst {
+                return hasOlder() ? .error : .notFound
+            }
+        }
+
+        return hasOlder() ? .notLoaded : .notFound
+    }
+
+    enum TimelineAnchorLoadResult {
+        case found(ChatMessage)
+        case cancelled
+        case notLoaded
+        case notFound
+        case error
+    }
+
+    /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
     /// anchored message/tool is loaded, expands any collapsed Hyper work bundle containing the
     /// target tool, and schedules the collection view reveal (applied immediately if already in the
     /// snapshot, or as soon as `apply(_:)` lands the newly loaded row).
     private func revealTimelineAnchor(_ anchor: TimelineAnchor) async -> TimelineRevealOutcome {
         guard let store else { return .error }
+        revealGeneration += 1
+        let generation = revealGeneration
 
-        func findMessage() -> ChatMessage? {
-            if let toolCallId = anchor.toolCallId {
-                return store.messages.first { $0.tools.contains { $0.id == toolCallId } }
-            }
-            if let messageId = anchor.messageId, let m = store.messages.first(where: { $0.id == messageId }) {
-                return m
-            }
-            if let seq = anchor.historySequence {
-                return store.messages.first { $0.historySequence == seq }
-            }
-            return nil
-        }
+        let result = await Self.loadAnchorMessage(
+            anchor,
+            messages: { store.messages },
+            hasOlder: { store.hasOlder },
+            loadOlder: { await store.loadOlder() },
+            isCancelled: { Task.isCancelled || revealGeneration != generation }
+        )
 
-        func finishReveal(_ message: ChatMessage) -> TimelineRevealOutcome {
+        switch result {
+        case .found(let message):
             if let toolCallId = anchor.toolCallId {
                 workBundleExpanded[message.id] = true
                 revealNonce += 1
@@ -303,25 +355,15 @@ struct ChatView: View {
             if sizeClass != .regular { showInfo = false }
             transcript.revealRow(message.id, toolCallId: anchor.toolCallId, animated: true)
             return .revealed
+        case .cancelled:
+            return .cancelled
+        case .notLoaded:
+            return .notLoaded
+        case .notFound:
+            return .notFound
+        case .error:
+            return .error
         }
-
-        if let message = findMessage() {
-            return finishReveal(message)
-        }
-
-        for _ in 0..<10 {
-            guard store.hasOlder else { return .notFound }
-            let previousFirst = store.messages.first?.id
-            await store.loadOlder()
-            if let message = findMessage() {
-                return finishReveal(message)
-            }
-            if store.messages.first?.id == previousFirst {
-                return store.hasOlder ? .error : .notFound
-            }
-        }
-
-        return store.hasOlder ? .notLoaded : .notFound
     }
 
     /// The composer's choices follow the server (agents, effective thinking, missing models), and
@@ -615,7 +657,8 @@ struct ChatView: View {
                 bottomSafeArea: bottomSafeArea,
                 onScrolledChange: { transcriptScrolled = $0 },
                 onTap: { composerFocus.blur() },
-                onJumpToEndChange: { offersJumpToEnd = $0 }
+                onJumpToEndChange: { offersJumpToEnd = $0 },
+                onUserDrag: { revealGeneration += 1 }
             ) { id in
                 if id == TranscriptCollection.olderID {
                     AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })

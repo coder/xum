@@ -2,6 +2,7 @@ import SwiftUI
 
 enum TimelineRevealOutcome: Equatable, Sendable {
     case revealed
+    case cancelled
     case notLoaded
     case notFound
     case error
@@ -44,12 +45,20 @@ struct TimelineTab: View {
         VStack(spacing: 0) {
             filterBar
             Divider().overlay(XumColor.border)
-            ScrollView {
-                content
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    content
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
+                }
+                .refreshable { subscriptionGeneration += 1 }
+                .onChange(of: selectedEventId) { _, newId in
+                    guard let newId else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(newId, anchor: .center)
+                    }
+                }
             }
-            .refreshable { subscriptionGeneration += 1 }
             if let event = selectedEvent, event.anchor != nil {
                 TimelinePreviewCard(
                     store: store,
@@ -192,12 +201,14 @@ struct TimelineTab: View {
                                             selected: selectedEventId == event.id,
                                             onSelect: { selectEvent($0) }
                                         )
+                                        .id(event.id)
                                     } else {
                                         TimelineEventRow(
                                             event: event,
                                             selected: selectedEventId == event.id,
                                             onSelect: { selectEvent($0) }
                                         )
+                                        .id(event.id)
                                     }
                                 }
                             }
@@ -345,27 +356,34 @@ private struct TimelineEventRow: View {
         }
     }
 
+    private struct RowPalette {
+        var accent: Color?
+        var borderOpacity: Double
+    }
+
+    private var palette: RowPalette {
+        if isFailed { return RowPalette(accent: XumColor.destructive, borderOpacity: 0.4) }
+        if isInterrupted { return RowPalette(accent: XumColor.warning, borderOpacity: 0.4) }
+        if isAgentAuthored { return RowPalette(accent: agentTint, borderOpacity: 0.28) }
+        return RowPalette(accent: nil, borderOpacity: 0)
+    }
+
     private var rowBackground: Color {
         if selected { return XumColor.contentLink.opacity(0.12) }
-        if isFailed { return XumColor.destructive.opacity(0.10) }
-        if isInterrupted { return XumColor.warning.opacity(0.10) }
-        if isAgentAuthored { return agentTint.opacity(0.10) }
-        return XumColor.surfaceSecondary
+        return palette.accent?.opacity(0.10) ?? XumColor.surfaceSecondary
     }
 
     private var rowBorder: Color {
         if selected { return XumColor.contentLink.opacity(0.6) }
-        if isFailed { return XumColor.destructive.opacity(0.4) }
-        if isInterrupted { return XumColor.warning.opacity(0.4) }
-        if isAgentAuthored { return agentTint.opacity(0.28) }
-        return XumColor.border
+        return palette.accent?.opacity(palette.borderOpacity) ?? XumColor.border
     }
 
     private var iconColor: Color {
-        if isFailed { return XumColor.destructive }
-        if isInterrupted { return XumColor.warning }
-        if isAgentAuthored { return agentTint }
-        return XumColor.contentSecondary
+        palette.accent ?? XumColor.contentSecondary
+    }
+
+    private var iconBorderOpacity: Double {
+        palette.accent == nil ? 0.3 : 0.45
     }
 
     private var badgeText: String {
@@ -380,7 +398,7 @@ private struct TimelineEventRow: View {
                     .foregroundStyle(iconColor)
                     .frame(width: 26, height: 26)
                     .background(XumColor.surfacePrimary, in: Circle())
-                    .overlay(Circle().strokeBorder(iconColor.opacity(isFailed || isInterrupted || isAgentAuthored ? 0.45 : 0.3)))
+                    .overlay(Circle().strokeBorder(iconColor.opacity(iconBorderOpacity)))
                     .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -510,12 +528,14 @@ private struct TimelineCollapsedRunView: View {
                             selected: selectedEventId == event.id,
                             onSelect: onSelect
                         )
+                        .id(event.id)
                     } else {
                         TimelineEventRow(
                             event: event,
                             selected: selectedEventId == event.id,
                             onSelect: onSelect
                         )
+                        .id(event.id)
                     }
                 }
             }
@@ -699,7 +719,7 @@ private struct TimelinePreviewCard: View {
         let outcome = await action(anchor)
         revealing = false
         switch outcome {
-        case .revealed:
+        case .revealed, .cancelled:
             revealNote = nil
         case .notLoaded:
             revealNote = "Too far back; showing preview only"
