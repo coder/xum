@@ -247,35 +247,31 @@ async function estimateNextRequestTokens(
   // budget decision can roll over before the preflight blocks. Invariant: this measure
   // is never below the one prepareStep will enforce for the next step. The SDK builds
   // the next input as this step's input plus its response messages.
+  // Without a budget limit nothing is measured, so the step input is not assembled either.
+  if (request.contextBudgetLimit == null) return undefined;
   const stepInput = stepTracker?.latestMessages ?? [
     ...request.messages,
     ...steps.slice(0, -1).flatMap((prior) => prior.response.messages),
   ];
-  const nextMessages =
-    request.contextBudgetLimit == null
-      ? undefined
-      : dedupeNativeToolReferences(
-          await transformStepMessages([...stepInput, ...step.response.messages], stepInput.length)
-        );
-  const nextRequest =
-    nextMessages == null
-      ? undefined
-      : await estimateAnchoredRequestTokensForModel(
-          {
-            system: request.system,
-            messages: nextMessages,
-            tools: isAgentToolsDisabled() ? undefined : request.tools,
-          },
-          {
-            model: request.modelString,
-            metadataModel: request.budgetMetadataModel,
-            modelContextLimit: request.contextBudgetLimit,
-            activeTools: computeContextLoadedToolNames(request.toolSearchState, nextMessages),
-          },
-          // prepareStep anchors the next step on this same request and usage, so both
-          // measures take the same anchored-or-full branch and the invariant holds.
-          createContextBudgetAnchor(stepTracker?.contextBudgetRequest, step)
-        );
+  const nextMessages = dedupeNativeToolReferences(
+    await transformStepMessages([...stepInput, ...step.response.messages], stepInput.length)
+  );
+  const nextRequest = await estimateAnchoredRequestTokensForModel(
+    {
+      system: request.system,
+      messages: nextMessages,
+      tools: isAgentToolsDisabled() ? undefined : request.tools,
+    },
+    {
+      model: request.modelString,
+      metadataModel: request.budgetMetadataModel,
+      modelContextLimit: request.contextBudgetLimit,
+      activeTools: computeContextLoadedToolNames(request.toolSearchState, nextMessages),
+    },
+    // prepareStep anchors the next step on this same request and usage, so both
+    // measures take the same anchored-or-full branch and the invariant holds.
+    createContextBudgetAnchor(stepTracker?.contextBudgetRequest, step)
+  );
   return nextRequest?.estimate;
 }
 
