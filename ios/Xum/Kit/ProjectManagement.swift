@@ -6,6 +6,10 @@ enum ProjectManagement {
     struct Added: Equatable, Sendable {
         var path: String
         var config: JSONValue
+
+        /// A folder inside another project comes back as its sub-project, which New Chat does not
+        /// start in (creatableProjects): it is listed, not opened.
+        var startsChats: Bool { (config["parentProjectPath"]?.string ?? "").isEmpty }
     }
 
     /// A refusal to show as it is.

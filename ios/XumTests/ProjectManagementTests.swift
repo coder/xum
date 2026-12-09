@@ -154,6 +154,16 @@ struct ProjectManagementTests {
             == "This will permanently delete 1 workspace. All chat transcripts and worktrees will be lost.")
     }
 
+    @Test func anAddedSubProjectIsListedButDoesNotOpenNewChat() {
+        let list = WorkspaceListStore(client: client(fakeNet { _ in nil }), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
+        let sub = ProjectManagement.Added(path: "/srv/app/web", config: ["parentProjectPath": "/srv/app"])
+        list.added(sub)
+        #expect(!sub.startsChats)
+        #expect(list.userProjects.map(\.path) == ["/srv/app/web"])
+        #expect(list.creatableProjects.isEmpty)
+        #expect(ProjectManagement.Added(path: "/srv/app", config: [:]).startsChats)
+    }
+
     @Test func theCloneLogStaysBoundedAndKeepsTheNewestWholeLines() {
         var log = ProjectManagement.CloneLog()
         log.append(String(repeating: "x", count: 100_000))

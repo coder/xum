@@ -269,7 +269,7 @@ struct AddProjectView: View {
         }
         list.added(added)
         dismiss()
-        onAdded(added.path)
+        if added.startsChats { onAdded(added.path) }
     }
 }
 
