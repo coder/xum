@@ -79,7 +79,7 @@ struct FirstSendRowTests {
     }
 
     private func create(_ app: AppModel) async throws -> String {
-        try await app.createWorkspace(projectPath: "/p/app", runtime: .local, trunk: nil, message: "Fix the flaky test",
+        try await app.createWorkspace(projectPath: "/p/app", runtimeConfig: ["type": "local"], trunk: nil, message: "Fix the flaky test",
                                       model: "m", agentId: "exec", thinking: .medium)
     }
 
