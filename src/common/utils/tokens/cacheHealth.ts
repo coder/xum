@@ -116,6 +116,9 @@ export function getSessionCacheHealth(usage: SessionCacheUsage): CacheHealth | u
 }
 
 const MINUTE_MS = 60_000;
+/** Anthropic's two prompt cache lifetimes. */
+export const FIVE_MINUTES_MS = 5 * MINUTE_MS;
+export const ONE_HOUR_MS = 60 * MINUTE_MS;
 
 /** OpenAI models from GPT-5.5 on keep a prompt cache for 30 minutes or longer. */
 function openAiLifetimeMs(modelId: string): number {
@@ -137,7 +140,7 @@ export function promptCacheLifetimeMs(modelString: string, wrote1h: boolean): nu
   const provider = colon === -1 ? "" : canonical.slice(0, colon);
   const modelId = canonical.slice(colon + 1);
   if (provider === "anthropic" || modelId.includes("claude")) {
-    return wrote1h ? 60 * MINUTE_MS : 5 * MINUTE_MS;
+    return wrote1h ? ONE_HOUR_MS : FIVE_MINUTES_MS;
   }
   if (provider === "openai") return openAiLifetimeMs(modelId);
   if (provider === "deepseek") return 60 * MINUTE_MS;
