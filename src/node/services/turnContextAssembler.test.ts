@@ -39,8 +39,10 @@ import {
   measureVolatileSystemSuffix,
   buildPlanInstructions,
   buildStreamSystemContext,
+  persistRequestContextAnchor,
   prepareProviderRequestMessages,
   removeMemoryGuidance,
+  requestContextHash,
 } from "./turnContextAssembler";
 // The Node layer: these tests read through host runtimes.
 import { nodeRuntimeFactory as runtimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
@@ -512,6 +514,53 @@ describe("assemblePromptPayload", () => {
     const plain = await assemble({ history: turns });
     const withContext = await assemble({ history: turns, requestContextMessage: context });
     expect(withContext.system).toEqual(plain.system);
+  });
+
+  // Decision D4 A: the context stays on the user row it first rode on, so the next turn's
+  // request repeats the bytes the earlier one sent and the cached prefix extends.
+  test("request context stays on the user row it first rode on until it changes", async () => {
+    const context = createMuxMessage("ctx", "user", "VIEW-CONTEXT");
+    const u1 = createMuxMessage("u1", "user", "FIRST", { historySequence: 0 });
+    const first = await assemble({ history: [u1], requestContextMessage: context });
+    expect(first.requestContextAnchor).toEqual({ rowId: "u1", hash: requestContextHash(context) });
+
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      expect((await historyService.appendToHistory("workspace", u1)).success).toBe(true);
+      await persistRequestContextAnchor(
+        historyService,
+        "workspace",
+        [u1],
+        first.requestContextAnchor
+      );
+      const stored = await historyService.getHistoryFromLatestBoundary("workspace");
+      if (!stored.success) throw new Error("history read failed");
+      const turns = [
+        ...stored.data,
+        createMuxMessage("a1", "assistant", "ANSWER", { historySequence: 1 }),
+        createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 }),
+      ];
+      const wireOrder = (payload: Awaited<ReturnType<typeof assemble>>) => {
+        const wire = JSON.stringify(payload.messages);
+        return ["VIEW-CONTEXT", "FIRST", "ANSWER", "NEWEST"].sort(
+          (a, b) => wire.indexOf(a) - wire.indexOf(b)
+        );
+      };
+      const next = await assemble({ history: turns, requestContextMessage: context });
+      expect(wireOrder(next)).toEqual(["VIEW-CONTEXT", "FIRST", "ANSWER", "NEWEST"]);
+      expect(next.requestContextAnchor).toBeUndefined();
+
+      // A changed context goes before the newest request, and anchors there.
+      const changed = createMuxMessage("ctx", "user", "VIEW-CONTEXT 2");
+      const moved = await assemble({ history: turns, requestContextMessage: changed });
+      expect(wireOrder(moved)).toEqual(["FIRST", "ANSWER", "VIEW-CONTEXT", "NEWEST"]);
+      expect(moved.requestContextAnchor).toEqual({
+        rowId: "u2",
+        hash: requestContextHash(changed),
+      });
+    } finally {
+      await cleanup();
+    }
   });
 
   test("request context keeps every part of the user message it merges into", async () => {

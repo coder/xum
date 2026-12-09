@@ -37,7 +37,10 @@ import {
 } from "@/node/services/streamManager.testHarness";
 import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
-import { assemblePromptPayload } from "@/node/services/turnContextAssembler";
+import {
+  assemblePromptPayload,
+  persistRequestContextAnchor,
+} from "@/node/services/turnContextAssembler";
 import type { TurnExecutionOptions } from "@/node/services/turnEngine/TurnEngine";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import {
@@ -676,6 +679,15 @@ export async function driveChat(
       // aiService commits the partial row before it builds the request.
       await historyService.commitPartial(WORKSPACE_ID);
       const live = await build(historyService, plan, tools);
+      // turnRequestBuilder records where the MCP Apps context rode before the request goes out.
+      if (!("threw" in live)) {
+        await persistRequestContextAnchor(
+          historyService,
+          WORKSPACE_ID,
+          live.history,
+          live.payload.requestContextAnchor
+        );
+      }
       // A reload: a fresh HistoryService over the same files, built the same way.
       const reloaded = await build(new HistoryService(config, files, locks), plan, tools);
       observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });

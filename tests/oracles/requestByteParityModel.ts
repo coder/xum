@@ -785,9 +785,10 @@ function rowReachesRequest(plan: ChatPlan, turn: TurnPlan): boolean {
 }
 
 /**
- * The entries turn `t`'s user row adds: its text (the MCP Apps context first on the chat's first
- * row only, decision D4; the item-id tag last, "user messages end with an `[id: ...]` marker",
- * turnContextAssembler.ts), then its image. A resume adds no row; where the partial row it
+ * The entries turn `t`'s user row adds: on the chat's first row only, the MCP Apps context as a
+ * block of its own (it stays on the row it first rode on, decision D4, and user messages that
+ * meet stay apart, D8); then its text (the item-id tag last, "user messages end with an
+ * `[id: ...]` marker", turnContextAssembler.ts), then its image. A resume adds no row; where the partial row it
  * continues reaches the request, the request ends with the continuation sentinel after it ("Add
  * [CONTINUE] sentinel to partial messages by inserting a user message", modelMessageTransform.ts),
  * untagged because it has no history sequence.
@@ -802,13 +803,15 @@ export function userRowEntries(plan: ChatPlan, t: number): Entry[] {
       { role: "user", block: anthropic ? { type: "text", text } : { type: "input_text", text } },
     ];
   }
-  const text = [
-    ...(plan.appContext && t === 0 ? [appContextText()] : []),
-    turn.trigger,
-    ...(plan.tagIds ? [`[id: ${userRowSequence(plan, t)}]`] : []),
-  ].join("\n");
+  const text = [turn.trigger, ...(plan.tagIds ? [`[id: ${userRowSequence(plan, t)}]`] : [])].join(
+    "\n"
+  );
+  const textBlock = (body: string) =>
+    anthropic ? { type: "text", text: body } : { type: "input_text", text: body };
   const entries: Entry[] = [
-    { role: "user", block: anthropic ? { type: "text", text } : { type: "input_text", text } },
+    // The context stays on the row it first rode on (D4), as its own block or item (D8).
+    ...(plan.appContext && t === 0 ? [{ role: "user", block: textBlock(appContextText()) }] : []),
+    { role: "user", block: textBlock(text) },
   ];
   if (turn.image) {
     entries.push({

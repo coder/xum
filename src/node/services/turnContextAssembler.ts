@@ -6,6 +6,7 @@ import type { ContextWindowIds } from "./contextWindowRollover";
  * All functions are independent of mutable service state.
  */
 
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 
 import assert from "@/common/utils/assert";
@@ -101,6 +102,7 @@ import {
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { log, type Logger } from "./log";
+import type { HistoryService } from "./historyService";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   applyCacheControlToTools,
@@ -297,6 +299,11 @@ export interface PromptPayload {
   /** The same for the `Tool: <name>` instructions (MuxMetadata.toolInstructions). */
   toolInstructions?: VolatileSystemTailRecord;
   /**
+   * Where this request first put the MCP Apps context, for persistRequestContextAnchor (decision
+   * D4 A); undefined when it rode where an earlier request recorded it, or rode nowhere.
+   */
+  requestContextAnchor?: RequestContextAnchor;
+  /**
    * The system content this request sends (prompt-cache mechanism 10): the stable part plus
    * the tail it actually carries (frozen inside a segment), its volatile length, and the text of
    * the tail rows in the messages. The turn envelope, debug views and system token count must
@@ -365,9 +372,9 @@ export interface AssemblePromptPayloadOptions {
   dropToolMedia?: boolean;
   /**
    * Request-only user-role context (MCP Apps model context), never persisted. It goes before the
-   * newest user row (insertRequestContextMessage has the trailing-partial rule), or last when
-   * the request ends without one, so the cached prefix (system prompt and earlier turns) is
-   * unchanged when it changes. Anthropic sends it as the first block of that user message, OpenAI
+   * user row it first rode on while it is unchanged, else before the newest user row
+   * (insertRequestContextMessage has the trailing-partial rule), or last when the request ends
+   * without one, so the cached prefix (system prompt and earlier turns) stays the same. Anthropic sends it as the first block of that user message, OpenAI
    * as its own input item before it, and other providers merge it into the start of that user
    * message's text (transformModelMessages).
    */
@@ -386,13 +393,37 @@ export interface AssemblePromptPayloadOptions {
   };
 }
 
+/** MuxMetadata.mcpAppContextHash of a request context: its text's digest, never the text. */
+export function requestContextHash(context: MuxMessage): string {
+  const text = context.parts.flatMap((part) => (part.type === "text" ? [part.text] : []));
+  return createHash("sha256").update(JSON.stringify(text)).digest("hex");
+}
+
 /**
- * `history` with `context` before its trailing user message, or appended without one. When the
- * history ends in a partial assistant (an interrupted turn, or the refusal fallback continuing
- * the refused output), `context` goes before the user request that partial answers: placed
- * after the partial, it would read as a new context-only user turn, and the model would answer
- * it instead of continuing the partial. Runs before addInterruptedSentinel, so the partial
- * still gets its continuation sentinel.
+ * Where `context` goes in `history`. Decision D4 A (Thomas Kosiewski, 2026-12-06): the context
+ * stays on the user row it first rode on, so later requests repeat it there and the cached prefix
+ * extends. That row holds the context's hash (MuxMetadata.mcpAppContextHash; the text stays
+ * request-only); only the newest anchor counts. A context that rode nowhere yet, or changed since,
+ * goes before the trailing user message, or last without one. When the history ends in a partial
+ * assistant (an interrupted turn, or the refusal fallback continuing the refused output), it goes
+ * before the user request that partial answers: placed after the partial, it would read as a new
+ * context-only user turn, and the model would answer it instead of continuing the partial.
+ */
+function requestContextIndex(history: MuxMessage[], hash: string): number {
+  const anchor = history.findLastIndex(
+    (message) => message.role === "user" && message.metadata?.mcpAppContextHash != null
+  );
+  if (anchor !== -1 && history[anchor].metadata?.mcpAppContextHash === hash) return anchor;
+  const last = history.at(-1);
+  if (last?.role === "user") return history.length - 1;
+  if (last?.role !== "assistant" || last.metadata?.partial !== true) return history.length;
+  const request = history.findLastIndex((message) => message.role === "user");
+  return request === -1 ? history.length - 1 : request;
+}
+
+/**
+ * `history` with `context` where requestContextIndex puts it. Runs before addInterruptedSentinel,
+ * so a partial still gets its continuation sentinel.
  */
 export function insertRequestContextMessage(
   history: MuxMessage[],
@@ -400,15 +431,56 @@ export function insertRequestContextMessage(
 ): MuxMessage[] {
   if (context === undefined) return history;
   assert(context.role === "user", "request context must be a user-role message");
-  const last = history.at(-1);
-  let index = history.length;
-  if (last?.role === "user") {
-    index = history.length - 1;
-  } else if (last?.role === "assistant" && last.metadata?.partial === true) {
-    const request = history.findLastIndex((message) => message.role === "user");
-    index = request === -1 ? history.length - 1 : request;
-  }
+  const index = requestContextIndex(history, requestContextHash(context));
   return [...history.slice(0, index), context, ...history.slice(index)];
+}
+
+/** Where a request first put the MCP Apps context: the user row to record its hash on. */
+export interface RequestContextAnchor {
+  rowId: string;
+  hash: string;
+}
+
+/**
+ * The anchor to record so `context` stays where this request puts it (decision D4 A): the user
+ * row it goes before, and the context's hash. Undefined without a context, when that row holds
+ * the hash already, or when the context goes last (no user row follows it to anchor on).
+ */
+export function requestContextAnchor(
+  history: MuxMessage[],
+  context: MuxMessage | undefined
+): RequestContextAnchor | undefined {
+  if (context === undefined) return undefined;
+  const hash = requestContextHash(context);
+  const row = history[requestContextIndex(history, hash)] as MuxMessage | undefined;
+  if (row?.role !== "user" || row.metadata?.mcpAppContextHash === hash) return undefined;
+  return { rowId: row.id, hash };
+}
+
+/**
+ * Records a request's context anchor on its user row in chat.jsonl, before the request goes out,
+ * so later requests (and a rebuild of this one) put the context there again. Self-healing: a
+ * missing row or a failed write only costs the cache.
+ */
+export async function persistRequestContextAnchor(
+  historyService: Pick<HistoryService, "updateHistory">,
+  workspaceId: string,
+  history: readonly MuxMessage[],
+  anchor: RequestContextAnchor | undefined
+): Promise<void> {
+  if (anchor === undefined) return;
+  const row = history.find((message) => message.id === anchor.rowId);
+  if (row === undefined) return;
+  const result = await historyService.updateHistory(workspaceId, {
+    ...row,
+    metadata: { ...row.metadata, mcpAppContextHash: anchor.hash },
+  });
+  if (!result.success) {
+    log.warn("Could not record where the MCP Apps context rode", {
+      workspaceId,
+      error: result.error,
+    });
+  }
 }
 
 /**
@@ -870,6 +942,7 @@ export async function assemblePromptPayload(
     providerRequestMessages,
     messages,
     system,
+    requestContextAnchor: requestContextAnchor(tailPlan.messages, options.requestContextMessage),
     ...sent.records,
     sentSystem: {
       message: stableSystem + tailPlan.systemTail,

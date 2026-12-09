@@ -258,6 +258,7 @@ import {
   buildStreamSystemContext,
   formatMcpWarningSection,
   measureWholeVolatileSystemSuffix,
+  persistRequestContextAnchor,
   prepareProviderRequestMessages,
   removeMemoryGuidance,
   type PromptPayload,
@@ -3745,6 +3746,14 @@ export class TurnRequestBuilder {
             prepareMessagesForProviderStartedAt
           );
         }
+        // Decision D4 A: the MCP Apps context stays on the user row it first rode on. The anchor
+        // is written before the request goes out, so a rebuild and later turns put it there.
+        await persistRequestContextAnchor(
+          this.dependencies.historyService,
+          workspaceId,
+          messages,
+          attemptPayload.requestContextAnchor
+        );
         const finalMessages = attemptPayload.messages;
         const emitEnvelopeWith = async (
           level: string,

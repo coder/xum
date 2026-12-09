@@ -1270,6 +1270,12 @@ export interface MuxMetadata {
    * stays stable and later turns keep it. Not shown in the user's bubble.
    */
   pluginHookContext?: PluginHookContextEntry[];
+  /**
+   * The MCP Apps model context that first rode before this user row, as the SHA-256 of its text
+   * (the text itself is request-only, never persisted). While the live context has this hash,
+   * requests put it before this row again, so the cached prefix extends (insertRequestContextMessage).
+   */
+  mcpAppContextHash?: string;
 
   /**
    * ACP-only correlation id propagated through stream events so prompt() can
