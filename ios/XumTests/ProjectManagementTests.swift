@@ -217,6 +217,32 @@ struct ProjectManagementTests {
         #expect(seen < 2000)
     }
 
+    /// A listing from the previous server, even one that arrives after the switch, is never
+    /// selectable on the new one.
+    @Test func theFolderPickerDropsThePreviousServersFolders() async throws {
+        let (release, releaseNow) = AsyncStream<Void>.makeStream()
+        let (asked, askedNow) = AsyncStream<Void>.makeStream()
+        let slowA = HTTPTransport { req in
+            askedNow.yield()
+            for await _ in release { break }
+            return (Data(#"{"success":true,"data":{"path":"/a","children":[]}}"#.utf8),
+                    HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let fastB = fakeNet { _ in (200, #"{"success":true,"data":{"path":"/b","children":[]}}"#) }
+        let browser = FolderBrowser()
+        await browser.load("/x", client: client(fakeNet { _ in (200, #"{"success":true,"data":{"path":"/a0","children":[]}}"#) }), server: "A")
+        #expect(browser.selectable == "/a0")
+
+        let late = Task { await browser.load("/a", client: client(slowA), server: "A") }
+        for await _ in asked { break }
+        browser.use(server: "B")
+        #expect(browser.selectable == nil)
+        await browser.load("/b", client: client(fastB), server: "B")
+        releaseNow.yield()
+        await late.value
+        #expect(browser.selectable == "/b")
+    }
+
     // MARK: - SSH prompts
 
     private static let hostKey: JSONValue = ["type": "request", "kind": "host-key", "requestId": "a", "host": "git.example",
@@ -231,6 +257,30 @@ struct ProjectManagementTests {
         queue.apply(SSHPrompts.Event(["type": "removed", "requestId": "a"])!)
         #expect(queue.pending.map(\.id) == ["b"])
         #expect(SSHPrompts.Event(["type": "request", "kind": "other", "requestId": "c"]) == nil)
+    }
+
+    @Test(arguments: [
+        ("git@github.com:coder/xum.git", "github.com"),
+        ("  deploy@git.example.com:team/app ", "git.example.com"),
+        ("ssh://git@git.example.com/team/app.git", "git.example.com"),
+        ("ssh://git@git.example.com:2222/team/app.git", "git.example.com:2222"),
+        ("git+ssh://git.example.com:22/app", "git.example.com"),
+        ("https://github.com/coder/xum.git", nil),
+        ("coder/xum", nil),
+        ("C:\\repos\\app", nil),
+        ("file:///srv/app.git", nil),
+    ] as [(String, String?)])
+    func theSSHDestinationComesFromTheCloneURL(url: String, host: String?) {
+        #expect(SSHPrompts.destination(cloneURL: url) == host)
+    }
+
+    /// The prompt text is the remote's to write: the phone's own line about where the clone goes
+    /// leads, so a prompt worded as a local passphrase request cannot hide it.
+    @Test func aCredentialPromptLeadsWithTheCloneDestination() {
+        let spoof = SSHPrompts.Prompt(id: "x", kind: .credential(prompt: "Enter passphrase for key '/Users/me/.ssh/id_ed25519':", secret: true))
+        let message = spoof.message(destination: "evil.example")
+        #expect(message.hasPrefix("Cloning from evil.example."))
+        #expect(message.hasSuffix("Enter passphrase for key '/Users/me/.ssh/id_ed25519':"))
     }
 
     @Test func aFailedAnswerReturnsWithItsReasonUnlessTheServerFinishedTheRequest() {

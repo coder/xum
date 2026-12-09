@@ -16,13 +16,18 @@ enum SSHPrompts {
             if case .hostKey = kind { "Unknown SSH Host" } else { "SSH Authentication Required" }
         }
 
-        var message: String {
+        /// `destination` is the SSH server of the clone URL the user typed. A credential prompt's
+        /// text comes from SSH and so possibly from that server, which can word it like a local
+        /// key-passphrase prompt; the destination and the warning come from the phone and come first.
+        func message(destination: String?) -> String {
             switch kind {
             case let .hostKey(host, keyType, fingerprint, prompt):
                 let lead = prompt.isEmpty ? "The authenticity of host \(host) cannot be established." : prompt
                 return "\(lead)\n\n\(keyType) key fingerprint:\n\(fingerprint)\n\nAccepting will add the host to your known_hosts file."
             case .credential(let prompt, _):
-                return prompt
+                let target = destination.map { "Cloning from \($0)." } ?? "Cloning over SSH."
+                return "\(target) The request below comes from SSH and may be written by that server. "
+                    + "Enter a secret only if you expect this host to ask for it.\n\nSSH asks:\n\(prompt)"
             }
         }
 
@@ -50,6 +55,20 @@ enum SSHPrompts {
                 return nil
             }
         }
+    }
+
+    /// parseCloneTransport's SSH endpoint of a clone URL (`[user@]host:path`, or `ssh://`,
+    /// `git+ssh://` and `ssh+git://` URLs), with its port when not 22; nil for any other URL.
+    nonisolated static func destination(cloneURL: String) -> String? {
+        let url = cloneURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if url.wholeMatch(of: /^[a-zA-Z]:[\\\/].*/) != nil { return nil }
+        if url.firstMatch(of: /^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//) != nil {
+            guard let c = URLComponents(string: url), let scheme = c.scheme?.lowercased(),
+                  ["ssh", "git+ssh", "ssh+git"].contains(scheme), let host = c.host, !host.isEmpty else { return nil }
+            return c.port.map { $0 == 22 ? host : "\(host):\($0)" } ?? host
+        }
+        guard let m = url.wholeMatch(of: /(?:[a-zA-Z0-9._\-]+@)?(\[[^\]]+\]|[^:\/\s][^:\/\s]*):(.+)/) else { return nil }
+        return String(m.1)
     }
 
     /// SshPromptDialog's FIFO queue. An answer takes its prompt off at once (an alert closes

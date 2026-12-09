@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// Adding, cloning, git-initializing and removing a server's projects with the web's requests
 /// and messages (ProjectCreateModal.tsx, GitInitBanner.tsx, ProjectSidebar's removal).
@@ -232,5 +233,47 @@ enum ProjectManagement {
             return Folder.Child(name: name, path: path)
         }
         return Folder(path: resolved, children: children.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+    }
+}
+
+/// The folder picker's state for one server: a folder listed by another server, or a reply that
+/// arrives after a newer request or a server switch, never becomes selectable.
+@MainActor @Observable final class FolderBrowser {
+    private(set) var folder: ProjectManagement.Folder?
+    private(set) var loading = false
+    private(set) var error: String?
+    private var server: String?
+    private var ticket = 0
+
+    /// The folder Select may pick: none while a listing loads or after it failed.
+    var selectable: String? { loading ? nil : folder?.path }
+
+    /// A different server forgets the previous one's folders and drops its pending reply.
+    func use(server: String?) {
+        guard server != self.server else { return }
+        self.server = server
+        ticket += 1
+        folder = nil
+        error = nil
+        loading = false
+    }
+
+    func load(_ path: String, client: APIClient?, server: String?) async {
+        use(server: server)
+        ticket += 1
+        let mine = ticket
+        guard let client else { folder = nil; error = "Not connected to server"; return }
+        loading = true
+        do {
+            let listed = try await ProjectManagement.listDirectory(client, path: path)
+            guard mine == ticket else { return }
+            folder = listed
+            error = nil
+        } catch {
+            guard mine == ticket else { return }
+            folder = nil
+            self.error = error.localizedDescription
+        }
+        loading = false
     }
 }

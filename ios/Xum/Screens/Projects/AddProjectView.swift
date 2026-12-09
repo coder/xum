@@ -22,6 +22,8 @@ struct AddProjectView: View {
     @State private var sshPrompts = SSHPrompts.Queue()
     @State private var sshClient: APIClient?
     @State private var sshAnswer = ""
+    /// The SSH server of the running clone's URL, fixed when it starts.
+    @State private var sshDestination: String?
     /// Which clone the prompts belong to: a late answer of an ended one is dropped.
     @State private var cloneRun = 0
 
@@ -106,7 +108,8 @@ struct AddProjectView: View {
                 Button("Submit") { answer(p, sshAnswer) }
             }
         } message: { p in
-            Text(sshPrompts.error.map { "Response failed: \($0)\n\n\(p.message)" } ?? p.message)
+            let message = p.message(destination: sshDestination)
+            Text(sshPrompts.error.map { "Response failed: \($0)\n\n\(message)" } ?? message)
         }
         // As SshPromptDialog: each prompt starts with an empty field, so a draft never reaches
         // another prompt (or shows in plain text under a non-secret one).
@@ -119,6 +122,11 @@ struct AddProjectView: View {
             sshPrompts = SSHPrompts.Queue()
             sshClient = nil
             sshAnswer = ""
+            // Paths typed or picked on the previous server mean nothing on this one.
+            browsing = false
+            path = ""
+            parentDir = ""
+            existingPath = nil
         }
         .interactiveDismissDisabled(working)
         .onChange(of: mode) {
@@ -247,6 +255,7 @@ struct AddProjectView: View {
         existingPath = nil
         cloneOutput = ""
         sshClient = client
+        sshDestination = SSHPrompts.destination(cloneURL: repoUrl)
         cloneRun += 1
         let run = cloneRun
         var log = ProjectManagement.CloneLog()
@@ -314,22 +323,20 @@ struct ServerFolderPicker: View {
 
     @Environment(AppModel.self) private var model
     @State private var path: String?
-    @State private var folder: ProjectManagement.Folder?
-    @State private var loading = false
-    @State private var error: String?
+    @State private var browser = FolderBrowser()
 
     var body: some View {
         List {
-            if let error {
+            if let error = browser.error {
                 ErrorAlertBox(message: error)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
-                if folder == nil {
+                if browser.folder == nil {
                     // The start folder (often the default project folder) may not exist yet.
                     Section { row("Home Folder", systemImage: "house") { open("~") } }
                 }
             }
-            if let folder {
+            if let folder = browser.folder {
                 Section {
                     if folder.path != "/" {
                         row("..", systemImage: "arrow.turn.left.up") { open(folder.parentRequest) }
@@ -340,7 +347,7 @@ struct ServerFolderPicker: View {
                 } header: {
                     Text(folder.path).textStyle(.caption).font(.system(.caption, design: .monospaced)).textCase(nil)
                 }
-            } else if error == nil {
+            } else if browser.error == nil {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
             }
         }
@@ -350,12 +357,16 @@ struct ServerFolderPicker: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Select") { if let p = folder?.path { onPick(p) } }
+                Button("Select") { if let p = browser.selectable { onPick(p) } }
                     // As DirectoryPickerModal: no pick while a folder loads or after it failed.
-                    .disabled(loading || folder == nil)
+                    .disabled(browser.selectable == nil)
             }
         }
-        .task(id: path ?? start) { await load(path ?? start) }
+        // As DirectoryPickerModal reloads for a new live API: another server lists from the start.
+        .onChange(of: model.servers.currentID) { path = nil }
+        .task(id: [model.servers.currentID ?? "", path ?? start]) {
+            await browser.load(path ?? start, client: model.servers.currentClient, server: model.servers.currentID)
+        }
     }
 
     private func row(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
@@ -371,20 +382,4 @@ struct ServerFolderPicker: View {
     }
 
     private func open(_ next: String) { path = next }
-
-    private func load(_ target: String) async {
-        guard let client = model.servers.currentClient else { folder = nil; error = "Not connected to server"; return }
-        loading = true
-        do {
-            let listed = try await ProjectManagement.listDirectory(client, path: target)
-            guard !Task.isCancelled else { return }
-            folder = listed
-            error = nil
-        } catch {
-            guard !Task.isCancelled else { return }
-            folder = nil
-            self.error = error.localizedDescription
-        }
-        loading = false
-    }
 }
