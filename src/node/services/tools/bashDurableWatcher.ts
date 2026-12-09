@@ -13,7 +13,7 @@ import type { z } from "zod";
 import type { SandboxApproval } from "./bashSandbox";
 import { toWatcherTaskId } from "./taskId";
 
-type BashMonitorArgs = NonNullable<z.infer<typeof TOOL_DEFINITIONS.bash.schema>["monitor"]>;
+export type BashMonitorArgs = NonNullable<z.infer<typeof TOOL_DEFINITIONS.bash.schema>["monitor"]>;
 
 export const DEFAULT_WATCHER_EXPIRY_SECS = 7 * 24 * 3600;
 export const DEFAULT_WATCHER_WAKE_CAP_PER_DAY = 24;
@@ -42,16 +42,21 @@ function expiresAt(expiresInSecs: number | null | undefined, now: number): strin
   return secs === 0 ? null : new Date(now + secs * 1000).toISOString();
 }
 
-function filterError(filter: string): string | null {
+export function compileMonitorFilter(filter: string): { pattern: RegExp } | { error: string } {
   try {
-    new RegExp(filter);
-    return null;
+    return { pattern: new RegExp(filter) };
   } catch (error) {
-    return `Invalid monitor filter regex: ${getErrorMessage(error)}`;
+    return { error: `Invalid monitor filter regex: ${getErrorMessage(error)}` };
   }
 }
 
-function monitorSpec(monitor: BashMonitorArgs) {
+function filterError(filter: string): string | null {
+  const compiled = compileMonitorFilter(filter);
+  return "error" in compiled ? compiled.error : null;
+}
+
+/** A bash monitor argument with its defaults applied. */
+export function monitorSpec(monitor: BashMonitorArgs) {
   return {
     filter: monitor.filter,
     filterExclude: monitor.filter_exclude ?? false,

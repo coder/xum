@@ -1,5 +1,4 @@
 import { tool } from "ai";
-import type { z } from "zod";
 import { clockOf, nodeClock } from "@/node/utils/hostClock";
 import assert from "node:assert/strict";
 // NOTE: We avoid readline; consume Web Streams directly to prevent race conditions
@@ -27,7 +26,12 @@ import { toBashTaskId } from "./taskId";
 import { migrateToBackground } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { resolveBashLaunchEnv } from "./bashLaunchEnv";
-import { armDurableWatcher } from "./bashDurableWatcher";
+import {
+  armDurableWatcher,
+  type BashMonitorArgs,
+  compileMonitorFilter,
+  monitorSpec,
+} from "./bashDurableWatcher";
 import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -1180,7 +1184,6 @@ function backgroundTimeoutSecs(requested: number | null | undefined): number | u
   return requested ?? undefined;
 }
 
-type BashMonitorArgs = NonNullable<z.infer<typeof TOOL_DEFINITIONS.bash.schema>["monitor"]>;
 type BashMonitorResult = NonNullable<
   Extract<BashToolResult, { success: true; taskId: string }>["monitor"]
 >;
@@ -1196,29 +1199,16 @@ function resolveBackgroundMonitor(
   | { monitorConfig?: BackgroundProcessMonitorConfig; monitorResult?: BashMonitorResult }
   | { error: string } {
   if (monitor == null) return {};
-  let pattern: RegExp;
-  try {
-    pattern = new RegExp(monitor.filter);
-  } catch (error) {
-    return { error: `Invalid monitor filter regex: ${getErrorMessage(error)}` };
-  }
-  const filterExclude = monitor.filter_exclude ?? false;
-  const cooldownMs = monitor.cooldown_ms ?? 1000;
-  const wakeOnExit = monitor.wake_on_exit ?? true;
+  const compiled = compileMonitorFilter(monitor.filter);
+  if ("error" in compiled) return compiled;
+  const { filterExclude, ...spec } = monitorSpec(monitor);
   return {
-    monitorConfig: {
-      filter: monitor.filter,
-      pattern,
-      exclude: filterExclude,
-      cooldownMs,
-      wakeOnExit,
-      ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-    },
+    monitorConfig: { ...spec, pattern: compiled.pattern, exclude: filterExclude },
     monitorResult: {
       filter: monitor.filter,
       filter_exclude: filterExclude,
-      cooldown_ms: cooldownMs,
-      wake_on_exit: wakeOnExit,
+      cooldown_ms: spec.cooldownMs,
+      wake_on_exit: spec.wakeOnExit,
       ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
     },
   };
