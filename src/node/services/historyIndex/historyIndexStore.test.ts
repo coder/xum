@@ -75,6 +75,21 @@ const catchUp = (...workspaceIds: string[]) =>
   store.catchUp(scopeOf(...workspaceIds), 60_000).coverage;
 const seqOf = (message: MuxMessage) => message.metadata?.historySequence;
 
+/**
+ * The WAL file cut after each commit: what another connection reads at that commit. The WAL
+ * format (sqlite.org/fileformat.html): a 32-byte header holding the page size at byte 8, then
+ * frames of a 24-byte header and one page, whose bytes 4..8 are non-zero on a commit frame.
+ */
+function walCommitPrefixes(walPath: string): Buffer[] {
+  const wal = fs.readFileSync(walPath);
+  const frameBytes = 24 + wal.readUInt32BE(8);
+  const prefixes: Buffer[] = [];
+  for (let end = 32 + frameBytes; end <= wal.length; end += frameBytes) {
+    if (wal.readUInt32BE(end - frameBytes + 4) !== 0) prefixes.push(wal.subarray(0, end));
+  }
+  return prefixes;
+}
+
 describe("HistoryIndexStore catch-up", () => {
   test("indexes appended rows and skips unchanged sessions", async () => {
     const first = await say("ws", "m1", "the server.lock file was stale");
@@ -365,6 +380,30 @@ describe("HistoryIndexStore catch-up", () => {
     }
     expect((await fs.promises.stat(dbPath)).ino).toBe(inode);
     expect(search(["ws"], "live index")).toHaveLength(1);
+  });
+
+  // A second backend on the same XUM_ROOT opens the index while this one creates it. Each commit
+  // the creator makes is a state that open can land on, whatever the timing.
+  test("an open at any point of another connection's creation keeps the index file", async () => {
+    const creatingPath = path.join(path.dirname(dbPath), "creating.sqlite");
+    const creator = HistoryIndexStore.open(creatingPath);
+    try {
+      const prefixes = walCommitPrefixes(`${creatingPath}-wal`);
+      expect(prefixes.length).toBeGreaterThan(0);
+      for (const [i, prefix] of prefixes.entries()) {
+        const seen = path.join(path.dirname(dbPath), `seen-${i}.sqlite`);
+        await fs.promises.copyFile(creatingPath, seen);
+        await fs.promises.writeFile(`${seen}-wal`, prefix);
+        const inode = (await fs.promises.stat(seen)).ino;
+        HistoryIndexStore.open(seen).close();
+        expect({ commit: i, inode: (await fs.promises.stat(seen)).ino }).toEqual({
+          commit: i,
+          inode,
+        });
+      }
+    } finally {
+      creator.close();
+    }
   });
 
   test("a deleted database file is rebuilt", async () => {
