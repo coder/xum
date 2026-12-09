@@ -110,6 +110,8 @@ const DECISION =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (recommendations approved), applied by the oracle program lead under his delegation, 2026-12-08";
 const LEAD =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
+const LEAD_LATER =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 
 const L1 = "the next request repeats the last";
 const L2 = "steps only append";
@@ -1140,8 +1142,8 @@ oracleProperty({
   law: {
     statement:
       "For every chat and every boundary (a new user message, a resume after a Stop, a resume or a new message after a provider error), the first request rebuilt from chat.jsonl has the system prompt and tools section of the last request the turn sent, and its messages are that request's messages, then that request's response (nothing for an empty reply or a provider error), then only the user rows that arrived since that request read history (a row that arrived while it was built, then the new user row; no row that exists for the UI only), after the normalization list (cache markers, Anthropic's default caller, the OpenAI reference form, an OpenAI message's phase).",
-    authority: `${AUTHORITY_REPEAT} ${DECIDED} ${LEAD}: L1 compares the system prompt and the tools section too (promptCachePrefix.inTurnVsRebuild.test.ts:375); an OpenAI message's phase is normalized, since a live rebuild that sent a message without the phase its in-turn request sent still cached that request's whole prefix (10,147 tokens).`,
-    limits: `${SERVER_TOOL_LIMIT} An agent or model switch and a tool-set change rebuild the system prompt and tools on purpose, and are not generated. Compaction and a new context window start cold on purpose and are not generated. Instruction-file, skill-index and tool-instruction changes inside a segment are not generated, nor is a thinking-level change between turns. A live cache hit is not observed.`,
+    authority: `${AUTHORITY_REPEAT} ${DECIDED} ${LEAD}: L1 compares the system prompt and the tools section too (promptCachePrefix.inTurnVsRebuild.test.ts:375); an OpenAI message's phase is normalized, since a live rebuild that sent a message without the phase its in-turn request sent still cached that request's whole prefix (10,147 tokens). ${LEAD_LATER}: a thinking-level change between turns changes the request on purpose, like a model switch, and is not generated.`,
+    limits: `${SERVER_TOOL_LIMIT} An agent or model switch and a tool-set change rebuild the system prompt and tools on purpose, and are not generated. Compaction and a new context window start cold on purpose and are not generated. Instruction-file, skill-index and tool-instruction changes inside a segment are not generated, nor is a thinking-level change between turns: the driver builds with assemblePromptPayload, below TurnRequestBuilder's thinking fold and its rebuild after sequencing, and aiService.test.ts judges what those rebuilds record ("a thinking fold's rebuild marks the partial row it sends [CONTINUE] after", "an admitted turn records the MCP Apps context anchor once its user row is sequenced"). A live cache hit is not observed.`,
   },
   histories: generated(
     [
