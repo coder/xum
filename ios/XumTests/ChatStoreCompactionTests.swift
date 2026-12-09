@@ -56,6 +56,76 @@ struct ChatStoreCompactionTests {
         #expect(!s.hasOlder)
     }
 
+    /// Issue #8399: "Compact & retry" resends the failed turn's user message as the compaction's
+    /// follow-up (useCompactAndRetry.ts), not a plain compaction.
+    @Test func compactRetryResendsTheFailedTurnsUserMessage() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(row("u", role: "user", seq: 0, text: "List the build targets"))
+        s.apply(row("a", role: "assistant", seq: 1, text: "",
+                    metadata: ["error": "Context length exceeded", "errorType": "context_exceeded"]))
+        let task = Task { await s.compactAndRetry(options: ["model": "m1"]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["text"]?.string == "List the build targets")
+        server.finishSend()
+        _ = await task.result
+    }
+
+    @Test func compactRetryCarriesTheUserRowsFiles() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(["type": "message", "id": "u", "role": "user", "metadata": ["historySequence": 0],
+                 "parts": [["type": "text", "text": .string("What is in this shot?")],
+                           ["type": "file", "url": .string("data:image/png;base64,AA"),
+                            "mediaType": .string("image/png"), "filename": .string("shot.png")]]])
+        s.apply(row("a", role: "assistant", seq: 1, text: "",
+                    metadata: ["error": "Context length exceeded", "errorType": "context_exceeded"]))
+        let task = Task { await s.compactAndRetry(options: ["model": "m1"]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["text"]?.string == "What is in this shot?")
+        let part = try #require(followUp["fileParts"]?.array?.first)
+        #expect(part["url"]?.string == "data:image/png;base64,AA")
+        #expect(part["filename"]?.string == "shot.png")
+        server.finishSend()
+        _ = await task.result
+    }
+
+    /// No user row to resend (an error before any message): compact only, like the web's fallback.
+    @Test func compactRetryWithoutAUserRowCompactsWithoutAFollowUp() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let task = Task { await s.compactAndRetry(options: [:]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        #expect(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"] == nil)
+        server.finishSend()
+        _ = await task.result
+    }
+
+    /// A compaction request row is never the trigger (the web's findTriggerUserMessage skips it).
+    @Test func compactRetrySkipsCompactionRequestRows() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(row("u", role: "user", seq: 0, text: "List the build targets"))
+        s.apply(row("req", role: "user", seq: 2, text: "Summarize this conversation…",
+                    metadata: ["synthetic": true, "muxMetadata": ["type": "compaction-request", "rawCommand": "/compact"]]))
+        let task = Task { await s.compactAndRetry(options: [:]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["text"]?.string == "List the build targets")
+        server.finishSend()
+        _ = await task.result
+    }
+
     @Test func attachmentOnlyMessageKeepsItsFiles() {
         let s = store()
         s.apply(["type": "message", "id": "u", "role": "user", "metadata": ["historySequence": 0],

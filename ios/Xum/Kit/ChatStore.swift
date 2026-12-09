@@ -1535,6 +1535,16 @@ final class ChatStore {
     }
 
     private var compacting = false
+
+    /// The web's "Compact & retry" (src/browser/hooks/useCompactAndRetry.ts): compacts, then the
+    /// failed turn runs again because the compaction carries a follow-up built from its trigger
+    /// user message (the latest user row; a compaction request row is never the trigger).
+    func compactAndRetry(options: [String: JSONValue]) async {
+        let source = messages.last(where: { $0.role == .user && $0.compaction == nil })
+        await compact(maxOutputTokens: nil, model: nil, continueMessage: source?.text, typed: "",
+                      attachments: source?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
+                      options: options, fromComposer: false)
+    }
     /// Changes when a compaction request or summary row arrives.
     private var compactionMarker: [String] {
         rows.compactMap { m in
