@@ -541,10 +541,16 @@ function scriptOf(turn: TurnPlan): ScriptEntry[] {
 }
 
 /**
- * Settles once the engine has applied every block `step` streams: each text delta, each finished
- * reasoning block's end, and the delta of a thinking block the Stop cuts.
+ * Settles once the engine has applied every block the turn's last step streams: each text delta,
+ * each finished reasoning block's end, and the delta of a thinking block the Stop cuts. Only that
+ * step's events count: every earlier step ends with a finish-step, which emits usage-delta before
+ * the next step's first block, and an earlier step's text or reasoning would otherwise settle the
+ * count before the last step's blocks arrive.
  */
-function appliedSignal(streamManager: StreamManager, step: StepPlan): Promise<void> {
+function appliedSignal(streamManager: StreamManager, turn: TurnPlan): Promise<void> {
+  const step = turn.steps[turn.steps.length - 1];
+  const earlierSteps = turn.steps.length - 1;
+  let finishedSteps = 0;
   const owed = { "stream-delta": 0, "reasoning-end": 0, "reasoning-delta": 0 };
   for (const part of step.parts) {
     if (part.type === "text") owed["stream-delta"] += 1;
@@ -556,8 +562,12 @@ function appliedSignal(streamManager: StreamManager, step: StepPlan): Promise<vo
     const check = () => {
       if (Object.values(owed).every((count) => count <= 0)) resolve();
     };
+    onTurnEngineEvent(streamManager, "usage-delta", () => {
+      finishedSteps += 1;
+    });
     for (const type of Object.keys(owed) as (keyof typeof owed)[]) {
       onTurnEngineEvent(streamManager, type, () => {
+        if (finishedSteps < earlierSteps) return;
         owed[type] -= 1;
         check();
       });
@@ -632,8 +642,7 @@ async function runTurn(
   // A Stop lands once every block the hanging step streamed has reached the turn's parts, so
   // what the row keeps is a function of the plan: each text delta and each reasoning block's end
   // is an engine event, and the step streams them in order.
-  const hangStep = turn.ending.kind === "stop" ? turn.steps[turn.steps.length - 1] : null;
-  const applied = hangStep == null ? null : appliedSignal(streamManager, hangStep);
+  const applied = turn.ending.kind === "stop" ? appliedSignal(streamManager, turn) : null;
   let error: string | null = null;
   const started = await streamManager.startStream(options);
   if (!started.success) {
