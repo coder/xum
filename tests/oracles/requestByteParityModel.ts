@@ -299,10 +299,13 @@ export interface ChatPlan {
   turns: TurnPlan[];
 }
 
+// A 400 ending is a request the provider rejects for good. It must not read as a rejected thinking
+// signature: the engine repairs that one by stripping thinking and sending again (a repaired step
+// draws it instead, SIGNATURE_ERROR).
 const ERROR_MESSAGES: Record<number, string> = {
   500: "internal error",
   529: "overloaded",
-  400: "messages.1.content.0: Invalid `signature` in `thinking` block",
+  400: "messages: roles must alternate between user and assistant",
 };
 
 function reasoningParts(
@@ -753,15 +756,38 @@ export function responseEntries(plan: ChatPlan, step: StepPlan): Entry[] {
   return entries;
 }
 
+/** A part that makes a stopped or failed turn's row worth keeping. */
+const keepsRow = (part: PartPlan): boolean =>
+  part.type === "call" ||
+  part.type === "search" ||
+  ((part.type === "text" || part.type === "thinking") && part.text.trim() !== "");
+
 /**
- * A reply with no text that reaches a request is empty, and an empty reply is dropped whole
- * (decision D8: the user row after it then joins the earlier user message as its own block).
+ * True when the turn's row keeps what it streamed. A complete turn writes its reply. A stopped or
+ * failed turn's partial is committed only when it holds text, thinking text or a finished call
+ * (historyService.ts, commitPartial and hasCommitWorthyParts), so a row of blank text and redacted
+ * blocks keeps nothing.
+ */
+function rowKept(turn: TurnPlan): boolean {
+  if (turn.ending.kind === "complete") return true;
+  const streamed = turn.ending.kind === "error" ? turn.steps.slice(0, -1) : turn.steps;
+  return streamed.some((step) => step.parts.some(keepsRow));
+}
+
+/**
+ * The entries a turn's final reply adds to the next request. A reply with no text that reaches a
+ * request is empty, and an empty reply is dropped whole (decision D8: the user row after it then
+ * joins the earlier user message as its own block). Anthropic with thinking keeps a reply that is
+ * only thinking: "The Extended Thinking API requires thinking blocks to be present in message
+ * history" (modelMessageTransform.ts, filterEmptyAssistantMessages).
  */
 export function finalResponseEntries(plan: ChatPlan, turn: TurnPlan): Entry[] {
-  if (turn.ending.kind === "error") return [];
+  if (turn.ending.kind === "error" || !rowKept(turn)) return [];
   const final = turn.steps[turn.steps.length - 1];
+  const entries = responseEntries(plan, final);
   const hasText = final.parts.some((part) => part.type === "text" && part.sent != null);
-  return hasText ? responseEntries(plan, final) : [];
+  const keptThinking = plan.wire === "anthropic" && entries.some(isThinking);
+  return hasText || keptThinking ? entries : [];
 }
 
 /** The history sequence of turn `t`'s user row: every turn writes its user row, then one assistant row. */
@@ -776,12 +802,20 @@ export function userRowSequence(plan: ChatPlan, t: number): number {
  * streamed nothing; an errored reply with no content is deleted (historyService.ts, "empty
  * errored reply"), and a row with nothing sendable leaves the request: no block at all, or on
  * OpenAI reasoning alone, which OpenAI rejects without the item after it (decision P-DQ4).
+ * Anthropic with thinking keeps a row that is only thinking (filterEmptyAssistantMessages), even a
+ * block the Stop cut, which renders nothing: the row is still there for the sentinel to follow.
  */
 function rowReachesRequest(plan: ChatPlan, turn: TurnPlan): boolean {
+  if (!rowKept(turn)) return false;
   const streamed = turn.ending.kind === "error" ? turn.steps.slice(0, -1) : turn.steps;
-  return streamed
+  const anthropic = plan.wire === "anthropic";
+  const sendable = streamed
     .flatMap((step) => responseEntries(plan, step))
-    .some((entry) => plan.wire === "anthropic" || !isThinking(entry));
+    .some((entry) => anthropic || !isThinking(entry));
+  const thinking = streamed.some((step) =>
+    step.parts.some((part) => part.type === "thinking" || part.type === "redacted")
+  );
+  return sendable || (anthropic && thinking);
 }
 
 /**
