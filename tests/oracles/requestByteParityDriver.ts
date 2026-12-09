@@ -493,9 +493,15 @@ function steppingClock(): HostClock {
   };
 }
 
+/**
+ * A chat.jsonl write production refused (aiService fails the turn there): driveChat records it as
+ * the turn's error and stops, so a law judges it instead of the run crashing.
+ */
+class HistoryWriteError extends Error {}
+
 async function appendRow(session: Session, message: MuxMessage): Promise<void> {
   const result = await session.historyService.appendToHistory(WORKSPACE_ID, message);
-  if (!result.success) throw new Error(`append ${message.id}: ${result.error}`);
+  if (!result.success) throw new HistoryWriteError(`append ${message.id}: ${result.error}`);
   session.next = (message.metadata?.historySequence ?? session.next) + 1;
 }
 
@@ -692,7 +698,7 @@ async function runTurn(
     metadata: { historySequence, partial: true, model: modelString },
     parts: [],
   });
-  if (!placeholder.success) throw new Error(`append placeholder: ${placeholder.error}`);
+  if (!placeholder.success) throw new HistoryWriteError(`append placeholder: ${placeholder.error}`);
   session.next = historySequence + 1;
   const streamManager = createStreamManagerForTests(session.historyService, {
     toolCallDisplayRegistry: registry,
@@ -754,7 +760,7 @@ async function runTurn(
 /**
  * Runs the plan's chat. Checkpoints, per turn t: `build t` (the live build and the reload build
  * of the turn's first request, as data), `sent t` (every request body the turn sent, in order),
- * `turn t` (the turn's start or stream error, or null).
+ * `turn t` (the turn's start error, or a chat.jsonl write production refused, or null).
  */
 export async function driveChat(
   plan: ChatPlan,
@@ -789,24 +795,30 @@ export async function driveChat(
       await files.promises.appendFile(path.join(dir, "chat.jsonl"), lines);
     }
     for (const turn of plan.turns) {
-      if (turn.workflow) await appendWorkflowCommand(session);
-      if (turn.start === "message") await appendUser(session, turn);
-      // aiService commits the partial row before it builds the request.
-      await historyService.commitPartial(WORKSPACE_ID);
-      const live = await build(historyService, plan, tools, turn.context, true);
-      // A reload: a fresh HistoryService over the same files, built the same way.
-      const reloaded = await build(
-        new HistoryService(config, files, locks),
-        plan,
-        tools,
-        turn.context,
-        false
-      );
-      observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
-      if ("threw" in live) return;
-      const { bodies, error } = await runTurn(session, provider, plan, turn, registry, live);
-      observe(`sent ${turn.index}`, bodies);
-      observe(`turn ${turn.index}`, error);
+      try {
+        if (turn.workflow) await appendWorkflowCommand(session);
+        if (turn.start === "message") await appendUser(session, turn);
+        // aiService commits the partial row before it builds the request.
+        await historyService.commitPartial(WORKSPACE_ID);
+        const live = await build(historyService, plan, tools, turn.context, true);
+        // A reload: a fresh HistoryService over the same files, built the same way.
+        const reloaded = await build(
+          new HistoryService(config, files, locks),
+          plan,
+          tools,
+          turn.context,
+          false
+        );
+        observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
+        if ("threw" in live) return;
+        const { bodies, error } = await runTurn(session, provider, plan, turn, registry, live);
+        observe(`sent ${turn.index}`, bodies);
+        observe(`turn ${turn.index}`, error);
+      } catch (error) {
+        if (!(error instanceof HistoryWriteError)) throw error;
+        observe(`turn ${turn.index}`, error.message);
+        return;
+      }
     }
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
