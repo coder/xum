@@ -369,7 +369,9 @@ struct TranscriptCollectionTests {
             let tool: ToolCall
             let onReport: () -> Void
             var body: some View {
-                ToolGroupCard(tools: [tool], revealedTool: request, isLatestTurn: false)
+                // A second call keeps the header, so the card starts collapsed.
+                ToolGroupCard(tools: [tool, ToolCall(id: "tc-repeat-2", name: "bash", input: ["script": "pwd"], output: nil, state: .done)],
+                              revealedTool: request, isLatestTurn: false)
                     .coordinateSpace(name: TranscriptRowSpace.name)
                     .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { id, frame in
                         if id == "tc-repeat", frame.height > 0 { onReport() }
