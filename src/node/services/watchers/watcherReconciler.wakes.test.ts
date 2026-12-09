@@ -1,3 +1,6 @@
+import * as fsPromises from "node:fs/promises";
+import * as path from "node:path";
+
 import { describe, expect, spyOn, test } from "bun:test";
 
 import {
@@ -12,7 +15,7 @@ import { WATCHER_MAX_FAILURES } from "./watcherRunPolicy";
 
 setUpTempRoot();
 
-describe("WatcherReconciler end wakes", () => {
+describe("WatcherReconciler end and scheduled-check wakes", () => {
   test("a keep-alive watcher whose script keeps failing ends and wakes the agent once", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
@@ -55,6 +58,49 @@ describe("WatcherReconciler end wakes", () => {
     expect(h.wakes).toHaveLength(1);
     expect(h.offeredWakes).toEqual([[{ watcher: "ci", kind: "ended", cause: "unsupported_host" }]]);
     expect(h.timeline).toEqual(["failed: unsupported host"]);
+  });
+
+  test("a scheduled check wakes with only the matched lines of its run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 60 }));
+    expect(h.launches).toEqual([]);
+
+    h.setNow(T0 + 61_000);
+    await h.reconciler.reconcile(WORKSPACE);
+    expect(h.launches).toEqual(["bash_ci_1"]);
+
+    const proc = h.processes.procs.get("bash_ci_1")!;
+    await fsPromises.writeFile(
+      path.join(proc.outputDir, "output.log"),
+      "ok build 1\nFAIL test a\nok build 2\nFAIL test b\n"
+    );
+    h.processes.exit("bash_ci_1", 0);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]).toContain("FAIL test a\nFAIL test b");
+    expect(h.wakes[0]).not.toContain("ok build");
+    // The check stays armed for its next run.
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.nextRunAt).toBe(new Date(T0 + 121_000).toISOString());
+  });
+
+  test("a scheduled check wakes only when its matched lines change, and again after a run without one", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 60 }));
+    const outputs = ["FAIL build\n", "ok\nFAIL build\n", "ok\n", "FAIL build\n", "FAIL lint\n"];
+    for (const [index, output] of outputs.entries()) {
+      const run = index + 1;
+      h.setNow(T0 + run * 61_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      const proc = h.processes.procs.get(`bash_ci_${run}`)!;
+      await fsPromises.writeFile(path.join(proc.outputDir, "output.log"), output);
+      h.processes.exit(`bash_ci_${run}`, 0);
+      await h.reconciler.reconcile(WORKSPACE);
+    }
+
+    expect(h.launches).toHaveLength(outputs.length);
+    expect(h.wakes.map((wake) => /in run (\d+)/.exec(wake)?.[1])).toEqual(["1", "4", "5"]);
   });
 
   test("a pass in flight at shutdown offers no owed wake", async () => {

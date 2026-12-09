@@ -31,7 +31,13 @@ import type {
   WatcherStore,
   WatcherWake,
 } from "./watcherStore";
-import { countDeliveredWake, newWake } from "./watcherWakeLedger";
+import {
+  addOwedWake,
+  countDeliveredWake,
+  matchedDigest,
+  newWake,
+  readMatchedLines,
+} from "./watcherWakeLedger";
 import {
   buildWatcherWakeMetadata,
   buildWatcherWakePrompt,
@@ -348,7 +354,11 @@ export class WatcherReconciler {
       await this.retrySoon(workspaceId, record, now);
       return;
     }
-    await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
+    const lastDigest =
+      record.spec.everySecs != null
+        ? await this.oweChangedMatch(workspaceId, record, proc)
+        : record.status.lastDigest;
+    await this.patchStatus(workspaceId, record.name, () => ({ run: undefined, lastDigest }));
     const healthy = keptAliveHealthy(record.spec, upMs);
     await this.afterRun(
       workspaceId,
@@ -356,6 +366,23 @@ export class WatcherReconciler {
       proc.exitCode ?? -1,
       now
     );
+  }
+
+  /**
+   * A scheduled check prints the present state each run: only a change needs the agent. Returns
+   * the digest of this run's matched lines.
+   */
+  private async oweChangedMatch(
+    workspaceId: string,
+    record: WatcherRecord,
+    proc: BackgroundProcess
+  ): Promise<string | undefined> {
+    const matched = await readMatchedLines(proc.handle, record.spec);
+    const digest = matchedDigest(matched);
+    if (digest != null && digest !== record.status.lastDigest) {
+      await this.owe(workspaceId, record, "match", matched);
+    }
+    return digest;
   }
 
   /** A run that Xum interrupted is not counted: the watcher runs again soon. */
@@ -476,6 +503,24 @@ export class WatcherReconciler {
   ): Promise<BackgroundProcess | null> {
     const proc = await this.deps.processes.getProcess(run.processId);
     return proc?.workspaceId === workspaceId && proc.outputDir === run.outputDir ? proc : null;
+  }
+
+  private async owe(
+    workspaceId: string,
+    record: WatcherRecord,
+    kind: WatcherWake["kind"],
+    lines: readonly string[],
+    extraDropped = 0
+  ): Promise<void> {
+    await this.deps.store.update(workspaceId, (file) => {
+      addOwedWake(file, record, kind, lines, this.owing(workspaceId, extraDropped));
+    });
+  }
+
+  /** How a wake owed now merges: around the wakes the workspace's delivery in flight offers. */
+  private owing(workspaceId: string, extraDropped: number) {
+    const offered = this.delivering.get(workspaceId) ?? new Set<string>();
+    return { extraDropped, offered, now: this.now() };
   }
 
   /** Offers every owed wake as one turn. A busy workspace keeps them owed for the next pass. */

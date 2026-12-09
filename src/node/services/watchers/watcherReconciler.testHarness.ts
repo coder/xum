@@ -5,6 +5,7 @@ import * as path from "node:path";
 
 import { afterEach, beforeEach } from "bun:test";
 
+import type { BackgroundHandle } from "@/node/runtime/Runtime";
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 
 import { WatcherReconciler, type WatcherWorkspaceState } from "./watcherReconciler";
@@ -24,7 +25,23 @@ type FakeProcess = Pick<
   | "startTime"
   | "terminationRequested"
   | "terminatedByTimeout"
->;
+> & { handle?: Pick<BackgroundHandle, "getOutputFileSize" | "readOutput"> };
+
+/** Reads a fake run's output.log the way a real handle reads it, without its symlink guard. */
+export function fileOutput(outputDir: string): NonNullable<FakeProcess["handle"]> {
+  const log = path.join(outputDir, "output.log");
+  return {
+    getOutputFileSize: async () => (await fsPromises.stat(log).catch(() => null))?.size ?? 0,
+    readOutput: async (offset, maxBytes) => {
+      const bytes = (await fsPromises.readFile(log).catch(() => Buffer.alloc(0))).subarray(
+        offset,
+        maxBytes == null ? undefined : offset + maxBytes
+      );
+      const newOffset = offset + bytes.length;
+      return { content: bytes.toString("utf8"), newOffset, fileSize: newOffset };
+    },
+  };
+}
 
 /** The BackgroundProcessManager surface the reconciler uses, with processes the test drives. */
 class FakeProcesses extends EventEmitter {
@@ -146,6 +163,7 @@ export function createHarness(): Harness {
           workspaceId,
           status: "running",
           outputDir,
+          handle: fileOutput(outputDir),
           watcher: { name: record.name, generation },
           startTime: now,
         });
