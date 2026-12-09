@@ -210,6 +210,8 @@ function openaiEvents(entry: { step: StepPlan; turn: number }, finished: boolean
     },
   ];
   let outputIndex = 0;
+  // As OpenAI streams it: a message before the step's calls is commentary.
+  const phase = step.parts.some((part) => part.type === "call") ? "commentary" : "final_answer";
   for (const part of step.parts) {
     if (part.type === "thinking") {
       const item = {
@@ -244,7 +246,7 @@ function openaiEvents(entry: { step: StepPlan; turn: number }, finished: boolean
         {
           type: "response.output_item.added",
           output_index: outputIndex,
-          item: { type: "message", id: part.itemId, role: "assistant", content: [] },
+          item: { type: "message", id: part.itemId, role: "assistant", phase, content: [] },
         },
         {
           type: "response.output_text.delta",
@@ -261,6 +263,7 @@ function openaiEvents(entry: { step: StepPlan; turn: number }, finished: boolean
             id: part.itemId,
             role: "assistant",
             status: "completed",
+            phase,
             content: [{ type: "output_text", text: part.text, annotations: [] }],
           },
         }

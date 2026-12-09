@@ -582,7 +582,8 @@ const isObject = (value: unknown): value is Json =>
  * The fixed normalization list. Cache markers sit on the last blocks of each request, so they
  * move as a request grows. Anthropic's `caller: {type: "direct"}` is the default caller the API
  * renders the same way whether it is written or not (promptCachePrefix.ts:403-408). OpenAI item
- * ids are references, never rendered tokens (decision D1).
+ * ids are references, never rendered tokens (decision D1). An OpenAI message's `phase` is not
+ * compared (openaiEntries).
  */
 function withoutMarkers(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutMarkers);
@@ -639,7 +640,10 @@ function openaiEntries(plan: ChatPlan, input: unknown[]): Entry[] {
       entries.push({ role: "user", block: raw });
       continue;
     }
-    const { id: itemId, ...item } = raw;
+    // A message's `phase` ("commentary", "final_answer") is normalized: a live rebuild that sent
+    // a message without the phase its in-turn request sent still cached that request's whole
+    // prefix (10,147 tokens, gpt-6-luna), decision by the oracle program lead.
+    const { id: itemId, phase: _phase, ...item } = raw;
     if (item.role === "developer" || item.role === "system") continue;
     if (item.type === "item_reference") {
       entries.push(referenced(plan, String(itemId)));

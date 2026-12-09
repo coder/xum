@@ -45,23 +45,25 @@
  * user rows arrived; from it the model renders the last response and the new user row in each
  * wire's documented form, and predicts the conversation. The captured bytes say what each turn
  * sent. A fixed normalization list stands between the two: cache markers, Anthropic's default
- * `caller`, and the OpenAI reference form (an `item_reference` equals the output item it names,
- * and item ids are not rendered). The driver runs each chat through the real StreamManager, the
- * real SDK providers behind a fake fetch, a real HistoryService, and assemblePromptPayload at each
- * turn's start, and records every body, a reload's build, and every error. Chats mix thinking
- * (signed, redacted, cut by a Stop), text, parallel calls, 21 tool kinds, user images, MCP Apps
- * context and item-id tags, `/workflow` commands between turns (UI-only rows), and rows that
- * arrive while a request is built, on Anthropic Messages and on OpenAI Responses with `store`
- * unset or false; each turn ends complete, stopped, or with a 500, 529 or 400, and the next begins with a
- * user row or a resume. Constructed histories put each known break into every campaign.
+ * `caller`, the OpenAI reference form (an `item_reference` equals the output item it names, and
+ * item ids are not rendered), and an OpenAI message's `phase`. The driver runs each chat through
+ * the real StreamManager, the real SDK providers behind a fake fetch, a real HistoryService, and
+ * assemblePromptPayload at each turn's start, and records every body, a reload's build, and every
+ * error. Chats mix thinking (signed, redacted, cut by a Stop), text, parallel calls, 21 tool
+ * kinds, user images, MCP Apps context and item-id tags, `/workflow` commands between turns
+ * (UI-only rows), and rows that arrive while a request is built, on Anthropic Messages and on
+ * OpenAI Responses with `store` unset or false; each turn ends complete, stopped, or with a 500,
+ * 529 or 400, and the next begins with a user row or a resume. Constructed histories put each
+ * known break into every campaign.
  *
  * Limits: thinking after an Anthropic native server tool is removed on rebuild for the whole
  * segment (#5887's containment), so the next-request law compares such chats without thinking. An
  * agent or model switch, a tool-set change, compaction and a new context window change the
- * request on purpose and are not generated. Text after a call in one response is outside the
- * documented response order, and Anthropic signs every thinking block it finishes, so neither is
- * generated (a block without a signature appears only where a Stop cuts it). Live cache hits are
- * not observed here.
+ * request on purpose and are not generated, nor are instruction-file, skill-index and
+ * tool-instruction changes inside a segment, or a thinking-level change between turns. Text
+ * after a call in one response is outside the documented response order, and Anthropic signs
+ * every thinking block it finishes, so neither is generated (a block without a signature appears
+ * only where a Stop cuts it). Live cache hits are not observed here.
  */
 
 import {
@@ -985,9 +987,9 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every chat and every boundary (a new user message, a resume after a Stop, a resume or a new message after a provider error), the first request rebuilt from chat.jsonl has the system prompt and tools section of the last request the turn sent, and its messages are that request's messages, then that request's response (nothing for an empty reply or a provider error), then only the user rows that arrived since that request read history (a row that arrived while it was built, then the new user row; no row that exists for the UI only), after the normalization list (cache markers, Anthropic's default caller, the OpenAI reference form).",
-    authority: `${AUTHORITY_REPEAT} ${DECIDED} ${LEAD}: L1 compares the system prompt and the tools section too (promptCachePrefix.inTurnVsRebuild.test.ts:375).`,
-    limits: `${SERVER_TOOL_LIMIT} An agent or model switch and a tool-set change rebuild the system prompt and tools on purpose, and are not generated. Compaction and a new context window start cold on purpose and are not generated. A live cache hit is not observed.`,
+      "For every chat and every boundary (a new user message, a resume after a Stop, a resume or a new message after a provider error), the first request rebuilt from chat.jsonl has the system prompt and tools section of the last request the turn sent, and its messages are that request's messages, then that request's response (nothing for an empty reply or a provider error), then only the user rows that arrived since that request read history (a row that arrived while it was built, then the new user row; no row that exists for the UI only), after the normalization list (cache markers, Anthropic's default caller, the OpenAI reference form, an OpenAI message's phase).",
+    authority: `${AUTHORITY_REPEAT} ${DECIDED} ${LEAD}: L1 compares the system prompt and the tools section too (promptCachePrefix.inTurnVsRebuild.test.ts:375); an OpenAI message's phase is normalized, since a live rebuild that sent a message without the phase its in-turn request sent still cached that request's whole prefix (10,147 tokens).`,
+    limits: `${SERVER_TOOL_LIMIT} An agent or model switch and a tool-set change rebuild the system prompt and tools on purpose, and are not generated. Compaction and a new context window start cold on purpose and are not generated. Instruction-file, skill-index and tool-instruction changes inside a segment are not generated, nor is a thinking-level change between turns. A live cache hit is not observed.`,
   },
   histories: generated(
     [
