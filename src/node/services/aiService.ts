@@ -1,4 +1,8 @@
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
+import {
+  durableWatcherArmInput,
+  type ArmDurableWatcherInput,
+} from "@/node/services/tools/bashDurableWatcher";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
 import { secretsToRecord } from "@/common/types/secrets";
 import { eventSpine, type RequestAssemblySnapshot } from "./events/eventSpine";
@@ -758,8 +762,23 @@ export class AIService extends EventEmitter {
       aiService: this,
       historyService: this.historyService,
       sessionsDir: this.config.sessionsDir,
+      armDurableWatcher: (workspaceId, input) => this.armMockDurableWatcher(workspaceId, input),
     });
     this.streamManager.setMockStreamLifecycle(this.mockAiStreamPlayer);
+  }
+
+  /** A mock durable watcher call arms a real watcher in the workspace checkout. */
+  private async armMockDurableWatcher(
+    workspaceId: string,
+    input: ArmDurableWatcherInput
+  ): Promise<void> {
+    const watchers = this.turnRequestBuilderBindings.watchers;
+    const metadata = await this.getWorkspaceMetadata(workspaceId);
+    if (watchers == null || !metadata.success) return;
+    const cwd = this.runtimeFactory
+      .createRuntimeForWorkspace(metadata.data)
+      .getWorkspacePath(metadata.data.projectPath, metadata.data.name);
+    await watchers.arm(workspaceId, durableWatcherArmInput(cwd, input));
   }
 
   async getWorkspaceMetadata(

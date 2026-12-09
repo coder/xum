@@ -273,6 +273,43 @@ function buildToolReadmeReply(): MockAiRouterReply {
 }
 
 /**
+ * `[mock:tool:durable-watcher]` (a kept-alive watcher) and `[mock:tool:durable-watcher:scheduled]`
+ * (a check every 60 s): a bash call with monitor.durable. Canned calls never run, so the mock
+ * player arms the watcher itself (applyDurableWatcherSideEffect) and UAT or tests/ipc get a real
+ * watcher without a provider.
+ */
+function buildDurableWatcherReply(variant: "keep-alive" | "scheduled"): MockAiRouterReply {
+  const scheduled = variant === "scheduled";
+  const name = scheduled ? "mock-check" : "mock-tail";
+  return {
+    assistantText: `Armed the durable watcher ${name}.`,
+    toolCalls: [
+      {
+        toolCallId: `tool-bash-durable-${variant}`,
+        toolName: "bash",
+        args: {
+          script: scheduled
+            ? "echo mock watcher check"
+            : "while true; do echo mock watcher tick; sleep 30; done",
+          display_name: name,
+          run_in_background: true,
+          monitor: {
+            filter: scheduled ? "check" : "tick",
+            durable: scheduled ? { every_secs: 60 } : {},
+          },
+        },
+        result: {
+          success: true,
+          output: `Watcher "${name}" saved.`,
+          exitCode: 0,
+          wall_duration_ms: 0,
+        },
+      },
+    ],
+  };
+}
+
+/**
  * `[mock:todo-nudge]`: a turn that writes a TODO list, finishes one item and ends with one item
  * still pending. The mock player writes the list to disk like the real tool, so Xum sends its
  * real turn-end TODO nudge after this turn (needsTodoTurnEndNudge).
@@ -573,6 +610,15 @@ const defaultHandlers: MockAiRouterHandler[] = [
       hasMockMarker(request.latestUserText, "tool:file-read") ||
       normalizeText(request.latestUserText) === "what's in readme.md?",
     respond: () => buildToolReadmeReply(),
+  },
+  {
+    // Before the plain marker, which is a prefix of this one.
+    match: (request) => hasMockMarker(request.latestUserText, "tool:durable-watcher:scheduled"),
+    respond: () => buildDurableWatcherReply("scheduled"),
+  },
+  {
+    match: (request) => hasMockMarker(request.latestUserText, "tool:durable-watcher"),
+    respond: () => buildDurableWatcherReply("keep-alive"),
   },
   {
     match: (request) => hasMockMarker(request.latestUserText, "todo-nudge"),

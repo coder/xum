@@ -23,7 +23,8 @@ import type {
 } from "./mockAiEventTypes";
 import { MockAiRouter } from "./mockAiRouter";
 import { setTodosForSessionDir } from "@/node/services/tools/todo";
-import type { TodoItem } from "@/common/types/tools";
+import type { BashToolArgs, TodoItem } from "@/common/types/tools";
+import type { ArmDurableWatcherInput } from "@/node/services/tools/bashDurableWatcher";
 import * as path from "node:path";
 import { buildMockStreamEventsFromReply } from "./mockAiStreamAdapter";
 import type {
@@ -148,14 +149,39 @@ function writtenTodoList(
   event: Extract<MockAssistantEvent, { kind: "tool-end" }>
 ): TodoItem[] | null {
   if (event.toolName !== "todo_write") return null;
-  if ((event.result as { success?: unknown } | undefined)?.success !== true) return null;
-  const part = parts.find(
-    (candidate) => candidate.type === "dynamic-tool" && candidate.toolCallId === event.toolCallId
-  );
-  const input = part?.type === "dynamic-tool" ? part.input : undefined;
+  const input = succeededToolInput(parts, event);
+  if (input === undefined) return null;
   const todos = (input as { todos?: TodoItem[] } | undefined)?.todos;
   assert(Array.isArray(todos), "mock todo_write call needs args.todos");
   return todos;
+}
+
+/** The tool-start input of a canned call whose result is a success; undefined otherwise. */
+function succeededToolInput(
+  parts: MuxMessage["parts"],
+  event: Extract<MockAssistantEvent, { kind: "tool-end" }>
+): unknown {
+  if ((event.result as { success?: unknown } | undefined)?.success !== true) return undefined;
+  const part = parts.find(
+    (candidate) => candidate.type === "dynamic-tool" && candidate.toolCallId === event.toolCallId
+  );
+  return part?.type === "dynamic-tool" ? part.input : undefined;
+}
+
+/** The watcher a successful canned bash call with monitor.durable arms; null for any other call. */
+function armedDurableWatcher(
+  parts: MuxMessage["parts"],
+  event: Extract<MockAssistantEvent, { kind: "tool-end" }>
+): ArmDurableWatcherInput | null {
+  if (event.toolName !== "bash") return null;
+  const input = succeededToolInput(parts, event) as BashToolArgs | undefined;
+  if (input?.monitor?.durable == null) return null;
+  return {
+    name: input.display_name,
+    script: input.script,
+    timeoutSecs: undefined,
+    monitor: input.monitor,
+  };
 }
 
 interface MockPlayerDeps {
@@ -163,6 +189,8 @@ interface MockPlayerDeps {
   historyService: HistoryService;
   /** Where the canned todo_write side effect writes (see applyToolSideEffects); unit tests omit it. */
   sessionsDir?: string;
+  /** Arms the watcher of a canned bash call with monitor.durable; unit tests omit it. */
+  armDurableWatcher?(workspaceId: string, input: ArmDurableWatcherInput): Promise<void>;
 }
 
 interface StreamStartGate {
@@ -313,6 +341,18 @@ export class MockAiStreamPlayer {
       this.deps.historyService.locks,
       this.deps.historyService.files
     );
+  }
+
+  /** Canned calls never run: a durable watcher call arms its watcher here, as the real tool does. */
+  private async applyDurableWatcherSideEffect(
+    workspaceId: string,
+    active: ActiveStream,
+    event: Extract<MockAssistantEvent, { kind: "tool-end" }>
+  ): Promise<void> {
+    if (this.deps.armDurableWatcher == null) return;
+    const input = armedDurableWatcher(active.parts, event);
+    if (input == null) return;
+    await this.deps.armDurableWatcher(workspaceId, input);
   }
 
   private async waitForStreamStartGate(
@@ -956,6 +996,7 @@ export class MockAiStreamPlayer {
     messageId: string
   ): Promise<void> {
     await this.applyTodoWriteSideEffect(workspaceId, active, event);
+    await this.applyDurableWatcherSideEffect(workspaceId, active, event);
     // A Stop during the write cancels the stream: emit no completion into the aborted turn.
     if (active.cancelled) return;
     const payload: ToolCallEndEvent = {

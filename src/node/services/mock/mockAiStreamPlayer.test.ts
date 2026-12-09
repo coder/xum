@@ -10,6 +10,7 @@ import { buildMockStreamEventsFromReply } from "./mockAiStreamAdapter";
 import { createTestHistoryService } from "../testHistoryService";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import type { ArmDurableWatcherInput } from "@/node/services/tools/bashDurableWatcher";
 import * as path from "node:path";
 import * as tokenizerModule from "@/node/utils/main/tokenizer";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
@@ -875,6 +876,35 @@ describe("MockAiStreamPlayer", () => {
       { content: "Fixed the bug", status: "completed" },
       { content: "Verify the fix", status: "pending" },
     ]);
+  });
+
+  test("the durable watcher markers arm a real watcher, scheduled or kept alive", async () => {
+    const emitter = new EventEmitter();
+    emitter.on("error", () => undefined);
+    const armed: Array<{ workspaceId: string; input: ArmDurableWatcherInput }> = [];
+    const player = new MockAiStreamPlayer({
+      historyService,
+      aiService: emitter as unknown as AIService,
+      armDurableWatcher: (workspaceId, input) => {
+        armed.push({ workspaceId, input });
+        return Promise.resolve();
+      },
+    });
+    const workspaceId = "workspace-mock-durable-watcher";
+    for (const marker of ["[mock:tool:durable-watcher:scheduled]", "[mock:tool:durable-watcher]"]) {
+      const result = await player.play(
+        [createMuxMessage(`u-${marker}`, "user", `${marker} go`, { timestamp: Date.now() })],
+        workspaceId
+      );
+      if (!result.success || !result.data) throw new Error("expected a stream handle");
+      expect(await result.data.completion).toMatchObject({ status: "completed" });
+    }
+
+    expect(armed).toMatchObject([
+      { workspaceId, input: { name: "mock-check", monitor: { durable: { every_secs: 60 } } } },
+      { workspaceId, input: { name: "mock-tail", monitor: { durable: {} } } },
+    ]);
+    expect(armed[1].input.monitor.durable?.every_secs).toBeUndefined();
   });
 
   describe("a reply that holds its tool calls", () => {
