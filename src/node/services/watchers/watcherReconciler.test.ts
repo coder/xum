@@ -13,7 +13,10 @@ import { WatcherStore } from "./watcherStore";
 const WORKSPACE = "ws-1";
 const T0 = Date.parse("2026-12-01T00:00:00.000Z");
 
-type FakeProcess = Pick<BackgroundProcess, "status" | "exitCode" | "outputDir" | "watcher">;
+type FakeProcess = Pick<
+  BackgroundProcess,
+  "status" | "exitCode" | "outputDir" | "watcher" | "startTime"
+>;
 
 /** The BackgroundProcessManager surface the reconciler uses, with processes the test drives. */
 class FakeProcesses extends EventEmitter {
@@ -50,6 +53,8 @@ interface Harness {
   store: WatcherStore;
   processes: FakeProcesses;
   launches: string[];
+  /** Launch failures to return, in order, before launches succeed again. */
+  launchFailures: Array<"refused" | "script-missing">;
   wakes: string[];
   setNow(ms: number): void;
   deliver: { outcome: "in-flight" | "deferred" };
@@ -78,6 +83,7 @@ function createHarness(): Harness {
   const store = new WatcherStore({ sessionsDir: root });
   const processes = new FakeProcesses();
   const launches: string[] = [];
+  const launchFailures: Harness["launchFailures"] = [];
   const wakes: string[] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight" };
   let now = T0;
@@ -86,6 +92,8 @@ function createHarness(): Harness {
     processes: processes as never,
     launcher: {
       launch: async (_workspaceId, record, generation) => {
+        const failure = launchFailures.shift();
+        if (failure != null) return { ok: false, error: failure, reason: failure };
         const processId = `bash_${record.name}_${generation}`;
         const outputDir = path.join(root, "out", processId);
         await fsPromises.mkdir(outputDir, { recursive: true });
@@ -93,6 +101,7 @@ function createHarness(): Harness {
           status: "running",
           outputDir,
           watcher: { name: record.name, generation },
+          startTime: now,
         });
         launches.push(processId);
         return { ok: true, processId, outputDir };
@@ -113,6 +122,7 @@ function createHarness(): Harness {
     store,
     processes,
     launches,
+    launchFailures,
     wakes,
     deliver,
     setNow: (ms) => {
@@ -157,12 +167,16 @@ describe("WatcherReconciler", () => {
   test("a keep-alive watcher whose script keeps failing ends and wakes the agent once", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
+    let now = T0;
     for (let run = 1; run <= WATCHER_MAX_FAILURES; run++) {
       h.processes.exit(`bash_ci_${run}`, 1);
-      // One pass counts the exit; the next, after the backoff, starts the next run.
-      h.setNow(T0 + run * 3_600_000);
+      // One pass counts the exit a second after the start; the next, after the backoff, starts
+      // the next run.
+      now += 1_000;
+      h.setNow(now);
       await h.reconciler.reconcile(WORKSPACE);
-      h.setNow(T0 + run * 3_600_000 + 60_000);
+      now += 3_600_000;
+      h.setNow(now);
       await h.reconciler.reconcile(WORKSPACE);
     }
 
@@ -170,6 +184,57 @@ describe("WatcherReconciler", () => {
     expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
     expect(h.wakes).toHaveLength(1);
     expect(h.wakes[0]).toContain("failed 5 runs in a row");
+  });
+
+  test("restarts that refuse or kill a kept-alive watcher's runs never count as failed runs", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    let now = T0;
+    for (let restart = 1; restart <= WATCHER_MAX_FAILURES + 2; restart++) {
+      // Xum kills the run (a session cleanup or shutdown), then refuses the next start once.
+      await h.processes.terminate(h.launches.at(-1)!);
+      h.launchFailures.push("refused");
+      for (let pass = 0; pass < 3; pass++) {
+        now += 10_000;
+        h.setNow(now);
+        await h.reconciler.reconcile(WORKSPACE);
+      }
+    }
+
+    expect(h.launches).toHaveLength(WATCHER_MAX_FAILURES + 3);
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(0);
+    expect(h.wakes).toEqual([]);
+  });
+
+  test("a kept-alive run that stayed up starts a new failure count when it fails", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    let now = T0;
+    for (let run = 1; run <= WATCHER_MAX_FAILURES + 1; run++) {
+      // Every run fails, but each stayed up for an hour first.
+      now += 3_600_000;
+      h.setNow(now);
+      h.processes.exit(h.launches.at(-1)!, 1);
+      await h.reconciler.reconcile(WORKSPACE);
+      now += 60_000;
+      h.setNow(now);
+      await h.reconciler.reconcile(WORKSPACE);
+    }
+
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(1);
+    expect(h.wakes).toEqual([]);
+  });
+
+  test("a deleted script ends the watcher at once and the wake names it", async () => {
+    const h = createHarness();
+    h.launchFailures.push("script-missing");
+    await h.reconciler.arm(WORKSPACE, armInput());
+
+    expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]).toContain("script file was deleted");
   });
 
   test("a scheduled check wakes with only the matched lines of its run", async () => {

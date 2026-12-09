@@ -12,10 +12,14 @@ import {
   mergeSecretsOverXumEnv,
   resolveScratchDirSpec,
 } from "@/node/runtime/runtimeScratchDir";
-import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
+import {
+  SPAWN_REFUSED_WHILE_SEALED_ERROR,
+  type BackgroundProcessManager,
+} from "@/node/services/backgroundProcessManager";
 import { resolveBashLaunchEnv } from "@/node/services/tools/bashLaunchEnv";
 import { sandboxExecOptions } from "@/node/services/tools/bashSandbox";
 import { isWorkspaceTrustedForSharedExecution } from "@/node/services/utils/workspaceTrust";
+import { isErrnoWithCode } from "@/node/utils/fs";
 import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
 
 import type { WatcherRecord, WatcherStore } from "./watcherStore";
@@ -37,7 +41,11 @@ export interface WatcherLauncherDeps {
 
 export type WatcherLaunchResult =
   | { ok: true; processId: string; outputDir: string }
-  | { ok: false; error: string };
+  /**
+   * `refused`: Xum is stopping the workspace's processes (startup session cleanup, shutdown,
+   * archive); not a failed run. `script-missing`: the saved script file is gone.
+   */
+  | { ok: false; error: string; reason?: "refused" | "script-missing" };
 
 /**
  * Starts one run of a watcher with no turn: the same env as the bash tool (scratch dir, secrets,
@@ -97,7 +105,13 @@ export class WatcherLauncher {
       trusted,
       projects: getProjects(metadata),
     });
-    const script = await this.deps.store.readScript(workspaceId, record.spec);
+    let script: string;
+    try {
+      script = await this.deps.store.readScript(workspaceId, record.spec);
+    } catch (error) {
+      if (!isErrnoWithCode(error, "ENOENT")) throw error;
+      return { ok: false, error: getErrorMessage(error), reason: "script-missing" };
+    }
     const spawned = await this.deps.processes.spawn(
       runtime,
       workspaceId,
@@ -114,7 +128,15 @@ export class WatcherLauncher {
         watcher: { name: record.name, generation },
       }
     );
-    if (!spawned.success) return { ok: false, error: spawned.error };
+    if (!spawned.success) {
+      return {
+        ok: false,
+        error: spawned.error,
+        ...(spawned.error === SPAWN_REFUSED_WHILE_SEALED_ERROR
+          ? { reason: "refused" as const }
+          : {}),
+      };
+    }
     return { ok: true, processId: spawned.processId, outputDir: spawned.outputDir };
   }
 }

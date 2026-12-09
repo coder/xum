@@ -15,6 +15,7 @@ const END_CAUSE_TEXT: Record<string, string> = {
   failed: "its script failed 5 runs in a row",
   exited: "its process exited with code 0",
   expired: "it expired",
+  script_missing: "its saved script file was deleted",
 };
 
 function describeWake(wake: WatcherWake): string {

@@ -32,13 +32,23 @@ export const WATCHER_TICK_MS = 30_000;
 export const WATCHER_MAX_FAILURES = 5;
 const MAX_BACKOFF_SECS = 3600;
 const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
+/** A kept-alive run that stays up this long was healthy: its exit starts a new failure count. */
+const KEEP_ALIVE_HEALTHY_MS = 60_000;
+/** A run Xum itself stopped or refused (a session cleanup, shutdown) is tried again this soon. */
+const INTERRUPTED_RETRY_MS = 5_000;
 /** A scheduled check's matched lines are read from the tail of its output. */
 const MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
 const MAX_WAKE_LINES = 50;
 const MAX_WAKE_LINE_BYTES = 2048;
 const DAY_MS = 24 * 3600 * 1000;
 
-export type WatcherEndCause = "stopped" | "expired" | "failed" | "exited" | "max_events";
+export type WatcherEndCause =
+  | "stopped"
+  | "expired"
+  | "failed"
+  | "exited"
+  | "max_events"
+  | "script_missing";
 
 export type WatcherWorkspaceState = "active" | "archived" | "missing";
 
@@ -342,12 +352,14 @@ export class WatcherReconciler {
         watcher: record.name,
         error: launched.error,
       });
-      await this.afterRun(
-        workspaceId,
-        { ...record, status: { ...record.status, generation } },
-        -1,
-        now
-      );
+      const started = { ...record, status: { ...record.status, generation } };
+      if (launched.reason === "refused") {
+        await this.retrySoon(workspaceId, record, now);
+      } else if (launched.reason === "script-missing") {
+        await this.end(workspaceId, started, "script_missing");
+      } else {
+        await this.afterRun(workspaceId, started, -1, now);
+      }
       return;
     }
     await this.patchStatus(workspaceId, record.name, () => ({
@@ -366,6 +378,15 @@ export class WatcherReconciler {
     proc: BackgroundProcess,
     now: number
   ): Promise<void> {
+    const upMs = (proc.exitTime ?? now) - proc.startTime;
+    const timeoutSecs = record.spec.timeoutSecs;
+    // "killed" is a kill through Xum: its own timeout is a failed run, any other kill (a session
+    // cleanup, shutdown) is not one.
+    if (proc.status === "killed" && !(timeoutSecs != null && upMs >= timeoutSecs * 1000)) {
+      await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
+      await this.retrySoon(workspaceId, record, now);
+      return;
+    }
     let lastDigest = record.status.lastDigest;
     if (record.spec.everySecs != null) {
       const matched = await readMatchedLines(proc.outputDir, record.spec);
@@ -376,7 +397,20 @@ export class WatcherReconciler {
       }
     }
     await this.patchStatus(workspaceId, record.name, () => ({ run: undefined, lastDigest }));
-    await this.afterRun(workspaceId, record, proc.exitCode ?? -1, now);
+    const healthy = record.spec.everySecs == null && upMs >= KEEP_ALIVE_HEALTHY_MS;
+    await this.afterRun(
+      workspaceId,
+      healthy ? { ...record, status: { ...record.status, failures: 0 } } : record,
+      proc.exitCode ?? -1,
+      now
+    );
+  }
+
+  /** A run that Xum interrupted is not counted: the watcher runs again soon. */
+  private async retrySoon(workspaceId: string, record: WatcherRecord, now: number): Promise<void> {
+    await this.patchStatus(workspaceId, record.name, () => ({
+      nextRunAt: iso(now + INTERRUPTED_RETRY_MS),
+    }));
   }
 
   /** Counts one finished run: backoff after a failure, an end after the last allowed one. */
@@ -414,6 +448,7 @@ export class WatcherReconciler {
   ): Promise<void> {
     const wakes =
       cause === "failed" ||
+      cause === "script_missing" ||
       ((cause === "expired" || cause === "exited") && record.spec.monitor.wakeOnExit);
     if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
     await this.deps.store.update(workspaceId, (file) => {

@@ -69,7 +69,7 @@ const RUNTIME_SPAWN_CLAIM_MARKER_FILENAME = ".spawn-claim";
 // is not; archive and removal must then fail closed and keep the checkout instead of waiting as
 // long as that call hangs.
 const PENDING_ADMISSION_DRAIN_TIMEOUT_MS = 60_000;
-const SPAWN_REFUSED_WHILE_SEALED_ERROR =
+export const SPAWN_REFUSED_WHILE_SEALED_ERROR =
   "This workspace's background processes are being stopped (archive, removal or session cleanup); the process was not started.";
 const MONITOR_POLL_INTERVAL_MS_LOCAL = 100;
 const MONITOR_POLL_INTERVAL_MS_REMOTE = 1_000;
