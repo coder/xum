@@ -9,6 +9,7 @@ import {
   replayPendingArtifactInteractions,
 } from "@/node/services/artifactInteractions";
 import { log } from "@/node/services/log";
+import { getErrorMessage } from "@/common/utils/errors";
 import { installBrotliResponseGuard } from "@/node/utils/network/brotliResponseGuard";
 import type { Config, ConfigStores, WorkspaceSessionLocator } from "@/node/config";
 import type { FileLeaseManager, ProvidersConfigStore, SecretsStore } from "@/node/config";
@@ -66,6 +67,8 @@ import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpO
 import type { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
 import type { McpOauthService } from "@/node/services/mcpOauthService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
+import type { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
+import type { WatcherStore } from "@/node/services/watchers/watcherStore";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
 import type { IdleCompactionService } from "@/node/services/idleCompactionService";
@@ -101,6 +104,8 @@ import {
   AgentPluginInstall,
   AgentStatus,
   BashAiProxy,
+  Watchers,
+  WatcherStoreTag,
   AI,
   Analytics,
   HistoryIndex,
@@ -301,6 +306,8 @@ export class ServiceContainer {
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
+  public readonly watcherReconciler: WatcherReconciler;
+  public readonly watcherStore: WatcherStore;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
   // reports every step and the total wall time from the start of core init.
   private startupStartedAt: number | undefined;
@@ -420,6 +427,8 @@ export class ServiceContainer {
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
+    this.watcherReconciler = get(Watchers);
+    this.watcherStore = get(WatcherStoreTag);
     assert(
       new Set(this.startupCoreSteps.map((step) => step.name)).size === this.startupCoreSteps.length,
       "startupCoreSteps names must be unique (they key stepDurationsMs)"
@@ -678,6 +687,11 @@ export class ServiceContainer {
     this.heartbeatService.start();
     this.startupStepDurationsMs["heartbeatService.start"] = Date.now() - heartbeatStartedAt;
 
+    // Best effort: a watcher that cannot start must not hold up or fail startup.
+    void this.watcherReconciler.start().catch((error: unknown) => {
+      log.warn("Durable watchers failed to start", { error: getErrorMessage(error) });
+    });
+
     const agentStatusStartedAt = Date.now();
     this.agentStatusService.start();
     this.startupStepDurationsMs["agentStatusService.start"] = Date.now() - agentStatusStartedAt;
@@ -800,6 +814,8 @@ export class ServiceContainer {
       analyticsService: this.analyticsService,
       experimentsService: this.experimentsService,
       perfFlightRecorder: this.perfFlightRecorder,
+      watcherReconciler: this.watcherReconciler,
+      watcherStore: this.watcherStore,
       perfCaptures: this.perfCaptures,
       agentResourceLimits: this.agentResourceLimits,
       agentSandbox: this.agentSandbox,
@@ -841,6 +857,8 @@ export class ServiceContainer {
     await this.desktopBridgeServer.stop();
     this.desktopTokenManager.dispose();
     this.heartbeatService.stop();
+    // Before the background processes are killed: their exits are not failed watcher runs.
+    this.watcherReconciler.dispose();
     this.agentStatusService.stop();
     this.perfFlightRecorder.stop();
     await this.perfCaptures.dispose();
@@ -944,6 +962,7 @@ export class ServiceContainer {
     // AgentSession.dispose() triggers backgroundProcessManager.cleanup(), which would otherwise
     // erase the persisted armed-monitor registry records that drive post-restart "monitor lost"
     // wakes.
+    shutdownStep("watcherReconciler.dispose", () => this.watcherReconciler.dispose());
     shutdownStep("backgroundProcessManager.beginShutdown", () =>
       this.backgroundProcessManager.beginShutdown()
     );
@@ -958,6 +977,8 @@ export class ServiceContainer {
     shutdownStep("workspaceService.beginShutdown", () => this.workspaceService.beginShutdown());
     shutdownStep("terminalService.beginShutdown", () => this.terminalService.beginShutdown());
     shutdownStep("projectService.beginShutdown", () => this.projectService.beginShutdown());
+    // A match counted before dispose may still be writing watchers.json; it lands before teardown.
+    await shutdownStep("watcherReconciler.drain", () => this.watcherReconciler.drain());
     await shutdownStep("updateService.beginShutdown", () => this.updateService.beginShutdown());
     // Joined with a task recovery that outlived its startup bound (already settled otherwise):
     // both observe the abort above only at their step boundaries.

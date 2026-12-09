@@ -52,6 +52,8 @@ import type { EvaluationService } from "@/node/services/evaluation/evaluationSer
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import type { ExtensionMetadataService } from "@/node/services/ExtensionMetadataService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
+import type { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
+import type { WatcherStore } from "@/node/services/watchers/watcherStore";
 import type { HistoryService } from "@/node/services/historyService";
 import type { IdleCompactionService } from "@/node/services/idleCompactionService";
 import type { IdleDispatcher } from "@/node/services/idleDispatcher";
@@ -375,6 +377,10 @@ export class AgentStatus extends Context.Service<AgentStatus, AgentStatusService
 export class BashAiProxy extends Context.Service<BashAiProxy, BashAiProxyService>()(
   "xum/BashAiProxy"
 ) {}
+export class Watchers extends Context.Service<Watchers, WatcherReconciler>()("xum/Watchers") {}
+export class WatcherStoreTag extends Context.Service<WatcherStoreTag, WatcherStore>()(
+  "xum/WatcherStore"
+) {}
 
 /**
  * The process's config stores (`ConfigStores`), one tag per store, and the Node layers of the
@@ -489,7 +495,15 @@ export type MiscDesktopTags =
   | WorkspaceLifecycleHooksTag
   | WorktreeArchiveSnapshot;
 export type OauthTags = McpOauth | CodexOauth | CoderOauth | CopilotOauth;
-export type WorkerTags = IdleCompaction | Heartbeat | Timeline | Refine | AgentStatus | BashAiProxy;
+export type WorkerTags =
+  | IdleCompaction
+  | Heartbeat
+  | Timeline
+  | Refine
+  | AgentStatus
+  | BashAiProxy
+  | Watchers
+  | WatcherStoreTag;
 export type DesktopTags =
   | BrowserTags
   | DesktopBridgeTags

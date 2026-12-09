@@ -55,6 +55,11 @@ export function addToArchivingWorkspaces(service: WorkspaceService, workspaceId:
   service["archivingWorkspaces"].add(workspaceId);
 }
 
+export function addToRemovingWorkspaces(service: WorkspaceService, workspaceId: string): void {
+  // eslint-disable-next-line @typescript-eslint/dot-notation -- private member, typed access
+  service["removingWorkspaces"].add(workspaceId);
+}
+
 export async function withTempMuxRoot<T>(fn: (root: string) => Promise<T>): Promise<T> {
   const originalMuxRoot = process.env.MUX_ROOT;
   const tempRoot = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-plan-"));

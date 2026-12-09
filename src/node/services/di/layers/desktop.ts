@@ -129,6 +129,8 @@ import {
   TurnRequestBuilderBindingsTag,
   Update,
   Voice,
+  Watchers,
+  WatcherStoreTag,
   WindowTag,
   Workspace,
   WorkspaceGoal,
@@ -153,6 +155,21 @@ import {
   createWorkspaceBoardBashRunner,
 } from "@/node/services/goalStatusBoard";
 import { HeartbeatService } from "@/node/services/heartbeatService";
+import { WatcherLauncher } from "@/node/services/watchers/watcherLauncher";
+import { watcherOwnerLease } from "@/node/services/watchers/watcherOwnerLease";
+import { isMultiProject } from "@/common/utils/multiProject";
+import { Ok } from "@/common/types/result";
+import { getErrorMessage } from "@/common/utils/errors";
+import type { Config } from "@/node/config";
+import type { SecretsStore } from "@/node/config/secretsStore";
+import type { AIService } from "@/node/services/aiService";
+import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
+import { log } from "@/node/services/log";
+import { mergeMultiProjectSecrets } from "@/node/services/utils/multiProjectSecrets";
+import type { WorkspaceService } from "@/node/services/workspaceService";
+import { secretsForWorkspace } from "@/node/utils/projectTrust";
+import { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
+import { WatcherStore } from "@/node/services/watchers/watcherStore";
 import {
   createPromptCacheKeepWarm,
   isPromptCacheKeepWarmOn,
@@ -492,6 +509,53 @@ export const OauthLive: Layer.Layer<
   })
 );
 
+/** Durable watchers: runs start with the bash tool's env and wake through WorkspaceService. */
+function createWatcherReconciler(deps: {
+  config: Config;
+  store: WatcherStore;
+  secretsStore: SecretsStore;
+  processes: BackgroundProcessManager;
+  aiService: AIService;
+  workspaceService: WorkspaceService;
+  bashAiProxy: BashAiProxyService;
+  timeline: TimelineService;
+}): WatcherReconciler {
+  const { config, secretsStore, store } = deps;
+  const launcher = new WatcherLauncher({
+    store,
+    processes: deps.processes,
+    sessionsDir: config.sessionsDir,
+    getWorkspace: async (workspaceId) => {
+      const result = await deps.aiService.getWorkspaceMetadata(workspaceId);
+      return result.success ? result.data : undefined;
+    },
+    getProjectsConfig: () => config.loadConfigOrDefault().projects,
+    getSecrets: (metadata) =>
+      isMultiProject(metadata)
+        ? mergeMultiProjectSecrets(metadata, secretsStore)
+        : secretsForWorkspace(secretsStore, config, metadata.projectPath, metadata.runtimeConfig),
+    // Best effort, as in the bash tool: a proxy problem leaves the run without the pair.
+    aiProxyEnv: (workspaceId, runtimeType, secretKeys) =>
+      deps.bashAiProxy.envFor(workspaceId, runtimeType, secretKeys).catch((error: unknown) => {
+        log.warn("[watchers] AI proxy env setup failed", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        return undefined;
+      }),
+  });
+  return new WatcherReconciler({
+    store,
+    launcher,
+    processes: deps.processes,
+    workspaceState: (workspaceId) => deps.workspaceService.getWatcherWorkspaceState(workspaceId),
+    deliverWake: (workspaceId, prompt, metadata, onAccepted) =>
+      deps.workspaceService.dispatchWatcherWake(workspaceId, prompt, metadata, onAccepted),
+    timeline: deps.timeline,
+    ownerLease: watcherOwnerLease(path.join(config.rootDir, "watchers.owner.lock")),
+  });
+}
+
 /**
  * Clock-driven workers (through the runtime's `EffectRunner`) and the
  * timeline/refine pair: idle compaction → heartbeat → timeline → refine →
@@ -515,6 +579,8 @@ export const WorkersLive: Layer.Layer<
   | Tokenizer
   | WindowTag
   | ProvidersConfigStoreTag
+  | SecretsStoreTag
+  | BackgroundProcessManagerTag
 > = Layer.effectContext(
   Effect.gen(function* () {
     const config = yield* ConfigTag;
@@ -638,8 +704,21 @@ export const WorkersLive: Layer.Layer<
           timestamp: Date.now(),
         }),
     });
+    const watcherStore = new WatcherStore(config);
+    const watcherReconciler = createWatcherReconciler({
+      config,
+      store: watcherStore,
+      secretsStore: yield* SecretsStoreTag,
+      processes: yield* BackgroundProcessManagerTag,
+      aiService,
+      workspaceService,
+      bashAiProxy,
+      timeline: timelineService,
+    });
     return Context.empty().pipe(
       Context.add(BashAiProxy, bashAiProxy),
+      Context.add(Watchers, watcherReconciler),
+      Context.add(WatcherStoreTag, watcherStore),
       Context.add(IdleCompaction, idleCompactionService),
       Context.add(Heartbeat, heartbeatService),
       Context.add(Timeline, timelineService),
@@ -700,6 +779,9 @@ export const DesktopWiringLive: Layer.Layer<
     memoryConsolidationService.setHistoryIndex(historyIndexService);
     const bashAiProxy = yield* BashAiProxy;
     turnRequestBuilderBindings.bashAiProxy = bashAiProxy;
+    const watcherReconciler = yield* Watchers;
+    turnRequestBuilderBindings.watchers = watcherReconciler;
+    workspaceService.setWatcherReconciler(watcherReconciler);
 
     projectService.setWorkspaceService(workspaceService);
     projectService.setWorkspaceMetadataRefresher(workspaceService);
@@ -843,6 +925,11 @@ export const DesktopWiringLive: Layer.Layer<
         getArchiveBehavior,
       })
     );
+    // Archive paused the workspace's watchers (their records stay); unarchive starts them again.
+    workspaceLifecycleHooks.registerAfterUnarchive(({ workspaceId }) => {
+      watcherReconciler.poke(workspaceId);
+      return Promise.resolve(Ok(undefined));
+    });
     const getWorktreeArchiveBehavior = () =>
       config.loadConfigOrDefault().worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR;
     workspaceLifecycleHooks.registerAfterArchive(

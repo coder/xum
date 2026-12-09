@@ -10,6 +10,10 @@ import {
 } from "@/node/services/watchers/watcherFilter";
 import { watcherHostRefusal } from "@/node/services/watchers/watcherLauncher";
 import {
+  WatcherOwnerError,
+  WatcherShutdownError,
+} from "@/node/services/watchers/watcherOwnerLease";
+import {
   MAX_WATCHER_SCRIPT_BYTES,
   WatcherLimitError,
   WatcherWakeCapError,
@@ -145,6 +149,16 @@ function describeArmed(record: WatcherRecord): string {
   ].join("\n");
 }
 
+/** A refusal the agent can act on, unlike a failure of Xum itself. */
+function isArmRefusal(error: unknown): error is Error {
+  return (
+    error instanceof WatcherLimitError ||
+    error instanceof WatcherWakeCapError ||
+    error instanceof WatcherOwnerError ||
+    error instanceof WatcherShutdownError
+  );
+}
+
 /**
  * Saves a durable watcher (bash monitor.durable) instead of starting a process: the watcher
  * reconciler starts every run, now and after each restart.
@@ -164,9 +178,7 @@ export async function armDurableWatcher(
   try {
     record = await watchers.arm(workspaceId, durableWatcherArmInput(config.cwd, input));
   } catch (error) {
-    if (error instanceof WatcherLimitError || error instanceof WatcherWakeCapError) {
-      return failure(error.message);
-    }
+    if (isArmRefusal(error)) return failure(error.message);
     throw error;
   }
   return {

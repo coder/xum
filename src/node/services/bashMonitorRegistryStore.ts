@@ -9,6 +9,7 @@ import assert from "@/common/utils/assert";
 import type { WorkspaceSessionLocator } from "@/node/config";
 import type { BashMonitorFailedOperation } from "@/common/types/message";
 import type {
+  BackgroundProcessWatcherTag,
   MonitorArmedPayload,
   MonitorFailedMatchPayload,
 } from "@/node/services/backgroundProcessManager";
@@ -50,6 +51,8 @@ export interface BashMonitorRegistryRecord {
   createdAt: string;
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
+  /** A durable watcher's process: the watcher subsystem restarts it and owns its wakes. */
+  watcher?: BackgroundProcessWatcherTag;
 }
 
 const BashMonitorRegistryRecordSchema = z
@@ -87,6 +90,10 @@ const BashMonitorRegistryRecordSchema = z
           .optional(),
         failedAt: z.string().min(1),
       })
+      .optional(),
+    watcher: z
+      .object({ name: z.string().min(1), generation: z.number().int().nonnegative() })
+      .strict()
       .optional(),
   })
   .strict();
@@ -148,6 +155,7 @@ export class BashMonitorRegistryStore {
         filterExclude: payload.filterExclude,
         script: boundBashMonitorRegistryScript(payload.script),
         createdAt: payload.createdAt,
+        watcher: payload.watcher,
       };
       const dir = this.dir(record.ownerWorkspaceId);
       await fsPromises.mkdir(dir, { recursive: true });

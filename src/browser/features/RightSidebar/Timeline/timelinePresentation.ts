@@ -91,6 +91,7 @@ const TIMELINE_PRESENTATION: Record<TimelineEventKind, TimelinePresentation> = {
   "heartbeat.configured": { label: "Heartbeat configured", icon: Timer, category: "goals" },
   "heartbeat.dispatched": { label: "Heartbeat dispatched", icon: HeartPulse, category: "goals" },
   "heartbeat.skipped": { label: "Heartbeat skipped", icon: Activity, category: "goals" },
+  "watcher.ended": { label: "Watcher ended", icon: Radar, category: "agent" },
   "goal.set": { label: "Goal set", icon: Target, category: "goals" },
   "goal.completed": { label: "Goal completed", icon: CheckCircle2, category: "goals" },
   "goal.budget_limited": { label: "Goal budget limited", icon: CirclePause, category: "goals" },

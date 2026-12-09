@@ -475,6 +475,11 @@ import {
   type DeliveredWakeRecord,
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import {
+  watcherOfLiveRun,
+  type WatcherReconciler,
+  type WatcherWorkspaceState,
+} from "@/node/services/watchers/watcherReconciler";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -2694,6 +2699,8 @@ export class WorkspaceService
   // Promote only sessions that keep retry/stream activity alive after the initial check.
   private readonly transientStartupRecoverySessions = new Map<string, AgentSession>();
   private readonly startupRecoverySemaphore = new AsyncSemaphore(STARTUP_RECOVERY_CONCURRENCY);
+  /** Workspaces whose startup recovery has not finished: their watchers wait for it. */
+  private readonly startupRecoveryPending = new Set<string>();
   private readonly sessionSubscriptions = new Map<
     string,
     { chat: () => void; metadata: () => void }
@@ -3084,6 +3091,7 @@ export class WorkspaceService
     );
     this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
     this.bashMonitorWakeReconciler.scheduleReconcile(ownerWorkspaceId);
+    this.watcherReconciler?.poke(ownerWorkspaceId);
   }
 
   private scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId: string): void {
@@ -3394,9 +3402,51 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
+  /** Durable watchers: poked when an owed wake may now be deliverable; wired by coreServices. */
+  private watcherReconciler?: Pick<WatcherReconciler, "poke" | "stop" | "list">;
 
   setTimelineRecorder(recorder: TimelineRecorder): void {
     this.timelineRecorder = recorder;
+  }
+
+  setWatcherReconciler(reconciler: Pick<WatcherReconciler, "poke" | "stop" | "list">): void {
+    this.watcherReconciler = reconciler;
+  }
+
+  /** Whether a durable watcher of this workspace may run and wake it. */
+  getWatcherWorkspaceState(workspaceId: string): WatcherWorkspaceState {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (entry == null) return "missing";
+    // A removal can still fail and roll back: until it succeeds, its watchers are only suspended.
+    if (this.removingWorkspaces.has(workspaceId)) return "removing";
+    if (
+      this.archivingWorkspaces.has(workspaceId) ||
+      isWorkspaceArchived(entry.workspace.archivedAt, entry.workspace.unarchivedAt)
+    ) {
+      return "archived";
+    }
+    return this.startupRecoveryPending.has(workspaceId) ? "starting" : "active";
+  }
+
+  /**
+   * Sends a durable watcher's wake through the monitor wake path (same idle gate, never
+   * queued). A deferred wake stays owed in watchers.json; the after-idle retry pokes the
+   * watcher reconciler.
+   */
+  async dispatchWatcherWake(
+    workspaceId: string,
+    prompt: string,
+    muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
+    onAccepted: () => Promise<void>
+  ): Promise<BashMonitorWakeDispatchOutcome> {
+    return this.dispatchBashMonitorWake({
+      ownerWorkspaceId: workspaceId,
+      prompt,
+      muxMetadata,
+      cancelSignal: new AbortController().signal,
+      onAccepted,
+      onDeferred: () => Promise.resolve(),
+    });
   }
 
   /**
@@ -4457,6 +4507,8 @@ export class WorkspaceService
     // stops anything else), so it cannot outlive the checkout. Same order as removal: stream
     // stop, then cleanup. Bounded: a throw here skips the checkout deletion (#5477).
     await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
+    // The archive latch is set: the pass stops the watcher runs and keeps their records.
+    this.watcherReconciler?.poke(workspaceId);
   }
 
   /**
@@ -5217,6 +5269,7 @@ export class WorkspaceService
       return;
     }
 
+    this.startupRecoveryPending.add(trimmed);
     // Still fire-and-forget through the cleanup tracker (shutdown awaits it); the permit only
     // bounds how many transient sessions exist at once (see STARTUP_RECOVERY_CONCURRENCY).
     this.deferWorkspaceCleanup(async () => {
@@ -5280,6 +5333,8 @@ export class WorkspaceService
         // never rejects (trackWorkspaceCleanup logs failures).
         if (disposal !== undefined) await disposal;
         slot.release();
+        this.startupRecoveryPending.delete(trimmed);
+        this.watcherReconciler?.poke(trimmed);
       }
     });
   }
@@ -20708,6 +20763,13 @@ export class WorkspaceService
     }
     if (proc.workspaceId !== workspaceId) {
       return Err(`Process ${processId} does not belong to workspace ${workspaceId}`);
+    }
+    // The reconciler starts a killed watcher run again: stopping the run ends its watcher.
+    if (this.watcherReconciler != null) {
+      const name = await watcherOfLiveRun(this.watcherReconciler, proc);
+      if (name != null && (await this.watcherReconciler.stop(workspaceId, name))) {
+        return Ok(undefined);
+      }
     }
 
     const result = await this.backgroundProcessManager.terminate(processId, {

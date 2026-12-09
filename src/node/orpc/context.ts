@@ -67,6 +67,8 @@ import type { DesktopBridgeServer } from "@/node/services/desktop/DesktopBridgeS
 import type { DesktopSessionManager } from "@/node/services/desktop/DesktopSessionManager";
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
 import type { DesktopTokenManager } from "@/node/services/desktop/DesktopTokenManager";
+import type { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
+import type { WatcherStore } from "@/node/services/watchers/watcherStore";
 import type { WithEffectContext } from "@orpc/experimental-effect";
 import type { OrpcEffectServices } from "@/node/orpc/effectContext";
 
@@ -113,6 +115,8 @@ export interface ORPCContext extends WithEffectContext<OrpcEffectServices> {
   telemetryService: TelemetryService;
   experimentsService: ExperimentsService;
   perfFlightRecorder: FlightRecorder;
+  watcherReconciler: WatcherReconciler;
+  watcherStore: WatcherStore;
   perfCaptures: PerfCaptureService;
   agentResourceLimits: AgentResourceLimitsService;
   agentSandbox: AgentSandboxService;

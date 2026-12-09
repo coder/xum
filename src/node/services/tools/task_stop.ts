@@ -10,6 +10,7 @@ import type { BackgroundProcess } from "@/node/services/backgroundProcessManager
 import { log } from "@/node/services/log";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
+import { watcherOfLiveRun } from "@/node/services/watchers/watcherReconciler";
 import { fromBashTaskId, fromWatcherTaskId, isWorkflowRunTaskId, toWatcherTaskId } from "./taskId";
 import {
   dedupeStrings,
@@ -150,12 +151,9 @@ async function stopWatcherOfProcess(
   taskId: string,
   proc: Pick<BackgroundProcess, "workspaceId" | "status" | "watcher">
 ) {
-  if (proc.watcher == null || proc.status !== "running" || config.watchers == null) return null;
-  const { workspaceId } = proc;
-  const { name, generation } = proc.watcher;
-  const record = (await config.watchers.list(workspaceId)).find((w) => w.name === name);
-  if (record?.status.generation !== generation) return null;
-  if (!(await config.watchers.stop(workspaceId, name))) return null;
+  if (config.watchers == null) return null;
+  const name = await watcherOfLiveRun(config.watchers, proc);
+  if (name == null || !(await config.watchers.stop(proc.workspaceId, name))) return null;
   const watcherTaskId = toWatcherTaskId(name);
   return {
     status: "stopped" as const,

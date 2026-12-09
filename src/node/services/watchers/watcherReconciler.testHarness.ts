@@ -8,6 +8,7 @@ import { afterEach, beforeEach } from "bun:test";
 import type { BackgroundHandle } from "@/node/runtime/Runtime";
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 
+import { watcherOwnerLease, type WatcherOwnerLease } from "./watcherOwnerLease";
 import { WatcherReconciler, type WatcherWorkspaceState } from "./watcherReconciler";
 import { WatcherStore, type WatcherArmInput, type WatcherWake } from "./watcherStore";
 import type { WatcherWakeContext } from "./watcherWakePrompt";
@@ -95,6 +96,10 @@ export interface Harness {
   launches: string[];
   /** Launch failures to return, in order, before launches succeed again. */
   launchFailures: Array<"refused" | "script-missing" | "unsupported-host">;
+  /** How many launches had finished each time the reconciler gave its owner lease up. */
+  leaseReleases: number[];
+  /** `held`: a launch that waits for it before its process starts; `called`: launches begun. */
+  launch: { held?: Promise<void>; called(count: number): Promise<void> };
   wakes: string[];
   /** The wake card records of each delivered wake. */
   wakeCards: Array<
@@ -106,7 +111,12 @@ export interface Harness {
   offeredWakes: Array<Array<Pick<WatcherWake, "watcher" | "kind" | "cause">>>;
   setNow(ms: number): void;
   /** `held`: a delivery that waits for it before its wake is accepted. */
-  deliver: { outcome: "in-flight" | "deferred"; held?: Promise<void>; offers: number };
+  deliver: {
+    outcome: "in-flight" | "deferred";
+    held?: Promise<void>;
+    offers: number;
+    acceptTwice?: boolean;
+  };
   workspace: { state: WatcherWorkspaceState };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
@@ -168,11 +178,34 @@ export function tempRoot(): string {
   return root;
 }
 
-export function createHarness(): Harness {
+/** The watcher owner lease's lock file in the current test's temp dir. */
+export function ownerLockPath(): string {
+  return path.join(root, "watchers.owner.lock");
+}
+
+/** The lease, recording each release with `onRelease`. */
+function recordedLease(lease: WatcherOwnerLease, onRelease: () => void): WatcherOwnerLease {
+  return async () => {
+    const got = await lease();
+    if ("holder" in got) return got;
+    return {
+      release: () => {
+        onRelease();
+        return got.release();
+      },
+    };
+  };
+}
+
+/** `lease`: the reconciler runs watchers only while it holds the temp dir's owner lease. */
+export function createHarness(options: { lease?: boolean } = {}): Harness {
   const store = new WatcherStore({ sessionsDir: root });
   const processes = new FakeProcesses();
   const launches: string[] = [];
   const launchFailures: Harness["launchFailures"] = [];
+  const leaseReleases: number[] = [];
+  const launchCalls = signalledCount();
+  const launch: Harness["launch"] = { called: (count) => launchCalls.reached(count) };
   const wakes: string[] = [];
   const wakeCards: Harness["wakeCards"] = [];
   const wakeContexts: WatcherWakeContext[] = [];
@@ -190,6 +223,8 @@ export function createHarness(): Harness {
     processes: processes as never,
     launcher: {
       launch: async (workspaceId, record, generation) => {
+        launchCalls.bump();
+        await launch.held;
         const failure = launchFailures.shift();
         if (failure != null) return { ok: false, error: failure, reason: failure };
         const processId = `bash_${record.name}_${generation}`;
@@ -207,6 +242,12 @@ export function createHarness(): Harness {
         return { ok: true, processId, outputDir };
       },
     },
+    ownerLease:
+      options.lease === true
+        ? recordedLease(watcherOwnerLease(ownerLockPath()), () =>
+            leaseReleases.push(launches.length)
+          )
+        : undefined,
     workspaceState: () => workspace.state,
     deliverWake: async (workspaceId, prompt, metadata, onAccepted, wakeContext) => {
       deliver.offers++;
@@ -227,6 +268,8 @@ export function createHarness(): Harness {
       const acceptance = onAccepted();
       accepting.bump();
       await acceptance;
+      // The monitor path calls it again when the accepted turn fails before streaming.
+      if (deliver.acceptTwice === true) await onAccepted();
       accepted.bump();
       return "in-flight";
     },
@@ -252,6 +295,8 @@ export function createHarness(): Harness {
     processes,
     launches,
     launchFailures,
+    leaseReleases,
+    launch,
     wakes,
     wakeCards,
     wakeContexts,

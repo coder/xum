@@ -11,6 +11,7 @@ import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { WatcherOwnerError } from "@/node/services/watchers/watcherOwnerLease";
 import {
   WatcherLimitError,
   WatcherWakeCapError,
@@ -2685,6 +2686,7 @@ describe("bash tool - background execution", () => {
     it.each([
       ["the workspace already has the most watchers it may", new WatcherLimitError(["a", "b"])],
       ["the watcher is at its daily wake limit", new WatcherWakeCapError("ci", 24, Date.now())],
+      ["another Xum process runs this root's watchers", new WatcherOwnerError("pid 1")],
     ])("tells the agent why arming is refused when %s", async (_case, refusal) => {
       const { tempDir, config } = durableSetup((config) => {
         config.watchers!.arm = () => Promise.reject(refusal);

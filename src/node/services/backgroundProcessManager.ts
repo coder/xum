@@ -2817,6 +2817,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         filterExclude: monitor.exclude,
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
+        watcher: proc.watcher,
         ...(lastMatch != null ? { match: { throughOffset: lastMatch.matchedThroughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {

@@ -498,6 +498,17 @@ describe("BashMonitorWakeReconciler", () => {
     expect(dispatches).toHaveLength(2);
   });
 
+  test("a durable watcher's process never wakes through the monitor path", async () => {
+    // The watcher subsystem owns these wakes: a live match and a row lost across a restart.
+    const watcher = { name: "ci", generation: 1 };
+    live = [liveSnapshot({ watcher })];
+    rows = [{ ...registryRecord(), watcher }];
+
+    await reconciler.reconcile(OWNER);
+
+    expect(dispatches).toEqual([]);
+  });
+
   test("advances the watermark only on acceptance and later delivers a newer match", async () => {
     live = [liveSnapshot({ retired: true })];
     await reconciler.reconcile(OWNER);

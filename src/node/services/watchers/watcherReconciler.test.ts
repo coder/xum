@@ -29,6 +29,53 @@ describe("WatcherReconciler runs", () => {
     expect(after.wakes).toEqual([]);
   });
 
+  test("a pass while the workspace is being removed starts nothing, and keeps its watchers for when the removal fails", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    after.workspace.state = "removing";
+    await after.reconciler.start();
+    await after.reconciler.reconcile(WORKSPACE);
+    expect(after.launches).toEqual([]);
+
+    // The removal failed and rolled back: the next tick schedules the watcher again.
+    after.workspace.state = "active";
+    for (const timer of [...after.timers]) if (timer.ms === 30_000) timer.fn();
+    await waitFor(() => Promise.resolve(after.launches.length > 0));
+    expect(after.launches).toEqual(["bash_ci_2"]);
+    after.reconciler.dispose();
+  });
+
+  test("after a restart no run starts before the workspace's startup cleanup, so the cleanup kills none", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    after.workspace.state = "starting";
+    await after.reconciler.start();
+    await after.reconciler.reconcile(WORKSPACE);
+    expect(after.launches).toEqual([]);
+    // Only the tick: a due-now timer would spin passes until the cleanup ends.
+    expect([...after.timers].map((timer) => timer.ms)).toEqual([30_000]);
+
+    // The startup recovery session's disposal kills each process of the workspace, then pokes.
+    for (const [processId, proc] of after.processes.procs) {
+      if (proc.workspaceId === WORKSPACE) await after.processes.terminate(processId);
+    }
+    after.workspace.state = "active";
+    after.reconciler.poke(WORKSPACE);
+    await waitFor(() => Promise.resolve(after.launches.length > 0));
+    await after.reconciler.reconcile(WORKSPACE);
+
+    expect(after.processes.orphanKills).toEqual(["bash_ci_1"]);
+    expect(after.launches).toEqual(["bash_ci_2"]);
+    expect(after.processes.terminated).toEqual([]);
+    const [record] = (await after.store.read(WORKSPACE)).watchers;
+    expect(record.status).toMatchObject({ failures: 0, run: { generation: 2 } });
+    after.reconciler.dispose();
+  });
+
   test("after a restart an old run that may still be up is kept, and no second run starts until it ends", async () => {
     const before = createHarness();
     await before.reconciler.arm(WORKSPACE, armInput());

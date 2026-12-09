@@ -116,6 +116,22 @@ describe("WatcherReconciler wake cap", () => {
     }
   });
 
+  test("a wake accepted again after its turn fails before streaming counts once", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ wakeCapPerDay: 2 }));
+      h.deliver.acceptTwice = true;
+      emitMatch(h, "bash_ci_1", ["FAIL 1"], 1);
+      await h.deliveries.accepted(1);
+
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status).toMatchObject({ state: "active", wakes: 1 });
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
   test("arming the same name again keeps the wakes that count toward the wake cap", async () => {
     const h = createHarness();
     await h.reconciler.start();

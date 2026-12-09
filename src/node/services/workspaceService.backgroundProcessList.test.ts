@@ -6,7 +6,10 @@ import { localBgWorkspaceDir } from "./backgroundProcessExecutor";
 import { BashMonitorRegistryStore } from "./bashMonitorRegistryStore";
 import type { BashMonitorWakeReconciler } from "./bashMonitorWakeReconciler";
 import { saveWorkspaces } from "./taskService.testHarness";
+import type { WatcherRecord } from "./watchers/watcherStore";
 import {
+  addToArchivingWorkspaces,
+  addToRemovingWorkspaces,
   createWorkspaceServiceHarness,
   type WorkspaceServiceHarness,
 } from "./workspaceService.testHarness";
@@ -178,5 +181,117 @@ describe("WorkspaceService.listBackgroundProcesses", () => {
     expect(rows.map((row) => [row.id, row.monitor?.pendingWakeKind])).toEqual([
       [watcher.processId, undefined],
     ]);
+  });
+});
+
+describe("WorkspaceService.terminateBackgroundProcess", () => {
+  let harness: WorkspaceServiceHarness;
+  const workspaceId = `bg-terminate-${randomUUID().slice(0, 8)}`;
+
+  beforeEach(async () => {
+    harness = await createWorkspaceServiceHarness();
+  });
+
+  afterEach(async () => {
+    await harness.cleanup();
+    await fs.rm(localBgWorkspaceDir(workspaceId), { recursive: true, force: true });
+  });
+
+  const listedAt = (generation: number) =>
+    Promise.resolve([{ name: "ci", status: { generation } } as unknown as WatcherRecord]);
+
+  test("terminating a durable watcher's run ends the watcher, so it does not start again", async () => {
+    const spawned = await harness.backgroundProcessManager.spawn(
+      new LocalRuntime(process.cwd()),
+      workspaceId,
+      "sleep 30",
+      { cwd: process.cwd(), displayName: "ci", watcher: { name: "ci", generation: 1 } }
+    );
+    if (!spawned.success) throw new Error(spawned.error);
+    const stopped: string[] = [];
+    harness.service.setWatcherReconciler({
+      poke: () => undefined,
+      list: () => listedAt(1),
+      stop: async (stopWorkspaceId, name) => {
+        stopped.push(`${stopWorkspaceId}/${name}`);
+        await harness.backgroundProcessManager.terminate(spawned.processId, {
+          monitorDisposition: "discard",
+        });
+        return true;
+      },
+    });
+
+    const result = await harness.service.terminateBackgroundProcess(workspaceId, spawned.processId);
+
+    expect(result.success).toBe(true);
+    expect(stopped).toEqual([`${workspaceId}/ci`]);
+    expect((await harness.backgroundProcessManager.getProcess(spawned.processId))?.status).toBe(
+      "killed"
+    );
+  });
+
+  test("terminating a run of a replaced watcher kills only that run, never the replacement", async () => {
+    const spawned = await harness.backgroundProcessManager.spawn(
+      new LocalRuntime(process.cwd()),
+      workspaceId,
+      "sleep 30",
+      { cwd: process.cwd(), displayName: "ci", watcher: { name: "ci", generation: 1 } }
+    );
+    if (!spawned.success) throw new Error(spawned.error);
+    const stopped: string[] = [];
+    harness.service.setWatcherReconciler({
+      poke: () => undefined,
+      list: () => listedAt(2),
+      stop: (stopWorkspaceId, name) => {
+        stopped.push(`${stopWorkspaceId}/${name}`);
+        return Promise.resolve(true);
+      },
+    });
+
+    const result = await harness.service.terminateBackgroundProcess(workspaceId, spawned.processId);
+
+    expect(result.success).toBe(true);
+    expect(stopped).toEqual([]);
+    expect((await harness.backgroundProcessManager.getProcess(spawned.processId))?.status).toBe(
+      "killed"
+    );
+  });
+});
+
+describe("WorkspaceService.getWatcherWorkspaceState", () => {
+  let harness: WorkspaceServiceHarness;
+
+  beforeEach(async () => {
+    harness = await createWorkspaceServiceHarness();
+  });
+
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+
+  test("a watcher runs only in a live workspace: archived or archiving pauses it, a gone one ends it", async () => {
+    const archivedAt = "2026-01-01T00:00:00.000Z";
+    await saveWorkspaces(harness.config, "/tmp/watcher-state/project", [
+      { id: "live", path: "/tmp/watcher-state/live", name: "live" },
+      { id: "archived", path: "/tmp/watcher-state/archived", name: "archived", archivedAt },
+      {
+        id: "unarchived",
+        path: "/tmp/watcher-state/unarchived",
+        name: "unarchived",
+        archivedAt,
+        unarchivedAt: "2026-01-02T00:00:00.000Z",
+      },
+      { id: "archiving", path: "/tmp/watcher-state/archiving", name: "archiving" },
+      { id: "removing", path: "/tmp/watcher-state/removing", name: "removing" },
+    ]);
+    addToArchivingWorkspaces(harness.service, "archiving");
+    addToRemovingWorkspaces(harness.service, "removing");
+
+    const states = ["live", "archived", "unarchived", "archiving", "removing", "gone"].map((id) =>
+      harness.service.getWatcherWorkspaceState(id)
+    );
+
+    // A removal can still fail: its workspace is only suspended until it is gone.
+    expect(states).toEqual(["active", "archived", "active", "archived", "removing", "missing"]);
   });
 });

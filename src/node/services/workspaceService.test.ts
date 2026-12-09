@@ -477,6 +477,44 @@ describe("WorkspaceService initialize", () => {
     );
   });
 
+  test("watchers wait for a workspace's startup recovery until its session's disposal kills its processes", async () => {
+    await saveWorkspaces(config, PROJECT_PATH, workspaceEntries(["ws-a"]));
+    const startupAccess = workspaceService as unknown as {
+      createSession: (workspaceId: string) => AgentSession;
+    };
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const recovery = Promise.withResolvers<void>();
+    const disposal = Promise.withResolvers<void>();
+    spyOn(startupAccess, "createSession").mockImplementation(
+      () =>
+        ({
+          ...createCompactionAdmissionMocks(),
+          runStartupRecovery: mock(() => recovery.promise),
+          shouldRetainAfterStartupRecovery: mock(() => false),
+          scheduleStartupRecovery: mock(() => undefined),
+          dispose: mock(() => disposal.promise),
+        }) as unknown as AgentSession
+    );
+    const poked: string[] = [];
+    workspaceService.setWatcherReconciler({
+      poke: (workspaceId) => poked.push(workspaceId),
+      stop: () => Promise.resolve(false),
+      list: () => Promise.resolve([]),
+    });
+
+    await workspaceService.initialize();
+    await flush();
+    expect(workspaceService.getWatcherWorkspaceState("ws-a")).toBe("starting");
+    recovery.resolve();
+    await flush();
+    expect(workspaceService.getWatcherWorkspaceState("ws-a")).toBe("starting");
+
+    disposal.resolve();
+    await flush();
+    expect(workspaceService.getWatcherWorkspaceState("ws-a")).toBe("active");
+    expect(poked).toEqual(["ws-a"]);
+  });
+
   test("holds a startup-recovery slot until the transient session's disposal settles", async () => {
     const ids = Array.from({ length: STARTUP_RECOVERY_CONCURRENCY + 2 }, (_, i) => `ws-${i}`);
     // The first admitted session is promoted (recovery left activity alive); the rest are
