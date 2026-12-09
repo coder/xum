@@ -43,7 +43,18 @@ function buildSuccessResult(
     configured: settings != null,
     settings,
     summary: summarize({ action, settings }),
+    ...(action === "set" && isShortInterval(settings)
+      ? { notice: HEARTBEAT_SHORT_INTERVAL_NOTICE }
+      : {}),
   };
+}
+
+function isShortInterval(settings: WorkspaceHeartbeatSettings | null): boolean {
+  return (
+    settings?.enabled === true &&
+    settings.intervalMs != null &&
+    settings.intervalMs < HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS
+  );
 }
 
 export const createHeartbeatTool: ToolFactory = (config) =>
@@ -101,15 +112,7 @@ export const createHeartbeatTool: ToolFactory = (config) =>
         }
 
         const settings = setResult.data;
-        const result = buildSuccessResult(args.action, settings);
-        if (
-          settings.enabled &&
-          settings.intervalMs != null &&
-          settings.intervalMs < HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS
-        ) {
-          result.notice = HEARTBEAT_SHORT_INTERVAL_NOTICE;
-        }
-        return result;
+        return buildSuccessResult(args.action, settings);
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
