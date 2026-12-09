@@ -115,11 +115,12 @@ A monitor is workspace-lifetime, not turn-lifetime: it can wake the agent after 
 
 ## Heartbeat fallback
 
-Heartbeat is still useful as a coarse fallback reminder, but it should not replace a condition-driven monitor:
+A heartbeat is a backstop, not a liveness check. Xum wakes you when a monitored process exits or is lost:
 
 - Use the monitor to wake promptly when the condition changes.
-- Use heartbeat only for periodic reconciliation if a monitor is interrupted, times out, or misses an external event.
-- A heartbeat on an idle workspace is usually such an uncached wake: use the longest interval that still helps.
+- Never set a heartbeat only to check that a monitor still runs.
+- If you want a backstop, set one heartbeat at 24 hours with `contextMode: "reset"`. Each beat is a full model turn, and on an idle workspace it has no prompt cache.
+- If a heartbeat polls something, move the poll into a monitored script. Then the model runs only when the script prints a line.
 
 ## Avoid these traps
 

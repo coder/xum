@@ -106,6 +106,7 @@ Choose a workflow when durability/reuse/resume or structured multi-agent phases 
 ## Avoid these traps
 
 - Do not use `heartbeat` for wall-clock reconciliation; it is idle-recency gated and may be deferred by activity.
+- Do not set a short heartbeat to check that a monitor still runs: Xum wakes you when a monitored process ends. Use at most one 24 hour heartbeat with `contextMode: "reset"` as a backstop.
 - Do not busy-poll with repeated tool calls. Prefer one blocking wait, a bounded script, or an awaited task/workflow.
 - Do not hold a turn open in one long wait. A wait longer than the provider's prompt-cache lifetime (5 minutes by default on Anthropic) makes the next step re-send the conversation uncached. For waits up to about half an hour, repeat blocking waits of at most 4 minutes; for longer ones end the turn and let a wake-up resume it.
 - Do not treat `task` `isolation: "none"` as a loop or safety mechanism. Use it only for read-only or no-overlap work when sharing the parent checkout is acceptable.
