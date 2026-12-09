@@ -11,8 +11,8 @@ import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 
-export const WATCHERS_FILE = "watchers.json";
-export const WATCHER_SCRIPTS_DIR = "watchers";
+const WATCHERS_FILE = "watchers.json";
+const WATCHER_SCRIPTS_DIR = "watchers";
 export const MAX_WATCHER_SCRIPT_BYTES = 64 * 1024;
 
 const WatcherSpecSchema = z

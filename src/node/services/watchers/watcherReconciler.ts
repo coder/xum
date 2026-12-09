@@ -30,7 +30,7 @@ import {
   watcherWakeContext,
 } from "./watcherWakePrompt";
 
-export const WATCHER_TICK_MS = 30_000;
+const WATCHER_TICK_MS = 30_000;
 export const WATCHER_MAX_FAILURES = 5;
 const MAX_BACKOFF_SECS = 3600;
 const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
