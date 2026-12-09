@@ -337,6 +337,50 @@ function sendsAnthropicThinking(body: unknown): boolean {
   );
 }
 
+/**
+ * What Anthropic answers 400 to before it reads a request's thinking, or null: a message with no
+ * content (but a final assistant one), and a text block of only whitespace. The rules are the
+ * ones sanitizeAssistantModelMessages cites: "all messages must have non-empty content except
+ * for the optional final assistant message"; "Anthropic also rejects text content blocks that
+ * contain only whitespace".
+ */
+function anthropicRejection(body: unknown): string | null {
+  const messages = (body as { messages?: AnthropicMessage[] }).messages ?? [];
+  for (const [i, message] of messages.entries()) {
+    const optional = i === messages.length - 1 && message.role === "assistant";
+    if (isEmpty(message.content) && !optional) {
+      return `messages.${i}: all messages must have non-empty content except for the optional final assistant message`;
+    }
+    const j = Array.isArray(message.content) ? message.content.findIndex(isBlankText) : -1;
+    if (j !== -1) {
+      return `messages.${i}.content.${j}: text content blocks must contain non-whitespace text`;
+    }
+  }
+  return null;
+}
+
+interface AnthropicMessage {
+  role?: string;
+  content?: string | { type?: string; text?: unknown }[];
+}
+
+const isEmpty = (content: AnthropicMessage["content"]): boolean =>
+  content === undefined || content.length === 0;
+
+const isBlankText = (block: { type?: string; text?: unknown }): boolean =>
+  block.type === "text" && typeof block.text === "string" && block.text.trim() === "";
+
+/** A provider error reply the SDK reads at once (no retry wait on the wall clock). */
+const errorReply = (status: number, message: string): Response =>
+  new Response(
+    JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }),
+    {
+      status,
+      // The SDK's retry waits what the reply asks (2 s and 4 s otherwise): no wall clock.
+      headers: { "content-type": "application/json", "retry-after-ms": "0" },
+    }
+  );
+
 function createScriptedProvider(wire: Wire): ScriptedProvider {
   const bodies: unknown[] = [];
   let queue: ScriptEntry[] = [];
@@ -350,22 +394,17 @@ function createScriptedProvider(wire: Wire): ScriptedProvider {
   const baseFetch = (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const sent = JSON.parse(bodyText(init)) as unknown;
     bodies.push(sent);
+    // A request Anthropic refuses as malformed answers 400 and uses no entry of the script, so
+    // the turn ends where its plan says it goes on.
+    const malformed = wire === "anthropic" ? anthropicRejection(sent) : null;
+    if (malformed !== null) return Promise.resolve(errorReply(400, malformed));
     // A signature repair strips every thinking block of the namespace ("Strip every block of
     // the namespace, not just the one the error names", StreamRetries.ts): a block it kept is
     // rejected again.
     const entry = rejected !== null && sendsAnthropicThinking(sent) ? rejected : queue.shift();
     if (entry === undefined) return Promise.reject(new Error("scripted provider: no entry left"));
     rejected = entry.kind === "error" && entry.repair ? entry : null;
-    if (entry.kind === "error") {
-      const error = { type: "invalid_request_error", message: entry.message };
-      return Promise.resolve(
-        new Response(JSON.stringify({ type: "error", error }), {
-          status: entry.status,
-          // The SDK's retry waits what the reply asks (2 s and 4 s otherwise): no wall clock.
-          headers: { "content-type": "application/json", "retry-after-ms": "0" },
-        })
-      );
-    }
+    if (entry.kind === "error") return Promise.resolve(errorReply(entry.status, entry.message));
     if (entry.kind === "step") return Promise.resolve(stream(sse(eventsFor(entry, true))));
     const signal = init?.signal;
     const head = sse(eventsFor(entry, false));
