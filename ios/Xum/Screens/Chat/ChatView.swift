@@ -648,7 +648,7 @@ struct ChatView: View {
 
     @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {
         let m = value.message
-        if case .request(let command)? = m.compaction {
+        if case .request(let command, _)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)

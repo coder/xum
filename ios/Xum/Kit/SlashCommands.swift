@@ -349,7 +349,7 @@ nonisolated enum SlashCommands {
     /// app config's `agentAiDefaults.compact`.
     static func compactionRequest(workspaceId: String, maxOutputTokens: Int?, model: String?, continueMessage: String?,
                                   attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?,
-                                  skillRefs: [InlineSkills.Ref] = []) -> JSONValue {
+                                  skillRefs: [InlineSkills.Ref] = [], followUpMetadata: JSONValue? = nil) -> JSONValue {
         let staged = attachments.filter { if case .staged = $0.kind { true } else { false } }
         let parts = attachments.compactMap(\.filePart)
         let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty
@@ -361,8 +361,9 @@ nonisolated enum SlashCommands {
             f["agentId"] = base["agentId"] ?? "exec"
             if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
             // The refs ride the follow-up, not the compaction request: snapshots the /compact turn
-            // persisted would land before the boundary and be summarized away.
-            if let m = InlineSkills.metadata(nil, adding: skillRefs) { f["muxMetadata"] = m }
+            // persisted would land before the boundary and be summarized away. A retried row keeps
+            // its original metadata (the web's buildFollowUpFromSource preserves skill refs).
+            if let m = followUpMetadata ?? InlineSkills.metadata(nil, adding: skillRefs) { f["muxMetadata"] = m }
             followUp = f
         }
         let followText = followUp?["text"]?.string ?? ""
