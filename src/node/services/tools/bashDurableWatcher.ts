@@ -3,7 +3,11 @@ import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
-import { MAX_WATCHER_SCRIPT_BYTES } from "@/node/services/watchers/watcherStore";
+import type { WatcherArmInput } from "@/node/services/watchers/watcherReconciler";
+import {
+  MAX_WATCHER_SCRIPT_BYTES,
+  type WatcherRecord,
+} from "@/node/services/watchers/watcherStore";
 import type { z } from "zod";
 
 import type { SandboxApproval } from "./bashSandbox";
@@ -37,70 +41,87 @@ function expiresAt(expiresInSecs: number | null | undefined, now: number): strin
   return secs === 0 ? null : new Date(now + secs * 1000).toISOString();
 }
 
+function filterError(filter: string): string | null {
+  try {
+    new RegExp(filter);
+    return null;
+  } catch (error) {
+    return `Invalid monitor filter regex: ${getErrorMessage(error)}`;
+  }
+}
+
+function monitorSpec(monitor: BashMonitorArgs) {
+  return {
+    filter: monitor.filter,
+    filterExclude: monitor.filter_exclude ?? false,
+    cooldownMs: monitor.cooldown_ms ?? 1000,
+    ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
+    wakeOnExit: monitor.wake_on_exit ?? true,
+  };
+}
+
+interface ArmDurableWatcherInput {
+  name: string;
+  script: string;
+  timeoutSecs: number | undefined;
+  monitor: BashMonitorArgs;
+  approval: SandboxApproval;
+}
+
+function watcherSpec(cwd: string, input: ArmDurableWatcherInput): WatcherArmInput["spec"] {
+  const durable = input.monitor.durable ?? {};
+  return {
+    cwd,
+    sandbox: input.approval === "approved" ? "outside" : "inside",
+    ...(durable.every_secs != null ? { everySecs: durable.every_secs } : {}),
+    ...(input.timeoutSecs != null ? { timeoutSecs: input.timeoutSecs } : {}),
+    monitor: monitorSpec(input.monitor),
+    wake: {
+      context: durable.context ?? "reset",
+      ...(durable.note != null ? { note: durable.note } : {}),
+    },
+    expiresAt: expiresAt(durable.expires_in_secs, Date.now()),
+    wakeCapPerDay: DEFAULT_WATCHER_WAKE_CAP_PER_DAY,
+  };
+}
+
+function describeArmed(record: WatcherRecord): string {
+  const schedule =
+    record.spec.everySecs != null
+      ? `runs every ${record.spec.everySecs} s, next run at ${record.status.nextRunAt}`
+      : "kept alive: Xum starts it again when it exits with an error or after a restart";
+  return [
+    `Watcher "${record.name}" saved. Matching lines will wake this workspace; no polling or heartbeat required.`,
+    schedule,
+    record.spec.expiresAt != null ? `expires at ${record.spec.expiresAt}` : "no expiry",
+    `wake context: ${record.spec.wake.context} (full while the prompt cache is warm)`,
+    `task id ${toWatcherTaskId(record.name)} (task_stop ends it)`,
+  ].join("\n");
+}
+
 /**
  * Saves a durable watcher (bash monitor.durable) instead of starting a process: the watcher
  * reconciler starts every run, now and after each restart.
  */
 export async function armDurableWatcher(
   config: ToolConfiguration,
-  input: {
-    name: string;
-    script: string;
-    timeoutSecs: number | undefined;
-    monitor: BashMonitorArgs;
-    approval: SandboxApproval;
-  }
+  input: ArmDurableWatcherInput
 ): Promise<BashToolResult> {
   const { watchers, workspaceId } = config;
   if (watchers == null || workspaceId == null) {
     return failure("Durable watchers are not available here.");
   }
-  const refused = refusal(config, input.script);
+  const refused = refusal(config, input.script) ?? filterError(input.monitor.filter);
   if (refused != null) return failure(refused);
-  const { monitor } = input;
-  const durable = monitor.durable ?? {};
-  try {
-    new RegExp(monitor.filter);
-  } catch (error) {
-    return failure(`Invalid monitor filter regex: ${getErrorMessage(error)}`);
-  }
   const startedAt = performance.now();
   const record = await watchers.arm(workspaceId, {
     name: input.name,
     script: input.script,
-    spec: {
-      cwd: config.cwd,
-      sandbox: input.approval === "approved" ? "outside" : "inside",
-      ...(durable.every_secs != null ? { everySecs: durable.every_secs } : {}),
-      ...(input.timeoutSecs != null ? { timeoutSecs: input.timeoutSecs } : {}),
-      monitor: {
-        filter: monitor.filter,
-        filterExclude: monitor.filter_exclude ?? false,
-        cooldownMs: monitor.cooldown_ms ?? 1000,
-        ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-        wakeOnExit: monitor.wake_on_exit ?? true,
-      },
-      wake: {
-        context: durable.context ?? "reset",
-        ...(durable.note != null ? { note: durable.note } : {}),
-      },
-      expiresAt: expiresAt(durable.expires_in_secs, Date.now()),
-      wakeCapPerDay: DEFAULT_WATCHER_WAKE_CAP_PER_DAY,
-    },
+    spec: watcherSpec(config.cwd, input),
   });
-  const schedule =
-    record.spec.everySecs != null
-      ? `runs every ${record.spec.everySecs} s, next run at ${record.status.nextRunAt}`
-      : "kept alive: Xum starts it again when it exits with an error or after a restart";
   return {
     success: true,
-    output: [
-      `Watcher "${record.name}" saved. Matching lines will wake this workspace; no polling or heartbeat required.`,
-      schedule,
-      record.spec.expiresAt != null ? `expires at ${record.spec.expiresAt}` : "no expiry",
-      `wake context: ${record.spec.wake.context} (full while the prompt cache is warm)`,
-      `task id ${toWatcherTaskId(record.name)} (task_stop ends it)`,
-    ].join("\n"),
+    output: describeArmed(record),
     exitCode: 0,
     wall_duration_ms: Math.round(performance.now() - startedAt),
   };

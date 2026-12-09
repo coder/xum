@@ -242,27 +242,32 @@ export class WatcherReconciler {
     archived: boolean
   ): Promise<void> {
     const now = this.now();
-    const run = record.status.run;
-    const proc = run != null ? await this.deps.processes.getProcess(run.processId) : null;
     if (record.spec.expiresAt != null && Date.parse(record.spec.expiresAt) <= now) {
       await this.end(workspaceId, record, "expired");
       return;
     }
     if (archived || record.status.state === "paused") {
-      if (run != null) await this.stopRun(workspaceId, record);
+      if (record.status.run != null) await this.stopRun(workspaceId, record);
       return;
     }
-    if (isRunning(proc)) return;
-    if (run != null && proc != null) {
-      await this.afterExit(workspaceId, record, proc, now);
-      return;
-    }
-    if (run != null) {
-      // Started by an earlier Xum process: a restart, not a failed run.
-      await this.stopRun(workspaceId, record);
-    }
+    if (await this.settleRun(workspaceId, record, now)) return;
     if (Date.parse(record.status.nextRunAt) > now) return;
     await this.launch(workspaceId, record, now);
+  }
+
+  /** Handles the current run; true when the watcher needs nothing more this pass. */
+  private async settleRun(workspaceId: string, record: WatcherRecord, now: number): Promise<boolean> {
+    const run = record.status.run;
+    if (run == null) return false;
+    const proc = await this.deps.processes.getProcess(run.processId);
+    if (isRunning(proc)) return true;
+    if (proc != null) {
+      await this.afterExit(workspaceId, record, proc, now);
+      return true;
+    }
+    // Started by an earlier Xum process: a restart, not a failed run.
+    await this.stopRun(workspaceId, record);
+    return false;
   }
 
   private async launch(workspaceId: string, record: WatcherRecord, now: number): Promise<void> {

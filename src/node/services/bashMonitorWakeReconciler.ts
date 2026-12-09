@@ -886,12 +886,7 @@ export class BashMonitorWakeReconciler {
     const autoConsumed: DerivedSignal[] = [];
     const deferredReads: Array<Promise<void>> = [];
     for (const candidate of candidates) {
-      const derived = await this.derive(
-        candidate.snapshot,
-        candidate.deadRegistryRow,
-        watermarks,
-        applyFrontier
-      );
+      const derived = await this.deriveCandidate(candidate, watermarks, applyFrontier);
       if (derived == null) continue;
       if (derived.deferredRead != null) deferredReads.push(derived.deferredRead);
       else if (derived.outstanding) signals.push(derived.signal);
@@ -980,8 +975,25 @@ export class BashMonitorWakeReconciler {
       deliveryState?.status === "settled" ? deliveryState : undefined
     );
     signal.kind = lostWake ? "monitor-lost" : matchWake ? "match" : "settled";
-    const outstanding = snapshot.watcher == null && (lostWake || matchWake || terminalWake);
+    const outstanding = lostWake || matchWake || terminalWake;
     return { signal, outstanding, consume: !outstanding };
+  }
+
+  // A durable watcher's process wakes the agent through the watcher subsystem, so its
+  // monitor signals only advance watermarks here and never wake on their own.
+  private async deriveCandidate(
+    candidate: { snapshot: BashMonitorProcessSnapshot; deadRegistryRow: boolean },
+    watermarks: ReadonlyMap<string, WatermarkEntry>,
+    applyFrontier: boolean
+  ): ReturnType<BashMonitorWakeReconciler["derive"]> {
+    const derived = await this.derive(
+      candidate.snapshot,
+      candidate.deadRegistryRow,
+      watermarks,
+      applyFrontier
+    );
+    if (derived?.outstanding !== true || candidate.snapshot.watcher == null) return derived;
+    return { ...derived, outstanding: false, consume: true };
   }
 
   private toSignal(
