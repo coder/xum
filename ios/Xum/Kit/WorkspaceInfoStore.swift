@@ -477,7 +477,7 @@ final class WorkspaceInfoStore {
         var changes: Int
 
         init?(json j: JSONValue?, scope: String) {
-            guard let j else { return nil }
+            guard let j, !j.isNull else { return nil }
             lastRunAt = Date(timeIntervalSince1970: (j["lastRunAt"]?.double ?? 0) / 1000)
             trigger = j["trigger"]?.string ?? ""
             summary = j["summary"]?.string ?? ""
@@ -507,7 +507,7 @@ final class WorkspaceInfoStore {
         _ = try await client.call("memory/consolidate", ws)
     }
 
-    // MARK: - Timeline (`workspace/timeline/*`)// MARK: - Timeline (`workspace/timeline/*`)
+    // MARK: - Timeline (`workspace/timeline/*`)
 
     /// Follows `workspace/timeline/subscribe` until cancelled. Matches WorkspaceStore.ts:
     /// snapshot establishes pagination and clears errors; live appends merge newest-first;

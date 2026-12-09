@@ -51,6 +51,14 @@ struct WorkspaceInfoView: View {
 
     private var workspace: Workspace? { model.list?.workspace(store.workspaceId) }
 
+    /// The pushed memory file editor: saving reloads the tab's list, deleting closes the detail.
+    private func memoryDetail(_ f: MemoryFile) -> some View {
+        MemoryFileView(file: f, workspaceId: store.workspaceId,
+                       changed: { await store.loadMemory() },
+                       inNavigationStack: false,
+                       onDeleted: { withAnimation(.easeOut(duration: 0.2)) { detail = nil } })
+    }
+
     /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
     private var tabs: [Tab] {
         let memoryOn = model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true
@@ -65,10 +73,7 @@ struct WorkspaceInfoView: View {
                     switch detail {
                     case .artifact(let e): ArtifactPreview(store: store, entry: e)
                     case .file(let f): FileDiffView(store: store, file: f)
-                    case .memory(let f):
-                        MemoryFileView(workspaceId: store.workspaceId, file: f, inNavigationStack: false,
-                                       changed: { await store.loadMemory() },
-                                       onDeleted: { withAnimation(.easeOut(duration: 0.2)) { detail = nil } })
+                    case .memory(let f): memoryDetail(f)
                     }
                 }
                 .id(detail)
@@ -227,7 +232,7 @@ struct WorkspaceInfoView: View {
         case .workflows: break
         case .memory:
             await store.loadMemory()
-            if model.serverConfig?["experiments"]?["memory-consolidation"]?.bool == true { await store.loadConsolidation() }
+            if model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true { await store.loadConsolidation() }
         }
     }
 }

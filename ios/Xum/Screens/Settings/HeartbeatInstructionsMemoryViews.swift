@@ -127,7 +127,7 @@ struct MemorySettingsView: View {
                 }
                 ForEach(files) { f in
                     NavigationLink {
-                        MemoryFileView(file: f) { await load() }
+                        MemoryFileView(file: f, workspaceId: nil) { await load() }
                     } label: {
                         HStack {
                             SettingTitle(title: f.name, detail: f.description.isEmpty ? nil : f.description)

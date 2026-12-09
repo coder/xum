@@ -63,5 +63,65 @@ struct WorkspaceMemoryTests {
     @Test func aMemoryFileNamesItselfByItsScope() {
         let file = MemoryFile(json: ["path": "/memories/project/api-limits.md", "scope": "project", "description": "Rate limits"])
         #expect(file?.name == "api-limits.md")
+        #expect(MemoryCalls.scopeRelativeName("/memories/global/user-prefs.md") == "user-prefs.md")
+        #expect(MemoryCalls.scopeRelativeName("loose.md") == "loose.md")
+    }
+
+    /// The request shapes: a nil workspace id stays the Settings surface's global-only global scope;
+    /// a workspace id rides along on every call, and consolidate/consolidationStatus require one.
+    @Test func memoryCallsScopeTheirBodies() {
+        #expect(MemoryCalls.list(nil) == SettingsCall("memory/list", ["workspaceId": .null]))
+        #expect(MemoryCalls.list("w1") == SettingsCall("memory/list", ["workspaceId": "w1"]))
+        #expect(MemoryCalls.read(nil, "/memories/global/a.md")
+                == SettingsCall("memory/read", ["workspaceId": .null, "path": "/memories/global/a.md"]))
+        #expect(MemoryCalls.save("w1", "/memories/workspace/a.md", content: "x", expectedSha256: nil)
+                == SettingsCall("memory/save", ["workspaceId": "w1", "path": "/memories/workspace/a.md",
+                                                "content": "x", "expectedSha256": .null]))
+        #expect(MemoryCalls.consolidationStatus("w1") == SettingsCall("memory/consolidationStatus", ["workspaceId": "w1"]))
+        #expect(MemoryCalls.consolidate("w1") == SettingsCall("memory/consolidate", ["workspaceId": "w1"]))
+    }
+
+    /// A consolidation record counts the applied edits of its own scope only
+    /// (the web's formatScopeRecord counts per `/memories/<scope>/` prefix).
+    @Test func aConsolidationRecordCountsItsScopeEdits() {
+        let record = WorkspaceInfoStore.ConsolidationRecord(
+            json: ["lastRunAt": 1_700_000_000_000, "trigger": "dream", "summary": "Tuned limits.",
+                   "ops": [["applied": true, "path": "/memories/workspace/a.md"],
+                           ["applied": false, "path": "/memories/workspace/b.md"],
+                           ["applied": true, "path": "/memories/global/g.md"]]],
+            scope: "workspace")
+        #expect(record?.trigger == "dream")
+        #expect(record?.changes == 1)
+    }
+
+    @Test func theStoreLoadsScopedMemoryAndConsolidation() async throws {
+        let demo = DemoServer(pace: .instant)
+        let client = APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: demo.transport)
+        try await client.call("experiments/set", ["experimentId": "memory", "enabled": true])
+        let store = WorkspaceInfoStore(workspaceId: "4b1e9a70c2", client: client)
+
+        await store.loadMemory()
+        #expect(store.memoriesLoaded)
+        #expect(store.memoryError == nil)
+        #expect(Set(store.memories.map(\.scope)) == ["global", "project", "workspace", "session"])
+        #expect(store.memories.first { $0.path == "/memories/project/api-limits.md" }?.name == "api-limits.md")
+
+        // No run yet; a multi-scope status still marks project consolidation available.
+        await store.loadConsolidation()
+        #expect(store.workspaceConsolidation == nil && store.globalConsolidation == nil)
+        #expect(store.projectConsolidationAvailable)
+
+        // The manual run records the last consolidation, read back per scope.
+        try await store.consolidate()
+        await store.loadConsolidation()
+        let record = try #require(store.workspaceConsolidation)
+        #expect(record.trigger == "manual")
+        #expect(store.globalConsolidation?.lastRunAt == record.lastRunAt)
+
+        // A refused listing (the experiment off) initializes with an error, not a crash.
+        try await client.call("experiments/set", ["experimentId": "memory", "enabled": false])
+        await store.loadMemory()
+        #expect(store.memoriesLoaded)
+        #expect(store.memoryError != nil)
     }
 }

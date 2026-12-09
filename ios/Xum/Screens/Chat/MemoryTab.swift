@@ -16,7 +16,7 @@ struct MemoryTab: View {
         ("global", "Global"), ("project", "Project"), ("workspace", "Workspace"), ("session", "Session"),
     ]
 
-    private var consolidationOn: Bool { model.serverConfig?["experiments"]?["memory-consolidation"]?.bool == true }
+    private var consolidationOn: Bool { model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
