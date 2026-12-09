@@ -516,6 +516,16 @@ const STATES: StateTable = {
         withCalls(step) && step.parts.some((p) => p.type === "thinking" || p.type === "text")
     ),
   "OpenAI with store false": (plan) => plan.wire === "openai-store-false",
+  // The resume sent the sentinel after the partial row, and its reply left no block (F16).
+  "a resume that adds no block, then a user row": (plan) =>
+    plan.turns.some(
+      (turn, t) =>
+        turn.start === "resume" &&
+        userRowEntries(plan, t).length > 0 &&
+        turn.steps.length === 1 &&
+        finalResponseEntries(plan, turn).length === 0 &&
+        plan.turns[t + 1]?.start === "message"
+    ),
 };
 
 const reachedIn = (plan: ChatPlan): string[] =>
@@ -712,6 +722,28 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
     enters: ["a row over 1 MB", "tool media"],
     history: chat([turn([step(["file_read_huge", "attach_file"])])]),
   },
+  // The resume's request sent the sentinel; the next rebuild must keep it (F16).
+  "an empty reply to a resume, then a user row (F16)": {
+    enters: ["a Stop, then a resume", "a resume that adds no block, then a user row"],
+    history: chat([
+      turn([], { ending: "stop" }),
+      turn([], { start: "resume", final: EMPTY_FINAL }),
+    ]),
+  },
+  "a provider error on a resume, then a user row (F16)": {
+    enters: [
+      "a Stop, then a resume",
+      "a provider error, then a user message",
+      "a resume that adds no block, then a user row",
+    ],
+    history: chat(
+      [
+        turn([step(["bash"])], { ending: "stop" }),
+        turn([], { start: "resume", ending: "error 500" }),
+      ],
+      { wire: "openai" }
+    ),
+  },
   // Calibrations run on a history that passes today, so each rejection is the corruption's.
   "MCP results with their server identity": {
     enters: ["an MCP image"],
@@ -889,6 +921,7 @@ oracleProperty({
       "a model echo of a quoted label",
       "a rejected thinking signature",
       "a row over 1 MB",
+      "a resume that adds no block, then a user row",
     ],
     Object.keys(CONSTRUCTED).filter((name) => name !== "parallel calls after text (F2)")
   ),
@@ -1005,6 +1038,7 @@ oracleProperty({
       "MCP Apps context",
       "a Stop, then a user message",
       "tool media",
+      "a resume that adds no block, then a user row",
     ],
     [
       "parallel calls after text (F2)",
@@ -1016,6 +1050,8 @@ oracleProperty({
       "a Stop, then a user message",
       "a row over 1 MB, and tool media",
       "a model echo of a quoted label (F13)",
+      "an empty reply to a resume, then a user row (F16)",
+      "a provider error on a resume, then a user row (F16)",
     ]
   ),
   ...shared,
