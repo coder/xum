@@ -281,16 +281,14 @@ test("the watchers subscription sends the full list on connect and after each ch
       "ws",
       name,
       spec(name),
-      {
-        state: "active",
-        nextRunAt: "2026-12-01T00:10:00.000Z",
-        failures: 2,
-        wakeTimes: [Date.now() - 60_000, Date.now() - 2 * 24 * 60 * 60 * 1000],
-        wakes: 2,
-      },
+      { state: "active", nextRunAt: "2026-12-01T00:10:00.000Z", failures: 2 },
       "echo hi"
     );
   await arm("ci");
+  await store.update("ws", (file) => {
+    file.watchers[0].status.wakeTimes = [Date.now() - 60_000, Date.now() - 2 * 24 * 60 * 60 * 1000];
+    file.watchers[0].status.wakes = 2;
+  });
   const context = {
     "effect/context": app.context,
     watcherReconciler: reconciler,

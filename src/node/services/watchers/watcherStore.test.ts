@@ -40,12 +40,10 @@ function spec(name: string): WatcherSpec {
   };
 }
 
-const STATUS: Omit<WatcherStatus, "generation" | "run" | "matches"> = {
+const STATUS: Omit<WatcherStatus, "generation" | "run" | "matches" | "wakeTimes" | "wakes"> = {
   state: "active",
   nextRunAt: "2026-12-01T00:00:00.000Z",
   failures: 0,
-  wakeTimes: [],
-  wakes: 0,
 };
 
 test("a workspace ID that is not one session dir name is refused before any file is touched", async () => {
@@ -64,7 +62,11 @@ test("a workspace ID that is not one session dir name is refused before any file
 test("an invalid watcher record is dropped alone, and its script path is never followed", async () => {
   const store = new WatcherStore({ sessionsDir });
   const filePath = path.join(sessionsDir, WORKSPACE, "watchers.json");
-  const kept = { name: "kept", spec: spec("kept"), status: { ...STATUS, generation: 0 } };
+  const kept = {
+    name: "kept",
+    spec: spec("kept"),
+    status: { ...STATUS, generation: 0, wakeTimes: [], wakes: 0 },
+  };
   await fsPromises.writeFile(
     filePath,
     JSON.stringify({
@@ -74,7 +76,7 @@ test("an invalid watcher record is dropped alone, and its script path is never f
         {
           name: "evil",
           spec: { ...spec("evil"), scriptFile: "../../../outside.sh" },
-          status: { ...STATUS, generation: 0 },
+          status: { ...STATUS, generation: 0, wakeTimes: [], wakes: 0 },
         },
         kept,
       ],

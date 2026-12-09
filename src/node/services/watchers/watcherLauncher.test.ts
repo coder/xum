@@ -96,7 +96,7 @@ async function savedRecord(
       scriptFile: watcherScriptFileName(input.name),
       createdAt: new Date(0).toISOString(),
     },
-    { state: "active", nextRunAt: new Date(0).toISOString(), failures: 0, wakeTimes: [], wakes: 0 },
+    { state: "active", nextRunAt: new Date(0).toISOString(), failures: 0 },
     input.script
   );
   return record;

@@ -306,7 +306,7 @@ export class WatcherReconciler {
         workspaceId,
         input.name,
         { ...input.spec, scriptFile: watcherScriptFileName(input.name), createdAt: iso(now) },
-        { state: "active", nextRunAt: iso(firstRunMs), failures: 0, wakeTimes: [], wakes: 0 },
+        { state: "active", nextRunAt: iso(firstRunMs), failures: 0 },
         input.script
       );
       // The replaced watcher's process belongs to the old spec: stop it, the pass starts anew.

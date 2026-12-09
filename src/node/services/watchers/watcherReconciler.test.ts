@@ -619,8 +619,6 @@ describe("WatcherReconciler", () => {
         state: "active",
         nextRunAt: new Date(T0).toISOString(),
         failures: 0,
-        wakeTimes: [],
-        wakes: 0,
       },
       broken.script
     );
@@ -793,6 +791,25 @@ describe("WatcherReconciler", () => {
     expect(file.wakes).toEqual([]);
     expect(h.wakes).toEqual([]);
     expect(h.timeline).toEqual([`completed: ${row.cause}`]);
+  });
+
+  test("arming the same name again keeps the wakes that count toward the wake cap", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ wakeCapPerDay: 2 }));
+      emitMatch(h, "bash_ci_1", ["FAIL 1"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 1));
+      await h.reconciler.arm(WORKSPACE, armInput({ wakeCapPerDay: 2 }));
+      emitMatch(h, "bash_ci_2", ["FAIL 2"], 1);
+      await waitFor(() => Promise.resolve(h.wakes.length === 2));
+
+      expect(h.wakes[1]).toContain('Watcher "ci" is paused after 2 wakes in 24 h');
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status).toMatchObject({ state: "paused", pausedBy: "wake-cap", wakes: 2 });
+    } finally {
+      h.reconciler.dispose();
+    }
   });
 
   test("wakes older than 24 h do not count toward the wake cap", async () => {

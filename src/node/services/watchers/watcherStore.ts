@@ -248,14 +248,15 @@ export class WatcherStore {
   }
 
   /**
-   * Saves a watcher under its name. The same name replaces the watcher (and keeps its
-   * generation, so the old process is still found and killed); it never adds a second one.
+   * Saves a watcher under its name. The same name replaces the watcher and keeps its generation
+   * (so the old process is still found and killed) and its wakes (so re-arming does not reset
+   * the wake cap); it never adds a second one.
    */
   async upsert(
     workspaceId: string,
     name: string,
     spec: WatcherSpec,
-    status: Omit<WatcherStatus, "generation" | "run" | "matches">,
+    status: Omit<WatcherStatus, "generation" | "run" | "matches" | "wakeTimes" | "wakes">,
     script: string
   ): Promise<{ record: WatcherRecord; replaced?: WatcherRecord }> {
     assert(Buffer.byteLength(script, "utf8") <= MAX_WATCHER_SCRIPT_BYTES, "watcher script too big");
@@ -272,6 +273,8 @@ export class WatcherStore {
           ...status,
           matches: 0,
           generation: replaced?.status.generation ?? 0,
+          wakeTimes: replaced?.status.wakeTimes ?? [],
+          wakes: replaced?.status.wakes ?? 0,
           ...(replaced?.status.run != null ? { run: replaced.status.run } : {}),
         },
       };
