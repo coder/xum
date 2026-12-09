@@ -62,12 +62,7 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                Picker("Workspace info", selection: $tab) {
-                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                InfoTabStrip(selection: $tab)
                 if tab == .timeline {
                     TimelineTab(
                         store: store,
@@ -928,5 +923,43 @@ private struct FileDiffView: View {
             .padding(.horizontal, 12)
             .frame(minWidth: 600, minHeight: 20, alignment: .leading)
             .background(add ? XumColor.surfaceGitAdded : del ? XumColor.surfaceGitDeleted : Color.clear)
+    }
+}
+
+/// The info tabs as buttons sized to their labels. Six tabs do not fit a phone width as equal
+/// segments, and a segmented control truncates them and takes a horizontal drag as a tab change,
+/// so the strip scrolls instead.
+private struct InfoTabStrip: View {
+    @Binding var selection: WorkspaceInfoView.Tab
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceInfoView.Tab.allCases, id: \.self) { tab in
+                        let selected = tab == selection
+                        Button { selection = tab } label: {
+                            Text(tab.rawValue)
+                                .font(.footnote.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(selected ? XumColor.surfaceQuaternary : .clear, in: .capsule)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(tab)
+                    }
+                }
+                .padding(2)
+                .background(XumColor.surfaceTertiary, in: .capsule)
+                .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 8)
+            .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
+        }
     }
 }
