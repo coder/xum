@@ -323,24 +323,36 @@ export class WatcherReconciler {
       await this.end(workspaceId, record, "expired");
       return;
     }
-    if (archived && record.status.state === "active") {
-      await this.patchStatus(workspaceId, record.name, () => ({
-        state: "paused",
-        pausedBy: "archive",
-      }));
-    }
-    if (!archived && record.status.pausedBy === "archive") {
-      await this.patchStatus(workspaceId, record.name, () => ({
-        state: "active",
-        pausedBy: undefined,
-      }));
-    } else if (archived || record.status.state === "paused") {
+    if (await this.syncPaused(workspaceId, record, archived)) {
       if (record.status.run != null) await this.stopRun(workspaceId, record);
       return;
     }
     if (await this.settleRun(workspaceId, record, now)) return;
     if (Date.parse(record.status.nextRunAt) > now) return;
     await this.launch(workspaceId, record, now);
+  }
+
+  /** Pauses a watcher on archive and resumes it on unarchive; true while it stays paused. */
+  private async syncPaused(
+    workspaceId: string,
+    record: WatcherRecord,
+    archived: boolean
+  ): Promise<boolean> {
+    if (archived) {
+      if (record.status.state === "active") {
+        await this.patchStatus(workspaceId, record.name, () => ({
+          state: "paused",
+          pausedBy: "archive",
+        }));
+      }
+      return true;
+    }
+    if (record.status.pausedBy !== "archive") return record.status.state === "paused";
+    await this.patchStatus(workspaceId, record.name, () => ({
+      state: "active",
+      pausedBy: undefined,
+    }));
+    return false;
   }
 
   /** Handles the current run; true when the watcher needs nothing more this pass. */
