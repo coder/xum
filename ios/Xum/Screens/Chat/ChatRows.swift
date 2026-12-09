@@ -88,7 +88,7 @@ struct StreamErrorCard: View {
 
     @ViewBuilder private var actions: some View {
         if failure?.isContextFull == true {
-            DockButton(title: "Compact", primary: true, action: onCompact)
+            DockButton(title: "Compact & retry", primary: true, action: onCompact)
         } else if retry?.isActive == true {
             // RetryBarrier offers no manual Retry while an automatic one is armed: it would race it.
             DockButton(title: "Stop Retrying", action: onStopRetrying)

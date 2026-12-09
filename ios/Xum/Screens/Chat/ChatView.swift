@@ -736,12 +736,7 @@ struct ChatView: View {
             StreamErrorCard(failure: failure, retry: retry, actionable: actionable, busy: busy, retryError: retryError,
                             onRetry: { Task { await store.retry(options: sendOptions) } },
                             onStopRetrying: { Task { await store.stopRetrying() } },
-                            onCompact: {
-                                Task {
-                                    await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "", attachments: [],
-                                                        options: sendOptions, fromComposer: false)
-                                }
-                            })
+                            onCompact: { Task { await store.compactAndRetry(options: sendOptions) } })
         case .interrupted(let canContinue, let busy, let error):
             InterruptedMarker(canContinue: canContinue, busy: busy, error: error) { continueTurn(store) }
         case .status(let phrase, let startedAt, let model):
@@ -800,7 +795,7 @@ struct ChatView: View {
 
     @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {
         let m = value.message
-        if case .request(let command)? = m.compaction {
+        if case .request(let command, _)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)
