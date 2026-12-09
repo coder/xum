@@ -32,6 +32,16 @@ struct StepCardsTests {
         #expect(StepWindow.hiddenCount(5, showAll: false) == 0)
     }
 
+    @Test func aLoneCallRendersBareAndRunsOfTwoKeepTheCard() {
+        let read = call("file_read")
+        #expect(StepCardLayout.of([read]) == .bare(read))
+        let poll = call("task_await", .running)
+        #expect(StepCardLayout.of([poll]) == .bare(poll))
+        let run = [call("bash", .running), call("file_read")]
+        #expect(StepCardLayout.of(run) == .card)
+        #expect(StepCardLayout.of([poll, call("task_await")]) == .card)
+    }
+
     @Test func detailOpensOnTheTabThatHasContent() {
         #expect(StepTab.tabs(for: "bash").first == .output)
         #expect(StepTab.tabs(for: "file_edit_insert") == [.diff, .file, .call])
