@@ -1,0 +1,258 @@
+import { EventEmitter } from "node:events";
+import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
+
+import { WATCHER_MAX_FAILURES, WatcherReconciler, type WatcherArmInput } from "./watcherReconciler";
+import { WatcherStore } from "./watcherStore";
+
+const WORKSPACE = "ws-1";
+const T0 = Date.parse("2026-12-01T00:00:00.000Z");
+
+type FakeProcess = Pick<BackgroundProcess, "status" | "exitCode" | "outputDir" | "watcher">;
+
+/** The BackgroundProcessManager surface the reconciler uses, with processes the test drives. */
+class FakeProcesses extends EventEmitter {
+  readonly procs = new Map<string, FakeProcess>();
+  readonly terminated: string[] = [];
+  readonly orphanKills: string[] = [];
+
+  getProcess(processId: string): Promise<BackgroundProcess | null> {
+    return Promise.resolve((this.procs.get(processId) ?? null) as BackgroundProcess | null);
+  }
+
+  terminate(processId: string): Promise<{ success: true }> {
+    this.terminated.push(processId);
+    const proc = this.procs.get(processId);
+    if (proc != null) proc.status = "killed";
+    return Promise.resolve({ success: true });
+  }
+
+  killOrphanRecord(processId: string): Promise<"killed"> {
+    this.orphanKills.push(processId);
+    return Promise.resolve("killed");
+  }
+
+  exit(processId: string, exitCode: number): void {
+    const proc = this.procs.get(processId);
+    if (proc == null) throw new Error(`no process ${processId}`);
+    proc.status = "exited";
+    proc.exitCode = exitCode;
+  }
+}
+
+interface Harness {
+  reconciler: WatcherReconciler;
+  store: WatcherStore;
+  processes: FakeProcesses;
+  launches: string[];
+  wakes: string[];
+  setNow(ms: number): void;
+  deliver: { outcome: "in-flight" | "deferred" };
+}
+
+let root: string;
+
+/** The match listener records asynchronously and has no completion signal. */
+async function waitFor(condition: () => Promise<boolean>): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (await condition()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("condition not reached");
+}
+
+beforeEach(async () => {
+  root = await fsPromises.mkdtemp(path.join(os.tmpdir(), "watcher-reconciler-"));
+});
+
+afterEach(async () => {
+  await fsPromises.rm(root, { recursive: true, force: true });
+});
+
+function createHarness(): Harness {
+  const store = new WatcherStore({ sessionsDir: root });
+  const processes = new FakeProcesses();
+  const launches: string[] = [];
+  const wakes: string[] = [];
+  const deliver: Harness["deliver"] = { outcome: "in-flight" };
+  let now = T0;
+  const reconciler = new WatcherReconciler({
+    store,
+    processes: processes as never,
+    launcher: {
+      launch: async (_workspaceId, record, generation) => {
+        const processId = `bash_${record.name}_${generation}`;
+        const outputDir = path.join(root, "out", processId);
+        await fsPromises.mkdir(outputDir, { recursive: true });
+        processes.procs.set(processId, {
+          status: "running",
+          outputDir,
+          watcher: { name: record.name, generation },
+        });
+        launches.push(processId);
+        return { ok: true, processId, outputDir };
+      },
+    },
+    workspaceState: () => "active",
+    deliverWake: async (_workspaceId, prompt, _metadata, onAccepted) => {
+      if (deliver.outcome === "deferred") return "deferred";
+      wakes.push(prompt);
+      await onAccepted();
+      return "in-flight";
+    },
+    nowMs: () => now,
+  });
+  return {
+    reconciler,
+    store,
+    processes,
+    launches,
+    wakes,
+    deliver,
+    setNow: (ms) => {
+      now = ms;
+    },
+  };
+}
+
+function armInput(overrides: Partial<WatcherArmInput["spec"]> = {}): WatcherArmInput {
+  return {
+    name: "ci",
+    script: "echo hi",
+    spec: {
+      cwd: root,
+      sandbox: "inside",
+      monitor: { filter: "FAIL", filterExclude: false, cooldownMs: 1000, wakeOnExit: true },
+      wake: { context: "reset" },
+      expiresAt: null,
+      wakeCapPerDay: 24,
+      ...overrides,
+    },
+  };
+}
+
+describe("WatcherReconciler", () => {
+  test("after a restart it kills the old run's orphan and starts a new run without counting a failure", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+    expect(before.launches).toEqual(["bash_ci_1"]);
+
+    // A new Xum process: the BackgroundProcessManager no longer knows the old run.
+    const after = createHarness();
+    await after.reconciler.reconcile(WORKSPACE);
+
+    expect(after.processes.orphanKills).toEqual(["bash_ci_1"]);
+    expect(after.launches).toEqual(["bash_ci_2"]);
+    const [record] = (await after.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(0);
+    expect(after.wakes).toEqual([]);
+  });
+
+  test("a keep-alive watcher whose script keeps failing ends and wakes the agent once", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    for (let run = 1; run <= WATCHER_MAX_FAILURES; run++) {
+      h.processes.exit(`bash_ci_${run}`, 1);
+      // One pass counts the exit; the next, after the backoff, starts the next run.
+      h.setNow(T0 + run * 3_600_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      h.setNow(T0 + run * 3_600_000 + 60_000);
+      await h.reconciler.reconcile(WORKSPACE);
+    }
+
+    expect(h.launches).toHaveLength(WATCHER_MAX_FAILURES);
+    expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]).toContain("failed 5 runs in a row");
+  });
+
+  test("a scheduled check wakes with only the matched lines of its run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 60 }));
+    expect(h.launches).toEqual([]);
+
+    h.setNow(T0 + 61_000);
+    await h.reconciler.reconcile(WORKSPACE);
+    expect(h.launches).toEqual(["bash_ci_1"]);
+
+    const proc = h.processes.procs.get("bash_ci_1")!;
+    await fsPromises.writeFile(
+      path.join(proc.outputDir, "output.log"),
+      "ok build 1\nFAIL test a\nok build 2\nFAIL test b\n"
+    );
+    h.processes.exit("bash_ci_1", 0);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]).toContain("FAIL test a\nFAIL test b");
+    expect(h.wakes[0]).not.toContain("ok build");
+    // The check stays armed for its next run.
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.nextRunAt).toBe(new Date(T0 + 121_000).toISOString());
+  });
+
+  test("a kept-alive watcher's match wakes the agent and stays owed while the workspace is busy", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput());
+      h.deliver.outcome = "deferred";
+      h.processes.emit("monitor:match", WORKSPACE, {
+        processId: "bash_ci_1",
+        lines: ["FAIL deploy"],
+        totalMatches: 1,
+      });
+      await waitFor(async () => (await h.store.read(WORKSPACE)).wakes.length === 1);
+      expect(h.wakes).toEqual([]);
+
+      h.deliver.outcome = "in-flight";
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.wakes).toHaveLength(1);
+      expect(h.wakes[0]).toContain("FAIL deploy");
+      expect((await h.store.read(WORKSPACE)).wakes).toEqual([]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("arming the same name replaces the watcher and stops its old run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    await h.reconciler.arm(WORKSPACE, { ...armInput(), script: "echo new" });
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+    const file = await h.store.read(WORKSPACE);
+    expect(file.watchers).toHaveLength(1);
+    expect(await h.store.readScript(WORKSPACE, file.watchers[0].spec)).toBe("echo new");
+  });
+
+  test("an expired watcher stops its run and ends with a wake", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ expiresAt: new Date(T0 + 60_000).toISOString() }));
+    h.setNow(T0 + 60_000);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]).toContain("it expired");
+  });
+
+  test("task_stop ends the watcher without waking the agent", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(true);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(h.wakes).toEqual([]);
+    expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(false);
+  });
+});

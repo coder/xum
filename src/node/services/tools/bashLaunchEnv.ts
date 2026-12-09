@@ -99,9 +99,7 @@ export interface BashLaunchEnv {
 export async function resolveBashLaunchEnv(input: BashLaunchEnvInput): Promise<BashLaunchEnv> {
   // Skip for untrusted projects: tool_env is repo-controlled code.
   const toolEnvPath =
-    input.trusted === true && input.runtime
-      ? await getToolEnvPath(input.runtime, input.cwd)
-      : null;
+    input.trusted === true && input.runtime ? await getToolEnvPath(input.runtime, input.cwd) : null;
   return {
     prelude: buildToolEnvPrelude(toolEnvPath),
     hooksEnv: await resolveHooksEnv(input),

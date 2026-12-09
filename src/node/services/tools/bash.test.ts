@@ -2534,6 +2534,93 @@ describe("bash tool - background execution", () => {
     tempDir[Symbol.dispose]();
   });
 
+  describe("monitor.durable", () => {
+    const durableArgs: BashToolArgs = {
+      script: "gh run watch",
+      run_in_background: true,
+      display_name: "ci",
+      monitor: { filter: "FAIL", durable: { every_secs: 60 } },
+    };
+
+    function durableSetup(configure?: (config: ReturnType<typeof createTestToolConfig>) => void) {
+      const tempDir = new TestTempDir("test-bash-durable");
+      const config = createTestToolConfig(tempDir.path, {
+        workspaceId: path.basename(tempDir.path),
+      });
+      const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
+      config.backgroundProcessManager = manager;
+      config.trusted = true;
+      const armed: unknown[] = [];
+      config.watchers = {
+        arm: (_workspaceId, input) => {
+          armed.push(input);
+          return Promise.resolve({
+            name: input.name,
+            spec: { ...input.spec, scriptFile: "x.sh", createdAt: "2026-12-01T00:00:00.000Z" },
+            status: {
+              state: "active",
+              generation: 0,
+              nextRunAt: "2026-12-01T00:01:00.000Z",
+              failures: 0,
+              wakeTimes: [],
+              wakes: 0,
+            },
+          });
+        },
+        stop: () => Promise.resolve(false),
+        list: () => Promise.resolve([]),
+      };
+      configure?.(config);
+      return { tempDir, config, manager, armed };
+    }
+
+    it("saves a watcher instead of starting a process", async () => {
+      const { tempDir, config, manager, armed } = durableSetup();
+      const spawn = spyOn(manager, "spawn");
+
+      const result = (await createBashTool(config).execute!(
+        durableArgs,
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result.success).toBe(true);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(armed).toMatchObject([
+        { name: "ci", script: "gh run watch", spec: { everySecs: 60, cwd: tempDir.path } },
+      ]);
+      tempDir[Symbol.dispose]();
+    });
+
+    it.each([
+      [
+        "a sub-agent",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.enableAgentReport = true;
+        },
+        "sub-agent",
+      ],
+      [
+        "a remote runtime",
+        (config: ReturnType<typeof createTestToolConfig>) => {
+          config.runtime = new ShellRemoteRuntime(config.cwd);
+        },
+        "local and worktree runtimes",
+      ],
+    ])("refuses in %s and arms nothing", async (_label, configure, reason) => {
+      const { tempDir, config, armed } = durableSetup(configure);
+
+      const result = (await createBashTool(config).execute!(
+        durableArgs,
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error).toContain(reason);
+      expect(armed).toEqual([]);
+      tempDir[Symbol.dispose]();
+    });
+  });
+
   it("should accept timeout with background mode for auto-termination", async () => {
     const manager = new BackgroundProcessManager("/tmp/mux-test-bg");
 

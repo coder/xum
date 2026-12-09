@@ -60,12 +60,20 @@ function monitorSpec(monitor: BashMonitorArgs) {
   };
 }
 
-interface ArmDurableWatcherInput {
+export interface ArmDurableWatcherInput {
   name: string;
   script: string;
   timeoutSecs: number | undefined;
   monitor: BashMonitorArgs;
   approval: SandboxApproval;
+}
+
+/** The watcher a bash call with monitor.durable saves. */
+export function durableWatcherArmInput(
+  cwd: string,
+  input: ArmDurableWatcherInput
+): WatcherArmInput {
+  return { name: input.name, script: input.script, spec: watcherSpec(cwd, input) };
 }
 
 function watcherSpec(cwd: string, input: ArmDurableWatcherInput): WatcherArmInput["spec"] {
@@ -114,11 +122,7 @@ export async function armDurableWatcher(
   const refused = refusal(config, input.script) ?? filterError(input.monitor.filter);
   if (refused != null) return failure(refused);
   const startedAt = performance.now();
-  const record = await watchers.arm(workspaceId, {
-    name: input.name,
-    script: input.script,
-    spec: watcherSpec(config.cwd, input),
-  });
+  const record = await watchers.arm(workspaceId, durableWatcherArmInput(config.cwd, input));
   return {
     success: true,
     output: describeArmed(record),

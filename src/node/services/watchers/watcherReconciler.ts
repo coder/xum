@@ -262,7 +262,11 @@ export class WatcherReconciler {
   }
 
   /** Handles the current run; true when the watcher needs nothing more this pass. */
-  private async settleRun(workspaceId: string, record: WatcherRecord, now: number): Promise<boolean> {
+  private async settleRun(
+    workspaceId: string,
+    record: WatcherRecord,
+    now: number
+  ): Promise<boolean> {
     const run = record.status.run;
     if (run == null) return false;
     const proc = await this.deps.processes.getProcess(run.processId);
