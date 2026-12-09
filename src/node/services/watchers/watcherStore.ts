@@ -100,26 +100,23 @@ const WatcherWakeSchema = z
   })
   .strict();
 
-const WatchersFileSchema = z
-  .object({
-    version: z.literal(1),
-    watchers: z.array(WatcherRecordSchema),
-    /** Wakes not yet delivered; they outlive the watcher that owes them. */
-    wakes: z.array(WatcherWakeSchema),
-  })
-  .strict();
-
 export type WatcherSpec = z.infer<typeof WatcherSpecSchema>;
 export type WatcherStatus = z.infer<typeof WatcherStatusSchema>;
 export type WatcherRecord = z.infer<typeof WatcherRecordSchema>;
 export type WatcherWake = z.infer<typeof WatcherWakeSchema>;
-export type WatchersFile = z.infer<typeof WatchersFileSchema>;
+export interface WatchersFile {
+  version: 1;
+  watchers: WatcherRecord[];
+  /** Wakes not yet delivered; they outlive the watcher that owes them. */
+  wakes: WatcherWake[];
+}
 /** What arming sets; the rest of the status is kept from the replaced watcher or starts empty. */
 export type ArmedStatusInput = Omit<
   WatcherStatus,
   "generation" | "run" | "matches" | "wakeTimes" | "wakes"
 >;
 
+/** The top level only: each record is parsed on its own (see parseWatchersFile). */
 const WatchersFileShapeSchema = z
   .object({ version: z.literal(1), watchers: z.array(z.unknown()), wakes: z.array(z.unknown()) })
   .strict();
