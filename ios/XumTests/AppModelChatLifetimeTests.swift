@@ -170,6 +170,13 @@ struct AppModelChatLifetimeTests {
         }
         #expect(backend.createRequests.count == 1)
 
+        // An inherited default is unknown until the server's config loads.
+        backend.setDefaultIsolation(.null)
+        await #expect(throws: APIError.self) {
+            try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+        }
+        #expect(backend.createRequests.count == 1)
+
         backend.setProjectsDown(true)
         await #expect(throws: APIError.self) {
             try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)

@@ -976,6 +976,7 @@ final class AppModel {
                          selection: [String: JSONValue] = [:]) async throws {
         guard let c = servers.currentClient, let list else { throw APIError.unauthorized }
         let serverID = servers.currentID
+        let config = serverConfig
         let tappedAt = Date()
         let branches = try await c.call("projects/listBranches", ["projectPath": .string(projectPath)])
         var body: [String: JSONValue] = ["projectPath": .string(projectPath), "trunkBranch": .string(branches["recommendedTrunk"]?.string ?? "main"),
@@ -983,14 +984,17 @@ final class AppModel {
         // A failed lookup must not read as "no default": creating anyway could leave the project's runtime.
         let projects = try await c.call("projects/list", nil)
         let project = projects.array?.first { $0[0]?.string == projectPath }?[1]
-        let isolation = project?["defaultIsolation"] ?? serverConfig?["defaultIsolation"]
-        switch (isolation?["project"]?.string ?? "local", isolation?["workspace"]?.string ?? "worktree") {
+        guard let isolation = project?["defaultIsolation"].flatMap({ $0.isNull ? nil : $0 }) ?? config.map({ $0["defaultIsolation"] ?? .null }) else {
+            throw APIError.rejected("Server settings are still loading. Try again.")
+        }
+        switch (isolation["project"]?.string ?? "local", isolation["workspace"]?.string ?? "worktree") {
         case ("local", "none"): body["runtimeConfig"] = ["type": "local"]
         case ("local", "worktree"): break
         // The web's /new falls back to a host worktree here, which would run the repo's init hook
         // outside the container or remote host the project chose; refuse instead of downgrading.
         default: throw APIError.rejected("/new cannot create this project's default runtime. Use New Workspace instead.")
         }
+        guard servers.currentID == serverID else { return }
         let res = try await c.call("workspace/create", .object(body))
         guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Failed to create workspace") }
         guard servers.currentID == serverID, self.list === list else { return }
