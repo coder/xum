@@ -101,4 +101,19 @@ struct QueuedMessageTests {
         s.removeRestoredReview(at: 0)
         #expect(s.restoredReviews == nil)
     }
+
+    /// A queued message this composer no longer retains (another device, a relaunch) comes back
+    /// from the queue's text: its review blocks go back as notes, not as typed text.
+    @Test func editOfAnUnretainedQueuedMessageRestoresItsNotesOnce() async {
+        let server = FakeServer()
+        let s = store(server)
+        let note: JSONValue = ["filePath": "a.txt", "lineRange": "+2", "selectedCode": "x", "userNote": "n"]
+        var event = queuedEvent([ReviewNote.message([note], text: "look")], sendIds: ["s9"])
+        if case .object(var o) = event { o["reviews"] = [note]; event = .object(o) }
+        s.apply(event)
+        server.statuses["s9"] = "not-accepted"
+        await s.editQueued()
+        #expect(s.draft.text == "look")
+        #expect(s.restoredReviews == [note])
+    }
 }

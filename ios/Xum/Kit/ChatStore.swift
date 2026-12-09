@@ -1415,7 +1415,8 @@ final class ChatStore {
             queuedActionError = (q.id, failure.localizedDescription)
             return
         }
-        draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+        // The queue shows the sent text, review blocks included; the notes come back as notes.
+        draft.restoreQueued(text: ReviewNote.typedText(q.text, reviews: q.reviews), fileParts: q.fileParts, sendIds: q.sendIds)
         // restoreDraft's setDraftReviews: the queued notes were checked when sent, so they come
         // back as the composer's own until the next send takes them.
         restoredReviews = q.reviews.isEmpty ? nil : q.reviews
