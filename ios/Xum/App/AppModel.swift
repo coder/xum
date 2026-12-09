@@ -400,9 +400,10 @@ final class AppModel {
     }
 
     /// App launch and every return to the foreground probe all servers, and reconnect an open
-    /// chat whose stream went silent while the app was away.
+    /// chat or the workspace list whose stream went silent while the app was away.
     func appBecameActive() {
         chatStores.values.forEach { $0.checkStream() }
+        list?.checkStreams()
         lastAllChecked = Date()
         Task {
             await servers.refreshAll()

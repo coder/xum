@@ -41,6 +41,11 @@ final class WorkspaceListStore {
 
     private(set) var client: APIClient
     private var tasks: [Task<Void, Never>] = []
+    @ObservationIgnored private let clock: StreamClock
+    @ObservationIgnored private let activityStream: WatchedStream
+    @ObservationIgnored private let metadataStream: WatchedStream
+    /// The activity list read when the activity stream opened (see `followActivity`).
+    @ObservationIgnored private var catchUp: Task<Void, Never>?
     let actions: WorkspaceActions
 
     /// The web's per-workspace read marker (`workspaceLastRead:<id>`, epoch ms), kept on this
@@ -70,8 +75,11 @@ final class WorkspaceListStore {
     var isOnScreen: (String) -> Bool = { _ in false }
     var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
 
-    init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
+    init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil, clock: StreamClock = .live) {
         self.client = client
+        self.clock = clock
+        activityStream = WatchedStream(clock: clock)
+        metadataStream = WatchedStream(clock: clock)
         self.defaults = defaults
         self.actions = actions ?? WorkspaceActions(client: client)
         // Builds before server ids kept these by address.
@@ -223,11 +231,13 @@ final class WorkspaceListStore {
         tasks.append(Task { [weak self] in await self?.refresh() })
         tasks.append(Task { [weak self] in await self?.followMetadata() })
         tasks.append(Task { [weak self] in await self?.followActivity() })
+        tasks.append(clock.watchdog { [weak self] in self?.checkStreams() })
     }
 
     func stop() {
         tasks.forEach { $0.cancel() }
         tasks = []
+        catchUp?.cancel()
         watchers.values.forEach { $0.cancel() }
         watchers = [:]
     }
@@ -306,9 +316,12 @@ final class WorkspaceListStore {
     private func followMetadata() async {
         while !Task.isCancelled {
             do {
-                for try await ev in client.subscribe("workspace/onMetadata", [:]) { applyMetadata(ev) }
+                for try await ev in metadataStream.attach(client.subscribe("workspace/onMetadata", [:])) { applyMetadata(ev) }
             } catch {}
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // A stopped loop leaves the stream to the loop of a restart.
+            if Task.isCancelled { return }
+            metadataStream.detach()
+            await clock.sleep(.seconds(3))
         }
     }
 
@@ -345,13 +358,33 @@ final class WorkspaceListStore {
         while !Task.isCancelled {
             // The subscription sends changes only, so a turn that started or ended before it
             // attached shows up only in a list read after that (WorkspaceStore.runActivitySubscription).
-            // Its events wait until that list is applied.
-            let opened: @MainActor @Sendable () async -> Void = { [weak self] in await self?.reconcileActivity() }
+            // Its events wait until that list is applied. The catch-up runs beside the stream rather
+            // than in `opened`, which holds the reading back: its scans can outlast the watchdog's
+            // timeout while healthy heartbeats wait.
+            let opened: @MainActor @Sendable () async -> Void = { [weak self] in
+                guard let self else { return }
+                catchUp = Task { await self.reconcileActivity() }
+            }
             do {
-                for try await ev in client.subscribe("workspace/activity/subscribe", opened: opened) { await applyActivity(ev) }
+                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) {
+                    await catchUp?.value
+                    await applyActivity(ev)
+                }
             } catch {}
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // A stopped loop leaves the stream to the loop of a restart.
+            if Task.isCancelled { return }
+            activityStream.detach()
+            await clock.sleep(.seconds(3))
         }
+    }
+
+    /// Restarts an activity stream that went silent (see `StreamWatchdog`), and the metadata
+    /// stream with it: that one carries no heartbeat, so a silent activity stream from the same
+    /// server is the sign it may be dead too, and its restart opens with a fresh snapshot. The
+    /// activity restart reconciles on open. Runs every `StreamWatchdog.checkInterval` and when
+    /// the app returns to the foreground.
+    func checkStreams() {
+        if activityStream.endIfSilent() { metadataStream.end() }
     }
 
     /// One `workspace/activity/subscribe` event.

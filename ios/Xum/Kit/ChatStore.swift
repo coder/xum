@@ -320,12 +320,7 @@ final class ChatStore {
     private var client: APIClient
     private var task: Task<Void, Never>?
     @ObservationIgnored private let clock: StreamClock
-    /// This chat's stream has carried a heartbeat: only then does silence mean it is dead (a
-    /// server that sends none would otherwise be reconnected every `StreamWatchdog.timeout`).
-    @ObservationIgnored private var heartbeats = false
-    @ObservationIgnored private var lastStreamEvent: Date?
-    /// Ends the running subscription attempt (see `checkStream`).
-    @ObservationIgnored private var endAttempt: AsyncThrowingStream<JSONValue, Error>.Continuation?
+    @ObservationIgnored private let stream: WatchedStream
     /// The composer's draft and its sends (the web client's DraftStore, for this workspace).
     let draft: ComposerDraft
     /// Unary calls of the composer actions (a test answers them).
@@ -335,6 +330,7 @@ final class ChatStore {
         self.workspaceId = workspaceId
         self.client = client
         self.clock = clock
+        stream = WatchedStream(clock: clock)
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
         draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
@@ -494,20 +490,12 @@ final class ChatStore {
     }
 
     private func run() async {
-        let watchdog = Task { [weak self, clock] in
-            while !Task.isCancelled {
-                await clock.sleep(StreamWatchdog.checkInterval)
-                guard !Task.isCancelled, let self else { return }
-                checkStream()
-            }
-        }
+        let watchdog = clock.watchdog { [weak self] in self?.checkStream() }
         defer { watchdog.cancel() }
         while !Task.isCancelled {
             var fresh = true
             do {
-                for try await ev in watchedSubscription() {
-                    lastStreamEvent = clock.now()
-                    if !heartbeats, ev["type"]?.string == "heartbeat" { heartbeats = true }
+                for try await ev in stream.attach(client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]])) {
                     // Reset on the first event, not before subscribing: while the server is away
                     // the last transcript, docks and turn state stay on screen.
                     if fresh {
@@ -529,7 +517,7 @@ final class ChatStore {
                 connectionError = error.localizedDescription
             }
             if Task.isCancelled { return }
-            endAttempt = nil
+            stream.detach()
             reconnectAttempt += 1
             let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
             nextAttemptAt = Date().addingTimeInterval(TimeInterval(delay))
@@ -542,33 +530,11 @@ final class ChatStore {
         }
     }
 
-    /// `workspace.onChat`, with an end `checkStream` can call: a connection that silently stops
-    /// delivering never fails or ends on its own.
-    private func watchedSubscription() -> AsyncThrowingStream<JSONValue, Error> {
-        let upstream = client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]])
-        let (events, relay) = AsyncThrowingStream<JSONValue, Error>.makeStream()
-        let pump = Task.detached {
-            do {
-                for try await ev in upstream { relay.yield(ev) }
-                relay.finish()
-            } catch {
-                relay.finish(throwing: error)
-            }
-        }
-        relay.onTermination = { _ in pump.cancel() }
-        endAttempt = relay
-        lastStreamEvent = clock.now()
-        return events
-    }
-
     /// Ends a subscription that has been silent for longer than the server's heartbeats allow,
     /// so the run reconnects and replays what it missed. Runs every `StreamWatchdog.checkInterval`
     /// and when the app returns to the foreground, where the wait would otherwise still be ahead.
     func checkStream() {
-        guard heartbeats, let attempt = endAttempt, let last = lastStreamEvent,
-              clock.now().timeIntervalSince(last) >= StreamWatchdog.timeout else { return }
-        endAttempt = nil
-        attempt.finish()
+        stream.endIfSilent()
     }
 
     /// The connection dock's Try Now: ends the wait before the next attempt.
