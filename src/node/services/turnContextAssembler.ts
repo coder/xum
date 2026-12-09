@@ -453,7 +453,6 @@ export function insertRequestContextMessage(
   context: MuxMessage | undefined
 ): MuxMessage[] {
   if (context === undefined) return history;
-  assert(context.role === "user", "request context must be a user-role message");
   const index = requestContextIndex(history, requestContextHash(context));
   return [...history.slice(0, index), context, ...history.slice(index)];
 }
