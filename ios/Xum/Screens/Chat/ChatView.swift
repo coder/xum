@@ -1248,8 +1248,10 @@ struct ChatView: View {
     /// added to its provider's list so the pickers offer it.
     private func setModel(_ newModel: String, store: ChatStore, typed: String) async {
         guard let c = model.servers.currentClient else { return }
+        let serverID = model.servers.currentID
         store.draft.setText("")
         let providers = try? await c.call("providers/getConfig", nil)
+        guard model.servers.currentID == serverID else { return }
         switch SlashCommands.modelSet(newModel, providers: providers, providersLoadFailed: providers == nil) {
         case .refuse(let reason):
             store.draft.restore(typed)
@@ -1257,9 +1259,11 @@ struct ChatView: View {
         case .apply(let save):
             if let save {
                 let call = ModelCalls.setModels(save.provider, save.models)
-                if (try? await c.call(call.procedure, call.body)) != nil, let fresh = try? await c.call("providers/getConfig", nil) {
+                if (try? await c.call(call.procedure, call.body)) != nil, let fresh = try? await c.call("providers/getConfig", nil),
+                   model.servers.currentID == serverID {
                     model.providersChanged(fresh)
                 }
+                guard model.servers.currentID == serverID else { return }
             }
             pickedModel = newModel
             selection.autoModel = false
