@@ -139,6 +139,7 @@ extension DemoServer {
         case "workspace/truncateHistory": return truncateHistory(id)
         case "workspace/replaceChatHistory": return appendBoundary(id, body)
         case "workspace/getPlanContent": return planContent(id)
+        case "workspace/getLastLlmRequest": return exists ? .success(.null) : Self.workspaceNotFound
         case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
