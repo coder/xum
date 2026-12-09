@@ -3122,6 +3122,67 @@ describe("BackgroundProcessManager", () => {
       }
     });
 
+    it("marks a process it is killing before the kill completes", async () => {
+      const readyPath = path.join(bgOutputDir, `slow-term-ready-${Date.now()}`);
+      // The TERM trap keeps it alive a while: terminate() waits for it to die.
+      const spawnResult = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        `trap "sleep 0.5; exit 143" TERM; : > '${readyPath}'; while :; do sleep 0.05; done`,
+        { cwd: process.cwd(), displayName: `test-slow-term-${Date.now()}` }
+      );
+      expect(spawnResult.success).toBe(true);
+      if (!spawnResult.success) return;
+      while (!(await fs.stat(readyPath).catch(() => null))) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      const terminating = manager.terminate(spawnResult.processId, {
+        monitorDisposition: "discard",
+      });
+      const during = await manager.getProcess(spawnResult.processId);
+      const duringState = {
+        killed: during?.status === "killed",
+        terminationRequested: during?.terminationRequested,
+      };
+      await terminating;
+
+      expect(duringState).toEqual({ killed: false, terminationRequested: true });
+    }, 20_000);
+
+    it("marks only a kill that its own timeout started as a timeout", async () => {
+      const readyPath = path.join(bgOutputDir, `timeout-cause-ready-${Date.now()}`);
+      const slowTerm = `trap "sleep 1.5; exit 143" TERM; : > '${readyPath}'; while :; do sleep 0.05; done`;
+      const timedOut = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: `test-timeout-cause-${Date.now()}`,
+        timeoutSecs: 1,
+      });
+      const cleanedUp = await manager.spawn(runtime, testWorkspaceId, slowTerm, {
+        cwd: process.cwd(),
+        displayName: `test-cleanup-cause-${Date.now()}`,
+        timeoutSecs: 1,
+      });
+      if (!timedOut.success || !cleanedUp.success) throw new Error("spawn failed");
+      while (!(await fs.stat(readyPath).catch(() => null))) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      // A cleanup kill just before the timeout, which the run outlives past the timeout.
+      await manager.terminate(cleanedUp.processId, { monitorDisposition: "discard" });
+      while ((await manager.getProcess(timedOut.processId))?.status === "running") {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      const cleanup = await manager.getProcess(cleanedUp.processId);
+      const timeout = await manager.getProcess(timedOut.processId);
+      expect(cleanup!.exitTime! - cleanup!.startTime).toBeGreaterThan(1000);
+      expect({
+        cleanup: cleanup?.terminatedByTimeout === true,
+        timeout: timeout?.terminatedByTimeout === true,
+      }).toEqual({ cleanup: false, timeout: true });
+    }, 20_000);
+
     it("should deliver SIGTERM to the bash process (TERM trap executes)", async () => {
       const sentinelPath = path.join(bgOutputDir, `term-sentinel-${Date.now()}`);
       const readyPath = path.join(bgOutputDir, `term-ready-${Date.now()}`);

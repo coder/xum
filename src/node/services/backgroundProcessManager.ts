@@ -430,6 +430,16 @@ export interface BackgroundProcess {
   exitCode?: number; // Undefined if still running
   exitTime?: number; // Timestamp when exited (undefined if running)
   status: "running" | "exited" | "killed" | "failed";
+  /**
+   * Set when terminate() starts to kill a running process. The kill waits for the process to
+   * die before it marks it "killed", and an exit seen meanwhile reads as "exited".
+   */
+  terminationRequested?: boolean;
+  /**
+   * Set when the process's own timeout started its kill. Its exit can come after the timeout
+   * even when another kill (a session cleanup) started first, so the exit time cannot tell.
+   */
+  terminatedByTimeout?: boolean;
   handle: BackgroundHandle; // For process interaction
   displayName?: string; // Human-readable name (e.g., "Dev Server")
   /** True if this process is being waited on (foreground mode) */
@@ -2542,13 +2552,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // Schedule auto-termination for background processes with timeout
     const timeoutSecs = config.timeoutSecs;
     if (!config.isForeground && timeoutSecs !== undefined && timeoutSecs > 0) {
-      this.hostClock.setTimer(() => {
-        void this.terminate(processId, { monitorDisposition: "flush" }).then((result) => {
-          if (result.success) {
-            log.debug(`Process ${processId} auto-terminated after ${timeoutSecs}s timeout`);
-          }
-        });
-      }, timeoutSecs * 1000);
+      this.hostClock.setTimer(() => this.terminateAtTimeout(proc, timeoutSecs), timeoutSecs * 1000);
     }
 
     // Emit change event (only if background - foreground processes don't show in list)
@@ -3743,6 +3747,17 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   /**
    * Terminate a background process
    */
+  private terminateAtTimeout(proc: BackgroundProcess, timeoutSecs: number): void {
+    if (proc.status === "running" && proc.terminationRequested !== true) {
+      proc.terminatedByTimeout = true;
+    }
+    void this.terminate(proc.id, { monitorDisposition: "flush" }).then((result) => {
+      if (result.success) {
+        log.debug(`Process ${proc.id} auto-terminated after ${timeoutSecs}s timeout`);
+      }
+    });
+  }
+
   async terminate(
     processId: string,
     options: { monitorDisposition: "discard" | "flush" }
@@ -3789,6 +3804,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       this.stopMonitor(proc, true);
     }
 
+    proc.terminationRequested = true;
     try {
       await proc.handle.terminate();
 

@@ -7,6 +7,8 @@ const MAX_BACKOFF_SECS = 3600;
 const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
 /** A kept-alive run that stays up this long was healthy: its exit starts a new failure count. */
 const KEEP_ALIVE_HEALTHY_MS = 60_000;
+/** A run Xum itself stopped or refused (a session cleanup, shutdown) is tried again this soon. */
+export const INTERRUPTED_RETRY_MS = 5_000;
 
 export type WatcherEndCause = "failed" | "exited" | "script_missing";
 
@@ -16,6 +18,15 @@ export function iso(ms: number): string {
 
 export function isRunning(proc: BackgroundProcess | null): proc is BackgroundProcess {
   return proc?.status === "running";
+}
+
+/**
+ * "killed" is a kill through Xum: its own timeout is a failed run, any other kill (a session
+ * cleanup, shutdown) is not one.
+ */
+export function interruptedByXum(proc: BackgroundProcess): boolean {
+  const killed = proc.status === "killed" || proc.terminationRequested === true;
+  return killed && proc.terminatedByTimeout !== true;
 }
 
 /** A kept-alive run that stayed up long enough that its exit starts a new failure count. */

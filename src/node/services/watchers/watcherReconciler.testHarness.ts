@@ -14,7 +14,14 @@ export const T0 = Date.parse("2026-12-01T00:00:00.000Z");
 
 type FakeProcess = Pick<
   BackgroundProcess,
-  "workspaceId" | "status" | "exitCode" | "outputDir" | "watcher" | "startTime"
+  | "workspaceId"
+  | "status"
+  | "exitCode"
+  | "outputDir"
+  | "watcher"
+  | "startTime"
+  | "terminationRequested"
+  | "terminatedByTimeout"
 >;
 
 /** The BackgroundProcessManager surface the reconciler uses, with processes the test drives. */
@@ -35,6 +42,13 @@ class FakeProcesses {
     const proc = this.procs.get(processId);
     if (proc != null) proc.status = "killed";
     return Promise.resolve({ success: true });
+  }
+
+  /** Kills a run as its own timeout does. */
+  timeOut(processId: string): Promise<{ success: true }> {
+    const proc = this.procs.get(processId);
+    if (proc != null) proc.terminatedByTimeout = true;
+    return this.terminate(processId);
   }
 
   killOrphanRecord(
@@ -60,6 +74,8 @@ export interface Harness {
   store: WatcherStore;
   processes: FakeProcesses;
   launches: string[];
+  /** Launch failures to return, in order, before launches succeed again. */
+  launchFailures: Array<"refused" | "script-missing">;
   setNow(ms: number): void;
   /** Timers the reconciler armed and has not cancelled; a test fires them. */
   timers: Set<{ fn: () => void; ms: number }>;
@@ -81,6 +97,7 @@ export function createHarness(): Harness {
   const store = new WatcherStore({ sessionsDir: root });
   const processes = new FakeProcesses();
   const launches: string[] = [];
+  const launchFailures: Harness["launchFailures"] = [];
   let now = T0;
   const timers = new Set<{ fn: () => void; ms: number }>();
   const reconciler = new WatcherReconciler({
@@ -88,6 +105,8 @@ export function createHarness(): Harness {
     processes: processes as never,
     launcher: {
       launch: async (workspaceId, record, generation) => {
+        const failure = launchFailures.shift();
+        if (failure != null) return { ok: false, error: failure, reason: failure };
         const processId = `bash_${record.name}_${generation}`;
         const outputDir = path.join(root, "out", workspaceId, processId);
         await fsPromises.mkdir(outputDir, { recursive: true });
@@ -116,6 +135,7 @@ export function createHarness(): Harness {
     store,
     processes,
     launches,
+    launchFailures,
     setNow: (ms) => {
       now = ms;
     },

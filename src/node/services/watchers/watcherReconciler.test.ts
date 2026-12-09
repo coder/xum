@@ -95,6 +95,43 @@ describe("WatcherReconciler runs", () => {
     expect(after.processes.terminated).toEqual([]);
   });
 
+  test("restarts that refuse or kill a kept-alive watcher's runs never count as failed runs", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    let now = T0;
+    for (let restart = 1; restart <= WATCHER_MAX_FAILURES + 2; restart++) {
+      // Xum kills the run (a session cleanup or shutdown), then refuses the next start once.
+      await h.processes.terminate(h.launches.at(-1)!);
+      h.launchFailures.push("refused");
+      for (let pass = 0; pass < 3; pass++) {
+        now += 10_000;
+        h.setNow(now);
+        await h.reconciler.reconcile(WORKSPACE);
+      }
+    }
+
+    expect(h.launches).toHaveLength(WATCHER_MAX_FAILURES + 3);
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(0);
+  });
+
+  test("a refused start uses no run number: the next run that starts is the next run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    await h.processes.terminate("bash_ci_1");
+    h.launchFailures.push("refused");
+    let now = T0;
+    for (let pass = 0; pass < 3; pass++) {
+      now += 10_000;
+      h.setNow(now);
+      await h.reconciler.reconcile(WORKSPACE);
+    }
+
+    expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.run?.generation).toBe(2);
+  });
+
   test("a kept-alive run that stayed up starts a new failure count when it fails", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
@@ -155,5 +192,54 @@ describe("WatcherReconciler runs", () => {
       await h.reconciler.reconcile(WORKSPACE);
     }
     expect(observed).toEqual([2, 4, 8]);
+  });
+
+  test("arming the same name replaces the watcher and stops its old run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    await h.reconciler.arm(WORKSPACE, { ...armInput(), script: "echo new" });
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+    const file = await h.store.read(WORKSPACE);
+    expect(file.watchers).toHaveLength(1);
+    expect(await h.store.readScript(WORKSPACE, file.watchers[0].spec)).toBe("echo new");
+  });
+
+  test("a run that exits from Xum's kill before the kill marks it killed is not a failed run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    // A graceful stop under load: the run dies of the SIGTERM (143) and a pass sees it exited
+    // while terminate() is still waiting to mark it killed.
+    h.processes.procs.get("bash_ci_1")!.terminationRequested = true;
+    h.processes.exit("bash_ci_1", 143);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(0);
+  });
+
+  test("a kept-alive run killed by its own timeout is a failed run", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ timeoutSecs: 10 }));
+    h.setNow(T0 + 10_000);
+    await h.processes.timeOut("bash_ci_1");
+    await h.reconciler.reconcile(WORKSPACE);
+
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(1);
+  });
+
+  test("a cleanup kill just before the timeout is an interruption even when the run outlives the timeout", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ timeoutSecs: 10 }));
+    h.setNow(T0 + 9_900);
+    const killing = h.processes.terminate("bash_ci_1");
+    h.setNow(T0 + 10_400);
+    await killing;
+    await h.reconciler.reconcile(WORKSPACE);
+
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(0);
   });
 });

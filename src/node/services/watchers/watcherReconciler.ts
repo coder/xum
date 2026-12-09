@@ -8,8 +8,10 @@ import { clockOf, type HostClock } from "@/node/utils/hostClock";
 
 import type { WatcherLaunchResult } from "./watcherLauncher";
 import {
+  INTERRUPTED_RETRY_MS,
   WATCHER_MAX_FAILURES,
   applyStatusPatch,
+  interruptedByXum,
   isRunning,
   iso,
   keptAliveHealthy,
@@ -61,6 +63,8 @@ export class WatcherReconciler {
         { state: "active", nextRunAt: iso(firstRunMs), failures: 0 },
         input.script
       );
+      // The replaced watcher's process belongs to the old spec: stop it, the pass starts anew.
+      if (saved.replaced?.status.run != null) await this.stopRun(workspaceId, saved.replaced);
       return saved.record;
     });
     await this.reconcile(workspaceId);
@@ -108,13 +112,21 @@ export class WatcherReconciler {
     await this.patchStatus(workspaceId, record.name, () => ({ generation }));
     const launched = await this.deps.launcher.launch(workspaceId, record, generation);
     if (!launched.ok) {
-      log.warn("[watchers] start failed", {
+      // A refusal is expected (startup session cleanup or a stop seals the workspace's processes,
+      // and a later pass retries), not a failure: every server start meets it, so log at debug.
+      (launched.reason === "refused" ? log.debug : log.warn)("[watchers] start failed", {
         workspaceId,
         watcher: record.name,
         error: launched.error,
       });
       const started = { ...record, status: { ...record.status, generation } };
-      if (launched.reason === "script-missing") {
+      if (launched.reason === "refused") {
+        // No run started, so the attempt gives its run number back.
+        await this.patchStatus(workspaceId, record.name, () => ({
+          generation: record.status.generation,
+        }));
+        await this.retrySoon(workspaceId, record, now);
+      } else if (launched.reason === "script-missing") {
         await this.end(workspaceId, started, "script_missing");
       } else {
         await this.afterRun(workspaceId, started, -1, now);
@@ -139,6 +151,11 @@ export class WatcherReconciler {
     now: number
   ): Promise<void> {
     const upMs = (proc.exitTime ?? now) - proc.startTime;
+    if (interruptedByXum(proc)) {
+      await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
+      await this.retrySoon(workspaceId, record, now);
+      return;
+    }
     await this.patchStatus(workspaceId, record.name, () => ({ run: undefined }));
     const healthy = keptAliveHealthy(record.spec, upMs);
     await this.afterRun(
@@ -147,6 +164,13 @@ export class WatcherReconciler {
       proc.exitCode ?? -1,
       now
     );
+  }
+
+  /** A run that Xum interrupted is not counted: the watcher runs again soon. */
+  private async retrySoon(workspaceId: string, record: WatcherRecord, now: number): Promise<void> {
+    await this.patchStatus(workspaceId, record.name, () => ({
+      nextRunAt: iso(now + INTERRUPTED_RETRY_MS),
+    }));
   }
 
   /** Counts one finished run: backoff after a failure, an end after the last allowed one. */
