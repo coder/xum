@@ -261,6 +261,7 @@ import {
   persistInterruptedSentinelMarks,
   persistRequestContextAnchor,
   prepareProviderRequestMessages,
+  countContextBoundarySlicedRows,
   removeMemoryGuidance,
   type PromptPayload,
   selectActiveContextMessages,
@@ -2152,8 +2153,16 @@ export class TurnRequestBuilder {
     // the config identity: a gateway-scoped coder:<instance>/<model> request
     // sends Anthropic/OpenAI-shaped bytes, so wire-specific transforms must
     // still run for it.
-    const { activeContextMessages, providerRequestMessages, contextBoundarySlicedCount } =
-      prepareProviderRequestMessages(messages, wireProviderName, effectiveThinkingLevel);
+    const { activeContextMessages, providerRequestMessages } = prepareProviderRequestMessages(
+      messages,
+      wireProviderName,
+      effectiveThinkingLevel
+    );
+    // Count only boundary/keep-recent removals, not the ordinary content filtering.
+    const contextBoundarySlicedCount = countContextBoundarySlicedRows(
+      messages,
+      activeContextMessages
+    );
     if (contextBoundarySlicedCount > 0) {
       log.debug("Prepared provider history window", {
         workspaceId,

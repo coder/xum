@@ -123,8 +123,10 @@ import {
 } from "@/node/utils/messages/volatileSystemTail";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
 
-const keepContextRow = (message: MuxMessage) =>
-  !isModelHiddenMessage(message) && !message.metadata?.contextBudgetRejected;
+const keepContextRow = (message: MuxMessage) => {
+  const { contextBudgetRejected } = message.metadata ?? {};
+  return !isModelHiddenMessage(message) && contextBudgetRejected !== true;
+};
 
 /**
  * Moves each row that a turn's request did not include to just after that turn's assistant row.
@@ -185,7 +187,7 @@ function isRowAfterRequest(
   requestHistorySequence: number,
   assistantHistorySequence: number
 ): boolean {
-  const sequence = row.metadata?.historySequence;
+  const { historySequence: sequence } = row.metadata ?? {};
   return (
     row.role !== "assistant" &&
     sequence != null &&
@@ -215,12 +217,8 @@ export function prepareProviderRequestMessages(
 ): {
   activeContextMessages: MuxMessage[];
   providerRequestMessages: MuxMessage[];
-  contextBoundarySlicedCount: number;
 } {
   const activeContextMessages = selectActiveContextMessages(messages);
-  // Count only boundary/keep-recent removals, not the ordinary content filtering above.
-  const contextBoundarySlicedCount =
-    messages.filter(keepContextRow).length - activeContextMessages.length;
   const preserveReasoningOnly =
     canonicalProviderName === "anthropic" && effectiveThinkingLevel !== "off";
   return {
@@ -229,8 +227,19 @@ export function prepareProviderRequestMessages(
       activeContextMessages,
       preserveReasoningOnly
     ),
-    contextBoundarySlicedCount,
   };
+}
+
+/**
+ * The rows the latest context boundary and the keep-recent floor removed from `messages`, not
+ * the ordinary content filtering: `activeContextMessages` is selectActiveContextMessages' result.
+ * For the request log only.
+ */
+export function countContextBoundarySlicedRows(
+  messages: MuxMessage[],
+  activeContextMessages: MuxMessage[]
+): number {
+  return messages.filter(keepContextRow).length - activeContextMessages.length;
 }
 
 /**
@@ -416,12 +425,14 @@ export function requestContextHash(context: MuxMessage): string {
  * context-only user turn, and the model would answer it instead of continuing the partial.
  */
 function requestContextIndex(history: MuxMessage[], hash: string): number {
-  const anchor = history.findLastIndex(
-    (message) => message.role === "user" && message.metadata?.mcpAppContextHash != null
-  );
-  // No anchor reads index -1, which holds no row.
-  const anchored = history[anchor] as MuxMessage | undefined;
-  return anchored?.metadata?.mcpAppContextHash === hash ? anchor : newestRequestIndex(history);
+  // Only user rows hold an anchor: requestContextAnchor records on user rows alone.
+  const anchors = history.map((message) => {
+    const { mcpAppContextHash } = message.metadata ?? {};
+    return mcpAppContextHash;
+  });
+  const anchor = anchors.findLastIndex((anchorHash) => anchorHash != null);
+  // No anchor reads index -1, which holds no hash.
+  return anchors[anchor] === hash ? anchor : newestRequestIndex(history);
 }
 
 /** Before the trailing user message, or the request a trailing partial answers; else the end. */
@@ -522,7 +533,7 @@ export async function persistRequestContextAnchor(
  */
 function tagUserRowsWithHistoryItemIds(messages: MuxMessage[]): MuxMessage[] {
   return messages.map((message) => {
-    const sequence = message.metadata?.historySequence;
+    const { historySequence: sequence } = message.metadata ?? {};
     if (
       message.role !== "user" ||
       sequence == null ||
@@ -535,17 +546,16 @@ function tagUserRowsWithHistoryItemIds(messages: MuxMessage[]): MuxMessage[] {
     }
     const tag = `[id: ${getHistoryItemId(message)}]`;
     // Append inside the last text part: user messages that meet keep each row's parts in order
-    // (transformModelMessages), so the tag stays at the end of this row's text.
-    const lastText = message.parts.findLastIndex((part) => part.type === "text");
+    // (transformModelMessages), so the tag stays at the end of this row's text. A row without
+    // text (an image alone) gets the tag as its own text part, after the image.
+    const lastText = message.parts.findLast((part) => part.type === "text");
     return {
       ...message,
       parts:
-        lastText === -1
+        lastText === undefined
           ? [...message.parts, { type: "text", text: tag }]
-          : message.parts.map((part, index) =>
-              index === lastText && part.type === "text"
-                ? { ...part, text: `${part.text}\n${tag}` }
-                : part
+          : message.parts.map((part) =>
+              part === lastText ? { ...lastText, text: `${lastText.text}\n${tag}` } : part
             ),
     };
   });
