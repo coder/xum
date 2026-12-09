@@ -113,13 +113,37 @@ export type WatcherRecord = z.infer<typeof WatcherRecordSchema>;
 export type WatcherWake = z.infer<typeof WatcherWakeSchema>;
 export type WatchersFile = z.infer<typeof WatchersFileSchema>;
 
-function parseWatchersFile(raw: string): WatchersFile | undefined {
+const WatchersFileShapeSchema = z
+  .object({ version: z.literal(1), watchers: z.array(z.unknown()), wakes: z.array(z.unknown()) })
+  .strict();
+
+/**
+ * Parses each record on its own, so one bad record (a hand edit, an older or newer Xum)
+ * drops only itself. Undefined means the file is not a watchers file at all.
+ */
+function parseWatchersFile(raw: string): { file: WatchersFile; dropped: number } | undefined {
+  let json: unknown;
   try {
-    const parsed = WatchersFileSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : undefined;
+    json = JSON.parse(raw);
   } catch {
     return undefined;
   }
+  const shape = WatchersFileShapeSchema.safeParse(json);
+  if (!shape.success) return undefined;
+  const watchers = validItems(shape.data.watchers, WatcherRecordSchema);
+  const wakes = validItems(shape.data.wakes, WatcherWakeSchema);
+  return {
+    file: { version: 1, watchers, wakes },
+    dropped:
+      shape.data.watchers.length - watchers.length + (shape.data.wakes.length - wakes.length),
+  };
+}
+
+function validItems<T>(items: unknown[], schema: z.ZodType<T>): T[] {
+  return items.flatMap((item) => {
+    const parsed = schema.safeParse(item);
+    return parsed.success ? [parsed.data] : [];
+  });
 }
 
 function emptyFile(): WatchersFile {
@@ -163,8 +187,8 @@ export class WatcherStore {
   }
 
   /**
-   * A malformed file reads as empty (self-healing): it must never brick the workspace. It is
-   * moved aside first, so the next write cannot destroy what it held.
+   * Self-healing: an invalid record is dropped, and a file that is not a watchers file reads as
+   * empty after it is moved aside, so the next write cannot destroy what it held.
    */
   async read(workspaceId: string): Promise<WatchersFile> {
     let raw: string;
@@ -175,7 +199,12 @@ export class WatcherStore {
       throw error;
     }
     const parsed = parseWatchersFile(raw);
-    if (parsed != null) return parsed;
+    if (parsed != null) {
+      if (parsed.dropped > 0) {
+        log.warn("[watchers] dropped invalid records", { workspaceId, dropped: parsed.dropped });
+      }
+      return parsed.file;
+    }
     await this.moveAside(workspaceId);
     return emptyFile();
   }

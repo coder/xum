@@ -61,32 +61,56 @@ test("a workspace ID that is not one session dir name is refused before any file
   expect(await fsPromises.readdir(sessionsDir)).toEqual([WORKSPACE]);
 });
 
-test("an unreadable watchers.json is kept aside, and its script path is never followed", async () => {
+test("an invalid watcher record is dropped alone, and its script path is never followed", async () => {
   const store = new WatcherStore({ sessionsDir });
   const filePath = path.join(sessionsDir, WORKSPACE, "watchers.json");
-  // Valid JSON in every other way, but its script points outside the watchers dir.
-  const escaping = {
-    version: 1,
-    watchers: [
-      {
-        name: "evil",
-        spec: { ...spec("evil"), scriptFile: "../../../outside.sh" },
-        status: { ...STATUS, generation: 0 },
-      },
-    ],
-    wakes: [],
-  };
-  const original = JSON.stringify(escaping);
-  await fsPromises.writeFile(filePath, original);
-
-  expect((await store.read(WORKSPACE)).watchers).toEqual([]);
-  await store.upsert(WORKSPACE, "good", spec("good"), STATUS, "echo hi\n");
-
-  const entries = await fsPromises.readdir(path.join(sessionsDir, WORKSPACE));
-  const backups = entries.filter((entry) => entry.startsWith("watchers.corrupt-"));
-  expect(backups).toHaveLength(1);
-  expect(await fsPromises.readFile(path.join(sessionsDir, WORKSPACE, backups[0]), "utf8")).toBe(
-    original
+  const kept = { name: "kept", spec: spec("kept"), status: { ...STATUS, generation: 0 } };
+  await fsPromises.writeFile(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      watchers: [
+        // Valid in every other way, but its script points outside the watchers dir.
+        {
+          name: "evil",
+          spec: { ...spec("evil"), scriptFile: "../../../outside.sh" },
+          status: { ...STATUS, generation: 0 },
+        },
+        kept,
+      ],
+      wakes: [{ id: "broken" }],
+    })
   );
-  expect((await store.read(WORKSPACE)).watchers.map((watcher) => watcher.name)).toEqual(["good"]);
+
+  const file = await store.read(WORKSPACE);
+  expect(file.watchers.map((watcher) => watcher.name)).toEqual(["kept"]);
+  expect(file.wakes).toEqual([]);
+  await store.upsert(WORKSPACE, "good", spec("good"), STATUS, "echo hi\n");
+  expect((await store.read(WORKSPACE)).watchers.map((watcher) => watcher.name)).toEqual([
+    "kept",
+    "good",
+  ]);
+});
+
+test("a watchers.json that is not a watchers file is kept aside", async () => {
+  const store = new WatcherStore({ sessionsDir });
+  const filePath = path.join(sessionsDir, WORKSPACE, "watchers.json");
+  for (const original of ["{not json", JSON.stringify({ version: 2, watchers: [], wakes: [] })]) {
+    await fsPromises.writeFile(filePath, original);
+
+    expect((await store.read(WORKSPACE)).watchers).toEqual([]);
+    await store.upsert(WORKSPACE, "good", spec("good"), STATUS, "echo hi\n");
+
+    const entries = await fsPromises.readdir(path.join(sessionsDir, WORKSPACE));
+    const backups = await Promise.all(
+      entries
+        .filter((entry) => entry.startsWith("watchers.corrupt-"))
+        .map((entry) => fsPromises.readFile(path.join(sessionsDir, WORKSPACE, entry), "utf8"))
+    );
+    expect(backups).toContain(original);
+    expect((await store.read(WORKSPACE)).watchers.map((watcher) => watcher.name)).toEqual(["good"]);
+    for (const entry of entries.filter((entry) => entry.startsWith("watchers.corrupt-"))) {
+      await fsPromises.rm(path.join(sessionsDir, WORKSPACE, entry));
+    }
+  }
 });
