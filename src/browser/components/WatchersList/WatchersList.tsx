@@ -39,7 +39,10 @@ function formatSpan(ms: number): string {
 
 function scheduleParts(watcher: WatcherListItem): string[] {
   if (watcher.everySecs == null) {
-    return ["kept alive", `started ${formatRelativeTimeCompact(Date.parse(watcher.createdAt))}`];
+    // Only a live run has a start to show: a paused or restarting watcher has none.
+    return watcher.runStartedAt == null
+      ? ["kept alive"]
+      : ["kept alive", `started ${formatRelativeTimeCompact(Date.parse(watcher.runStartedAt))}`];
   }
   const every = `every ${formatSpan(watcher.everySecs * 1000)}`;
   return watcher.lastExitAt == null
@@ -65,7 +68,7 @@ function expiryPart(watcher: WatcherListItem): string {
 }
 
 /** e.g. "every 10m · last run 4m ago · 3 wakes · no expiry" */
-function formatWatcherDetail(watcher: WatcherListItem): string {
+export function formatWatcherDetail(watcher: WatcherListItem): string {
   return [
     ...pausedPart(watcher),
     ...scheduleParts(watcher),
