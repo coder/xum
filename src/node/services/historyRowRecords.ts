@@ -1,7 +1,16 @@
 import type { MuxMessage, MuxMetadata } from "@/common/types/message";
+import type { Result } from "@/common/types/result";
 
-import type { HistoryService } from "./historyService";
 import { log } from "./log";
+
+/**
+ * The one chat.jsonl write a request record needs (HistoryService.updateHistory). Records depend
+ * on this port, not on HistoryService, so the request code that writes them stays apart from the
+ * history write path, which the history-load oracle answers for.
+ */
+export interface HistoryRowWriter {
+  updateHistory(workspaceId: string, message: MuxMessage): Promise<Result<void>>;
+}
 
 /**
  * Adds request records (`fields`) to the metadata of a chat.jsonl row a request was built from,
@@ -11,7 +20,7 @@ import { log } from "./log";
  * out.
  */
 export async function recordOnHistoryRow(
-  historyService: Pick<HistoryService, "updateHistory">,
+  historyService: HistoryRowWriter,
   workspaceId: string,
   row: MuxMessage,
   fields: Partial<MuxMetadata>

@@ -103,8 +103,7 @@ import {
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { log, type Logger } from "./log";
-import type { HistoryService } from "./historyService";
-import { recordOnHistoryRow } from "./historyRowRecords";
+import { recordOnHistoryRow, type HistoryRowWriter } from "./historyRowRecords";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   applyCacheControlToTools,
@@ -488,7 +487,7 @@ function sentinelRows(messages: readonly MuxMessage[]): string[] {
  * follows (decision F16 A). Self-healing: a failed write only costs the cache (recordOnHistoryRow).
  */
 export async function persistInterruptedSentinelMarks(
-  historyService: Pick<HistoryService, "updateHistory">,
+  historyService: HistoryRowWriter,
   workspaceId: string,
   history: readonly MuxMessage[],
   rowIds: readonly string[]
@@ -504,7 +503,7 @@ export async function persistInterruptedSentinelMarks(
  * failed write only costs the cache (recordOnHistoryRow).
  */
 export async function persistRequestContextAnchor(
-  historyService: Pick<HistoryService, "updateHistory">,
+  historyService: HistoryRowWriter,
   workspaceId: string,
   history: readonly MuxMessage[],
   anchor: RequestContextAnchor | undefined
