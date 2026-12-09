@@ -52,6 +52,9 @@ enum ComposerChoiceMemory {
         struct Sent: Equatable {
             var model: String
             var thinking: ThinkingLevel
+            /// What the send carried for speed; a speed-only pick must not retire until the
+            /// saved settings show it, or a matching send would revert the tier on failure.
+            var serviceTier: String?
             var savedBefore: JSONValue
         }
     }
@@ -63,7 +66,8 @@ enum ComposerChoiceMemory {
     static func markSent(_ workspaceId: String, pick: Choice?, model: String, thinking: ThinkingLevel,
                          agentId: String?, aiSettingsByAgent: JSONValue?) {
         guard let pick, picks[workspaceId] == pick else { return }
-        picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, savedBefore: saved(agentId, aiSettingsByAgent))
+        picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, serviceTier: pick.selection.serviceTier,
+                                               savedBefore: saved(agentId, aiSettingsByAgent))
         retireIfSaved(workspaceId, agentId: agentId, aiSettingsByAgent: aiSettingsByAgent)
     }
 
@@ -76,6 +80,7 @@ enum ComposerChoiceMemory {
         let bucket = aiSettingsByAgent?[pick.agent]
         let shown = agentId == pick.agent && bucket?["model"]?.string == sent.model
             && bucket?["thinkingLevel"]?.string == sent.thinking.rawValue
+            && bucket?["serviceTier"]?.string == sent.serviceTier
         guard shown || saved(agentId, aiSettingsByAgent) != sent.savedBefore else { return false }
         picks[workspaceId] = nil
         return true

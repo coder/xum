@@ -32,6 +32,27 @@ struct ComposerChoiceMemoryTests {
         #expect(ComposerChoiceMemory.picks[ws] == nil)
     }
 
+    /// A speed-only pick (same model and thinking as saved) stays until the saved settings show
+    /// the tier it carried: retiring it at the send would let a failed send revert the tier.
+    @Test func aSpeedOnlyPickStaysUntilTheSavedSettingsShowTheTier() {
+        let (agent, byAgent) = saved("plan", "m", "high")
+        ComposerChoiceMemory.picks[ws] = .init(agent: "plan", model: "m", thinking: .high)
+        var sentPick = ComposerChoiceMemory.picks[ws]
+        sentPick?.selection.serviceTier = "priority"
+        ComposerChoiceMemory.picks[ws] = sentPick
+        ComposerChoiceMemory.markSent(ws, pick: sentPick, model: "m", thinking: .high,
+                                      agentId: agent, aiSettingsByAgent: byAgent)
+        // The saved settings match on model and thinking only: the speed-only pick stays.
+        #expect(!ComposerChoiceMemory.retireIfSaved(ws, agentId: agent, aiSettingsByAgent: byAgent))
+        #expect(ComposerChoiceMemory.picks[ws]?.selection.serviceTier == "priority")
+
+        // Once the send's tier is saved, the pick is no longer the composer's value.
+        let shown = (agent, ["plan": ["model": .string("m"), "thinkingLevel": .string("high"),
+                                      "serviceTier": .string("priority")]] as JSONValue?)
+        #expect(ComposerChoiceMemory.retireIfSaved(ws, agentId: shown.0, aiSettingsByAgent: shown.1))
+        #expect(ComposerChoiceMemory.picks[ws] == nil)
+    }
+
     @Test func aPickMadeAfterTheSendIsNotMarkedSentAndAMatchingSendRetiresAtOnce() {
         let (oldAgent, old) = saved("exec", "m", "low")
         ComposerChoiceMemory.picks[ws] = .init(agent: "plan", model: "m", thinking: .high)
