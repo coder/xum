@@ -94,6 +94,7 @@ import {
   resolveChat,
   responseEntries,
   resultCallId,
+  SIGNATURE_ERROR,
   STEP_TEXTS,
   stripsThinking,
   SYSTEM,
@@ -549,6 +550,10 @@ const STATES: StateTable = {
   "a rejected thinking signature": (plan) => stepsOf(plan).some((step) => step.repair),
   "a rejected thinking signature at a turn's first step": (plan) =>
     plan.turns.some((turn) => turn.steps[0].repair),
+  "a signature rejection with nothing to strip": (plan) =>
+    plan.turns.some(
+      (turn) => turn.ending.kind === "error" && turn.ending.message === SIGNATURE_ERROR
+    ),
   "MCP Apps context": (plan) => plan.appContext,
   "item-id tags": (plan) => plan.tagIds,
   "a user image": (plan) => plan.turns.some((turn) => turn.image),
@@ -843,6 +848,12 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       { thinking: true }
     ),
   },
+  // Anthropic rejects a signature in a request that sends no thinking: the engine has nothing to
+  // strip, so it sends nothing again and the turn ends on the 400.
+  "a signature rejection with nothing to strip": {
+    enters: ["a signature rejection with nothing to strip"],
+    history: chat([turn([step(["bash"])], { ending: "error 400" })]),
+  },
   "a rejected thinking signature": {
     enters: ["a rejected thinking signature"],
     history: chat(
@@ -1095,6 +1106,15 @@ const constructedFor = (names: string[], required: string[], table = CONSTRUCTED
 // ---------------------------------------------------------------------------------------------
 // Calibrations: corrupted traces each law must reject.
 // ---------------------------------------------------------------------------------------------
+
+/** The trace with turn `t`'s last request sent once more. */
+function resendLast(trace: readonly Observation[], t: number): readonly Observation[] {
+  return trace.map((observation) => {
+    if (observation.checkpoint !== `sent ${t}`) return observation;
+    const bodies = observation.value as unknown[];
+    return { ...observation, value: [...bodies, structuredClone(bodies.at(-1))] };
+  });
+}
 
 /** The trace with turn `t`'s body `j` replaced by `edit(body)`. */
 function editBody(
@@ -1349,10 +1369,12 @@ oracleProperty({
       "a provider error, then a retry",
       "a lookalike tag in a call's input after unchanged text",
       "a lookalike tag in signed thinking",
+      "a signature rejection with nothing to strip",
     ],
     [
       "a rejected thinking signature",
       "a rejected thinking signature at a later turn's first step",
+      "a signature rejection with nothing to strip",
       "a native web search (F1)",
       "whitespace-only text before calls (F6)",
       "a model echo of a quoted label (F13)",
@@ -1374,6 +1396,12 @@ oracleProperty({
       law: L2,
       history: { constructed: "whitespace-only text before calls (F6)" },
       corrupt: (trace) => editBody(trace, 0, 2, neutralizedOnce),
+    },
+    {
+      name: "a resend after a signature rejection with nothing to strip",
+      law: L2,
+      history: { constructed: "a signature rejection with nothing to strip" },
+      corrupt: (trace) => resendLast(trace, 0),
     },
   ],
 });

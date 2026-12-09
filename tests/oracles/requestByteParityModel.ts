@@ -332,9 +332,10 @@ export interface ChatPlan {
   turns: TurnPlan[];
 }
 
-// A 400 ending is a request the provider rejects for good. It must not read as a rejected thinking
-// signature: the engine repairs that one by stripping thinking and sending again (a repaired step
-// draws it instead, SIGNATURE_ERROR).
+// A 400 ending is a request the provider rejects for good. Where the request sends a signed or
+// redacted block it must not read as a rejected thinking signature: the engine repairs that one by
+// stripping thinking and sending again (a repaired step draws it instead, SIGNATURE_ERROR). Where
+// it sends none, the 400 is that rejection (endingPlan).
 const ERROR_MESSAGES: Record<number, string> = {
   500: "internal error",
   529: "overloaded",
@@ -407,6 +408,21 @@ function carriedAfter(carried: boolean, steps: StepPlan[], ending: Ending): bool
   const repaired = steps.findIndex((step) => step.repair);
   const replayed = repaired === -1 ? steps : steps.slice(repaired);
   return (repaired === -1 && carried) || replayed.some((step) => step.parts.some(isReplayable));
+}
+
+/**
+ * A turn's ending. `unsigned` is whether its last request goes to Anthropic without a signed or
+ * redacted block: there a 400 rejects a thinking signature, which the engine has nothing to strip
+ * for ("or null when ... a retry here would ... change nothing", StreamRetries.ts
+ * planReasoningReplayRetry), so it is sent once like any 400, and the turn ends on it (decision
+ * by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33),
+ * 2026-12-09: a rejection with nothing to strip declines the retry).
+ */
+function endingPlan(ending: Ending, unsigned: boolean): EndingPlan {
+  if (ending === "complete" || ending === "stop") return { kind: ending };
+  const status = Number(ending.slice("error ".length));
+  const message = status === 400 && unsigned ? SIGNATURE_ERROR : ERROR_MESSAGES[status];
+  return { kind: "error", status, message };
 }
 
 /** The plan of a history. Legality lives here: what a wire or a chat without thinking cannot do. */
@@ -497,13 +513,9 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     // with a user row.
     const previous = history.turns[t - 1];
     const start = t > 0 && previous.ending !== "complete" ? turn.start : "message";
-    const ending: EndingPlan =
-      turn.ending === "complete" || turn.ending === "stop"
-        ? { kind: turn.ending }
-        : (() => {
-            const status = Number(turn.ending.slice("error ".length));
-            return { kind: "error", status, message: ERROR_MESSAGES[status] };
-          })();
+    // `replayable` holds every block the last request may send, so it never reads a signed
+    // request as unsigned.
+    const ending = endingPlan(turn.ending, anthropic && !(thinking && replayable));
     return {
       index: t,
       start,
