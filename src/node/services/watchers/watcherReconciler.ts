@@ -567,19 +567,28 @@ export class WatcherReconciler {
       const record = await this.find(workspaceId, tag.name);
       if (record?.status.generation !== tag.generation) return;
       await this.owe(workspaceId, record, "match", payload.lines, payload.droppedLines ?? 0);
-      const run = record.status.run;
-      const matches =
-        record.status.matches + Math.max(0, payload.totalMatches - (run?.matches ?? 0));
-      await this.patchStatus(workspaceId, record.name, () => ({
-        matches,
-        ...(run != null ? { run: { ...run, matches: payload.totalMatches } } : {}),
-      }));
+      const matches = await this.countMatches(workspaceId, record, payload.totalMatches);
       const maxEvents = record.spec.monitor.maxEvents;
       if (maxEvents != null && matches >= maxEvents) {
         await this.end(workspaceId, record, "max_events");
       }
     });
     await this.deliverOwed(workspaceId);
+  }
+
+  /** Adds a run's new matches to the watcher's count; returns the count of all its runs. */
+  private async countMatches(
+    workspaceId: string,
+    record: WatcherRecord,
+    runMatches: number
+  ): Promise<number> {
+    const run = record.status.run;
+    const matches = record.status.matches + Math.max(0, runMatches - (run?.matches ?? 0));
+    await this.patchStatus(workspaceId, record.name, () => ({
+      matches,
+      ...(run != null ? { run: { ...run, matches: runMatches } } : {}),
+    }));
+    return matches;
   }
 
   private async owe(
