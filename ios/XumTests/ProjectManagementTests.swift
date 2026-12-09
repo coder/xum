@@ -172,7 +172,7 @@ struct ProjectManagementTests {
         #expect(try await c.call("projects/listBranches", ["projectPath": .string(added.path)])["branches"]?.array?.isEmpty == true)
         try await ProjectManagement.gitInit(c, path: added.path)
         #expect(try await c.call("projects/listBranches", ["projectPath": .string(added.path)])["branches"]?.array?.isEmpty == false)
-        await #expect(throws: ProjectManagement.Failure(message: "This project has already been added.")) {
+        await #expect(throws: ProjectManagement.Failure(message: "Project already exists")) {
             try await ProjectManagement.create(c, path: "/home/demo/src/sketches")
         }
 

@@ -97,7 +97,7 @@ enum ProjectManagement {
     }
 
     /// getRepoNameFromUrl: the last path segment without a query, fragment or `.git`.
-    static func repoName(_ repoUrl: String) -> String {
+    nonisolated static func repoName(_ repoUrl: String) -> String {
         var s = repoUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if let i = s.firstIndex(where: { $0 == "?" || $0 == "#" }) { s = String(s[..<i]) }
         while s.hasSuffix("/") { s.removeLast() }
@@ -106,7 +106,7 @@ enum ProjectManagement {
     }
 
     /// buildCloneDestinationPreview.
-    static func destination(parentDir: String, repoName: String) -> String {
+    nonisolated static func destination(parentDir: String, repoName: String) -> String {
         var parent = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !repoName.isEmpty, !parent.isEmpty else { return "" }
         while parent.hasSuffix("/") || parent.hasSuffix("\\") { parent.removeLast() }

@@ -358,7 +358,7 @@ extension DemoServer {
     }
 
     /// `workspace.remove` answers success for a workspace that is already gone.
-    private func remove(_ id: String?) -> Reply {
+    func remove(_ id: String?) -> Reply {
         guard let id else { return .badRequest }
         if let turn = state.turns.removeValue(forKey: id) {
             turn.task?.cancel()
