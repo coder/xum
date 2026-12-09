@@ -84,11 +84,20 @@ function describeNotes(wakes: readonly WatcherWake[]): string[] {
   return [...notes].map(([watcher, note]) => `Note for "${watcher}": ${note}`);
 }
 
-export function buildWatcherWakePrompt(wakes: readonly WatcherWake[]): string {
+/** `capsReached`: the watchers this wake pauses, with their wake cap. */
+export function buildWatcherWakePrompt(
+  wakes: readonly WatcherWake[],
+  capsReached: ReadonlyMap<string, number> = new Map()
+): string {
+  const paused = [...capsReached].map(
+    ([watcher, cap]) =>
+      `Watcher "${watcher}" is paused after ${cap} wakes in 24 h. Fix its filter and arm it again, or arm it again with a larger wake_cap_per_day (0 for no cap) to keep it waking; the cap still counts these wakes.`
+  );
   return [
     "A durable watcher needs you. Continue from this event.",
     ...wakes.map(describeWake),
     ...describeNotes(wakes),
+    ...paused,
   ].join("\n\n");
 }
 

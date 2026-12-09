@@ -25,6 +25,7 @@ const MAX_OWED_LINES = 200;
  * more than a turn should carry.
  */
 const MAX_OWED_LINE_CHARS = 32 * 1024;
+const DAY_MS = 24 * 3600 * 1000;
 
 function wakeLines(lines: readonly string[]): { lines: string[]; dropped: number } {
   const kept = lines
@@ -210,13 +211,72 @@ export function matchedDigest(lines: readonly string[]): string | undefined {
     : createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
-/** Counts one delivered wake turn for each watcher in it. */
-export function countDeliveredWake(file: WatchersFile, wakes: readonly WatcherWake[]): void {
+function recentWakeTimes(status: WatcherStatus, now: number): number[] {
+  return status.wakeTimes.filter((at) => at > now - DAY_MS);
+}
+
+/**
+ * When a watcher at its wake cap may be armed again: the time enough of its counted wakes are
+ * 24 h old to bring it under `cap`. Undefined when it is under the cap now.
+ */
+export function wakeCapRearmAt(
+  status: WatcherStatus,
+  cap: number,
+  now: number
+): number | undefined {
+  const recent = recentWakeTimes(status, now).sort((a, b) => a - b);
+  if (recent.length < cap) return undefined;
+  return recent[recent.length - cap] + DAY_MS;
+}
+
+/** The cap of each watcher that this delivery brings to its wake cap. */
+export function wakeCapsReached(
+  file: WatchersFile,
+  wakes: readonly WatcherWake[],
+  now: number
+): Map<string, number> {
+  const names = new Set(wakes.map((wake) => wake.watcher));
+  const reached = new Map<string, number>();
+  for (const record of file.watchers) {
+    const cap = record.spec.wakeCapPerDay;
+    if (cap == null) continue;
+    if (names.has(record.name) && recentWakeTimes(record.status, now).length + 1 >= cap) {
+      reached.set(record.name, cap);
+    }
+  }
+  return reached;
+}
+
+/** Counts one delivered wake turn for each watcher in it; one at its cap pauses. */
+export function countDeliveredWake(
+  file: WatchersFile,
+  wakes: readonly WatcherWake[],
+  now: number
+): void {
   const names = new Set(wakes.map((wake) => wake.watcher));
   for (const record of file.watchers) {
     if (!names.has(record.name)) continue;
-    record.status = { ...record.status, wakes: record.status.wakes + 1 };
+    const wakeTimes = [...recentWakeTimes(record.status, now), now];
+    const cap = record.spec.wakeCapPerDay;
+    const capped = cap != null && wakeTimes.length >= cap;
+    record.status = {
+      ...record.status,
+      wakeTimes,
+      wakes: record.status.wakes + 1,
+      ...(capped ? { state: "paused" as const, pausedBy: "wake-cap" as const } : {}),
+    };
   }
+}
+
+/** Drops the match wakes of watchers the wake cap paused; true when it dropped any. */
+export function dropCapPausedMatches(file: WatchersFile): boolean {
+  const paused = new Set(
+    file.watchers.filter((record) => record.status.pausedBy === "wake-cap").map((r) => r.name)
+  );
+  const kept = file.wakes.filter((wake) => !(wake.kind === "match" && paused.has(wake.watcher)));
+  const dropped = kept.length !== file.wakes.length;
+  file.wakes = kept;
+  return dropped;
 }
 
 /** The watcher's match count across its runs, after its current run reports runMatches. */

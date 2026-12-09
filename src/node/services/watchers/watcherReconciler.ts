@@ -26,20 +26,25 @@ import {
   watcherDueAt,
   type WatcherEndCause,
 } from "./watcherRunPolicy";
-import type {
-  WatcherArmInput,
-  WatcherRecord,
-  WatcherStatus,
-  WatcherStore,
-  WatcherWake,
+import {
+  WatcherWakeCapError,
+  type WatcherArmInput,
+  type WatcherRecord,
+  type WatcherStatus,
+  type WatcherStore,
+  type WatcherWake,
+  type WatchersFile,
 } from "./watcherStore";
 import {
   addOwedWake,
   countDeliveredWake,
   countRunMatches,
+  dropCapPausedMatches,
   matchedDigest,
   newWake,
   readMatchedLines,
+  wakeCapRearmAt,
+  wakeCapsReached,
 } from "./watcherWakeLedger";
 import {
   buildWatcherWakeMetadata,
@@ -182,7 +187,16 @@ export class WatcherReconciler {
         input.name,
         { ...input.spec, createdAt: iso(now) },
         { state: "active", nextRunAt: iso(firstRunMs), failures: 0 },
-        input.script
+        input.script,
+        (replaced) => {
+          // The re-arm keeps the watcher's wakes, so it lifts a wake-cap pause only with a cap
+          // they do not reach: else the wake turn the cap paused could re-arm the watcher after
+          // each extra wake, and the cap would bound nothing.
+          const cap = input.spec.wakeCapPerDay;
+          if (cap == null) return;
+          const rearmAt = wakeCapRearmAt(replaced.status, cap, now);
+          if (rearmAt != null) throw new WatcherWakeCapError(input.name, cap, rearmAt);
+        }
       );
       // The replaced watcher's process belongs to the old spec: stop it, the pass starts anew.
       if (saved.replaced?.status.run != null) await this.stopRun(workspaceId, saved.replaced);
@@ -616,16 +630,23 @@ export class WatcherReconciler {
   }
 
   /**
-   * Reads the owed wakes and marks them offered under the lock that match writes take, so a
+   * Reads the owed wakes (cap-paused matches dropped) and marks them offered under the lock that match writes take, so a
    * match cannot merge into a wake this delivery already read.
    */
-  private async claimOwedWakes(workspaceId: string, ids: Set<string>): Promise<WatcherWake[]> {
+  private async claimOwedWakes(
+    workspaceId: string,
+    ids: Set<string>
+  ): Promise<WatchersFile | undefined> {
     return this.locks.withLock(workspaceId, async () => {
       const file = await this.deps.store.read(workspaceId);
+      if (dropCapPausedMatches(file)) {
+        await this.deps.store.update(workspaceId, dropCapPausedMatches);
+      }
       // A shutdown during the read: the wakes stay owed for the next Xum process.
-      if (this.disposed || this.deps.workspaceState(workspaceId) !== "active") return [];
+      if (this.disposed || this.deps.workspaceState(workspaceId) !== "active") return undefined;
+      if (file.wakes.length === 0) return undefined;
       for (const wake of file.wakes) ids.add(wake.id);
-      return file.wakes;
+      return file;
     });
   }
 
@@ -636,18 +657,24 @@ export class WatcherReconciler {
     const ids = new Set<string>();
     this.delivering.set(workspaceId, ids);
     try {
-      const wakes = await this.claimOwedWakes(workspaceId, ids);
-      if (wakes.length === 0) return;
+      const file = await this.claimOwedWakes(workspaceId, ids);
+      if (file == null) return;
+      const wakes = file.wakes;
       await this.deps.deliverWake(
         workspaceId,
-        buildWatcherWakePrompt(wakes),
+        buildWatcherWakePrompt(wakes, wakeCapsReached(file, wakes, this.now())),
         buildWatcherWakeMetadata(wakes),
         async () => {
-          await this.deps.store.update(workspaceId, (current) => {
-            current.wakes = current.wakes.filter((wake) => !ids.has(wake.id));
-            countDeliveredWake(current, wakes);
-          });
-          // The next pass offers a match owed during this delivery.
+          // Under the pass lock: a pass that read the watcher active (an archive pass) would
+          // otherwise write its status over the cap pause.
+          await this.locks.withLock(workspaceId, () =>
+            this.deps.store.update(workspaceId, (current) => {
+              current.wakes = current.wakes.filter((wake) => !ids.has(wake.id));
+              countDeliveredWake(current, wakes, this.now());
+              dropCapPausedMatches(current);
+            })
+          );
+          // A watcher the wake cap paused must lose its process.
           this.poke(workspaceId);
         },
         watcherWakeContext(wakes)

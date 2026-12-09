@@ -112,8 +112,15 @@ export interface Harness {
   timeline: string[];
   /** Timers the reconciler armed and has not cancelled; a test fires them. */
   timers: Set<{ fn: () => void; ms: number }>;
-  /** Resolve once that many deliveries were offered, or accepted: signalled, never polled. */
-  deliveries: { offered(count: number): Promise<void>; accepted(count: number): Promise<void> };
+  /**
+   * Resolve once that many deliveries were offered, called their acceptance (which may still be
+   * writing), or finished it: signalled, never polled.
+   */
+  deliveries: {
+    offered(count: number): Promise<void>;
+    accepting(count: number): Promise<void>;
+    accepted(count: number): Promise<void>;
+  };
 }
 
 /** A count that resolves a wait for each value it reaches. */
@@ -172,6 +179,7 @@ export function createHarness(): Harness {
   const offeredWakes: Harness["offeredWakes"] = [];
   const deliver: Harness["deliver"] = { outcome: "in-flight", offers: 0 };
   const offered = signalledCount();
+  const accepting = signalledCount();
   const accepted = signalledCount();
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
@@ -216,7 +224,9 @@ export function createHarness(): Harness {
       wakes.push([prompt, ...(metadata.watcherOutput ?? []).flatMap((o) => o.lines)].join("\n"));
       wakeCards.push(metadata.records);
       wakeContexts.push(wakeContext);
-      await onAccepted();
+      const acceptance = onAccepted();
+      accepting.bump();
+      await acceptance;
       accepted.bump();
       return "in-flight";
     },
@@ -255,6 +265,7 @@ export function createHarness(): Harness {
     timers,
     deliveries: {
       offered: (count) => offered.reached(count),
+      accepting: (count) => accepting.reached(count),
       accepted: (count) => accepted.reached(count),
     },
   };

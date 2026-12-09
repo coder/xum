@@ -27,6 +27,16 @@ export class WatcherLimitError extends Error {
   }
 }
 
+/** A re-arm refused because the watcher's wakes of the last 24 h are at its wake cap. */
+export class WatcherWakeCapError extends Error {
+  constructor(name: string, cap: number, rearmAtMs: number) {
+    super(
+      `Watcher "${name}" has reached its daily wake limit of ${cap} wake${cap === 1 ? "" : "s"}. It can be armed again at ${new Date(rearmAtMs).toISOString()}, when enough of its recent wakes are over 24 hours old. To arm it sooner, use a larger wake_cap_per_day, or 0 for no cap.`
+    );
+    this.name = "WatcherWakeCapError";
+  }
+}
+
 const WatcherSpecSchema = z
   .object({
     // Always newWatcherScriptFileName(): a path must never leave the watchers dir.
@@ -194,6 +204,20 @@ function validItems<T>(items: unknown[], schema: z.ZodType<T>): T[] {
   });
 }
 
+/** The watcher an arm of `name` replaces, once it may: a new name needs a free slot. */
+function admittedReplacement(
+  file: WatchersFile,
+  name: string,
+  admit: ((replaced: WatcherRecord) => void) | undefined
+): WatcherRecord | undefined {
+  const replaced = file.watchers.find((watcher) => watcher.name === name);
+  if (replaced == null && file.watchers.length >= MAX_WATCHERS_PER_WORKSPACE) {
+    throw new WatcherLimitError(file.watchers.map((watcher) => watcher.name));
+  }
+  if (replaced != null) admit?.(replaced);
+  return replaced;
+}
+
 /** The status of a newly armed watcher; it carries over what the watcher it replaces must keep. */
 function armedStatus(status: ArmedStatusInput, replaced: WatcherStatus | undefined): WatcherStatus {
   if (replaced == null) return { ...status, matches: 0, generation: 0, wakeTimes: [], wakes: 0 };
@@ -344,15 +368,14 @@ export class WatcherStore {
     name: string,
     spec: Omit<WatcherSpec, "scriptFile">,
     status: ArmedStatusInput,
-    script: string
+    script: string,
+    /** Throws to refuse replacing this watcher; runs under the lock, before anything is written. */
+    admitReplacement?: (replaced: WatcherRecord) => void
   ): Promise<{ record: WatcherRecord; replaced?: WatcherRecord }> {
     assert(Buffer.byteLength(script, "utf8") <= MAX_WATCHER_SCRIPT_BYTES, "watcher script too big");
     return this.locks.withLock(workspaceId, async () => {
       const file = await this.readLocked(workspaceId);
-      const replaced = file.watchers.find((watcher) => watcher.name === name);
-      if (replaced == null && file.watchers.length >= MAX_WATCHERS_PER_WORKSPACE) {
-        throw new WatcherLimitError(file.watchers.map((watcher) => watcher.name));
-      }
+      const replaced = admittedReplacement(file, name, admitReplacement);
       const record: WatcherRecord = {
         name,
         spec: { ...spec, scriptFile: newWatcherScriptFileName() },

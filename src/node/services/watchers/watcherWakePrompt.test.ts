@@ -27,3 +27,12 @@ test.each([
 
   expect(prompt).toMatch(/\b37\b/);
 });
+
+test("a wake that pauses a watcher at its wake cap names the watcher and the cap", () => {
+  const notice = buildWatcherWakePrompt([], new Map([["deploy-check", 37]])).slice(
+    buildWatcherWakePrompt([]).length
+  );
+
+  expect(notice).toContain('"deploy-check"');
+  expect(notice).toMatch(/\b37\b/);
+});
