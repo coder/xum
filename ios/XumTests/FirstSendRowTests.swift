@@ -13,7 +13,10 @@ private final class CreationBackend: @unchecked Sendable {
     /// How long `workspace/create` takes: the first send's tap comes before it.
     var createDelay: Duration = .zero
 
+    private var requests: [(path: String, body: JSONValue?)] = []
     var sendId: String? { lock.withLock { sent?["options"]?["sendId"]?.string } }
+    /// Every call, in the order it arrived.
+    var calls: [(path: String, body: JSONValue?)] { lock.withLock { requests } }
     var answered: Bool { lock.withLock { replied } }
 
     func reply(_ body: String) { replies.continuation.yield(body) }
@@ -30,6 +33,7 @@ private final class CreationBackend: @unchecked Sendable {
     }
 
     func answer(_ req: URLRequest) async -> (Int, String) {
+        lock.withLock { requests.append((req.url?.path ?? "", req.httpBody.flatMap { JSONValue.parse($0) })) }
         switch req.url?.path {
         case "/api/workspace/create":
             try? await Task.sleep(for: createDelay)
@@ -160,6 +164,23 @@ struct FirstSendRowTests {
         backend.emit(["type": "stream-lifecycle", "phase": "idle", "hadAnyOutput": true])
         await wait { !chat.isStreaming }
         #expect(chat.turnStartedAt == nil)
+    }
+
+    /// Stop while the first message is on its way: it is looked up before the interrupt goes out
+    /// (refused for good if it has not arrived), so it cannot start the turn after the Stop.
+    @Test func stopFencesThePendingFirstMessageBeforeTheInterrupt() async throws {
+        let backend = CreationBackend()
+        let app = model(backend)
+        let id = try await create(app)
+        let chat = try #require(app.chatStore(id))
+        await wait { backend.sendId != nil }
+        let sendId = try #require(backend.sendId)
+        try? await chat.interrupt()
+        let calls = backend.calls
+        let fence = calls.firstIndex { $0.path == "/api/workspace/getSendStatus" && $0.body?["sendIds"]?.array?.contains(.string(sendId)) == true }
+        let stop = try #require(calls.firstIndex { $0.path == "/api/workspace/interruptStream" })
+        #expect(fence.map { $0 < stop } == true)
+        backend.reply(#"{"success":true}"#)
     }
 
     @Test func aRefusedFirstMessageLeavesTheTranscriptForTheComposer() async throws {

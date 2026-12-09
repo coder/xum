@@ -1546,6 +1546,11 @@ final class ChatStore {
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
         await draft.abortRetries()
+        // A new chat's first message still on its way (no draft entry) is fenced the same way:
+        // looked up first, so one that has not arrived is refused instead of starting after Stop.
+        if !firstSendIds.isEmpty {
+            _ = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(firstSendIds.map { .string($0) })])
+        }
         if isStreaming { interrupting = true }
         do {
             _ = try await call("workspace/interruptStream", [
