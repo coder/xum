@@ -755,6 +755,13 @@ export async function driveChat(
   const tools = toolsFor(plan.wire, registry);
   const provider = createScriptedProvider(plan.wire);
   try {
+    // A row edited by hand: readable, but without the metadata every row Xum writes has.
+    if (plan.handEdited) {
+      const dir = path.join(config.sessionsDir, WORKSPACE_ID);
+      await files.ensurePrivateDir(dir);
+      const row = { id: "hand-edited", role: "user", parts: [{ type: "text", text: "Edited." }] };
+      await files.promises.appendFile(path.join(dir, "chat.jsonl"), `${JSON.stringify(row)}\n`);
+    }
     for (const turn of plan.turns) {
       if (turn.workflow) await appendWorkflowCommand(session);
       if (turn.start === "message") await appendUser(session, turn);

@@ -260,6 +260,8 @@ export interface ChatHistory {
    * or null while no app is open. It replaces `appContext`.
    */
   zooms?: (number | null)[];
+  /** The no-throw property only: chat.jsonl starts with a row edited by hand, without metadata. */
+  handEdited?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -320,6 +322,7 @@ export interface ChatPlan {
   thinking: boolean;
   appContext: boolean;
   tagIds: boolean;
+  handEdited: boolean;
   /** The history's turns, then a final monitor wake that shows the last boundary's rebuild. */
   turns: TurnPlan[];
 }
@@ -510,6 +513,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     thinking,
     appContext: history.appContext,
     tagIds: history.tagIds,
+    handEdited: history.handEdited === true,
     turns: [...turns, wake],
   };
 }
@@ -603,6 +607,18 @@ export const contextChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
     { minLength: 1, maxLength: 3 }
   ),
 });
+
+/** The no-throw property's chats: some start with a row edited by hand (absent reads false). */
+export const handEditedChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record(
+  {
+    ...chatFields,
+    handEdited: fc.oneof(
+      { weight: 4, arbitrary: fc.constant(false) },
+      { weight: 1, arbitrary: fc.constant(true) }
+    ),
+  },
+  { requiredKeys: ["wire", "thinking", "appContext", "tagIds", "turns"] }
+);
 
 // ---------------------------------------------------------------------------------------------
 // The wire, normalized: one entry per block the request renders, in order.

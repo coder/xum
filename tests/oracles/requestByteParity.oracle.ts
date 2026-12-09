@@ -37,11 +37,11 @@
  * removed as a whole where a thinking-strip receipt applies), each call has exactly one
  * result right after it with the content and error flag the turn sent, no turn vanishes, and two
  * user rows stay two blocks ("the same conversation"). A rebuild by a fresh HistoryService equals
- * the live one ("a reload changes nothing"), and no build of a history StreamManager wrote throws
- * ("no throw"). The MCP Apps context rides on the user row it first rode on while it is
- * unchanged, and a changed one rides before the newest request ("the context stays where it
- * rode"). A broken law shows as a prompt-cache miss from the first differing block, or as a model
- * that sees a different conversation than the one it took part in.
+ * the live one ("a reload changes nothing"), and no build of a history StreamManager wrote throws,
+ * even after a row edited by hand ("no throw"). The MCP Apps context rides on the user row it
+ * first rode on while it is unchanged, and a changed one rides before the newest request ("the
+ * context stays where it rode"). A broken law shows as a prompt-cache miss from the first
+ * differing block, or as a model that sees a different conversation than the one it took part in.
  *
  * The model is the generating script and the captured bytes. The script (requestByteParityModel)
  * says which blocks each step streamed in which order, what each call returned or threw, and which
@@ -84,6 +84,7 @@ import {
   contextChatArbitrary,
   entriesOf,
   finalResponseEntries,
+  handEditedChatArbitrary,
   headOf,
   isThinking,
   lateRowEntries,
@@ -585,6 +586,7 @@ const STATES: StateTable = {
   "a row that arrives while the request is built": (plan) =>
     plan.turns.some((turn) => turn.late !== null),
   "a /workflow command between turns": (plan) => plan.turns.some((turn) => turn.workflow),
+  "a row edited by hand": (plan) => plan.handEdited,
   // The resume sent the sentinel after the partial row, and its reply left no block (F16).
   "a resume that adds no block, then a user row": (plan) =>
     plan.turns.some(
@@ -900,6 +902,15 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       { wire: "openai-store-false" }
     ),
   },
+  // Every row's metadata is read where the context rides and where item-id tags go.
+  "a row edited by hand, without metadata": {
+    enters: ["a row edited by hand", "MCP Apps context", "item-id tags"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 2 })], {
+      appContext: true,
+      tagIds: true,
+      handEdited: true,
+    }),
+  },
   // Calibrations run on a history that passes today, so each rejection is the corruption's.
   "MCP results with their server identity": {
     enters: ["an MCP image"],
@@ -1162,7 +1173,12 @@ oracleProperty({
       "an image sent without text",
       "a reply that is only thinking",
     ],
-    Object.keys(CONSTRUCTED).filter((name) => name !== "parallel calls after text (F2)")
+    // The row edited by hand is L5's: L1 judges histories StreamManager writes.
+    Object.keys(CONSTRUCTED).filter(
+      (name) =>
+        name !== "parallel calls after text (F2)" &&
+        name !== "a row edited by hand, without metadata"
+    )
   ),
   ...shared,
   model: owedRepeats,
@@ -1445,25 +1461,30 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every history StreamManager can write, partial rows from a Stop or a provider error included, building the next request returns, and the turn starts.",
-    authority: `AGENTS.md: invalid persisted state is "never allowed to brick a workspace or reach a provider request". ${DECISION}.`,
+      "For every history StreamManager can write, partial rows from a Stop or a provider error included, and for such a history in a chat.jsonl that starts with a row edited by hand, building the next request returns, and the turn starts.",
+    authority: `AGENTS.md: invalid persisted state is "never allowed to brick a workspace or reach a provider request". ${DECISION}. ${LEAD}: a guard that only a row edited by hand can trip stays, and one such row is generated.`,
     limits:
-      "Rows Xum did not write (hand-edited or corrupt chat.jsonl) are not generated: the history-load oracle owns them.",
+      "The row edited by hand is one shape, a readable user row without metadata; other corrupt rows belong to the history-load oracle.",
   },
-  histories: generated(
-    [
-      "a tool output too deep",
-      "a Stop inside a thinking block",
-      "a provider error, then a retry",
-      "a tool that returns undefined",
-    ],
-    [
-      "a tool output too deep (F8)",
-      "a Stop inside a thinking block",
-      "a provider error, then a retry",
-      "a tool that returns undefined (F7)",
-    ]
-  ),
+  histories: {
+    ...generated(
+      [
+        "a tool output too deep",
+        "a Stop inside a thinking block",
+        "a provider error, then a retry",
+        "a tool that returns undefined",
+        "a row edited by hand",
+      ],
+      [
+        "a tool output too deep (F8)",
+        "a Stop inside a thinking block",
+        "a provider error, then a retry",
+        "a tool that returns undefined (F7)",
+        "a row edited by hand, without metadata",
+      ]
+    ),
+    arbitrary: handEditedChatArbitrary,
+  },
   ...shared,
   model: () => null,
   check: checkNoThrow,
