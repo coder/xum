@@ -118,14 +118,13 @@ function markAnthropicThinkingStrip(
   const sentReceipt = messages.find((message) => message.id === receipt.id);
   if (sentReceipt != null && sentReceipt.parts.length !== receipt.parts.length) return "all";
 
-  // The repair of a turn with no output leaves an empty receipt row that request building
-  // filters out (#5886), so the rows after it also mark where the kept region starts.
+  // The kept region starts at the first of the segment's rows after the receipt: the receipt row
+  // keeps its own steps from keptFrom, and the repair of a turn with no output leaves an empty
+  // receipt row that request building filters out (#5886). A request-only row there (the MCP
+  // Apps context, a [CONTINUE] sentinel) is a user row, which markRow leaves as it is.
   let beforeReceipt = true;
   return messages.map((message) => {
-    if (message.id === receipt.id) {
-      beforeReceipt = false;
-      return markRow(message, keptFrom);
-    }
+    if (message.id === receipt.id) return markRow(message, keptFrom);
     beforeReceipt &&= !laterIds.has(message.id);
     return beforeReceipt ? markRow(message, Number.POSITIVE_INFINITY) : message;
   });
