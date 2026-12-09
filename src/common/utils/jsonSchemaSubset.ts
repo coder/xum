@@ -169,19 +169,15 @@ function getErrorSortWeight(keyword: string): number {
 }
 
 function getErrorPath(error: ErrorObject): string {
-  if (error.keyword === "required" && typeof error.params.missingProperty === "string") {
-    return `${toDollarPath(error.instancePath)}.${error.params.missingProperty}`;
+  const path = toDollarPath(error.instancePath);
+  // Ajv's required and additionalProperties errors name their property, a string, in params.
+  if (error.keyword === "required") {
+    return `${path}.${error.params.missingProperty as string}`;
   }
-  if (
-    error.keyword === "additionalProperties" &&
-    typeof error.params.additionalProperty === "string"
-  ) {
-    return `${toDollarPath(error.instancePath)}.${error.params.additionalProperty}`;
+  if (error.keyword === "additionalProperties") {
+    return `${path}.${error.params.additionalProperty as string}`;
   }
-  if (error.instancePath.length > 0) {
-    return toDollarPath(error.instancePath);
-  }
-  return "$";
+  return path;
 }
 
 function getErrorMessage(error: ErrorObject, rootValue: unknown): string {
@@ -217,9 +213,6 @@ function getValueAtPointer(rootValue: unknown, pointer: string): unknown {
 }
 
 function toDollarPath(pointer: string): string {
-  if (pointer === "" || pointer === "/") {
-    return "$";
-  }
   return (
     "$" +
     pointer
