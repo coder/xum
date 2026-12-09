@@ -102,15 +102,16 @@ struct FileCompletionsTests {
         #expect(calls.first?.1 == ["workspaceId": "ws-1", "query": "slow", "limit": 20])
 
         let projToken = FileCompletions.Token(query: "src", range: 0..<4)
-        await loader.fetch(scope: .project("/repo"), token: projToken)
+        await loader.fetch(scope: .project("/repo"), token: projToken, server: "srv-a")
         #expect(calls.last?.0 == "projects/getFileCompletions")
         #expect(calls.last?.1 == ["projectPath": "/repo", "query": "src", "limit": 20])
-        #expect(loader.suggestions(for: .project("/repo"), token: projToken).map(\.replacement) == ["@src/fast.ts"])
-        // Scope change does not leak previous scope's cached rows for an identical token.
-        #expect(loader.suggestions(for: .project("/other"), token: projToken).isEmpty)
+        #expect(loader.suggestions(for: .project("/repo"), token: projToken, server: "srv-a").map(\.replacement) == ["@src/fast.ts"])
+        // Scope or server change does not leak cached rows for an identical token.
+        #expect(loader.suggestions(for: .project("/other"), token: projToken, server: "srv-a").isEmpty)
+        #expect(loader.suggestions(for: .project("/repo"), token: projToken, server: "srv-b").isEmpty)
 
         loader.clear()
-        #expect(loader.suggestions(for: .project("/repo"), token: projToken).isEmpty)
+        #expect(loader.suggestions(for: .project("/repo"), token: projToken, server: "srv-a").isEmpty)
     }
 
     @MainActor

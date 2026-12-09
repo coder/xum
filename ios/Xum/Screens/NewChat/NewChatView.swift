@@ -79,10 +79,12 @@ struct NewChatView: View {
             .background(XumColor.surfacePrimary.ignoresSafeArea())
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
-            .safeAreaBar(edge: .bottom) {
+            // safeAreaInset (not safeAreaBar) keeps the `.menuAbove` overlay inside the hit-tested
+            // subtree, matching ChatView.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 let fileScope = fileCompletionScope
                 let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
-                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken)
+                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
                 Composer(
                     text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
@@ -91,7 +93,7 @@ struct NewChatView: View {
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
-                    await fileCompletions.fetch(scope: fileScope, token: fileToken)
+                    await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
                 .menuAbove {
@@ -106,6 +108,7 @@ struct NewChatView: View {
                     }
                 }
                 .padding(.horizontal, 12)
+                .padding(.top, 4)
                 .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
                 .animation(.easeOut(duration: 0.25), value: keyboardUp)
             }

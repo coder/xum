@@ -875,7 +875,7 @@ struct ChatView: View {
                 let caret = cursorOffset(in: text)
                 let fileScope = FileCompletions.Scope.workspace(workspaceId)
                 let fileToken = caret.flatMap { FileCompletions.token(in: text, cursor: $0) }
-                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken)
+                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
                 let inlineToken = fileToken == nil && pickedInline != text ? caret.flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
                 let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
                 let slash = fileToken == nil && inlineToken == nil && pickedSlash != text
@@ -907,7 +907,7 @@ struct ChatView: View {
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
-                    await fileCompletions.fetch(scope: fileScope, token: fileToken)
+                    await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
                 // The menu covers the docks and scrolls in the room left above the composer: a

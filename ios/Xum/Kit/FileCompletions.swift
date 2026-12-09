@@ -186,6 +186,7 @@ final class FileCompletionLoader {
     typealias Call = @MainActor (String, JSONValue) async throws -> JSONValue
 
     private struct Key: Equatable {
+        var server: String?
         var scope: FileCompletions.Scope
         var token: FileCompletions.Token
     }
@@ -207,8 +208,8 @@ final class FileCompletionLoader {
         }
     }
 
-    func suggestions(for scope: FileCompletions.Scope?, token: FileCompletions.Token?) -> [SlashSuggestion] {
-        guard let scope, let token, key == Key(scope: scope, token: token) else { return [] }
+    func suggestions(for scope: FileCompletions.Scope?, token: FileCompletions.Token?, server: String? = nil) -> [SlashSuggestion] {
+        guard let scope, let token, key == Key(server: server, scope: scope, token: token) else { return [] }
         return rows
     }
 
@@ -220,12 +221,12 @@ final class FileCompletionLoader {
         }
     }
 
-    func fetch(scope: FileCompletions.Scope?, token: FileCompletions.Token?) async {
+    func fetch(scope: FileCompletions.Scope?, token: FileCompletions.Token?, server: String? = nil) async {
         guard let scope, let token, let call else {
             clear()
             return
         }
-        let target = Key(scope: scope, token: token)
+        let target = Key(server: server, scope: scope, token: token)
         requestId += 1
         let id = requestId
         let procedure: String
