@@ -281,12 +281,14 @@ private struct TimelineRuleRow: View {
                 .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
             if isTurnEnd {
                 Text(TimelinePresentation.formatTime(event.ts))
                     .textStyle(.meta, size: 11)
                     .monospacedDigit()
                     .foregroundStyle(XumColor.contentSecondary)
                     .fixedSize()
+                    .layoutPriority(2)
             } else {
                 ruleLine
             }
