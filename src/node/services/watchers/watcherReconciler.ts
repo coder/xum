@@ -22,7 +22,11 @@ import {
   type WatcherWake,
   type WatchersFile,
 } from "./watcherStore";
-import { buildWatcherWakeMetadata, buildWatcherWakePrompt } from "./watcherWakePrompt";
+import {
+  buildWatcherWakeMetadata,
+  buildWatcherWakePrompt,
+  watcherWakeContext,
+} from "./watcherWakePrompt";
 
 export const WATCHER_TICK_MS = 30_000;
 export const WATCHER_MAX_FAILURES = 5;
@@ -57,7 +61,9 @@ export interface WatcherReconcilerDeps {
     workspaceId: string,
     prompt: string,
     metadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
-    onAccepted: () => Promise<void>
+    onAccepted: () => Promise<void>,
+    /** Used when the prompt cache is cold; a warm one always keeps the full context. */
+    context: WatcherWake["wake"]["context"]
   ): Promise<"in-flight" | "deferred">;
   nowMs?: () => number;
 }
@@ -492,7 +498,8 @@ export class WatcherReconciler {
           });
           // A watcher the wake cap paused must lose its process.
           this.poke(workspaceId);
-        }
+        },
+        watcherWakeContext(wakes)
       );
     } finally {
       this.delivering.delete(workspaceId);

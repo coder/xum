@@ -476,6 +476,7 @@ import {
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
 import type { WatcherWorkspaceState } from "@/node/services/watchers/watcherReconciler";
+import { WATCHER_RESET_BOUNDARY_MESSAGE } from "@/node/services/watchers/watcherWakePrompt";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -565,6 +566,8 @@ import {
   upsertSubagentTranscriptArtifactIndexEntry,
 } from "@/node/services/subagentTranscriptArtifacts";
 import { getErrorMessage } from "@/common/utils/errors";
+import { promptCacheWarmUntil } from "@/common/utils/tokens/cacheHealth";
+import { readUsageTokens } from "@/common/utils/tokens/usageHelpers";
 import type { PlanReviewError } from "@/common/types/errors";
 import type { PlanReviewState } from "@/common/utils/planReview/planReviewState";
 import {
@@ -884,6 +887,18 @@ interface HeartbeatExecutionRequest {
   firingStale: () => boolean;
   /** Records heartbeat.dispatched once, when the heartbeat's send is accepted. */
   onAccepted: () => void;
+}
+
+/** A send that first compacts or resets the context: a heartbeat or a durable watcher wake. */
+interface ContextModeDispatch {
+  /** Names the sender in errors and logs. */
+  label: string;
+  followUp: CompactionFollowUpRequest;
+  resetBoundaryText: string;
+  compactingStatus: { emoji: string; message: string };
+  /** True once the send must not start. */
+  admissionStale?: () => boolean;
+  onAccepted: () => Promise<void> | void;
 }
 
 type WorktreeArchiveSnapshotLifecycleService = Pick<
@@ -3425,20 +3440,78 @@ export class WorkspaceService
    * queued). A deferred wake stays owed in watchers.json; the after-idle retry pokes the
    * watcher reconciler.
    */
-  dispatchWatcherWake(
+  async dispatchWatcherWake(
     workspaceId: string,
     prompt: string,
     muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>,
-    onAccepted: () => Promise<void>
+    onAccepted: () => Promise<void>,
+    context: HeartbeatContextMode
   ): Promise<BashMonitorWakeDispatchOutcome> {
-    return this.dispatchBashMonitorWake({
+    const dispatch: BashMonitorWakeDispatch = {
       ownerWorkspaceId: workspaceId,
       prompt,
       muxMetadata,
       cancelSignal: new AbortController().signal,
       onAccepted,
       onDeferred: () => Promise.resolve(),
+    };
+    // While the prompt cache is warm the full context costs little: reset or compact only a cold one.
+    if (context === "normal" || (await this.isPromptCacheWarm(workspaceId))) {
+      return this.dispatchBashMonitorWake(dispatch);
+    }
+    return this.bashMonitorHistoryLocks.withLock(workspaceId, async () => {
+      const gate = await this.gateBashMonitorWake(dispatch);
+      if (typeof gate === "string") return gate;
+      let accepted = false;
+      try {
+        await this.dispatchWithContextMode(workspaceId, context, {
+          label: "watcher wake",
+          followUp: {
+            text: prompt,
+            model: gate.sendOptions.model,
+            agentId: gate.sendOptions.agentId,
+            ...pickPreservedSendOptions(gate.sendOptions),
+            agentInitiated: true,
+            muxMetadata,
+            dispatchOptions: { requireIdle: true },
+          },
+          resetBoundaryText: WATCHER_RESET_BOUNDARY_MESSAGE,
+          compactingStatus: { emoji: "👀", message: "Compacting before a watcher wake..." },
+          onAccepted: async () => {
+            accepted = true;
+            await onAccepted();
+          },
+        });
+      } catch (error: unknown) {
+        if (accepted) throw error;
+        log.info("Watcher wake deferred", { workspaceId, error: getErrorMessage(error) });
+        return "deferred";
+      }
+      return "in-flight";
     });
+  }
+
+  /** Whether the prompt cache of the workspace's last model turn is still warm. */
+  private async isPromptCacheWarm(workspaceId: string): Promise<boolean> {
+    const tail = await this.historyService.getLastMessages(workspaceId, 20);
+    if (!tail.success) return false;
+    // A row without duration (still streaming, legacy or synthetic) made no request it can vouch for.
+    const meta = tail.data.findLast(
+      (message) =>
+        message.role === "assistant" &&
+        message.metadata?.duration != null &&
+        message.metadata.timestamp != null &&
+        message.metadata.model != null
+    )?.metadata;
+    if (meta?.duration == null || meta.timestamp == null || meta.model == null) return false;
+    const usage = meta.usage != null ? readUsageTokens(meta.usage, meta.providerMetadata) : null;
+    const warmUntil = promptCacheWarmUntil({
+      timestamp: meta.timestamp,
+      duration: meta.duration,
+      modelString: meta.model,
+      cacheCreate1h: usage?.cacheCreate1h ?? 0,
+    });
+    return Date.now() < warmUntil;
   }
 
   /**
@@ -21501,40 +21574,64 @@ export class WorkspaceService
       agentId: heartbeatRequest.sendOptions.agentId,
     });
 
-    switch (heartbeatRequest.contextMode) {
-      case "normal":
-        await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
-        return;
+    if (heartbeatRequest.contextMode === "normal") {
+      await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
+      return;
+    }
+    await this.dispatchWithContextMode(workspaceId, heartbeatRequest.contextMode, {
+      label: "heartbeat",
+      followUp: heartbeatRequest.followUp,
+      resetBoundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
+      compactingStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      // The compaction or the reset boundary is the heartbeat's work: refuse it once the
+      // heartbeat is off. A compaction's follow-up turn is re-checked at its own dispatch.
+      admissionStale: heartbeatRequest.firingStale,
+      onAccepted: heartbeatRequest.onAccepted,
+    });
+  }
+
+  /**
+   * Sends a follow-up after shrinking the context: "compact" summarizes the history first,
+   * "reset" appends a boundary the model sees as the start of the context. Shared by
+   * heartbeats and durable watcher wakes; both refuse a busy workspace and never queue.
+   */
+  private async dispatchWithContextMode(
+    workspaceId: string,
+    mode: Exclude<HeartbeatContextMode, "normal">,
+    dispatch: ContextModeDispatch
+  ): Promise<void> {
+    switch (mode) {
       case "compact":
-        await this.dispatchHeartbeatCompactionRequest(workspaceId, heartbeatRequest);
+        await this.dispatchCompactionBeforeFollowUp(workspaceId, dispatch);
         return;
       case "reset": {
+        const session = this.getOrCreateSession(workspaceId);
         const appendResult = await session.appendHeartbeatContextResetBoundary({
-          boundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
-          pendingFollowUp: heartbeatRequest.followUp,
+          boundaryText: dispatch.resetBoundaryText,
+          pendingFollowUp: dispatch.followUp,
           // Re-checked across the append's awaits, up to the boundary's publication.
-          heartbeatOff: heartbeatRequest.firingStale,
+          heartbeatOff: dispatch.admissionStale,
         });
         if (!appendResult.success) {
-          throw new Error(`Failed to execute heartbeat: ${appendResult.error}`);
+          throw new Error(`Failed to execute ${dispatch.label}: ${appendResult.error}`);
         }
-        // The published boundary is this heartbeat's first effect.
-        heartbeatRequest.onAccepted();
+        // The published boundary is the send's first effect.
+        await dispatch.onAccepted();
 
         const dispatched = await session.dispatchPendingCompactionFollowUpIfNeeded(
           appendResult.data.summaryMessageId
         );
         if (!dispatched) {
-          log.info("Skipped heartbeat follow-up after reset boundary", {
+          log.info(`Skipped ${dispatch.label} follow-up after reset boundary`, {
             workspaceId,
-            contextMode: heartbeatRequest.contextMode,
+            contextMode: mode,
           });
         }
         return;
       }
       default: {
-        const exhaustiveContextMode: never = heartbeatRequest.contextMode;
-        throw new Error(`Unhandled heartbeat context mode: ${String(exhaustiveContextMode)}`);
+        const exhaustiveContextMode: never = mode;
+        throw new Error(`Unhandled context mode: ${String(exhaustiveContextMode)}`);
       }
     }
   }
@@ -21711,9 +21808,9 @@ export class WorkspaceService
     }
   }
 
-  private async dispatchHeartbeatCompactionRequest(
+  private async dispatchCompactionBeforeFollowUp(
     workspaceId: string,
-    heartbeatRequest: HeartbeatExecutionRequest
+    dispatch: ContextModeDispatch
   ): Promise<void> {
     const compactionSendOptions = await this.buildIdleCompactionSendOptions(workspaceId);
     const compactionMuxMetadata: MuxMessageMetadata = {
@@ -21722,16 +21819,16 @@ export class WorkspaceService
       commandPrefix: "/compact",
       parsed: {
         model: compactionSendOptions.model,
-        followUpContent: heartbeatRequest.followUp,
+        followUpContent: dispatch.followUp,
       },
       requestedModel: compactionSendOptions.model,
       source: "idle-compaction",
-      displayStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      displayStatus: dispatch.compactingStatus,
     };
 
     const sendResult = await this.sendMessage(
       workspaceId,
-      buildCompactionMessageText({ followUpContent: heartbeatRequest.followUp }),
+      buildCompactionMessageText({ followUpContent: dispatch.followUp }),
       {
         ...compactionSendOptions,
         muxMetadata: compactionMuxMetadata,
@@ -21741,16 +21838,14 @@ export class WorkspaceService
         skipAutoResumeReset: true,
         synthetic: true,
         requireIdle: true,
-        // The compaction itself is the heartbeat's work: refuse it once the heartbeat is off.
-        // Its follow-up heartbeat turn is re-checked at its own dispatch (AgentSession).
-        admissionStale: heartbeatRequest.firingStale,
-        onAccepted: heartbeatRequest.onAccepted,
+        admissionStale: dispatch.admissionStale,
+        onAccepted: dispatch.onAccepted,
       }
     );
 
     if (!sendResult.success) {
       throw new Error(
-        `Failed to execute heartbeat: ${this.formatSendMessageError(sendResult.error)}`
+        `Failed to execute ${dispatch.label}: ${this.formatSendMessageError(sendResult.error)}`
       );
     }
   }

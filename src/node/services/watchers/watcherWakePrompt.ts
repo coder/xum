@@ -4,6 +4,9 @@ import { toWatcherTaskId } from "@/node/services/tools/taskId";
 
 import type { WatcherWake } from "./watcherStore";
 
+export const WATCHER_RESET_BOUNDARY_MESSAGE =
+  "Watcher wake context reset. Earlier chat history is preserved on disk, but this wake and the requests after it start from this boundary. Use the watcher's note to find what you need.";
+
 /** Why a watcher ended, in the words its wake shows. */
 const END_CAUSE_TEXT: Record<string, string> = {
   failed: "its script failed 5 runs in a row",
@@ -72,4 +75,11 @@ export function buildWatcherWakeMetadata(
         : {}),
     })),
   };
+}
+
+/** The context of one wake turn: the most any of its watchers asked for (normal, compact, reset). */
+export function watcherWakeContext(wakes: readonly WatcherWake[]): WatcherWake["wake"]["context"] {
+  const asked = new Set(wakes.map((wake) => wake.wake.context));
+  if (asked.has("normal")) return "normal";
+  return asked.has("compact") ? "compact" : "reset";
 }

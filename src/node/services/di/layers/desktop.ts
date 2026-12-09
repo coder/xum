@@ -551,8 +551,8 @@ function createWatcherReconciler(deps: {
     launcher,
     processes: deps.processes,
     workspaceState: (workspaceId) => deps.workspaceService.getWatcherWorkspaceState(workspaceId),
-    deliverWake: (workspaceId, prompt, metadata, onAccepted) =>
-      deps.workspaceService.dispatchWatcherWake(workspaceId, prompt, metadata, onAccepted),
+    deliverWake: (workspaceId, prompt, metadata, onAccepted, context) =>
+      deps.workspaceService.dispatchWatcherWake(workspaceId, prompt, metadata, onAccepted, context),
   });
 }
 

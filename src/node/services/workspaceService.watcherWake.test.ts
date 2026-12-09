@@ -1,0 +1,119 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+
+import type { SendMessageOptions } from "@/common/orpc/types";
+import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import { Ok } from "@/common/types/result";
+
+import type { AgentSession } from "./agentSession";
+import { createTestHistoryService } from "./testHistoryService";
+import { WATCHER_RESET_BOUNDARY_MESSAGE } from "./watchers/watcherWakePrompt";
+import type { WorkspaceService } from "./workspaceService";
+import { createMockAIService, createWorkspaceServiceForTest } from "./workspaceService.testHarness";
+
+const WORKSPACE = "watcher-owner";
+const MODEL = "anthropic:claude-sonnet-5-5";
+const METADATA: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> = {
+  type: "bash-monitor-wake",
+  records: [],
+};
+
+let cleanup: (() => Promise<void>) | undefined;
+
+afterEach(async () => {
+  await cleanup?.();
+  cleanup = undefined;
+});
+
+/** A workspace whose last model turn ended `lastTurnAgoMs` ago, with the sends it makes recorded. */
+async function createWatcherWakeHarness(lastTurnAgoMs: number) {
+  const fixture = await createTestHistoryService();
+  cleanup = fixture.cleanup;
+  const { config, historyService } = fixture;
+  await config.addWorkspace("/tmp/watcher-project", {
+    id: WORKSPACE,
+    name: WORKSPACE,
+    projectName: "watcher-project",
+    projectPath: "/tmp/watcher-project",
+    runtimeConfig: { type: "local" },
+  });
+  const duration = 5_000;
+  await historyService.appendToHistory(
+    WORKSPACE,
+    createMuxMessage("last-turn", "assistant", "done", {
+      timestamp: Date.now() - lastTurnAgoMs - duration,
+      duration,
+      model: MODEL,
+    })
+  );
+  const service = createWorkspaceServiceForTest({
+    config,
+    historyService,
+    aiService: createMockAIService({ isStreaming: mock(() => false) }),
+  });
+  const sendOptions: SendMessageOptions = { model: MODEL, agentId: "exec" };
+  const sent: string[] = [];
+  const appendBoundary = mock(
+    (_params: { boundaryText: string; pendingFollowUp: { text: string } }) =>
+      Promise.resolve(Ok({ summaryMessageId: "watcher-boundary" }))
+  );
+  const session = {
+    appendHeartbeatContextResetBoundary: appendBoundary,
+    dispatchPendingCompactionFollowUpIfNeeded: mock(() => Promise.resolve(true)),
+  };
+  Object.assign(service, {
+    getWorkflowContinuationSendOptions: () => Promise.resolve(sendOptions),
+    getOrCreateSession: () => session as unknown as AgentSession,
+    sendMessage: async (
+      _workspaceId: string,
+      message: string,
+      _options: SendMessageOptions,
+      internal?: { onAccepted?: () => Promise<void> | void }
+    ) => {
+      sent.push(message);
+      await internal?.onAccepted?.();
+      return Ok(undefined);
+    },
+  } satisfies Partial<Record<keyof WorkspaceService | string, unknown>>);
+  return { service, sent, appendBoundary };
+}
+
+describe("WorkspaceService.dispatchWatcherWake", () => {
+  test("a wake after the prompt cache expired starts from a reset boundary", async () => {
+    const h = await createWatcherWakeHarness(10 * 60_000);
+    const onAccepted = mock(() => Promise.resolve());
+
+    const outcome = await h.service.dispatchWatcherWake(
+      WORKSPACE,
+      "wake prompt",
+      METADATA,
+      onAccepted,
+      "reset"
+    );
+
+    expect(outcome).toBe("in-flight");
+    expect(h.sent).toEqual([]);
+    expect(h.appendBoundary).toHaveBeenCalledTimes(1);
+    const [params] = h.appendBoundary.mock.calls[0];
+    expect(params.boundaryText).toBe(WATCHER_RESET_BOUNDARY_MESSAGE);
+    expect(params.pendingFollowUp.text).toBe("wake prompt");
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+  });
+
+  test("a wake while the prompt cache is warm keeps the full context", async () => {
+    const h = await createWatcherWakeHarness(60_000);
+    const onAccepted = mock(() => Promise.resolve());
+
+    const outcome = await h.service.dispatchWatcherWake(
+      WORKSPACE,
+      "wake prompt",
+      METADATA,
+      onAccepted,
+      "reset"
+    );
+
+    expect(outcome).toBe("in-flight");
+    expect(h.appendBoundary).not.toHaveBeenCalled();
+    expect(h.sent).toEqual(["wake prompt"]);
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+  });
+});
