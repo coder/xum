@@ -1631,10 +1631,17 @@ const LINE = constructed(
   ],
   arr(...UNSAFE_TOKENS.flatMap((token) => [str(text("a", 9), token), str(text("a", 8), token)]))
 );
+// U+10000 and U+10FFFF are the pairs at both ends of the surrogate ranges (D800 DC00, DBFF DFFF):
+// a pair test that is off by one there splits them into two lone halves.
 const CODE_POINTS = constructed(
   "code points, not UTF-16 units, in the ratio",
   ["binary-like string", "at the 10% line"],
-  arr(str(cp(0x07), text("\u{1f600}", 8)), str(cp(0x07), text("\u{1f600}", 9)))
+  arr(
+    ...["\u{1f600}", "\u{10000}", "\u{10ffff}"].flatMap((pair) => [
+      str(cp(0x07), text(pair, 8)),
+      str(cp(0x07), text(pair, 9)),
+    ])
+  )
 );
 const WHITESPACE = constructed(
   "tab, LF and CR at 100%",
