@@ -125,7 +125,8 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
     static func forModel(_ data: JSONValue) -> String {
         if let artifact = data["artifact"], artifact != .null { return artifactAnnotation(data, anchor: artifact["anchor"]) }
         // The code is the checkout's text, not the user's: it cannot close its fence or the block.
-        let code = (data["selectedCode"]?.string ?? "").replacingOccurrences(of: "</review>", with: "<\\/review>")
+        // Any tag form a reader could take for the block's own (`</review >`, `< /Review>`, `<review>`).
+        let code = (data["selectedCode"]?.string ?? "").replacing(/(?i)<(?=\s*\/?\s*review\b)/, with: "&lt;")
         let longestRun = code.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
         let fence = String(repeating: "`", count: max(3, longestRun + 1))
         let note = (data["userNote"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
