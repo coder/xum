@@ -149,6 +149,49 @@ struct ChatStoreCompactionTests {
         _ = await task.result
     }
 
+    /// A retried failed /compact keeps the nested follow-up's own model and agent even when the
+    /// selection changed meanwhile (the web's prepareCompactionMessage fills in only missing fields).
+    @Test func compactRetryKeepsTheNestedFollowUpsModelAndAgent() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(row("req", role: "user", seq: 0, text: "Summarize this conversation…",
+                    metadata: ["synthetic": true, "muxMetadata": ["type": "compaction-request", "rawCommand": "/compact",
+                                                                  "parsed": ["followUpContent": ["text": .string("Continue the refactor"),
+                                                                                                 "model": .string("m-old"), "agentId": .string("planner")]]]]))
+        let task = Task { await s.compactAndRetry(options: ["model": "m-new", "agentId": "exec"]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["model"]?.string == "m-old")
+        #expect(followUp["agentId"]?.string == "planner")
+        server.finishSend()
+        _ = await task.result
+    }
+
+    /// A context-budget warning row is never the trigger: the request it warns about is re-sent
+    /// (the web's findTriggerUserMessage skips contextBudgetWarning).
+    @Test func compactRetrySkipsContextBudgetWarnings() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.apply(row("u", role: "user", seq: 0, text: "Fix the flaky test",
+                    metadata: ["muxMetadata": ["agentSkillRefs": [["skillName": "debug", "scope": "global", "source": "inline"]]]]))
+        s.apply(row("warn", role: "user", seq: 1, text: "Handoff target: 80%",
+                    metadata: ["synthetic": true, "muxMetadata": ["type": "context-budget-warning"]]))
+        s.apply(row("a", role: "assistant", seq: 2, text: "",
+                    metadata: ["error": "Context length exceeded", "errorType": "context_exceeded"]))
+        let task = Task { await s.compactAndRetry(options: [:]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["text"]?.string == "Fix the flaky test")
+        let refs = try #require(followUp["muxMetadata"]?["agentSkillRefs"]?.array?.first)
+        #expect(refs["skillName"]?.string == "debug")
+        server.finishSend()
+        _ = await task.result
+    }
+
     /// The retried follow-up keeps the trigger row's skill metadata, so the skill instructions
     /// survive compaction (the web's buildFollowUpFromSource preserves them).
     @Test func compactRetryCarriesTheUserRowsSkillMetadata() async throws {

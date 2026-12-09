@@ -1546,19 +1546,28 @@ final class ChatStore {
 
     /// The web's "Compact & retry" (src/browser/hooks/useCompactAndRetry.ts): compacts, then the
     /// failed turn runs again because the compaction carries a follow-up built from its trigger
-    /// user row (the latest user row). A trigger that is itself a failed compaction request is
-    /// retried with its original parsed settings and nested follow-up, never as an unrelated
-    /// turn's retry (the web's `source.compactionRequest` branch).
+    /// user row (the latest user row excepting context-budget warnings, the web's
+    /// findTriggerUserMessage). A trigger that is itself a failed compaction request is retried
+    /// with its original parsed settings and nested follow-up, never as an unrelated turn's
+    /// retry (the web's `source.compactionRequest` branch).
     func compactAndRetry(options: [String: JSONValue]) async {
-        let source = messages.last(where: { $0.role == .user })
-        if case .request(_, let stored)? = source?.compaction {
+        let userRow = messages.last(where: { $0.role == .user })
+        if case .request(_, let stored)? = userRow?.compaction {
             let parsed = stored ?? .object([:])
             let nested = parsed["followUpContent"] ?? .object([:])
             let files = (nested["fileParts"]?.array ?? []).compactMap(FilePart.init(json:)).map { DraftAttachment(filePart: $0) }
+            // The nested follow-up's own model/agent (the failed turn's) win over the current
+            // selection (the web's prepareCompactionMessage only fills in missing fields).
+            var followUpOptions = options
+            followUpOptions["model"] = nested["model"] ?? options["model"]
+            followUpOptions["agentId"] = nested["agentId"] ?? options["agentId"]
             await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
                           continueMessage: nested["text"]?.string, typed: "", attachments: files,
-                          options: options, fromComposer: false, followUpMetadata: nested["muxMetadata"])
+                          options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"])
             return
+        }
+        let source = messages.last {
+            $0.role == .user && $0.muxMetadata?["type"]?.string != "context-budget-warning"
         }
         await compact(maxOutputTokens: nil, model: nil, continueMessage: source?.text, typed: "",
                       attachments: source?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
