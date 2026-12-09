@@ -68,6 +68,10 @@ struct UserBubble: View {
     var sending = false
     /// Sending, but the status lookups ran out without an answer (#8338).
     var unconfirmed = false
+    /// Nil for a row that cannot be edited.
+    var onEdit: (() -> Void)?
+    /// While compacting, loading or sending another edit.
+    var editDisabled = false
 
     var body: some View {
         Text(text)
@@ -90,6 +94,10 @@ struct UserBubble: View {
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
             .contextMenu {
                 Button { UIPasteboard.general.string = text } label: { Label("Copy", systemImage: "doc.on.doc") }
+                if let onEdit {
+                    Button(action: onEdit) { Label("Edit", systemImage: "pencil") }
+                        .disabled(editDisabled)
+                }
             }
             .accessibilityValue(unconfirmed ? "Not confirmed" : sending ? "Sending" : "")
             .frame(maxWidth: 300, alignment: .trailing)

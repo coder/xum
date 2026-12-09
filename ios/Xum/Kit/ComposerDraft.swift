@@ -79,6 +79,9 @@ final class ComposerDraft {
     /// remove meanwhile waits here and applies onto the loaded list (the web's
     /// queuedAttachmentUpdates), since applied onto the partial one it would drop saved files.
     private var payloadsPending = true
+    /// The stored draft and its attachment payloads are here: a snapshot of the composer now
+    /// is not overwritten by them arriving later (the web's hydration barrier).
+    var hydrated: Bool { loaded && !payloadsPending }
     private var queuedAttachmentUpdates: [([DraftAttachment]) -> [DraftAttachment]] = []
     private var writeTask: Task<Void, Never>?
     /// The write on its way: one at a time, and never cancelled, since the server may have it

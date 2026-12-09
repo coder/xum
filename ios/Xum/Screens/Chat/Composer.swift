@@ -33,6 +33,8 @@ struct Composer: View {
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
     var onSendAfterTurn: (() -> Void)?
     var onStop: () -> Void
+    /// Set while a sent message is open for editing: the banner's Cancel (Escape on a keyboard).
+    var onCancelEdit: (() -> Void)?
     /// Focus asks for the field (the plan card's Revise), blur ends its focus: a tap elsewhere
     /// in the chat, or a sheet's arrival. SwiftUI keeps a covered field's focus, and the
     /// keyboard came back over the sheet when a menu there opened.
@@ -60,6 +62,7 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let onCancelEdit { editBanner(onCancel: onCancelEdit) }
             if !attachments.isEmpty || processingAttachments > 0 {
                 ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }
@@ -110,6 +113,21 @@ struct Composer: View {
             let files = urls.compactMap(Self.read)
             onPick?(files.count) { files }
         }
+    }
+
+    private func editBanner(onCancel: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "pencil")
+                .font(.system(size: 12, weight: .semibold))
+            Text("Editing message")
+                .textStyle(.caption)
+            Spacer(minLength: 8)
+            Button("Cancel", action: onCancel)
+                .textStyle(.caption)
+                .fontWeight(.semibold)
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .foregroundStyle(XumColor.warning)
     }
 
     private var field: some View {
@@ -267,7 +285,7 @@ struct Composer: View {
             .opacity(canSend ? 1 : 0.32)
             .keyboardShortcut(.return, modifiers: .command)
             .contextMenu {
-                if canSend, let onSendAfterTurn {
+                if canSend, onCancelEdit == nil, let onSendAfterTurn {
                     Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)
                     Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
                 }
