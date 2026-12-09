@@ -5,7 +5,7 @@ import Foundation
 
 /// The chips in line order (chatActivityPanels.ts CHAT_ACTIVITY_ORDER); overflow hides from the end.
 enum ActivityChipKind: Int, CaseIterable, Hashable, Identifiable, Sendable {
-    case todo, subAgents, bashes, instructions
+    case todo, subAgents, bashes, watchers, instructions
     var id: Int { rawValue }
 }
 
@@ -346,6 +346,119 @@ struct BashOutputBuffer: Equatable {
         }
         nextOffset = data["nextOffset"]?.double.map(Int.init) ?? nextOffset ?? 0
         status = data["status"]?.string ?? status
+    }
+}
+
+// MARK: - Watchers (WatchersList)
+
+/// One durable watcher (WatcherListItem): a bash monitor Xum keeps alive through a restart.
+struct Watcher: Hashable, Identifiable, Sendable {
+    /// What `workspace.watchers.stop` takes.
+    var name: String
+    /// Nil for a kept-alive watcher; else the seconds between scheduled runs.
+    var everySecs: Double?
+    var paused: Bool
+    /// "archive" or "wake-cap" while paused.
+    var pausedBy: String?
+    var running: Bool
+    /// Failed runs in a row; above zero the watcher backs off.
+    var failures: Int
+    var lastExitAt: Date?
+    var wakes: Int
+    var wakesLast24h: Int
+    var expiresAt: Date?
+    /// Start of the current run; nil while no run is live (paused, or between restarts).
+    var runStartedAt: Date?
+
+    var id: String { name }
+
+    init?(json: JSONValue) {
+        guard let name = json["name"]?.string else { return nil }
+        self.name = name
+        everySecs = json["everySecs"]?.double
+        paused = json["state"]?.string == "paused"
+        pausedBy = json["pausedBy"]?.string
+        running = json["running"]?.bool ?? false
+        failures = Int(json["failures"]?.double ?? 0)
+        lastExitAt = Self.date(json["lastExitAt"])
+        wakes = Int(json["wakes"]?.double ?? 0)
+        wakesLast24h = Int(json["wakesLast24h"]?.double ?? 0)
+        expiresAt = Self.date(json["expiresAt"])
+        runStartedAt = Self.date(json["runStartedAt"])
+    }
+
+    private static func date(_ v: JSONValue?) -> Date? {
+        v?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) ?? ISO8601DateFormatter.xumWhole.date(from: $0) }
+    }
+
+    var badge: WatcherBadge {
+        if paused { return .paused }
+        if failures > 0 { return .backoff }
+        return running ? .running : .waiting
+    }
+
+    /// formatWatcherDetail: "every 10m · last run 4m ago · 3 wakes · no expiry".
+    func detail(now: Date) -> String {
+        var parts: [String] = []
+        switch pausedBy {
+        case "archive": parts.append("paused while archived")
+        case "wake-cap": parts.append("paused at the daily wake limit")
+        default: break
+        }
+        if let everySecs {
+            parts.append("every \(Watchers.span(ms: everySecs * 1000))")
+            if let lastExitAt { parts.append("last run \(Watchers.ago(lastExitAt, now: now))") }
+        } else {
+            parts.append("kept alive")
+            if let runStartedAt { parts.append("started \(Watchers.ago(runStartedAt, now: now))") }
+        }
+        if failures > 0 { parts.append("failed \(Watchers.plural(failures, "time"))") }
+        let wakeCount = Watchers.plural(wakes, "wake")
+        parts.append(wakesLast24h > 0 && wakesLast24h < wakes ? "\(wakeCount) (\(wakesLast24h) in 24h)" : wakeCount)
+        parts.append(expiresAt.map { "expires in \(Watchers.span(ms: max(0, $0.timeIntervalSince(now) * 1000)))" } ?? "no expiry")
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// watcherBadge: paused wins, then a backoff, then a live run.
+enum WatcherBadge: Equatable, Sendable {
+    case paused, backoff, running, waiting
+
+    var label: String {
+        switch self {
+        case .paused: "Paused"
+        case .backoff: "Backoff"
+        case .running: "Running"
+        case .waiting: "Waiting"
+        }
+    }
+}
+
+enum Watchers {
+    static let panelMeta = "Xum keeps these alive through a restart."
+
+    static func chipLabel(_ count: Int) -> String { plural(count, "watcher") }
+
+    static func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
+
+    /// formatSpan: whole days from a day up, else formatDuration's coarse style (10m, 2h).
+    static func span(ms: Double) -> String {
+        let day = 86_400_000.0
+        if ms >= day { return "\(Int((ms / day).rounded()))d" }
+        if ms < 1000 { return "\(Int(ms.rounded()))ms" }
+        if ms < 60_000 { return "\(Int((ms / 1000).rounded()))s" }
+        if ms < 3_600_000 { return "\(Int((ms / 60_000).rounded()))m" }
+        return "\(Int((ms / 3_600_000).rounded()))h"
+    }
+
+    /// formatRelativeTimeCompact: "5s ago", "2m ago", "3h ago", "1d ago".
+    static func ago(_ date: Date, now: Date) -> String {
+        let s = Int(now.timeIntervalSince(date).rounded(.down))
+        if s < 0 { return "now" }
+        if s < 60 { return "\(s)s ago" }
+        if s < 3600 { return "\(s / 60)m ago" }
+        if s < 86400 { return "\(s / 3600)h ago" }
+        return "\(s / 86400)d ago"
     }
 }
 

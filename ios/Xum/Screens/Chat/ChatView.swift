@@ -228,6 +228,7 @@ struct ChatView: View {
         }
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
+        .task(id: lineStore == nil) { await lineStore?.followWatchers() }
         .task(id: pendingQuestion?.toolCallId) {
             if sizeClass == .regular, pendingQuestion != nil { withAnimation { model.splitColumns = .detailOnly } }
         }
@@ -1229,6 +1230,7 @@ struct ChatView: View {
         ActivityLineState(todos: store.lineTodos,
                           tray: SubAgentTray(workspaces: model.list?.workspaces ?? [], parentId: workspaceId, activity: model.list?.activity ?? [:]),
                           bashes: lineStore?.visibleProcesses ?? [],
+                          watchers: lineStore?.watchers ?? [],
                           instructions: lineStore?.instructions)
     }
 

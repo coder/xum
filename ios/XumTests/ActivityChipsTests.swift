@@ -148,6 +148,56 @@ struct BackgroundBashTests {
     }
 }
 
+private func watcher(_ name: String, _ extra: [String: JSONValue] = [:]) -> Watcher {
+    var o: [String: JSONValue] = ["name": .string(name), "state": "active", "running": false, "failures": 0]
+    for (k, v) in extra { o[k] = v }
+    return Watcher(json: .object(o))!
+}
+
+struct WatcherTests {
+    /// A WatcherListItem as `toWatcherListItem` sends it: every key present, unset ones null.
+    @Test func aServerRowDecodesWithItsNullsAsAbsent() throws {
+        let row: JSONValue = [
+            "name": "ci", "taskId": "watch:ci", "everySecs": 600, "state": "paused", "pausedBy": "wake-cap", "running": true,
+            "runStartedAt": "2026-12-09T10:00:00.000Z", "nextRunAt": "2026-12-09T10:10:00.000Z", "failures": 2,
+            "lastExitAt": "2026-12-09T09:56:00Z", "wakes": 5, "wakesLast24h": 3, "expiresAt": .null, "createdAt": "2026-12-08T09:00:00.000Z",
+        ]
+        let w = try #require(Watcher(json: row))
+        #expect(w.name == "ci" && w.everySecs == 600 && w.paused && w.pausedBy == "wake-cap" && w.running)
+        #expect(w.failures == 2 && w.wakes == 5 && w.wakesLast24h == 3)
+        // Whole-second and fractional ISO times both parse.
+        #expect(w.lastExitAt == ISO8601DateFormatter.xumWhole.date(from: "2026-12-09T09:56:00Z"))
+        #expect(w.runStartedAt == ISO8601DateFormatter.xum.date(from: "2026-12-09T10:00:00.000Z"))
+        #expect(w.expiresAt == nil)
+
+        let kept = try #require(Watcher(json: row.setting("everySecs", .null).setting("state", "active").setting("pausedBy", .null)))
+        #expect(kept.everySecs == nil && !kept.paused && kept.pausedBy == nil)
+        #expect(Watcher(json: ["state": "active"]) == nil)
+    }
+
+    @Test func pausedOutranksBackoffWhichOutranksARun() {
+        #expect(watcher("a", ["state": "paused", "failures": 3, "running": true]).badge == .paused)
+        #expect(watcher("a", ["failures": 1, "running": true]).badge == .backoff)
+        #expect(watcher("a", ["running": true]).badge == .running)
+        #expect(watcher("a").badge == .waiting)
+    }
+
+    @Test func aKeptAliveWatcherCountsFromItsRunStartAndAScheduledOneFromItsLastRun() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let iso = { (s: Double) in JSONValue.string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(s))) }
+        let kept = watcher("k", ["everySecs": .null, "createdAt": iso(-7200), "runStartedAt": iso(-300)])
+        #expect(kept.detail(now: now).hasPrefix("kept alive · started 5m ago ·"))
+        // A paused watcher has no live run, so it shows no start.
+        let paused = watcher("p", ["everySecs": .null, "state": "paused", "pausedBy": "wake-cap", "createdAt": iso(-7200)])
+        #expect(paused.detail(now: now).hasPrefix("paused at the daily wake limit · kept alive · 0 wakes"))
+        let scheduled = watcher("s", ["everySecs": 600, "createdAt": iso(-7200), "lastExitAt": iso(-240)])
+        #expect(scheduled.detail(now: now).hasPrefix("every 10m · last run 4m ago ·"))
+        // Days round to whole days; an expiry already past reads as zero rather than negative.
+        #expect(Watchers.span(ms: 1.6 * 86_400_000) == "2d")
+        #expect(watcher("e", ["expiresAt": iso(-10)]).detail(now: now).hasSuffix("expires in 0ms"))
+    }
+}
+
 struct ChatInstructionsAndOverflowTests {
     @Test func onlyEnabledNonBlankInstructionsShow() {
         #expect(ChatInstructions(content: "Be terse", enabled: true).isActive)
@@ -192,6 +242,33 @@ struct ActivityLineStoreTests {
         #expect(s.terminating == ["p1"])
         s.apply(["processes": [["id": "p1", "pid": 1, "script": "x", "startTime": 0, "status": "killed"]], "foregroundToolCallIds": []])
         #expect(s.terminating.isEmpty)
+    }
+
+    @Test func stoppingAWatcherDimsItUntilTheListDropsIt() async {
+        let calls = Calls()
+        let s = store(calls)
+        s.applyWatchers(["watchers": [["name": "ci"], ["name": "logs"]]])
+        await s.stopWatcher("ci")
+        await s.stopWatcher("ci")
+        await s.stopWatcher("gone")
+        #expect(calls.made.map(\.0) == ["workspace/watchers/stop"])
+        #expect(calls.made.first?.1 == ["workspaceId": "ws", "name": "ci"])
+        // A list sent before the stop landed keeps the row dimmed.
+        s.applyWatchers(["watchers": [["name": "ci"], ["name": "logs"]]])
+        #expect(s.stoppingWatchers == ["ci"])
+        s.applyWatchers(["watchers": [["name": "logs"]]])
+        #expect(s.watchers.map(\.name) == ["logs"] && s.stoppingWatchers.isEmpty)
+    }
+
+    @Test func aRefusedStopShowsTheServersReasonAndFreesTheRow() async {
+        let calls = Calls()
+        calls.fail = ["workspace/watchers/stop"]
+        let s = store(calls)
+        s.applyWatchers(["watchers": [["name": "ci"]]])
+        await s.stopWatcher("ci")
+        #expect(s.stoppingWatchers.isEmpty)
+        #expect(s.watcherError?.contains("nope") == true)
+        #expect(s.lastError == nil)
     }
 
     @Test func aRefusedTerminateLetsTheRowTryAgain() async {
@@ -286,9 +363,16 @@ struct ActivityLineLayoutTests {
     @Test func theLineIsAsTallAsItsChips() {
         let state = ActivityLineState(todos: [TodoItem(content: "Run the drift report", status: "in_progress")],
                                       tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
-                                      bashes: [proc("p1")], instructions: nil)
+                                      bashes: [proc("p1")], watchers: [watcher("ci")], instructions: nil)
         let line = ActivityLine(state: state, open: .constant(nil)).environment(\.dynamicTypeSize, .large)
         let size = UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: 390, height: CGFloat.infinity))
         #expect(size.height == ComposerMetrics.chipHeight)
+    }
+
+    @Test func theWatchersChipFollowsTheBashesAndShowsOnlyWithWatchers() {
+        let tray = SubAgentTray(workspaces: [], parentId: "P", activity: [:])
+        let on = ChatInstructions(content: "x", enabled: true)
+        #expect(ActivityLineState(todos: [], tray: tray, bashes: [proc("p1")], watchers: [watcher("ci")], instructions: on).chips == [.bashes, .watchers, .instructions])
+        #expect(ActivityLineState(todos: [], tray: tray, bashes: [], watchers: [], instructions: on).chips == [.instructions])
     }
 }
