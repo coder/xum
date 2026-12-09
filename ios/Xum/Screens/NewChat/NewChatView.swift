@@ -16,6 +16,10 @@ struct NewChatView: View {
     @State private var availability: JSONValue?
     @State private var forkSourceId: String?
     @State private var message = ""
+    @State private var composerSelection: TextSelection?
+    @State private var fileCompletions = FileCompletionLoader()
+    @State private var composerTop: CGFloat = 260
+    private static let newChatSpace = "newChat"
     @State private var agentId = ""
     /// The user's picks; until then the sheet follows the Settings defaults of the agent and the
     /// selected project (or Scratch), then the current server's default model, which can change
@@ -76,16 +80,36 @@ struct NewChatView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             .safeAreaBar(edge: .bottom) {
+                let fileScope = fileCompletionScope
+                let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
+                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken)
                 Composer(
-                    text: $message, agent: $agentId, modelId: modelBinding,
+                    text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
                     ready: ready, onSend: { Task { await send() } }, onStop: {}
                 )
+                .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
+                    fileCompletions.setClient(model.servers.currentClient)
+                    await fileCompletions.fetch(scope: fileScope, token: fileToken)
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
+                .menuAbove {
+                    let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
+                    if let fileToken, !fileRows.isEmpty {
+                        SlashMenu(suggestions: fileRows, maxHeight: room) { s in
+                            let picked = FileCompletions.apply(s, token: fileToken, to: message)
+                            fileCompletions.clear()
+                            message = picked.text
+                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                        }
+                    }
+                }
                 .padding(.horizontal, 12)
                 .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
                 .animation(.easeOut(duration: 0.25), value: keyboardUp)
             }
+            .coordinateSpace(.named(Self.newChatSpace))
             // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
             .background {
                 Color.clear
@@ -133,6 +157,21 @@ struct NewChatView: View {
 
     private var projects: [Project] { model.list?.creatableProjects ?? [] }
     private var selectedProject: Project? { projects.first { $0.path == selectedPath } }
+
+    private var fileCompletionScope: FileCompletions.Scope? {
+        switch startFrom {
+        case .scratch: nil
+        case .workspace: selectedPath.map(FileCompletions.Scope.project)
+        case .fork: forkSource.map { .workspace($0.id) } ?? selectedPath.map(FileCompletions.Scope.project)
+        }
+    }
+
+    private func cursorOffset(in text: String) -> Int? {
+        guard let indices = composerSelection?.indices else { return text.count }
+        guard case .selection(let range) = indices, range.isEmpty else { return nil }
+        let caret = min(range.lowerBound, text.endIndex)
+        return text.distance(from: text.startIndex, to: caret)
+    }
 
     private var projectSection: some View {
         Section {
