@@ -94,6 +94,56 @@ describe("WatcherReconciler owner lease", () => {
     }
   });
 
+  test("a watcher the owner arms reaches the other process's watcher listeners at its next tick", async () => {
+    const owner = createHarness({ lease: true });
+    const other = createHarness({ lease: true });
+    try {
+      await owner.reconciler.start();
+      await other.reconciler.start();
+      // A watchers subscription on the other process reads the list, then waits for changes.
+      expect(await other.reconciler.list(WORKSPACE)).toEqual([]);
+      const changed = new Promise<string>((resolve) => other.store.onChange(resolve));
+      await owner.reconciler.arm(WORKSPACE, armInput());
+
+      fireTick(other);
+
+      expect(await changed).toBe(WORKSPACE);
+      expect((await other.reconciler.list(WORKSPACE)).map((watcher) => watcher.name)).toEqual([
+        "ci",
+      ]);
+    } finally {
+      await shutDown(owner, other);
+    }
+  });
+
+  test("a process that takes over the lease tells its watcher listeners about the old owner's last writes", async () => {
+    const owner = createHarness({ lease: true });
+    const other = createHarness({ lease: true });
+    try {
+      await owner.reconciler.start();
+      await other.reconciler.start();
+      await owner.reconciler.arm(WORKSPACE, armInput());
+      // A watchers subscription on the other process reads the list, then waits for changes.
+      expect((await other.reconciler.list(WORKSPACE)).map((watcher) => watcher.name)).toEqual([
+        "ci",
+      ]);
+      const changed: string[] = [];
+      other.store.onChange((workspaceId) => changed.push(workspaceId));
+
+      // The owner stops the last watcher and exits before the other process's next tick.
+      await owner.reconciler.stop(WORKSPACE, "ci");
+      await shutDown(owner);
+      fireTick(other);
+      // Joins the tick's lease try: both wait for the one in flight.
+      await other.reconciler.reconcile(WORKSPACE);
+
+      expect(changed).toContain(WORKSPACE);
+      expect(await other.reconciler.list(WORKSPACE)).toEqual([]);
+    } finally {
+      await shutDown(owner, other);
+    }
+  });
+
   test("an owner that shuts down during a launch keeps the lease until it ends, and kills that run", async () => {
     const owner = createHarness({ lease: true });
     const other = createHarness({ lease: true });

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 
@@ -233,6 +233,11 @@ function armedStatus(status: ArmedStatusInput, replaced: WatcherStatus | undefin
   };
 }
 
+/** A short stand-in for a file's content; no file has its own digest. */
+function digestOf(raw: string | undefined): string {
+  return raw == null ? "none" : createHash("sha256").update(raw).digest("base64");
+}
+
 function emptyFile(): WatchersFile {
   return { version: 1, watchers: [], wakes: [] };
 }
@@ -261,6 +266,8 @@ function newWatcherScriptFileName(): string {
 export class WatcherStore {
   private readonly locks = new MutexMap<string>();
   private readonly changeListeners = new Set<(workspaceId: string) => void>();
+  /** The digest of each file as this process first read it or last wrote or rechecked it. */
+  private readonly seen = new Map<string, string>();
 
   constructor(private readonly config: Pick<WorkspaceSessionLocator, "sessionsDir">) {}
 
@@ -298,14 +305,20 @@ export class WatcherStore {
     return emptyFile();
   }
 
-  private async parse(workspaceId: string): Promise<WatchersFile | "corrupt"> {
-    let raw: string;
+  /** The file's content, undefined when there is no file. */
+  private async readRaw(workspaceId: string): Promise<string | undefined> {
     try {
-      raw = await fsPromises.readFile(this.filePath(workspaceId), "utf8");
+      return await fsPromises.readFile(this.filePath(workspaceId), "utf8");
     } catch (error) {
-      if (isErrnoWithCode(error, "ENOENT")) return emptyFile();
+      if (isErrnoWithCode(error, "ENOENT")) return undefined;
       throw error;
     }
+  }
+
+  private async parse(workspaceId: string): Promise<WatchersFile | "corrupt"> {
+    const raw = await this.readRaw(workspaceId);
+    if (!this.seen.has(workspaceId)) this.seen.set(workspaceId, digestOf(raw));
+    if (raw == null) return emptyFile();
     const parsed = parseWatchersFile(raw);
     if (parsed == null) return "corrupt";
     if (parsed.dropped > 0) {
@@ -334,11 +347,38 @@ export class WatcherStore {
   }
 
   private async write(workspaceId: string, file: WatchersFile): Promise<void> {
-    if (file.watchers.length === 0 && file.wakes.length === 0) {
-      await fsPromises.rm(this.filePath(workspaceId), { force: true });
-    } else {
-      await writeFileAtomic(this.filePath(workspaceId), `${JSON.stringify(file, null, 2)}\n`);
+    const raw =
+      file.watchers.length === 0 && file.wakes.length === 0
+        ? undefined
+        : `${JSON.stringify(file, null, 2)}\n`;
+    if (raw == null) await fsPromises.rm(this.filePath(workspaceId), { force: true });
+    else await writeFileAtomic(this.filePath(workspaceId), raw);
+    this.seen.set(workspaceId, digestOf(raw));
+    this.notifyChange(workspaceId);
+  }
+
+  /**
+   * Tells the change listeners about each file this process read that another Xum process on the
+   * root has written since: the owner lease lets only one of them write, so another process's
+   * listeners (a watchers subscription) learn of its writes only from the file.
+   */
+  async recheckExternalWrites(): Promise<void> {
+    for (const workspaceId of [...this.seen.keys()]) {
+      try {
+        const changed = await this.locks.withLock(workspaceId, async () => {
+          const digest = digestOf(await this.readRaw(workspaceId));
+          if (this.seen.get(workspaceId) === digest) return false;
+          this.seen.set(workspaceId, digest);
+          return true;
+        });
+        if (changed) this.notifyChange(workspaceId);
+      } catch (error) {
+        log.warn("[watchers] failed to recheck a watchers file", { workspaceId, error });
+      }
     }
+  }
+
+  private notifyChange(workspaceId: string): void {
     // The file is committed: a subscriber's error must not fail the write (and roll back its script).
     for (const listener of this.changeListeners) {
       try {

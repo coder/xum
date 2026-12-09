@@ -14,6 +14,8 @@ import {
 import { InstallationIdentityError } from "@/node/config/installationIdentity";
 import { isRuntimeTransportError } from "@/node/runtime/Runtime";
 import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
+import { WatcherOwnerError } from "@/node/services/watchers/watcherOwnerLease";
+import { isSessionDirName } from "@/node/services/watchers/watcherStore";
 import {
   WorkspaceGoalChildWorkspaceError,
   WorkspaceGoalTransitionError,
@@ -94,6 +96,24 @@ export async function getBackgroundBashOutput(
   return result.success
     ? { success: true as const, data: result.data }
     : { success: false as const, error: result.error };
+}
+
+/** The watchers list's Stop: ends the watcher (cause "stopped"). */
+export async function stopWatcher(context: ORPCContext, workspaceId: string, name: string) {
+  if (!isSessionDirName(workspaceId)) {
+    return { success: false as const, error: `Invalid workspace ID "${workspaceId}"` };
+  }
+  let stopped: boolean;
+  try {
+    stopped = await context.watcherReconciler.stop(workspaceId, name);
+  } catch (error) {
+    if (error instanceof WatcherOwnerError)
+      return { success: false as const, error: error.message };
+    throw error;
+  }
+  return stopped
+    ? { success: true as const, data: undefined }
+    : { success: false as const, error: `No watcher named "${name}"` };
 }
 
 async function withGoalErrorTranslation<T>(fn: () => Promise<T>): Promise<T> {

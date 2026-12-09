@@ -225,6 +225,9 @@ export class WatcherReconciler {
       log.warn("[watchers] owner lease try failed", { error: getErrorMessage(error) });
       return false;
     }
+    // The last writes of the old owner since this process's last tick, a deleted file too: once
+    // owner, this process no longer rechecks, and adopt() skips a workspace whose file is gone.
+    await this.deps.store.recheckExternalWrites();
     await this.adopt();
     return true;
   }
@@ -251,7 +254,11 @@ export class WatcherReconciler {
   }
 
   private async tick(): Promise<void> {
-    if (!(await this.owns())) return;
+    if (!(await this.owns())) {
+      // The owner's writes reach this process's watcher subscriptions only through the file.
+      await this.deps.store.recheckExternalWrites();
+      return;
+    }
     for (const workspaceId of this.known) this.poke(workspaceId);
   }
 
