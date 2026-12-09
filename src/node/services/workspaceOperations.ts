@@ -96,6 +96,14 @@ export async function getBackgroundBashOutput(
     : { success: false as const, error: result.error };
 }
 
+/** The watchers list's Stop: ends the watcher (cause "stopped"). */
+export async function stopWatcher(context: ORPCContext, workspaceId: string, name: string) {
+  const stopped = await context.watcherReconciler.stop(workspaceId, name);
+  return stopped
+    ? { success: true as const, data: undefined }
+    : { success: false as const, error: `No watcher named "${name}"` };
+}
+
 async function withGoalErrorTranslation<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();

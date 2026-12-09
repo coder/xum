@@ -130,6 +130,7 @@ import {
   Update,
   Voice,
   Watchers,
+  WatcherStoreTag,
   WindowTag,
   Workspace,
   WorkspaceGoal,
@@ -515,14 +516,14 @@ export const OauthLive: Layer.Layer<
 /** Durable watchers: runs start with the bash tool's env and wake through WorkspaceService. */
 function createWatcherReconciler(deps: {
   config: Config;
+  store: WatcherStore;
   secretsStore: SecretsStore;
   processes: BackgroundProcessManager;
   aiService: AIService;
   workspaceService: WorkspaceService;
   bashAiProxy: BashAiProxyService;
 }): WatcherReconciler {
-  const { config, secretsStore } = deps;
-  const store = new WatcherStore(config);
+  const { config, secretsStore, store } = deps;
   const launcher = new WatcherLauncher({
     store,
     processes: deps.processes,
@@ -699,8 +700,10 @@ export const WorkersLive: Layer.Layer<
           timestamp: Date.now(),
         }),
     });
+    const watcherStore = new WatcherStore(config);
     const watcherReconciler = createWatcherReconciler({
       config,
+      store: watcherStore,
       secretsStore: yield* SecretsStoreTag,
       processes: yield* BackgroundProcessManagerTag,
       aiService,
@@ -710,6 +713,7 @@ export const WorkersLive: Layer.Layer<
     return Context.empty().pipe(
       Context.add(BashAiProxy, bashAiProxy),
       Context.add(Watchers, watcherReconciler),
+      Context.add(WatcherStoreTag, watcherStore),
       Context.add(IdleCompaction, idleCompactionService),
       Context.add(Heartbeat, heartbeatService),
       Context.add(Timeline, timelineService),

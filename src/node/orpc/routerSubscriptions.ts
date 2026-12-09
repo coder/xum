@@ -34,6 +34,7 @@ import { getSessionTapeReplay } from "@/node/services/sessionTapes/sessionTapeRe
 import { TIMELINE_DEFAULT_PAGE_LIMIT } from "@/node/services/timelineService";
 import type { LogEntry } from "@/node/services/logBuffer";
 import { subscribeLogFeed } from "@/node/services/logBuffer";
+import { toWatcherListItem } from "@/node/services/watchers/watcherListItem";
 import {
   resolveMemoryProjectIdentity,
   toVirtualPath,
@@ -618,6 +619,33 @@ export function subscribeBackgroundBashes(
     onEnd: () => {
       if (bootstrap.error != null) throw bootstrap.error;
     },
+  });
+}
+
+export function subscribeWatchers(context: ORPCContext, workspaceId: string, signal?: AbortSignal) {
+  const getState = async () => {
+    const records = await context.watcherReconciler.list(workspaceId);
+    const nowMs = Date.now();
+    return { watchers: records.map((record) => toWatcherListItem(record, nowMs)) };
+  };
+  let reader: ReturnType<typeof createCoalescedReader> | undefined;
+  return runtimeSubscription<Awaited<ReturnType<typeof getState>>>(context, {
+    signal,
+    buffer: "latest",
+    subscribe: (emit) => {
+      reader = createCoalescedReader({
+        read: async () => emit.push(await getState()),
+        retryDelayMs: 1_000,
+      });
+      const unsubscribe = context.watcherStore.onChange((changedWorkspaceId) => {
+        if (changedWorkspaceId === workspaceId) reader?.trigger();
+      });
+      return () => {
+        reader?.stop();
+        unsubscribe();
+      };
+    },
+    initialize: () => reader?.trigger(),
   });
 }
 

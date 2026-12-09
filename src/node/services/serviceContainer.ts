@@ -68,6 +68,7 @@ import type { AgentPluginInstallService } from "@/node/services/agentPlugins/ins
 import type { McpOauthService } from "@/node/services/mcpOauthService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { WatcherReconciler } from "@/node/services/watchers/watcherReconciler";
+import type { WatcherStore } from "@/node/services/watchers/watcherStore";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
 import type { IdleCompactionService } from "@/node/services/idleCompactionService";
@@ -104,6 +105,7 @@ import {
   AgentStatus,
   BashAiProxy,
   Watchers,
+  WatcherStoreTag,
   AI,
   Analytics,
   HistoryIndex,
@@ -305,6 +307,7 @@ export class ServiceContainer {
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
   public readonly watcherReconciler: WatcherReconciler;
+  public readonly watcherStore: WatcherStore;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
   // reports every step and the total wall time from the start of core init.
   private startupStartedAt: number | undefined;
@@ -425,6 +428,7 @@ export class ServiceContainer {
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
     this.watcherReconciler = get(Watchers);
+    this.watcherStore = get(WatcherStoreTag);
     assert(
       new Set(this.startupCoreSteps.map((step) => step.name)).size === this.startupCoreSteps.length,
       "startupCoreSteps names must be unique (they key stepDurationsMs)"
@@ -810,6 +814,8 @@ export class ServiceContainer {
       analyticsService: this.analyticsService,
       experimentsService: this.experimentsService,
       perfFlightRecorder: this.perfFlightRecorder,
+      watcherReconciler: this.watcherReconciler,
+      watcherStore: this.watcherStore,
       perfCaptures: this.perfCaptures,
       agentResourceLimits: this.agentResourceLimits,
       agentSandbox: this.agentSandbox,

@@ -80,6 +80,8 @@ import {
   TurnRequestBuilderBindingsTag,
   Update,
   Voice,
+  Watchers,
+  WatcherStoreTag,
   WindowTag,
   Workspace,
   WorkspaceGoal,
@@ -187,6 +189,8 @@ const ORPC_FIELD_TAGS: Record<
   desktopTokenManager: DesktopTokenManagerTag,
   desktopBridgeServer: DesktopBridgeServerTag,
   workflowRuntimeFactory: QuickJSRuntimeFactoryTag,
+  watcherReconciler: Watchers,
+  watcherStore: WatcherStoreTag,
 };
 
 describe("ServiceContainer", () => {

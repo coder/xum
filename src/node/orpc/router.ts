@@ -118,6 +118,7 @@ import {
   sendWorkspaceMessage,
   setWorkspaceHeartbeat,
   setWorkspaceGoal,
+  stopWatcher,
   updateUpcomingWorkspaceGoal,
   removeWorkspace,
 } from "@/node/services/workspaceOperations";
@@ -144,6 +145,7 @@ import {
   subscribeDrafts,
   subscribeLogs,
   subscribeBackgroundBashes,
+  subscribeWatchers,
   subscribeMemoryChanges,
   subscribeMetadata,
   subscribeOpenSettings,
@@ -2485,6 +2487,18 @@ export const router = (authToken?: string) => {
           .input(schemas.workspace.backgroundBashes.getOutput.input)
           .output(schemas.workspace.backgroundBashes.getOutput.output)
           .handler(({ context, input }) => getBackgroundBashOutput(context, input)),
+      },
+      watchers: {
+        subscribe: t
+          .input(schemas.workspace.watchers.subscribe.input)
+          .output(schemas.workspace.watchers.subscribe.output)
+          .handler(({ context, input, signal }) =>
+            subscribeWatchers(context, input.workspaceId, signal)
+          ),
+        stop: t
+          .input(schemas.workspace.watchers.stop.input)
+          .output(schemas.workspace.watchers.stop.output)
+          .handler(({ context, input }) => stopWatcher(context, input.workspaceId, input.name)),
       },
       getPostCompactionState: t
         .input(schemas.workspace.getPostCompactionState.input)

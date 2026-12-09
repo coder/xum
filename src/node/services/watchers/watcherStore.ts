@@ -124,6 +124,7 @@ export function watcherScriptFileName(name: string): string {
  */
 export class WatcherStore {
   private readonly locks = new MutexMap<string>();
+  private readonly changeListeners = new Set<(workspaceId: string) => void>();
 
   constructor(private readonly config: Pick<WorkspaceSessionLocator, "sessionsDir">) {}
 
@@ -159,12 +160,21 @@ export class WatcherStore {
     return emptyFile();
   }
 
+  /** Calls `listener` with the workspace ID after each write of its file; returns the unsubscribe. */
+  onChange(listener: (workspaceId: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
   private async write(workspaceId: string, file: WatchersFile): Promise<void> {
     if (file.watchers.length === 0 && file.wakes.length === 0) {
       await fsPromises.rm(this.filePath(workspaceId), { force: true });
-      return;
+    } else {
+      await writeFileAtomic(this.filePath(workspaceId), `${JSON.stringify(file, null, 2)}\n`);
     }
-    await writeFileAtomic(this.filePath(workspaceId), `${JSON.stringify(file, null, 2)}\n`);
+    for (const listener of this.changeListeners) listener(workspaceId);
   }
 
   /** Read, change and write the file under the workspace lock; returns what `change` returns. */

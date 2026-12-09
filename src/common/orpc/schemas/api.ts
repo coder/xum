@@ -354,6 +354,29 @@ export const BackgroundProcessInfoSchema = z.object({
 
 export type BackgroundProcessInfo = z.infer<typeof BackgroundProcessInfoSchema>;
 
+/** One durable watcher, as the watchers list shows it (web, iOS). */
+export const WatcherListItemSchema = z.object({
+  name: z.string(),
+  /** The `watch:<name>` task ID that task_stop and task_list use. */
+  taskId: z.string(),
+  /** Null for a kept-alive watcher; else the seconds between scheduled runs. */
+  everySecs: z.number().nullable(),
+  state: z.enum(["active", "paused"]),
+  pausedBy: z.enum(["archive", "wake-cap"]).nullable(),
+  running: z.boolean(),
+  runStartedAt: z.string().nullable(),
+  nextRunAt: z.string(),
+  /** Failed runs in a row; above zero the watcher backs off. */
+  failures: z.number(),
+  lastExitAt: z.string().nullable(),
+  wakes: z.number(),
+  wakesLast24h: z.number(),
+  expiresAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+export type WatcherListItem = z.infer<typeof WatcherListItemSchema>;
+
 // Tokenizer
 export const tokenizer = {
   countTokens: {
@@ -2693,6 +2716,18 @@ export const workspace = {
         }),
         z.string()
       ),
+    },
+  },
+  watchers: {
+    /** The workspace's durable watchers: the full list on connect and after each change. */
+    subscribe: {
+      input: z.object({ workspaceId: z.string() }),
+      output: eventIterator(z.object({ watchers: z.array(WatcherListItemSchema) })),
+    },
+    /** Ends a watcher: kills its run and deletes its record. */
+    stop: {
+      input: z.object({ workspaceId: z.string(), name: z.string() }),
+      output: ResultSchema(z.void(), z.string()),
     },
   },
   /**
