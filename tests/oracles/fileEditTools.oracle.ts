@@ -1,14 +1,14 @@
 /**
  * This oracle owns the promise of the text edit tools, file_edit_replace_string and
  * file_edit_insert: an edit changes only the text it names, in the file's own line endings, and an
- * edit they refuse changes nothing. It is checked on the bytes read back from disk after execute,
- * and owns `handleStringReplace`, `insertContent`, `createMissingFile`, `decodeEditableText`, the
- * eol helpers and the two tools' argument schemas.
+ * edit they refuse changes nothing and says why. It is checked on the bytes read back from disk
+ * after execute and on its result, and owns `handleStringReplace`, `insertContent`,
+ * `createMissingFile`, `decodeEditableText`, the eol helpers and the two tools' argument schemas.
  *
  * ```ts
  * file_edit_replace_string({ path, old_string: "\nfoo", new_string: "" }) // → "a\r\nfoo\r\n" becomes "a\r\n"
  * file_edit_replace_string({ path, old_string: "k", new_string: "X", replace_count: 2 }) // → the first two k of three replaced, edits_applied 2
- * file_edit_replace_string({ path, old_string: "aa", new_string: "X" }) // → refused, the file untouched, when it holds "aaa"
+ * file_edit_replace_string({ path, old_string: "aa", new_string: "X" }) // → refused with an error naming old_string, the file untouched, when it holds "aaa"
  * file_edit_insert({ path, insert_after: "a\nb", content: "X" }) // → X right after the one copy; refused, the path still missing, when there is no file
  * file_edit_replace_string({ path, old_string: "x=1", new_string: "x=2" }) // → refused, every byte kept, when another line is Latin-1
  * ```
@@ -33,6 +33,9 @@
  * mixes breaks or holds a lone CR, Decision by the oracle program lead under delegation from Thomas
  * Kosiewski (GitHub ThomasK33), 2026-12-06). For every edit the input schema or execute refuses,
  * the path keeps its bytes, its absence or its directory ("EDIT FAILED - file was NOT modified.").
+ * For every edit execute refuses, the result is an error result whose error names the cause the
+ * model can act on (Decision by the oracle program lead under delegation from Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-09).
  * For every replace with k copies, replace_count decides acceptance: absent or 1 needs one place,
  * -1 needs k >= 1, a count from 2 needs count <= k. Decision by Thomas Kosiewski (GitHub ThomasK33),
  * 2026-12-05: replace_count 0 or below -1 and an empty old_string are refused, overlapping copies
@@ -57,7 +60,10 @@
  * The model reads the history's lines, break style, BOM flag and edit text, never production. The
  * driver writes the bytes to a temp file, parses the arguments with the tool's own input schema
  * (the way a model's call arrives), runs execute on a local runtime, and observes the schema's
- * answer and issues, the result and the file read back from disk. A file's breaks are all LF, all
+ * answer and issues, the result and the file read back from disk. The model names a refusal's
+ * cause, and the check looks in the error for the words that name it: the missing path, the
+ * directory, the size limit, UTF-8, the needle's field and that it is missing or not unique,
+ * replace_count, both anchor fields, or the empty file. A file's breaks are all LF, all
  * CRLF, all lone CR, or a mix of CRLF, LF and lone CR. Needles are slices of the file's LF
  * text in every break spelling, slices of its stored text (`\r` included, as file_read shows it),
  * vocabulary, or a huge needle (a call's size is the model's: 200 000 line breaks, or a
@@ -72,8 +78,9 @@
  *
  * Limits. The hint's histories hold no lone CR, so the line it names is counted by LF alone.
  * Only the local runtime is driven: SSH and Docker stream the same stored bytes into the same
- * decode. The search's time is not measured: its budget shows in the note. Error and advice text,
- * except the rule and field a schema issue names, and UTF-16 files, are not judged.
+ * decode. The search's time is not measured: its budget shows in the note. Of error and advice
+ * text only the words that name a refusal's cause, the rule and field a schema issue names and the
+ * line a hint names are judged. UTF-16 files are not judged.
  */
 
 import * as fs from "node:fs/promises";
@@ -92,6 +99,8 @@ const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const HINT_DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const LONE_CR_DECISION =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const REFUSAL_DECISION =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 
 // ---------------------------------------------------------------------------------------------
 // Vocabulary. Files are lines from LINES; edit text (new_string, content, and needles that are
@@ -531,7 +540,21 @@ function resolve(history: History): Plan {
 // style, CRLF when the file holds any CRLF (eol.ts, F-DQ5 A).
 // ---------------------------------------------------------------------------------------------
 
-type Refusal = "schema" | "file" | "not found" | "not unique" | "count" | "no anchor";
+/**
+ * Why an edit is refused: the cause its error must name (REFUSAL_DECISION). The schema refuses
+ * before execute runs; every other cause is execute's.
+ */
+type Refusal =
+  | "schema"
+  | "missing file"
+  | "directory"
+  | "too large"
+  | "not UTF-8"
+  | "not found"
+  | "not unique"
+  | "count"
+  | "no anchor"
+  | "no text to anchor";
 type Expected =
   | { verdict: "accepted"; bytes: string; editsApplied: number | null }
   | { verdict: "refused"; refusal: Refusal; near: NearMatch | null; rules: SchemaRule[] }
@@ -675,15 +698,15 @@ function predict(plan: Plan): Expected {
   if (rules.length > 0) return refused("schema", null, rules);
   const file = plan.file;
   if (file.kind === "random") return { verdict: "unknown" };
+  // A path with no text the edit can read: each refusal names its own cause.
+  if (file.kind === "directory") return refused("directory");
+  if (file.kind === "invalid") return refused("not UTF-8");
   // A missing file reads as an empty one for an insert: content alone creates it.
-  const text: { segments: Segment[]; bom: boolean } | undefined =
-    file.kind === "text"
-      ? file
-      : file.kind === "missing" && edit.tool === "file_edit_insert"
-        ? { segments: [], bom: false }
-        : undefined;
-  if (text === undefined || (file.kind === "text" && file.bytes.length > MAX_FILE_BYTES))
-    return refused("file");
+  if (file.kind === "missing" && edit.tool === "file_edit_replace_string")
+    return refused("missing file");
+  if (file.kind === "text" && file.bytes.length > MAX_FILE_BYTES) return refused("too large");
+  const text: { segments: Segment[]; bom: boolean } =
+    file.kind === "text" ? file : { segments: [], bom: false };
   const lf = lfTextOf(text.segments);
   const stored = storedText(text.segments);
   const decoded = (text.bom ? "\uFEFF" : "") + stored;
@@ -699,7 +722,12 @@ function predict(plan: Plan): Expected {
         : refused("no anchor");
     const needle = lfOf(edit.at);
     const places = placesOf(lf, needle);
-    if (places.length === 0) return refused("not found", nearMatch(decoded, edit.at));
+    // An empty or missing file has no text for the anchor: that, not the anchor, is the cause.
+    if (places.length === 0)
+      return refused(
+        decoded === "" ? "no text to anchor" : "not found",
+        nearMatch(decoded, edit.at)
+      );
     if (places.length > 1) return refused("not unique");
     const point = at(places[0] + (edit.anchor === "after" ? needle.length : 0));
     return {
@@ -734,7 +762,8 @@ function predict(plan: Plan): Expected {
 // ---------------------------------------------------------------------------------------------
 
 type DiskState = { kind: "missing" } | { kind: "directory" } | { kind: "file"; bytes: string };
-type Outcome = { returned: ResultData; valid: boolean } | { threw: string };
+/** What execute gave: a result (null when it returned nothing), or the error it threw. */
+type Outcome = { returned: ResultData | null; valid: boolean } | { threw: string };
 interface ResultData {
   success: boolean;
   error?: string;
@@ -806,8 +835,12 @@ async function drive(plan: Plan, observe: (checkpoint: string, value: unknown) =
         const real = await fs.realpath(dir);
         outcome = {
           returned: JSON.parse(
-            JSON.stringify(result).split(real).join("<dir>").split(dir).join("<dir>")
-          ) as ResultData,
+            JSON.stringify(result ?? null)
+              .split(real)
+              .join("<dir>")
+              .split(dir)
+              .join("<dir>")
+          ) as ResultData | null,
           valid: definition.resultSchema.safeParse(result).success,
         };
       } catch (error) {
@@ -850,7 +883,7 @@ function traceOf(observations: readonly { checkpoint: string; value: unknown }[]
     file: value("file") as DiskState,
   };
 }
-const returned = (trace: Trace): ResultData | undefined =>
+const returned = (trace: Trace): ResultData | null | undefined =>
   trace.outcome !== undefined && "returned" in trace.outcome ? trace.outcome.returned : undefined;
 const accepted = (trace: Trace): boolean => returned(trace)?.success === true;
 const refusedByTool = (trace: Trace): boolean =>
@@ -907,6 +940,7 @@ const TAGS = [
   "anchor on a missing or empty file",
   "accepted",
   "refused",
+  "needle not found",
   "not unique",
   "one near match",
   "near matches in two places",
@@ -1011,6 +1045,7 @@ function tagsOf(plan: Plan, expected: Expected): Tag[] {
   tag("accepted", expected.verdict === "accepted");
   tag("refused", expected.verdict === "refused");
   if (expected.verdict === "refused") {
+    tag("needle not found", expected.refusal === "not found");
     tag("not unique", expected.refusal === "not unique");
     const near = expected.near;
     if (near !== null) {
@@ -1145,6 +1180,7 @@ const HINT_LINE = "hint names the right line";
 const LONG_NEEDLE = "a needle over the token cap names no line";
 const STEP_BUDGET = "the hint's search keeps its step budget";
 const SCHEMA_NAMES = "a schema issue names its field and rule";
+const SAYS_WHY = "a refusal says why";
 const NO_THROW = "no throw";
 
 const COMMON = { resolve, model: predict, driver: drive, reached } as const;
@@ -1444,6 +1480,254 @@ oracleProperty({
   ],
 });
 
+/**
+ * The words that name a refusal's cause, so the model can act on it: the error must match every
+ * pattern (RegExp sources, read without case). A needle's field is old_string, or the anchor the
+ * insert gave.
+ */
+function causeWords(edit: PlanEdit, refusal: Exclude<Refusal, "schema">): string[] {
+  const field =
+    edit.tool === "file_edit_replace_string"
+      ? "old_string"
+      : edit.anchor === "after"
+        ? "insert_after"
+        : "insert_before";
+  const words: Record<Exclude<Refusal, "schema">, string[]> = {
+    "missing file": ["no such file|not found|does not exist|missing"],
+    directory: ["\\bdirectory\\b"],
+    "too large": ["\\btoo large\\b"],
+    "not UTF-8": ["\\bUTF-8\\b"],
+    "not found": [`\\b${field}\\b`, "not found|unable to find|does not exist"],
+    "not unique": [`\\b${field}\\b`, "more than one|multiple"],
+    count: ["\\breplace_count\\b"],
+    "no anchor": ["\\binsert_before\\b", "\\binsert_after\\b"],
+    "no text to anchor": ["\\bempty\\b|\\bmissing\\b"],
+  };
+  return words[refusal];
+}
+
+oracleProperty({
+  id: "file-edit-a-refusal-says-why",
+  owns: [
+    "src/node/services/tools/file_edit_replace_shared.ts#handleStringReplace",
+    "src/node/services/tools/file_edit_insert.ts#insertContent",
+    "src/node/services/tools/file_edit_insert.ts#createMissingFile",
+    "src/node/services/tools/editableText.ts#decodeEditableText",
+  ],
+  law: {
+    statement:
+      "For every edit the input schema accepts and execute refuses, the result is an error result (success:false) whose error is not empty and names the cause the model can act on: the missing path, the directory, the size limit, UTF-8, the needle's field and that it is missing or not unique, replace_count, both anchor fields, or the empty file.",
+    authority:
+      `${REFUSAL_DECISION}: for every file edit the tools refuse, the result is an error result whose message is non-empty and names the cause the model can act on. ` +
+      'file_edit_replace_shared.test.ts "file_edit_replace_string error includes agent note field" (the error contains "old_string not found"); file_edit_insert.test.ts "fails when guard matches multiple times" ("multiple times") and "fails when no guards are provided" ("Provide either insert_before or insert_after guard"); fileCommon.test.ts "should return error for files exceeding size limit" ("too large"); src/common/types/tools.ts FileEditErrorResult (error: string).',
+    limits:
+      "Only the words that name the cause are read: the rest of the error, its advice and the agent note are not judged. A schema refusal has no result (its issues are the schema law's), and a refusal of random bytes, whose cause the model does not predict, is judged only for a non-empty error.",
+  },
+  histories: {
+    arbitrary: historyArb(anyKind, EVERY_STYLE, anyEdit(2)),
+    ...RUNS,
+    ...reach([
+      "missing file",
+      "directory",
+      "too large",
+      "not UTF-8",
+      "needle not found",
+      "needle of whitespace only",
+      "not unique",
+      "replace_count above the copies",
+      "no anchor",
+      "anchor on a missing or empty file",
+    ]),
+    // One history for each cause, and for each tool where the tools word it apart.
+    constructed: [
+      {
+        name: "a replace in a missing file",
+        enters: ["missing file"],
+        build: built("missing", fileOf("lf", ["alpha"]), replaceOf(lfSlice(0, 5), editText("X"))),
+      },
+      {
+        name: "an insert into a directory",
+        enters: ["directory"],
+        build: built(
+          "directory",
+          fileOf("lf", ["alpha"]),
+          insertOf("after", lfSlice(0, 5), editText("X"))
+        ),
+      },
+      {
+        name: "a replace in a file one byte over the size limit",
+        enters: ["too large"],
+        build: built("over", fileOf("lf", ["alpha"]), replaceOf(lfSlice(0, 5), editText("X"))),
+      },
+      {
+        name: "a Latin-1 byte on another line",
+        enters: ["not UTF-8"],
+        build: built(
+          "invalid",
+          fileOf("lf", ["alpha", "beta", "gamma"]),
+          replaceOf(lfSlice(6, 4), editText("X")),
+          { line: 0, bytes: 0 }
+        ),
+      },
+      {
+        name: "an old_string not in the file",
+        enters: ["needle not found"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha", "beta"]),
+          replaceOf(vocab("not in any file"), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor not in the file",
+        enters: ["needle not found"],
+        build: built(
+          "text",
+          fileOf("crlf", ["alpha", "beta"]),
+          insertOf("after", vocab("not in any file"), editText("X"))
+        ),
+      },
+      // A needle of whitespace only has no token for the hint to look for.
+      {
+        name: "an old_string of one line break in a file without one",
+        enters: ["needle not found", "needle of whitespace only"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"], { finalBreak: false }),
+          replaceOf(vocab("\n"), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor of one line break in a file without one",
+        enters: ["needle not found", "needle of whitespace only"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"], { finalBreak: false }),
+          insertOf("before", vocab("\n"), editText("X"))
+        ),
+      },
+      {
+        name: "an ambiguous replace",
+        enters: ["not unique"],
+        build: built("text", fileOf("lf", ["k", "k"]), replaceOf(lfSlice(0, 1), editText("X"))),
+      },
+      {
+        name: "an ambiguous anchor",
+        enters: ["not unique"],
+        build: built(
+          "text",
+          fileOf("lf", ["k", "k"]),
+          insertOf("before", lfSlice(0, 1), editText("X"))
+        ),
+      },
+      {
+        name: "replace_count above the copies",
+        enters: ["replace_count above the copies"],
+        build: built("text", fileOf("lf", ["k", "v"]), replaceOf(lfSlice(0, 1), editText("X"), 2)),
+      },
+      {
+        name: "no anchor in a file with text",
+        enters: ["no anchor"],
+        build: built(
+          "text",
+          fileOf("lf", ["alpha"]),
+          insertOf("none", lfSlice(0, 0), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor on a missing file",
+        enters: ["anchor on a missing or empty file", "missing file"],
+        build: built(
+          "missing",
+          fileOf("lf", ["alpha"]),
+          insertOf("after", lfSlice(0, 5), editText("X"))
+        ),
+      },
+      {
+        name: "an anchor on an empty file",
+        enters: ["anchor on a missing or empty file"],
+        build: built(
+          "empty",
+          fileOf("lf", ["alpha"]),
+          insertOf("before", lfSlice(0, 5), editText("X"))
+        ),
+      },
+    ],
+  },
+  ...COMMON,
+  check: (plan, observations, expected) => {
+    const trace = traceOf(observations);
+    // A schema refusal has no result: its issues are the schema law's.
+    if (!trace.schema) return pass;
+    const result = returned(trace);
+    const owed =
+      expected.verdict === "refused" && expected.refusal !== "schema"
+        ? expected.refusal
+        : undefined;
+    if (owed === undefined && result?.success !== false) return pass;
+    if (result?.success !== false || typeof result.error !== "string" || result.error.trim() === "")
+      return violation(
+        "result",
+        `a refused edit gave ${JSON.stringify(trace.outcome ?? null)}, not an error result with an error`,
+        SAYS_WHY
+      );
+    if (owed === undefined) return pass;
+    const error = result.error;
+    const unnamed = causeWords(plan.edit, owed).filter(
+      (word) => !new RegExp(word, "i").test(error)
+    );
+    return unnamed.length === 0
+      ? pass
+      : violation(
+          "result",
+          `the error ${JSON.stringify(error)} does not name its cause (${owed}): no ${unnamed.join(", no ")}`,
+          SAYS_WHY
+        );
+  },
+  calibrations: [
+    {
+      name: "a refusal with an empty error",
+      law: SAYS_WHY,
+      history: { constructed: "an insert into a directory" },
+      corrupt: (trace) =>
+        withResult(trace, { returned: { success: false, error: "" }, valid: true }),
+    },
+    {
+      // What a refusal that came back undefined turns into in executeFileEditOperation's catch.
+      name: "a refusal with a generic error",
+      law: SAYS_WHY,
+      history: { constructed: "an ambiguous anchor" },
+      corrupt: (trace) =>
+        withResult(trace, {
+          returned: {
+            success: false,
+            error: "Failed to edit file: Cannot read properties of undefined (reading 'success')",
+          },
+          valid: true,
+        }),
+    },
+    {
+      name: "a refusal that returned undefined",
+      law: SAYS_WHY,
+      history: { constructed: "an old_string not in the file" },
+      corrupt: (trace) => withResult(trace, { returned: null, valid: false }),
+    },
+    {
+      name: "a missing old_string called ambiguous",
+      law: SAYS_WHY,
+      history: { constructed: "an old_string not in the file" },
+      corrupt: (trace) =>
+        withResult(trace, {
+          returned: {
+            success: false,
+            error: "old_string matches more than one place in the file.",
+          },
+          valid: true,
+        }),
+    },
+  ],
+});
+
 oracleProperty({
   id: "file-edit-replace-count-decides-acceptance",
   owns: [
@@ -1556,7 +1840,7 @@ oracleProperty({
   check: (_plan, observations, expected) => {
     const trace = traceOf(observations);
     // A call that threw or returned nothing is the no-throw law's.
-    if (trace.schema && returned(trace) === undefined) return pass;
+    if (trace.schema && returned(trace) == null) return pass;
     const owed = expected.verdict === "accepted";
     return (
       differs(
@@ -1712,7 +1996,7 @@ oracleProperty({
   ...COMMON,
   check: (_plan, observations, expected) => {
     const trace = traceOf(observations);
-    if (trace.schema && returned(trace) === undefined) return pass;
+    if (trace.schema && returned(trace) == null) return pass;
     const owed = expected.verdict === "accepted";
     return (
       differs(
@@ -1810,7 +2094,7 @@ oracleProperty({
   ...COMMON,
   check: (plan, observations, expected) => {
     const trace = traceOf(observations);
-    if (trace.schema && returned(trace) === undefined) return pass;
+    if (trace.schema && returned(trace) == null) return pass;
     const owed = expected.verdict === "accepted";
     return (
       differs(
@@ -1997,7 +2281,7 @@ oracleProperty({
   check: (plan, observations) => {
     const trace = traceOf(observations);
     if (plan.file.kind === "invalid") {
-      if (trace.schema && returned(trace) === undefined) return pass;
+      if (trace.schema && returned(trace) == null) return pass;
       return (
         differs(
           "result",
