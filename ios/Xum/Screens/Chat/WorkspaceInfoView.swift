@@ -946,13 +946,17 @@ private struct FileDiffView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if hunks.isEmpty { Text("(no textual changes)").textStyle(.code, size: 12.5).padding(12) }
                         ForEach(hunks) { hunk in
-                            let read = reviews.readHunks.contains(hunk.id)
-                            header(hunk, read: read)
-                            if !read || unfolded.contains(hunk.id) {
-                                ForEach(Array(hunk.lines.enumerated()), id: \.offset) { i, line in
-                                    row(line, selected: selected(hunk.id, i))
-                                        .onTapGesture { tap(hunk.id, i) }
-                                    ForEach(notes(at: line)) { note in noteRow(note) }
+                            // One lazy item per hunk: rows keyed by their offset alone repeat
+                            // across hunks, and the lazy stack then dropped a later hunk's rows.
+                            VStack(alignment: .leading, spacing: 0) {
+                                let read = reviews.readHunks.contains(hunk.id)
+                                header(hunk, read: read)
+                                if !read || unfolded.contains(hunk.id) {
+                                    ForEach(Array(hunk.lines.enumerated()), id: \.offset) { i, line in
+                                        row(line, selected: selected(hunk.id, i))
+                                            .onTapGesture { tap(hunk.id, i) }
+                                        ForEach(notes(at: line)) { note in noteRow(note) }
+                                    }
                                 }
                             }
                         }
