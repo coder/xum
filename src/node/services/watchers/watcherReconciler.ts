@@ -39,6 +39,8 @@ const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
 const KEEP_ALIVE_HEALTHY_MS = 60_000;
 /** A run Xum itself stopped or refused (a session cleanup, shutdown) is tried again this soon. */
 const INTERRUPTED_RETRY_MS = 5_000;
+/** A scheduled check has no monitor, so nothing reports its exit: a pass polls it this often. */
+const SCHEDULED_RUN_EXIT_POLL_MS = 1_000;
 /** How long after its exit a run's monitor may still flush its last matches. */
 const MONITOR_SETTLE_GRACE_MS = 10_000;
 /** A scheduled check's matched lines are read from the tail of its output. */
@@ -223,10 +225,10 @@ function countDeliveredWake(file: WatchersFile, wakes: readonly WatcherWake[], n
 /**
  * Keeps the processes of every workspace's durable watchers in line with watchers.json. The
  * records are the wanted state; a pass compares them with the processes and starts, kills or
- * ends watchers. A pass runs at startup, after each process change, at the next due run and
- * every 30 seconds, so a lost event costs 30 seconds at most. Every watcher wake comes from
- * here (the monitor wake pipeline skips watcher processes), owed in watchers.json until a turn
- * accepts it.
+ * ends watchers. A pass runs at startup, after each process change, at the next due run, each
+ * second while a scheduled check runs (its exit sends no event) and every 30 seconds, so a lost
+ * event costs 30 seconds at most. Every watcher wake comes from here (the monitor wake pipeline
+ * skips watcher processes), owed in watchers.json until a turn accepts it.
  */
 export class WatcherReconciler {
   private readonly locks = new MutexMap<string>();
@@ -712,21 +714,29 @@ export class WatcherReconciler {
     });
   }
 
-  /** Wakes the workspace's next pass at its earliest due run, sooner than the tick. */
+  /** Wakes the workspace's next pass at its earliest due run or exit poll, sooner than the tick. */
   private async armDueTimer(workspaceId: string): Promise<void> {
     this.dueTimers.get(workspaceId)?.();
     this.dueTimers.delete(workspaceId);
-    const due = (await this.deps.store.read(workspaceId)).watchers
-      .filter((watcher) => watcher.status.state === "active" && watcher.status.run == null)
-      .map((watcher) => Date.parse(watcher.status.nextRunAt));
+    const now = this.now();
+    const due = (await this.deps.store.read(workspaceId)).watchers.flatMap((watcher) =>
+      watcherDueAt(watcher, now)
+    );
     if (due.length === 0) return;
-    const delay = Math.min(...due) - this.now();
+    const delay = Math.min(...due) - now;
     if (delay >= WATCHER_TICK_MS) return;
     const cancel = clockOf(this.deps).setTimer(() => this.poke(workspaceId), Math.max(0, delay), {
       unref: true,
     });
     this.dueTimers.set(workspaceId, cancel);
   }
+}
+
+/** When a watcher next needs a pass: its due run, or the next exit poll of a scheduled run. */
+function watcherDueAt(watcher: WatcherRecord, now: number): number[] {
+  if (watcher.status.state !== "active") return [];
+  if (watcher.status.run == null) return [Date.parse(watcher.status.nextRunAt)];
+  return watcher.spec.everySecs != null ? [now + SCHEDULED_RUN_EXIT_POLL_MS] : [];
 }
 
 /** An end the agent did not ask for and its script did not choose. */

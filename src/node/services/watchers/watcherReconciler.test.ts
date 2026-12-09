@@ -248,6 +248,29 @@ describe("WatcherReconciler", () => {
     }
   });
 
+  test("a scheduled check's exit is counted within a second, though nothing reports it", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 60 }));
+      h.setNow(T0 + 60_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.launches).toEqual(["bash_ci_1"]);
+
+      // Without a monitor the process manager emits no event when the run exits.
+      h.processes.exit("bash_ci_1", 0);
+      const poll = [...h.timers].find((timer) => timer.ms <= 1_000);
+      expect(poll).toBeDefined();
+      h.setNow(T0 + 61_000);
+      poll!.fn();
+      await waitFor(async () => (await h.store.read(WORKSPACE)).watchers[0].status.run == null);
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status.nextRunAt).toBe(new Date(T0 + 121_000).toISOString());
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
   test("a keep-alive watcher whose script keeps failing ends and wakes the agent once", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
