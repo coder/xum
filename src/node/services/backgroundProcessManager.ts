@@ -1,4 +1,5 @@
 import type { Dirent, Stats } from "node:fs";
+import { execFile } from "node:child_process";
 import * as fsPromises from "node:fs/promises";
 import * as nodePath from "node:path";
 import type {
@@ -47,6 +48,7 @@ interface SpawnRecordMeta {
   pid: number;
   status: string;
   identity?: ProcessIdentity;
+  startTime?: number;
 }
 
 const DEFAULT_BACKGROUND_BASH_TAIL_BYTES = 64_000;
@@ -54,6 +56,10 @@ const MAX_BACKGROUND_BASH_TAIL_BYTES = 1_000_000;
 // Host file lock serializing background spawns per workspace across backends (#4873).
 // A regular file inside the workspace records root: record scanners only read directories.
 export const SPAWN_NAME_LOCK_FILENAME = ".spawn-name.lock";
+// Matches the SIGTERM grace of buildKillGroupCommand.
+const ORPHAN_KILL_GRACE_MS = 2_000;
+// `ps -o etime=` has whole seconds, and a record's startTime is taken just after the spawn.
+const ORPHAN_START_TOLERANCE_MS = 5_000;
 // Held from the name probe until the new record's meta.json is written (one local spawn).
 const SPAWN_NAME_LOCK_TIMEOUT_MS = 30_000;
 // Candidate names one non-host claim exec tries in order (#5485): a name used in k earlier
@@ -99,6 +105,12 @@ function parseSpawnRecordIdentity(record: unknown): Pick<SpawnRecordMeta, "ident
   return { identity: parseProcessIdentity(Object.fromEntries(Object.entries(record.identity))) };
 }
 
+function parseSpawnRecordStartTime(record: unknown): Pick<SpawnRecordMeta, "startTime"> {
+  if (typeof record !== "object" || record === null || !("startTime" in record)) return {};
+  const { startTime } = record;
+  return typeof startTime === "number" && Number.isFinite(startTime) ? { startTime } : {};
+}
+
 /**
  * Narrow a persisted meta.json spawn record to the fields the crash-orphan probe needs.
  * Records are written by this app but can be truncated by a crash mid-write; anything
@@ -116,7 +128,7 @@ export function parseSpawnRecordMeta(raw: string): SpawnRecordMeta | null {
   const { pid, status } = parsed;
   if (typeof pid !== "number" || !Number.isInteger(pid)) return null;
   if (typeof status !== "string") return null;
-  return { pid, status, ...parseSpawnRecordIdentity(parsed) };
+  return { pid, status, ...parseSpawnRecordStartTime(parsed), ...parseSpawnRecordIdentity(parsed) };
 }
 
 /**
@@ -206,6 +218,9 @@ export interface BackgroundProcessMeta {
   exitTime?: number;
   displayName?: string;
 }
+
+/** What a caller keeps of a spawn to authorize killing its crash orphan (killOrphanRecord). */
+export type SpawnedProcess = Pick<BackgroundProcess, "pid" | "identity" | "startTime">;
 
 export interface BackgroundProcessMonitorConfig {
   filter: string;
@@ -739,6 +754,66 @@ const OUTPUT_POLL_INTERVAL_MS = 100;
 
 function sleepMs(clock: HostClock, ms: number): Promise<void> {
   return new Promise((resolve) => clock.setTimer(resolve, ms));
+}
+
+/** Seconds since `pid` started, from `ps -o etime=` ([[dd-]hh:]mm:ss); null when unreadable. */
+function processElapsedSecs(pid: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    execFile("ps", ["-o", "etime=", "-p", String(pid)], { timeout: 5_000 }, (error, stdout) => {
+      const match =
+        error == null ? /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(stdout.trim()) : null;
+      if (match == null) {
+        resolve(null);
+        return;
+      }
+      const [days, hours, minutes, seconds] = match.slice(1).map((part) => Number(part ?? 0));
+      resolve(((days * 24 + hours) * 60 + minutes) * 60 + seconds);
+    });
+  });
+}
+
+/**
+ * True when the record's pid is still the process it recorded. A Linux birth was already
+ * compared by judgeHolder; without one (macOS), the pid's own start time must match the
+ * record's, or a pid reused by an unrelated process would be signaled.
+ */
+async function recordStillNamesItsProcess(meta: SpawnRecordMeta): Promise<boolean> {
+  if (meta.identity?.birth != null) return true;
+  if (meta.startTime == null) return false;
+  const elapsedSecs = await processElapsedSecs(meta.pid);
+  if (elapsedSecs == null) return false;
+  const startedAt = nodeClock.nowMs() - elapsedSecs * 1000;
+  return Math.abs(startedAt - meta.startTime) <= ORPHAN_START_TOLERANCE_MS;
+}
+
+/** "gone" only on ESRCH: EPERM and other errors leave the group possibly alive. */
+function signalProcessGroup(pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "denied" {
+  try {
+    process.kill(-pid, signal);
+    return "sent";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ESRCH" ? "gone" : "denied";
+  }
+}
+
+/**
+ * SIGTERM, then SIGKILL after the grace, like buildKillGroupCommand. The wrapper runs under
+ * `set -m`, so the PID is also the process group. "settled" when the group was already gone,
+ * "unknown" when a signal was refused.
+ */
+async function killProcessGroupWithGrace(
+  pid: number,
+  clock: HostClock
+): Promise<"killed" | "settled" | "unknown"> {
+  const term = signalProcessGroup(pid, "SIGTERM");
+  if (term !== "sent") return term === "gone" ? "settled" : "unknown";
+  for (let waitedMs = 0; waitedMs < ORPHAN_KILL_GRACE_MS; waitedMs += 100) {
+    await sleepMs(clock, 100);
+    const probe = signalProcessGroup(pid, 0);
+    if (probe === "gone") return "killed";
+    if (probe === "denied") return "unknown";
+  }
+  return signalProcessGroup(pid, "SIGKILL") === "denied" ? "unknown" : "killed";
 }
 
 /** What getOutput's read collected: see readOutputWindow. */
@@ -3483,6 +3558,43 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       return { state: "unknown", reason: "The process has no recorded operating-system PID." };
     if (trackedPids.has(meta.pid)) return undefined;
     return this.inspectOrphanPid(meta);
+  }
+
+  /**
+   * Kill a crash orphan. After a crash no handle exists, so terminate() cannot reach the process,
+   * and a restarted durable watcher would run beside its old copy. `spawned` is the pid and
+   * identity the caller kept from the spawn where sandboxed commands cannot write: the spawn
+   * record under outputDir can be rewritten by them, so it never names the process to signal.
+   * Signals only when that identity proves the process still runs; "unknown" means it cannot be
+   * proved, and nothing is signaled, or the OS refused a signal.
+   */
+  async killOrphanRecord(
+    processId: string,
+    outputDir: string,
+    spawned: SpawnedProcess
+  ): Promise<"tracked" | "settled" | "killed" | "unknown"> {
+    assert(nodePath.isAbsolute(outputDir), "killOrphanRecord requires an absolute outputDir");
+    // Ids start over with each manager: after a restart another workspace's run can hold this one.
+    if (this.processes.get(processId)?.outputDir === outputDir) return "tracked";
+    const orphan = await this.provenOrphan(spawned);
+    if (typeof orphan === "string") return orphan;
+    return await killProcessGroupWithGrace(orphan.pid, this.hostClock);
+  }
+
+  /** The running process a spawn's identity proves, or why it proves none. */
+  private async provenOrphan(
+    spawned: SpawnedProcess
+  ): Promise<SpawnRecordMeta | "settled" | "unknown"> {
+    // A spawn without an identity cannot tell its process from one that reused the pid.
+    if (spawned.identity == null) return "unknown";
+    const orphan: SpawnRecordMeta = { ...spawned, status: "running" };
+    const verdict = this.inspectOrphanPid(orphan);
+    // A gone leader can leave group members running. Nothing proves they are the spawn's (the pid,
+    // and so the group ID, may have been reused), so they are not signaled.
+    if (verdict == null)
+      return signalProcessGroup(spawned.pid, 0) === "gone" ? "settled" : "unknown";
+    if (verdict.state !== "running") return "unknown";
+    return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
   }
 
   private inspectOrphanPid(
