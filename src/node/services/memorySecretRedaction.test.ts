@@ -1767,6 +1767,26 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
+    // so only the key pass's output shows that header: its value goes with the word glued to it.
+    it.each(
+      [
+        `password="Cookie: a"curl -H "Cookie: b"":"SEKRITSEKRIT" -o out.txt`,
+        `password="Cookie: a"; curl -H "Cookie: b"":"SEKRITSEKRIT" -o out.txt`,
+      ].flatMap((note) => [0, 1, 2].map((layers) => [note, layers] as const))
+    )(
+      "redacts a curl cookie behind a key's value that holds a header name in %s, escaped %i times",
+      (note, layers) => {
+        let text = `${note}\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        let redacted = redactSecretLike(text);
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+
+        expect(redacted).not.toContain("SEKRIT");
+        expect(redacted).toMatch(/^password=\[redacted\].* -o out\.txt\nnext line$/);
+      }
+    );
+
     // A single-quoted segment outside the argument's quotes holds its quotes as text: one that holds
     // the quote the key's value opens at makes the key's value and what follows it the argument's
     // word, and one that closes before it leaves the count as it was, so behind an odd number the

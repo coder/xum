@@ -553,6 +553,20 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `headers = {'Cookie': 'sid=${s}'}`,
     kept: { before: "headers = {'Cookie': '", after: "'}" },
   },
+  // A key's quoted value that holds a header name, and a curl cookie behind it: the header inside
+  // the key's value reads on over the curl cookie's name and ends at its quote, so only the key
+  // pass's output shows the curl cookie's header. The shell glues the quoted text behind the
+  // quote to the argument, and the text behind the blank after it stays.
+  {
+    name: "curl cookie behind a key's quoted value that holds a header name",
+    render: (s) => `password="Cookie: a"curl -H "Cookie: b"":"${s}" -o out.txt`,
+    kept: { before: "password=", after: " -o out.txt" },
+  },
+  {
+    name: "curl cookie after a semicolon behind a key's quoted value that holds a header name",
+    render: (s) => `password="Cookie: a"; curl -H "Cookie: b"":"${s}" -o out.txt`,
+    kept: { before: "password=", after: " -o out.txt" },
+  },
 ];
 const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
 const API_KEY_PAIR = SHAPES.findIndex((shape) => shape.name === "api key pair");
@@ -568,6 +582,14 @@ const COOKIE_BEHIND_KEYS = [
   "cookie header behind a key's value of punctuation with a pair at the end of its line",
 ];
 const COOKIE_BEHIND_KEY: ReadonlySet<number> = new Set(COOKIE_BEHIND_KEYS.map(shapeNamed));
+const COOKIES_BEHIND_KEYS_HOLDING_NAMES = [
+  "curl cookie behind a key's quoted value that holds a header name",
+  "curl cookie after a semicolon behind a key's quoted value that holds a header name",
+];
+/** The shapes whose cookie header stands behind a key's value. */
+const BEHIND_A_KEY: ReadonlySet<number> = new Set(
+  [...COOKIE_BEHIND_KEYS, ...COOKIES_BEHIND_KEYS_HOLDING_NAMES].map(shapeNamed)
+);
 const KEYS_ACROSS_LINE_BREAKS = [
   "cookie header holding a key whose quoted value spans a line break",
   "curl cookie holding a key whose single-quoted value spans a line break",
@@ -1184,6 +1206,16 @@ oracleProperty({
           build: (): NoteHistory => linesOfShapes(group.shapes, layers),
         }))
       ),
+      // A curl cookie behind a key's quoted value that holds a header name, whose value the header
+      // inside the key's value hides: the curl cookie's value goes with the word glued to it.
+      ...[0, 1, 2].map((layers) => ({
+        name: `curl cookies behind keys whose quoted values hold a header name, escaped ${layers} times`,
+        enters: [
+          "cookie header behind a key's value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes(COOKIES_BEHIND_KEYS_HOLDING_NAMES, layers),
+      })),
       // A key's value of punctuation reads on through the escaped line breaks of a JSON string to a
       // quote inside the next line's cookie header, and takes the name of the key that the header's
       // value holds: the header's value reads through the keys inside it all the same.
@@ -1305,7 +1337,7 @@ oracleProperty({
     )
       ? ["escaped quotes in a JSON cookie key's value"]
       : []),
-    ...(plan.lines.some((line) => line.kind === "credential" && COOKIE_BEHIND_KEY.has(line.shape))
+    ...(plan.lines.some((line) => line.kind === "credential" && BEHIND_A_KEY.has(line.shape))
       ? ["cookie header behind a key's value"]
       : []),
     ...(plan.lines.some(
@@ -1531,6 +1563,17 @@ oracleProperty({
           build: (): NoteHistory => linesOfShapes(group.shapes, layers),
         }))
       ),
+      // The same curl cookies: the text behind the blank after the glued word stays, and so does the
+      // next line.
+      ...[0, 1, 2].map((layers) => ({
+        name: `curl cookies behind keys whose quoted values hold a header name, before more lines, escaped ${layers} times`,
+        enters: [
+          "cookie header behind a key's value",
+          "text kept around a value",
+          ...(layers > 0 ? ["JSON-escaped note"] : []),
+        ],
+        build: (): NoteHistory => linesOfShapes(COOKIES_BEHIND_KEYS_HOLDING_NAMES, layers),
+      })),
       {
         name: "a credential between ordinary lines",
         enters: ["credential beside ordinary text"],
@@ -1567,7 +1610,7 @@ oracleProperty({
     if (plan.lines.some(keepsText)) states.push("text kept around a value");
     if (plan.layers > 0) states.push("JSON-escaped note");
     if (holdsNameInCookieValue(plan)) states.push("header name in a cookie header's value");
-    if (plan.lines.some((line) => line.kind === "credential" && COOKIE_BEHIND_KEY.has(line.shape)))
+    if (plan.lines.some((line) => line.kind === "credential" && BEHIND_A_KEY.has(line.shape)))
       states.push("cookie header behind a key's value");
     if (
       plan.lines.some((line) => line.kind === "credential" && KEY_ACROSS_LINE_BREAK.has(line.shape))
