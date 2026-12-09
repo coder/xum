@@ -301,12 +301,12 @@ export interface PromptPayload {
   /** The same for the `Tool: <name>` instructions (MuxMetadata.toolInstructions). */
   toolInstructions?: VolatileSystemTailRecord;
   /**
-   * Where this request first put the MCP Apps context, for persistRequestContextAnchor (decision
-   * D4 A); undefined when it rode where an earlier request recorded it, or rode nowhere.
+   * The user row this request put the MCP Apps context before, for persistRequestContextAnchor
+   * (decision D4 A); undefined when it rode nowhere, or last.
    */
   requestContextAnchor?: RequestContextAnchor;
   /**
-   * The partial assistant rows this request first sends the [CONTINUE] sentinel after, for
+   * The partial assistant rows this request sends the [CONTINUE] sentinel after, for
    * persistInterruptedSentinelMarks (decision F16 A).
    */
   interruptedSentinelRows: string[];
@@ -456,8 +456,9 @@ export interface RequestContextAnchor {
 
 /**
  * The anchor to record so `context` stays where this request puts it (decision D4 A): the user
- * row it goes before, and the context's hash. Undefined without a context, when that row holds
- * the hash already, or when the context goes last (no user row follows it to anchor on).
+ * row it goes before, and the context's hash. Undefined without a context, or when the context
+ * goes last (no user row follows it to anchor on). A row that holds the hash already costs no
+ * write (recordOnHistoryRow).
  */
 export function requestContextAnchor(
   history: MuxMessage[],
@@ -466,18 +467,18 @@ export function requestContextAnchor(
   if (context === undefined) return undefined;
   const hash = requestContextHash(context);
   const row = history[requestContextIndex(history, hash)] as MuxMessage | undefined;
-  if (row?.role !== "user" || row.metadata?.mcpAppContextHash === hash) return undefined;
-  return { rowId: row.id, hash };
+  return row?.role === "user" ? { rowId: row.id, hash } : undefined;
 }
 
-/** The unmarked partial rows `messages` (after addInterruptedSentinel) sends a sentinel after. */
-function newSentinelRows(messages: readonly MuxMessage[]): string[] {
-  return messages.flatMap((message, i) =>
-    message.role === "assistant" &&
-    message.metadata?.interruptedSentinelSent !== true &&
-    messages[i + 1]?.id === interruptedSentinelId(message.id)
-      ? [message.id]
-      : []
+/**
+ * The partial rows `messages` (after addInterruptedSentinel) sends a sentinel after: each row
+ * whose sentinel is in the request (it sits right after its row). A row marked already costs no
+ * write (recordOnHistoryRow).
+ */
+function sentinelRows(messages: readonly MuxMessage[]): string[] {
+  const ids = new Set(messages.map((message) => message.id));
+  return messages.flatMap((message) =>
+    ids.has(interruptedSentinelId(message.id)) ? [message.id] : []
   );
 }
 
@@ -974,7 +975,7 @@ export async function assemblePromptPayload(
     messages,
     system,
     requestContextAnchor: requestContextAnchor(tailPlan.messages, options.requestContextMessage),
-    interruptedSentinelRows: newSentinelRows(historyWithSentinel),
+    interruptedSentinelRows: sentinelRows(historyWithSentinel),
     ...sent.records,
     sentSystem: {
       message: stableSystem + tailPlan.systemTail,

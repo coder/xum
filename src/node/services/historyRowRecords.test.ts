@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import { MuxMessageSchema } from "@/common/orpc/schemas/message";
-import { createMuxMessage } from "@/common/types/message";
-import { Err } from "@/common/types/result";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { Err, Ok } from "@/common/types/result";
 
 import { parseHistoryRow } from "./historyScanner";
 import { recordOnHistoryRow } from "./historyRowRecords";
@@ -34,13 +34,35 @@ describe("recordOnHistoryRow", () => {
     }
   });
 
+  test("a row that holds every record already is not written again", async () => {
+    const writes: string[] = [];
+    const counting = {
+      updateHistory: (_workspaceId: string, message: { id: string }) => {
+        writes.push(message.id);
+        return Promise.resolve(Ok(undefined));
+      },
+    };
+    const marked = createMuxMessage("a1", "assistant", "working", {
+      partial: true,
+      interruptedSentinelSent: true,
+      mcpAppContextHash: "h1",
+    });
+    await recordOnHistoryRow(counting, "workspace", marked, { interruptedSentinelSent: true });
+    await recordOnHistoryRow(counting, "workspace", marked, { mcpAppContextHash: "h1" });
+    expect(writes).toEqual([]);
+    // One record that differs is a write.
+    await recordOnHistoryRow(counting, "workspace", marked, { mcpAppContextHash: "h2" });
+    const unmarked = createMuxMessage("a2", "assistant", "working", { partial: true });
+    await recordOnHistoryRow(counting, "workspace", unmarked, { interruptedSentinelSent: true });
+    expect(writes).toEqual(["a1", "a2"]);
+  });
+
   // Self-healing: a lost record only costs the prompt cache, so the request still goes out.
   test("a failed write resolves instead of failing the request", async () => {
     const failing = { updateHistory: () => Promise.resolve(Err("disk full")) };
     const row = createMuxMessage("a1", "assistant", "working", { partial: true });
-    await expect(
-      recordOnHistoryRow(failing, "workspace", row, { interruptedSentinelSent: true })
-    ).resolves.toBeUndefined();
+    // Resolving at all is the behavior: a rejection would fail this test.
+    await recordOnHistoryRow(failing, "workspace", row, { interruptedSentinelSent: true });
   });
 });
 
@@ -56,8 +78,9 @@ describe("a row marked interruptedSentinelSent, read by the history readers", ()
 
   test("the chat.jsonl row parser and the message schema keep the row", () => {
     const line = JSON.stringify(marked);
-    expect(parseHistoryRow(line)).toEqual(JSON.parse(line));
-    expect(MuxMessageSchema.safeParse(JSON.parse(line)).success).toBe(true);
+    const parsed: unknown = JSON.parse(line);
+    expect(parseHistoryRow(line)).toEqual(parsed as MuxMessage);
+    expect(MuxMessageSchema.safeParse(parsed).success).toBe(true);
   });
 
   test("a stored marked row reads back with its mark", async () => {

@@ -549,7 +549,8 @@ describe("assemblePromptPayload", () => {
       };
       const next = await assemble({ history: turns, requestContextMessage: context });
       expect(wireOrder(next)).toEqual(["VIEW-CONTEXT", "FIRST", "ANSWER", "NEWEST"]);
-      expect(next.requestContextAnchor).toBeUndefined();
+      // The same anchor: recording it again writes nothing (recordOnHistoryRow).
+      expect(next.requestContextAnchor).toEqual(first.requestContextAnchor);
 
       // A changed context goes before the newest request, and anchors there.
       const changed = createMuxMessage("ctx", "user", "VIEW-CONTEXT 2");
@@ -1680,8 +1681,8 @@ describe("assemblePromptPayload", () => {
       const sent = wire(next);
       expect(sent.indexOf("working")).toBeLessThan(sent.indexOf("[CONTINUE]"));
       expect(sent.indexOf("[CONTINUE]")).toBeLessThan(sent.indexOf("NEWEST"));
-      // Marked once: the next request has nothing new to mark.
-      expect(next.interruptedSentinelRows).toEqual([]);
+      // The row holds its mark: naming it again writes nothing (recordOnHistoryRow).
+      expect(next.interruptedSentinelRows).toEqual(["a1"]);
     } finally {
       await cleanup();
     }

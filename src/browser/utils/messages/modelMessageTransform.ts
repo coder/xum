@@ -81,22 +81,21 @@ export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
     const msg = messages[i];
     result.push(msg);
 
-    // If this is a partial assistant message, conditionally insert [CONTINUE] sentinel
-    if (msg.role === "assistant" && msg.metadata?.partial) {
-      const nextMsg = messages[i + 1];
-
-      // Only add sentinel if there's NO user message following
-      // If user message follows, it provides the continuation context itself
-      if (!nextMsg || nextMsg.role !== "user" || msg.metadata.interruptedSentinelSent === true) {
-        // Request-only: the sentinel is never persisted, shown or counted (token counts read the
-        // built model messages), and nothing on the request path reads row metadata from it, so
-        // it carries none.
-        result.push({
-          id: interruptedSentinelId(msg.id),
-          role: "user",
-          parts: [{ type: "text", text: "[CONTINUE]" }],
-        });
-      }
+    // Only partial assistant rows carry `partial` (StreamManager's partial, and the compactor's
+    // live copy of one), so the flag alone names the rows a sentinel may follow.
+    const { partial, interruptedSentinelSent } = msg.metadata ?? {};
+    // Only add sentinel if there's NO user message following
+    // If user message follows, it provides the continuation context itself
+    const nextRole = messages.at(i + 1)?.role;
+    if (partial === true && (nextRole !== "user" || interruptedSentinelSent === true)) {
+      // Request-only: the sentinel is never persisted, shown or counted (token counts read the
+      // built model messages), and nothing on the request path reads row metadata from it, so
+      // it carries none.
+      result.push({
+        id: interruptedSentinelId(msg.id),
+        role: "user",
+        parts: [{ type: "text", text: "[CONTINUE]" }],
+      });
     }
   }
 

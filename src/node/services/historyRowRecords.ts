@@ -6,8 +6,9 @@ import { log } from "./log";
 /**
  * Adds request records (`fields`) to the metadata of a chat.jsonl row a request was built from,
  * before the request goes out: decision D4 A's MCP Apps context anchor, decision F16 A's
- * [CONTINUE] mark. Self-healing: a failed write only costs the prompt cache, so it is logged and
- * never thrown, and the request still goes out.
+ * [CONTINUE] mark. Records hold primitive values, compared with `===`. Self-healing: a failed
+ * write only costs the prompt cache, so it is logged and never thrown, and the request still goes
+ * out.
  */
 export async function recordOnHistoryRow(
   historyService: Pick<HistoryService, "updateHistory">,
@@ -15,6 +16,11 @@ export async function recordOnHistoryRow(
   row: MuxMessage,
   fields: Partial<MuxMetadata>
 ): Promise<void> {
+  // A row that holds every record already costs no chat.jsonl write: callers record what each
+  // request sent, and most requests repeat the records an earlier one wrote.
+  const metadata: Partial<MuxMetadata> = row.metadata ?? {};
+  const keys = Object.keys(fields) as Array<keyof MuxMetadata>;
+  if (keys.every((key) => metadata[key] === fields[key])) return;
   const result = await historyService.updateHistory(workspaceId, {
     ...row,
     metadata: { ...row.metadata, ...fields },
