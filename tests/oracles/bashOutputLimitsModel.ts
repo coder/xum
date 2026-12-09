@@ -1714,25 +1714,38 @@ export function readNextPart(note: string | null): { call: string; join: string 
   return { call: match[1], join: match[2] === "starts a new line" ? "\n" : "" };
 }
 
+/** One way to join the pages: its text, and where each page's output ends in that text. */
+interface PageReading {
+  text: string;
+  ends: number[];
+}
+
 /**
- * Every text the pages can join to. A capped page's note says how the next part joins. A page
- * that is not capped ends at a line end, so the next part starts a new line; but one that
- * returns "" may hold no line or one empty line, and its note does not say which, so both
- * readings stay.
+ * Every way the pages can join. A capped page's note says how the next part joins. A page that
+ * is not capped ends at a line end, so the next part starts a new line; but one that returns ""
+ * may hold no line or one empty line, and its note does not say which, so both readings stay.
  */
-export function joinPages(pages: readonly Page[]): Set<string> {
-  // Each reading: the text so far and what joins the next part to it (null before any line).
-  let readings: { text: string; join: string | null }[] = [{ text: "", join: null }];
+export function pageReadings(pages: readonly Page[]): PageReading[] {
+  // Each reading also keeps what joins the next part to it (null before any line).
+  let readings: (PageReading & { join: string | null })[] = [{ text: "", ends: [], join: null }];
   for (const page of pages) {
     const next = readNextPart(page.note);
-    const after = next?.join ?? "\n";
-    const took = readings.map((reading) => ({
-      text: reading.text + (reading.join ?? "") + page.output,
-      join: after,
+    const took = readings.map((reading) => {
+      const text = reading.text + (reading.join ?? "") + page.output;
+      return { text, ends: [...reading.ends, text.length], join: next?.join ?? "\n" };
+    });
+    const heldNoLine = readings.map((reading) => ({
+      ...reading,
+      ends: [...reading.ends, reading.text.length],
     }));
-    readings = page.output === "" && next === undefined ? [...readings, ...took] : took;
+    readings = page.output === "" && next === undefined ? [...heldNoLine, ...took] : took;
   }
-  return new Set(readings.map((reading) => reading.text));
+  return readings;
+}
+
+/** Every text the pages can join to. */
+export function joinPages(pages: readonly Page[]): Set<string> {
+  return new Set(pageReadings(pages).map((reading) => reading.text));
 }
 
 /**
@@ -1802,6 +1815,10 @@ export function backgroundReached(plan: BackgroundPlan): string[] {
   // The byte after the cut continues a character: the cut would split it.
   if (lines.some((line) => (new TextEncoder().encode(line)[PAGE_BYTES] ?? 0) >> 6 === 0b10))
     states.push("a character across the cut");
+  // A running read gives such a line's head, then holds back a rest that fits the window: the
+  // page after the cut can be empty (#8362).
+  if (plan.timing === "while running" && utf8Length(lines[lines.length - 1]) > READ_WINDOW)
+    states.push("an unended line over the read window while running");
   return states;
 }
 
@@ -1810,6 +1827,7 @@ export const CUT_STATES = [
   "a line of exactly a page",
   "a line one byte over a page",
   "a character across the cut",
+  "an unended line over the read window while running",
 ];
 
 export const BACKGROUND_STATES = [
@@ -2013,47 +2031,51 @@ export const CUTS = "a page cuts only a line over a page";
 
 /**
  * "a page cuts only a line over a page": each page whose note says the next part continues the
- * current line holds no line end, the line it cuts (the pages that continue it, then the next
- * one up to its first line end) is over a page, and the page holds as much of it as fits.
+ * current line holds no line end, the line of the output it cuts is over a page, and the page
+ * holds as much of that line as fits. The cut is where the page ends in a join of the pages that
+ * gives the output, so the line is measured in the output, up to its line end: a running read can
+ * hold a split line's rest back, and then the page after the cut is empty (#8363). An empty page
+ * may join as no line or as one empty line, so a cut breaks the law only when it does in every
+ * join that gives the output. When no join gives it, the pages law fails, and this check judges
+ * only the line ends.
  */
-export function checkCuts(_plan: BackgroundPlan, observations: Observations): Verdict {
+export function checkCuts(
+  _plan: BackgroundPlan,
+  observations: Observations,
+  expected: string
+): Verdict {
   const outcome = observedAt(observations, "pages") as Outcome<Page[]> | undefined;
   if (outcome === undefined) return violation("pages", "the driver recorded no pages", CUTS);
   if ("threw" in outcome) return violation("pages", `the read failed: ${outcome.threw}`, CUTS);
   const pages = outcome.returned;
-  const continues = (page: Page | undefined) => readNextPart(page?.note ?? null)?.join === "";
+  const readings = pageReadings(pages).filter((reading) => reading.text === expected);
   for (const [index, page] of pages.entries()) {
-    if (!continues(page)) continue;
+    if (readNextPart(page.note)?.join !== "") continue;
     if (page.output.includes("\n")) {
       return violation("pages", `page ${index + 1} continues its line but holds a line end`, CUTS);
     }
-    let first = index;
-    while (continues(pages[first - 1])) first--;
-    let last = index;
-    while (continues(pages[last])) last++;
-    const line =
-      pages
-        .slice(first, last)
-        .map((part) => part.output)
-        .join("") + (pages[last]?.output.split("\n")[0] ?? "");
-    if (utf8Length(line) <= PAGE_BYTES) {
-      return violation(
-        "pages",
-        `page ${index + 1} cuts a line of ${utf8Length(line)} bytes, which fits a page`,
-        CUTS
-      );
-    }
-    const next = pages[index + 1]?.output.codePointAt(0);
-    const nextBytes = next === undefined ? 0 : utf8Length(String.fromCodePoint(next));
-    if (next !== undefined && utf8Length(page.output) + nextBytes <= PAGE_BYTES) {
-      return violation(
-        "pages",
-        `page ${index + 1} holds ${utf8Length(page.output)} bytes of its line, and the next character would fit`,
-        CUTS
-      );
+    const faults = readings.map((reading) => cutFault(expected, reading.ends[index], page.output));
+    const [fault] = faults;
+    if (fault !== undefined && faults.every((each) => each !== undefined)) {
+      return violation("pages", `page ${index + 1} ${fault}`, CUTS);
     }
   }
   return pass;
+}
+
+/** What is wrong with a cut of `output` at `at` by a page that holds `part`, if anything. */
+function cutFault(output: string, at: number, part: string): string | undefined {
+  const end = output.indexOf("\n", at);
+  const line = output.slice(output.lastIndexOf("\n", at - 1) + 1, end < 0 ? output.length : end);
+  if (utf8Length(line) <= PAGE_BYTES) {
+    return `cuts a line of ${utf8Length(line)} bytes, which fits a page`;
+  }
+  const next = output.codePointAt(at);
+  if (next === undefined) return undefined;
+  const nextBytes = utf8Length(String.fromCodePoint(next));
+  return utf8Length(part) + nextBytes <= PAGE_BYTES
+    ? `holds ${utf8Length(part)} bytes of its line, and the next character would fit`
+    : undefined;
 }
 
 /** "the status is the command's": the result's status against the scripted command's. */
