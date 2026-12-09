@@ -14,6 +14,7 @@ import {
 import { InstallationIdentityError } from "@/node/config/installationIdentity";
 import { isRuntimeTransportError } from "@/node/runtime/Runtime";
 import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
+import { isSessionDirName } from "@/node/services/watchers/watcherStore";
 import {
   WorkspaceGoalChildWorkspaceError,
   WorkspaceGoalTransitionError,
@@ -98,6 +99,9 @@ export async function getBackgroundBashOutput(
 
 /** The watchers list's Stop: ends the watcher (cause "stopped"). */
 export async function stopWatcher(context: ORPCContext, workspaceId: string, name: string) {
+  if (!isSessionDirName(workspaceId)) {
+    return { success: false as const, error: `Invalid workspace ID "${workspaceId}"` };
+  }
   const stopped = await context.watcherReconciler.stop(workspaceId, name);
   return stopped
     ? { success: true as const, data: undefined }

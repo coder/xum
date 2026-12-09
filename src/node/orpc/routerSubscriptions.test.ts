@@ -325,6 +325,7 @@ test("the watchers subscription sends the full list on connect and after each ch
     expect(await stopWatcher(context, "ws", "ci")).toEqual({ success: true, data: undefined });
     expect(await nextNames()).toEqual(["dev"]);
     expect((await stopWatcher(context, "ws", "ci")).success).toBe(false);
+    expect((await stopWatcher(context, "../ws", "dev")).success).toBe(false);
   } finally {
     controller.abort();
     await iterator.return(undefined);
