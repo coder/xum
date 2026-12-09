@@ -496,7 +496,6 @@ final class ChatStore {
             var fresh = true
             do {
                 for try await ev in stream.attach(client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]])) {
-                    stream.saw(ev)
                     // Reset on the first event, not before subscribing: while the server is away
                     // the last transcript, docks and turn state stay on screen.
                     if fresh {

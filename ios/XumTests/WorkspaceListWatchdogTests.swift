@@ -119,6 +119,21 @@ struct WorkspaceListWatchdogTests {
         s.stop()
     }
 
+    @Test func heartbeatsCountWhileTheListIsBusyWithAnEvent() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        // The replay of the finished turn's chat never ends, so its scan holds the activity loop.
+        s.openChat = { _ in AsyncThrowingStream { _ in } }
+        server.send(activity, heartbeat)
+        server.send(activity, ["type": "activity", "workspaceId": "a", "activity": ["recency": 2, "streaming": false]])
+        await until { !s.isActive("a") }
+        await pass(30, clock) { server.send(activity, heartbeat) }
+        #expect(server.opened(activity) == 1)
+        #expect(server.opened(metadata) == 1)
+        s.stop()
+    }
+
     @Test func aServerWithoutActivityHeartbeatsKeepsItsStreams() async {
         let server = ListServer()
         let clock = ManualClock()

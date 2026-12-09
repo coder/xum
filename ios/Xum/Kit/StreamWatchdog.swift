@@ -1,8 +1,10 @@
 import Foundation
+import Synchronization
 
 /// A long-lived stream's time: its watchdog checks and reconnect waits. Tests drive it by hand.
 struct StreamClock {
-    var now: @MainActor () -> Date
+    /// Read where events arrive too, off the main actor.
+    var now: @Sendable () -> Date
     var sleep: @MainActor (Duration) async -> Void
 
     static let live = StreamClock(now: { Date() }, sleep: { try? await Task.sleep(for: $0) })
@@ -34,20 +36,22 @@ enum StreamWatchdog {
 /// that silently stops delivering never fails or ends on its own.
 final class WatchedStream {
     private let clock: StreamClock
-    /// The stream has carried a heartbeat: only then does silence mean it is dead (a server that
-    /// sends none would otherwise be reconnected every `StreamWatchdog.timeout`).
-    private var heartbeats = false
-    private var lastEvent: Date?
+    private let liveness = Liveness()
     private var current: AsyncThrowingStream<JSONValue, Error>.Continuation?
 
     init(clock: StreamClock) { self.clock = clock }
 
-    /// Starts an attempt that reads `upstream`; call `saw` with each of its events.
+    /// Starts an attempt that reads `upstream`.
     func attach(_ upstream: AsyncThrowingStream<JSONValue, Error>) -> AsyncThrowingStream<JSONValue, Error> {
         let (events, relay) = AsyncThrowingStream<JSONValue, Error>.makeStream()
+        let liveness = liveness, now = clock.now
+        liveness.record(nil, at: now())
         let pump = Task.detached {
             do {
-                for try await ev in upstream { relay.yield(ev) }
+                for try await ev in upstream {
+                    liveness.record(ev, at: now())
+                    relay.yield(ev)
+                }
                 relay.finish()
             } catch {
                 relay.finish(throwing: error)
@@ -55,13 +59,7 @@ final class WatchedStream {
         }
         relay.onTermination = { _ in pump.cancel() }
         current = relay
-        lastEvent = clock.now()
         return events
-    }
-
-    func saw(_ ev: JSONValue) {
-        lastEvent = clock.now()
-        if !heartbeats, ev["type"]?.string == "heartbeat" { heartbeats = true }
     }
 
     /// The attempt is over: nothing to end until the next `attach`.
@@ -71,7 +69,8 @@ final class WatchedStream {
     /// true when it did.
     @discardableResult
     func endIfSilent() -> Bool {
-        guard heartbeats, let last = lastEvent, clock.now().timeIntervalSince(last) >= StreamWatchdog.timeout else { return false }
+        let seen = liveness.seen
+        guard seen.heartbeats, clock.now().timeIntervalSince(seen.last) >= StreamWatchdog.timeout else { return false }
         return end()
     }
 
@@ -83,4 +82,23 @@ final class WatchedStream {
         attempt.finish()
         return true
     }
+}
+
+/// When the stream last carried an event, written as it arrives rather than when its loop reads
+/// it: that loop can be busy for longer than the timeout (the workspace list awaits the chat
+/// replay of each finished turn) while healthy heartbeats wait in the relay.
+nonisolated private final class Liveness: Sendable {
+    private let state = Mutex((last: Date.distantPast, heartbeats: false))
+
+    /// `nil` marks a new attempt. Only a stream that has carried a heartbeat counts its silence
+    /// (a server that sends none would otherwise be reconnected every `StreamWatchdog.timeout`).
+    func record(_ ev: JSONValue?, at date: Date) {
+        let beat = ev?["type"]?.string == "heartbeat"
+        state.withLock {
+            $0.last = date
+            if beat { $0.heartbeats = true }
+        }
+    }
+
+    var seen: (last: Date, heartbeats: Bool) { state.withLock { $0 } }
 }

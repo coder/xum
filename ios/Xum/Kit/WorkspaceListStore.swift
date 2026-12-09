@@ -358,10 +358,7 @@ final class WorkspaceListStore {
             // Its events wait until that list is applied.
             let opened: @MainActor @Sendable () async -> Void = { [weak self] in await self?.reconcileActivity() }
             do {
-                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) {
-                    activityStream.saw(ev)
-                    await applyActivity(ev)
-                }
+                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) { await applyActivity(ev) }
             } catch {}
             // A stopped loop leaves the stream to the loop of a restart.
             if Task.isCancelled { return }
