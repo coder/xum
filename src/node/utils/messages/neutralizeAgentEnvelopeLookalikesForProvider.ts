@@ -130,7 +130,7 @@ function renameTextRuns(
 ): MuxMessage["parts"] {
   const next = [...parts];
   let run: MuxTextPart[] = [];
-  // The run just before `end`, the first part after it or the row's end.
+  // The run just before `end`, the first part after it or the row's end; an empty run is a no-op.
   const renameRun = (end: number) => {
     const texts = rename(run.map((part) => part.text));
     for (const [offset, part] of run.entries()) {
@@ -141,9 +141,9 @@ function renameTextRuns(
   };
   for (const [index, part] of parts.entries()) {
     if (part.type === "text") run.push(part);
-    else if (run.length > 0) renameRun(index);
+    else renameRun(index);
   }
-  if (run.length > 0) renameRun(parts.length);
+  renameRun(parts.length);
   return next;
 }
 

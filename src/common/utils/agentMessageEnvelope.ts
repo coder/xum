@@ -261,29 +261,25 @@ export function replaceAcrossStrings(
   replace: (slash: string) => string
 ): string[] {
   const joined = texts.join("");
-  const ends: number[] = [];
-  let end = 0;
-  for (const text of texts) ends.push((end += text.length));
+  let offset = 0;
+  const ends = texts.map((text) => (offset += text.length));
   const out = texts.map(() => "");
-  let at = 0;
-  // Characters [at, to) go back to the strings that held them.
-  const copy = (to: number) => {
-    for (const [index, stop] of ends.entries()) {
-      if (at >= to) return;
-      if (stop <= at) continue;
-      out[index] += joined.slice(at, Math.min(to, stop));
-      at = Math.min(to, stop);
+  // The joined text's characters [from, to), each back in the string that held it.
+  const keep = (from: number, to: number) => {
+    for (const [index, end] of ends.entries()) {
+      out[index] += joined.slice(Math.max(from, end - texts[index].length), Math.min(to, end));
     }
   };
+  let at = 0;
   for (const match of joined.matchAll(pattern)) {
     const replacement = replace(match[1]);
     // A tag that keeps its name keeps its characters where they are, so its parts stay as given.
     if (replacement === match[0]) continue;
-    copy(match.index);
-    out[ends.findIndex((stop) => stop > match.index)] += replacement;
+    keep(at, match.index);
+    out[ends.findIndex((end) => match.index < end)] += replacement;
     at = match.index + match[0].length;
   }
-  copy(joined.length);
+  keep(at, joined.length);
   return out;
 }
 

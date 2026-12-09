@@ -2327,9 +2327,10 @@ const HISTORY_CONSTRUCTED = [
       ],
     }),
   },
-  // "ok", the 19-unit open tag from 2, "hi ", the 20-unit close tag from 24 and "ok": cuts 5 and
-  // 30 fall inside each tag, as a stream's deltas cut the model's text anywhere, and the last
-  // delta holds none. Each provider's request joins the deltas on its own path.
+  // "ok", the 19-unit open tag from 2, "hi ", the 20-unit close tag from 24 and "ok": the open
+  // tag starts a delta, cut 30 falls inside the close tag, as a stream's deltas cut the model's
+  // text anywhere, and the first and last deltas hold no tag. Each provider's request joins the
+  // deltas on its own path.
   ...PROVIDERS.map((provider, index) => ({
     name: deltaReplyHistory(provider),
     enters: ["a tag across a row's text parts"],
@@ -2338,7 +2339,7 @@ const HISTORY_CONSTRUCTED = [
         {
           kind: "reply",
           text: pieces("ok", OPEN, "hi ", CLOSE, "ok"),
-          cuts: [5, 30, 44],
+          cuts: [2, 30, 44],
           reasoning: { text: pieces("hi "), signature: 0 },
         },
       ]),
@@ -2944,6 +2945,33 @@ oracleProperty({
 // L7: a pass returns what it does not change as the same object.
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * For each of a run's part texts, whether a tag that `writer`'s label renames overlaps it: the
+ * request joins the run, so a pass must change the parts such a tag spans, and only those.
+ */
+function touchedParts(texts: readonly string[], writer: Writer): boolean[] {
+  const joined = texts.join("");
+  let end = 0;
+  const spans = texts.map((text) => ({ start: end, end: (end += text.length) }));
+  const touched = texts.map(() => false);
+  for (let index = 0; index < joined.length; ) {
+    const tag = tagAt(joined, index);
+    if (tag === undefined) {
+      index += 1;
+      continue;
+    }
+    if (relabel(tag, writer) !== tag) {
+      for (const [slot, span] of spans.entries()) {
+        if (Math.max(span.start, index) < Math.min(span.end, index + tag.length)) {
+          touched[slot] = true;
+        }
+      }
+    }
+    index += tag.length;
+  }
+  return touched;
+}
+
 /** The first identity the passes owed and broke, as a difference, or undefined. */
 function brokenIdentity(
   plan: Plan,
@@ -2964,8 +2992,15 @@ function brokenIdentity(
     const origin = expected.origins[index];
     if (isDeliveredPeer(origin)) continue;
     const writer = writerOf(origin);
-    const changedRuns = textRunsOf(row.parts).filter(
-      (run) => relabel(run.text, writer) !== run.text
+    const touched = new Set(
+      textRunsOf(row.parts).flatMap((run) =>
+        touchedParts(
+          row.parts
+            .slice(run.start, run.start + run.length)
+            .map((part) => (part.type === "text" ? part.text : "")),
+          writer
+        ).flatMap((hit, offset) => (hit ? [run.start + offset] : []))
+      )
     );
     let untouchedRow = true;
     for (const [j, part] of row.parts.entries()) {
@@ -2974,12 +3009,10 @@ function brokenIdentity(
         untouchedRow = false;
         continue;
       }
-      // A run of text parts changes as one string. How its text splits back across its parts is
-      // not judged, so a part of a changed run is owed its identity where its text came back.
+      // A run of text parts is renamed as one string: a part that no renamed tag overlaps holds
+      // nothing to change, and a part whose text came back as it was is unchanged too.
       const untouched =
-        part.type === "text"
-          ? !changedRuns.some((run) => j >= run.start && j < run.start + run.length)
-          : sameData(relabelledPart(part, writer), part);
+        part.type === "text" ? !touched.has(j) : sameData(relabelledPart(part, writer), part);
       untouchedRow &&= untouched;
       const kept = untouched || (part.type === "text" && sameData(rows[index]?.parts[j], part));
       if (kept && identity.parts[index]?.[j] !== true)
@@ -3088,7 +3121,7 @@ oracleProperty({
         ),
     },
     {
-      // Its last delta, "ok", holds no part of a tag and comes back as it was.
+      // Its first and last deltas, "ok", hold no part of a tag and come back as they were.
       name: "the untouched delta of a split reply rebuilt",
       law: L7,
       history: { constructed: deltaReplyHistory("openai") },
@@ -3283,7 +3316,8 @@ oracleProperty({
         })),
     },
     {
-      // No delta of the reply holds a whole tag, so a flag per persisted part flags none.
+      // The deltas apart: only the second holds a whole tag (the open one), so a flag per
+      // persisted part lands on the reply's third part, not on its one text row.
       name: "flags indexed by persisted part, not by joined run",
       law: P3,
       history: { constructed: deltaReplyHistory("anthropic") },
@@ -5131,8 +5165,8 @@ oracleProperty({
         }),
       },
       {
-        // "ok", the 17-unit open tag from 2, "hi ", the 18-unit close tag from 22 and "ok": cuts
-        // 5 and 30 fall inside each tag, and the last delta holds none.
+        // "ok", the 17-unit open tag from 2, "hi ", the 18-unit close tag from 22 and "ok": cut 5
+        // falls inside the open tag and 30 inside the close tag, and the last delta holds none.
         name: PLAN_DELTA_HISTORY,
         enters: [
           "a plan-review tag across a row's text parts",
