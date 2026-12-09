@@ -87,7 +87,7 @@ struct CodeReviewTests {
     }
 
     @Test func aLongSelectionKeepsItsFirstAndLastTenLines() {
-        let lines = (1...25).map { ReviewDiffLine(raw: "+l\($0)", oldLine: nil, newLine: $0) }
+        let lines = (1...25).map { (n: Int) in ReviewDiffLine(raw: "+l\(n)", oldLine: nil, newLine: n) }
         let code = ReviewNote.data(filePath: "f", lines: lines, note: "n")["selectedCode"]?.string?.components(separatedBy: "\n") ?? []
         #expect(code.count == 21)
         #expect(Array(code[9...11]) == ["  10 + l10", "    (5 lines omitted)", "  16 + l16"])
