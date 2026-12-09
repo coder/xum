@@ -55,6 +55,67 @@ function formatPreview(text: string): string {
   return preview;
 }
 
+/** What sanitizeString found in a string's text, CSI sequences already removed. */
+interface UnsafeCounts {
+  /** Code points: a surrogate pair is one. */
+  length: number;
+  nul: number;
+  control: number;
+  /** U+FFFD and lone surrogates. */
+  replacement: number;
+  /** Lone surrogates, the replacements that change. */
+  lone: number;
+}
+
+/** One pass over UTF-16 units; it builds nothing, so a binary-like string costs only the count. */
+function countUnsafe(text: string): UnsafeCounts {
+  const counts: UnsafeCounts = { length: text.length, nul: 0, control: 0, replacement: 0, lone: 0 };
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    // Printable ASCII first: almost every unit of a tool output.
+    if (code >= 0x20 && code < 0x7f) continue;
+    if (isControl(code)) {
+      counts.control += 1;
+      if (code === 0) counts.nul += 1;
+    } else if (code === 0xfffd) {
+      counts.replacement += 1;
+    } else if (isSurrogate(code)) {
+      index += countSurrogate(text, index, counts);
+    }
+  }
+  return counts;
+}
+
+function isSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdfff;
+}
+
+/**
+ * Counts the surrogate at `index`. A high one with its low half is one code point, so it returns
+ * 1 and the caller skips the low half; a lone one is a replacement, and it returns 0.
+ */
+function countSurrogate(text: string, index: number, counts: UnsafeCounts): number {
+  const code = text.charCodeAt(index);
+  const next = text.charCodeAt(index + 1);
+  if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    counts.length -= 1;
+    return 1;
+  }
+  counts.replacement += 1;
+  counts.lone += 1;
+  return 0;
+}
+
+// The units the readable text rewrites: controls (NUL, C0 other than tab, LF and CR, DEL, C1) and
+// lone surrogates (a pair is one code point in a `u` regex, so \p{Cs} matches only a lone half).
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const REWRITTEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\p{Cs}/gu;
+
+function rewrite(char: string): string {
+  const code = char.charCodeAt(0);
+  return isControl(code) ? escapeCode(code) : "\ufffd";
+}
+
 /**
  * One tool output string, readable or as one marker. Every CSI sequence goes first; the rest is
  * the text. Its controls (NUL, C0 other than tab, LF and CR, DEL, C1) and replacements (U+FFFD and
@@ -62,33 +123,18 @@ function formatPreview(text: string): string {
  * points, the string is binary-like and becomes the marker. Otherwise each control is written
  * `\u{hex}` and each lone surrogate becomes U+FFFD, in place. A lone surrogate counts because a
  * second pass cannot tell the U+FFFD it became from one the tool wrote, and both passes must
- * agree.
+ * agree. The counts come first and build nothing, so the readable text is built only for a string
+ * that keeps it: building it for a binary-like one cost 100 to 280 ns per character (#8309's
+ * verification).
  */
 function sanitizeString(value: string): string {
   if (!NEEDS_WORK.test(value)) return value;
   const text = value.replace(CSI_SEQUENCE, "");
-  let length = 0;
-  let nul = 0;
-  let control = 0;
-  let replacement = 0;
-  let readable = "";
-  for (const char of text) {
-    // An astral character's first unit is a high surrogate, never a control.
-    const code = char.charCodeAt(0);
-    length += 1;
-    if (isControl(code)) {
-      control += 1;
-      if (code === 0) nul += 1;
-      readable += escapeCode(code);
-    } else if (isReplacement(char)) {
-      replacement += 1;
-      readable += "\ufffd";
-    } else {
-      readable += char;
-    }
+  const counts = countUnsafe(text);
+  if (10 * (counts.control + counts.replacement) > counts.length) {
+    return `${MARKER_PREFIX}length=${counts.length}, nul=${counts.nul}, control=${counts.control}, replacement=${counts.replacement}; preview="${formatPreview(text)}"]`;
   }
-  if (10 * (control + replacement) <= length) return readable;
-  return `${MARKER_PREFIX}length=${length}, nul=${nul}, control=${control}, replacement=${replacement}; preview="${formatPreview(text)}"]`;
+  return counts.control + counts.lone === 0 ? text : text.replace(REWRITTEN, rewrite);
 }
 
 type Container = unknown[] | Record<string, unknown>;
@@ -106,46 +152,90 @@ function isPlainPrototype(prototype: unknown): boolean {
   return prototype === Object.prototype || prototype === null;
 }
 
-/** A container being walked: its children, how far the walk got, and what it made of them. */
+/** A container being walked: its keys (a record's), how far the walk got, and what changed. */
 interface Frame {
   container: Container;
   /** A record's own enumerable keys, in order; an array has none. */
   keys: string[] | undefined;
-  children: unknown[];
+  size: number;
   next: number;
-  values: unknown[];
-  /** Every value so far is its child itself. */
-  same: boolean;
+  /** Every value from the first one that is not its child itself; undefined while all are. */
+  values?: unknown[];
+  /** The container maps to itself in outputs (markOpen). */
+  open?: true;
 }
 
-function openFrame(container: Container, outputs: Map<object, unknown>): Frame {
-  // While the walk is inside a container, the container maps to itself: a cycle's back edge.
-  outputs.set(container, container);
+function openFrame(container: Container): Frame {
   const keys = Array.isArray(container) ? undefined : Object.keys(container);
   return {
     container,
     keys,
-    // Array.from keeps every position of an array; a hole reads as undefined.
-    children:
-      keys === undefined
-        ? Array.from(container as unknown[])
-        : keys.map((key) => (container as Record<string, unknown>)[key]),
+    size: keys === undefined ? (container as unknown[]).length : keys.length,
     next: 0,
-    values: [],
-    same: true,
   };
 }
 
-function closeFrame(frame: Frame): unknown {
-  const { keys } = frame;
-  if (keys === undefined) return frame.same ? frame.container : frame.values;
-  const sanitizedKeys = keys.map(sanitizeString);
-  if (frame.same && sanitizedKeys.every((key, index) => key === keys[index])) {
-    return frame.container;
+/** A hole in an array reads as undefined, so an output array has none. */
+function childAt(frame: Frame, index: number): unknown {
+  return frame.keys === undefined
+    ? (frame.container as unknown[])[index]
+    : (frame.container as Record<string, unknown>)[frame.keys[index]];
+}
+
+/**
+ * While the walk is inside a container, the container maps to itself: a cycle's back edge. Only a
+ * container with a container child can be on a cycle, so it maps to itself from the first one
+ * the walk meets (before that child is looked up, which ends a self-reference), and a container
+ * of leaves enters outputs only when it changes.
+ */
+function markOpen(frame: Frame, outputs: Map<object, unknown>): void {
+  if (frame.open) return;
+  outputs.set(frame.container, frame.container);
+  frame.open = true;
+}
+
+/** Records the value of the frame's next child; a frame copies only once a value differs. */
+function take(frame: Frame, child: unknown, value: unknown): void {
+  if (frame.values === undefined) {
+    // Object.is, because NaN is a leaf that never changes.
+    if (Object.is(value, child)) {
+      frame.next += 1;
+      return;
+    }
+    frame.values = [];
+    for (let index = 0; index < frame.next; index += 1) frame.values.push(childAt(frame, index));
   }
+  frame.values.push(value);
+  frame.next += 1;
+}
+
+/** A record's keys sanitized; undefined while none changes, so a clean record copies none. */
+function sanitizeKeys(keys: string[]): string[] | undefined {
+  let sanitizedKeys: string[] | undefined;
+  for (let index = 0; index < keys.length; index += 1) {
+    const sanitized = sanitizeString(keys[index]);
+    if (sanitizedKeys === undefined && sanitized !== keys[index]) {
+      sanitizedKeys = keys.slice(0, index);
+    }
+    sanitizedKeys?.push(sanitized);
+  }
+  return sanitizedKeys;
+}
+
+function closeFrame(frame: Frame): unknown {
+  const { keys, values } = frame;
+  if (keys === undefined) return values ?? frame.container;
+  const sanitizedKeys = sanitizeKeys(keys);
+  if (values === undefined && sanitizedKeys === undefined) return frame.container;
+  const outputKeys = sanitizedKeys ?? keys;
   // fromEntries defines own properties, so a `__proto__` key stays a key; two keys that sanitize
   // alike keep the first one's place and the last one's value.
-  return Object.fromEntries(sanitizedKeys.map((key, index) => [key, frame.values[index]]));
+  return Object.fromEntries(
+    outputKeys.map((key, index) => [
+      key,
+      values === undefined ? childAt(frame, index) : values[index],
+    ])
+  );
 }
 
 /**
@@ -161,37 +251,35 @@ function closeFrame(frame: Frame): unknown {
  * next turn, and a cap dropped clean data. The walk keeps its own stack, so a deep tree cannot
  * overflow the call stack. Plain records and arrays are copied only when something in them
  * changes; other objects pass as they are, because persisted history is JSON. A container met
- * again maps to its output, so shared ones stay shared and a cycle ends.
+ * again maps to its output, so shared ones stay shared and a cycle ends. A container of leaves
+ * that does not change is not recorded, so a clean tree costs no map entry per record; meeting
+ * it again walks it again, which gives the container itself.
  */
 export function sanitizeUnknownForProviderOutput(value: unknown): unknown {
   if (typeof value === "string") return sanitizeString(value);
   if (!isContainer(value)) return value;
   const outputs = new Map<object, unknown>();
-  const stack: Frame[] = [openFrame(value, outputs)];
+  const stack: Frame[] = [openFrame(value)];
   for (;;) {
     const frame = stack[stack.length - 1];
-    if (frame.next === frame.children.length) {
+    if (frame.next === frame.size) {
       stack.pop();
       const output = closeFrame(frame);
+      if (output !== frame.container) outputs.set(frame.container, output);
       if (stack.length === 0) return output;
-      outputs.set(frame.container, output);
+      take(stack[stack.length - 1], frame.container, output);
       continue;
     }
-    const child = frame.children[frame.next];
-    if (isContainer(child) && !outputs.has(child)) {
-      // Walk the child first; this child is read again once it is done.
-      stack.push(openFrame(child, outputs));
-      continue;
+    const child = childAt(frame, frame.next);
+    if (isContainer(child)) {
+      markOpen(frame, outputs);
+      // A container met again maps to its output; one met first, or a clean container of leaves
+      // met again, maps to undefined and is walked.
+      const output = outputs.get(child);
+      if (output === undefined) stack.push(openFrame(child));
+      else take(frame, child, output);
+    } else {
+      take(frame, child, typeof child === "string" ? sanitizeString(child) : child);
     }
-    frame.next += 1;
-    const sanitized =
-      typeof child === "string"
-        ? sanitizeString(child)
-        : isContainer(child)
-          ? outputs.get(child)
-          : child;
-    frame.values.push(sanitized);
-    // Object.is, because NaN is a leaf that never changes.
-    frame.same &&= Object.is(sanitized, child);
   }
 }
