@@ -187,6 +187,16 @@ struct CodeReviewTests {
         #expect(store.attached.map(\.id) == ["r1"] && store.error != nil)
     }
 
+    @Test func aReadMarkTheBackendDidNotSaveIsNotShown() async {
+        let offline = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil,
+                                transport: HTTPTransport { _ in throw URLError(.notConnectedToInternet) })
+        let store = ReviewStateStore(workspaceId: "w", client: offline)
+        store.apply(["sections": ["readState": ["h1": ["hunkId": "h1", "isRead": true]]]], revision: 1, first: true)
+        #expect(await store.setRead("h2", true) == false)
+        #expect(await store.setRead("h1", false) == false)
+        #expect(store.readHunks == ["h1"] && store.error != nil)
+    }
+
     @Test func notesAndReadMarksAreWrittenAsReviewStateDeltas() async throws {
         let server = Server { procedure, body in
             // The reply echoes the write, as the backend's snapshot after it would.

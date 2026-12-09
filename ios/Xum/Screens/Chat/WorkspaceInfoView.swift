@@ -993,7 +993,7 @@ private struct FileDiffView: View {
         } message: {
             Text(saveError.map { "The note was not saved: \($0)" } ?? "The note goes into your next message with the selected lines.")
         }
-        .alert("Review note not changed", isPresented: Binding(get: { changeError != nil }, set: { if !$0 { changeError = nil } })) {
+        .alert("Change not saved", isPresented: Binding(get: { changeError != nil }, set: { if !$0 { changeError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(changeError ?? "")
@@ -1045,7 +1045,7 @@ private struct FileDiffView: View {
 
     private func header(_ hunk: ReviewDiffHunk, read: Bool) -> some View {
         HStack(spacing: 8) {
-            Button { Task { await reviews.setRead(hunk.id, !read) } } label: {
+            Button { change { await reviews.setRead(hunk.id, !read) } } label: {
                 Image(systemName: read ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15))
                     .foregroundStyle(read ? XumColor.success : XumColor.contentSecondary)

@@ -360,13 +360,11 @@ final class ReviewStateStore {
         return await update(["reviews": ["delete": [.string(id)]]])
     }
 
-    func setRead(_ hunkId: String, _ read: Bool) async {
-        if read {
-            readHunks.insert(hunkId)
-            await update(["readState": ["set": [hunkId: ["hunkId": .string(hunkId), "isRead": true, "timestamp": .number(Self.now)]]]])
-        } else {
-            readHunks.remove(hunkId)
-            await update(["readState": ["delete": [.string(hunkId)]]])
-        }
+    /// A read mark, like a note, shows only once the backend has it: one it lost would fold the
+    /// hunk until the next snapshot silently unfolded it. False: nothing changed, and `error` says why.
+    @discardableResult
+    func setRead(_ hunkId: String, _ read: Bool) async -> Bool {
+        guard read else { return await update(["readState": ["delete": [.string(hunkId)]]]) }
+        return await update(["readState": ["set": [hunkId: ["hunkId": .string(hunkId), "isRead": true, "timestamp": .number(Self.now)]]]])
     }
 }

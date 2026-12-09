@@ -129,7 +129,8 @@ struct QueuedMessage: Equatable, Sendable {
     var id: String
     var text: String
     var fileParts: [FilePart]
-    var reviewCount: Int
+    /// ReviewNoteData, as sent: Edit puts them back in the composer.
+    var reviews: [JSONValue]
     var sendIds: [String]
     var dispatchMode: DispatchMode
     var isCompaction: Bool
@@ -143,7 +144,7 @@ struct QueuedMessage: Equatable, Sendable {
         guard !texts.isEmpty || !parts.isEmpty || !reviews.isEmpty else { return nil }
         text = ev["displayText"]?.string ?? ""
         fileParts = parts
-        reviewCount = reviews.count
+        self.reviews = reviews
         sendIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
         dispatchMode = DispatchMode(rawValue: ev["queueDispatchMode"]?.string ?? "") ?? .toolEnd
         isCompaction = ev["hasCompactionRequest"]?.bool == true
@@ -158,7 +159,7 @@ struct QueuedMessage: Equatable, Sendable {
 
     /// What the card shows: review blocks are left out when the message carries reviews.
     var preview: String {
-        let shown = reviewCount > 0
+        let shown = !reviews.isEmpty
             ? text.replacing(/<review>[\s\S]*?<\/review>\s*/, with: "").replacing(/<artifact_annotation\b[^>]*>[\s\S]*?<\/artifact_annotation>\s*/, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             : text
@@ -1415,7 +1416,22 @@ final class ChatStore {
             return
         }
         draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+        // restoreDraft's setDraftReviews: the queued notes were checked when sent, so they come
+        // back as the composer's own until the next send takes them.
+        restoredReviews = q.reviews.isEmpty ? nil : q.reviews
     }
+
+    /// The web's draftReviews override: a taken-back queued message's notes, which the composer
+    /// shows and sends instead of the attached ones. Nil: the attached notes.
+    private(set) var restoredReviews: [JSONValue]?
+
+    func removeRestoredReview(at index: Int) {
+        guard restoredReviews?.indices.contains(index) == true else { return }
+        restoredReviews?.remove(at: index)
+        if restoredReviews?.isEmpty == true { restoredReviews = nil }
+    }
+
+    func clearRestoredReviews() { restoredReviews = nil }
 
     /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
     /// the same `clearQueue` call and then restores the text (ChatPane.tsx restoreQueuedDraft);

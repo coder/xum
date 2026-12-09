@@ -82,4 +82,23 @@ struct QueuedMessageTests {
         #expect(s.draft.text == "")
         #expect(s.queuedActionError != nil)
     }
+
+    /// Edit of a queued message with review notes, still retained by this draft: the notes come
+    /// back with its text, since they were checked off when it was sent.
+    @Test func editRestoresTheQueuedReviewNotes() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await s.draft.send(text: "look", options: [:])
+        await settle()
+        let id = try #require(server.pendingSends.first?["sendId"]?.string)
+        let note: JSONValue = ["filePath": "a.txt", "lineRange": "+2", "selectedCode": "x", "userNote": "n"]
+        var event = queuedEvent(["look"], sendIds: [id])
+        if case .object(var o) = event { o["reviews"] = [note]; event = .object(o) }
+        s.apply(event)
+        server.statuses[id] = "not-accepted"
+        await s.editQueued()
+        #expect(s.restoredReviews == [note])
+        s.removeRestoredReview(at: 0)
+        #expect(s.restoredReviews == nil)
+    }
 }

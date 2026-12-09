@@ -1303,19 +1303,26 @@ struct ChatView: View {
     }
 
     private static let editReviewPrefix = "edit-review-"
+    private static let restoredReviewPrefix = "restored-review-"
 
-    /// What the composer shows and sends: the edited message's notes while editing, else the
-    /// notes attached from the Changes tab.
+    /// What the composer shows and sends: the edited message's notes while editing, a taken-back
+    /// queued message's notes, else the notes attached from the Changes tab.
     private func composerReviews(_ store: ChatStore) -> [ReviewNote] {
-        guard let edit = store.editing else { return info?.reviewState.attached ?? [] }
-        return edit.reviews.enumerated().compactMap { i, data in
-            ReviewNote(json: ["id": .string(Self.editReviewPrefix + String(i)), "status": "attached", "data": data])
+        let prefix = store.editing == nil ? Self.restoredReviewPrefix : Self.editReviewPrefix
+        guard let own = store.editing.map(\.reviews) ?? store.restoredReviews else { return info?.reviewState.attached ?? [] }
+        return own.enumerated().compactMap { i, data in
+            ReviewNote(json: ["id": .string(prefix + String(i)), "status": "attached", "data": data])
         }
     }
+
+    /// The composer's own notes (an edit's or a restored queue's), which no review-state write checks off.
+    private func ownsReviews(_ store: ChatStore) -> Bool { store.editing != nil || store.restoredReviews != nil }
 
     private func removeReview(_ id: String, _ store: ChatStore, attached: @escaping () async -> Bool?) {
         if id.hasPrefix(Self.editReviewPrefix), let i = Int(id.dropFirst(Self.editReviewPrefix.count)) {
             store.removeEditReview(at: i)
+        } else if id.hasPrefix(Self.restoredReviewPrefix), let i = Int(id.dropFirst(Self.restoredReviewPrefix.count)) {
+            store.removeRestoredReview(at: i)
         } else {
             Task {
                 if await attached() == false { store.report("The review note was not changed: \(info?.reviewState.error ?? "Unknown error")") }
@@ -1323,10 +1330,11 @@ struct ChatView: View {
         }
     }
 
-    /// prepareMessagePayload's sentReviewIds: what was sent is checked off. An edit's notes were
-    /// checked when first sent.
+    /// prepareMessagePayload's sentReviewIds: what was sent is checked off. An edit's and a
+    /// restored queue's notes were checked when first sent; a send takes the restored ones.
     private func checkSent(_ reviews: [ReviewNote], _ store: ChatStore) async {
-        let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) }
+        if reviews.contains(where: { $0.id.hasPrefix(Self.restoredReviewPrefix) }) { store.clearRestoredReviews() }
+        let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) && !$0.hasPrefix(Self.restoredReviewPrefix) }
         guard !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false else { return }
         store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
     }
@@ -1349,8 +1357,8 @@ struct ChatView: View {
         let typed = store.draft.text
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
-        // An edit resends its own notes (the web's edit draft); a new message takes the attached ones.
-        let editReviews = store.editing == nil ? nil : composerReviews(store)
+        // An edit or a restored queue sends its own notes (the web's draftReviews); else the attached ones.
+        let editReviews = ownsReviews(store) ? composerReviews(store) : nil
         guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0, !preparingSend else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
