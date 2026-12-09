@@ -704,6 +704,36 @@ function sleepMs(clock: HostClock, ms: number): Promise<void> {
   return new Promise((resolve) => clock.setTimer(resolve, ms));
 }
 
+function pathExists(p: string): Promise<boolean> {
+  return fsPromises.stat(p).then(
+    () => true,
+    () => false
+  );
+}
+
+function signalProcessGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * SIGTERM, then SIGKILL after the grace, like buildKillGroupCommand. The wrapper runs under
+ * `set -m`, so the PID is also the process group. False when the group was already gone.
+ */
+async function killProcessGroupWithGrace(pid: number, clock: HostClock): Promise<boolean> {
+  if (!signalProcessGroup(pid, "SIGTERM")) return false;
+  for (let waitedMs = 0; waitedMs < ORPHAN_KILL_GRACE_MS; waitedMs += 100) {
+    await sleepMs(clock, 100);
+    if (!signalProcessGroup(pid, 0)) return true;
+  }
+  signalProcessGroup(pid, "SIGKILL");
+  return true;
+}
+
 /** What getOutput's read collected: see readOutputWindow. */
 interface OutputWindow {
   /** Output read but not returned yet; it ends at the cursor. */
@@ -3363,11 +3393,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   ): Promise<"tracked" | "settled" | "killed" | "unknown"> {
     assert(nodePath.isAbsolute(outputDir), "killOrphanRecord requires an absolute outputDir");
     if (this.processes.has(processId)) return "tracked";
-    const exists = await fsPromises.stat(outputDir).then(
-      () => true,
-      () => false
-    );
-    if (!exists) return "settled";
+    if (!(await pathExists(outputDir))) return "settled";
     const activity = await this.inspectOrphanRecord(outputDir, true, new Set());
     if (activity == null) return "settled";
     if (activity.state !== "running") return "unknown";
@@ -3375,22 +3401,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       .readFile(nodePath.join(outputDir, BG_META_FILENAME), "utf-8")
       .then(parseSpawnRecordMeta, () => null);
     if (meta == null) return "unknown";
-    // The wrapper runs under `set -m`, so the PID is also the process group.
-    const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
-      try {
-        process.kill(-meta.pid, signal);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    if (!signalGroup("SIGTERM")) return "settled";
-    for (let waitedMs = 0; waitedMs < ORPHAN_KILL_GRACE_MS; waitedMs += 100) {
-      await sleepMs(this.hostClock, 100);
-      if (!signalGroup(0)) return "killed";
-    }
-    signalGroup("SIGKILL");
-    return "killed";
+    return (await killProcessGroupWithGrace(meta.pid, this.hostClock)) ? "killed" : "settled";
   }
 
   private inspectOrphanPid(
