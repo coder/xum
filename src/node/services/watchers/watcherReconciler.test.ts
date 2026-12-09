@@ -795,6 +795,16 @@ describe("WatcherReconciler", () => {
     expect(h.timeline).toEqual([`completed: ${row.cause}`]);
   });
 
+  test("the end wake of a kept-alive watcher that exits states its exit code once", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    h.processes.exit("bash_ci_1", 0);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0].match(/code 0/g)).toHaveLength(1);
+  });
+
   test("arming the same name again keeps the wakes that count toward the wake cap", async () => {
     const h = createHarness();
     await h.reconciler.start();

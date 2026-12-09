@@ -35,7 +35,9 @@ function describeWake(wake: WatcherWake): string {
   const head = `Watcher "${wake.watcher}" (task id ${toWatcherTaskId(wake.watcher)})`;
   if (wake.kind === "ended") {
     const cause = endCauseText(wake);
-    const code = wake.exitCode != null ? ` (last exit code ${wake.exitCode})` : "";
+    // "exited" is a clean exit: its cause text already says code 0.
+    const code =
+      wake.exitCode != null && wake.cause !== "exited" ? ` (last exit code ${wake.exitCode})` : "";
     return `${head} ended: ${cause}${code}. Arm it again if you still need it.`;
   }
   return `${head} matched output in run ${wake.run}. Its lines are in the ${WATCHER_OUTPUT_TOOL_NAME} result.`;
