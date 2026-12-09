@@ -231,6 +231,10 @@ extension DemoServer {
         case "workspace/getAdditionalSystemContext": return id.map { .ok(state.systemContext[$0] ?? ["content": "", "enabled": true]) } ?? .badRequest
         case "workspace/heartbeat/get": return id.flatMap(state.workspace).map { .ok($0["heartbeat"] ?? .null) } ?? Self.workspaceNotFound
         case "workspace/heartbeat/set": return setHeartbeat(id, body)
+        case "workspace/mcp/get":
+            guard let id, exists else { return Self.workspaceNotFound }
+            return .ok(["overrides": state.mcpOverrides[id] ?? [:], "revision": .string(String(state.mcpRevisions[id] ?? 0))])
+        case "workspace/mcp/set": return setMCPOverrides(id, body)
         case "workspace/setAdditionalSystemContext":
             guard let id, let content = body?["content"]?.string, let enabled = body?["enabled"]?.bool else { return .badRequest }
             let saved: JSONValue = ["content": .string(content), "enabled": .bool(enabled)]
@@ -262,6 +266,19 @@ extension DemoServer {
             if let mode = body["contextMode"], !mode.isNull { next["contextMode"] = mode }
             return metadata.setting("heartbeat", .object(next))
         }
+    }
+
+    /// workspaceMcpOverridesService.setOverridesForWorkspace: a save from an older read is refused.
+    private func setMCPOverrides(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        guard let overrides = body?["overrides"], let expected = body?["expectedRevision"]?.string else { return .badRequest }
+        let revision = state.mcpRevisions[id] ?? 0
+        guard expected == String(revision) else {
+            return .failure("Workspace MCP settings changed while this dialog was open. Close and reopen it to load the latest values, then reapply your changes.")
+        }
+        state.mcpOverrides[id] = overrides
+        state.mcpRevisions[id] = revision + 1
+        return .success()
     }
 
     /// Changes one workspace's metadata and tells the list.
