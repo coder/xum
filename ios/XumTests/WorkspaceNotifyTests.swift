@@ -66,6 +66,11 @@ struct WorkspaceNotifyTests {
 extension LocalAlertTests {
     @Test func aMutedWorkspaceStaysQuietAndAWatchedOneAlerts() {
         var t = AlertTracker()
+        let all = Set(AlertKind.allCases)
+        let root = Workspace(json: workspaceJSON("w1", title: "Fix the login"))!
+        func obs(_ a: Attention?) -> WorkspaceObservation {
+            WorkspaceObservation(attention: a, finalText: nil, wasCompaction: false)
+        }
         t.snapshot("w1", nil)
         #expect(t.observe("w1", obs(nil), turnEnded: true, workspace: root, onScreen: false, enabled: all, notify: false) == nil)
         #expect(t.observe("w1", obs(nil), turnEnded: true, workspace: root, onScreen: false, enabled: all, notify: true)?.kind == .finished)
