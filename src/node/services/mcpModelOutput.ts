@@ -70,19 +70,18 @@ export function prepareMcpReplay<M extends MuxMessage>(
   const envelopes = new WeakSet<McpReplayOutput>();
   const replayTool = createMcpReplayTool(envelopes);
   const tools: ToolSet = {};
-  const marked = messages.map((message) => {
-    if (message.role !== "assistant") return message;
-    let changed = false;
-    const parts = message.parts.map((part) => {
+  // Every row is copied: only an assistant row holds tool parts, and the next stage
+  // (insertStepStartPartsForSdk) copies every row anyway.
+  const marked = messages.map((message) => ({
+    ...message,
+    parts: message.parts.map((part) => {
       if (part.type !== "dynamic-tool" || part.state !== "output-available") return part;
       if (part.mcpServer == null) return part;
-      changed = true;
       tools[part.toolName] = replayTool;
       const output: McpReplayOutput = { mcpReplayOutput: part.output };
       envelopes.add(output);
       return { ...part, output };
-    });
-    return changed ? { ...message, parts } : message;
-  });
+    }),
+  }));
   return { messages: marked, tools };
 }
