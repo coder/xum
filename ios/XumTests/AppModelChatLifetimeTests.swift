@@ -10,10 +10,14 @@ private final class Backend: @unchecked Sendable {
     private var revision = 1
     private var down = false
     private var forks = 0
+    private var isolation: JSONValue = .null
+    private var creates: [JSONValue] = []
 
     var text: String { lock.withLock { stored } }
     var attachments: JSONValue? { lock.withLock { JSONValue.parse(Data(storedAttachments.utf8)) } }
     var forkRequests: Int { lock.withLock { forks } }
+    var createRequests: [JSONValue] { lock.withLock { creates } }
+    func setDefaultIsolation(_ value: JSONValue) { lock.withLock { isolation = value } }
     func setDown(_ value: Bool) { lock.withLock { down = value } }
 
     private func view() -> String {
@@ -30,6 +34,14 @@ private final class Backend: @unchecked Sendable {
         }
         return lock.withLock {
             switch url {
+            case "http://a.test/api/projects/listBranches":
+                return (200, #"{"branches":["main"],"recommendedTrunk":"main"}"#)
+            case "http://a.test/api/projects/list":
+                let config = (try? JSONEncoder().encode(JSONValue.object(["defaultIsolation": isolation]))) ?? Data()
+                return (200, #"[["/p/app",\#(String(decoding: config, as: UTF8.self))]]"#)
+            case "http://a.test/api/workspace/create":
+                creates.append(req.httpBody.flatMap { JSONValue.parse($0) } ?? .null)
+                return (200, #"{"success":true,"metadata":{"id":"new1","name":"new1","projectPath":"/p/app","projectName":"app"}}"#)
             case "http://a.test/api/drafts/get":
                 return (200, view())
             case "http://a.test/api/drafts/update":
@@ -139,5 +151,20 @@ struct AppModelChatLifetimeTests {
         m.switchServer("b")
         try await forking.value
         #expect(m.path.isEmpty)
+    }
+
+    @Test func newKeepsALocalDefaultAndRefusesOneItCannotCreate() async throws {
+        let backend = Backend()
+        let m = model(backend)
+        backend.setDefaultIsolation(["project": "local", "workspace": "none"])
+        try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+        #expect(backend.createRequests.last?["runtimeConfig"] == ["type": "local"])
+        #expect(m.path == ["new1"])
+
+        backend.setDefaultIsolation(["project": "local", "workspace": "docker"])
+        await #expect(throws: APIError.self) {
+            try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+        }
+        #expect(backend.createRequests.count == 1)
     }
 }

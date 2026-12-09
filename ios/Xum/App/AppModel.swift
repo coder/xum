@@ -970,8 +970,8 @@ final class AppModel {
     }
 
     /// /new (createNewWorkspace): a workspace from the project's recommended trunk, opened, with
-    /// the start message sent in it. Only a local-without-isolation default applies; any other
-    /// default needs choices /new cannot ask for, so it gets the server's worktree default.
+    /// the start message sent in it. Only a local default (with or without a worktree) applies; any
+    /// other default needs choices /new cannot ask for.
     func createFromTrunk(projectPath: String, message: String?, model: String, agentId: String, thinking: ThinkingLevel,
                          selection: [String: JSONValue] = [:]) async throws {
         guard let c = servers.currentClient, let list else { throw APIError.unauthorized }
@@ -983,7 +983,13 @@ final class AppModel {
         let projects = try? await c.call("projects/list", nil)
         let project = projects?.array?.first { $0[0]?.string == projectPath }?[1]
         let isolation = project?["defaultIsolation"] ?? serverConfig?["defaultIsolation"]
-        if isolation?["project"]?.string == "local", isolation?["workspace"]?.string == "none" { body["runtimeConfig"] = ["type": "local"] }
+        switch (isolation?["project"]?.string ?? "local", isolation?["workspace"]?.string ?? "worktree") {
+        case ("local", "none"): body["runtimeConfig"] = ["type": "local"]
+        case ("local", "worktree"): break
+        // The web's /new falls back to a host worktree here, which would run the repo's init hook
+        // outside the container or remote host the project chose; refuse instead of downgrading.
+        default: throw APIError.rejected("/new cannot create this project's default runtime. Use New Workspace instead.")
+        }
         let res = try await c.call("workspace/create", .object(body))
         guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Failed to create workspace") }
         guard servers.currentID == serverID, self.list === list else { return }
