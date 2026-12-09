@@ -952,12 +952,12 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
 
 /**
  * Where a value's walk through its shell argument's quotes stands before `pos` (see
- * `closesAtKey`): inside the argument's quotes, outside them, or in a single-quoted segment
- * outside them.
+ * `closesAtKey`): inside the argument's quotes, outside them, in a single-quoted segment outside
+ * them, or not known, behind a `"` outside a single-quoted argument's quotes.
  */
 interface ArgumentQuoting {
   pos: number;
-  quote: "inside" | "outside" | "segment";
+  quote: "inside" | "outside" | "segment" | "unknown";
 }
 
 /**
@@ -968,17 +968,20 @@ interface ArgumentQuoting {
  * follows onto the argument (`"Cookie: a'password="\nbar" <value>"`, where the reader takes `"\n`
  * for a close and a line break). The reader reads on past a quote that a value character follows
  * (`"Cookie: a"=token=" <value>"`), which the shell reads as a close: outside the argument's
- * quotes, the quote at `at` opens a quoted segment of the word, the key's value, and the value
- * goes on only through the word's text glued behind its close (see `wordEndBehindKey`). Outside
- * them a raw single quote opens a segment that holds double quotes
- * as text up to its close (`"Cookie: a"b'c"d'"password="\nbar" <value>"` closes the argument at the
- * key's value). In a segment that holds the quote at `at`, the key's value and what follows it are
- * the word's text, so the value reads on behind the key's value, as it does inside the argument's
- * quotes. A double-quoted segment does the same in a single-quoted argument, but JSON.stringify
- * escapes `"` and never `'`, so a `'` frame's quote does not tell at which depth a `"` opens a
- * segment, and only double-quoted frames have segments. A value meets only its own frame's closes,
- * so the quote is the same on each call, and `quoting` goes on from where the last call stopped:
- * each character is read once.
+ * quotes, the quote at `at` opens a quoted segment of the word, the key's value, and the value goes
+ * on only through the word's text glued behind its close (see `wordEndBehindKey`). Outside them a
+ * raw single quote opens a segment that holds double quotes as text up to its close
+ * (`"Cookie: a"b'c"d'"password="\nbar" <value>"` closes the argument at the key's value). In a
+ * segment that holds the quote at `at`, the key's value and what follows it are the word's text,
+ * so the value reads on behind the key's value, as it does inside the argument's quotes. A
+ * double-quoted segment does the same in a single-quoted argument
+ * (`'Cookie: a'b"c'd"'password='\nbar' <value>'`, Codex's security review of 3632e6e8a), but
+ * JSON.stringify escapes `"` and never `'`, so a `'` frame's quote does not tell at which depth a
+ * `"` opens a segment: behind a `"` outside the argument's quotes the walk no longer knows where it
+ * stands, and the value reads on behind the key's value to its frame's end, as main's reader read
+ * on behind the key's marker. A value meets only its own frame's closes, so the quote is the same
+ * on each call, and `quoting` goes on from where the last call stopped: each character is read
+ * once.
  */
 function closesAtKey(text: string, at: number, quoting: ArgumentQuoting): boolean {
   const depthRun = runLength(text, at);
@@ -1001,22 +1004,24 @@ function quoteBehind(
   quote: string,
   depthRun: number
 ): ArgumentQuoting["quote"] {
+  // Nothing tells where the walk stands once it does not know.
+  if (current === "unknown") return current;
   // Nothing escapes in a single-quoted segment, so its first `'` closes it.
   if (current === "segment") return char === "'" ? "outside" : "segment";
   if (char === quote && isDepthRun(run, depthRun)) {
     return current === "inside" ? "outside" : "inside";
   }
-  return opensSingleQuotedSegment(current, quote, char, run) ? "segment" : current;
+  return current === "outside" ? quoteOutside(quote, char, run) : current;
 }
 
-/** Whether `char`, behind `run` backslashes, opens a single-quoted segment (see `closesAtKey`). */
-function opensSingleQuotedSegment(
-  current: ArgumentQuoting["quote"],
-  quote: string,
-  char: string,
-  run: number
-): boolean {
-  return current === "outside" && quote === '"' && char === "'" && run === 0;
+/**
+ * Where the walk stands behind `char`, which `run` backslashes precede, outside the argument's
+ * quotes (see `closesAtKey`): a raw `'` opens a single-quoted segment of a `"` argument, and a `"`
+ * at any depth leaves a `'` argument's walk not knowing where it stands.
+ */
+function quoteOutside(quote: string, char: string, run: number): ArgumentQuoting["quote"] {
+  if (quote === '"') return char === "'" && run === 0 ? "segment" : "outside";
+  return char === '"' ? "unknown" : "outside";
 }
 
 /** The last key value that starts at or before a position (`Span.at`), if any. */
