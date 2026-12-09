@@ -67,6 +67,8 @@ struct ChatView: View {
     @State private var sourceShown: Set<String> = []
     /// The reader's own toggles of hyper density's work bundles, by message id.
     @State private var workBundleExpanded: [String: Bool] = [:]
+    /// Tool call requested by Timeline Reveal so its ToolGroupCard expands and reports its frame.
+    @State private var revealedToolId: String?
     /// The reply whose Start Here waits for its confirmation.
     @State private var startHereTarget: ChatMessage?
     @State private var startingHere = false
@@ -289,11 +291,14 @@ struct ChatView: View {
         }
 
         func finishReveal(_ message: ChatMessage) -> TimelineRevealOutcome {
-            if anchor.toolCallId != nil {
+            if let toolCallId = anchor.toolCallId {
                 workBundleExpanded[message.id] = true
+                revealedToolId = toolCallId
+            } else {
+                revealedToolId = nil
             }
             if sizeClass != .regular { showInfo = false }
-            transcript.revealRow(message.id, animated: true)
+            transcript.revealRow(message.id, toolCallId: anchor.toolCallId, animated: true)
             return .revealed
         }
 
@@ -522,6 +527,8 @@ struct ChatView: View {
         var density: TranscriptDensity
         /// The transcript's last tool call when it is a plan: its work bundle opens by default.
         var tailPlanToolId: String?
+        /// Tool call being revealed from the Timeline tab, so its steps card expands and reports its frame.
+        var revealedToolId: String?
     }
 
     struct LatestUserRow: Equatable {
@@ -557,7 +564,8 @@ struct ChatView: View {
             turnActive: store.isStreaming || !store.caughtUp,
             bashSummaryMode: model.bashSummaryMode,
             density: model.transcriptDensity,
-            tailPlanToolId: messages.last(where: { !$0.tools.isEmpty })?.tools.last.flatMap { $0.name == "propose_plan" ? $0.id : nil }
+            tailPlanToolId: messages.last(where: { !$0.tools.isEmpty })?.tools.last.flatMap { $0.name == "propose_plan" ? $0.id : nil },
+            revealedToolId: revealedToolId
         )
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
@@ -743,7 +751,8 @@ struct ChatView: View {
                     WorkBundleHeader(bundle: bundle, expanded: expanded) { workBundleExpanded[m.id] = !expanded }
                 }
                 ForEach(elements[bundle?.shown(elements.count, expanded: expanded) ?? 0..<elements.count]) { element in
-                    elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode, store: store)
+                    elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode,
+                                revealedToolId: value.context.revealedToolId, store: store)
                 }
                 if value.footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
@@ -763,7 +772,7 @@ struct ChatView: View {
             case reasoning(String, live: Bool)
             case tools([ToolCall])
             case plan(ToolCall)
-            case answered(AnsweredQuestions)
+            case answered(AnsweredQuestions, toolCallId: String)
         }
         let id: String
         let kind: Kind
@@ -795,7 +804,7 @@ struct ChatView: View {
                     out.append(BodyElement(id: tool.id, kind: .plan(tool)))
                 } else if let answered = AnsweredQuestions(tool: tool) {
                     pushGroup()
-                    out.append(BodyElement(id: "ans-" + tool.id, kind: .answered(answered)))
+                    out.append(BodyElement(id: "ans-" + tool.id, kind: .answered(answered, toolCallId: tool.id)))
                 } else if !ToolMeta.hidden.contains(tool.name) {
                     group.append(tool)
                 }
@@ -834,7 +843,7 @@ struct ChatView: View {
     }
 
     @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, bashSummaryMode: BashSummaryMode,
-                                         store: ChatStore) -> some View {
+                                         revealedToolId: String?, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
             if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
@@ -842,13 +851,15 @@ struct ChatView: View {
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+                          revealedToolId: revealedToolId,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
             }
-        case .answered(let answered):
+        case .answered(let answered, let toolCallId):
             AnsweredQuestionsLine(answered: answered)
+                .modifier(TranscriptToolFrameModifier(toolCallId: toolCallId))
         case .plan(let tool):
             PlanCard(
                 tool: tool,
@@ -875,6 +886,7 @@ struct ChatView: View {
                 },
                 startHereDisabled: store.isStreaming || !store.caughtUp
             )
+            .modifier(TranscriptToolFrameModifier(toolCallId: tool.id))
         }
     }
 

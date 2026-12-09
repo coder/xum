@@ -149,6 +149,9 @@ struct ToolGroupCard: View {
     let tools: [ToolCall]
     /// The tool shown in the regular-width inspector, highlighted in `surface-tertiary`.
     var inspectedId: String?
+    /// A tool call requested by Timeline Reveal: forces the card (and any collapsed window/polls
+    /// group containing it) open so the row renders and reports its frame.
+    var revealedToolId: String?
     /// Older turns start collapsed; the latest turn and a running group start expanded.
     var isLatestTurn = true
     var bashSummaryMode: BashSummaryMode = .intentCommand
@@ -160,10 +163,15 @@ struct ToolGroupCard: View {
     /// The reader's toggles of folded task_await polls, by the segment id.
     @State private var pollsExpanded: [String: Bool] = [:]
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
+    @Environment(\.transcriptToolFrameReporter) private var toolFrameReporter
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
+    private var containsRevealedTool: Bool {
+        guard let revealedToolId else { return false }
+        return tools.contains { $0.id == revealedToolId }
+    }
     private var defaultExpanded: Bool { state == .running || isLatestTurn }
-    private var expanded: Bool { userExpanded ?? defaultExpanded }
+    private var expanded: Bool { userExpanded ?? (defaultExpanded || containsRevealedTool) }
 
     private var span: TimeInterval? {
         guard let first = tools.compactMap(\.startedAt).min() else { return nil }
@@ -173,7 +181,7 @@ struct ToolGroupCard: View {
 
     var body: some View {
         let segments = StepSegment.of(tools)
-        let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll)
+        let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll || containsRevealedTool)
         VStack(spacing: 0) {
             Button {
                 layoutIntent?()
@@ -202,7 +210,8 @@ struct ToolGroupCard: View {
                         case .tool(let tool):
                             toolRow(tool)
                         case .polls(let polls):
-                            let open = polls.alwaysExpanded || (pollsExpanded[segment.id] ?? false)
+                            let containsRevealed = revealedToolId.map { id in polls.tools.contains { $0.id == id } } ?? false
+                            let open = polls.alwaysExpanded || containsRevealed || (pollsExpanded[segment.id] ?? false)
                             TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
                             if open {
                                 ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
@@ -215,6 +224,12 @@ struct ToolGroupCard: View {
         }
         .padding(.horizontal, 14)
         .card(radius: 18)
+        .onChange(of: revealedToolId) { _, newId in
+            if let newId, tools.contains(where: { $0.id == newId }) {
+                userExpanded = true
+                showAll = true
+            }
+        }
     }
 
     private func toolRow(_ tool: ToolCall) -> some View {
@@ -223,6 +238,9 @@ struct ToolGroupCard: View {
                 tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
                 in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
             )
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
+                toolFrameReporter?(tool.id, frameInRow: frame)
+            }
     }
 
     private var countText: String { tools.count == 1 ? "1 step" : "\(tools.count) steps" }

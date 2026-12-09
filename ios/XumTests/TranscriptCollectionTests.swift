@@ -119,4 +119,46 @@ struct TranscriptCollectionTests {
         #expect(cv.contentOffset.y < bottomOffset,
                 "expected pending reveal to scroll above initial bottom \(bottomOffset), got \(cv.contentOffset.y)")
     }
+
+    @Test func toolAnchoredRevealScrollsToSpecificToolInsideTallMessage() async throws {
+        // One assistant message much taller than the 678pt viewport: long prose above, target tool
+        // near the top, and a huge prose block below so centering the whole cell leaves the tool offscreen.
+        let topSpacer = String(repeating: "Intro paragraph text. ", count: 12)
+        let bottomFiller = (0..<40).map { "Trailing paragraph \($0): " + String(repeating: "filler words ", count: 14) }.joined(separator: "\n\n")
+        let targetTool = ToolCall(id: "tc-target", name: "timeline_event", input: ["description": "Shipped"], output: nil, state: .done)
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
+        let controller = TranscriptViewController()
+        controller.content = { _ in
+            AnyView(
+                VStack(alignment: .leading, spacing: 12) {
+                    AssistantTextView(text: topSpacer)
+                    ToolGroupCard(tools: [targetTool], revealedToolId: "tc-target", isLatestTurn: false)
+                    AssistantTextView(text: bottomFiller)
+                }
+            )
+        }
+        controller.bottomSafeArea = 105
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        controller.apply([TranscriptRow(id: "tall-msg", value: "v1")])
+        try await Task.sleep(for: .seconds(0.5))
+
+        let cv = try #require(controller.view as? UICollectionView)
+        // Starts pinned to the bottom of the tall message, far below the tool near the top.
+        let bottomOffset = cv.contentOffset.y
+        #expect(bottomOffset > 600, "expected tall cell to start scrolled past 600pt, got \(bottomOffset)")
+
+        controller.revealRow("tall-msg", toolCallId: "tc-target", animated: false)
+        try await Task.sleep(for: .seconds(0.2))
+
+        // Tool sits near the top of the cell (~100-250pt), so revealing it must scroll near the top
+        // rather than centering the ~2500pt cell.
+        #expect(cv.contentOffset.y < 300,
+                "expected tool-anchored reveal near top of tall message, got offset \(cv.contentOffset.y)")
+    }
 }
