@@ -12,6 +12,8 @@ struct WorkspaceInfoView: View {
     var onClose: () -> Void
     /// Runs `/compact` with the composer's send options; the Compact button hides without it.
     var onCompact: (() -> Void)?
+    /// The composer's model, whose compaction threshold the Stats tab edits.
+    var composerModel: String?
 
     @Environment(AppModel.self) private var model
     @State private var tab: Tab = .stats
@@ -62,7 +64,8 @@ struct WorkspaceInfoView: View {
                     Group {
                         switch tab {
                         case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
-                                              serverName: model.servers.current?.name, onCompact: onCompact)
+                                              serverName: model.servers.current?.name, onCompact: onCompact,
+                                              composerModel: composerModel)
                         case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                         case .changes: ChangesTab(store: store) { open(.file($0)) }
                         }
@@ -249,8 +252,11 @@ private struct StatsTab: View {
     let workspace: Workspace?
     let serverName: String?
     let onCompact: (() -> Void)?
+    let composerModel: String?
 
     private var contextModel: String? { store.contextModel ?? chat?.lastModel }
+    /// The web's context display model: the streaming one, else the composer's.
+    private var thresholdModel: String? { (chat?.isStreaming == true ? chat?.lastModel : nil) ?? composerModel ?? contextModel }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -259,6 +265,9 @@ private struct StatsTab: View {
                 InfoSection(title: "Context") {
                     contextCard(ContextUse(tokens: tokens, window: ModelName.knownContextWindow(contextModel)))
                 }
+            }
+            InfoSection(title: "Compaction") {
+                CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath)
             }
             InfoSection(title: "Cost this session", trailing: store.usage.isEmpty ? nil : InfoFormat.cost(store.totalCost),
                         trailingColor: XumColor.contentPrimary) {
