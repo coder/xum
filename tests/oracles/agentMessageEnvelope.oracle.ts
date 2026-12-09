@@ -2217,6 +2217,7 @@ oracleProperty({
   owns: [
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeTextPart",
     "src/common/utils/agentMessageEnvelope.ts#neutralizeAgentEnvelopeLookalikes",
     "src/common/utils/agentMessageEnvelope.ts#neutralizeAgentEnvelopeLookalikesInOwnText",
     "src/common/utils/agentMessageEnvelope.ts#isFamilyMessagePayloadRow",

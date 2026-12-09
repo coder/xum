@@ -260,23 +260,7 @@ function neutralizeModelPart<P extends { type: string }>(
   stepOutput = false
 ): P {
   if (part.type === "text" || part.type === "reasoning") {
-    const textPart = part as P & TextPart;
-    // Signed reasoning keeps its bytes, as in the history pass.
-    if (part.type === "reasoning" && textPart.providerOptions != null) return part;
-    const text = neutralizePlanReviewEnvelopeLookalikes(
-      stepOutput
-        ? neutralizeAgentEnvelopeLookalikes(textPart.text, "self")
-        : neutralizeAgentEnvelopeLookalikesInOwnText(textPart.text),
-      "self"
-    );
-    if (text === textPart.text) return part;
-    onChange();
-    // A renamed part leaves its stored item: with an item ID (OpenAI with store on) the SDK sends
-    // an item_reference, which renders the bytes the provider stored, so the model would read
-    // the unrenamed text and the next turn's rebuild, which sends the text inline, would differ.
-    return textPart.providerOptions == null
-      ? { ...part, text }
-      : { ...part, text, providerOptions: withoutItemIds(textPart.providerOptions) };
+    return neutralizeTextPart(part as P & TextOrReasoningPart, onChange, stepOutput);
   }
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
@@ -293,6 +277,38 @@ function neutralizeModelPart<P extends { type: string }>(
   if (output === toolResult.output) return part;
   onChange();
   return { ...part, output: output as ToolResultPart["output"] };
+}
+
+type TextOrReasoningPart = Extract<
+  Exclude<AssistantModelMessage["content"], string>[number],
+  { type: "text" | "reasoning" }
+>;
+
+/**
+ * A text or reasoning part: the newest step's output (`stepOutput`) gets every label renamed self,
+ * text before it keeps the self and quoted labels the history path gave.
+ */
+function neutralizeTextPart<P extends TextOrReasoningPart>(
+  part: P,
+  onChange: () => void,
+  stepOutput: boolean
+): P {
+  // Signed reasoning keeps its bytes, as in the history pass.
+  if (part.type === "reasoning" && part.providerOptions != null) return part;
+  const text = neutralizePlanReviewEnvelopeLookalikes(
+    stepOutput
+      ? neutralizeAgentEnvelopeLookalikes(part.text, "self")
+      : neutralizeAgentEnvelopeLookalikesInOwnText(part.text),
+    "self"
+  );
+  if (text === part.text) return part;
+  onChange();
+  // A renamed part leaves its stored item: with an item ID (OpenAI with store on) the SDK sends
+  // an item_reference, which renders the bytes the provider stored, so the model would read
+  // the unrenamed text and the next turn's rebuild, which sends the text inline, would differ.
+  return part.providerOptions == null
+    ? { ...part, text }
+    : { ...part, text, providerOptions: withoutItemIds(part.providerOptions) };
 }
 
 /** Each provider's options without the `itemId` that names the provider's stored item. */
