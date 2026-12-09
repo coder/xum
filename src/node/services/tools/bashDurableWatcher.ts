@@ -3,6 +3,7 @@ import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
+import { nodeClock } from "@/node/utils/hostClock";
 import type { WatcherArmInput } from "@/node/services/watchers/watcherReconciler";
 import {
   MAX_WATCHER_SCRIPT_BYTES,
@@ -88,7 +89,7 @@ function watcherSpec(cwd: string, input: ArmDurableWatcherInput): WatcherArmInpu
       context: durable.context ?? "reset",
       ...(durable.note != null ? { note: durable.note } : {}),
     },
-    expiresAt: expiresAt(durable.expires_in_secs, Date.now()),
+    expiresAt: expiresAt(durable.expires_in_secs, nodeClock.nowMs()),
     wakeCapPerDay: DEFAULT_WATCHER_WAKE_CAP_PER_DAY,
   };
 }
