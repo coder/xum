@@ -335,8 +335,19 @@ export function resolveChat(history: ChatHistory): ChatPlan {
   const { wire, thinking } = history;
   const anthropic = wire === "anthropic";
   const turns: TurnPlan[] = history.turns.map((turn, t): TurnPlan => {
+    // A rejected signature is repaired by stripping the turn's thinking, once per turn: legal only
+    // where an earlier step of the turn sent a signed or redacted block ("or null when ... a retry
+    // here would ... change nothing", StreamRetries.ts planReasoningReplayRetry).
+    let replayable = false;
+    let repaired = false;
     const steps: StepPlan[] = turn.steps.map((step, s): StepPlan => {
       const label = `${t}-${s}`;
+      const reasoning = reasoningParts(wire, thinking, step.reasoning, `plan-${label}`, false);
+      const repair = anthropic && thinking && step.repair && replayable && !repaired;
+      repaired ||= repair;
+      replayable ||= reasoning.some(
+        (part) => part.type === "redacted" || (part.type === "thinking" && part.signature != null)
+      );
       const text = step.text >= 0 ? STEP_TEXTS[step.text] : undefined;
       const calls = step.calls.map(
         (kind, c): CallPlan => ({
@@ -348,9 +359,9 @@ export function resolveChat(history: ChatHistory): ChatPlan {
       );
       return {
         index: s,
-        repair: anthropic && thinking && step.repair,
+        repair,
         parts: [
-          ...reasoningParts(wire, thinking, step.reasoning, `plan-${label}`, false),
+          ...reasoning,
           ...(text
             ? [
                 {
@@ -761,14 +772,36 @@ export function userRowSequence(plan: ChatPlan, t: number): number {
 }
 
 /**
+ * True when the row a stopped or failed turn left reaches the next request. A failed request
+ * streamed nothing; an errored reply with no content is deleted (historyService.ts, "empty
+ * errored reply"), and a row with nothing sendable leaves the request: no block at all, or on
+ * OpenAI reasoning alone, which OpenAI rejects without the item after it (decision P-DQ4).
+ */
+function rowReachesRequest(plan: ChatPlan, turn: TurnPlan): boolean {
+  const streamed = turn.ending.kind === "error" ? turn.steps.slice(0, -1) : turn.steps;
+  return streamed
+    .flatMap((step) => responseEntries(plan, step))
+    .some((entry) => plan.wire === "anthropic" || !isThinking(entry));
+}
+
+/**
  * The entries turn `t`'s user row adds: its text (the MCP Apps context first on the chat's first
  * row only, decision D4; the item-id tag last, "user messages end with an `[id: ...]` marker",
- * turnContextAssembler.ts), then its image.
+ * turnContextAssembler.ts), then its image. A resume adds no row; where the partial row it
+ * continues reaches the request, the request ends with the continuation sentinel after it ("Add
+ * [CONTINUE] sentinel to partial messages by inserting a user message", modelMessageTransform.ts),
+ * untagged because it has no history sequence.
  */
 export function userRowEntries(plan: ChatPlan, t: number): Entry[] {
   const turn = plan.turns[t];
-  if (turn.start !== "message") return [];
   const anthropic = plan.wire === "anthropic";
+  if (turn.start !== "message") {
+    if (!rowReachesRequest(plan, plan.turns[t - 1])) return [];
+    const text = "[CONTINUE]";
+    return [
+      { role: "user", block: anthropic ? { type: "text", text } : { type: "input_text", text } },
+    ];
+  }
   const text = [
     ...(plan.appContext && t === 0 ? [appContextText()] : []),
     turn.trigger,
@@ -799,7 +832,12 @@ export type Reply =
 
 export const SIGNATURE_ERROR = "messages.1.content.0: Invalid `signature` in `thinking` block";
 
-/** The turn's script: a rejected signature before a repaired step, the SDK's two retries of a 5xx. */
+/**
+ * The turn's script: a rejected signature before a repaired step; the SDK's two retries of a
+ * retryable status (5xx; a 400 is sent once); and the engine's one silent retry of a turn that
+ * streamed nothing at all ("Empty-output completions get this many silent retries per turn",
+ * recoveryPolicy.ts), which this script answers empty again.
+ */
 export function repliesOf(turn: TurnPlan): Reply[] {
   const replies: Reply[] = [];
   for (const step of turn.steps) {
@@ -810,11 +848,16 @@ export function repliesOf(turn: TurnPlan): Reply[] {
       replies.push({ kind: "hang", step });
     } else if (last && turn.ending.kind === "error") {
       const { status, message } = turn.ending;
-      for (let attempt = 0; attempt < 3; attempt++)
+      const attempts = status >= 500 ? 3 : 1;
+      for (let attempt = 0; attempt < attempts; attempt++)
         replies.push({ kind: "error", status, message, repair: false });
     } else {
       replies.push({ kind: "step", step });
     }
+  }
+  const [only] = replies;
+  if (replies.length === 1 && only.kind === "step" && only.step.parts.length === 0) {
+    replies.push(only);
   }
   return replies;
 }

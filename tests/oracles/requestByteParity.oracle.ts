@@ -598,18 +598,15 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
     enters: ["an MCP part with a NUL", "an MCP image"],
     history: chat([turn([step(["mcp_link", "mcp_image"])])], { wire: "openai" }),
   },
+  // The empty row leaves the request, so the two user rows meet (decision D8).
   "an empty reply, then a user row (F11)": {
     enters: ["an empty reply, then a user row"],
-    history: chat([turn([step(["bash"])], { final: EMPTY_FINAL }), turn([], { trigger: 2 })]),
+    history: chat([turn([], { final: EMPTY_FINAL }), turn([], { trigger: 2 })]),
   },
   "a reasoning-only reply on OpenAI (F11)": {
-    enters: ["an empty reply, then a user row", "an OpenAI reference"],
+    enters: ["an empty reply, then a user row"],
     history: chat(
-      [
-        turn([step(["bash"], { reasoning: "signed", text: TEXT.plain })], {
-          final: { reasoning: "signed", text: 3 },
-        }),
-      ],
+      [turn([], { final: { reasoning: "signed", text: 3 } }), turn([], { trigger: 2 })],
       { wire: "openai", thinking: true }
     ),
   },
