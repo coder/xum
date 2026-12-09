@@ -591,6 +591,23 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `curl -H "Cookie: a"\\"password="\\n${s}" -o out.txt`,
     kept: { before: 'curl -H "Cookie: ', after: " -o out.txt" },
   },
+  // The shell's way to write a `'` in a single-quoted argument, `'\''`: close it, an escaped quote,
+  // open it again. Raw, a backslash run's parity tells an escaped quote from a close, but
+  // JSON.stringify doubles each backslash and never escapes `'`, so a `'` frame's quote does not
+  // tell how many layers doubled the run: escaped once, `'\\''` is the same text, which leaks on
+  // e4b733bf0 while main redacts it.
+  {
+    name: "single-quoted curl cookie holding a key whose quoted value opens at its argument's close behind an escaped quote",
+    render: (s) => `curl -H 'Cookie: a'\\''password='\\nbar' ${s}' https://example.com`,
+    kept: { before: "curl -H 'Cookie: ", after: "' https://example.com" },
+  },
+  // Inside a single-quoted argument nothing escapes: `\'` closes it, and the shell glues the key's
+  // value and what follows onto the word.
+  {
+    name: "single-quoted curl cookie holding a key whose quoted value opens behind a backslash and its argument's close",
+    render: (s) => `curl -H 'Cookie: a\\''password='\\nbar' ${s}' https://example.com`,
+    kept: { before: "curl -H 'Cookie: ", after: "' https://example.com" },
+  },
 ];
 const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
 const API_KEY_PAIR = SHAPES.findIndex((shape) => shape.name === "api key pair");
@@ -660,6 +677,13 @@ const KEYS_AT_ARGUMENT_QUOTES = [
     shapes: [
       "single-quoted curl cookie holding a key whose quoted value opens at its argument's close behind a double-quoted segment",
       "single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote",
+    ],
+  },
+  {
+    where: "in single-quoted arguments, with backslashes before their quotes",
+    shapes: [
+      "single-quoted curl cookie holding a key whose quoted value opens at its argument's close behind an escaped quote",
+      "single-quoted curl cookie holding a key whose quoted value opens behind a backslash and its argument's close",
     ],
   },
 ];
@@ -1226,9 +1250,9 @@ oracleProperty({
         build: (): NoteHistory => linesOfShapes(KEYS_QUOTED_LIKE_THEIR_FRAMES, layers),
       })),
       // A key's quoted value at a quote of a curl argument's kind, behind an even and an odd number
-      // of them, inside a single-quoted segment, or behind a double-quoted one in a single-quoted
-      // argument: the value goes whether the shell glues it to the argument or quotes it as a
-      // segment.
+      // of them, inside a single-quoted segment, or behind a double-quoted one or a backslash in a
+      // single-quoted argument: the value goes whether the shell glues it to the argument or quotes
+      // it as a segment.
       ...KEYS_AT_ARGUMENT_QUOTES.flatMap((group) =>
         [0, 1, 2].map((layers) => ({
           name: `keys at the quotes of curl arguments, ${group.where}, escaped ${layers} times`,

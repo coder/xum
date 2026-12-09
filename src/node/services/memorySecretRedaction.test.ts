@@ -1794,6 +1794,8 @@ describe("redactSecretLike", () => {
     // double-quoted segment holds its `'` as text, but JSON.stringify escapes `"` and never `'`, so
     // behind a `"` there the value reads on to its frame's end (Codex's security review of
     // 3632e6e8a). Inside the argument's quotes a `"` is text, and outside them an escaped quote is.
+    // A `'` behind backslashes reads on the same way: inside a `'` argument nothing escapes, and
+    // JSON.stringify doubles the backslash of the shell's `'\''` without escaping the quote.
     it.each(
       [
         [
@@ -1815,6 +1817,14 @@ describe("redactSecretLike", () => {
         [
           `curl -H "Cookie: a"\\"password="\\nSEKRIT" -o out.txt\nnext line`,
           `curl -H "Cookie: [redacted] -o out.txt\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a'\\''password='\\nbar' SEKRIT' https://example.com\nnext line`,
+          `curl -H 'Cookie: [redacted]' https://example.com\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a\\''password='\\nbar' SEKRIT' https://example.com\nnext line`,
+          `curl -H 'Cookie: [redacted]' https://example.com\nnext line`,
         ],
       ].flatMap(([text, redacted]) => [0, 1, 2].map((layers) => [text, redacted, layers] as const))
     )("redacts %j as %j, escaped %i times", (raw, expected, layers) => {
