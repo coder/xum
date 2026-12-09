@@ -210,6 +210,26 @@ struct ChatStoreCompactionTests {
         _ = await task.result
     }
 
+    /// A retried failed /compact keeps the nested follow-up's review notes, so fixes requested
+    /// with reviews survive recovery; a review-only follow-up is still sent (the web's
+    /// prepareCompactionMessage preserves the whole nested content).
+    @Test func compactRetryKeepsTheNestedFollowUpsReviews() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let reviews: JSONValue = .array([.object(["filePath": .string("src/a.ts"), "lineRange": .string("1-10")])])
+        s.apply(row("req", role: "user", seq: 0, text: "Summarize this conversation…",
+                    metadata: ["synthetic": true, "muxMetadata": ["type": "compaction-request", "rawCommand": "/compact",
+                                                                  "parsed": ["followUpContent": ["reviews": reviews]]]]))
+        let task = Task { await s.compactAndRetry(options: [:]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["reviews"] == reviews)
+        server.finishSend()
+        _ = await task.result
+    }
+
     /// The retried follow-up keeps the trigger row's skill metadata, so the skill instructions
     /// survive compaction (the web's buildFollowUpFromSource preserves them).
     @Test func compactRetryCarriesTheUserRowsSkillMetadata() async throws {

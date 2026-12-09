@@ -1507,7 +1507,7 @@ final class ChatStore {
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
                  fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
-                 followUpMetadata: JSONValue? = nil) async {
+                 followUpMetadata: JSONValue? = nil, reviews: JSONValue? = nil) async {
         // One at a time: a second Send while this one starts would compact twice.
         guard !compacting else { return }
         compacting = true
@@ -1526,7 +1526,7 @@ final class ChatStore {
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
                                                    compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs,
-                                                   followUpMetadata: followUpMetadata)
+                                                   followUpMetadata: followUpMetadata, reviews: reviews)
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
@@ -1568,7 +1568,8 @@ final class ChatStore {
             if options["thinkingLevel"] == nil, let t = nested["thinkingLevel"] { followUpOptions["thinkingLevel"] = t }
             await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
                           continueMessage: nested["text"]?.string, typed: "", attachments: files,
-                          options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"])
+                          options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"],
+                          reviews: nested["reviews"])
             return
         }
         let source = messages.last {

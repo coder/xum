@@ -349,14 +349,17 @@ nonisolated enum SlashCommands {
     /// app config's `agentAiDefaults.compact`.
     static func compactionRequest(workspaceId: String, maxOutputTokens: Int?, model: String?, continueMessage: String?,
                                   attachments: [DraftAttachment], base: [String: JSONValue], compactDefaults: JSONValue?,
-                                  skillRefs: [InlineSkills.Ref] = [], followUpMetadata: JSONValue? = nil) -> JSONValue {
+                                  skillRefs: [InlineSkills.Ref] = [], followUpMetadata: JSONValue? = nil,
+                                  reviews: JSONValue? = nil) -> JSONValue {
         let staged = attachments.filter { if case .staged = $0.kind { true } else { false } }
         let parts = attachments.compactMap(\.filePart)
-        let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty
+        let hasReviews = !(reviews?.array ?? []).isEmpty
+        let hasContent = continueMessage != nil || !parts.isEmpty || !staged.isEmpty || hasReviews
         var followUp: [String: JSONValue]?
         if hasContent {
             var f: [String: JSONValue] = ["text": .string(StagedAttachmentNotice.append(continueMessage ?? "", staged))]
             if !parts.isEmpty { f["fileParts"] = .array(parts.map(\.json)) }
+            if hasReviews { f["reviews"] = reviews }
             f["model"] = base["model"]
             f["agentId"] = base["agentId"] ?? "exec"
             if let t = base["thinkingLevel"] { f["thinkingLevel"] = t }
