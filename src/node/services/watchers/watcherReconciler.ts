@@ -111,6 +111,17 @@ function wakeLines(lines: readonly string[]): { lines: string[]; dropped: number
   return { lines: kept, dropped: lines.length - kept.length };
 }
 
+/** The watcher's owed match wake a new match merges into: not one a delivery in flight offers. */
+function owedMatchIndex(
+  wakes: readonly WatcherWake[],
+  watcher: string,
+  offered: ReadonlySet<string>
+): number {
+  return wakes.findIndex(
+    (wake) => wake.kind === "match" && wake.watcher === watcher && !offered.has(wake.id)
+  );
+}
+
 /** Drops the oldest owed lines past the workspace cap, counting them in their wake's dropped. */
 function capOwedLines(wakes: WatcherWake[]): void {
   let excess = wakes.reduce((total, wake) => total + wake.lines.length, 0) - MAX_OWED_LINES;
@@ -625,18 +636,12 @@ export class WatcherReconciler {
     extraDropped = 0
   ): Promise<void> {
     await this.deps.store.update(workspaceId, (file) => {
-      const now = this.now();
-      const offered = this.delivering.get(workspaceId);
-      const index =
-        kind === "match"
-          ? file.wakes.findIndex(
-              (wake) =>
-                wake.kind === "match" && wake.watcher === record.name && !offered?.has(wake.id)
-            )
-          : -1;
-      const bounded = wakeLines([...(file.wakes[index]?.lines ?? []), ...lines]);
-      const wake = newWake(record, kind, bounded.lines, now, {
-        dropped: (file.wakes[index]?.dropped ?? 0) + bounded.dropped + extraDropped,
+      const offered = this.delivering.get(workspaceId) ?? new Set<string>();
+      const index = kind === "match" ? owedMatchIndex(file.wakes, record.name, offered) : -1;
+      const merged = file.wakes[index] ?? { lines: [], dropped: 0 };
+      const bounded = wakeLines([...merged.lines, ...lines]);
+      const wake = newWake(record, kind, bounded.lines, this.now(), {
+        dropped: merged.dropped + bounded.dropped + extraDropped,
       });
       if (index === -1) file.wakes.push(wake);
       else file.wakes[index] = wake;
