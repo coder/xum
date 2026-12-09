@@ -96,6 +96,7 @@ import {
   resultCallId,
   STEP_TEXTS,
   stripsThinking,
+  SYSTEM,
   userRowEntries,
   userTextsOf,
   type ChatHistory,
@@ -274,6 +275,31 @@ function checkRebuilds(
       !(boundary.thinking === "whole" && thinkingRemovedAsWhole(actual, boundary.entries))
     )
       return verdict;
+  }
+  return pass;
+}
+
+/** Every string a value holds, in order. */
+const textsOf = (value: unknown): string[] =>
+  typeof value === "string"
+    ? [value]
+    : Array.isArray(value)
+      ? value.flatMap(textsOf)
+      : typeof value === "object" && value !== null
+        ? Object.values(value).flatMap(textsOf)
+        : [];
+
+/** L3's system clause: every request the chat sent carries its instruction text (SYSTEM). */
+function checkSystemSections(plan: ChatPlan, observations: readonly Observation[]): Verdict {
+  for (const [t, bodies] of runOf(observations).sent) {
+    for (const [j, body] of bodies.entries()) {
+      if (!textsOf(headOf(plan, body).system).join("").includes(SYSTEM))
+        return violation(
+          `sent ${t}`,
+          `request ${j} sends a system section without the chat's instruction text`,
+          L3
+        );
+    }
   }
   return pass;
 }
@@ -1376,10 +1402,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every rebuild, each step the turn ran appears as one assistant message with its text, thinking and calls in the order produced, its thinking as produced or removed as a whole where a thinking-strip receipt applies (a native server tool, or a signature repair); each call has exactly one result right after its message, with the content and the error flag the turn sent; no turn vanishes; and two user rows stay two blocks.",
-    authority: `promptCachePrefix.inTurnVsRebuild.test.ts: "a step that opens with a tool call keeps its own assistant message", and the same error result (:679); messagePipeline.ts: "Restore each assistant row's step boundaries". ${DECIDED} ${LEAD}: thinking is removed as a whole where a thinking-strip receipt applies, a native server tool (D2) or a signature repair.`,
+      "For every rebuild, each step the turn ran appears as one assistant message with its text, thinking and calls in the order produced, its thinking as produced or removed as a whole where a thinking-strip receipt applies (a native server tool, or a signature repair); each call has exactly one result right after its message, with the content and the error flag the turn sent; no turn vanishes; two user rows stay two blocks; and every request carries the chat's instruction text in its system section.",
+    authority: `promptCachePrefix.inTurnVsRebuild.test.ts: "a step that opens with a tool call keeps its own assistant message", and the same error result (:679); messagePipeline.ts: "Restore each assistant row's step boundaries". ${DECIDED} ${LEAD}: thinking is removed as a whole where a thinking-strip receipt applies, a native server tool (D2) or a signature repair. ${LEAD_LATER}: every request carries the chat's instruction text in its system section (the generated chats' instructions are known to the model).`,
     limits:
-      "The system prompt and the tools section are L1's. The tool result content is the content the turn sent, read from its next request.",
+      "Beyond the instruction text, the system prompt and the tools section are L1's. The tool result content is the content the turn sent, read from its next request.",
   },
   histories: generated(
     [
@@ -1415,8 +1441,17 @@ oracleProperty({
   ),
   ...shared,
   model: owedConversations,
-  check: (plan, observations, owed) => checkRebuilds(plan, observations, owed, L3),
+  check: (plan, observations, owed) => {
+    const system = checkSystemSections(plan, observations);
+    return system === pass ? checkRebuilds(plan, observations, owed, L3) : system;
+  },
   calibrations: [
+    {
+      name: "a request with an empty system section",
+      law: L3,
+      history: { constructed: "a model echo of a quoted label (F13)" },
+      corrupt: (trace) => editBody(trace, 1, 0, (body) => ({ ...body, system: [] })),
+    },
     {
       name: "a step that opens with a call merged into the step before",
       law: L3,
