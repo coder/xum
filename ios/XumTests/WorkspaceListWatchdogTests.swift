@@ -134,6 +134,23 @@ struct WorkspaceListWatchdogTests {
         s.stop()
     }
 
+    @Test func heartbeatsCountWhileAReconnectCatchesUp() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        server.send(activity, heartbeat)
+        await settle()
+        changeWhileSilent(server)
+        // The reconnect's catch-up scans the turn that ended meanwhile, and that replay never ends.
+        s.openChat = { _ in AsyncThrowingStream { _ in } }
+        await pass(25, clock)
+        await until { server.opened(activity) == 2 }
+        await pass(30, clock) { server.send(activity, heartbeat) }
+        #expect(server.opened(activity) == 2)
+        #expect(server.opened(metadata) == 2)
+        s.stop()
+    }
+
     @Test func aServerWithoutActivityHeartbeatsKeepsItsStreams() async {
         let server = ListServer()
         let clock = ManualClock()

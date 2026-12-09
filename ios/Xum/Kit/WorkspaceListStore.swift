@@ -44,6 +44,8 @@ final class WorkspaceListStore {
     @ObservationIgnored private let clock: StreamClock
     @ObservationIgnored private let activityStream: WatchedStream
     @ObservationIgnored private let metadataStream: WatchedStream
+    /// The activity list read when the activity stream opened (see `followActivity`).
+    @ObservationIgnored private var catchUp: Task<Void, Never>?
     let actions: WorkspaceActions
 
     /// The web's per-workspace read marker (`workspaceLastRead:<id>`, epoch ms), kept on this
@@ -235,6 +237,7 @@ final class WorkspaceListStore {
     func stop() {
         tasks.forEach { $0.cancel() }
         tasks = []
+        catchUp?.cancel()
         watchers.values.forEach { $0.cancel() }
         watchers = [:]
     }
@@ -355,10 +358,18 @@ final class WorkspaceListStore {
         while !Task.isCancelled {
             // The subscription sends changes only, so a turn that started or ended before it
             // attached shows up only in a list read after that (WorkspaceStore.runActivitySubscription).
-            // Its events wait until that list is applied.
-            let opened: @MainActor @Sendable () async -> Void = { [weak self] in await self?.reconcileActivity() }
+            // Its events wait until that list is applied. The catch-up runs beside the stream rather
+            // than in `opened`, which holds the reading back: its scans can outlast the watchdog's
+            // timeout while healthy heartbeats wait.
+            let opened: @MainActor @Sendable () async -> Void = { [weak self] in
+                guard let self else { return }
+                catchUp = Task { await self.reconcileActivity() }
+            }
             do {
-                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) { await applyActivity(ev) }
+                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) {
+                    await catchUp?.value
+                    await applyActivity(ev)
+                }
             } catch {}
             // A stopped loop leaves the stream to the loop of a restart.
             if Task.isCancelled { return }
