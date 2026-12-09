@@ -18,10 +18,13 @@ struct ChatView: View {
         pickedModel.flatMap { isOffered($0) ? $0 : nil } ?? model.defaultModel
     }
 
-    /// An explicit gateway ID (/model openrouter:...) is used as typed, as the web does, though no
-    /// provider lists it.
+    /// What /model accepts stays picked, as on the web, though the catalog misses it: an explicit
+    /// gateway ID (openrouter:...) or a custom model saved on a provider that only a gateway routes.
     private func isOffered(_ m: String) -> Bool {
-        model.modelChoices.contains(m) || ModelIdentity.explicitGatewayPrefix(m) != nil
+        if model.modelChoices.contains(m) || ModelIdentity.explicitGatewayPrefix(m) != nil { return true }
+        let provider = ModelName.provider(m)
+        let id = String(m.dropFirst(provider.count + 1))
+        return model.providersConfig?[provider]?["models"]?.array?.contains { ModelIdentity.modelEntryId($0) == id } == true
     }
     @State private var thinking: ThinkingLevel = .medium
     /// The user picked an agent, model or thinking level here: the workspace's saved settings

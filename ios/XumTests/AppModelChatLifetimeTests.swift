@@ -11,6 +11,7 @@ private final class Backend: @unchecked Sendable {
     private var down = false
     private var forks = 0
     private var isolation: JSONValue = .null
+    private var projectsDown = false
     private var creates: [JSONValue] = []
 
     var text: String { lock.withLock { stored } }
@@ -18,6 +19,7 @@ private final class Backend: @unchecked Sendable {
     var forkRequests: Int { lock.withLock { forks } }
     var createRequests: [JSONValue] { lock.withLock { creates } }
     func setDefaultIsolation(_ value: JSONValue) { lock.withLock { isolation = value } }
+    func setProjectsDown(_ value: Bool) { lock.withLock { projectsDown = value } }
     func setDown(_ value: Bool) { lock.withLock { down = value } }
 
     private func view() -> String {
@@ -37,6 +39,7 @@ private final class Backend: @unchecked Sendable {
             case "http://a.test/api/projects/listBranches":
                 return (200, #"{"branches":["main"],"recommendedTrunk":"main"}"#)
             case "http://a.test/api/projects/list":
+                if projectsDown { return (503, "{}") }
                 let config = (try? JSONEncoder().encode(JSONValue.object(["defaultIsolation": isolation]))) ?? Data()
                 return (200, #"[["/p/app",\#(String(decoding: config, as: UTF8.self))]]"#)
             case "http://a.test/api/workspace/create":
@@ -162,6 +165,12 @@ struct AppModelChatLifetimeTests {
         #expect(m.path == ["new1"])
 
         backend.setDefaultIsolation(["project": "local", "workspace": "docker"])
+        await #expect(throws: APIError.self) {
+            try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+        }
+        #expect(backend.createRequests.count == 1)
+
+        backend.setProjectsDown(true)
         await #expect(throws: APIError.self) {
             try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
         }

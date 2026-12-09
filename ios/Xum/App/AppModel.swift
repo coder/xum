@@ -980,8 +980,9 @@ final class AppModel {
         let branches = try await c.call("projects/listBranches", ["projectPath": .string(projectPath)])
         var body: [String: JSONValue] = ["projectPath": .string(projectPath), "trunkBranch": .string(branches["recommendedTrunk"]?.string ?? "main"),
                                          "pendingAutoTitle": .bool(message != nil)]
-        let projects = try? await c.call("projects/list", nil)
-        let project = projects?.array?.first { $0[0]?.string == projectPath }?[1]
+        // A failed lookup must not read as "no default": creating anyway could leave the project's runtime.
+        let projects = try await c.call("projects/list", nil)
+        let project = projects.array?.first { $0[0]?.string == projectPath }?[1]
         let isolation = project?["defaultIsolation"] ?? serverConfig?["defaultIsolation"]
         switch (isolation?["project"]?.string ?? "local", isolation?["workspace"]?.string ?? "worktree") {
         case ("local", "none"): body["runtimeConfig"] = ["type": "local"]
