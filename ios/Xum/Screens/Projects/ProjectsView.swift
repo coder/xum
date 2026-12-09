@@ -47,8 +47,11 @@ struct ProjectsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Button("Delete Project", role: .destructive) {
-                    // An alert button cannot be disabled by the field, so a mismatch is a no-op.
-                    guard typed == c.project.name else { return }
+                    // An alert button cannot be disabled by the field, so a mismatch only says why.
+                    guard typed == c.project.name else {
+                        error = "Type \"\(c.project.name)\" to delete the project and its workspaces."
+                        return
+                    }
                     Task { await remove(c.project, force: true) }
                 }
                 Button("Cancel", role: .cancel) {}
@@ -83,6 +86,7 @@ struct ProjectsView: View {
                     .surfaceListRow(minHeight: 60)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) { Task { await startRemove(p) } } label: { Label("Remove", systemImage: "trash") }
+                            .tint(XumColor.destructive)
                     }
                     .contextMenu {
                         Button { model.sheet = .newChat(projectPath: p.path) } label: { Label("New Chat", systemImage: "square.and.pencil") }

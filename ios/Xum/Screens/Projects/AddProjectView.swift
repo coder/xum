@@ -159,7 +159,7 @@ struct AddProjectView: View {
                                                        repoName: ProjectManagement.repoName(repoUrl))
             if !target.isEmpty { Text("Will clone to \(target)") }
         }
-        if let cloneOutput {
+        if let cloneOutput, working || !cloneOutput.isEmpty {
             Section {
                 ScrollView {
                     Text(cloneOutput.isEmpty ? "Starting clone…" : cloneOutput)
@@ -254,6 +254,10 @@ struct ServerFolderPicker: View {
                 ErrorAlertBox(message: error)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
+                if folder == nil {
+                    // The start folder (often the default project folder) may not exist yet.
+                    Section { row("Home Folder", systemImage: "house") { open("~") } }
+                }
             }
             if let folder {
                 Section {
