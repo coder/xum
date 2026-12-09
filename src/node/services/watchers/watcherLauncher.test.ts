@@ -6,12 +6,13 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import {
-  type BackgroundProcessManager,
+  BackgroundProcessManager,
   SPAWN_REFUSED_WHILE_SEALED_ERROR,
 } from "@/node/services/backgroundProcessManager";
 
 import { WATCHER_FILTER_LINE_MAX_CHARS } from "./watcherFilter";
 import { watcherHostRefusal, WatcherLauncher, type WatcherLauncherDeps } from "./watcherLauncher";
+import { WatcherReconciler } from "./watcherReconciler";
 import { WatcherStore, type WatcherArmInput, type WatcherRecord } from "./watcherStore";
 
 const WORKSPACE = "ws-launch";
@@ -228,5 +229,43 @@ describe("WatcherLauncher", () => {
       ok: false,
       error: "config unreadable",
     });
+  });
+
+  test("a running watcher gets its secrets in its env, and watchers.json never holds them", async () => {
+    const manager = new BackgroundProcessManager(path.join(root, "bg"));
+    const reconciler = new WatcherReconciler({
+      store,
+      processes: manager,
+      launcher: new WatcherLauncher(launcherDeps(manager.spawn.bind(manager))),
+      workspaceState: () => "active",
+    });
+    await reconciler.start();
+    try {
+      await reconciler.arm(WORKSPACE, {
+        ...armInput(),
+        script: 'echo "token=$API_TOKEN"; sleep 30',
+      });
+      const record = (await store.read(WORKSPACE)).watchers[0];
+      const outputDir = record.status.run?.outputDir;
+      expect(outputDir).toBeDefined();
+      const outputLog = path.join(outputDir!, "output.log");
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const output = await fsPromises.readFile(outputLog, "utf8").catch(() => "");
+        if (output.includes(`token=${SECRET_VALUE}`)) break;
+        await Bun.sleep(10);
+      }
+      expect(await fsPromises.readFile(outputLog, "utf8")).toContain(`token=${SECRET_VALUE}`);
+
+      const saved = await fsPromises.readFile(
+        path.join(root, "sessions", WORKSPACE, "watchers.json"),
+        "utf8"
+      );
+      expect(saved).toContain('"name": "ci"');
+      expect(saved).not.toContain(SECRET_VALUE);
+      expect(saved).not.toContain("API_TOKEN");
+    } finally {
+      reconciler.dispose();
+      await manager.terminateAll();
+    }
   });
 });

@@ -5,6 +5,7 @@ import {
   createHarness,
   T0,
   setUpTempRoot,
+  waitFor,
   WORKSPACE,
 } from "./watcherReconciler.testHarness";
 import { WATCHER_MAX_FAILURES } from "./watcherRunPolicy";
@@ -93,6 +94,204 @@ describe("WatcherReconciler runs", () => {
     expect(after.processes.orphanKills).toEqual(["bash_ci_1", "bash_ci_1"]);
     expect(after.launches).toEqual(["bash_ci_2"]);
     expect(after.processes.terminated).toEqual([]);
+  });
+
+  test("a stop whose orphan's id another workspace's run now holds keeps the watcher until its record proves the run ended", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    after.processes.procs.set("bash_ci_1", {
+      workspaceId: "ws-2",
+      status: "running",
+      outputDir: "/elsewhere/ws-2/bash_ci_1",
+      watcher: { name: "ci", generation: 1 },
+      startTime: T0,
+    });
+    after.processes.orphanOutcomes.push("unknown");
+    expect(await after.reconciler.stop(WORKSPACE, "ci")).toBe(true);
+
+    expect((await after.store.read(WORKSPACE)).watchers.map((watcher) => watcher.name)).toEqual([
+      "ci",
+    ]);
+    expect(after.processes.terminated).toEqual([]);
+  });
+
+  test("a stop whose old run may still be up keeps the watcher until a later pass proves the run ended", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    after.processes.orphanOutcomes.push("unknown", "settled");
+    expect(await after.reconciler.stop(WORKSPACE, "ci")).toBe(true);
+
+    const [kept] = (await after.store.read(WORKSPACE)).watchers;
+    expect(kept.status.run?.processId).toBe("bash_ci_1");
+    expect(await after.store.readScript(WORKSPACE, kept.spec)).toBe("echo hi");
+    expect(after.timeline).toEqual([]);
+
+    await after.reconciler.reconcile(WORKSPACE);
+    expect(after.processes.orphanKills).toEqual(["bash_ci_1", "bash_ci_1"]);
+    expect((await after.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(after.launches).toEqual([]);
+    expect(after.timeline).toEqual(["completed: stopped"]);
+  });
+
+  test("re-arming a watcher whose stop could not prove its old run ended starts no second run", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    after.processes.orphanOutcomes.push("unknown", "unknown", "unknown", "settled");
+    await after.reconciler.stop(WORKSPACE, "ci");
+    await after.reconciler.arm(WORKSPACE, { ...armInput(), script: "echo new" });
+    expect(after.launches).toEqual([]);
+
+    await after.reconciler.reconcile(WORKSPACE);
+    expect(after.launches).toEqual(["bash_ci_2"]);
+  });
+
+  test("a run that the shutdown kills while a pass is in flight is not counted as failed", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+    const getProcess = h.processes.getProcess.bind(h.processes);
+    h.processes.getProcess = async (processId) => {
+      onAsked();
+      await held;
+      return getProcess(processId);
+    };
+
+    const pass = h.reconciler.reconcile(WORKSPACE);
+    await asked;
+    // Shutdown disposes the reconciler first, then its SIGTERM ends the run.
+    h.reconciler.dispose();
+    h.processes.exit("bash_ci_1", 143);
+    release();
+    await pass;
+
+    const [record] = (await h.store.read(WORKSPACE)).watchers;
+    expect(record.status.failures).toBe(0);
+    expect(record.status.lastExit).toBeUndefined();
+    expect(h.launches).toEqual(["bash_ci_1"]);
+  });
+
+  test("a pass that a shutdown overtakes while it reads the watchers starts no run and arms no timer", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 10 }));
+    h.setNow(T0 + 10_000);
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+    const read = h.store.read.bind(h.store);
+    h.store.read = async (workspaceId) => {
+      onAsked();
+      await held;
+      return read(workspaceId);
+    };
+
+    const pass = h.reconciler.reconcile(WORKSPACE);
+    await asked;
+    h.reconciler.dispose();
+    release();
+    await pass;
+
+    expect(h.launches).toEqual([]);
+    expect(h.timers.size).toBe(0);
+  });
+
+  test("process changes during a slow pass ask for one more pass, not one each", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+    const read = h.store.read.bind(h.store);
+    let hold = true;
+    h.store.read = async (workspaceId) => {
+      if (hold) {
+        hold = false;
+        onAsked();
+        await held;
+      }
+      return read(workspaceId);
+    };
+    let passes = 0;
+    const reconcile = h.reconciler.reconcile.bind(h.reconciler);
+    h.reconciler.reconcile = (workspaceId) => {
+      passes++;
+      return reconcile(workspaceId);
+    };
+
+    h.reconciler.poke(WORKSPACE);
+    await asked;
+    for (let change = 0; change < 10; change++) {
+      h.reconciler.poke(WORKSPACE);
+      await Bun.sleep(0);
+    }
+    release();
+    await waitFor(() => Promise.resolve(passes >= 2));
+    await Bun.sleep(50);
+
+    expect(passes).toBe(2);
+  });
+
+  test("start() finds the watchers saved before a restart and starts them again", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    await after.reconciler.start();
+    try {
+      await waitFor(() => Promise.resolve(after.launches.length === 1));
+      expect(after.launches).toEqual(["bash_ci_2"]);
+    } finally {
+      after.reconciler.dispose();
+    }
+  });
+
+  test("a scheduled check runs at its due time without another pass being asked for", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 10 }));
+      const due = [...h.timers].find((timer) => timer.ms === 10_000);
+      expect(due).toBeDefined();
+
+      h.setNow(T0 + 10_000);
+      due!.fn();
+      await waitFor(() => Promise.resolve(h.launches.length === 1));
+      expect(h.launches).toEqual(["bash_ci_1"]);
+    } finally {
+      h.reconciler.dispose();
+    }
+  });
+
+  test("a scheduled check's exit is counted within a second, though nothing reports it", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 60 }));
+      h.setNow(T0 + 60_000);
+      await h.reconciler.reconcile(WORKSPACE);
+      expect(h.launches).toEqual(["bash_ci_1"]);
+
+      // Without a monitor the process manager emits no event when the run exits.
+      h.processes.exit("bash_ci_1", 0);
+      const poll = [...h.timers].find((timer) => timer.ms <= 1_000);
+      expect(poll).toBeDefined();
+      h.setNow(T0 + 61_000);
+      poll!.fn();
+      // The exit clears the run before it sets the next run's time: wait for both.
+      const dueBefore = new Date(T0 + 60_000).toISOString();
+      await waitFor(async () => {
+        const { status } = (await h.store.read(WORKSPACE)).watchers[0];
+        return status.run == null && status.nextRunAt !== dueBefore;
+      });
+      const [record] = (await h.store.read(WORKSPACE)).watchers;
+      expect(record.status.nextRunAt).toBe(new Date(T0 + 121_000).toISOString());
+    } finally {
+      h.reconciler.dispose();
+    }
   });
 
   test("restarts that refuse or kill a kept-alive watcher's runs never count as failed runs", async () => {
@@ -194,6 +393,25 @@ describe("WatcherReconciler runs", () => {
     expect(observed).toEqual([2, 4, 8]);
   });
 
+  test("archive pauses a watcher and stops its run; unarchive resumes it", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    h.workspace.state = "archived";
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    const [archived] = (await h.store.read(WORKSPACE)).watchers;
+    expect(archived.status).toMatchObject({ state: "paused", pausedBy: "archive" });
+
+    h.workspace.state = "active";
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.launches).toEqual(["bash_ci_1", "bash_ci_2"]);
+    const [resumed] = (await h.store.read(WORKSPACE)).watchers;
+    expect(resumed.status.state).toBe("active");
+    expect(resumed.status.pausedBy).toBeUndefined();
+  });
+
   test("arming the same name replaces the watcher and stops its old run", async () => {
     const h = createHarness();
     await h.reconciler.arm(WORKSPACE, armInput());
@@ -241,5 +459,32 @@ describe("WatcherReconciler runs", () => {
 
     const [record] = (await h.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(0);
+  });
+
+  test("a pass for a missing workspace leaves its watchers as saved and arms no timer", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 10 }));
+    const saved = await h.store.read(WORKSPACE);
+    expect(h.timers.size).toBe(1);
+
+    h.workspace.state = "missing";
+    h.setNow(T0 + 120_000);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.launches).toEqual([]);
+    expect(h.timers.size).toBe(0);
+    expect(await h.store.read(WORKSPACE)).toEqual(saved);
+  });
+
+  test("task_stop ends the watcher without waking the agent, leaving only a timeline row", async () => {
+    const h = createHarness();
+    await h.reconciler.arm(WORKSPACE, armInput());
+    expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(true);
+    await h.reconciler.reconcile(WORKSPACE);
+
+    expect(h.processes.terminated).toEqual(["bash_ci_1"]);
+    expect((await h.store.read(WORKSPACE)).watchers).toEqual([]);
+    expect(h.timeline).toEqual(["completed: stopped"]);
+    expect(await h.reconciler.stop(WORKSPACE, "ci")).toBe(false);
   });
 });

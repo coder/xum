@@ -67,6 +67,10 @@ const WatcherRunSchema = z
   })
   .strict();
 
+/** Why a watcher ended (see WatcherReconciler.end). */
+const WatcherEndCauseSchema = z.enum(["stopped", "failed", "exited", "script_missing"]);
+export type WatcherEndCause = z.infer<typeof WatcherEndCauseSchema>;
+
 const WatcherStatusSchema = z
   .object({
     state: z.enum(["active", "paused"]),
@@ -85,6 +89,8 @@ const WatcherStatusSchema = z
     matches: z.number().int().nonnegative().default(0),
     /** The process of the current run; kept so a crash orphan can be killed after a restart. */
     run: WatcherRunSchema.optional(),
+    /** An end that could not prove its run's process ended: a later pass finishes it. */
+    ending: z.object({ cause: WatcherEndCauseSchema }).strict().optional(),
   })
   .strict();
 
@@ -125,7 +131,7 @@ export interface WatchersFile {
 /** What arming sets; the rest of the status is kept from the replaced watcher or starts empty. */
 export type ArmedStatusInput = Omit<
   WatcherStatus,
-  "generation" | "run" | "matches" | "wakeTimes" | "wakes"
+  "generation" | "run" | "ending" | "matches" | "wakeTimes" | "wakes"
 >;
 /** A watcher as the bash tool arms it; the store adds the script file name and the arm time. */
 export interface WatcherArmInput {

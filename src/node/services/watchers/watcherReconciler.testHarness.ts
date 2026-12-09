@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,7 +7,7 @@ import { afterEach, beforeEach } from "bun:test";
 
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 
-import { WatcherReconciler } from "./watcherReconciler";
+import { WatcherReconciler, type WatcherWorkspaceState } from "./watcherReconciler";
 import { WatcherStore, type WatcherArmInput } from "./watcherStore";
 
 export const WORKSPACE = "ws-1";
@@ -25,7 +26,7 @@ type FakeProcess = Pick<
 >;
 
 /** The BackgroundProcessManager surface the reconciler uses, with processes the test drives. */
-class FakeProcesses {
+class FakeProcesses extends EventEmitter {
   readonly procs = new Map<string, FakeProcess>();
   readonly terminated: string[] = [];
   /** Ids whose spawn record an orphan kill went to. */
@@ -77,11 +78,23 @@ export interface Harness {
   /** Launch failures to return, in order, before launches succeed again. */
   launchFailures: Array<"refused" | "script-missing">;
   setNow(ms: number): void;
+  workspace: { state: WatcherWorkspaceState };
+  /** "watcher.ended" rows as `<status>: <reason>`. */
+  timeline: string[];
   /** Timers the reconciler armed and has not cancelled; a test fires them. */
   timers: Set<{ fn: () => void; ms: number }>;
 }
 
 let root: string;
+
+/** The match listener records asynchronously and has no completion signal. */
+export async function waitFor(condition: () => Promise<boolean>, attempts = 100): Promise<void> {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (await condition()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("condition not reached");
+}
 
 /** Gives each test of the calling file a fresh temp dir; call it once at the file's top level. */
 export function setUpTempRoot(): void {
@@ -98,6 +111,8 @@ export function createHarness(): Harness {
   const processes = new FakeProcesses();
   const launches: string[] = [];
   const launchFailures: Harness["launchFailures"] = [];
+  const workspace: Harness["workspace"] = { state: "active" };
+  const timeline: string[] = [];
   let now = T0;
   const timers = new Set<{ fn: () => void; ms: number }>();
   const reconciler = new WatcherReconciler({
@@ -121,6 +136,14 @@ export function createHarness(): Harness {
         return { ok: true, processId, outputDir };
       },
     },
+    workspaceState: () => workspace.state,
+    timeline: {
+      record: (_workspaceId, draft) => {
+        if (draft.kind === "watcher.ended") {
+          timeline.push(`${draft.status ?? "none"}: ${draft.data?.reason ?? "none"}`);
+        }
+      },
+    },
     clock: {
       nowMs: () => now,
       setTimer: (fn, ms) => {
@@ -136,6 +159,8 @@ export function createHarness(): Harness {
     processes,
     launches,
     launchFailures,
+    workspace,
+    timeline,
     setNow: (ms) => {
       now = ms;
     },

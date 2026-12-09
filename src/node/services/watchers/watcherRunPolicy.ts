@@ -1,6 +1,12 @@
 import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 
-import type { WatcherSpec, WatcherStatus, WatchersFile } from "./watcherStore";
+import type {
+  WatcherEndCause,
+  WatcherRecord,
+  WatcherSpec,
+  WatcherStatus,
+  WatchersFile,
+} from "./watcherStore";
 
 export const WATCHER_MAX_FAILURES = 5;
 const MAX_BACKOFF_SECS = 3600;
@@ -9,8 +15,10 @@ const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
 const KEEP_ALIVE_HEALTHY_MS = 60_000;
 /** A run Xum itself stopped or refused (a session cleanup, shutdown) is tried again this soon. */
 export const INTERRUPTED_RETRY_MS = 5_000;
+/** A scheduled check has no monitor, so nothing reports its exit: a pass polls it this often. */
+const SCHEDULED_RUN_EXIT_POLL_MS = 1_000;
 
-export type WatcherEndCause = "failed" | "exited" | "script_missing";
+export type { WatcherEndCause };
 
 export function iso(ms: number): string {
   return new Date(ms).toISOString();
@@ -38,6 +46,18 @@ export function keptAliveHealthy(spec: WatcherSpec, upMs: number): boolean {
 export function nextRunDelaySecs(spec: WatcherSpec, ok: boolean, failures: number): number {
   const base = spec.everySecs ?? KEEP_ALIVE_BACKOFF_BASE_SECS;
   return ok ? base : Math.max(base, Math.min(base * 2 ** failures, MAX_BACKOFF_SECS));
+}
+
+/** When a watcher next needs a pass: its due run, or the next exit poll of a scheduled run. */
+export function watcherDueAt(watcher: WatcherRecord, now: number): number[] {
+  if (watcher.status.state !== "active") return [];
+  if (watcher.status.run == null) return [Date.parse(watcher.status.nextRunAt)];
+  return watcher.spec.everySecs != null ? [now + SCHEDULED_RUN_EXIT_POLL_MS] : [];
+}
+
+/** An end the agent did not ask for and its script did not choose. */
+export function endedByFault(cause: WatcherEndCause): boolean {
+  return cause === "failed" || cause === "script_missing";
 }
 
 export function applyStatusPatch(
