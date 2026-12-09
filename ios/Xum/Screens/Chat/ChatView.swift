@@ -57,6 +57,8 @@ struct ChatView: View {
     @State private var pickedSlash: String?
     /// The composer text right after an inline `$skill` pick: its menu stays closed until the text changes.
     @State private var pickedInline: String?
+    /// `@file` completions for the active token in the composer.
+    @State private var fileCompletions = FileCompletionLoader()
     @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
@@ -871,10 +873,15 @@ struct ChatView: View {
                     .id(question.toolCallId)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { questionCardHeight = $0 }
                 }
-                let slash = pickedSlash == store.draft.text ? [] : SlashCommands.suggestions(store.draft.text, skills: store.skills, plugins: store.pluginCommands)
                 let text = store.draft.text
-                let inlineToken = slash.isEmpty && pickedInline != text ? cursorOffset(in: text).flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
+                let caret = cursorOffset(in: text)
+                let fileScope = FileCompletions.Scope.workspace(workspaceId)
+                let fileToken = caret.flatMap { FileCompletions.token(in: text, cursor: $0) }
+                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
+                let inlineToken = fileToken == nil && pickedInline != text ? caret.flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
                 let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
+                let slash = fileToken == nil && inlineToken == nil && pickedSlash != text
+                    ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands) : []
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     selection: $composerSelection,
@@ -900,15 +907,21 @@ struct ChatView: View {
                     focusRequester: composerFocus,
                     onContext: { openInfo() }
                 )
+                .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
+                    fileCompletions.setClient(model.servers.currentClient)
+                    await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
+                }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
                 // The menu covers the docks and scrolls in the room left above the composer: a
                 // menu in the stack pushed the composer behind the keyboard on the open Duo.
                 .menuAbove {
                     let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
-                    if !slash.isEmpty {
-                        SlashMenu(suggestions: slash, maxHeight: room) { s in
-                            pickedSlash = s.replacement
-                            store.draft.setText(s.replacement)
+                    if let fileToken, !fileRows.isEmpty {
+                        SlashMenu(suggestions: fileRows, maxHeight: room) { s in
+                            let picked = FileCompletions.apply(s, token: fileToken, to: text)
+                            fileCompletions.clear()
+                            store.draft.setText(picked.text)
+                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
                         }
                     } else if let inlineToken, !inlineRows.isEmpty {
                         SlashMenu(suggestions: inlineRows, maxHeight: room) { s in
@@ -916,6 +929,11 @@ struct ChatView: View {
                             pickedInline = picked.text
                             store.draft.setText(picked.text)
                             composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                        }
+                    } else if !slash.isEmpty {
+                        SlashMenu(suggestions: slash, maxHeight: room) { s in
+                            pickedSlash = s.replacement
+                            store.draft.setText(s.replacement)
                         }
                     }
                 }

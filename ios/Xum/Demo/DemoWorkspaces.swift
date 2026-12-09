@@ -136,6 +136,8 @@ extension DemoServer {
         case "workspace/truncateHistory": return truncateHistory(id)
         case "workspace/replaceChatHistory": return appendBoundary(id, body)
         case "workspace/getPlanContent": return planContent(id)
+        case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
+        case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
         case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
         case "workspace/getAdditionalSystemContext": return id.map { .ok(state.systemContext[$0] ?? ["content": "", "enabled": true]) } ?? .badRequest
@@ -328,6 +330,31 @@ extension DemoServer {
         guard let id, let workspace = state.workspace(id) else { return Self.workspaceNotFound }
         let project = workspace["projectName"]?.string ?? ""
         return .failure(.string("Plan file not found at \(Self.home)/.xum/plans/\(project)/\(workspace["name"]?.string ?? id).md"))
+    }
+
+    private func fileCompletions(workspaceId: String? = nil, projectPath: String? = nil, body: JSONValue?) -> Reply {
+        guard let query = body?["query"]?.string else { return .badRequest }
+        let limit = max(1, min(50, body?["limit"]?.int ?? FileCompletions.defaultLimit))
+        let resolvedProject: String?
+        if let workspaceId {
+            guard let workspace = state.workspace(workspaceId) else { return .ok(["paths": []]) }
+            resolvedProject = workspace["projectPath"]?.string
+        } else {
+            guard let projectPath else { return .badRequest }
+            resolvedProject = projectPath
+        }
+        guard let resolvedProject else { return .ok(["paths": []]) }
+        var seen = Set<String>()
+        var all: [String] = []
+        for ws in state.workspaces where ws["projectPath"]?.string == resolvedProject {
+            guard let id = ws["id"]?.string else { continue }
+            for file in state.fixtures.changes[id]?["files"]?.array ?? [] {
+                if let path = file["path"]?.string, seen.insert(path).inserted { all.append(path) }
+            }
+        }
+        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let matched = needle.isEmpty ? all : all.filter { $0.lowercased().contains(needle) }
+        return .ok(["paths": .array(matched.prefix(limit).map(JSONValue.string))])
     }
 
     /// The three `git` scripts the app runs (the list's diff badge, the Changes list, one file's

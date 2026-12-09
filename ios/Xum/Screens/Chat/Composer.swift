@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// on regular width.
 struct Composer: View {
     @Binding var text: String
-    /// The caret, for the inline `$skill` menu.
+    /// The caret, for the inline `$skill` and `@file` menus.
     var selection: Binding<TextSelection?>?
     @Binding var agent: String
     @Binding var modelId: String
