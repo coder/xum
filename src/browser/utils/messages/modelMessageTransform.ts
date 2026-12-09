@@ -88,15 +88,13 @@ export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
       // Only add sentinel if there's NO user message following
       // If user message follows, it provides the continuation context itself
       if (!nextMsg || nextMsg.role !== "user" || msg.metadata.interruptedSentinelSent === true) {
+        // Request-only: the sentinel is never persisted, shown or counted (token counts read the
+        // built model messages), and nothing on the request path reads row metadata from it, so
+        // it carries none.
         result.push({
           id: interruptedSentinelId(msg.id),
           role: "user",
           parts: [{ type: "text", text: "[CONTINUE]" }],
-          metadata: {
-            timestamp: msg.metadata.timestamp,
-            // Mark as synthetic so it can be identified if needed
-            synthetic: true,
-          },
         });
       }
     }

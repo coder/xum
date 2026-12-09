@@ -708,8 +708,6 @@ describe("modelMessageTransform", () => {
       expect(result[2].id).toBe("interrupted-assistant-1");
       expect(result[2].role).toBe("user");
       expect(result[2].parts).toEqual([{ type: "text", text: "[CONTINUE]" }]);
-      expect(result[2].metadata?.synthetic).toBe(true);
-      expect(result[2].metadata?.timestamp).toBe(2000);
     });
 
     it("should not insert sentinel for non-partial assistant messages", () => {
