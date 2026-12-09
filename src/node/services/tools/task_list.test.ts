@@ -7,6 +7,7 @@ import { createTaskListTool } from "./task_list";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
 import { Config, type Workspace } from "@/node/config";
 import type { TaskService } from "@/node/services/taskService";
+import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { AgentTaskStatus } from "@/node/services/taskWorkspaceSeam";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type {
@@ -106,6 +107,29 @@ describe("task_list tool", () => {
     expect(listDescendantAgentTasks).toHaveBeenCalledWith("root-workspace", {
       excludeWorkflowTasks: true,
     });
+  });
+
+  it("lists a paused watcher as interrupted, apart from its running ones", async () => {
+    using tempDir = new TestTempDir("test-task-list-watchers");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });
+    const taskService = { listDescendantAgentTasks: mock(() => []) } as unknown as TaskService;
+    const watcher = (name: string, state: "active" | "paused") => ({
+      name,
+      spec: { createdAt: "2026-12-01T00:00:00.000Z" },
+      status: { state },
+    });
+    const watchers = {
+      list: mock(() => Promise.resolve([watcher("ci", "active"), watcher("deploy", "paused")])),
+    } as unknown as NonNullable<ToolConfiguration["watchers"]>;
+    const tool = createTaskListTool({ ...baseConfig, taskService, watchers });
+
+    const byDefault: unknown = await Promise.resolve(tool.execute!({}, mockToolCallOptions));
+    const interrupted: unknown = await Promise.resolve(
+      tool.execute!({ statuses: ["interrupted"] }, mockToolCallOptions)
+    );
+
+    expect(taskIds(byDefault)).toEqual(["watch:ci"]);
+    expect(taskIds(interrupted)).toEqual(["watch:deploy"]);
   });
 
   it("passes through provided statuses", async () => {

@@ -25,7 +25,7 @@ import {
 } from "@/node/services/taskHandleStore";
 
 import { buildWorkflowProgressSummary } from "./workflowProgress";
-import { toBashTaskId } from "./taskId";
+import { toBashTaskId, toWatcherTaskId } from "./taskId";
 import {
   parseToolResult,
   requireTaskService,
@@ -420,6 +420,26 @@ function executeInstanceScope(
   );
 }
 
+/** This workspace's durable watchers, as `watch:<name>` rows: running until ended, or paused. */
+async function listWatcherTasks(
+  config: ToolConfiguration,
+  workspaceId: string,
+  statuses: readonly string[]
+) {
+  if (config.watchers == null) return [];
+  const watchers = await config.watchers.list(workspaceId);
+  return watchers
+    .map((watcher) => ({
+      taskId: toWatcherTaskId(watcher.name),
+      status: watcher.status.state === "paused" ? ("interrupted" as const) : ("running" as const),
+      parentWorkspaceId: workspaceId,
+      title: watcher.name,
+      createdAt: watcher.spec.createdAt,
+      depth: 1,
+    }))
+    .filter((row) => statuses.includes(row.status));
+}
+
 export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_list.description,
@@ -619,6 +639,8 @@ export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
           });
         }
       }
+
+      tasks.push(...(await listWatcherTasks(config, workspaceId, statuses)));
 
       return parseToolResult(
         TaskListToolResultSchema,

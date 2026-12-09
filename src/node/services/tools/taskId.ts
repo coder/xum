@@ -39,3 +39,9 @@ const WATCHER_TASK_ID_PREFIX = "watch:";
 export function toWatcherTaskId(name: string): string {
   return `${WATCHER_TASK_ID_PREFIX}${name}`;
 }
+
+export function fromWatcherTaskId(taskId: string): string | null {
+  if (!taskId.startsWith(WATCHER_TASK_ID_PREFIX)) return null;
+  const name = taskId.slice(WATCHER_TASK_ID_PREFIX.length);
+  return name.length > 0 ? name : null;
+}
