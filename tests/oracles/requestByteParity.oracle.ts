@@ -27,9 +27,9 @@
  * Stop, a retry after a provider error, a reload).
  *
  * For every chat and every boundary, the rebuilt request is the turn's last sent request (system
- * prompt, tools and every message), then that step's response, then only the new user row ("the
- * next request repeats the last"; "the next turn's rebuild sends the bytes the turn sent",
- * anthropicThinkingReplay.ts). For every turn, each
+ * prompt, tools and every message), then that step's response, then only the user rows that
+ * arrived since that request read history ("the next request repeats the last"; "the next turn's
+ * rebuild sends the bytes the turn sent", anthropicThinkingReplay.ts). For every turn, each
  * request is the one before it plus that step's response and results, except where the turn's
  * thinking-strip receipt removes thinking ("steps only append"). For every rebuild, each step
  * appears as one assistant message with its blocks in produced order (its thinking as produced, or
@@ -50,8 +50,9 @@
  * real SDK providers behind a fake fetch, a real HistoryService, and assemblePromptPayload at each
  * turn's start, and records every body, a reload's build, and every error. Chats mix thinking
  * (signed, redacted, cut by a Stop), text, parallel calls, 21 tool kinds, user images, MCP Apps
- * context and item-id tags, on Anthropic Messages and on OpenAI Responses with `store` unset or
- * false; each turn ends complete, stopped, or with a 500, 529 or 400, and the next begins with a
+ * context and item-id tags, `/workflow` commands between turns (UI-only rows), and rows that
+ * arrive while a request is built, on Anthropic Messages and on OpenAI Responses with `store`
+ * unset or false; each turn ends complete, stopped, or with a 500, 529 or 400, and the next begins with a
  * user row or a resume. Constructed histories put each known break into every campaign.
  *
  * Limits: thinking after an Anthropic native server tool is removed on rebuild for the whole
@@ -78,6 +79,7 @@ import {
   finalResponseEntries,
   headOf,
   isThinking,
+  lateRowEntries,
   repliesOf,
   resolveChat,
   responseEntries,
@@ -187,7 +189,8 @@ type Owed =
 
 /**
  * L1's model: the turn's last sent request (its system prompt, tools section and every
- * message), its last response, then the new user row.
+ * message), its last response, then the rows that arrived since: the one that arrived while the
+ * request was built, then the new user row.
  */
 function owedRepeats(plan: ChatPlan, observations: readonly Observation[]): Owed[] {
   const run = runOf(observations);
@@ -199,6 +202,7 @@ function owedRepeats(plan: ChatPlan, observations: readonly Observation[]): Owed
       entries: [
         ...entriesOf(plan, last),
         ...finalResponseEntries(plan, plan.turns[t - 1]),
+        ...lateRowEntries(plan, t - 1),
         ...userRowEntries(plan, t),
       ],
       head: headOf(plan, last),
@@ -353,7 +357,8 @@ function checkSteps(
  * L3's model: the conversation a rebuild at each boundary must show, from the script: each
  * turn's user row, each step's blocks in produced order with, right after them, the results and
  * tool media the turn sent for its calls (read from the request after the step), the last step's
- * response, and the new user row. A step a provider error cut off never answered is not in it.
+ * response, the row that arrived while the turn's request was built, and the new user row. A step
+ * a provider error cut off never answered is not in it.
  * A thinking-strip receipt may remove thinking as a whole, never one block of it.
  */
 function owedConversations(plan: ChatPlan, observations: readonly Observation[]): Owed[] {
@@ -390,7 +395,7 @@ function owedConversations(plan: ChatPlan, observations: readonly Observation[])
       }
       entries.push(...sent.slice(first));
     }
-    entries.push(...finalResponseEntries(plan, turn));
+    entries.push(...finalResponseEntries(plan, turn), ...lateRowEntries(plan, t));
   }
   return owed;
 }
@@ -428,7 +433,11 @@ function checkNoThrow(plan: ChatPlan, observations: readonly Observation[]): Ver
     if (error !== null) return violation(`build ${turn.index}`, `the build threw ${error}`, L5);
     const started = run.errors.get(turn.index);
     if (started != null)
-      return violation(`turn ${turn.index}`, `the turn did not start: ${String(started)}`, L5);
+      return violation(
+        `turn ${turn.index}`,
+        `the turn did not start: ${JSON.stringify(started)}`,
+        L5
+      );
   }
   return pass;
 }
@@ -449,8 +458,7 @@ const followedBy =
     plan.turns.some((turn, t) => turn.ending.kind === ending && plan.turns[t + 1]?.start === start);
 /** A no-progress poll step: one `task_await` call and nothing else. */
 const isPoll = (step: StepPlan | undefined): boolean =>
-  step !== undefined &&
-  step.parts.length === 1 &&
+  step?.parts.length === 1 &&
   step.parts[0].type === "call" &&
   step.parts[0].call.kind === "task_await";
 const withCalls = (step: StepPlan): boolean => step.parts.some((part) => part.type === "call");
@@ -516,6 +524,9 @@ const STATES: StateTable = {
         withCalls(step) && step.parts.some((p) => p.type === "thinking" || p.type === "text")
     ),
   "OpenAI with store false": (plan) => plan.wire === "openai-store-false",
+  "a row that arrives while the request is built": (plan) =>
+    plan.turns.some((turn) => turn.late !== null),
+  "a /workflow command between turns": (plan) => plan.turns.some((turn) => turn.workflow),
   // The resume sent the sentinel after the partial row, and its reply left no block (F16).
   "a resume that adds no block, then a user row": (plan) =>
     plan.turns.some(
@@ -552,6 +563,8 @@ const turn = (steps: StepHistory[], fields: Partial<TurnHistory> = {}): TurnHist
   start: "message",
   trigger: 0,
   image: false,
+  workflow: false,
+  late: false,
   steps,
   final: { reasoning: "none", text: 0 },
   ending: "complete",
@@ -744,6 +757,36 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       { wire: "openai" }
     ),
   },
+  // The monitor wake gets a lower sequence than the reply its request never held.
+  "a monitor wake while the request is built": {
+    enters: ["a row that arrives while the request is built", "item-id tags"],
+    history: chat([turn([step(["bash"])], { late: true }), turn([], { trigger: 2 })], {
+      tagIds: true,
+    }),
+  },
+  // The wake follows the stopped row, so it is the continuation signal: no [CONTINUE].
+  "a monitor wake while a stopped turn's request is built": {
+    enters: ["a row that arrives while the request is built", "a Stop, then a resume"],
+    history: chat(
+      [
+        turn([step(["bash"], { text: TEXT.plain })], { ending: "stop", late: true }),
+        turn([], { start: "resume" }),
+      ],
+      { wire: "openai" }
+    ),
+  },
+  "a /workflow command between turns": {
+    enters: ["a /workflow command between turns"],
+    history: chat([turn([step(["bash"])]), turn([], { workflow: true, trigger: 2 })]),
+  },
+  // The UI-only rows sit after the stopped row, and the resume still sends [CONTINUE].
+  "a /workflow command before a resume": {
+    enters: ["a /workflow command between turns", "a Stop, then a resume"],
+    history: chat(
+      [turn([step(["bash"])], { ending: "stop" }), turn([], { start: "resume", workflow: true })],
+      { wire: "openai-store-false" }
+    ),
+  },
   // Calibrations run on a history that passes today, so each rejection is the corruption's.
   "MCP results with their server identity": {
     enters: ["an MCP image"],
@@ -895,7 +938,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every chat and every boundary (a new user message, a resume after a Stop, a resume or a new message after a provider error), the first request rebuilt from chat.jsonl has the system prompt and tools section of the last request the turn sent, and its messages are that request's messages, then that request's response (nothing for an empty reply or a provider error), then only the new user row, after the normalization list (cache markers, Anthropic's default caller, the OpenAI reference form).",
+      "For every chat and every boundary (a new user message, a resume after a Stop, a resume or a new message after a provider error), the first request rebuilt from chat.jsonl has the system prompt and tools section of the last request the turn sent, and its messages are that request's messages, then that request's response (nothing for an empty reply or a provider error), then only the user rows that arrived since that request read history (a row that arrived while it was built, then the new user row; no row that exists for the UI only), after the normalization list (cache markers, Anthropic's default caller, the OpenAI reference form).",
     authority: `${AUTHORITY_REPEAT} ${DECIDED} ${LEAD}: L1 compares the system prompt and the tools section too (promptCachePrefix.inTurnVsRebuild.test.ts:375).`,
     limits: `${SERVER_TOOL_LIMIT} An agent or model switch and a tool-set change rebuild the system prompt and tools on purpose, and are not generated. Compaction and a new context window start cold on purpose and are not generated. A live cache hit is not observed.`,
   },
@@ -924,6 +967,8 @@ oracleProperty({
       "a rejected thinking signature",
       "a row over 1 MB",
       "a resume that adds no block, then a user row",
+      "a row that arrives while the request is built",
+      "a /workflow command between turns",
     ],
     Object.keys(CONSTRUCTED).filter((name) => name !== "parallel calls after text (F2)")
   ),
@@ -1045,6 +1090,8 @@ oracleProperty({
       "a Stop, then a user message",
       "tool media",
       "a resume that adds no block, then a user row",
+      "a row that arrives while the request is built",
+      "a /workflow command between turns",
     ],
     [
       "parallel calls after text (F2)",
@@ -1058,6 +1105,10 @@ oracleProperty({
       "a model echo of a quoted label (F13)",
       "an empty reply to a resume, then a user row (F16)",
       "a provider error on a resume, then a user row (F16)",
+      "a monitor wake while the request is built",
+      "a monitor wake while a stopped turn's request is built",
+      "a /workflow command between turns",
+      "a /workflow command before a resume",
     ]
   ),
   ...shared,

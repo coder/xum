@@ -211,6 +211,9 @@ export const TRIGGERS = [
   "Now the next part.",
 ] as const;
 
+/** The row that arrives while a turn's request is built. */
+export const LATE_TEXT = "[bash monitor] A second job finished.";
+
 export interface StepHistory {
   reasoning: Reasoning;
   /** Index into STEP_TEXTS, or -1 for no text before the calls. */
@@ -230,6 +233,10 @@ export interface TurnHistory {
   start: "message" | "resume";
   trigger: number;
   image: boolean;
+  /** A `/workflow` command ran just before the turn: a trigger row and a run card, UI-only rows. */
+  workflow: boolean;
+  /** A user row (a monitor wake) arrives after the turn's request read history, before its reply. */
+  late: boolean;
   steps: StepHistory[];
   final: { reasoning: Reasoning; text: number };
   ending: Ending;
@@ -285,6 +292,9 @@ export interface TurnPlan {
   start: "message" | "resume";
   trigger: string;
   image: boolean;
+  workflow: boolean;
+  /** The text of the row that arrives while the turn's request is built, or null. */
+  late: string | null;
   /** Every step the script holds; the last is the one the ending acts on. */
   steps: StepPlan[];
   ending: EndingPlan;
@@ -432,6 +442,8 @@ export function resolveChat(history: ChatHistory): ChatPlan {
       start,
       trigger: TRIGGERS[turn.trigger],
       image: turn.image,
+      workflow: turn.workflow,
+      late: turn.late ? LATE_TEXT : null,
       steps: [...steps, final],
       ending,
     };
@@ -441,6 +453,8 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     start: "message",
     trigger: "[bash monitor] final wake.",
     image: false,
+    workflow: false,
+    late: null,
     steps: [
       {
         index: 0,
@@ -491,6 +505,14 @@ const turnArbitrary: fc.Arbitrary<TurnHistory> = fc.record({
   start: fc.constantFrom("message" as const, "resume" as const),
   trigger: fc.integer({ min: 0, max: TRIGGERS.length - 1 }),
   image: fc.boolean(),
+  workflow: fc.oneof(
+    { weight: 9, arbitrary: fc.constant(false) },
+    { weight: 1, arbitrary: fc.constant(true) }
+  ),
+  late: fc.oneof(
+    { weight: 4, arbitrary: fc.constant(false) },
+    { weight: 1, arbitrary: fc.constant(true) }
+  ),
   steps: fc.array(stepArbitrary, { maxLength: 3 }),
   final: fc.record({
     reasoning: fc.constantFrom(...REASONINGS),
@@ -790,12 +812,34 @@ export function finalResponseEntries(plan: ChatPlan, turn: TurnPlan): Entry[] {
   return hasText || keptThinking ? entries : [];
 }
 
-/** The history sequence of turn `t`'s user row: every turn writes its user row, then one assistant row. */
-export function userRowSequence(plan: ChatPlan, t: number): number {
+/**
+ * The history sequences turn `t` writes, in order: the workflow command's two rows, its user row,
+ * the row that arrives while its request is built, then its reply's row (whose sequence stays
+ * taken when an empty errored reply is deleted).
+ */
+function rowSequences(plan: ChatPlan, t: number): { user: number; late: number } {
   let sequence = 0;
-  for (const turn of plan.turns.slice(0, t)) sequence += turn.start === "message" ? 2 : 1;
-  return sequence;
+  for (const turn of plan.turns.slice(0, t)) {
+    sequence += (turn.workflow ? 2 : 0) + (turn.start === "message" ? 1 : 0);
+    sequence += (turn.late === null ? 0 : 1) + 1;
+  }
+  const turn = plan.turns[t];
+  const user = sequence + (turn.workflow ? 2 : 0);
+  return { user, late: user + (turn.start === "message" ? 1 : 0) };
 }
+
+/**
+ * A user row's text block. The item-id tag goes last ("user messages end with an `[id: ...]`
+ * marker", turnContextAssembler.ts), and names the row's history sequence.
+ */
+function userTextEntry(plan: ChatPlan, text: string, sequence: number): Entry {
+  return textEntry(plan, [text, ...(plan.tagIds ? [`[id: ${sequence}]`] : [])].join("\n"));
+}
+
+const textEntry = (plan: ChatPlan, text: string): Entry => ({
+  role: "user",
+  block: plan.wire === "anthropic" ? { type: "text", text } : { type: "input_text", text },
+});
 
 /**
  * True when the row a stopped or failed turn left reaches the next request. A failed request
@@ -821,46 +865,49 @@ function rowReachesRequest(plan: ChatPlan, turn: TurnPlan): boolean {
 /**
  * The entries turn `t`'s user row adds: on the chat's first row only, the MCP Apps context as a
  * block of its own (it stays on the row it first rode on, decision D4, and user messages that
- * meet stay apart, D8); then its text (the item-id tag last, "user messages end with an
- * `[id: ...]` marker", turnContextAssembler.ts), then its image. A resume adds no row; where the partial row it
- * continues reaches the request, the request ends with the continuation sentinel after it ("Add
- * [CONTINUE] sentinel to partial messages by inserting a user message", modelMessageTransform.ts),
- * untagged because it has no history sequence.
+ * meet stay apart, D8); then its text, then its image. The rows a `/workflow` command wrote
+ * before it add nothing: they "exist for the UI only and must never reach a provider request"
+ * (modelHiddenMessages.ts). A resume adds no row; where the partial row it continues reaches the
+ * request and no user row follows it, the request ends with the continuation sentinel after it
+ * ("Add [CONTINUE] sentinel to partial messages by inserting a user message", "If user message
+ * follows, it provides the continuation context itself", modelMessageTransform.ts), untagged
+ * because it has no history sequence.
  */
 export function userRowEntries(plan: ChatPlan, t: number): Entry[] {
   const turn = plan.turns[t];
-  const anthropic = plan.wire === "anthropic";
   if (turn.start !== "message") {
-    if (!rowReachesRequest(plan, plan.turns[t - 1])) return [];
-    const text = "[CONTINUE]";
-    return [
-      { role: "user", block: anthropic ? { type: "text", text } : { type: "input_text", text } },
-    ];
+    const previous = plan.turns[t - 1];
+    if (!rowReachesRequest(plan, previous) || previous.late !== null) return [];
+    return [textEntry(plan, "[CONTINUE]")];
   }
-  const text = [turn.trigger, ...(plan.tagIds ? [`[id: ${userRowSequence(plan, t)}]`] : [])].join(
-    "\n"
-  );
-  const textEntry = (body: string): Entry => ({
-    role: "user",
-    block: anthropic ? { type: "text", text: body } : { type: "input_text", text: body },
-  });
   const entries: Entry[] = [
     // The context stays on the row it first rode on (D4), as its own block or item (D8).
-    ...(plan.appContext && t === 0 ? [textEntry(appContextText())] : []),
-    textEntry(text),
+    ...(plan.appContext && t === 0 ? [textEntry(plan, appContextText())] : []),
+    userTextEntry(plan, turn.trigger, rowSequences(plan, t).user),
   ];
   if (turn.image) {
     entries.push({
       role: "user",
-      block: anthropic
-        ? {
-            type: "image",
-            source: { type: "base64", media_type: "image/png", data: ONE_PIXEL_PNG },
-          }
-        : { type: "input_image", image_url: imageData() },
+      block:
+        plan.wire === "anthropic"
+          ? {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: ONE_PIXEL_PNG },
+            }
+          : { type: "input_image", image_url: imageData() },
     });
   }
   return entries;
+}
+
+/**
+ * The entries of the row that arrived while turn `t`'s request was built. That request never
+ * held it, so it is new content after the turn's reply ("the next request repeats the last"),
+ * before the next turn's user row.
+ */
+export function lateRowEntries(plan: ChatPlan, t: number): Entry[] {
+  const { late } = plan.turns[t];
+  return late === null ? [] : [userTextEntry(plan, late, rowSequences(plan, t).late)];
 }
 
 /** What the fake provider answers to each request of a turn, in order. */

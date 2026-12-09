@@ -19,6 +19,11 @@ import { Config } from "@/node/config";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { buildProviderOptions } from "@/common/utils/ai/providerOptions";
 import { attachModelOnlyToolNotifications } from "@/common/utils/tools/internalToolResultFields";
+import {
+  WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE,
+  WORKFLOW_TRIGGER_DISPLAY_METADATA_TYPE,
+  buildWorkflowRunCardMessage,
+} from "@/common/utils/workflowRunMessages";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
 import { HistoryService } from "@/node/services/historyService";
 import { mcpToModelOutput } from "@/node/services/mcpClient";
@@ -460,20 +465,56 @@ function steppingClock(): HostClock {
   let now = 1_700_000_000_000;
   return {
     nowMs: () => (now += 1_000),
-    setTimer: nodeClock.setTimer,
+    setTimer: (fn, ms, options) => nodeClock.setTimer(fn, ms, options),
   };
 }
 
+async function appendRow(session: Session, message: MuxMessage): Promise<void> {
+  const result = await session.historyService.appendToHistory(WORKSPACE_ID, message);
+  if (!result.success) throw new Error(`append ${message.id}: ${result.error}`);
+  session.next = (message.metadata?.historySequence ?? session.next) + 1;
+}
+
+const userRow = (session: Session, text: string): MuxMessage =>
+  createMuxMessage(`user-${session.next}`, "user", text, { timestamp: 1_000 + session.next });
+
 async function appendUser(session: Session, turn: TurnPlan): Promise<void> {
-  const message = createMuxMessage(`user-${session.next}`, "user", turn.trigger, {
-    timestamp: 1_000 + session.next,
-  });
+  const message = userRow(session, turn.trigger);
   if (turn.image) {
     message.parts.push({ type: "file", mediaType: "image/png", url: imageData() });
   }
-  const result = await session.historyService.appendToHistory(WORKSPACE_ID, message);
-  if (!result.success) throw new Error(`append user row: ${result.error}`);
-  session.next = (message.metadata?.historySequence ?? session.next) + 1;
+  await appendRow(session, message);
+}
+
+/** The two rows a `/workflow` command writes, as WorkspaceService.appendWorkflowRunInvocation does. */
+async function appendWorkflowCommand(session: Session): Promise<void> {
+  const runId = `run-${session.next}`;
+  const rawCommand = "/workflow ./review.js";
+  const timestamp = 1_000 + session.next;
+  await appendRow(
+    session,
+    createMuxMessage(`workflow-run-command-${runId}`, "user", rawCommand, {
+      timestamp,
+      muxMetadata: {
+        type: WORKFLOW_TRIGGER_DISPLAY_METADATA_TYPE,
+        rawCommand,
+        commandPrefix: "/workflow",
+        runId,
+      },
+    })
+  );
+  const card = buildWorkflowRunCardMessage(
+    { scriptPath: "./review.js", args: {} },
+    { runId, status: "completed", result: { ok: true } },
+    timestamp
+  );
+  card.metadata = {
+    timestamp,
+    synthetic: true,
+    uiVisible: true,
+    muxMetadata: { type: WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE, runId },
+  };
+  await appendRow(session, card);
 }
 
 async function readHistory(historyService: HistoryService): Promise<MuxMessage[]> {
@@ -591,6 +632,9 @@ async function runTurn(
     -1,
     ...built.history.map((row) => row.metadata?.historySequence ?? -1)
   );
+  // A row that arrives after the request read history and before the reply's row (a sub-agent
+  // report TaskService delivers at once) gets a lower sequence than the reply.
+  if (turn.late !== null) await appendRow(session, userRow(session, turn.late));
   const messageId = `assistant-${session.next}`;
   const historySequence = session.next;
   const placeholder = await session.historyService.appendToHistory(WORKSPACE_ID, {
@@ -685,6 +729,7 @@ export async function driveChat(
   const provider = createScriptedProvider(plan.wire);
   try {
     for (const turn of plan.turns) {
+      if (turn.workflow) await appendWorkflowCommand(session);
       if (turn.start === "message") await appendUser(session, turn);
       // aiService commits the partial row before it builds the request.
       await historyService.commitPartial(WORKSPACE_ID);
