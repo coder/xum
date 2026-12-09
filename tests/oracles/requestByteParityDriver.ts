@@ -41,7 +41,10 @@ import {
   createStreamManagerForTests,
   onTurnEngineEvent,
 } from "@/node/services/streamManager.testHarness";
-import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
+import {
+  ToolCallDisplayRegistry,
+  type ExecutionScope,
+} from "@/node/services/toolCallDisplayRegistry";
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
 import {
   assemblePromptPayload,
@@ -49,11 +52,18 @@ import {
   persistRequestContextAnchor,
 } from "@/node/services/turnContextAssembler";
 import type { TurnExecutionOptions } from "@/node/services/turnEngine/TurnEngine";
+import type { ModelFallbackOptions } from "@/node/services/turnEngine/types";
+import { replaceOrAppendMessageById } from "@/node/services/turnRequestBuilder";
+import { Ok } from "@/common/types/result";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import {
+  HAND_EDITED_CALLS,
+  HAND_EDITED_QUESTION,
+  HAND_EDITED_TOOL,
   MODELS,
   SYSTEM,
   TOOL_KINDS,
+  UNDEFINED_MCP_TOOL,
   WORKSPACE_ID,
   imageData,
   isSyntheticTrigger,
@@ -310,9 +320,53 @@ function openaiEvents(entry: { step: StepPlan; turn: number }, finished: boolean
   return events;
 }
 
+/** A refusal: the response holds no block and stops for a refusal. */
+function refusedEvents(wire: Wire, entry: { step: StepPlan; turn: number }) {
+  const id = `${entry.turn}_${entry.step.index}_refused`;
+  if (wire !== "anthropic") {
+    return [
+      {
+        type: "response.created",
+        response: { id: `resp_${id}`, created_at: 1, model: MODELS.openai.modelId },
+      },
+      {
+        type: "response.incomplete",
+        response: {
+          id: `resp_${id}`,
+          incomplete_details: { reason: "content_filter" },
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+    ];
+  }
+  return [
+    {
+      type: "message_start",
+      message: {
+        id: `msg_${id}`,
+        type: "message",
+        role: "assistant",
+        model: MODELS.anthropic.modelId,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 1 },
+      },
+    },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "refusal", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+}
+
 /** The provider's model and the bodies of every request it received. */
 interface ScriptedProvider {
   model: LanguageModel;
+  /** The refusal fallback's model: another model object on the same script. */
+  fallbackModel: LanguageModel;
   bodies: unknown[];
   script: (entries: ScriptEntry[]) => void;
   /** Settles when a `hang` entry's stream is open. */
@@ -409,6 +463,7 @@ function createScriptedProvider(wire: Wire): ScriptedProvider {
     rejected = entry.kind === "error" && entry.repair ? entry : null;
     if (entry.kind === "error") return Promise.resolve(errorReply(entry.status, entry.message));
     if (entry.kind === "step") return Promise.resolve(stream(sse(eventsFor(entry, true))));
+    if (entry.kind === "refused") return Promise.resolve(stream(sse(refusedEvents(wire, entry))));
     const signal = init?.signal;
     const head = sse(eventsFor(entry, false));
     const body = new ReadableStream<Uint8Array>({
@@ -425,7 +480,7 @@ function createScriptedProvider(wire: Wire): ScriptedProvider {
     );
   };
   const fetchImpl = baseFetch as typeof fetch;
-  const model =
+  const createModel = (): LanguageModel =>
     wire === "anthropic"
       ? createAnthropic({
           apiKey: "test-key",
@@ -438,7 +493,8 @@ function createScriptedProvider(wire: Wire): ScriptedProvider {
           fetch: fetchImpl,
         }).responses(MODELS.openai.modelId);
   return {
-    model,
+    model: createModel(),
+    fallbackModel: createModel(),
     bodies,
     script(entries) {
       queue = [...entries];
@@ -501,10 +557,12 @@ function toolOf(kind: ToolKind, registry: ToolCallDisplayRegistry): Tool {
   }
 }
 
-function toolsFor(wire: Wire, registry: ToolCallDisplayRegistry): Record<string, Tool> {
+function toolsFor(plan: ChatPlan, registry: ToolCallDisplayRegistry): Record<string, Tool> {
+  const kinds: ToolKind[] = plan.refusal ? [...TOOL_KINDS, UNDEFINED_MCP_TOOL] : [...TOOL_KINDS];
   const tools: Record<string, Tool> = Object.fromEntries(
-    TOOL_KINDS.map((kind) => [kind, toolOf(kind, registry)])
+    kinds.map((kind) => [kind, toolOf(kind, registry)])
   );
+  const { wire } = plan;
   if (wire === "anthropic") {
     tools.web_search = anthropicTools.tools.webSearch_20250305({ maxUses: 1000 }) as Tool;
   }
@@ -573,6 +631,38 @@ async function appendLegacyExchange(session: Session, legacy: Legacy): Promise<v
       timestamp: 1_000 + session.next,
       model: MODELS.anthropic.modelString,
       ...exchange.metadata,
+    },
+  });
+}
+
+/**
+ * A question and an assistant row whose MCP results Xum cannot read (HAND_EDITED_CALLS): one step
+ * of parallel calls, each MCP call with the server mark its in-turn step persisted.
+ */
+async function appendUnreadableMcpExchange(session: Session, wire: Wire): Promise<void> {
+  await appendRow(session, userRow(session, HAND_EDITED_QUESTION));
+  const mcpServer = {
+    connection: { key: "notion", transport: "http", origin: "https://mcp.example.com" },
+    identity: { name: "Notion MCP", version: "1.0.0" },
+    source: "response",
+  };
+  const parts = HAND_EDITED_CALLS.map((call) => ({
+    type: "dynamic-tool",
+    toolCallId: call.id,
+    toolName: HAND_EDITED_TOOL,
+    state: "output-available",
+    input: {},
+    output: call.output,
+    ...(call.mcp ? { mcpServer } : {}),
+  }));
+  await appendRow(session, {
+    id: `assistant-${session.next}`,
+    role: "assistant",
+    parts: parts as unknown as MuxMessage["parts"],
+    metadata: {
+      timestamp: 1_000 + session.next,
+      model: MODELS[wire === "anthropic" ? "anthropic" : "openai"].modelString,
+      stepStartPartIndices: [0],
     },
   });
 }
@@ -656,38 +746,53 @@ function recordingWriter(
  * write those records make lands in `writes`. A throw there fails the build, as it fails the
  * request in production, and so does a payload the request cannot be read from.
  */
+/** One build's request inputs beyond its history: the chat, its tools and its MCP Apps context. */
+interface BuildInputs {
+  plan: ChatPlan;
+  tools: Record<string, Tool>;
+  context: string | null;
+}
+
+/** The request for `history`, as turnRequestBuilder assembles it (for `modelString`). */
+function assemble(
+  history: MuxMessage[],
+  inputs: BuildInputs,
+  modelString: string = MODELS[inputs.plan.wire === "anthropic" ? "anthropic" : "openai"]
+    .modelString
+): ReturnType<typeof assemblePromptPayload> {
+  const { plan, tools, context } = inputs;
+  const provider = plan.wire === "anthropic" ? "anthropic" : "openai";
+  return assemblePromptPayload({
+    history,
+    systemMessage: SYSTEM,
+    tools,
+    modelString,
+    routeProvider: provider,
+    providerForMessages: provider,
+    effectiveThinkingLevel: plan.thinking ? "high" : "off",
+    effectiveAgentId: "exec",
+    toolNamesForSentinel: Object.keys(tools).sort(),
+    ...(provider === "anthropic" ? { anthropicCacheTtl: "1h" as const } : {}),
+    workspaceId: WORKSPACE_ID,
+    ...(plan.tagIds ? { tagHistoryItemIds: true } : {}),
+    ...(context !== null
+      ? {
+          requestContextMessage: createMuxMessage("mcp-app-context", "user", context, {
+            synthetic: true,
+          }),
+        }
+      : {}),
+  });
+}
+
 async function build(
   historyService: HistoryService,
-  plan: ChatPlan,
-  tools: Record<string, Tool>,
-  context: string | null,
+  inputs: BuildInputs,
   writes: RowWrite[] | null
 ): Promise<Built> {
   try {
     const history = await readHistory(historyService);
-    const { modelString } = MODELS[plan.wire === "anthropic" ? "anthropic" : "openai"];
-    const provider = plan.wire === "anthropic" ? "anthropic" : "openai";
-    const payload = await assemblePromptPayload({
-      history,
-      systemMessage: SYSTEM,
-      tools,
-      modelString,
-      routeProvider: provider,
-      providerForMessages: provider,
-      effectiveThinkingLevel: plan.thinking ? "high" : "off",
-      effectiveAgentId: "exec",
-      toolNamesForSentinel: Object.keys(tools).sort(),
-      ...(provider === "anthropic" ? { anthropicCacheTtl: "1h" as const } : {}),
-      workspaceId: WORKSPACE_ID,
-      ...(plan.tagIds ? { tagHistoryItemIds: true } : {}),
-      ...(context !== null
-        ? {
-            requestContextMessage: createMuxMessage("mcp-app-context", "user", context, {
-              synthetic: true,
-            }),
-          }
-        : {}),
-    });
+    const payload = await assemble(history, inputs);
     if (writes !== null) {
       const writer = recordingWriter(historyService, history, writes);
       await persistRequestContextAnchor(
@@ -768,15 +873,52 @@ function appliedSignal(streamManager: StreamManager, turn: TurnPlan): Promise<vo
   });
 }
 
+/** The fallback model of a refused turn, per wire. */
+const FALLBACK_MODELS: Record<Wire, string> = {
+  anthropic: "anthropic:claude-sonnet-5",
+  openai: "openai:gpt-6-astra",
+  "openai-store-false": "openai:gpt-6-astra",
+};
+
+/**
+ * The refusal fallback as turnRequestBuilder prepares it: the turn's history with the refused
+ * turn's partial reply (the engine's copy of the live parts) in place of its row, assembled again
+ * for the fallback model.
+ */
+function refusalFallback(
+  provider: ScriptedProvider,
+  inputs: BuildInputs,
+  history: MuxMessage[],
+  executionScope: ExecutionScope
+): ModelFallbackOptions {
+  return {
+    chain: [FALLBACK_MODELS[inputs.plan.wire]],
+    prepare: async (nextModelString, prepareOptions) => {
+      const continuation = prepareOptions?.continuation?.assistantMessage;
+      const source =
+        continuation === undefined ? history : replaceOrAppendMessageById(history, continuation);
+      const payload = await assemble(source, inputs, nextModelString);
+      return Ok({
+        model: provider.fallbackModel,
+        modelString: nextModelString,
+        messages: payload.messages,
+        system: payload.system,
+        tools: payload.tools && withExecutionScope(payload.tools, executionScope),
+      });
+    },
+  };
+}
+
 /** Runs one turn from its first request; returns the bodies the turn sent and its error. */
 async function runTurn(
   session: Session,
   provider: ScriptedProvider,
-  plan: ChatPlan,
+  inputs: BuildInputs,
   turn: TurnPlan,
   registry: ToolCallDisplayRegistry,
   built: Exclude<Built, { threw: string }>
 ): Promise<{ bodies: unknown[]; error: string | null }> {
+  const { plan } = inputs;
   const { modelString } = MODELS[plan.wire === "anthropic" ? "anthropic" : "openai"];
   const requestHistorySequence = Math.max(
     -1,
@@ -833,6 +975,9 @@ async function runTurn(
     thinkingLevel,
     runtime: createRuntime({ type: "local", srcBaseDir: "/tmp" }),
     providedRuntimeTempDir: "",
+    ...(turn.ending.kind === "refusal"
+      ? { modelFallback: refusalFallback(provider, inputs, built.history, executionScope) }
+      : {}),
   } as TurnExecutionOptions;
   // A Stop lands once every block the hanging step streamed has reached the turn's parts, so
   // what the row keeps is a function of the plan: each text delta and each reasoning block's end
@@ -878,11 +1023,11 @@ export async function driveChat(
   const historyService = new HistoryService(config, files, locks);
   const session: Session = { historyService, tempDir, next: 0, clock: steppingClock() };
   const registry = new ToolCallDisplayRegistry();
-  const tools = toolsFor(plan.wire, registry);
+  const tools = toolsFor(plan, registry);
   const provider = createScriptedProvider(plan.wire);
   try {
     // An exchange edited by hand: readable rows, without the metadata every row Xum writes has.
-    if (plan.handEdited) {
+    if (plan.handEdited === "no metadata") {
       const dir = path.join(config.sessionsDir, WORKSPACE_ID);
       await files.ensurePrivateDir(dir);
       const rows = [
@@ -892,6 +1037,8 @@ export async function driveChat(
       const lines = rows.map((row) => `${JSON.stringify(row)}\n`).join("");
       await files.promises.appendFile(path.join(dir, "chat.jsonl"), lines);
     }
+    if (plan.handEdited === "unreadable MCP results")
+      await appendUnreadableMcpExchange(session, plan.wire);
     if (plan.legacy !== null) await appendLegacyExchange(session, plan.legacy);
     for (const turn of plan.turns) {
       try {
@@ -900,19 +1047,14 @@ export async function driveChat(
         // aiService commits the partial row before it builds the request.
         await historyService.commitPartial(WORKSPACE_ID);
         const writes: RowWrite[] = [];
-        const live = await build(historyService, plan, tools, turn.context, writes);
+        const inputs: BuildInputs = { plan, tools, context: turn.context };
+        const live = await build(historyService, inputs, writes);
         observe(`writes ${turn.index}`, writes);
         // A reload: a fresh HistoryService over the same files, built the same way.
-        const reloaded = await build(
-          new HistoryService(config, files, locks),
-          plan,
-          tools,
-          turn.context,
-          null
-        );
+        const reloaded = await build(new HistoryService(config, files, locks), inputs, null);
         observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
         if ("threw" in live) return;
-        const { bodies, error } = await runTurn(session, provider, plan, turn, registry, live);
+        const { bodies, error } = await runTurn(session, provider, inputs, turn, registry, live);
         observe(`sent ${turn.index}`, bodies);
         observe(`turn ${turn.index}`, error);
       } catch (error) {

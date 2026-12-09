@@ -38,7 +38,8 @@
  * result right after it with the content and error flag the turn sent, no turn vanishes, and two
  * user rows stay two blocks ("the same conversation"). A rebuild by a fresh HistoryService equals
  * the live one ("a reload changes nothing"), and no build of a history StreamManager wrote throws,
- * even after rows edited by hand ("no throw"). The MCP Apps context rides on the user row it
+ * even after rows edited by hand, while an MCP result Xum cannot read reaches the request in its
+ * JSON form ("no throw"). The MCP Apps context rides on the user row it
  * first rode on while it is unchanged, and a changed one rides before the newest request ("the
  * context stays where it rode"). A broken law shows as a prompt-cache miss from the first
  * differing block, or as a model that sees a different conversation than the one it took part in.
@@ -84,7 +85,9 @@ import {
   contextChatArbitrary,
   entriesOf,
   finalResponseEntries,
+  HAND_EDITED_CALLS,
   handEditedChatArbitrary,
+  REFUSED_TURN_CALL,
   headOf,
   isSyntheticTrigger,
   isThinking,
@@ -502,6 +505,53 @@ function checkNoThrow(plan: ChatPlan, observations: readonly Observation[]): Ver
         L5
       );
   }
+  const edited =
+    plan.handEdited === "unreadable MCP results" ? checkEditedResults(plan, run) : pass;
+  return edited === pass ? checkRefusedResult(plan, run) : edited;
+}
+
+/**
+ * L5's clause for the MCP result the refused turn holds without output: the fallback request,
+ * the turn's last, is built from history and sends it as JSON null. The step request the model
+ * refused carries the SDK's own in-turn conversion, which the clause does not judge.
+ */
+function checkRefusedResult(plan: ChatPlan, run: Run): Verdict {
+  for (const turn of plan.turns) {
+    if (turn.ending.kind !== "refusal") continue;
+    const fallback = run.sent.get(turn.index)?.at(-1);
+    const where = `turn ${turn.index}'s fallback request`;
+    const entry = entriesOf(plan, fallback).find(
+      (candidate) => resultCallId(candidate) === REFUSED_TURN_CALL
+    );
+    if (entry === undefined) return violation(where, `no result answers ${REFUSED_TURN_CALL}`, L5);
+    const message = "the MCP result without output is not JSON null";
+    const verdict = differs(where, L5, resultContent(entry), "null", message);
+    if (verdict) return verdict;
+  }
+  return pass;
+}
+
+/** The content a result entry sends: Anthropic's `content`, OpenAI's `output`. */
+function resultContent(entry: Entry): unknown {
+  const block = entry.block as Record<string, unknown>;
+  return block.type === "tool_result" ? block.content : block.output;
+}
+
+/** L5's clause: every request sends each edited call's result in its JSON form. */
+function checkEditedResults(plan: ChatPlan, run: Run): Verdict {
+  for (const [t, bodies] of run.sent) {
+    for (const [j, body] of bodies.entries()) {
+      const entries = entriesOf(plan, body);
+      for (const call of HAND_EDITED_CALLS) {
+        const where = `turn ${t} request ${j}`;
+        const entry = entries.find((candidate) => resultCallId(candidate) === call.id);
+        if (entry === undefined) return violation(where, `no result answers ${call.id}`, L5);
+        const message = `${call.id}'s result is not its JSON form`;
+        const verdict = differs(where, L5, resultContent(entry), call.sent, message);
+        if (verdict) return verdict;
+      }
+    }
+  }
   return pass;
 }
 
@@ -685,7 +735,9 @@ const STATES: StateTable = {
   "a goal continuation with item-id tags": (plan) =>
     plan.tagIds &&
     plan.turns.some((turn) => turn.start === "message" && isSyntheticTrigger(turn.trigger)),
-  "rows edited by hand": (plan) => plan.handEdited,
+  "rows edited by hand": (plan) => plan.handEdited === "no metadata",
+  "MCP results Xum cannot read": (plan) => plan.handEdited === "unreadable MCP results",
+  "an MCP result without output, then a refused step": (plan) => plan.refusal,
   "an older row without step boundaries": (plan) => plan.legacy === "no step boundaries",
   "an older receipt without its point": (plan) => plan.legacy === "a receipt without its point",
   "an older top-level signature": (plan) => plan.legacy === "a top-level signature",
@@ -1095,8 +1147,31 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
     history: chat([turn([step(["bash"])]), turn([], { trigger: 2 })], {
       appContext: true,
       tagIds: true,
-      handEdited: true,
+      handEdited: "no metadata",
     }),
+  },
+  // The turns call the same MCP tool, so in-turn MCP results ride beside the edited row's.
+  "MCP results Xum cannot read": {
+    enters: ["MCP results Xum cannot read"],
+    history: chat([turn([step(["mcp_text"])]), turn([], { trigger: 2 })], {
+      handEdited: "unreadable MCP results",
+    }),
+  },
+  "MCP results Xum cannot read, on OpenAI": {
+    enters: ["MCP results Xum cannot read"],
+    history: chat([turn([step(["mcp_text"])])], {
+      wire: "openai",
+      handEdited: "unreadable MCP results",
+    }),
+  },
+  // The refused turn runs after this one; its fallback request is built from history.
+  "an MCP result without output, then a refused step": {
+    enters: ["an MCP result without output, then a refused step"],
+    history: chat([turn([step(["mcp_text"])])], { refusal: true }),
+  },
+  "an MCP result without output, then a refused step, on OpenAI": {
+    enters: ["an MCP result without output, then a refused step"],
+    history: chat([turn([step(["bash"])])], { wire: "openai-store-false", refusal: true }),
   },
   // Calibrations run on a history that passes today, so each rejection is the corruption's.
   "MCP results with their server identity": {
@@ -1308,6 +1383,15 @@ const unmarkedMcp = editBlocks((block) =>
     : block
 );
 
+/** The edited row's result for `callId`, rewritten by `edit`. */
+const editedResult = (
+  callId: string,
+  edit: (block: Record<string, unknown>) => Record<string, unknown>
+) =>
+  editBlocks((block) =>
+    block.type === "tool_result" && block.tool_use_id === callId ? edit(block) : block
+  );
+
 /** A lookalike tag neutralized in one request only. */
 const neutralizedOnce = editBlocks((block) =>
   block.type === "tool_result" && typeof block.content === "string"
@@ -1469,7 +1553,8 @@ oracleProperty({
     Object.keys(CONSTRUCTED).filter(
       (name) =>
         name !== "parallel calls after text (F2)" &&
-        name !== "an exchange edited by hand, without metadata"
+        (CONSTRUCTED[name]?.history.handEdited ?? "none") === "none" &&
+        CONSTRUCTED[name]?.history.refusal !== true
     )
   ),
   ...shared,
@@ -1771,10 +1856,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every history StreamManager can write, partial rows from a Stop or a provider error included, and for such a history in a chat.jsonl that starts with rows edited by hand, building the next request returns, and the turn starts.",
-    authority: `AGENTS.md: invalid persisted state is "never allowed to brick a workspace or reach a provider request". ${DECISION}. ${LEAD}: a guard that only a row edited by hand can trip stays, and one such history is generated.`,
+      "For every history StreamManager can write, partial rows from a Stop or a provider error included, and for such a history in a chat.jsonl that starts with rows edited by hand, building the next request returns, and the turn starts; and a persisted MCP result Xum cannot read (a missing output, or output that is not MCP content) reaches the request in its JSON form (JSON null for a missing output), as does an ordinary call's result under an MCP tool's name.",
+    authority: `AGENTS.md: invalid persisted state is "never allowed to brick a workspace or reach a provider request"; AGENTS.md (Design judgment, "Self-healing"): invalid persisted state "is sanitized or filtered at load/request time". ${DECISION}. ${LEAD}: a guard that only a row edited by hand can trip stays, and one such history is generated. ${LEAD_LATER}: the sanitized form of an MCP result Xum cannot read is the JSON form an ordinary call's result takes, JSON null for a missing output (approved clause).`,
     limits:
-      "The rows edited by hand are one shape, a readable user row and its assistant reply without metadata; other corrupt rows (corrupted metadata values, older row shapes) belong to the history-load oracle.",
+      "The rows edited by hand are two shapes: a readable user row and its assistant reply without metadata, and an assistant row of one step whose MCP result Xum cannot read (a content part that is not an object) beside an ordinary call under the same MCP tool's name. Their outputs are objects: an ordinary call's string result is sent as text, an MCP call's as quoted JSON. A chat.jsonl part without output makes its row unreadable, and every history read drops the row (history-load oracle, \"history-load-rows\": a row's \"parts passing the parts schema\"), so the missing output judged is the live turn's: a refusal fallback builds its request from the engine's copy of the turn's parts, generated after an MCP tool whose result is undefined. The step request the model refused carries the SDK's in-turn conversion and is not judged; continuous compaction, the other build from a turn's live parts, is not generated. Only those results' content is compared. Other corrupt rows (corrupted metadata values, older row shapes) belong to the history-load oracle.",
   },
   histories: {
     ...generated(
@@ -1784,6 +1869,8 @@ oracleProperty({
         "a provider error, then a retry",
         "a tool that returns undefined",
         "rows edited by hand",
+        "MCP results Xum cannot read",
+        "an MCP result without output, then a refused step",
       ],
       [
         "a tool output too deep (F8)",
@@ -1791,6 +1878,10 @@ oracleProperty({
         "a provider error, then a retry",
         "a tool that returns undefined (F7)",
         "an exchange edited by hand, without metadata",
+        "MCP results Xum cannot read",
+        "MCP results Xum cannot read, on OpenAI",
+        "an MCP result without output, then a refused step",
+        "an MCP result without output, then a refused step, on OpenAI",
       ]
     ),
     arbitrary: handEditedChatArbitrary,
@@ -1808,6 +1899,31 @@ oracleProperty({
           ...build,
           live: { threw: "RangeError: JSON nesting too deep" },
         })),
+    },
+    // The text form of an object output: the SDK sends the object itself as the content.
+    {
+      name: "an unreadable MCP result whose object output is sent as text",
+      law: L5,
+      history: { constructed: "MCP results Xum cannot read" },
+      corrupt: (trace) =>
+        editEveryBody(
+          trace,
+          editedResult("edited_mcp_unreadable", (block) => ({
+            ...block,
+            content: { content: [null] },
+          }))
+        ),
+    },
+    // A JSON output without a value: JSON.stringify(undefined) writes no content at all.
+    {
+      name: "a missing output sent with no value",
+      law: L5,
+      history: { constructed: "an MCP result without output, then a refused step" },
+      corrupt: (trace) =>
+        editEveryBody(
+          trace,
+          editedResult(REFUSED_TURN_CALL, ({ content: _content, ...block }) => block)
+        ),
     },
   ],
 });

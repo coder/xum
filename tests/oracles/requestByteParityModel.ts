@@ -62,7 +62,12 @@ export const TOOL_KINDS = [
   "returns_undefined",
   "deep_json",
 ] as const;
-export type ToolKind = (typeof TOOL_KINDS)[number];
+/**
+ * An MCP tool whose result is undefined: the live turn holds its call without output. Only the
+ * refused turn calls it (refusalTurn), so the chats of every other property advertise no such tool.
+ */
+export const UNDEFINED_MCP_TOOL = "mcp_undefined";
+export type ToolKind = (typeof TOOL_KINDS)[number] | typeof UNDEFINED_MCP_TOOL;
 
 const deep = (levels: number): unknown => (levels === 0 ? "leaf text" : { k: deep(levels - 1) });
 
@@ -154,6 +159,7 @@ const TOOL_RESULTS: Record<ToolKind, ToolResult> = {
   }),
   mcp_error: mcp({ content: [{ type: "text", text: "not found" }], isError: true }),
   mcp_noid: mcp({ content: [{ type: "text", text: "page body" }], isError: false }, null),
+  mcp_undefined: mcp(undefined),
   fails: { form: "throws", message: "boom" },
   returns_undefined: { form: "plain", value: undefined },
   deep_json: { form: "plain", value: { success: true, tree: deep(300) } },
@@ -265,8 +271,13 @@ export interface ChatHistory {
    * or null while no app is open. It replaces `appContext`.
    */
   zooms?: (number | null)[];
-  /** The no-throw property only: chat.jsonl starts with an exchange edited by hand (no metadata). */
-  handEdited?: boolean;
+  /** The no-throw property only: chat.jsonl starts with an exchange edited by hand (absent: none). */
+  handEdited?: HandEdit;
+  /**
+   * The no-throw property only: a turn before the final wake calls an MCP tool whose result is
+   * undefined, and the model refuses the next step; the turn goes on with a fallback model.
+   */
+  refusal?: boolean;
   /** The legacy-rows property only: chat.jsonl starts with an exchange an older Xum wrote. */
   legacy?: Legacy;
 }
@@ -283,6 +294,48 @@ export const LEGACIES = [
   "a top-level signature",
 ] as const;
 export type Legacy = (typeof LEGACIES)[number];
+
+/**
+ * The exchange edited by hand that chat.jsonl starts with: none; a readable user row and its
+ * assistant reply without the metadata every row Xum writes has; or an assistant row whose MCP
+ * results Xum cannot read, beside an ordinary call under the same MCP tool's name
+ * (HAND_EDITED_CALLS).
+ */
+export const HAND_EDITS = ["none", "no metadata", "unreadable MCP results"] as const;
+export type HandEdit = (typeof HAND_EDITS)[number];
+
+/** One call of the assistant row whose MCP results Xum cannot read. */
+export interface HandEditedCall {
+  id: string;
+  /** The call carries the MCP server mark (`mcpServer`) an MCP tool's call persists with. */
+  mcp: boolean;
+  /**
+   * The persisted output. A row whose output-available part holds no output is no readable row
+   * (MuxMessageSchema), and every history read drops it, so no edited call goes without one.
+   */
+  output: unknown;
+  /** The result's content every request must send: the output's JSON form. */
+  sent: string;
+}
+
+/** Every call runs the same MCP tool, so the ordinary call shares the MCP calls' name. */
+export const HAND_EDITED_TOOL: ToolKind = "mcp_text";
+export const HAND_EDITED_QUESTION = "An edited question.";
+export const HAND_EDITED_CALLS: readonly HandEditedCall[] = [
+  // A content part that is not an object: mcpToModelOutput cannot read it.
+  {
+    id: "edited_mcp_unreadable",
+    mcp: true,
+    output: { content: [null] },
+    sent: '{"content":[null]}',
+  },
+  {
+    id: "edited_plain_call",
+    mcp: false,
+    output: { success: true, output: "hi" },
+    sent: '{"success":true,"output":"hi"}',
+  },
+];
 
 // ---------------------------------------------------------------------------------------------
 // The plan: the history with the provider's ids and the produced parts of every step.
@@ -319,6 +372,8 @@ export interface StepPlan {
 
 export type EndingPlan =
   | { kind: "complete" }
+  /** The last step's first request is refused, and a fallback model answers the step. */
+  | { kind: "refusal" }
   | { kind: "stop" }
   | { kind: "error"; status: number; message: string };
 
@@ -342,7 +397,9 @@ export interface ChatPlan {
   thinking: boolean;
   appContext: boolean;
   tagIds: boolean;
-  handEdited: boolean;
+  handEdited: HandEdit;
+  /** A refused turn runs before the final wake (refusalTurn). */
+  refusal: boolean;
   legacy: Legacy | null;
   /** The history's turns, then a final monitor wake that shows the last boundary's rebuild. */
   turns: TurnPlan[];
@@ -439,6 +496,44 @@ function endingPlan(ending: Ending, unsigned: boolean): EndingPlan {
   const status = Number(ending.slice("error ".length));
   const message = status === 400 && unsigned ? SIGNATURE_ERROR : ERROR_MESSAGES[status];
   return { kind: "error", status, message };
+}
+
+/** The call of the refused turn whose MCP result is undefined. */
+export const REFUSED_TURN_CALL = "call_refused_mcp";
+
+/**
+ * The refused turn: step 0 calls the MCP tool whose result is undefined, the model refuses the
+ * next step, and the fallback model answers it.
+ */
+function refusalTurn(index: number, context: string | null): TurnPlan {
+  const script = { script: "run refused" };
+  return {
+    index,
+    start: "message",
+    trigger: "Look the page up.",
+    image: false,
+    workflow: false,
+    late: null,
+    context,
+    steps: [
+      {
+        index: 0,
+        repair: false,
+        parts: [
+          {
+            type: "call",
+            call: { id: REFUSED_TURN_CALL, kind: UNDEFINED_MCP_TOOL, input: script, sent: script },
+          },
+        ],
+      },
+      {
+        index: 1,
+        repair: false,
+        parts: [{ type: "text", text: "Answer.", sent: "Answer.", itemId: "msg_refused_final" }],
+      },
+    ],
+    ending: { kind: "refusal" },
+  };
 }
 
 /** The plan of a history. Legality lives here: what a wire or a chat without thinking cannot do. */
@@ -552,6 +647,8 @@ export function resolveChat(history: ChatHistory): ChatPlan {
       ending,
     };
   });
+  const context = contextAt(history, history.turns.length - 1);
+  if (history.refusal === true) turns.push(refusalTurn(turns.length, context));
   const wake: TurnPlan = {
     index: turns.length,
     start: "message",
@@ -559,7 +656,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     image: false,
     workflow: false,
     late: null,
-    context: contextAt(history, history.turns.length - 1),
+    context,
     steps: [
       {
         index: 0,
@@ -574,7 +671,8 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     thinking,
     appContext: history.appContext,
     tagIds: history.tagIds,
-    handEdited: history.handEdited === true,
+    handEdited: history.handEdited ?? "none",
+    refusal: history.refusal === true,
     legacy,
     turns: [...turns, wake],
   };
@@ -671,12 +769,20 @@ export const contextChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
   ),
 });
 
-/** The no-throw property's chats: some start with an exchange edited by hand (absent: none). */
+/**
+ * The no-throw property's chats: some start with an exchange edited by hand, and some end with a
+ * refused turn before the final wake (an absent key: neither).
+ */
 export const handEditedChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record(
   {
     ...chatFields,
     handEdited: fc.oneof(
-      { weight: 4, arbitrary: fc.constant(false) },
+      { weight: 6, arbitrary: fc.constant("none" as const) },
+      { weight: 1, arbitrary: fc.constant("no metadata" as const) },
+      { weight: 1, arbitrary: fc.constant("unreadable MCP results" as const) }
+    ),
+    refusal: fc.oneof(
+      { weight: 7, arbitrary: fc.constant(false) },
       { weight: 1, arbitrary: fc.constant(true) }
     ),
   },
@@ -1210,6 +1316,8 @@ export function lateRowEntries(plan: ChatPlan, t: number): Entry[] {
 export type Reply =
   | { kind: "step"; step: StepPlan }
   | { kind: "hang"; step: StepPlan }
+  /** A refusal: the step's request answered with no block and a refusal stop reason. */
+  | { kind: "refused"; step: StepPlan }
   | { kind: "error"; status: number; message: string; repair: boolean };
 
 export const SIGNATURE_ERROR = "messages.1.content.0: Invalid `signature` in `thinking` block";
@@ -1228,6 +1336,8 @@ export function repliesOf(turn: TurnPlan): Reply[] {
     const last = step.index === turn.steps.length - 1;
     if (last && turn.ending.kind === "stop") {
       replies.push({ kind: "hang", step });
+    } else if (last && turn.ending.kind === "refusal") {
+      replies.push({ kind: "refused", step }, { kind: "step", step });
     } else if (last && turn.ending.kind === "error") {
       const { status, message } = turn.ending;
       const attempts = status >= 500 ? 3 : 1;
