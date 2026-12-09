@@ -199,6 +199,26 @@ struct ProjectManagementTests {
         #expect(routes == ["/api/projects/setTrust", "/api/projects/gitInit"])
     }
 
+    /// A project removed and added again at the same path is untrusted on the server: the trust
+    /// the phone granted the old one must not let git init run in the new one unconfirmed.
+    @Test func aReAddedProjectAsksForTrustAgain() async throws {
+        let net = fakeNet { req in
+            switch req.url?.path() {
+            case "/api/projects/list": return (200, #"[["/srv/app",{"trusted":false}]]"#)
+            case "/api/workspace/list": return (200, "[]")
+            case "/api/workspace/activity/list": return (200, "{}")
+            default: return (200, #"{"success":true,"data":null}"#)
+            }
+        }
+        let list = WorkspaceListStore(client: client(net), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
+        await list.refresh()
+        try await list.trust("/srv/app")
+        #expect(list.isTrusted("/srv/app") == true)
+        try await list.removeProject("/srv/app", force: false)
+        #expect(list.isTrusted("/srv/app") == false)
+        #expect(try await list.gitInit("/srv/app", trusting: false) == false)
+    }
+
     @Test func anAddedSubProjectIsListedButDoesNotOpenNewChat() {
         let list = WorkspaceListStore(client: client(fakeNet { _ in nil }), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
         let sub = ProjectManagement.Added(path: "/srv/app/web", config: ["parentProjectPath": "/srv/app"])

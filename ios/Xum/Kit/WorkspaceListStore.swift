@@ -211,6 +211,7 @@ final class WorkspaceListStore {
     /// can start in it before the next `projects/list`.
     func added(_ added: ProjectManagement.Added) {
         projectConfigs[added.path] = added.config
+        trustedNow.remove(added.path)
         let p = Self.project(added.path, added.config)
         if let i = projects.firstIndex(where: { $0.path == added.path }) { projects[i] = p } else { projects.append(p) }
     }
@@ -236,6 +237,8 @@ final class WorkspaceListStore {
         workspaces.removeAll { $0.projectPath == path }
         projects.removeAll { $0.path == path }
         projectConfigs[path] = nil
+        // A project re-added at this path starts untrusted on the server.
+        trustedNow.remove(path)
         await refresh()
     }
 
