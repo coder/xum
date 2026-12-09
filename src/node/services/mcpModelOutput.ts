@@ -39,8 +39,9 @@ function replayMcpModelOutput(output: unknown): ModelOutput {
 
 /** The replay tool for one request: it converts exactly the outputs in `envelopes`. */
 function createMcpReplayTool(envelopes: WeakSet<McpReplayOutput>): Tool {
+  // WeakSet.has answers false for a value that is not an object, so no type test comes first.
   const isEnvelope = (output: unknown): output is McpReplayOutput =>
-    typeof output === "object" && output !== null && envelopes.has(output as McpReplayOutput);
+    envelopes.has(output as McpReplayOutput);
   // Only `toModelOutput` is read by convertToModelMessages; the schema is a placeholder.
   return tool({
     inputSchema: jsonSchema({ type: "object" }),
