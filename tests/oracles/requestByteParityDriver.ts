@@ -54,7 +54,6 @@ import {
   SYSTEM,
   TOOL_KINDS,
   WORKSPACE_ID,
-  appContextText,
   imageData,
   repliesOf,
   toolResultOf,
@@ -544,6 +543,7 @@ async function build(
   historyService: HistoryService,
   plan: ChatPlan,
   tools: Record<string, Tool>,
+  context: string | null,
   record: boolean
 ): Promise<Built> {
   try {
@@ -563,9 +563,9 @@ async function build(
       ...(provider === "anthropic" ? { anthropicCacheTtl: "1h" as const } : {}),
       workspaceId: WORKSPACE_ID,
       ...(plan.tagIds ? { tagHistoryItemIds: true } : {}),
-      ...(plan.appContext
+      ...(context !== null
         ? {
-            requestContextMessage: createMuxMessage("mcp-app-context", "user", appContextText(), {
+            requestContextMessage: createMuxMessage("mcp-app-context", "user", context, {
               synthetic: true,
             }),
           }
@@ -760,9 +760,15 @@ export async function driveChat(
       if (turn.start === "message") await appendUser(session, turn);
       // aiService commits the partial row before it builds the request.
       await historyService.commitPartial(WORKSPACE_ID);
-      const live = await build(historyService, plan, tools, true);
+      const live = await build(historyService, plan, tools, turn.context, true);
       // A reload: a fresh HistoryService over the same files, built the same way.
-      const reloaded = await build(new HistoryService(config, files, locks), plan, tools, false);
+      const reloaded = await build(
+        new HistoryService(config, files, locks),
+        plan,
+        tools,
+        turn.context,
+        false
+      );
       observe(`build ${turn.index}`, { live: builtView(live), reload: builtView(reloaded) });
       if ("threw" in live) return;
       const { bodies, error } = await runTurn(session, provider, plan, turn, registry, live);

@@ -12,6 +12,7 @@
  * rebuild(chat.jsonl) // → one assistant message per step, each call answered once, same error flag
  * rebuild(chat.jsonl, fresh HistoryService) // → rebuild(chat.jsonl)
  * rebuild(any chat.jsonl StreamManager writes) // → returns
+ * rebuild(chat.jsonl, MCP Apps context) // → the context before the row it first rode on, while unchanged
  * ```
  *
  * A tool throws `boom` in step 1. Step 2's request answers the call with `Error: boom`, flagged as
@@ -37,8 +38,10 @@
  * result right after it with the content and error flag the turn sent, no turn vanishes, and two
  * user rows stay two blocks ("the same conversation"). A rebuild by a fresh HistoryService equals
  * the live one ("a reload changes nothing"), and no build of a history StreamManager wrote throws
- * ("no throw"). A broken law shows as a prompt-cache miss from the first differing block, or as a
- * model that sees a different conversation than the one it took part in.
+ * ("no throw"). The MCP Apps context rides on the user row it first rode on while it is
+ * unchanged, and a changed one rides before the newest request ("the context stays where it
+ * rode"). A broken law shows as a prompt-cache miss from the first differing block, or as a model
+ * that sees a different conversation than the one it took part in.
  *
  * The model is the generating script and the captured bytes. The script (requestByteParityModel)
  * says which blocks each step streamed in which order, what each call returned or threw, and which
@@ -50,11 +53,12 @@
  * the real StreamManager, the real SDK providers behind a fake fetch, a real HistoryService, and
  * assemblePromptPayload at each turn's start, and records every body, a reload's build, and every
  * error. Chats mix thinking (signed, redacted, cut by a Stop), text, parallel calls, 21 tool
- * kinds, user images, MCP Apps context and item-id tags, `/workflow` commands between turns
- * (UI-only rows), and rows that arrive while a request is built, on Anthropic Messages and on
- * OpenAI Responses with `store` unset or false; each turn ends complete, stopped, or with a 500,
- * 529 or 400, and the next begins with a user row or a resume. Constructed histories put each
- * known break into every campaign.
+ * kinds, user images, MCP Apps context (the same on every request, or one that changes, opens
+ * late, or closes and opens again) and item-id tags, `/workflow` commands between turns (UI-only
+ * rows), and rows that arrive while a request is built, on Anthropic Messages and on OpenAI
+ * Responses with `store` unset or false; each turn ends complete, stopped, or with a 500, 529 or
+ * 400, and the next begins with a user row or a resume. Constructed histories put each known
+ * break into every campaign.
  *
  * Limits: thinking after an Anthropic native server tool is removed on rebuild for the whole
  * segment (#5887's containment), so the next-request law compares such chats without thinking. An
@@ -77,11 +81,13 @@ import {
 import { driveChat } from "./requestByteParityDriver";
 import {
   chatArbitrary,
+  contextChatArbitrary,
   entriesOf,
   finalResponseEntries,
   headOf,
   isThinking,
   lateRowEntries,
+  owedContextPlaces,
   repliesOf,
   resolveChat,
   responseEntries,
@@ -89,6 +95,7 @@ import {
   STEP_TEXTS,
   stripsThinking,
   userRowEntries,
+  userTextsOf,
   type ChatHistory,
   type ChatPlan,
   type Entry,
@@ -108,6 +115,7 @@ const L2 = "steps only append";
 const L3 = "the same conversation";
 const L4 = "a reload changes nothing";
 const L5 = "no throw";
+const L6 = "the context stays where it rode";
 
 /** Indexes into STEP_TEXTS. */
 const TEXT = { plain: 0, whitespace: 2, quoted: STEP_TEXTS.length - 1 } as const;
@@ -445,6 +453,32 @@ function checkNoThrow(plan: ChatPlan, observations: readonly Observation[]): Ver
 }
 
 // ---------------------------------------------------------------------------------------------
+// The MCP Apps context's place.
+// ---------------------------------------------------------------------------------------------
+
+/** Each turn's first request: its user rows, and the context before the row it rides on. */
+function checkContextPlaces(
+  plan: ChatPlan,
+  observations: readonly Observation[],
+  owed: ReturnType<typeof owedContextPlaces>
+): Verdict {
+  const run = runOf(observations);
+  for (const { t, texts } of owed) {
+    const first = run.sent.get(t)?.[0];
+    if (first === undefined) return violation(`sent ${t}`, `turn ${t} sent no request`, L6);
+    const verdict = differs(
+      `sent ${t}`,
+      L6,
+      userTextsOf(plan, first),
+      texts,
+      "the MCP Apps context rides on another user row"
+    );
+    if (verdict) return verdict;
+  }
+  return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
 // States: each a predicate over the plan.
 // ---------------------------------------------------------------------------------------------
 
@@ -560,6 +594,36 @@ const STATES: StateTable = {
         turn.steps.length === 1 &&
         finalResponseEntries(plan, turn).length === 0 &&
         plan.turns[t + 1]?.start === "message"
+    ),
+};
+
+/** The turn where the MCP Apps context first rides, if any. */
+const firstContext = (plan: ChatPlan) => plan.turns.find((turn) => turn.context !== null);
+/** The context of the nearest turn before `t` that has one. */
+const contextBefore = (plan: ChatPlan, t: number): string | null =>
+  plan.turns.slice(0, t).findLast((turn) => turn.context !== null)?.context ?? null;
+
+/** The MCP Apps context property's states: how the context changes from turn to turn. */
+const CONTEXT_STATES: StateTable = {
+  "the context changes": (plan) =>
+    plan.turns.some(
+      (turn, t) => turn.context !== null && ![null, turn.context].includes(contextBefore(plan, t))
+    ),
+  "the context is unchanged at the next turn": (plan) =>
+    plan.turns.some(
+      (turn, t) => turn.context !== null && turn.context === plan.turns[t - 1]?.context
+    ),
+  "the context first rides on a later user message": (plan) => {
+    const first = firstContext(plan);
+    return first !== undefined && first.index > 0 && first.start === "message";
+  },
+  "the context first rides on a resume": (plan) => firstContext(plan)?.start === "resume",
+  "the app closes, then opens with the same context": (plan) =>
+    plan.turns.some(
+      (turn, t) =>
+        turn.context !== null &&
+        plan.turns[t - 1]?.context === null &&
+        contextBefore(plan, t) === turn.context
     ),
 };
 
@@ -844,12 +908,58 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
 };
 
 /**
+ * The MCP Apps context property's histories: the app's zoom at each turn (the final monitor wake
+ * keeps the last one). Kept apart from CONSTRUCTED: L1 and L3 compare a context that stays put.
+ */
+const CONTEXT_CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = {
+  // The new zoom leaves the first row for the second, and the wake keeps it there.
+  "the map zooms in at the next message": {
+    enters: ["the context changes", "the context is unchanged at the next turn"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 2 })], {
+      zooms: [3, 4],
+      tagIds: true,
+    }),
+  },
+  "the map zooms in on a resume": {
+    enters: ["the context changes"],
+    history: chat([turn([step(["bash"])], { ending: "stop" }), turn([], { start: "resume" })], {
+      zooms: [3, 4],
+      wire: "openai",
+    }),
+  },
+  // The partial answers the first row, so the context rides there, and the wake keeps it there.
+  "the map opens on a resume": {
+    enters: ["the context first rides on a resume", "the context is unchanged at the next turn"],
+    history: chat([turn([step(["bash"])], { ending: "stop" }), turn([], { start: "resume" })], {
+      zooms: [null, 3],
+    }),
+  },
+  "the map opens at a later message": {
+    enters: ["the context first rides on a later user message"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 2 })], {
+      zooms: [null, 3],
+      wire: "openai-store-false",
+    }),
+  },
+  "the map stays at one zoom": {
+    enters: ["the context is unchanged at the next turn"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 2 })], { zooms: [3, 3] }),
+  },
+  "the map closes, then opens at the same zoom": {
+    enters: ["the app closes, then opens with the same context"],
+    history: chat([turn([step(["bash"])]), turn([], { trigger: 2 }), turn([], { trigger: 1 })], {
+      zooms: [3, null, 3],
+    }),
+  },
+};
+
+/**
  * A property's constructed histories. Each names only the states the property requires: a state
  * it merely counts is measured, and a constructed history may name only required ones.
  */
-const constructedFor = (names: string[], required: string[]) =>
+const constructedFor = (names: string[], required: string[], table = CONSTRUCTED) =>
   names.map((name) => {
-    const entry = CONSTRUCTED[name];
+    const entry = table[name];
     if (entry === undefined) throw new Error(`no constructed history ${name}`);
     return {
       name,
@@ -922,6 +1032,37 @@ function mergedSteps(body: Record<string, unknown>): Record<string, unknown> {
     ),
   };
 }
+
+interface AnthropicMessage {
+  role: string;
+  content: Record<string, unknown>[];
+}
+const isContextBlock = (block: Record<string, unknown>): boolean =>
+  typeof block.text === "string" && block.text.startsWith("<mcp-app-context>");
+
+/** The MCP Apps context moved to the start of the first or the last user message with a row. */
+const movedContext =
+  (to: "first" | "last") =>
+  (body: Record<string, unknown>): Record<string, unknown> => {
+    const messages = body.messages as AnthropicMessage[];
+    const context = messages.flatMap((message) => message.content.filter(isContextBlock));
+    const rest = messages
+      .map((message) => ({
+        ...message,
+        content: message.content.filter((b) => !isContextBlock(b)),
+      }))
+      .filter((message) => message.content.length > 0);
+    const rows = rest.filter(
+      (message) => message.role === "user" && message.content.some((b) => b.type === "text")
+    );
+    const target = to === "first" ? rows[0] : rows.at(-1);
+    return {
+      ...body,
+      messages: rest.map((message) =>
+        message === target ? { ...message, content: [...context, ...message.content] } : message
+      ),
+    };
+  };
 
 function editBuild(
   trace: readonly Observation[],
@@ -1227,6 +1368,55 @@ oracleProperty({
             JSON.stringify(build.reload).replaceAll("page body", "page body (unmarked)")
           ) as unknown,
         })),
+    },
+  ],
+});
+
+const CONTEXT_STATE_NAMES = Object.keys(CONTEXT_STATES);
+
+oracleProperty({
+  id: "request-byte-parity-context-place",
+  owns: [
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#requestContextAnchor",
+    "src/node/services/turnContextAssembler.ts#persistRequestContextAnchor",
+  ],
+  law: {
+    statement:
+      "For every chat, the MCP Apps context rides on the user row it first rode on while it is unchanged; when it changes (or first appears on a resume), it leaves its old place and rides before the newest request (or the request a partial answers).",
+    authority: `${DECISION}: MCP Apps context stays on the user row it first rode on (D4). ${LEAD}: a changed context, or one that first appears on a resume, leaves its old place and rides before the newest request or the request a partial answers (turnContextAssembler.ts: "it goes before the user request that partial answers").`,
+    limits:
+      "Each turn's first request is compared; the turn's later requests extend it (L2). The context's hash on its row is not compared, only where the context rides. Rows that arrive while a request is built and `/workflow` rows are not generated here, so the newest request is the turn's own user row.",
+  },
+  histories: {
+    arbitrary: contextChatArbitrary,
+    runs: RUNS,
+    fixedSeeds: [24],
+    bases: 1,
+    states: CONTEXT_STATE_NAMES,
+    constructed: constructedFor(
+      Object.keys(CONTEXT_CONSTRUCTED),
+      CONTEXT_STATE_NAMES,
+      CONTEXT_CONSTRUCTED
+    ),
+  },
+  ...shared,
+  reached: (plan: ChatPlan) =>
+    Object.entries(CONTEXT_STATES).flatMap(([name, entered]) => (entered(plan) ? [name] : [])),
+  model: owedContextPlaces,
+  check: checkContextPlaces,
+  calibrations: [
+    {
+      name: "a changed context left on the row it first rode on",
+      law: L6,
+      history: { constructed: "the map zooms in at the next message" },
+      corrupt: (trace) => editBody(trace, 1, 0, movedContext("first")),
+    },
+    {
+      name: "an unchanged context moved to the newest row",
+      law: L6,
+      history: { constructed: "the map stays at one zoom" },
+      corrupt: (trace) => editBody(trace, 1, 0, movedContext("last")),
     },
   ],
 });

@@ -27,10 +27,13 @@ const PLAN_TAG = ["mux", "plan", "review"].join("_");
 const tag = (name: string, body: string) => `<${name}>${body}</${name}>`;
 
 /** The MCP Apps model context a chat with an app sends on every request (request-only). */
-export const appContextText = (): string =>
-  ["<mcp-app-context>", '<view server="maps" name="map">zoom 3</view>', "</mcp-app-context>"].join(
-    "\n"
-  );
+export const appContextText = (zoom = 3): string =>
+  [
+    "<mcp-app-context>",
+    `<view server="maps" name="map">zoom ${zoom}</view>`,
+    "</mcp-app-context>",
+  ].join("\n");
+const isAppContextText = (text: string): boolean => text.startsWith("<mcp-app-context>");
 
 // ---------------------------------------------------------------------------------------------
 // Tools: every kind the grammar calls, and what each returns or throws.
@@ -247,11 +250,16 @@ export interface TurnHistory {
 export interface ChatHistory {
   wire: Wire;
   thinking: boolean;
-  /** An MCP App publishes model context on every request. */
+  /** An MCP App publishes the same model context on every request, from the first. */
   appContext: boolean;
   /** Token-budget item-id tags on user rows. */
   tagIds: boolean;
   turns: TurnHistory[];
+  /**
+   * The MCP Apps context property only: the map's zoom the app publishes at each turn's request,
+   * or null while no app is open. It replaces `appContext`.
+   */
+  zooms?: (number | null)[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -300,6 +308,8 @@ export interface TurnPlan {
   workflow: boolean;
   /** The text of the row that arrives while the turn's request is built, or null. */
   late: string | null;
+  /** The MCP Apps context the turn's requests carry, or null. */
+  context: string | null;
   /** Every step the script holds; the last is the one the ending acts on. */
   steps: StepPlan[];
   ending: EndingPlan;
@@ -363,6 +373,13 @@ function callInput(kind: ToolKind, script: string): Pick<CallPlan, "input" | "se
     input: { script: tag(AGENT_TAG, script) },
     sent: { script: tag(`self_written_undelivered_${AGENT_TAG}`, script) },
   };
+}
+
+/** The MCP Apps context turn `t`'s requests carry. */
+function contextAt(history: ChatHistory, t: number): string | null {
+  if (history.zooms === undefined) return history.appContext ? appContextText() : null;
+  const zoom = history.zooms.at(t) ?? null;
+  return zoom === null ? null : appContextText(zoom);
 }
 
 /** The plan of a history. Legality lives here: what a wire or a chat without thinking cannot do. */
@@ -466,6 +483,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
       image: turn.image || TRIGGERS[turn.trigger] === "",
       workflow: turn.workflow,
       late: turn.late ? LATE_TEXT : null,
+      context: contextAt(history, t),
       steps: [...steps, final],
       ending,
     };
@@ -477,6 +495,7 @@ export function resolveChat(history: ChatHistory): ChatPlan {
     image: false,
     workflow: false,
     late: null,
+    context: contextAt(history, history.turns.length - 1),
     steps: [
       {
         index: 0,
@@ -523,7 +542,7 @@ const stepArbitrary: fc.Arbitrary<StepHistory> = fc.record({
   ),
 });
 
-const turnArbitrary: fc.Arbitrary<TurnHistory> = fc.record({
+const turnFields = {
   start: fc.constantFrom("message" as const, "resume" as const),
   trigger: fc.integer({ min: 0, max: TRIGGERS.length - 1 }),
   image: fc.boolean(),
@@ -544,9 +563,10 @@ const turnArbitrary: fc.Arbitrary<TurnHistory> = fc.record({
     { weight: 6, arbitrary: fc.constant("complete" as const) },
     { weight: 1, arbitrary: fc.constantFrom(...ENDINGS) }
   ),
-});
+};
+const turnArbitrary: fc.Arbitrary<TurnHistory> = fc.record(turnFields);
 
-export const chatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
+const chatFields = {
   wire: fc.constantFrom(...WIRES),
   thinking: fc.boolean(),
   appContext: fc.oneof(
@@ -558,6 +578,30 @@ export const chatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
     { weight: 1, arbitrary: fc.constant(true) }
   ),
   turns: fc.array(turnArbitrary, { minLength: 1, maxLength: 3 }),
+};
+export const chatArbitrary: fc.Arbitrary<ChatHistory> = fc.record(chatFields);
+
+/**
+ * The MCP Apps context property's chats: the app's zoom at each turn's request (unchanged,
+ * changed, opened late, closed and opened again; a turn past the list has no app open), on chats
+ * without the rows that arrive while a request is built and without `/workflow` rows (the newest
+ * request is then each turn's own row). Records all the way down, so a constructed history maps
+ * back for shrinking.
+ */
+export const contextChatArbitrary: fc.Arbitrary<ChatHistory> = fc.record({
+  ...chatFields,
+  appContext: fc.constant(false),
+  turns: fc.array(
+    fc.record({ ...turnFields, workflow: fc.constant(false), late: fc.constant(false) }),
+    { minLength: 1, maxLength: 3 }
+  ),
+  zooms: fc.array(
+    fc.oneof(
+      { weight: 1, arbitrary: fc.constant(null) },
+      { weight: 3, arbitrary: fc.integer({ min: 3, max: 4 }) }
+    ),
+    { minLength: 1, maxLength: 3 }
+  ),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -983,3 +1027,49 @@ export function repliesOf(turn: TurnPlan): Reply[] {
 /** A thinking-strip receipt: a rejected signature, or a native server tool (decision D2). */
 export const stripsThinking = (turn: TurnPlan): boolean =>
   turn.steps.some((step) => step.repair || step.parts.some((part) => part.type === "search"));
+
+// ---------------------------------------------------------------------------------------------
+// The MCP Apps context's place (decision D4 A).
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A request's user rows and its MCP Apps context, in request order: the text of each user row
+ * the plan wrote, without its item-id tag, and the context as `context: <text>`. Sentinels,
+ * images, tool results and tool media are left out.
+ */
+export function userTextsOf(plan: ChatPlan, body: unknown): string[] {
+  const rowTexts = new Set(plan.turns.map((turn) => turn.trigger));
+  return entriesOf(plan, body).flatMap((entry) => {
+    if (entry.role !== "user" || !isObject(entry.block)) return [];
+    const { text } = entry.block;
+    if (typeof text !== "string") return [];
+    if (isAppContextText(text)) return [`context: ${text}`];
+    const row = text.replace(/\n\[id: \d+\]$/, "");
+    return row !== "" && rowTexts.has(row) ? [row] : [];
+  });
+}
+
+/**
+ * Where each turn's first request puts the MCP Apps context: the request's user rows in order,
+ * the context before the row it rides on. It rides on the user row it first rode on while it is
+ * unchanged (the same text as the context that row holds); a context that changed, or rode
+ * nowhere yet, rides before the newest request: the turn's own row, or on a resume the row the
+ * partial answers ("before the user request that partial answers", turnContextAssembler.ts).
+ */
+export function owedContextPlaces(plan: ChatPlan): { t: number; texts: string[] }[] {
+  let anchor: { context: string; row: number } | null = null;
+  return plan.turns.map((turn, t) => {
+    const rows = plan.turns
+      .slice(0, t + 1)
+      .flatMap((u, row) => (u.start === "message" ? [row] : []));
+    if (turn.context !== null && anchor?.context !== turn.context) {
+      anchor = { context: turn.context, row: rows[rows.length - 1] };
+    }
+    const at = turn.context === null ? null : anchor;
+    const texts = rows.flatMap((row) => [
+      ...(at?.row === row ? [`context: ${at.context}`] : []),
+      ...(plan.turns[row].trigger === "" ? [] : [plan.turns[row].trigger]),
+    ]);
+    return { t, texts };
+  });
+}
