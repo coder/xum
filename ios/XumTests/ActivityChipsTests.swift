@@ -167,7 +167,7 @@ struct WatcherTests {
         #expect(w.failures == 2 && w.wakes == 5 && w.wakesLast24h == 3)
         // Whole-second and fractional ISO times both parse.
         #expect(w.lastExitAt == ISO8601DateFormatter.xumWhole.date(from: "2026-12-09T09:56:00Z"))
-        #expect(w.createdAt == ISO8601DateFormatter.xum.date(from: "2026-12-08T09:00:00.000Z"))
+        #expect(w.runStartedAt == ISO8601DateFormatter.xum.date(from: "2026-12-09T10:00:00.000Z"))
         #expect(w.expiresAt == nil)
 
         let kept = try #require(Watcher(json: row.setting("everySecs", .null).setting("state", "active").setting("pausedBy", .null)))
@@ -182,11 +182,14 @@ struct WatcherTests {
         #expect(watcher("a").badge == .waiting)
     }
 
-    @Test func aKeptAliveWatcherCountsFromItsStartAndAScheduledOneFromItsLastRun() {
+    @Test func aKeptAliveWatcherCountsFromItsRunStartAndAScheduledOneFromItsLastRun() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         let iso = { (s: Double) in JSONValue.string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(s))) }
-        let kept = watcher("k", ["everySecs": .null, "createdAt": iso(-7200), "lastExitAt": iso(-60)])
-        #expect(kept.detail(now: now).hasPrefix("kept alive · started 2h ago ·"))
+        let kept = watcher("k", ["everySecs": .null, "createdAt": iso(-7200), "runStartedAt": iso(-300)])
+        #expect(kept.detail(now: now).hasPrefix("kept alive · started 5m ago ·"))
+        // A paused watcher has no live run, so it shows no start.
+        let paused = watcher("p", ["everySecs": .null, "state": "paused", "pausedBy": "wake-cap", "createdAt": iso(-7200)])
+        #expect(paused.detail(now: now).hasPrefix("paused at the daily wake limit · kept alive · 0 wakes"))
         let scheduled = watcher("s", ["everySecs": 600, "createdAt": iso(-7200), "lastExitAt": iso(-240)])
         #expect(scheduled.detail(now: now).hasPrefix("every 10m · last run 4m ago ·"))
         // Days round to whole days; an expiry already past reads as zero rather than negative.

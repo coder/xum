@@ -367,7 +367,8 @@ struct Watcher: Hashable, Identifiable, Sendable {
     var wakes: Int
     var wakesLast24h: Int
     var expiresAt: Date?
-    var createdAt: Date?
+    /// Start of the current run; nil while no run is live (paused, or between restarts).
+    var runStartedAt: Date?
 
     var id: String { name }
 
@@ -383,7 +384,7 @@ struct Watcher: Hashable, Identifiable, Sendable {
         wakes = Int(json["wakes"]?.double ?? 0)
         wakesLast24h = Int(json["wakesLast24h"]?.double ?? 0)
         expiresAt = Self.date(json["expiresAt"])
-        createdAt = Self.date(json["createdAt"])
+        runStartedAt = Self.date(json["runStartedAt"])
     }
 
     private static func date(_ v: JSONValue?) -> Date? {
@@ -409,7 +410,7 @@ struct Watcher: Hashable, Identifiable, Sendable {
             if let lastExitAt { parts.append("last run \(Watchers.ago(lastExitAt, now: now))") }
         } else {
             parts.append("kept alive")
-            if let createdAt { parts.append("started \(Watchers.ago(createdAt, now: now))") }
+            if let runStartedAt { parts.append("started \(Watchers.ago(runStartedAt, now: now))") }
         }
         if failures > 0 { parts.append("failed \(Watchers.plural(failures, "time"))") }
         let wakeCount = Watchers.plural(wakes, "wake")
