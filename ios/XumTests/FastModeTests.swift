@@ -72,7 +72,9 @@ struct FastModeTests {
         #expect(FastMode.provider("xai:grok-code-fast-1", routing: routing(["xai": Self.configured])) == nil)
         let viaOpenRouter = routing(["xai": Self.configured, "openrouter": Self.configured], priority: ["openrouter", "direct"])
         #expect(FastMode.provider("xai:grok-4.7", routing: viaOpenRouter) == nil)
-    }/// The composer's speed toggle (ThinkingSelector.tsx's Fast and Ultrafast rows): the shown
+    }
+
+    /// The composer's speed toggle (ThinkingSelector.tsx's Fast and Ultrafast rows): the shown
     /// tier falls back to the provider's own preference until the chat picks one.
     @Test func chatSpeedFallsBackToTheProviderPreference() {
         // resolveChatServiceTier: the chat's own pick wins; a provider default fills the rest.
@@ -95,7 +97,9 @@ struct FastModeTests {
         #expect(FastMode.toggledTier(from: "priority", target: "ultrafast") == "ultrafast")
         // An inherited provider default toggles off the same way.
         #expect(FastMode.toggledTier(from: nil, target: "priority") == "priority")
-    }/// aiSelectionIntent.ts: only a deliberate speed pick rides the send, and only while the
+    }
+
+    /// aiSelectionIntent.ts: only a deliberate speed pick rides the send, and only while the
     /// sent tier still equals it; the pick retiring (saved or changed) ends the intent.
     @Test func aDeliberateSpeedPickRidesTheSendUntilItRetires() {
         var pick = ComposerChoiceMemory.Choice(agent: "exec", model: "m", thinking: .high)

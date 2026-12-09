@@ -56,7 +56,9 @@ enum FastMode {
     /// inherited premium provider default is not re-inherited on the next shown tier.
     static func toggledTier(from current: String?, target: String) -> String {
         current == target ? "default" : target
-    }/// getAiSelectionIntentForSend: the deliberate speed pick rides the send as aiSelectionIntent
+    }
+
+    /// getAiSelectionIntentForSend: the deliberate speed pick rides the send as aiSelectionIntent
     /// while the sent tier still equals it, so the backend pins the tier on agent-task workspaces
     /// (a reawakening resolves pins ahead of configured defaults). nil otherwise.
     @MainActor

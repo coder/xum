@@ -240,7 +240,7 @@ struct Composer: View {
         .accessibilityLabel("Model: \(label), thinking \(level.label)")
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
             ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
+                        defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
                         onPickAuto: {
                             onPickAuto?()
                             showModels = false

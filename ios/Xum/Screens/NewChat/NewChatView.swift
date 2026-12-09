@@ -32,7 +32,7 @@ struct NewChatView: View {
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
-/// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
+    /// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
     /// carries the same choice.
     @State private var pickedServiceTier: String?
     /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
@@ -359,14 +359,14 @@ struct NewChatView: View {
                                         bases: AgentDescriptor.bases(agents), saved: nil)
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
-if let pickedServiceTier { s.serviceTier = pickedServiceTier }
+        if let pickedServiceTier { s.serviceTier = pickedServiceTier }
         if pickedAutoModel { s.autoModel = true }
         return s
     }
 
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
 
-/// The route this chat's model takes (FastMode): nil hides the composer's speed rows.
+    /// The route this chat's model takes (FastMode): nil hides the composer's speed rows.
     private var composerRouting: ProviderRouting {
         ProviderRouting(providers: model.providersConfig, config: model.serverConfig)
     }

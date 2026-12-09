@@ -10,7 +10,7 @@ struct ModelPicker: View {
     /// Models hidden in Settings > Models: listed only after "Show all models", as on the web.
     var hidden: [String] = []
     let defaultModel: String
-/// The auto model routing experiment is on: the picker pins an Auto row above the models.
+    /// The auto model routing experiment is on: the picker pins an Auto row above the models.
     var autoRouting: Bool = false
     /// Auto routing is active for the model dimension: the Auto row is marked selected.
     var autoActive: Bool = false
