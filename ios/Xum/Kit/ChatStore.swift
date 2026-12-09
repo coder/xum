@@ -1632,6 +1632,8 @@ final class ChatStore {
             commandSheet = .llmRequest(snapshot)
         } catch {
             lastError = error.localizedDescription
+        }
+    }
 
     /// A speed change while a turn runs nudges that turn (setWorkspaceServiceTier's IPC, best
     /// effort): a failure must not surface and must not discard the next-send pick.
