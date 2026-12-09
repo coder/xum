@@ -20,6 +20,7 @@ struct WorkspaceInfoView: View {
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
     @State private var detail: Detail?
+    @State private var shelfError: String?
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
@@ -99,14 +100,8 @@ struct WorkspaceInfoView: View {
                 .truncationMode(.middle)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            if case .artifact? = detail, let shareText = store.lastReadText {
-                ShareLink(item: shareText) {
-                    Image(systemName: "square.and.arrow.up").font(.system(size: 15, weight: .semibold))
-                        .frame(width: 44, height: 44).contentShape(Circle())
-                }
-                .foregroundStyle(XumColor.contentPrimary)
-                .glassCircle()
-                .accessibilityLabel("Share")
+            if case .artifact(let entry)? = detail {
+                artifactMenu(entry)
             } else if detail == nil {
                 moreMenu
             } else {
@@ -116,6 +111,50 @@ struct WorkspaceInfoView: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 4)
+    }
+
+    /// Share, and the web toolbar's shelf actions: pin a workspace artifact, unpin a shelf copy.
+    private func artifactMenu(_ entry: ArtifactEntry) -> some View {
+        Menu {
+            if let shareText = store.lastReadText {
+                ShareLink(item: shareText) { Label("Share", systemImage: "square.and.arrow.up") }
+            }
+            switch entry.source {
+            case .workspace:
+                if store.projectShelfAvailable {
+                    Button { shelfAction { try await store.pinToShelf(entry.path, scope: "project") } } label: { Label("Pin to project shelf", systemImage: "pin") }
+                }
+                Button { shelfAction { try await store.pinToShelf(entry.path, scope: "global") } } label: { Label("Pin to global shelf", systemImage: "pin") }
+            case .shelf:
+                Button(role: .destructive) {
+                    shelfAction {
+                        try await store.unpinShelf(entry)
+                        withAnimation(.easeOut(duration: 0.2)) { detail = nil }
+                    }
+                } label: { Label("Unpin from shelf", systemImage: "pin.slash") }
+            case .pinned:
+                EmptyView()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(XumColor.contentPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+                .glassCircle()
+        }
+        .accessibilityLabel("Artifact actions")
+        .alert("Could not update the shelf", isPresented: Binding(get: { shelfError != nil }, set: { if !$0 { shelfError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(shelfError ?? "")
+        }
+    }
+
+    private func shelfAction(_ action: @escaping () async throws -> Void) {
+        Task {
+            do { try await action() } catch { shelfError = error.localizedDescription }
+        }
     }
 
     /// The list's own rows (WorkspaceActionItems), so names, icons and confirmations match.
@@ -407,7 +446,11 @@ private struct ArtifactsTab: View {
     let onOpen: (ArtifactEntry) -> Void
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            // The web picker's groups: pinned checkout files, the artifacts, then the shelf.
+            if store.artifactsLoaded, !store.pinnedFiles.isEmpty {
+                InfoSection(title: "Pinned files") { rows(store.pinnedFiles) }
+            }
             if !store.artifactsLoaded {
                 ProgressView().frame(maxWidth: .infinity).padding(40)
             } else if let reason = store.artifactsUnavailable {
@@ -415,13 +458,10 @@ private struct ArtifactsTab: View {
             } else if store.artifacts.isEmpty {
                 EmptyNote(icon: "doc.richtext", text: "No artifacts yet. Files the agent writes to $XUM_SCRATCH_DIR/artifacts show up here.")
             } else {
-                InfoSection(title: "\(store.artifacts.count) \(store.artifacts.count == 1 ? "file" : "files")") {
-                    ForEach(Array(store.artifacts.enumerated()), id: \.element.id) { i, entry in
-                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 52) }
-                        Button { onOpen(entry) } label: { ArtifactRow(entry: entry) }
-                            .buttonStyle(.plain)
-                    }
-                }
+                InfoSection(title: "\(store.artifacts.count) \(store.artifacts.count == 1 ? "file" : "files")") { rows(store.artifacts) }
+            }
+            if store.artifactsLoaded, !store.shelfEntries.isEmpty {
+                InfoSection(title: "Shelf") { rows(store.shelfEntries) }
             }
         }
         // The agent may write more while the panel is open (desktop polls every 3 s too).
@@ -431,6 +471,14 @@ private struct ArtifactsTab: View {
                 if Task.isCancelled { break }
                 await store.loadArtifacts()
             }
+        }
+    }
+
+    private func rows(_ entries: [ArtifactEntry]) -> some View {
+        ForEach(Array(entries.enumerated()), id: \.element.id) { i, entry in
+            if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 52) }
+            Button { onOpen(entry) } label: { ArtifactRow(entry: entry) }
+                .buttonStyle(.plain)
         }
     }
 }
@@ -457,9 +505,12 @@ private struct ArtifactRow: View {
     }
 
     private var subtitle: String {
+        let when = entry.modified?.formatted(.relative(presentation: .named))
+        if case .shelf(let scope, _, _, let byAgent) = entry.source {
+            return [scope, "pinned by \(byAgent ? "agent" : "you")", when].compactMap { $0 }.joined(separator: " · ")
+        }
         let dir = (entry.path as NSString).deletingLastPathComponent
-        let when = entry.modified.formatted(.relative(presentation: .named))
-        return [dir.isEmpty ? nil : dir, InfoFormat.bytes(entry.size), when].compactMap { $0 }.joined(separator: " · ")
+        return [dir.isEmpty ? nil : dir, entry.size.map(InfoFormat.bytes) ?? "missing", when].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -485,9 +536,16 @@ private struct ArtifactPreview: View {
     let store: WorkspaceInfoStore
     let entry: ArtifactEntry
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var content: ArtifactContent?
     @State private var error: String?
     @State private var pdf: PDFDocument?
+    /// `window.xum` for this page: workspace HTML artifacts only, as on the web (pinned files
+    /// and shelf copies are read-only).
+    @State private var interactions: ArtifactInteractions?
+    @State private var initialState: JSONValue?
+
+    private var interactive: Bool { entry.source == .workspace && entry.kind == "html" }
 
     var body: some View {
         Group {
@@ -501,7 +559,28 @@ private struct ArtifactPreview: View {
         }
         .background(XumColor.surfacePrimary)
         .task {
-            do { content = try await store.readArtifact(entry.path) } catch { self.error = error.localizedDescription }
+            do {
+                // The page gets its persisted state before its first script runs.
+                async let state = interactive ? store.artifactState(entry.path) : nil
+                let read = try await store.read(entry)
+                initialState = await state
+                if interactive {
+                    interactions = ArtifactInteractions { [store, path = entry.path] text, data in
+                        try await store.sendInteraction(path, text: text, data: data)
+                    }
+                }
+                content = read
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private var bridge: ArtifactBridge.Host? {
+        guard let interactions else { return nil }
+        return ArtifactBridge.Host(initialState: initialState, theme: colorScheme == .dark ? "dark" : "light") { [store, path = entry.path] message in
+            switch message {
+            case .send(let text, let data): interactions.request(text: text, data: data)
+            case .setState(let state): store.setArtifactState(path, state)
+            }
         }
     }
 
@@ -526,7 +605,10 @@ private struct ArtifactPreview: View {
             case "markdown":
                 ScrollView { AssistantTextView(text: text).padding(16).frame(maxWidth: .infinity, alignment: .leading) }
             case "html", "svg", "canvas":
-                SandboxedWebView(html: entry.kind == "svg" ? svgPage(text) : text)
+                SandboxedWebView(html: entry.kind == "svg" ? svgPage(text) : text, bridge: bridge)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if let interactions, interactions.pending != nil { ArtifactSendStrip(interactions: interactions) }
+                    }
             case "json":
                 ScrollView { mono(JSONValue.parse(Data(text.utf8))?.prettyString ?? text) }
             default:
@@ -546,6 +628,54 @@ private struct ArtifactPreview: View {
     }
 }
 
+/// The web's ArtifactSendStrip: the message a page asked to send, outside the page so its
+/// script cannot tap Send. Send arms after `ArtifactInteractions.armDelay`.
+private struct ArtifactSendStrip: View {
+    let interactions: ArtifactInteractions
+
+    var body: some View {
+        if let pending = interactions.pending {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("The artifact wants to send this message:").textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary)
+                ScrollView {
+                    Text(pending.text).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 96)
+                .fixedSize(horizontal: false, vertical: true)
+                if let data = pending.data {
+                    Text(Self.compact(data)).font(.geistMono(11)).foregroundStyle(XumColor.contentSecondary).lineLimit(3)
+                }
+                if let error = interactions.error {
+                    Text(error).textStyle(.caption, size: 12).foregroundStyle(XumColor.destructive)
+                }
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Dismiss") { interactions.dismiss() }
+                        .buttonStyle(OutlineActionButtonStyle(border: XumColor.border, minHeight: 36))
+                        .disabled(interactions.sending)
+                    Button { Task { await interactions.confirm() } } label: { Label("Send", systemImage: "paperplane") }
+                        .buttonStyle(PrimaryActionButtonStyle())
+                        .disabled(!interactions.armed || interactions.sending)
+                }
+            }
+            .padding(12)
+            .background(XumColor.surfaceSecondary)
+            .overlay(alignment: .top) { Divider().overlay(XumColor.border) }
+            .task(id: pending.id) {
+                try? await Task.sleep(for: ArtifactInteractions.armDelay)
+                if !Task.isCancelled { interactions.arm(pending.id) }
+            }
+        }
+    }
+
+    private static func compact(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+}
+
 private struct PDFKitView: UIViewRepresentable {
     let document: PDFDocument
     func makeUIView(context: Context) -> PDFView {
@@ -561,6 +691,8 @@ private struct PDFKitView: UIViewRepresentable {
 /// load is blocked by a content rule, as the desktop's CSP does) and cannot navigate away.
 struct SandboxedWebView: UIViewRepresentable {
     let html: String
+    /// `window.xum` (ArtifactBridge); nil leaves the page without it.
+    var bridge: ArtifactBridge.Host?
 
     private static let blockNetwork = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}]"#
 
@@ -577,14 +709,19 @@ struct SandboxedWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
-        Self.load(html, delegate: context.coordinator)
+        Self.load(html, delegate: context.coordinator, bridge: bridge)
     }
 
     /// Builds the locked-down view and loads `html` once the network rule is in place.
-    static func load(_ html: String, delegate: WKNavigationDelegate) -> WKWebView {
+    static func load(_ html: String, delegate: WKNavigationDelegate, bridge: ArtifactBridge.Host? = nil) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.addUserScript(WKUserScript(source: noWebRTC, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        if let bridge {
+            config.userContentController.addUserScript(WKUserScript(source: ArtifactBridge.script(state: bridge.initialState, theme: bridge.theme),
+                                                                    injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            config.userContentController.add(BridgeHandler(bridge), name: ArtifactBridge.handlerName)
+        }
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = delegate
         view.isOpaque = false
@@ -607,6 +744,19 @@ struct SandboxedWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ v: WKWebView, context: Context) {}
+
+    /// SECURITY AUDIT: the handler is reachable from every frame of the page, so only the main
+    /// frame's posts count (the desktop accepts only the document it built); every send still
+    /// waits for the user's tap (ArtifactInteractions).
+    private final class BridgeHandler: NSObject, WKScriptMessageHandler {
+        let host: ArtifactBridge.Host
+        init(_ host: ArtifactBridge.Host) { self.host = host }
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.frameInfo.isMainFrame, let parsed = ArtifactBridge.message(message.body) else { return }
+            host.onMessage(parsed)
+        }
+    }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

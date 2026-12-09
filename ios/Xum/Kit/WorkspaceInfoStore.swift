@@ -78,12 +78,28 @@ struct TimingStats: Hashable, Sendable {
     }
 }
 
+/// A file the Artifacts tab lists: a workspace artifact, a pinned checkout file, or a read-only
+/// shelf copy (the web's selection scopes "artifact", "pinned" and "shelf").
 struct ArtifactEntry: Identifiable, Hashable, Sendable {
-    var id: String { path }
+    enum Source: Hashable, Sendable {
+        case workspace
+        case pinned
+        case shelf(scope: String, name: String, pinnedAtMs: Double, pinnedByAgent: Bool)
+    }
+
+    var id: String {
+        switch source {
+        case .workspace: "a\u{0}" + path
+        case .pinned: "p\u{0}" + path
+        case .shelf(let scope, let name, _, _): "s\u{0}\(scope)\u{0}\(name)"
+        }
+    }
     var path: String
     var kind: String
-    var size: Int
-    var modified: Date
+    /// nil for a pinned file that is missing right now.
+    var size: Int?
+    var modified: Date?
+    var source: Source = .workspace
 }
 
 enum ArtifactContent: Sendable {
@@ -118,6 +134,11 @@ final class WorkspaceInfoStore {
     /// Set when the server cannot list artifacts (experiment off, runtime without a scratch dir).
     private(set) var artifactsUnavailable: String?
     private(set) var artifactsLoaded = false
+    private(set) var pinnedFiles: [ArtifactEntry] = []
+    /// The project shelf, then the global shelf.
+    private(set) var shelfEntries: [ArtifactEntry] = []
+    /// False in multi-project workspaces, which have no project shelf.
+    private(set) var projectShelfAvailable = false
 
     private(set) var changes: [ChangedFile] = []
     private(set) var changesBase: String?
@@ -173,6 +194,13 @@ final class WorkspaceInfoStore {
     }
 
     func loadArtifacts() async {
+        async let pinned: Void = loadPinned()
+        async let shelf: Void = loadShelf()
+        await loadArtifactList()
+        _ = await (pinned, shelf)
+    }
+
+    private func loadArtifactList() async {
         do {
             let r = try await client.call("artifacts/list", ws)
             if r["data"]?["available"]?.bool == false {
@@ -196,12 +224,41 @@ final class WorkspaceInfoStore {
         artifactsLoaded = true
     }
 
+    /// A failed listing keeps the files already listed, as the web does, so an open one stays.
+    private func loadPinned() async {
+        guard let d = try? await client.call("artifacts/listPinned", ws)["data"] else { return }
+        pinnedFiles = (d["files"]?.array ?? []).compactMap { f in
+            guard let p = f["path"]?.string else { return nil }
+            return ArtifactEntry(path: p, kind: f["kind"]?.string ?? "text", size: f["size"]?.int,
+                                 modified: f["modifiedMs"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }, source: .pinned)
+        }
+    }
+
+    private func loadShelf() async {
+        guard let d = try? await client.call("artifacts/listShelf", ws)["data"] else { return }
+        let project = d["project"]
+        projectShelfAvailable = project?["available"]?.bool == true
+        shelfEntries = ((project?["entries"]?.array ?? []) + (d["global"]?.array ?? [])).compactMap { e in
+            guard let scope = e["scope"]?.string, let name = e["name"]?.string, let file = e["file"]?.string,
+                  let pinnedAt = e["pinnedAtMs"]?.double else { return nil }
+            return ArtifactEntry(path: file, kind: e["kind"]?.string ?? "text", size: e["size"]?.int,
+                                 modified: Date(timeIntervalSince1970: pinnedAt / 1000),
+                                 source: .shelf(scope: scope, name: name, pinnedAtMs: pinnedAt, pinnedByAgent: e["pinnedBy"]?.string == "agent"))
+        }
+    }
+
     /// Text of the last artifact read, for the preview's share button.
     private(set) var lastReadText: String?
 
-    func readArtifact(_ path: String) async throws -> ArtifactContent {
+    func read(_ entry: ArtifactEntry) async throws -> ArtifactContent {
         lastReadText = nil
-        let r = try await client.call("artifacts/read", ["workspaceId": .string(workspaceId), "path": .string(path)])
+        let r: JSONValue
+        switch entry.source {
+        case .workspace: r = try await client.call("artifacts/read", ["workspaceId": .string(workspaceId), "path": .string(entry.path)])
+        case .pinned: r = try await client.call("artifacts/readPinned", ["workspaceId": .string(workspaceId), "path": .string(entry.path)])
+        case .shelf(let scope, let name, _, _):
+            r = try await client.call("artifacts/readShelf", ["workspaceId": .string(workspaceId), "scope": .string(scope), "name": .string(name)])
+        }
         guard let d = r["data"] else { throw APIError.decoding }
         switch d["status"]?.string {
         case "too_large": return .tooLarge(d["size"]?.int ?? 0)
@@ -212,6 +269,66 @@ final class WorkspaceInfoStore {
             lastReadText = content
             return .text(content)
         }
+    }
+
+    /// Copies the artifact's current bytes to the project or global shelf.
+    func pinToShelf(_ path: String, scope: String) async throws {
+        _ = try await client.call("artifacts/pinToShelf", ["workspaceId": .string(workspaceId), "path": .string(path), "scope": .string(scope)])
+        await loadShelf()
+    }
+
+    /// `expectedPinnedAtMs` keeps an entry that was pinned again since it was listed.
+    func unpinShelf(_ entry: ArtifactEntry) async throws {
+        guard case .shelf(let scope, let name, let pinnedAt, _) = entry.source else { return }
+        _ = try await client.call("artifacts/unpinShelf", ["workspaceId": .string(workspaceId), "scope": .string(scope),
+                                                            "name": .string(name), "expectedPinnedAtMs": .number(pinnedAt)])
+        await loadShelf()
+    }
+
+    // MARK: - Artifact interactions (window.xum)
+
+    /// One `setState` queue per artifact: one write in flight, a newer state replaces the queued
+    /// one, so writes cannot land out of order. Static, as the web keeps it at module scope: a
+    /// reopened preview (a new store too) must read only after the earlier writes landed.
+    private final class StateWrites {
+        var queued: JSONValue?
+        var running: Task<Void, Never>?
+    }
+    private static var stateWrites: [String: StateWrites] = [:]
+
+    private func stateKey(_ path: String) -> String { workspaceId + "\u{0}" + path }
+
+    func setArtifactState(_ path: String, _ state: JSONValue) {
+        let key = stateKey(path)
+        let writes = Self.stateWrites[key] ?? StateWrites()
+        Self.stateWrites[key] = writes
+        writes.queued = state
+        guard writes.running == nil else { return }
+        let body: JSONValue = ["workspaceId": .string(workspaceId), "path": .string(path)]
+        writes.running = Task { [client] in
+            while let next = writes.queued {
+                writes.queued = nil
+                var request = body
+                if case .object(var o) = request { o["state"] = next; request = .object(o) }
+                // Best effort, as on the web: the page keeps its own copy.
+                _ = try? await client.call("artifacts/setState", request)
+            }
+            writes.running = nil
+            Self.stateWrites[key] = nil
+        }
+    }
+
+    /// The persisted `window.xum.state` (nil when none or the read failed).
+    func artifactState(_ path: String) async -> JSONValue? {
+        await Self.stateWrites[stateKey(path)]?.running?.value
+        let state = try? await client.call("artifacts/getState", ["workspaceId": .string(workspaceId), "path": .string(path)])["data"]?["state"]
+        return state?.isNull == true ? nil : state
+    }
+
+    func sendInteraction(_ path: String, text: String, data: JSONValue?) async throws {
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "path": .string(path), "text": .string(text)]
+        if let data { body["data"] = data }
+        _ = try await client.call("artifacts/sendInteraction", .object(body))
     }
 
     // MARK: - Changes (git, through executeBash like the desktop Review tab)
