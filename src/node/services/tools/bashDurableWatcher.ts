@@ -15,8 +15,8 @@ import { toWatcherTaskId } from "./taskId";
 
 export type BashMonitorArgs = NonNullable<z.infer<typeof TOOL_DEFINITIONS.bash.schema>["monitor"]>;
 
-export const DEFAULT_WATCHER_EXPIRY_SECS = 7 * 24 * 3600;
-export const DEFAULT_WATCHER_WAKE_CAP_PER_DAY = 24;
+const DEFAULT_WATCHER_EXPIRY_SECS = 7 * 24 * 3600;
+const DEFAULT_WATCHER_WAKE_CAP_PER_DAY = 24;
 
 function failure(error: string): BashToolResult {
   return { success: false, error, exitCode: -1, wall_duration_ms: 0 };
