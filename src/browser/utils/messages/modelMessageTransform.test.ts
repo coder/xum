@@ -832,6 +832,34 @@ describe("modelMessageTransform", () => {
       // No synthetic sentinel should exist
       expect(result.every((msg) => !msg.metadata?.synthetic)).toBe(true);
     });
+
+    // Decision F16 A: a request that sent [CONTINUE] after a partial row marks it, and later
+    // requests keep the sentinel there once a user row follows, so they repeat its bytes. A row
+    // without the mark (history from older builds) keeps today's rule.
+    it("keeps the sentinel after a marked partial row that a user row follows", () => {
+      const history = (marked: boolean): MuxMessage[] => [
+        { id: "user-1", role: "user", parts: [{ type: "text", text: "Question" }] },
+        {
+          id: "assistant-1",
+          role: "assistant",
+          parts: [{ type: "text", text: "Starting response..." }],
+          metadata: { partial: true, ...(marked ? { interruptedSentinelSent: true } : {}) },
+        },
+        { id: "user-2", role: "user", parts: [{ type: "text", text: "Follow-up question" }] },
+      ];
+
+      expect(addInterruptedSentinel(history(true)).map((msg) => msg.id)).toEqual([
+        "user-1",
+        "assistant-1",
+        "interrupted-assistant-1",
+        "user-2",
+      ]);
+      expect(addInterruptedSentinel(history(false)).map((msg) => msg.id)).toEqual([
+        "user-1",
+        "assistant-1",
+        "user-2",
+      ]);
+    });
   });
 
   describe("Anthropic preserved thinking blocks", () => {

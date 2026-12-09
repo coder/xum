@@ -25,6 +25,7 @@ import type { PostCompactionAttachment } from "@/common/types/attachment";
 import {
   addInterruptedSentinel,
   filterEmptyAssistantMessages,
+  interruptedSentinelId,
 } from "@/browser/utils/messages/modelMessageTransform";
 import type { Instructions, ModelMessage, SystemModelMessage, Tool } from "ai";
 import { normalizeToCanonical } from "@/common/utils/ai/models";
@@ -304,6 +305,11 @@ export interface PromptPayload {
    */
   requestContextAnchor?: RequestContextAnchor;
   /**
+   * The partial assistant rows this request first sends the [CONTINUE] sentinel after, for
+   * persistInterruptedSentinelMarks (decision F16 A).
+   */
+  interruptedSentinelRows: string[];
+  /**
    * The system content this request sends (prompt-cache mechanism 10): the stable part plus
    * the tail it actually carries (frozen inside a segment), its volatile length, and the text of
    * the tail rows in the messages. The turn envelope, debug views and system token count must
@@ -461,6 +467,44 @@ export function requestContextAnchor(
   const row = history[requestContextIndex(history, hash)] as MuxMessage | undefined;
   if (row?.role !== "user" || row.metadata?.mcpAppContextHash === hash) return undefined;
   return { rowId: row.id, hash };
+}
+
+/** The unmarked partial rows `messages` (after addInterruptedSentinel) sends a sentinel after. */
+function newSentinelRows(messages: readonly MuxMessage[]): string[] {
+  return messages.flatMap((message, i) =>
+    message.role === "assistant" &&
+    message.metadata?.interruptedSentinelSent !== true &&
+    messages[i + 1]?.id === interruptedSentinelId(message.id)
+      ? [message.id]
+      : []
+  );
+}
+
+/**
+ * Marks each partial row this request sends the [CONTINUE] sentinel after, in chat.jsonl and
+ * before the request goes out, so later requests keep the sentinel there even once a user row
+ * follows (decision F16 A). Self-healing: a missing row or a failed write only costs the cache.
+ */
+export async function persistInterruptedSentinelMarks(
+  historyService: Pick<HistoryService, "updateHistory">,
+  workspaceId: string,
+  history: readonly MuxMessage[],
+  rowIds: readonly string[]
+): Promise<void> {
+  for (const rowId of rowIds) {
+    const row = history.find((message) => message.id === rowId);
+    if (row === undefined) continue;
+    const result = await historyService.updateHistory(workspaceId, {
+      ...row,
+      metadata: { ...row.metadata, interruptedSentinelSent: true },
+    });
+    if (!result.success) {
+      log.warn("Could not record the [CONTINUE] sentinel a request sent", {
+        workspaceId,
+        error: result.error,
+      });
+    }
+  }
 }
 
 /**
@@ -949,6 +993,7 @@ export async function assemblePromptPayload(
     messages,
     system,
     requestContextAnchor: requestContextAnchor(tailPlan.messages, options.requestContextMessage),
+    interruptedSentinelRows: newSentinelRows(historyWithSentinel),
     ...sent.records,
     sentSystem: {
       message: stableSystem + tailPlan.systemTail,

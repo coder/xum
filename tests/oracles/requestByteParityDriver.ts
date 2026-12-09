@@ -39,6 +39,7 @@ import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
 import {
   assemblePromptPayload,
+  persistInterruptedSentinelMarks,
   persistRequestContextAnchor,
 } from "@/node/services/turnContextAssembler";
 import type { TurnExecutionOptions } from "@/node/services/turnEngine/TurnEngine";
@@ -688,13 +689,20 @@ export async function driveChat(
       // aiService commits the partial row before it builds the request.
       await historyService.commitPartial(WORKSPACE_ID);
       const live = await build(historyService, plan, tools);
-      // turnRequestBuilder records where the MCP Apps context rode before the request goes out.
+      // turnRequestBuilder records where the MCP Apps context rode, and which partial rows the
+      // request sends [CONTINUE] after, before the request goes out.
       if (!("threw" in live)) {
         await persistRequestContextAnchor(
           historyService,
           WORKSPACE_ID,
           live.history,
           live.payload.requestContextAnchor
+        );
+        await persistInterruptedSentinelMarks(
+          historyService,
+          WORKSPACE_ID,
+          live.history,
+          live.payload.interruptedSentinelRows
         );
       }
       // A reload: a fresh HistoryService over the same files, built the same way.

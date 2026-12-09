@@ -1276,6 +1276,12 @@ export interface MuxMetadata {
    * requests put it before this row again, so the cached prefix extends (insertRequestContextMessage).
    */
   mcpAppContextHash?: string;
+  /**
+   * A request sent the [CONTINUE] sentinel after this partial assistant row. Later requests keep
+   * the sentinel after it even once a user row follows, so they repeat the bytes that request sent
+   * (decision F16 A, addInterruptedSentinel). Older builds ignore it and drop the sentinel there.
+   */
+  interruptedSentinelSent?: boolean;
 
   /**
    * ACP-only correlation id propagated through stream events so prompt() can

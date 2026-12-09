@@ -258,6 +258,7 @@ import {
   buildStreamSystemContext,
   formatMcpWarningSection,
   measureWholeVolatileSystemSuffix,
+  persistInterruptedSentinelMarks,
   persistRequestContextAnchor,
   prepareProviderRequestMessages,
   removeMemoryGuidance,
@@ -3753,6 +3754,14 @@ export class TurnRequestBuilder {
           workspaceId,
           messages,
           attemptPayload.requestContextAnchor
+        );
+        // Decision F16 A: a [CONTINUE] this request sends stays in later requests, so the partial
+        // row it follows is marked before the request goes out.
+        await persistInterruptedSentinelMarks(
+          this.dependencies.historyService,
+          workspaceId,
+          messages,
+          attemptPayload.interruptedSentinelRows
         );
         const finalMessages = attemptPayload.messages;
         const emitEnvelopeWith = async (

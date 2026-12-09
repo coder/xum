@@ -62,13 +62,18 @@ export function filterEmptyAssistantMessages(
  *
  * OPTIMIZATION: If a user message already follows the partial assistant message,
  * we skip the sentinel - the user message itself provides the continuation signal.
- * This saves tokens and creates more natural conversation flow.
+ * This saves tokens and creates more natural conversation flow. A row an earlier request
+ * already sent the sentinel after (metadata.interruptedSentinelSent) keeps it: that request's
+ * bytes must repeat, or the prompt cache misses from the sentinel on (decision F16 A).
  *
  * We insert a separate user message instead of modifying the assistant message
  * because if the assistant message only has reasoning (no text), it will be
  * filtered out, and we'd lose the interruption context. A user message always
  * survives filtering.
  */
+/** The id of the [CONTINUE] sentinel addInterruptedSentinel puts after partial row `messageId`. */
+export const interruptedSentinelId = (messageId: string): string => `interrupted-${messageId}`;
+
 export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
   const result: MuxMessage[] = [];
 
@@ -82,9 +87,9 @@ export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
 
       // Only add sentinel if there's NO user message following
       // If user message follows, it provides the continuation context itself
-      if (!nextMsg || nextMsg.role !== "user") {
+      if (!nextMsg || nextMsg.role !== "user" || msg.metadata.interruptedSentinelSent === true) {
         result.push({
-          id: `interrupted-${msg.id}`,
+          id: interruptedSentinelId(msg.id),
           role: "user",
           parts: [{ type: "text", text: "[CONTINUE]" }],
           metadata: {
