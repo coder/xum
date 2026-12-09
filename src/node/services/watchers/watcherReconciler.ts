@@ -12,6 +12,7 @@ import type {
 import { log } from "@/node/services/log";
 import type { TimelineRecorder } from "@/node/services/timelineRecorder";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { clockOf, type HostClock } from "@/node/utils/hostClock";
 
 import type { WatcherLaunchResult } from "./watcherLauncher";
 import {
@@ -81,7 +82,7 @@ export interface WatcherReconcilerDeps {
   ): Promise<"in-flight" | "deferred">;
   /** Records a "watcher.ended" row, the one trace of an end that wakes nobody. */
   timeline?: Pick<TimelineRecorder, "record">;
-  nowMs?: () => number;
+  clock?: HostClock;
 }
 
 export interface WatcherArmInput {
@@ -206,16 +207,17 @@ export class WatcherReconciler {
   private readonly locks = new MutexMap<string>();
   private readonly known = new Set<string>();
   private readonly passScheduled = new Set<string>();
-  private readonly dueTimers = new Map<string, NodeJS.Timeout>();
+  /** The cancel of each workspace's due-run timer. */
+  private readonly dueTimers = new Map<string, () => void>();
   private readonly delivering = new Set<string>();
-  private tick: NodeJS.Timeout | undefined;
+  private cancelTick: (() => void) | undefined;
   /** Set at shutdown: the processes it then kills must not count as failed runs. */
   private disposed = false;
 
   constructor(private readonly deps: WatcherReconcilerDeps) {}
 
   private now(): number {
-    return this.deps.nowMs?.() ?? Date.now();
+    return clockOf(this.deps).nowMs();
   }
 
   private readonly onProcessChange = (workspaceId: string): void => {
@@ -241,18 +243,27 @@ export class WatcherReconciler {
       this.known.add(workspaceId);
       this.poke(workspaceId);
     }
-    this.tick = setInterval(() => {
-      for (const workspaceId of this.known) this.poke(workspaceId);
-    }, WATCHER_TICK_MS);
-    this.tick.unref?.();
+    this.armTick();
+  }
+
+  private armTick(): void {
+    this.cancelTick = clockOf(this.deps).setTimer(
+      () => {
+        if (this.disposed) return;
+        for (const workspaceId of this.known) this.poke(workspaceId);
+        this.armTick();
+      },
+      WATCHER_TICK_MS,
+      { unref: true }
+    );
   }
 
   dispose(): void {
     this.disposed = true;
     this.deps.processes.off("change", this.onProcessChange);
     this.deps.processes.off("monitor:match", this.onMonitorMatch);
-    if (this.tick != null) clearInterval(this.tick);
-    for (const timer of this.dueTimers.values()) clearTimeout(timer);
+    this.cancelTick?.();
+    for (const cancel of this.dueTimers.values()) cancel();
     this.dueTimers.clear();
   }
 
@@ -330,7 +341,7 @@ export class WatcherReconciler {
 
   private forget(workspaceId: string): void {
     this.known.delete(workspaceId);
-    clearTimeout(this.dueTimers.get(workspaceId));
+    this.dueTimers.get(workspaceId)?.();
     this.dueTimers.delete(workspaceId);
   }
 
@@ -521,7 +532,7 @@ export class WatcherReconciler {
     if (record.status.run != null) await this.killRun(workspaceId, record.status.run);
     await this.deps.store.update(workspaceId, (file) => {
       file.watchers = file.watchers.filter((watcher) => watcher.name !== record.name);
-      if (wakes) file.wakes.push(newWake(record, "ended", [], { cause, exitCode }));
+      if (wakes) file.wakes.push(newWake(record, "ended", [], this.now(), { cause, exitCode }));
     });
     await this.deps.store.removeScript(workspaceId, record.spec);
     this.deps.timeline?.record(workspaceId, {
@@ -601,7 +612,9 @@ export class WatcherReconciler {
     const bounded = wakeLines(lines);
     await this.deps.store.update(workspaceId, (file) => {
       file.wakes.push(
-        newWake(record, kind, bounded.lines, { dropped: bounded.dropped + extraDropped })
+        newWake(record, kind, bounded.lines, this.now(), {
+          dropped: bounded.dropped + extraDropped,
+        })
       );
     });
   }
@@ -655,7 +668,7 @@ export class WatcherReconciler {
 
   /** Wakes the workspace's next pass at its earliest due run, sooner than the tick. */
   private async armDueTimer(workspaceId: string): Promise<void> {
-    clearTimeout(this.dueTimers.get(workspaceId));
+    this.dueTimers.get(workspaceId)?.();
     this.dueTimers.delete(workspaceId);
     const due = (await this.deps.store.read(workspaceId)).watchers
       .filter((watcher) => watcher.status.state === "active" && watcher.status.run == null)
@@ -663,9 +676,10 @@ export class WatcherReconciler {
     if (due.length === 0) return;
     const delay = Math.min(...due) - this.now();
     if (delay >= WATCHER_TICK_MS) return;
-    const timer = setTimeout(() => this.poke(workspaceId), Math.max(0, delay));
-    timer.unref?.();
-    this.dueTimers.set(workspaceId, timer);
+    const cancel = clockOf(this.deps).setTimer(() => this.poke(workspaceId), Math.max(0, delay), {
+      unref: true,
+    });
+    this.dueTimers.set(workspaceId, cancel);
   }
 }
 
@@ -678,6 +692,7 @@ function newWake(
   record: WatcherRecord,
   kind: WatcherWake["kind"],
   lines: string[],
+  now: number,
   extra: { dropped?: number; cause?: string; exitCode?: number }
 ): WatcherWake {
   return {
@@ -691,6 +706,6 @@ function newWake(
     ...(extra.exitCode != null ? { exitCode: extra.exitCode } : {}),
     filter: record.spec.monitor.filter,
     wake: record.spec.wake,
-    createdAt: new Date().toISOString(),
+    createdAt: iso(now),
   };
 }

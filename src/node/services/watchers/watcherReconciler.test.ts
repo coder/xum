@@ -65,6 +65,8 @@ interface Harness {
   workspace: { state: "active" | "archived" };
   /** "watcher.ended" rows as `<status>: <reason>`. */
   timeline: string[];
+  /** Timers the reconciler armed and has not cancelled; a test fires them. */
+  timers: Set<{ fn: () => void; ms: number }>;
 }
 
 let root: string;
@@ -96,6 +98,7 @@ function createHarness(): Harness {
   const workspace: Harness["workspace"] = { state: "active" };
   const timeline: string[] = [];
   let now = T0;
+  const timers = new Set<{ fn: () => void; ms: number }>();
   const reconciler = new WatcherReconciler({
     store,
     processes: processes as never,
@@ -131,7 +134,14 @@ function createHarness(): Harness {
         }
       },
     },
-    nowMs: () => now,
+    clock: {
+      nowMs: () => now,
+      setTimer: (fn, ms) => {
+        const timer = { fn, ms };
+        timers.add(timer);
+        return () => timers.delete(timer);
+      },
+    },
   });
   return {
     reconciler,
@@ -146,6 +156,7 @@ function createHarness(): Harness {
     setNow: (ms) => {
       now = ms;
     },
+    timers,
   };
 }
 
@@ -186,6 +197,37 @@ describe("WatcherReconciler", () => {
     const [record] = (await after.store.read(WORKSPACE)).watchers;
     expect(record.status.failures).toBe(0);
     expect(after.wakes).toEqual([]);
+  });
+
+  test("start() finds the watchers saved before a restart and starts them again", async () => {
+    const before = createHarness();
+    await before.reconciler.arm(WORKSPACE, armInput());
+
+    const after = createHarness();
+    await after.reconciler.start();
+    try {
+      await waitFor(() => Promise.resolve(after.launches.length === 1));
+      expect(after.launches).toEqual(["bash_ci_2"]);
+    } finally {
+      after.reconciler.dispose();
+    }
+  });
+
+  test("a scheduled check runs at its due time without another pass being asked for", async () => {
+    const h = createHarness();
+    await h.reconciler.start();
+    try {
+      await h.reconciler.arm(WORKSPACE, armInput({ everySecs: 10 }));
+      const due = [...h.timers].find((timer) => timer.ms === 10_000);
+      expect(due).toBeDefined();
+
+      h.setNow(T0 + 10_000);
+      due!.fn();
+      await waitFor(() => Promise.resolve(h.launches.length === 1));
+      expect(h.launches).toEqual(["bash_ci_1"]);
+    } finally {
+      h.reconciler.dispose();
+    }
   });
 
   test("a keep-alive watcher whose script keeps failing ends and wakes the agent once", async () => {
