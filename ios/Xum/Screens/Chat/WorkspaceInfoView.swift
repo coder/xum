@@ -544,6 +544,7 @@ private struct ArtifactPreview: View {
     /// and shelf copies are read-only).
     @State private var interactions: ArtifactInteractions?
     @State private var initialState: JSONValue?
+    @State private var showRawJSON = false
 
     private var interactive: Bool { entry.source == .workspace && entry.kind == "html" }
 
@@ -609,12 +610,31 @@ private struct ArtifactPreview: View {
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if let interactions, interactions.pending != nil { ArtifactSendStrip(interactions: interactions) }
                     }
+            case "csv":
+                if let table = ArtifactTable.delimited(text, path: entry.path) { DataTableView(table: table) } else { EmptyNote(icon: "tablecells", text: "This file is empty.") }
             case "json":
-                ScrollView { mono(JSONValue.parse(Data(text.utf8))?.prettyString ?? text) }
+                if let table = ArtifactTable.json(text), !showRawJSON {
+                    DataTableView(table: table).safeAreaInset(edge: .top, spacing: 0) { jsonModePicker }
+                } else {
+                    ScrollView { mono(JSONValue.parse(Data(text.utf8))?.prettyString ?? text) }
+                        .safeAreaInset(edge: .top, spacing: 0) { if ArtifactTable.json(text) != nil { jsonModePicker } }
+                }
             default:
                 ScrollView { mono(text) }
             }
         }
+    }
+
+    /// The web JSON viewer's Table and Raw modes, for a file with the table hint.
+    private var jsonModePicker: some View {
+        Picker("View", selection: $showRawJSON) {
+            Text("Table").tag(false)
+            Text("Raw").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(XumColor.surfacePrimary)
     }
 
     private func mono(_ text: String) -> some View {
@@ -625,6 +645,30 @@ private struct ArtifactPreview: View {
 
     private func svgPage(_ svg: String) -> String {
         "<!doctype html><meta name=viewport content='width=device-width'><style>body{margin:0;display:flex;justify-content:center}svg{max-width:100%;height:auto}</style>" + svg
+    }
+}
+
+/// The web's DataTable: plain cells, with a note when rows or columns were cut.
+private struct DataTableView: View {
+    let table: ArtifactTable
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                if table.totalRows > table.rows.count {
+                    note("Showing first \(table.rows.count) of \(table.totalRows) rows")
+                }
+                if table.totalColumns > ArtifactTable.maxColumns {
+                    note("Showing first \(ArtifactTable.maxColumns) of \(table.totalColumns) columns")
+                }
+                MarkdownTableView(table: table.markdown, plainCells: true).font(.system(size: 13))
+            }
+            .padding(16)
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).monospacedDigit()
     }
 }
 

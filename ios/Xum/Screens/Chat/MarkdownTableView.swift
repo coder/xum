@@ -26,6 +26,8 @@ struct MarkdownProse: View {
 /// scrolls sideways instead of squashing its columns; a long cell wraps at `maxCellWidth`.
 struct MarkdownTableView: View {
     let table: MarkdownTable
+    /// Cells as plain text (CSV and JSON artifacts), as the web's DataTable escapes them.
+    var plainCells = false
 
     private static let maxCellWidth: CGFloat = 280
 
@@ -47,7 +49,7 @@ struct MarkdownTableView: View {
     private func row(_ cells: [String], tint: Double, header: Bool) -> some View {
         ForEach(cells.indices, id: \.self) { c in
                 let alignment = table.alignments[c]
-                MarkdownInline(text: cells[c])
+                Group { if plainCells { Text(verbatim: cells[c]) } else { MarkdownInline(text: cells[c]) } }
                     .fontWeight(header ? .semibold : nil)
                     .multilineTextAlignment(alignment.text)
                     .fixedSize(horizontal: false, vertical: true)
