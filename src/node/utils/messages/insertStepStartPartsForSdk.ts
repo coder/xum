@@ -20,16 +20,17 @@ export type MuxMessageWithStepStarts = Omit<MuxMessage, "parts"> & {
  * repeating the bytes the previous turn sent and missed the prompt cache from there.
  *
  * Applied for every provider: every provider's in-turn steps used this split, so the rebuild
- * now matches what each provider already accepted. Indices outside the row's parts are skipped,
- * and 0 needs no boundary. A row without indices, or with indices that are not strictly
- * ascending integers starting at 0 (corrupted history), splits where a step must have ended
- * (see legacyStepStarts).
+ * now matches what each provider already accepted. A row without indices, or with indices that
+ * are not strictly ascending integers starting at 0 (corrupted history), splits where a step
+ * must have ended (see legacyStepStarts).
+ *
+ * Every row goes through as is, with no filter: convertToModelMessages opens no message for a
+ * step-start before a row's first part (an empty block) and drops a step-start in a user row,
+ * and an index past the row's parts matches no part.
  */
 export function insertStepStartPartsForSdk(messages: MuxMessage[]): MuxMessageWithStepStarts[] {
   return messages.map((message) => {
-    if (message.role !== "assistant") return message;
     const starts = stepStarts(message);
-    if (starts.size === 0) return message;
     return {
       ...message,
       parts: message.parts.flatMap((part, index) =>
@@ -39,11 +40,10 @@ export function insertStepStartPartsForSdk(messages: MuxMessage[]): MuxMessageWi
   });
 }
 
-/** The indices of the parts that open a later step of an assistant row. */
+/** The indices of the parts that open a step of a row. */
 function stepStarts(message: MuxMessage): ReadonlySet<number> {
   const indices: unknown = message.metadata?.stepStartPartIndices;
-  if (!isTrustedStepStartList(indices)) return legacyStepStarts(message.parts);
-  return new Set(indices.filter((index) => index > 0 && index < message.parts.length));
+  return isTrustedStepStartList(indices) ? new Set(indices) : legacyStepStarts(message.parts);
 }
 
 /**
