@@ -887,6 +887,27 @@ const CONSTRUCTED: Record<string, { enters: string[]; history: ChatHistory }> = 
       { thinking: true }
     ),
   },
+  // The receipt strips the stopped row before it, whose cut thinking block replays nothing.
+  "a Stop inside a thinking block, then a signature rejected in the next turn": {
+    enters: [
+      "a Stop inside a thinking block",
+      "a Stop, then a user message",
+      "a rejected thinking signature",
+    ],
+    history: chat(
+      [
+        turn([step(["bash"], { reasoning: "signed" })], {
+          final: { reasoning: "unsigned", text: 0 },
+          ending: "stop",
+        }),
+        turn([
+          step(["bash"], { reasoning: "signed" }),
+          step(["bash"], { reasoning: "signed", repair: true }),
+        ]),
+      ],
+      { thinking: true }
+    ),
+  },
   "a row over 1 MB, and tool media": {
     enters: ["a row over 1 MB", "tool media"],
     history: chat([turn([step(["file_read_huge", "attach_file"])])]),
