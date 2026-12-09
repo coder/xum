@@ -62,8 +62,10 @@ extension DemoServer {
     /// projectService.create: a missing folder is made, and `initGit` makes it a repository.
     private func createProject(_ body: JSONValue?) -> Reply {
         guard let raw = body?["projectPath"]?.string else { return .badRequest }
-        let path = DemoState.expand(raw)
+        var path = DemoState.expand(raw)
         guard !path.isEmpty else { return .failure("Project path cannot be empty") }
+        // A bare name goes in the default project folder, as on the server.
+        if !path.hasPrefix("/") { path = DemoState.expand(state.reads["projects/getDefaultProjectDir"]?.string ?? "~/src") + "/" + path }
         let initGit = body?["initGit"]?.bool == true
         let exists = state.isFolder(path)
         if initGit && exists { return .failure("Directory already exists and is not empty") }

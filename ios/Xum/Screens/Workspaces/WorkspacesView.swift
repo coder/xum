@@ -59,6 +59,8 @@ struct WorkspacesView: View {
             Button("New Chat") { model.sheet = .newChat(projectPath: nil) }
                 .primaryActionStyle(controlSize: .large)
                 .disabled(model.currentOffline)
+            Button("Projects") { model.sheet = .projects }
+                .secondaryActionStyle(controlSize: .large)
         }
     }
 
@@ -134,20 +136,8 @@ struct WorkspacesView: View {
             }
             if filter == .all {
                 Section {
-                    Button { model.sheet = .archived } label: {
-                        HStack {
-                            Label("Archived", systemImage: "archivebox")
-                                .textStyle(.rowTitle)
-                                .foregroundStyle(XumColor.contentPrimary)
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(XumColor.contentSecondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .surfaceListRow(minHeight: 48)
-                    .opacity(offline == nil ? 1 : 0.5)
+                    footRow("Projects", systemImage: "folder", sheet: .projects)
+                    footRow("Archived", systemImage: "archivebox", sheet: .archived)
                 }
             }
         }
@@ -167,6 +157,23 @@ struct WorkspacesView: View {
             }
         }
         .refreshable { await list.refresh() }
+    }
+
+    private func footRow(_ title: String, systemImage: String, sheet: AppSheet) -> some View {
+        Button { model.sheet = sheet } label: {
+            HStack {
+                Label(title, systemImage: systemImage)
+                    .textStyle(.rowTitle)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .surfaceListRow(minHeight: 48)
+        .opacity(offline == nil ? 1 : 0.5)
     }
 
     @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore) -> some View {

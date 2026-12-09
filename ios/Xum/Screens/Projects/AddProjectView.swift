@@ -1,0 +1,316 @@
+import SwiftUI
+
+/// The web's Add Project dialog (ProjectCreateModal.tsx): a server folder, a cloned repository
+/// or a new git repository becomes a project of the current server.
+struct AddProjectView: View {
+    /// Called with the added project's path once the list shows it.
+    var onAdded: (String) -> Void
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: Mode = .folder
+    @State private var path = ""
+    @State private var repoUrl = ""
+    @State private var parentDir = ""
+    @State private var defaultDir = ""
+    @State private var working = false
+    @State private var error: String?
+    @State private var existingPath: String?
+    @State private var cloneTask: Task<Void, Never>?
+    @State private var cloneOutput: String?
+    @State private var browsing = false
+
+    enum Mode: String, CaseIterable, Hashable {
+        case folder, clone, new
+        var label: String {
+            switch self {
+            case .folder: "Server folder"
+            case .clone: "Clone repo"
+            case .new: "New project"
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Add from", selection: $mode) {
+                        ForEach(Mode.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(working)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                } footer: {
+                    Text("Pick a folder on the server, clone a repository, or create a new project.")
+                }
+                switch mode {
+                case .folder, .new: pathSection
+                case .clone: cloneSection
+                }
+                if let error {
+                    Section {
+                        Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                        if let existingPath, mode == .clone {
+                            Button("Add this project instead") { Task { await add(existingPath) } }
+                                .disabled(working)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(XumColor.surfacePrimary.ignoresSafeArea())
+            .navigationTitle("Add Project")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $browsing) {
+                ServerFolderPicker(start: browseStart) { picked in
+                    if mode == .clone { parentDir = picked } else { path = picked }
+                    browsing = false
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Cancel")
+                        .disabled(working && mode != .clone)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if cloneTask != nil {
+                        Button("Stop", role: .destructive) { cloneTask?.cancel() }
+                    } else {
+                        Button(submitLabel) { submit() }
+                            .disabled(working || (mode == .clone ? repoUrl : path).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(working)
+        .onChange(of: mode) {
+            error = nil
+            existingPath = nil
+            cloneOutput = nil
+        }
+        .task(id: model.servers.currentID) { await loadDefaultDir() }
+        // Leaving the sheet ends a clone, as closing the web dialog aborts it.
+        .onDisappear { cloneTask?.cancel() }
+    }
+
+    private var submitLabel: String {
+        switch mode {
+        case .folder: "Add"
+        case .clone: "Clone"
+        case .new: "Create"
+        }
+    }
+
+    private var browseStart: String {
+        let current = (mode == .clone ? parentDir : path).trimmingCharacters(in: .whitespacesAndNewlines)
+        return current.isEmpty ? (defaultDir.isEmpty ? "~" : defaultDir) : current
+    }
+
+    private var pathSection: some View {
+        Section {
+            TextField(mode == .new ? "my-new-project" : "/path/to/project", text: $path)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.body, design: .monospaced))
+                .submitLabel(.go)
+                .onSubmit { submit() }
+                .disabled(working)
+                .surfaceListRow()
+            if mode == .folder {
+                Button { browsing = true } label: { Label("Browse Server Folders", systemImage: "folder") }
+                    .disabled(working)
+                    .surfaceListRow()
+            }
+        } header: {
+            SectionLabel("Path")
+        } footer: {
+            Text(mode == .new ? "A new folder with a git repository. A name without a path goes in \(defaultDir.isEmpty ? "the default project folder" : defaultDir)." : "A folder on the server, not on this phone.")
+        }
+    }
+
+    @ViewBuilder private var cloneSection: some View {
+        Section {
+            TextField("owner/repo or https://github.com/...", text: $repoUrl)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .disabled(working)
+                .surfaceListRow()
+        } header: {
+            SectionLabel("Repo URL")
+        }
+        Section {
+            TextField(defaultDir.isEmpty ? "Select clone location" : defaultDir, text: $parentDir)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.body, design: .monospaced))
+                .disabled(working)
+                .surfaceListRow()
+            Button { browsing = true } label: { Label("Browse Server Folders", systemImage: "folder") }
+                .disabled(working)
+                .surfaceListRow()
+        } header: {
+            SectionLabel("Location")
+        } footer: {
+            let target = ProjectManagement.destination(parentDir: parentDir.isEmpty ? defaultDir : parentDir,
+                                                       repoName: ProjectManagement.repoName(repoUrl))
+            if !target.isEmpty { Text("Will clone to \(target)") }
+        }
+        if let cloneOutput {
+            Section {
+                ScrollView {
+                    Text(cloneOutput.isEmpty ? "Starting clone…" : cloneOutput)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .defaultScrollAnchor(.bottom)
+                .frame(maxHeight: 180)
+                .surfaceListRow()
+            } header: {
+                SectionLabel(error == nil ? "Cloning repository…" : "Clone failed")
+            }
+        }
+    }
+
+    private func submit() {
+        guard !working else { return }
+        if mode == .clone {
+            startClone()
+        } else {
+            Task { await add(path, initGit: mode == .new) }
+        }
+    }
+
+    private func loadDefaultDir() async {
+        guard let client = model.servers.currentClient,
+              let dir = try? await client.call("projects/getDefaultProjectDir").string else { return }
+        defaultDir = dir
+    }
+
+    private func add(_ path: String, initGit: Bool = false) async {
+        guard let client = model.servers.currentClient else { error = "Not connected to server"; return }
+        working = true
+        defer { working = false }
+        error = nil
+        do {
+            let added = try await ProjectManagement.create(client, path: path, initGit: initGit)
+            finish(added)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func startClone() {
+        guard let client = model.servers.currentClient else { error = "Not connected to server"; return }
+        working = true
+        error = nil
+        existingPath = nil
+        cloneOutput = ""
+        var raw = ""
+        let url = repoUrl, parent = parentDir
+        cloneTask = Task {
+            let outcome = await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { line in
+                raw += line
+                cloneOutput = ProjectManagement.terminalOutput(raw)
+            }
+            cloneTask = nil
+            working = false
+            switch outcome {
+            case .added(let added): finish(added)
+            case .failed(let message, let existing):
+                error = message
+                existingPath = existing
+            case .cancelled:
+                error = "Clone cancelled"
+            }
+        }
+    }
+
+    private func finish(_ added: ProjectManagement.Added) {
+        model.list?.added(added)
+        dismiss()
+        onAdded(added.path)
+    }
+}
+
+/// The web's DirectoryPickerModal: the server's folders, one level at a time.
+struct ServerFolderPicker: View {
+    var start: String
+    var onPick: (String) -> Void
+
+    @Environment(AppModel.self) private var model
+    @State private var path: String?
+    @State private var folder: ProjectManagement.Folder?
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            if let error {
+                ErrorAlertBox(message: error)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+            }
+            if let folder {
+                Section {
+                    if folder.path != "/" {
+                        row("..", systemImage: "arrow.turn.left.up") { open(parent(of: folder.path)) }
+                    }
+                    ForEach(folder.children, id: \.self) { name in
+                        row(name, systemImage: "folder") { open(join(folder.path, name)) }
+                    }
+                } header: {
+                    Text(folder.path).textStyle(.caption).font(.system(.caption, design: .monospaced)).textCase(nil)
+                }
+            } else if error == nil {
+                ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .navigationTitle("Select Folder")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Select") { if let p = folder?.path { onPick(p) } }
+                    .disabled(folder == nil)
+            }
+        }
+        .task(id: path ?? start) { await load(path ?? start) }
+    }
+
+    private func row(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Label(title, systemImage: systemImage).foregroundStyle(XumColor.contentPrimary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .surfaceListRow()
+    }
+
+    private func open(_ next: String) { path = next }
+
+    private func parent(of p: String) -> String {
+        let up = (p as NSString).deletingLastPathComponent
+        return up.isEmpty ? "/" : up
+    }
+
+    private func join(_ base: String, _ name: String) -> String { base.hasSuffix("/") ? base + name : base + "/" + name }
+
+    private func load(_ target: String) async {
+        guard let client = model.servers.currentClient else { error = "Not connected to server"; return }
+        do {
+            folder = try await ProjectManagement.listDirectory(client, path: target)
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}

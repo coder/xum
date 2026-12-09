@@ -39,6 +39,8 @@ struct NewChatView: View {
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: Project?
+    @State private var addingProject = false
+    @State private var gitInit = GitInit.idle
     @State private var keyboardUp = false
     @State private var homeIndicatorInset: CGFloat = 0
 
@@ -51,6 +53,11 @@ struct NewChatView: View {
             case .fork: "Fork"
             }
         }
+    }
+
+    enum GitInit: Equatable {
+        case idle, running, done
+        case failed(String)
     }
 
     enum Branches: Equatable {
@@ -147,6 +154,10 @@ struct NewChatView: View {
             }
         }
         .presentationDetents([.large])
+        .sheet(isPresented: $addingProject) {
+            AddProjectView { path in select(path) }
+                .xumPresentationTheme()
+        }
         .onAppear {
             if agentId.isEmpty { agentId = model.defaultAgent }
             if selectedPath == nil {
@@ -198,6 +209,10 @@ struct NewChatView: View {
             }
             .pickerStyle(.menu)
             .surfaceListRow()
+            Button { addingProject = true } label: { Label("Add Project…", systemImage: "plus") }
+                .disabled(sending)
+                .surfaceListRow()
+            if startFrom == .workspace, notGitRepository { gitInitRow }
             if startFrom == .fork {
                 if forkSources.isEmpty {
                     LabeledContent("Fork from", value: "No workspaces to fork").surfaceListRow()
@@ -214,6 +229,52 @@ struct NewChatView: View {
         }
     }
 
+    /// GitInitBanner's condition: the branches loaded and there are none (a failed load shows no banner).
+    private var notGitRepository: Bool {
+        if case .loaded(let path, let names) = branches, path == selectedPath, names.isEmpty { return true }
+        return gitInit == .done
+    }
+
+    @ViewBuilder private var gitInitRow: some View {
+        HStack(alignment: .center, spacing: XumMetrics.space12) {
+            Image(systemName: gitInit == .done ? "checkmark.circle" : "arrow.triangle.branch")
+                .foregroundStyle(gitInit == .done ? XumColor.success : XumColor.contentSecondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(gitInit == .done ? "Git repository initialized" : "This directory is not a git repository")
+                    .foregroundStyle(gitInit == .done ? XumColor.success : XumColor.contentPrimary)
+                Text(gitInit == .done ? "You can now use Worktree and Remote runtimes for isolated workspaces" : "Run git init to enable Worktree and Remote runtimes")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                if case .failed(let message) = gitInit {
+                    Text(message).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                }
+            }
+            Spacer(minLength: 8)
+            if gitInit != .done {
+                Button { Task { await runGitInit() } } label: {
+                    if gitInit == .running { ProgressView().controlSize(.small) } else { Text("Run git init") }
+                }
+                .buttonStyle(.borderless)
+                .disabled(gitInit == .running)
+            }
+        }
+        .surfaceListRow()
+    }
+
+    private func runGitInit() async {
+        guard let client = model.servers.currentClient, let path = selectedPath, gitInit != .running else { return }
+        gitInit = .running
+        do {
+            try await ProjectManagement.gitInit(client, path: path)
+            guard selectedPath == path else { return }
+            gitInit = .done
+            await loadBranches(path)
+            await loadAvailability(path)
+        } catch {
+            guard selectedPath == path else { return }
+            gitInit = .failed(error.localizedDescription)
+        }
+    }
+
     /// The project's checkouts, newest first (scratch chats cannot be forked).
     private var forkSources: [Workspace] {
         guard let list = model.list, let path = selectedPath else { return [] }
@@ -227,6 +288,7 @@ struct NewChatView: View {
         guard let path, !path.isEmpty else { return }
         selectedPath = path
         forkSourceId = nil
+        gitInit = .idle
         availability = nil
         availabilityFailed = false
         coder = CoderLists()
