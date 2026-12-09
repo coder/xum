@@ -1289,6 +1289,8 @@ final class ChatStore {
         }
         guard let refusal else {
             editing = nil
+            // A refusal of this edit said to send again: it was.
+            notSent = nil
             draft.setText(ComposerDraft.join(e.preEditText, draft.text))
             draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
             return

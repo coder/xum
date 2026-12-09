@@ -129,6 +129,15 @@ struct HistoryEditTests {
         s.apply(["type": "message", "id": "u9", "role": "user", "parts": [["type": "text", "text": "other client"]], "metadata": ["historySequence": 6]])
         s.apply(["type": "caught-up"])
         #expect(s.editing?.precondition?["newestMessageId"] == "u9")
+
+        server.failures = [:]
+        let resend = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        await settle()
+        server.finishSend()
+        try await resend.value
+        #expect(server.bodies("workspace/sendMessage").last?["options"]?["historyEditPrecondition"]?["newestMessageId"] == "u9")
+        #expect(s.editing == nil)
+        #expect(s.notSent == nil)
     }
 
     @Test func anEditWhoseMessageWentEndsWithTheTextKept() async throws {
