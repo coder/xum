@@ -59,4 +59,28 @@ struct TranscriptCollectionTests {
         let laidOut = try #require(host.laidOut.byID["0"])
         #expect(abs(cell - laidOut) < 0.5, "cell \(cell) pt, row laid out at \(laidOut) pt")
     }
+
+    @Test func animatedRevealReanchorsAtDestinationAcrossLaterLayoutChanges() async throws {
+        // Long transcript so row 0 starts well above the bottom viewport.
+        let texts = (0..<24).map { "Row \($0): " + String(repeating: "lorem ipsum dolor sit amet ", count: 8) }
+        let host = HostedTranscript(texts: texts)
+        defer { host.close() }
+        try await Task.sleep(for: .seconds(0.5))
+
+        let cv = try #require(host.controller.view as? UICollectionView)
+        let bottomOffset = cv.contentOffset.y
+        #expect(bottomOffset > 200)
+
+        #expect(host.controller.revealRow("0", animated: true))
+        try await Task.sleep(for: .seconds(0.8))
+        let revealedOffset = cv.contentOffset.y
+        #expect(revealedOffset < bottomOffset - 150)
+
+        // Trigger a subsequent inset change (e.g. keyboard/composer change) and verify
+        // layoutDidChange does NOT snap back to the pre-reveal bottom position.
+        host.controller.bottomSafeArea = 160
+        try await Task.sleep(for: .seconds(0.3))
+        #expect(abs(cv.contentOffset.y - revealedOffset) < 40,
+                "offset jumped from \(revealedOffset) to \(cv.contentOffset.y) after inset change")
+    }
 }

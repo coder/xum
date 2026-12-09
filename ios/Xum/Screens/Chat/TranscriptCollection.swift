@@ -134,6 +134,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var isRevealed = false
     private var isHandlingLayout = false
     private var isAnimatingToEnd = false
+    /// An animated `revealRow` scroll: layout passes along the way must not pull it back to the
+    /// pre-reveal anchor, and once it finishes (or times out) the scroller re-anchors at the destination.
+    private var isAnimatingReveal = false
     /// The status bar tap's scroll: rows measured on the way must not pull it back.
     private var isScrollingToTop = false
     /// When an animated scroll that has not reported its end counts as over. UIKit drops
@@ -263,6 +266,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
 
     func scrollToEnd(animated: Bool) {
         isAnimatingToEnd = false
+        isAnimatingReveal = false
         // Stops a fling, so the jump does not race the deceleration.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         scroller.scrollToEnd(animated: animated)
@@ -271,6 +275,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
 
     func holdPlace() {
         isAnimatingToEnd = false
+        isAnimatingReveal = false
         scroller.holdPlace()
         reportScrolled()
     }
@@ -280,9 +285,27 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         guard let indexPath = dataSource.indexPath(for: id) else { return false }
         isAnimatingToEnd = false
         isScrollingToTop = false
-        scroller.holdPlace()
-        collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: animated)
-        if !animated {
+        isAnimatingReveal = false
+        // Stop any in-flight deceleration before scrolling to the target.
+        collectionView.setContentOffset(collectionView.contentOffset, animated: false)
+        if animated {
+            let beforeY = collectionView.contentOffset.y
+            isAnimatingReveal = true
+            programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
+            collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+            // If the target is already centered, UIKit starts no animation and will not call
+            // scrollViewDidEndScrollingAnimation; anchor immediately in that case.
+            if let attrs = collectionView.layoutAttributesForItem(at: indexPath) {
+                let geom = geometry
+                let centeredY = attrs.frame.midY - geom.insetTop - geom.visibleHeight / 2
+                let clampedY = min(max(centeredY, geom.minOffset), geom.maxOffset)
+                if abs(clampedY - beforeY) <= 0.5 {
+                    isAnimatingReveal = false
+                    scroller.holdPlace()
+                }
+            }
+        } else {
+            collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
             collectionView.layoutIfNeeded()
             scroller.holdPlace()
         }
@@ -291,8 +314,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     private func userToggled(_ id: String, revealEnd: Bool) {
-        if isAnimatingToEnd {
+        if isAnimatingToEnd || isAnimatingReveal {
             isAnimatingToEnd = false
+            isAnimatingReveal = false
             collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         }
         scroller.userToggled(id, revealEnd: revealEnd)
@@ -318,11 +342,14 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             isRevealed = true
             scroller.settle()
             collectionView.alpha = 1
-        } else if isAnimatingToEnd || isScrollingToTop, CACurrentMediaTime() < programmaticScrollDeadline {
+        } else if isAnimatingToEnd || isAnimatingReveal || isScrollingToTop, CACurrentMediaTime() < programmaticScrollDeadline {
             return
         } else if isAnimatingToEnd {
             isAnimatingToEnd = false
             scroller.settle()
+        } else if isAnimatingReveal {
+            isAnimatingReveal = false
+            scroller.holdPlace()
         } else if isScrollingToTop {
             isScrollingToTop = false
             scroller.holdPlace()
@@ -443,18 +470,25 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragDismissed = false
         isAnimatingToEnd = false
+        isAnimatingReveal = false
         isScrollingToTop = false
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        guard isAnimatingToEnd else { return }
-        isAnimatingToEnd = false
-        scroller.settle()
-        reportScrolled()
+        if isAnimatingToEnd {
+            isAnimatingToEnd = false
+            scroller.settle()
+            reportScrolled()
+        } else if isAnimatingReveal {
+            isAnimatingReveal = false
+            scroller.holdPlace()
+            reportScrolled()
+        }
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         isAnimatingToEnd = false
+        isAnimatingReveal = false
         isScrollingToTop = true
         programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
         return true
