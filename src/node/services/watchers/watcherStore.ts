@@ -168,6 +168,16 @@ function emptyFile(): WatchersFile {
   return { version: 1, watchers: [], wakes: [] };
 }
 
+/** True when `workspaceId` names one dir inside the sessions dir (no traversal). */
+export function isSessionDirName(workspaceId: string): boolean {
+  return (
+    workspaceId.trim().length > 0 &&
+    workspaceId !== "." &&
+    workspaceId !== ".." &&
+    path.basename(workspaceId) === workspaceId
+  );
+}
+
 /** The script file name comes from a hash: the watcher name is agent text. */
 export function watcherScriptFileName(name: string): string {
   return `${createHash("sha256").update(name).digest("hex").slice(0, 16)}.sh`;
@@ -187,10 +197,7 @@ export class WatcherStore {
 
   private dir(workspaceId: string): string {
     assert(
-      workspaceId.trim().length > 0 &&
-        workspaceId !== "." &&
-        workspaceId !== ".." &&
-        path.basename(workspaceId) === workspaceId,
+      isSessionDirName(workspaceId),
       "WatcherStore requires a workspaceId that names one session dir"
     );
     return path.join(this.config.sessionsDir, workspaceId);
