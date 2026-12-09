@@ -25,6 +25,7 @@ struct WorkspaceInfoView: View {
         case stats = "Stats"
         case changes = "Changes"
         case artifacts = "Artifacts"
+        case workflows = "Workflows"
     }
 
     enum Detail: Hashable {
@@ -68,6 +69,7 @@ struct WorkspaceInfoView: View {
                                               composerModel: composerModel)
                         case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                         case .changes: ChangesTab(store: store) { open(.file($0)) }
+                        case .workflows: WorkflowsTab(store: store.workflows)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -153,6 +155,8 @@ struct WorkspaceInfoView: View {
         case .stats: await store.loadUsage()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
+        // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
+        case .workflows: break
         }
     }
 }
