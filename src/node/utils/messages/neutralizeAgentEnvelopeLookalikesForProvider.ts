@@ -237,14 +237,17 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
     };
     if (message.role === "tool") {
       const content: ToolModelMessage["content"] = message.content.map((part) =>
-        neutralizeModelPart(part, onChange)
+        neutralizeToolPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
     if (message.role === "assistant" && Array.isArray(message.content)) {
       const stepOutput = index >= stepOutputFrom;
       const content: Exclude<AssistantModelMessage["content"], string> = message.content.map(
-        (part) => neutralizeModelPart(part, onChange, stepOutput)
+        (part) =>
+          part.type === "text" || part.type === "reasoning"
+            ? neutralizeTextPart(part, onChange, stepOutput)
+            : neutralizeToolPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
@@ -254,14 +257,8 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   return didChange ? result : messages;
 }
 
-function neutralizeModelPart<P extends { type: string }>(
-  part: P,
-  onChange: () => void,
-  stepOutput = false
-): P {
-  if (part.type === "text" || part.type === "reasoning") {
-    return neutralizeTextPart(part as P & TextOrReasoningPart, onChange, stepOutput);
-  }
+/** A tool message's part, or an assistant part that is no text: tool calls and results. */
+function neutralizeToolPart<P extends { type: string }>(part: P, onChange: () => void): P {
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
     const input = neutralizeStringsDeep(call.input, toolFieldSource("input"));
