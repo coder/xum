@@ -1,0 +1,139 @@
+import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { afterEach, beforeEach } from "bun:test";
+
+import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
+
+import { WatcherReconciler } from "./watcherReconciler";
+import { WatcherStore, type WatcherArmInput } from "./watcherStore";
+
+export const WORKSPACE = "ws-1";
+export const T0 = Date.parse("2026-12-01T00:00:00.000Z");
+
+type FakeProcess = Pick<
+  BackgroundProcess,
+  "workspaceId" | "status" | "exitCode" | "outputDir" | "watcher" | "startTime"
+>;
+
+/** The BackgroundProcessManager surface the reconciler uses, with processes the test drives. */
+class FakeProcesses {
+  readonly procs = new Map<string, FakeProcess>();
+  readonly terminated: string[] = [];
+  /** Ids whose spawn record an orphan kill went to. */
+  readonly orphanKills: string[] = [];
+  /** Outcomes the next record kills report, in order; then each reports "killed". */
+  readonly orphanOutcomes: Array<"killed" | "settled" | "unknown"> = [];
+
+  getProcess(processId: string): Promise<BackgroundProcess | null> {
+    return Promise.resolve((this.procs.get(processId) ?? null) as BackgroundProcess | null);
+  }
+
+  terminate(processId: string): Promise<{ success: true }> {
+    this.terminated.push(processId);
+    const proc = this.procs.get(processId);
+    if (proc != null) proc.status = "killed";
+    return Promise.resolve({ success: true });
+  }
+
+  killOrphanRecord(
+    processId: string,
+    outputDir: string
+  ): Promise<"tracked" | "killed" | "settled" | "unknown"> {
+    // Like BackgroundProcessManager: "tracked" only for the tracked process of this very run.
+    if (this.procs.get(processId)?.outputDir === outputDir) return Promise.resolve("tracked");
+    this.orphanKills.push(processId);
+    return Promise.resolve(this.orphanOutcomes.shift() ?? "killed");
+  }
+
+  exit(processId: string, exitCode: number): void {
+    const proc = this.procs.get(processId);
+    if (proc == null) throw new Error(`no process ${processId}`);
+    proc.status = "exited";
+    proc.exitCode = exitCode;
+  }
+}
+
+export interface Harness {
+  reconciler: WatcherReconciler;
+  store: WatcherStore;
+  processes: FakeProcesses;
+  launches: string[];
+  setNow(ms: number): void;
+  /** Timers the reconciler armed and has not cancelled; a test fires them. */
+  timers: Set<{ fn: () => void; ms: number }>;
+}
+
+let root: string;
+
+/** Gives each test of the calling file a fresh temp dir; call it once at the file's top level. */
+export function setUpTempRoot(): void {
+  beforeEach(async () => {
+    root = await fsPromises.mkdtemp(path.join(os.tmpdir(), "watcher-reconciler-"));
+  });
+  afterEach(async () => {
+    await fsPromises.rm(root, { recursive: true, force: true });
+  });
+}
+
+export function createHarness(): Harness {
+  const store = new WatcherStore({ sessionsDir: root });
+  const processes = new FakeProcesses();
+  const launches: string[] = [];
+  let now = T0;
+  const timers = new Set<{ fn: () => void; ms: number }>();
+  const reconciler = new WatcherReconciler({
+    store,
+    processes: processes as never,
+    launcher: {
+      launch: async (workspaceId, record, generation) => {
+        const processId = `bash_${record.name}_${generation}`;
+        const outputDir = path.join(root, "out", workspaceId, processId);
+        await fsPromises.mkdir(outputDir, { recursive: true });
+        processes.procs.set(processId, {
+          workspaceId,
+          status: "running",
+          outputDir,
+          watcher: { name: record.name, generation },
+          startTime: now,
+        });
+        launches.push(processId);
+        return { ok: true, processId, outputDir };
+      },
+    },
+    clock: {
+      nowMs: () => now,
+      setTimer: (fn, ms) => {
+        const timer = { fn, ms };
+        timers.add(timer);
+        return () => timers.delete(timer);
+      },
+    },
+  });
+  return {
+    reconciler,
+    store,
+    processes,
+    launches,
+    setNow: (ms) => {
+      now = ms;
+    },
+    timers,
+  };
+}
+
+export function armInput(overrides: Partial<WatcherArmInput["spec"]> = {}): WatcherArmInput {
+  return {
+    name: "ci",
+    script: "echo hi",
+    spec: {
+      cwd: root,
+      monitor: { filter: "FAIL", filterExclude: false, cooldownMs: 1000, wakeOnExit: true },
+      wake: { context: "reset" },
+      expiresAt: null,
+      wakeCapPerDay: 24,
+      ...overrides,
+    },
+  };
+}

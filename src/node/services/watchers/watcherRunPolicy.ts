@@ -1,0 +1,43 @@
+import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
+
+import type { WatcherSpec, WatcherStatus, WatchersFile } from "./watcherStore";
+
+export const WATCHER_MAX_FAILURES = 5;
+const MAX_BACKOFF_SECS = 3600;
+const KEEP_ALIVE_BACKOFF_BASE_SECS = 1;
+/** A kept-alive run that stays up this long was healthy: its exit starts a new failure count. */
+const KEEP_ALIVE_HEALTHY_MS = 60_000;
+
+export type WatcherEndCause = "failed" | "exited" | "script_missing";
+
+export function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+export function isRunning(proc: BackgroundProcess | null): proc is BackgroundProcess {
+  return proc?.status === "running";
+}
+
+/** A kept-alive run that stayed up long enough that its exit starts a new failure count. */
+export function keptAliveHealthy(spec: WatcherSpec, upMs: number): boolean {
+  return spec.everySecs == null && upMs >= KEEP_ALIVE_HEALTHY_MS;
+}
+
+/** The wait before the next run: the cadence, or after a failure a backoff that never runs sooner. */
+export function nextRunDelaySecs(spec: WatcherSpec, ok: boolean, failures: number): number {
+  const base = spec.everySecs ?? KEEP_ALIVE_BACKOFF_BASE_SECS;
+  return ok ? base : Math.max(base, Math.min(base * 2 ** failures, MAX_BACKOFF_SECS));
+}
+
+export function applyStatusPatch(
+  file: WatchersFile,
+  name: string,
+  patch: (status: WatcherStatus) => Partial<WatcherStatus>
+): void {
+  const record = file.watchers.find((watcher) => watcher.name === name);
+  if (record == null) return;
+  record.status = { ...record.status, ...patch(record.status) };
+  if (record.status.run === undefined) delete record.status.run;
+  if (record.status.lastDigest === undefined) delete record.status.lastDigest;
+  if (record.status.pausedBy === undefined) delete record.status.pausedBy;
+}
