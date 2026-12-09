@@ -2347,6 +2347,20 @@ const HISTORY_CONSTRUCTED = [
     }),
   })),
   {
+    // The model's own label already names it, so no part changes: cut 5 falls inside the label.
+    name: "a reply whose deltas split its own label",
+    enters: ["a tag across a row's text parts"],
+    build: (base: History): History =>
+      withRows(base, [
+        {
+          kind: "reply",
+          text: pieces("ok", openTag(LABEL.self), "hi "),
+          cuts: [5],
+          reasoning: null,
+        },
+      ]),
+  },
+  {
     // The first part ends in "</" and the extra part starts with the rest of the close tag.
     name: "a family payload row whose extra part completes the wrapper",
     enters: ["a tag across a row's text parts", "a damaged family payload row"],

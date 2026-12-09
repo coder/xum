@@ -473,6 +473,26 @@ describe("neutralizeAgentEnvelopeLookalikesForProvider", () => {
     // A delta that holds no part of a tag keeps its identity.
     expect(result.parts[3]).toBe(reply.parts[3]);
   });
+
+  test("renames a reply of 20,000 split tags in one pass", () => {
+    // A rename that rescans every delta per tag took 85 s here; one pass takes milliseconds.
+    const deltas = Array.from({ length: 20_000 }, () => ["x<mux_agent", "_message>y"]).flat();
+    const reply = createMuxMessage(
+      "a5",
+      "assistant",
+      "",
+      { historySequence: 10 },
+      deltas.map((text) => ({ type: "text" as const, text }))
+    );
+    const started = performance.now();
+    const [result] = neutralizeAgentEnvelopeLookalikesForProvider([reply]);
+    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(result.parts[0]).toEqual({
+      type: "text",
+      text: "x<self_written_undelivered_mux_agent_message>",
+    });
+    expect(result.parts[1]).toEqual({ type: "text", text: "y" });
+  });
 });
 
 function deliveryOf(message: ReturnType<typeof createMuxMessage>): unknown {

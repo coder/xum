@@ -251,9 +251,11 @@ export function neutralizeAgentEnvelopeLookalikesAcross(
 /**
  * Each match of `pattern` (global, its first group the close tag's slash) in `texts` joined,
  * replaced, and the result cut back into as many strings, each keeping its own characters: a
- * replaced match that spans a cut goes whole into the string where it starts. The request joins
- * an assistant row's adjacent text parts into one string, and the stream persists a reply one
- * part per delta, so a rename that saw each part alone would miss a tag the deltas split.
+ * replaced match that spans a cut goes whole into the string where it starts, and a match whose
+ * replacement is itself stays as it was. The request joins an assistant row's adjacent text parts
+ * into one string, and the stream persists a reply one part per delta, so a rename that saw each
+ * part alone would miss a tag the deltas split. One pass over the strings and the matches: a reply
+ * can hold thousands of deltas and tags.
  */
 export function replaceAcrossStrings(
   texts: readonly string[],
@@ -261,26 +263,30 @@ export function replaceAcrossStrings(
   replace: (slash: string) => string
 ): string[] {
   const joined = texts.join("");
-  let offset = 0;
-  const ends = texts.map((text) => (offset += text.length));
-  const out = texts.map(() => "");
-  // The joined text's characters [from, to), each back in the string that held it.
-  const keep = (from: number, to: number) => {
-    for (const [index, end] of ends.entries()) {
-      out[index] += joined.slice(Math.max(from, end - texts[index].length), Math.min(to, end));
-    }
-  };
+  const renamed = [...joined.matchAll(pattern)]
+    .map((match) => ({
+      start: match.index,
+      end: match.index + match[0].length,
+      tag: match[0],
+      text: replace(match[1]),
+    }))
+    .filter((match) => match.text !== match.tag);
+  // The first joined character not yet placed, the end of the current string, the next match.
   let at = 0;
-  for (const match of joined.matchAll(pattern)) {
-    const replacement = replace(match[1]);
-    // A tag that keeps its name keeps its characters where they are, so its parts stay as given.
-    if (replacement === match[0]) continue;
-    keep(at, match.index);
-    out[ends.findIndex((end) => match.index < end)] += replacement;
-    at = match.index + match[0].length;
-  }
-  keep(at, joined.length);
-  return out;
+  let end = 0;
+  let next = 0;
+  return texts.map((text) => {
+    end += text.length;
+    let out = "";
+    for (; next < renamed.length && renamed[next].start < end; next += 1) {
+      out += joined.slice(at, renamed[next].start) + renamed[next].text;
+      at = renamed[next].end;
+    }
+    // A match that ran past this string's end leaves `at` beyond it, and slice gives "".
+    out += joined.slice(at, end);
+    at = Math.max(at, end);
+    return out;
+  });
 }
 
 /** The tags the model's own text in a turn must not keep: the wrapper and the user's label. */
