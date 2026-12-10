@@ -70,10 +70,10 @@ export function bashStartsInBackground(view: BashToolArgs): boolean {
 
 /**
  * The kill deadline a foreground run of the call gets, or undefined for none: a bash-only call
- * moves to the background after async_after_ms instead of being killed.
+ * has no default deadline (it moves to the background after async_after_ms), only one a hook set.
  */
 export function bashForegroundDeadlineSecs(view: BashToolArgs): number | undefined {
-  return view.async_after_ms != null ? undefined : (view.timeout_secs ?? BASH_DEFAULT_TIMEOUT_SECS);
+  return view.timeout_secs ?? (view.async_after_ms != null ? undefined : BASH_DEFAULT_TIMEOUT_SECS);
 }
 
 /**
