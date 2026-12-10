@@ -8,9 +8,13 @@ export interface BridgeCall {
   readonly toolCallId: string;
   /** The assistant message holding that bash call. */
   readonly messageId: string;
+  /** The agent of the turn that minted the token. */
+  readonly agentId: string;
   /**
    * The tools the workspace's latest turn attempt sent the model; the tools block never changes
-   * within a chat, so they are the set this call's turn got. Read at request time.
+   * within a chat, so they are the set this call's turn got. Read at request time. Throws
+   * AnotherAgentsTools once a turn of another agent published its tools: a process the old turn
+   * left running must not gain the new agent's tools.
    */
   readonly turnTools: () => Readonly<Record<string, Tool>>;
   /** Aborts when the token is revoked, so an open bridge request stops with it. */
@@ -24,7 +28,25 @@ export type BridgeCallInput = Omit<BridgeCall, "turnTools" | "revoked">;
  * tools to it, so the workspace keeps one tool map alive however many tokens its bash calls hold.
  */
 export interface BridgeGeneration {
-  tools: Readonly<Record<string, Tool>>;
+  /** The latest attempt's tools and its agent; undefined until a turn publishes. */
+  published: { agentId: string; tools: Readonly<Record<string, Tool>> } | undefined;
+}
+
+/** A token's turn ran another agent than the workspace's latest turn. */
+export class AnotherAgentsTools extends Error {
+  constructor(tokenAgentId: string, currentAgentId: string) {
+    super(
+      `this bash call ran under the ${tokenAgentId} agent, and the workspace now runs ${currentAgentId}: ` +
+        `its tools are served only to bash calls of a ${currentAgentId} turn`
+    );
+  }
+}
+
+function toolsFor(generation: BridgeGeneration, agentId: string): Readonly<Record<string, Tool>> {
+  const published = generation.published;
+  if (published === undefined) return {};
+  if (published.agentId !== agentId) throw new AnotherAgentsTools(agentId, published.agentId);
+  return published.tools;
 }
 
 interface Entry {
@@ -54,7 +76,7 @@ export class BridgeTokenRegistry {
   generationOf(workspaceId: string): BridgeGeneration {
     let generation = this.generations.get(workspaceId);
     if (generation === undefined) {
-      generation = { tools: {} };
+      generation = { published: undefined };
       this.generations.set(workspaceId, generation);
     }
     return generation;
@@ -71,7 +93,7 @@ export class BridgeTokenRegistry {
     const revoke = new AbortController();
     const call: BridgeCall = {
       ...input,
-      turnTools: () => generation.tools,
+      turnTools: () => toolsFor(generation, input.agentId),
       revoked: revoke.signal,
     };
     this.byDigest.set(digest, { call, revoke, processIds: new Set() });

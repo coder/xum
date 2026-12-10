@@ -58,7 +58,7 @@ const bridge = new XumToolBridgeService({
   },
 });
 (async () => {
-  const grant = await bridge.forTurn({ workspaceId: "ws", messageId: "m" }).bash.openCall("call");
+  const grant = await bridge.forTurn({ workspaceId: "ws", messageId: "m", agentId: "exec" }).bash.openCall("call");
   const controller = new AbortController();
   const blockStarted = new Promise((resolve) => (started = resolve));
   const request = fetch(grant.env.XUM_TOOL_URL + "/block", {

@@ -13,7 +13,9 @@
  * - An operation gets an AbortSignal that fires when the CLI's connection closes (the CLI
  *   process died) or the token is revoked.
  * - A token resolves the tools its workspace's latest turn attempt published, so a workspace keeps
- *   one tool map alive, not one per bash call.
+ *   one tool map alive, not one per bash call. A turn of another agent ends that: a process an
+ *   explore turn left running must not call the tools of a later exec turn.
+ * - Operations: `list`, `describe` and `call` serve the turn's bridged tools (bridgedTools.ts).
  */
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -37,6 +39,7 @@ import {
 } from "./bridgedTools";
 import { ensureXumShim, type XumCliLaunch, type XumShim } from "./shim";
 import {
+  AnotherAgentsTools,
   BridgeTokenRegistry,
   type BridgeCall,
   type BridgeCallInput,
@@ -134,6 +137,8 @@ export interface BashCallBridge {
 export interface XumToolBridgeTurn {
   workspaceId: string;
   messageId: string;
+  /** The turn's agent: its tokens resolve only tools that a turn of this agent published. */
+  agentId: string;
 }
 
 /** The bridge as one turn attempt sees it. */
@@ -216,7 +221,7 @@ export class XumToolBridgeService {
     return {
       bash: { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }, generation) },
       publishTools: (tools) => {
-        generation.tools = tools;
+        generation.published = { agentId: turn.agentId, tools };
       },
     };
   }
@@ -315,6 +320,10 @@ export class XumToolBridgeService {
       if (error instanceof BridgeRefusal) {
         const body: BridgeErrorBody = { message: error.message, ...error.details };
         send(res, error.status, { ok: false, error: body });
+        return;
+      }
+      if (error instanceof AnotherAgentsTools) {
+        send(res, 409, { ok: false, error: { message: error.message } });
         return;
       }
       send(res, 500, { ok: false, error: { message: getErrorMessage(error) } });

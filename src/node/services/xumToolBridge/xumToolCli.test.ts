@@ -78,9 +78,7 @@ const failing = tool({
 const throwing = tool({
   description: "Always throws.",
   inputSchema: z.object({}),
-  execute: () => {
-    throw new Error("the disk is gone");
-  },
+  execute: (): Promise<{ success: boolean }> => Promise.reject(new Error("the disk is gone")),
 });
 
 let home: DisposableTempDir;
@@ -120,7 +118,7 @@ beforeAll(async () => {
     ...mcpTools,
   };
   bridge = new XumToolBridgeService({ xumHome: home.path, cliLaunch: SOURCE_CLI });
-  const turn = bridge.forTurn({ workspaceId: "ws-cli", messageId: "msg-1" });
+  const turn = bridge.forTurn({ workspaceId: "ws-cli", messageId: "msg-1", agentId: "exec" });
   turn.publishTools(turnTools);
   const grant = await turn.bash.openCall("call-1");
   if (grant === null) throw new Error("expected a bridge grant");
@@ -340,8 +338,46 @@ describe("xum tool", () => {
     expect((await xum(["list", "extra"])).code).toBe(2);
   });
 
+  test("a token serves only the tools of its own agent's turns", async () => {
+    const run = async (grantEnv: Record<string, string> | undefined, args: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await main(
+        args,
+        { ...env, ...grantEnv },
+        {
+          stdout: { write: (text: string) => ((stdout += text), true) },
+          stderr: { write: (text: string) => ((stderr += text), true) },
+          stdin: [],
+        }
+      );
+      return { code, stdout, stderr };
+    };
+    const explore = bridge.forTurn({
+      workspaceId: "ws-agents",
+      messageId: "m1",
+      agentId: "explore",
+    });
+    explore.publishTools({ paged });
+    const exploreCall = await explore.bash.openCall("explore-call");
+    expect((await run(exploreCall?.env, ["list"])).stdout).toContain("paged");
+
+    // The user switches the workspace to exec: a process the explore turn left running keeps its
+    // token, but not the exec turn's tools.
+    const exec = bridge.forTurn({ workspaceId: "ws-agents", messageId: "m2", agentId: "exec" });
+    exec.publishTools({ paged, failing });
+    const leftover = await run(exploreCall?.env, ["paged", "--path", "a.md"]);
+    expect(leftover.code).toBe(1);
+    expect(leftover.stderr).toContain("ran under the explore agent");
+    expect(leftover.stderr).toContain("now runs exec");
+    expect((await run(exploreCall?.env, ["list"])).code).toBe(1);
+
+    const execCall = await exec.bash.openCall("exec-call");
+    expect((await run(execCall?.env, ["list"])).stdout).toContain("failing");
+  });
+
   test("a revoked token fails every command with exit 1", async () => {
-    const turn = bridge.forTurn({ workspaceId: "ws-revoked", messageId: "msg-2" });
+    const turn = bridge.forTurn({ workspaceId: "ws-revoked", messageId: "msg-2", agentId: "exec" });
     turn.publishTools({ failing });
     const grant = await turn.bash.openCall("call-2");
     bridge.revokeWorkspace("ws-revoked");

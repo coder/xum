@@ -40,7 +40,7 @@ Calls the Xum tools of the bash call this command runs in.
 export interface ToolCliIo {
   stdout: Pick<NodeJS.WritableStream, "write">;
   stderr: Pick<NodeJS.WritableStream, "write">;
-  stdin: AsyncIterable<Buffer | string>;
+  stdin: AsyncIterable<Buffer | string> | Iterable<Buffer | string>;
 }
 
 /** Exit codes: 0 done, 1 the tool or the bridge failed, 2 a usage or input error. */
