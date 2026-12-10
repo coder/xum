@@ -154,6 +154,25 @@ function isRejectedFastModeRequest(error: unknown): boolean {
   );
 }
 
+/** The hint that says how to recover from a failure whose cause the user can act on. */
+function appendRecoveryHint(
+  errorMessage: string,
+  errorType: StreamErrorType,
+  error: unknown
+): string {
+  if (errorType === "request_too_large") return `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
+  // Only an unexplained rejection can be the endpoint refusing Fast mode. One already classified
+  // by its cause (a full context window, an unknown model, quota) fails the same way at
+  // standard speed, so pointing at Fast mode would mislead.
+  if (
+    (errorType === "request_rejected" || errorType === "api") &&
+    isRejectedFastModeRequest(error)
+  ) {
+    return `${errorMessage}\n\n${FAST_MODE_REJECTED_HINT}`;
+  }
+  return errorMessage;
+}
+
 // Lowercased prefix that google-auth-library puts on every failure to read or parse
 // the GOOGLE_APPLICATION_CREDENTIALS file.
 const GOOGLE_ADC_ENV_FILE_ERROR_PREFIX =
@@ -293,18 +312,7 @@ export function describeProviderStreamError(input: {
     errorMessage = "Anthropic is temporarily overloaded (HTTP 529). Please try again later.";
   }
 
-  if (errorType === "request_too_large") {
-    errorMessage = `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
-  }
-  // Only an unexplained rejection can be the endpoint refusing Fast mode. One already classified
-  // by its cause (a full context window, an unknown model, quota) fails the same way at
-  // standard speed, so pointing at Fast mode would mislead.
-  if (
-    (errorType === "request_rejected" || errorType === "api") &&
-    isRejectedFastModeRequest(actualError)
-  ) {
-    errorMessage = `${errorMessage}\n\n${FAST_MODE_REJECTED_HINT}`;
-  }
+  errorMessage = appendRecoveryHint(errorMessage, errorType, actualError);
 
   const openAIResponsesBaseUrlHint = getOpenAIResponsesBaseUrlHint({
     providerId: input.routeProvider,

@@ -382,6 +382,22 @@ function readChatServiceTier(
 }
 
 /**
+ * Whether the route's request is built by @ai-sdk/anthropic, the only SDK here that sends
+ * `speed`: a Coder instance on the Anthropic wire, a custom anthropic-messages provider, or the
+ * built-in anthropic provider at any base URL.
+ */
+function buildsWithAnthropicSdk(route: {
+  isCoderGatewayModel: boolean;
+  coderWire: { origin: string } | null;
+  customProviderType: string | null;
+  providerName: string;
+}): boolean {
+  if (route.isCoderGatewayModel) return route.coderWire?.origin === "anthropic";
+  if (route.customProviderType !== null) return route.customProviderType === "anthropic-messages";
+  return route.providerName === "anthropic";
+}
+
+/**
  * Anthropic `speed` for a model that supports Fast mode: pinned from the pick of the chat, task or
  * sub-agent, and like the OpenAI tier, a mid-turn pick applies to the next call. Without a pick
  * there is no Fast: the old provider-wide `anthropic.speed` default reached every route and
@@ -2377,13 +2393,13 @@ export class ProviderModelFactory {
         // whatever endpoint it reaches: the endpoint answers for itself (anthropicFastMode.ts).
         // Pin it at creation like the OpenAI tier so fallbacks and headless callers cannot
         // drift. Other wires never carry `speed`.
-        const buildsWithAnthropicSdk = isCoderGatewayModel
-          ? coderWire?.origin === "anthropic"
-          : providerIsCustom
-            ? customProviderType === "anthropic-messages"
-            : providerName === "anthropic";
         const anthropicFastModeSupported =
-          buildsWithAnthropicSdk &&
+          buildsWithAnthropicSdk({
+            isCoderGatewayModel,
+            coderWire,
+            customProviderType,
+            providerName,
+          }) &&
           muxProviderOptions?.anthropic?.disableBetaFeatures !== true &&
           anthropicFastModeAvailable(modelString, {
             providersConfig: self.providerService.getConfig(providersConfig),

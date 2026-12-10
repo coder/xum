@@ -94,33 +94,50 @@ function anthropicWireCapabilityModel(
   const separator = modelString.indexOf(":");
   const custom = separator > 0 ? providersConfig?.[modelString.slice(0, separator)] : undefined;
   if (isCustomProviderConfig(custom)) {
-    if (custom.providerType !== "anthropic-messages") return null;
-    const mapped = resolveModelForMetadata(modelString, providersConfig);
-    return mapped !== modelString ? mapped : `anthropic:${modelString.slice(separator + 1)}`;
+    return custom.providerType === "anthropic-messages"
+      ? customAnthropicCapabilityModel(modelString, providersConfig)
+      : null;
   }
 
   const route = resolveProviderOptionsRoute(modelString, options);
-  if (route === "coder") {
-    if (isCustomProviderConfig(providersConfig?.coder)) return null;
-    const gatewayModelId = resolveCoderRouteGatewayModelId(modelString, providersConfig);
-    const wire =
-      gatewayModelId == null
-        ? null
-        : resolveCoderWireCanonicalModel(
-            gatewayModelId,
-            providersConfig?.coder as
-              | { discoveredProviders?: unknown; additionalProviders?: unknown }
-              | undefined
-          );
-    if (wire?.origin !== "anthropic") return null;
-    return modelString.startsWith("coder:")
-      ? (resolveCoderGatewayMetadataModel(modelString, providersConfig) ??
-          `anthropic:${wire.modelId}`)
-      : resolveModelForMetadata(normalizeToCanonical(modelString), providersConfig);
-  }
+  if (route === "coder") return coderAnthropicCapabilityModel(modelString, providersConfig);
   if (route !== "direct") return null;
 
   const normalized = normalizeToCanonical(modelString);
-  if (!normalized.startsWith("anthropic:")) return null;
-  return resolveModelForMetadata(normalized, providersConfig);
+  return normalized.startsWith("anthropic:")
+    ? resolveModelForMetadata(normalized, providersConfig)
+    : null;
+}
+
+/** A custom anthropic-messages provider's model: its mapping, else the Claude ID it names. */
+function customAnthropicCapabilityModel(
+  modelString: string,
+  providersConfig: ProvidersConfigMap | null
+): string {
+  const mapped = resolveModelForMetadata(modelString, providersConfig);
+  if (mapped !== modelString) return mapped;
+  return `anthropic:${modelString.slice(modelString.indexOf(":") + 1)}`;
+}
+
+/** The Claude model behind a Coder route, or null when its instance does not speak Anthropic. */
+function coderAnthropicCapabilityModel(
+  modelString: string,
+  providersConfig: ProvidersConfigMap | null
+): string | null {
+  if (isCustomProviderConfig(providersConfig?.coder)) return null;
+  const gatewayModelId = resolveCoderRouteGatewayModelId(modelString, providersConfig);
+  if (gatewayModelId == null) return null;
+  const wire = resolveCoderWireCanonicalModel(
+    gatewayModelId,
+    providersConfig?.coder as
+      | { discoveredProviders?: unknown; additionalProviders?: unknown }
+      | undefined
+  );
+  if (wire?.origin !== "anthropic") return null;
+  if (!modelString.startsWith("coder:")) {
+    return resolveModelForMetadata(normalizeToCanonical(modelString), providersConfig);
+  }
+  return (
+    resolveCoderGatewayMetadataModel(modelString, providersConfig) ?? `anthropic:${wire.modelId}`
+  );
 }
