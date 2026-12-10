@@ -67,9 +67,12 @@ describe("declaredToolInputSchema", () => {
   it.each([
     ["requires", { anyOf: [{ required: ["b"] }] }, { b: 1 }],
     ["pins with a const", { anyOf: [{ const: { b: 1 } }] }, { b: 1 }],
-  ])("accepts a key the root does not declare when a root branch %s it", (_how, composition, value) => {
-    const schema = declaredToolInputSchema({ type: "object", properties: {}, ...composition });
+  ])(
+    "accepts a key the root does not declare when a root branch %s it",
+    (_how, composition, value) => {
+      const schema = declaredToolInputSchema({ type: "object", properties: {}, ...composition });
 
-    expect(accepts(schema, value)).toBe(true);
-  });
+      expect(accepts(schema, value)).toBe(true);
+    }
+  );
 });
