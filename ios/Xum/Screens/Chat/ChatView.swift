@@ -1372,10 +1372,13 @@ struct ChatView: View {
         case .skill(let skill, let message, let arguments)?:
             let metadata = InlineSkills.metadata(SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments),
                                                  adding: inline)
+            // Same as a plain message: a slash-skill send consumes the pick, so its deliberate
+            // intent must ride it too or a later reawakening can overwrite the user's choice.
+            let intent = tierIntent
             markPickSent()
             Task {
                 try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
-                                      thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
+                                      thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions, aiSelectionIntent: intent)
             }
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
