@@ -350,6 +350,11 @@ final class ChatStore {
             // Nothing is in flight for it: the status line must not stay on "Starting…".
             if let self, let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
         }
+        draft.onReturned = { [weak self] sendIds in
+            guard let self else { return }
+            if let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
+            dropSending(Array(sendIds))
+        }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
