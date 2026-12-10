@@ -43,6 +43,86 @@ struct ModelUsage: Identifiable, Hashable, Sendable {
     }
 }
 
+/// What fills the context (`tokenizer.calculateStats`): token consumers and the files the file
+/// tools read, each a share of `totalTokens`.
+struct ContextBreakdown: Hashable, Sendable {
+    struct Consumer: Hashable, Sendable {
+        var name: String
+        var tokens: Int
+        var percentage: Double
+        /// Tool definitions versus the calls themselves, when the server splits them.
+        var fixedTokens: Int?
+        var variableTokens: Int?
+    }
+    struct File: Hashable, Sendable { var path: String; var tokens: Int }
+
+    var consumers: [Consumer]
+    var files: [File]
+    var totalTokens: Int
+
+    init(json j: JSONValue) {
+        consumers = (j["consumers"]?.array ?? []).compactMap { c in
+            guard let name = c["name"]?.string else { return nil }
+            return Consumer(name: name, tokens: c["tokens"]?.int ?? 0, percentage: c["percentage"]?.double ?? 0,
+                            fixedTokens: c["fixedTokens"]?.int, variableTokens: c["variableTokens"]?.int)
+        }
+        files = (j["topFilePaths"]?.array ?? []).compactMap { f in
+            f["path"]?.string.map { File(path: $0, tokens: f["tokens"]?.int ?? 0) }
+        }
+        totalTokens = j["totalTokens"]?.int ?? 0
+    }
+
+    var isEmpty: Bool { totalTokens == 0 }
+}
+
+/// What compaction attaches to the next message (`workspace.getPostCompactionState`): the plan
+/// and the tracked file diffs, minus the items the user excluded (`plan`, `file:<path>`).
+struct PostCompactionState: Hashable, Sendable {
+    static let planItem = "plan"
+    static func fileItem(_ path: String) -> String { "file:" + path }
+
+    var planPath: String?
+    var trackedFilePaths: [String]
+    var excluded: Set<String>
+
+    init(json j: JSONValue) {
+        planPath = j["planPath"]?.string
+        trackedFilePaths = (j["trackedFilePaths"]?.array ?? []).compactMap(\.string)
+        excluded = Set((j["excludedItems"]?.array ?? []).compactMap(\.string))
+    }
+
+    var isEmpty: Bool { planPath == nil && trackedFilePaths.isEmpty }
+}
+
+/// Prompt-cache health of the session (cacheHealth.ts getCacheHealth over the session buckets).
+struct CacheHealth: Hashable, Sendable {
+    /// Cache reads over all prompt tokens; nil without prompt tokens.
+    var readRatio: Double?
+    var writeTokens: Int
+    /// What the cache writes cost; nil when a bucket that wrote to the cache is unpriced.
+    var rewriteCost: Double?
+
+    /// nil when no bucket touched a prompt cache: most providers report none, and a 0% read
+    /// share would be noise (getSessionCacheHealth).
+    init?(parts: [ModelUsage]) {
+        guard parts.contains(where: { $0.cached.tokens + $0.cacheCreate.tokens > 0 }) else { return nil }
+        var uncached = 0, read = 0, write = 0
+        var cost: Double? = 0
+        for p in parts {
+            uncached += p.input.tokens
+            read += p.cached.tokens
+            write += p.cacheCreate.tokens
+            guard p.cacheCreate.tokens > 0 else { continue }
+            let c = p.hasUnknownCosts ? nil : p.cacheCreate.cost
+            cost = cost.flatMap { total in c.map { total + $0 } }
+        }
+        let prompt = uncached + read + write
+        readRatio = prompt > 0 ? Double(read) / Double(prompt) : nil
+        writeTokens = write
+        rewriteCost = cost
+    }
+}
+
 /// Response timing (`workspace.stats.subscribe`): the last request and session totals.
 struct TimingStats: Hashable, Sendable {
     struct Request: Hashable, Sendable {
@@ -129,6 +209,16 @@ final class WorkspaceInfoStore {
     private(set) var contextModel: String?
     private(set) var usageLoaded = false
     private(set) var timing: TimingStats?
+    private(set) var cacheHealth: CacheHealth?
+    /// Open sub-agents' share of the session cost, and how many sub-agents it comes from.
+    private(set) var subagentCost: Double = 0
+    private(set) var subagentCount = 0
+
+    private(set) var contextBreakdown: ContextBreakdown?
+    private(set) var contextBreakdownLoading = false
+    private var contextBreakdownRun = 0
+    private(set) var postCompaction: PostCompactionState?
+    private(set) var postCompactionError: String?
 
     private(set) var artifacts: [ArtifactEntry] = []
     /// Set when the server cannot list artifacts (experiment off, runtime without a scratch dir).
@@ -177,18 +267,64 @@ final class WorkspaceInfoStore {
         // Live sub-agents are not in the ledger yet; skip a child already rolled up into it, as
         // the desktop Costs tab does, so it is not counted twice.
         let rolledUp = Set((r["rolledUpFrom"]?.object ?? [:]).keys)
+        let ledger = Array(byModel.values)
+        var subagentByModel: [String: ModelUsage] = [:]
+        var count = 0
         for (child, entry) in await subagents?["children"]?.object ?? [:] where !rolledUp.contains(child) {
+            count += entry["workspaceCount"]?.int ?? 0
             for (k, v) in entry["byModel"]?.object ?? [:] {
                 let u = ModelUsage(model: k, json: v)
-                if byModel[k] == nil { byModel[k] = u } else { byModel[k]?.add(u) }
+                if subagentByModel[k] == nil { subagentByModel[k] = u } else { subagentByModel[k]?.add(u) }
             }
         }
+        for (k, u) in subagentByModel {
+            if byModel[k] == nil { byModel[k] = u } else { byModel[k]?.add(u) }
+        }
         usage = byModel.values.sorted { $0.cost == $1.cost ? $0.totalTokens > $1.totalTokens : $0.cost > $1.cost }
+        // Ledger and sub-agent buckets stay separate parts, so an unpriced bucket that wrote
+        // nothing cannot hide a known rewrite cost.
+        cacheHealth = CacheHealth(parts: ledger + Array(subagentByModel.values))
+        subagentCost = subagentByModel.values.reduce(0) { $0 + $1.cost }
+        subagentCount = subagentByModel.isEmpty ? 0 : count
         if let u = r["lastRequest"]?["usage"] {
             contextTokens = ["input", "cached", "cacheCreate"].reduce(0) { $0 + (u[$1]?["tokens"]?.int ?? 0) }
             contextModel = r["lastRequest"]?["model"]?.string
         }
         usageLoaded = true
+    }
+
+    /// The backend counts the history itself; only the newest request may land, as the web
+    /// drops a superseded one (WorkspaceConsumerManager). A failure leaves an empty breakdown.
+    func loadContextBreakdown(model: String) async {
+        contextBreakdownRun += 1
+        let run = contextBreakdownRun
+        contextBreakdownLoading = true
+        let r = try? await client.call("tokenizer/calculateStats", ["workspaceId": .string(workspaceId), "model": .string(model)])
+        guard run == contextBreakdownRun else { return }
+        contextBreakdown = r.map(ContextBreakdown.init(json:)) ?? ContextBreakdown(json: [:])
+        contextBreakdownLoading = false
+    }
+
+    /// A failed fetch keeps the state already shown, as the web does.
+    func loadPostCompaction() async {
+        guard let r = try? await client.call("workspace/getPostCompactionState", ws) else { return }
+        postCompaction = PostCompactionState(json: r)
+    }
+
+    /// Sets each item to `excluded` in turn (the web's toggle-all loop). An item changes on
+    /// screen only once the server took it; a refusal leaves it and says why.
+    func setExcluded(_ items: [String], _ excluded: Bool) async {
+        postCompactionError = nil
+        for item in items where postCompaction?.excluded.contains(item) != excluded {
+            do {
+                _ = try await client.call("workspace/setPostCompactionExclusion",
+                                          ["workspaceId": .string(workspaceId), "itemId": .string(item), "excluded": .bool(excluded)])
+                if excluded { postCompaction?.excluded.insert(item) } else { postCompaction?.excluded.remove(item) }
+            } catch {
+                postCompactionError = error.localizedDescription
+                return
+            }
+        }
     }
 
     /// Follows the timing snapshot stream until the calling task is cancelled, reconnecting

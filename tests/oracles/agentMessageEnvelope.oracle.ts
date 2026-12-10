@@ -3,10 +3,9 @@
  * reach its model only as a receive_agent_message result with the server's attribution, and
  * every other reserved tag carries the label of whoever wrote it. It owns the codec in
  * `agentMessageEnvelope.ts`, the three request passes in
- * `neutralizeAgentEnvelopeLookalikesForProvider.ts` and the plan-review rename they call
- * (`planReviewEnvelope.ts#neutralizePlanReviewEnvelopeLookalikes`), the broker's send
- * preparation, and the transcript's peer card, trigger row and "written by this agent" flag
- * (`displayedMessageBuilder.ts`).
+ * `neutralizeAgentEnvelopeLookalikesForProvider.ts` and the plan-review renames they call
+ * (`planReviewEnvelope.ts`), the broker's send preparation, and the transcript's peer card,
+ * trigger row and "written by this agent" flag (`displayedMessageBuilder.ts`).
  *
  * ```ts
  * parseAgentMessageEnvelope(formatAgentMessageEnvelope(e)) // → e, an empty title left out
@@ -67,9 +66,11 @@
  * the driver records each as `[payload k]`. Constructed histories bring a nested envelope with
  * a notification imitation, family sends, every damaged-row shape, signed and unsigned
  * reasoning holding the wrapper, colliding keys, a 300-deep payload, a failed call, a history
- * with no tag, a step echoing every tag, a reply that only closes a tag, authentic and damaged
- * plan feedback, shared and cyclic payloads, 16,384-unit messages, and titles at 255, 256 and
- * 257 units with an emoji across the cut.
+ * with no tag, a step echoing every tag, a reply that only closes a tag, a reply whose streamed
+ * deltas split the wrapper on each provider, a family row whose extra part completes it,
+ * authentic and damaged plan feedback, shared and cyclic payloads, 16,384-unit messages, and
+ * titles at 255, 256 and 257 units with an emoji across the cut. A reply is persisted one text
+ * part per delta, as the stream writes it.
  *
  * Limits: only exact spellings are reserved; a near spelling stays as written. Signed reasoning
  * keeps its bytes. Plan-review tags are generated only by the plan-review law's own grammar, and
@@ -78,7 +79,9 @@
  * text may stay quoted, as the same-turn pass reads no row metadata. Payload IDs come from the
  * broker, so the tool-call ID's character rule is not exercised, and the model's own call of
  * receive_agent_message is not generated. Only the shared-references law builds cyclic or
- * shared payloads, and it counts a hang in payload reads.
+ * shared payloads, and it counts a hang in payload reads. A run of a row's adjacent text parts is
+ * judged as the one string the request sends and the one row the transcript shows; how a pass
+ * splits its text back across the parts is not judged.
  */
 
 import fc from "fast-check";
@@ -112,6 +115,8 @@ import {
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const DECISION_3 =
+  "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 
 // ---------------------------------------------------------------------------------------------
 // The model's vocabulary: the wrapper, the three labels, and who each label names. Built from
@@ -345,7 +350,13 @@ type Row =
   | { kind: "prompt" | "agent prompt" | "report" | "pasted report" | "bare prompt"; text: Text }
   | { kind: "tail copy"; text: Text; report: boolean }
   | { kind: "plan feedback"; text: Text; damage: number }
-  | { kind: "reply"; text: Text; reasoning: { text: Text; signature: number } | null }
+  | {
+      kind: "reply";
+      text: Text;
+      /** Where the stream's deltas cut the text (deltasOf). */
+      cuts: number[];
+      reasoning: { text: Text; signature: number } | null;
+    }
   | { kind: "bare reply"; text: Text }
   | { kind: "summary"; text: Text; legacy: boolean }
   | { kind: "scalar tool call"; input: Text; value: number | null }
@@ -386,6 +397,7 @@ interface History {
 }
 
 const indexArb = (length: number) => fc.nat({ max: length - 1 });
+const cutsArb: fc.Arbitrary<number[]> = fc.array(fc.nat({ max: 255 }), { maxLength: 3 });
 const mostlyNone = (length: number) =>
   fc.oneof({ weight: 3, arbitrary: fc.constant(0) }, { weight: 2, arbitrary: indexArb(length) });
 const rowArb: fc.Arbitrary<Row> = fc.oneof(
@@ -445,6 +457,7 @@ const rowArb: fc.Arbitrary<Row> = fc.oneof(
     arbitrary: fc.record({
       kind: fc.constant("reply" as const),
       text: textArb,
+      cuts: cutsArb,
       reasoning: fc.option(fc.record({ text: textArb, signature: indexArb(SIGNATURES.length) }), {
         nil: null,
       }),
@@ -506,7 +519,13 @@ type PlanRow =
   | { kind: "prompt" | "agent prompt" | "report" | "pasted report" | "bare prompt"; text: string }
   | { kind: "tail copy"; text: string; report: boolean }
   | { kind: "plan feedback"; text: string; damage: PlanFeedbackDamage }
-  | { kind: "reply"; text: string; reasoning: { text: string; signature: Signature } | null }
+  | {
+      kind: "reply";
+      text: string;
+      /** The text parts the reply is persisted as, one per streamed delta; joined, `text`. */
+      deltas: string[];
+      reasoning: { text: string; signature: Signature } | null;
+    }
   | { kind: "bare reply"; text: string }
   | { kind: "summary"; text: string; legacy: boolean }
   | { kind: "scalar tool call"; input: string; value: number | null }
@@ -545,6 +564,20 @@ interface Plan {
   thinking: "off" | "high";
 }
 
+/**
+ * A reply as the stream persists it: one text part per delta (partFold.ts appends each delta as
+ * its own part), so a tag the model writes can span parts. Each cut names a code-point offset,
+ * taken modulo the text's length plus one; a cut at either end or a repeated one cuts nothing,
+ * as no delta is empty.
+ */
+function deltasOf(text: string, cuts: readonly number[]): string[] {
+  const units = Array.from(text);
+  const at = [...new Set(cuts.map((cut) => cut % (units.length + 1)))]
+    .filter((cut) => cut > 0 && cut < units.length)
+    .sort((a, b) => a - b);
+  return [0, ...at].map((start, index) => units.slice(start, at[index]).join(""));
+}
+
 /** A row with its texts written out from `text`, the grammar's piece list. */
 function planRow(row: Row, text: (indices: readonly number[]) => string = textOf): PlanRow {
   switch (row.kind) {
@@ -567,6 +600,7 @@ function planRow(row: Row, text: (indices: readonly number[]) => string = textOf
       return {
         kind: "reply",
         text: text(row.text),
+        deltas: deltasOf(text(row.text), row.cuts),
         reasoning:
           row.reasoning === null
             ? null
@@ -954,7 +988,7 @@ function persist(plan: Plan): Persisted {
             ...(row.reasoning === null
               ? []
               : [reasoningPart(row.reasoning.text, row.reasoning.signature)]),
-            { type: "text", text: row.text },
+            ...row.deltas.map((text) => ({ type: "text" as const, text })),
           ],
         });
         return;
@@ -1245,8 +1279,11 @@ function cardsOf(row: MuxMessage): Cards[] {
 }
 
 interface Flag {
-  /** The persisted part the transcript row shows, by its row ID `${row.id}-${part}`; -1 for none. */
-  part: number;
+  /**
+   * Which of the persisted row's transcript rows this is, by its ID `${row.id}-${shown}`: the
+   * transcript joins each run of adjacent text parts, and each of reasoning, into one row.
+   */
+  shown: number;
   flag: boolean;
 }
 /** The transcript's "written by this agent" flag on each assistant row one persisted row shows. */
@@ -1255,16 +1292,34 @@ function flagsOf(row: MuxMessage): Flag[] {
     message: row,
     hasActiveStream: false,
     isContextBoundaryMessage: () => false,
-  }).flatMap((displayed) =>
-    displayed.type === "assistant"
-      ? [
-          {
-            part: row.parts.findIndex((_, index) => displayed.id === `${row.id}-${index}`),
-            flag: displayed.isUndeliveredEnvelope === true,
-          },
-        ]
-      : []
-  );
+  }).flatMap((displayed) => {
+    if (displayed.type !== "assistant") return [];
+    const suffix = displayed.id.startsWith(`${row.id}-`)
+      ? displayed.id.slice(row.id.length + 1)
+      : "";
+    return [
+      {
+        shown: /^\d+$/.test(suffix) ? Number(suffix) : -1,
+        flag: displayed.isUndeliveredEnvelope === true,
+      },
+    ];
+  });
+}
+
+/**
+ * The parts a persisted row shows as transcript rows, in order: each run of adjacent text parts
+ * joined into one, and each run of reasoning parts, as a stream persists them one per delta
+ * (displayedMessageBuilder.ts mergeAdjacentParts' JSDoc); every other part alone.
+ */
+function shownPartsOf(parts: readonly Part[]): { type: Part["type"]; text: string }[] {
+  const shown: { type: Part["type"]; text: string }[] = [];
+  for (const part of parts) {
+    const joins = part.type === "text" || part.type === "reasoning";
+    const last = shown.at(-1);
+    if (joins && last?.type === part.type) last.text += part.text;
+    else shown.push({ type: part.type, text: joins ? part.text : "" });
+  }
+  return shown;
 }
 
 /** The checkpoints a law reads, so each property runs only what its check needs. */
@@ -1464,6 +1519,47 @@ function relabelledPart(part: Part, writer: Writer): Part {
   } as unknown as Part;
 }
 
+/** A run of a row's adjacent text parts: where it starts, how many parts, and their text joined. */
+interface TextRun {
+  start: number;
+  length: number;
+  text: string;
+}
+/** Each run of adjacent text parts, the one string the request joins a reply's deltas into. */
+function textRunsOf(parts: readonly Part[]): TextRun[] {
+  const runs: TextRun[] = [];
+  for (const [index, part] of parts.entries()) {
+    if (part.type !== "text") continue;
+    const last = runs.at(-1);
+    if (last !== undefined && last.start + last.length === index) {
+      last.length += 1;
+      last.text += part.text;
+    } else {
+      runs.push({ start: index, length: 1, text: part.text });
+    }
+  }
+  return runs;
+}
+
+const RUN_PART = "[a part of a text run]";
+/** A row as the history pass is judged: each run of text parts by its text, in `runs`. */
+type JoinedRow = MuxMessage & { runs: string[] };
+/**
+ * A row with each text part's own text masked and each run's joined text beside its parts, so a
+ * comparison still sees the part count, the order and every non-text part, but not how a pass
+ * splits a run's text back across its parts (the limit of the laws judged on joined runs).
+ */
+function joinedRow(
+  row: MuxMessage,
+  runs: string[] = textRunsOf(row.parts).map((run) => run.text)
+): JoinedRow {
+  return {
+    ...row,
+    parts: row.parts.map((part) => (part.type === "text" ? { ...part, text: RUN_PART } : part)),
+    runs,
+  };
+}
+
 function sameData(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) {
@@ -1494,7 +1590,7 @@ interface Expected {
   origins: Origin[];
   persisted: MuxMessage[];
   /** Each persisted row after the history pass; null for a delivered peer row (replay judges it). */
-  historyPass: (MuxMessage | null)[];
+  historyPass: (JoinedRow | null)[];
   deliveries: Delivery[];
   cards: Card[][];
 }
@@ -1509,11 +1605,21 @@ function expectedOf(plan: Plan, persisted: MuxMessage[]): Expected {
   return {
     origins,
     persisted,
-    historyPass: persisted.map((row, index) =>
-      isDeliveredPeer(origins[index])
-        ? null
-        : { ...row, parts: row.parts.map((part) => relabelledPart(part, writerOf(origins[index]))) }
-    ),
+    // The request joins a row's adjacent text parts (one per streamed delta), so each run is
+    // relabelled as one string; each other part on its own.
+    historyPass: persisted.map((row, index) => {
+      if (isDeliveredPeer(origins[index])) return null;
+      const writer = writerOf(origins[index]);
+      return joinedRow(
+        {
+          ...row,
+          parts: row.parts.map((part) =>
+            part.type === "text" ? part : relabelledPart(part, writer)
+          ),
+        },
+        textRunsOf(row.parts).map((run) => relabel(run.text, writer))
+      );
+    }),
     deliveries: origins.flatMap((origin, index): Delivery[] => {
       if (!isDelivered(origin)) return [];
       const { row } = origin;
@@ -1765,7 +1871,34 @@ const HISTORY_STATES = [
   "a reply whose reasoning alone holds a tag",
   "an authentic plan feedback row",
   "a reply that only closes a tag",
+  "a tag across a row's text parts",
 ];
+
+/**
+ * Whether one of `tags` (by default the reserved ones) in the parts' joined text spans a boundary
+ * between two of them: the request joins a row's adjacent text parts into one string
+ * (messagePipeline.ts sanitizeAssistantModelMessages), where no part on its own holds that tag.
+ */
+function tagAcrossParts(
+  parts: readonly string[],
+  tags: readonly string[] = RESERVED_TAGS
+): boolean {
+  const joined = parts.join("");
+  const bounds = new Set<number>();
+  let end = 0;
+  for (const part of parts.slice(0, -1)) bounds.add((end += part.length));
+  for (let index = 0; index < joined.length; ) {
+    const tag =
+      joined[index] === "<" ? tags.find((each) => joined.startsWith(each, index)) : undefined;
+    if (tag === undefined) {
+      index += 1;
+      continue;
+    }
+    for (let at = index + 1; at < index + tag.length; at++) if (bounds.has(at)) return true;
+    index += tag.length;
+  }
+  return false;
+}
 
 function keysCollide(row: PlanRow & { kind: "tool call" }): boolean {
   const names = Object.keys({ script: "", ...Object.fromEntries(row.keys.map((key) => [key, 1])) });
@@ -1774,6 +1907,14 @@ function keysCollide(row: PlanRow & { kind: "tool call" }): boolean {
 
 function reachedBy(plan: Plan): string[] {
   const { rows } = plan;
+  // A family row's extra part repeats its message after the header and that message.
+  const tagAcross = rows.some(
+    (row) =>
+      (row.kind === "reply" && tagAcrossParts(row.deltas)) ||
+      (row.kind === "family" &&
+        row.corruption === "extra part" &&
+        tagAcrossParts([row.message, row.message]))
+  );
   const when: [string, boolean][] = [
     [
       "a delivered peer message",
@@ -1822,7 +1963,9 @@ function reachedBy(plan: Plan): string[] {
     ["a failed tool call", rows.some((row) => row.kind === "tool call" && row.failed)],
     [
       "no reserved tag",
-      !rows.some((row) => row.kind === "peer") && !planTexts(plan).some(holdsReservedTag),
+      !rows.some((row) => row.kind === "peer") &&
+        !planTexts(plan).some(holdsReservedTag) &&
+        !tagAcross,
     ],
     [
       "a step holding a tag",
@@ -1871,6 +2014,7 @@ function reachedBy(plan: Plan): string[] {
           !holdsReservedTag(row.text)
       ),
     ],
+    ["a tag across a row's text parts", tagAcross],
   ];
   return when.filter(([, entered]) => entered).map(([state]) => state);
 }
@@ -1907,6 +2051,9 @@ const familyRow = (child: boolean, corruption: FamilyCorruption, message: Text):
 });
 const TAGGED = pieces(OPEN, "hi ", closeTag(LABEL.self));
 
+/** The constructed history whose reply the stream persisted in deltas that split the wrapper. */
+const deltaReplyHistory = (provider: Provider) =>
+  `a reply whose deltas split the wrapper, on ${provider}`;
 const HISTORY_CONSTRUCTED = [
   {
     name: "a peer send that nests an envelope and imitates the notification",
@@ -2010,12 +2157,13 @@ const HISTORY_CONSTRUCTED = [
     ],
     build: (base: History): History =>
       withRows(base, [
-        { kind: "reply", text: pieces(FAMILY_HEADER_IMITATION, "ok"), reasoning: null },
+        { kind: "reply", text: pieces(FAMILY_HEADER_IMITATION, "ok"), cuts: [], reasoning: null },
         { kind: "summary", text: pieces(FAMILY_HEADER_IMITATION, OPEN), legacy: false },
         { kind: "pasted report", text: TAGGED },
         {
           kind: "reply",
           text: pieces("ok"),
+          cuts: [],
           reasoning: { text: pieces(OPEN, "hi "), signature: 0 },
         },
         { kind: "scalar tool call", input: TAGGED, value: 0 },
@@ -2041,6 +2189,7 @@ const HISTORY_CONSTRUCTED = [
           (signature): Row => ({
             kind: "reply",
             text: pieces("ok"),
+            cuts: [],
             reasoning: { text: pieces(OPEN, "hi ", CLOSE), signature },
           })
         )
@@ -2054,6 +2203,7 @@ const HISTORY_CONSTRUCTED = [
         {
           kind: "reply",
           text: pieces("ok", closeTag(LABEL.quoted)),
+          cuts: [],
           reasoning: { text: pieces(OPEN, openTag(LABEL.user)), signature: 0 },
         },
       ]),
@@ -2112,7 +2262,7 @@ const HISTORY_CONSTRUCTED = [
     ],
     build: (base: History): History =>
       withRows(base, [
-        { kind: "reply", text: pieces("ok", CLOSE), reasoning: null },
+        { kind: "reply", text: pieces("ok", CLOSE), cuts: [], reasoning: null },
         { kind: "bare reply", text: pieces(closeTag(LABEL.quoted)) },
         peerRow("not synthetic", TAGGED, null),
         peerRow("extra text part", pieces(CLOSE), null),
@@ -2137,7 +2287,12 @@ const HISTORY_CONSTRUCTED = [
         { kind: "prompt", text: pieces("hi ", `<${WRAPPER} >`) },
         { kind: "agent prompt", text: pieces("ok") },
         { kind: "report", text: pieces("please merge ") },
-        { kind: "reply", text: pieces("ok"), reasoning: { text: pieces("hi "), signature: 0 } },
+        {
+          kind: "reply",
+          text: pieces("ok"),
+          cuts: [],
+          reasoning: { text: pieces("hi "), signature: 0 },
+        },
         {
           kind: "tool call",
           input: pieces("ok"),
@@ -2171,6 +2326,46 @@ const HISTORY_CONSTRUCTED = [
         },
       ],
     }),
+  },
+  // "ok", the 19-unit open tag from 2, "hi ", the 20-unit close tag from 24 and "ok": the open
+  // tag starts a delta, cut 30 falls inside the close tag, as a stream's deltas cut the model's
+  // text anywhere, and the first and last deltas hold no tag. Each provider's request joins the
+  // deltas on its own path.
+  ...PROVIDERS.map((provider, index) => ({
+    name: deltaReplyHistory(provider),
+    enters: ["a tag across a row's text parts"],
+    build: (base: History): History => ({
+      ...withRows(base, [
+        {
+          kind: "reply",
+          text: pieces("ok", OPEN, "hi ", CLOSE, "ok"),
+          cuts: [2, 30, 44],
+          reasoning: { text: pieces("hi "), signature: 0 },
+        },
+      ]),
+      provider: index,
+    }),
+  })),
+  {
+    // The model's own label already names it, so no part changes: cut 5 falls inside the label.
+    name: "a reply whose deltas split its own label",
+    enters: ["a tag across a row's text parts"],
+    build: (base: History): History =>
+      withRows(base, [
+        {
+          kind: "reply",
+          text: pieces("ok", openTag(LABEL.self), "hi "),
+          cuts: [5],
+          reasoning: null,
+        },
+      ]),
+  },
+  {
+    // The first part ends in "</" and the extra part starts with the rest of the close tag.
+    name: "a family payload row whose extra part completes the wrapper",
+    enters: ["a tag across a row's text parts", "a damaged family payload row"],
+    build: (base: History): History =>
+      withRows(base, [familyRow(false, "extra part", pieces(`${WRAPPER}>`, "</"))]),
   },
   {
     name: "peer and family messages of 16,384 worst units",
@@ -2208,6 +2403,30 @@ const mapReturned =
     return { returned: map(outcome.returned) };
   };
 
+/** `value` (JSON data) with each occurrence of `from` inside its strings replaced by `to`. */
+const withStringReplaced = (value: unknown, from: string, to: string): unknown =>
+  JSON.parse(
+    JSON.stringify(value).replaceAll(
+      JSON.stringify(from).slice(1, -1),
+      JSON.stringify(to).slice(1, -1)
+    )
+  );
+/** The trace with the history pass's first row, the constructed reply, mapped. */
+const firstRowReplaced = (
+  trace: Trace,
+  map: (row: MuxMessage, persisted: MuxMessage) => MuxMessage
+) =>
+  replaced(
+    trace,
+    "history pass",
+    mapReturned((returned) => ({
+      ...returned,
+      rows: (returned.rows as MuxMessage[]).map((row, index) =>
+        index === 0 ? map(row, (observed(trace, "history") as MuxMessage[])[0]) : row
+      ),
+    }))
+  );
+
 const PASS_OWNS_AUTHORITY =
   "agentMessageEnvelope.ts LOOKALIKE_TAG_BY_SOURCE's JSDoc (a label names who wrote the text: the user, the model, or a quoted source) and RESERVED_TAG_PATTERN's (every reserved tag carries the label of the text's own source); neutralizeAgentEnvelopeLookalikesForProvider.ts textSourceOf, toolFieldSource (the model writes a tool call's input, its output and error text quote) and the key rule in neutralizeStringsDeep.";
 
@@ -2221,15 +2440,16 @@ oracleProperty({
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/common/utils/agentMessageEnvelope.ts#neutralizeAgentEnvelopeLookalikes",
+    "src/common/utils/agentMessageEnvelope.ts#neutralizeAgentEnvelopeLookalikesAcross",
     "src/common/utils/agentMessageEnvelope.ts#neutralizeAgentEnvelopeLookalikesInOwnText",
     "src/common/utils/agentMessageEnvelope.ts#isFamilyMessagePayloadRow",
   ],
   law: {
     statement:
       "For every recipient history (the user's prompts, agent-initiated prompts, sub-agent reports, the model's replies with reasoning, tool calls with their output or error text, peer and family sends through the broker, and payload rows damaged after they were written) and the turn's own step, each exact reserved tag (the wrapper or a label, open or close) in a string that reaches the request becomes the label of that string's writer: user_pasted for the user's text, self_written_undelivered for the model's text and its tool-call inputs, quoted for tool output, error text, agent-initiated rows, reports and every payload row the send path wrote. Every other character, near spellings included, stays as written, object keys too, and a key that relabels onto a taken name keeps its entry with a \" (n)\" suffix.",
-    authority: `${PASS_OWNS_AUTHORITY} ${DECISION}: a damaged payload row is another agent's bytes and is labelled quoted (E-D5 B).`,
+    authority: `${PASS_OWNS_AUTHORITY} ${DECISION}: a damaged payload row is another agent's bytes and is labelled quoted (E-D5 B). ${DECISION_3}: the history pass is judged on each run of text parts joined, as the request sends it.`,
     limits:
-      "Exact spellings only: a near spelling or look-alike (case, spaces, attributes, full-width or zero-width characters, entities) stays as written (E-D1 A). Signed reasoning is not judged: a provider signature covers its bytes (E-D2 A). Plan-review tags appear only inside authentic plan feedback rows, which keep them as written; how the passes label a plan-review tag anywhere else is the plan-review law's. In the turn's own step a quoted label in assistant text may stay quoted: the same-turn pass reads no row metadata, so it cannot tell a damaged payload row's label from the model's echo of one, and the next request relabels the echo. The history pass and the step are judged where the strings are still apart; the built request merges rows.",
+      "Exact spellings only: a near spelling or look-alike (case, spaces, attributes, full-width or zero-width characters, entities) stays as written (E-D1 A). Signed reasoning is not judged: a provider signature covers its bytes (E-D2 A). Plan-review tags appear only inside authentic plan feedback rows, which keep them as written; how the passes label a plan-review tag anywhere else is the plan-review law's. In the turn's own step a quoted label in assistant text may stay quoted: the same-turn pass reads no row metadata, so it cannot tell a damaged payload row's label from the model's echo of one, and the next request relabels the echo. The history pass is judged on the strings the request sends: each run of a row's adjacent text parts (one per streamed delta) is joined first, as the request joins them, and how the joined text is split back across those parts is not judged. The step is judged where its strings are apart; the built request's merge of rows is not judged.",
   },
   histories: HISTORIES,
   resolve: resolveHistory,
@@ -2243,7 +2463,10 @@ oracleProperty({
       "labels name the writer"
     );
     if ("verdict" in pass_) return pass_.verdict;
-    const observedRows = maskSigned(pass_.value.rows, expected.persisted);
+    const observedRows = maskSigned(
+      pass_.value.rows.map((row) => joinedRow(row)),
+      expected.persisted
+    );
     const expectedRows = maskSigned(expected.historyPass, expected.persisted);
     for (const [index, row] of expectedRows.entries()) {
       if (row === null) continue;
@@ -2293,6 +2516,53 @@ oracleProperty({
           }))
         ),
     },
+    {
+      name: "each delta of a split reply renamed on its own",
+      law: "labels name the writer",
+      history: { constructed: deltaReplyHistory("openai") },
+      corrupt: (trace) =>
+        firstRowReplaced(trace, (_row, persisted) => ({
+          ...persisted,
+          parts: persisted.parts.map((part) => relabelledPart(part, "self")),
+        })),
+    },
+    {
+      name: "a split reply's reasoning dropped",
+      law: "labels name the writer",
+      history: { constructed: deltaReplyHistory("anthropic") },
+      corrupt: (trace) =>
+        firstRowReplaced(trace, (row) => ({
+          ...row,
+          parts: row.parts.filter((part) => part.type === "text"),
+        })),
+    },
+    {
+      name: "a split reply's reasoning moved after its text",
+      law: "labels name the writer",
+      history: { constructed: deltaReplyHistory("google") },
+      corrupt: (trace) =>
+        firstRowReplaced(trace, (row) => ({
+          ...row,
+          parts: [
+            ...row.parts.filter((part) => part.type === "text"),
+            ...row.parts.filter((part) => part.type !== "text"),
+          ],
+        })),
+    },
+    {
+      name: "a split reply's text changed outside a tag",
+      law: "labels name the writer",
+      history: { constructed: deltaReplyHistory("openai") },
+      corrupt: (trace) =>
+        firstRowReplaced(trace, (row) => ({
+          ...row,
+          parts: row.parts.map((part, index) =>
+            part.type === "text" && index === row.parts.length - 1
+              ? { ...part, text: `${part.text}!` }
+              : part
+          ),
+        })),
+    },
   ],
 });
 
@@ -2326,6 +2596,7 @@ oracleProperty({
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#replayAgentMessagePayloadsAsToolResults",
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
+    "src/common/utils/agentMessageEnvelope.ts#neutralizeAgentEnvelopeLookalikesAcross",
   ],
   law: {
     statement:
@@ -2376,6 +2647,22 @@ oracleProperty({
             },
           ],
         })),
+    },
+    {
+      // Renamed one delta at a time, no part holds a whole tag, so the joined text keeps both.
+      name: "each delta of a split reply renamed on its own",
+      law: L3,
+      history: { constructed: deltaReplyHistory("openai") },
+      corrupt: (trace) => {
+        const [reply] = observed(trace, "history") as MuxMessage[];
+        const perDelta = reply.parts.flatMap((part) =>
+          part.type === "text" ? [relabel(part.text, "self")] : []
+        );
+        const [run] = textRunsOf(reply.parts);
+        return replaced(trace, "request", (value) =>
+          withStringReplaced(value, relabel(run.text, "self"), perDelta.join(""))
+        );
+      },
     },
   ],
 });
@@ -2672,15 +2959,46 @@ oracleProperty({
 // L7: a pass returns what it does not change as the same object.
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * For each of a run's part texts, whether a tag that `writer`'s label renames overlaps it: the
+ * request joins the run, so a pass must change the parts such a tag spans, and only those.
+ */
+function touchedParts(texts: readonly string[], writer: Writer): boolean[] {
+  const joined = texts.join("");
+  let end = 0;
+  const spans = texts.map((text) => ({ start: end, end: (end += text.length) }));
+  const touched = texts.map(() => false);
+  for (let index = 0; index < joined.length; ) {
+    const tag = tagAt(joined, index);
+    if (tag === undefined) {
+      index += 1;
+      continue;
+    }
+    if (relabel(tag, writer) !== tag) {
+      for (const [slot, span] of spans.entries()) {
+        if (Math.max(span.start, index) < Math.min(span.end, index + tag.length)) {
+          touched[slot] = true;
+        }
+      }
+    }
+    index += tag.length;
+  }
+  return touched;
+}
+
 /** The first identity the passes owed and broke, as a difference, or undefined. */
 function brokenIdentity(
   plan: Plan,
   observations: Trace,
   expected: Expected
 ): string | Verdict | undefined {
-  const historyPass = returnedOrThrew<{ identity: Identity }>(observations, "history pass", L7);
+  const historyPass = returnedOrThrew<{ identity: Identity; rows: MuxMessage[] }>(
+    observations,
+    "history pass",
+    L7
+  );
   if ("verdict" in historyPass) return historyPass.verdict;
-  const { identity } = historyPass.value;
+  const { identity, rows } = historyPass.value;
   const noTag = reachedBy(plan).includes("no reserved tag");
   if (noTag && !identity.array)
     return "the history pass returned a new array for a history with no reserved tag";
@@ -2688,6 +3006,16 @@ function brokenIdentity(
     const origin = expected.origins[index];
     if (isDeliveredPeer(origin)) continue;
     const writer = writerOf(origin);
+    const touched = new Set(
+      textRunsOf(row.parts).flatMap((run) =>
+        touchedParts(
+          row.parts
+            .slice(run.start, run.start + run.length)
+            .map((part) => (part.type === "text" ? part.text : "")),
+          writer
+        ).flatMap((hit, offset) => (hit ? [run.start + offset] : []))
+      )
+    );
     let untouchedRow = true;
     for (const [j, part] of row.parts.entries()) {
       // Signed reasoning with a tag is the limit: whether it changes is not judged.
@@ -2695,9 +3023,13 @@ function brokenIdentity(
         untouchedRow = false;
         continue;
       }
-      const untouched = sameData(relabelledPart(part, writer), part);
+      // A run of text parts is renamed as one string: a part that no renamed tag overlaps holds
+      // nothing to change, and a part whose text came back as it was is unchanged too.
+      const untouched =
+        part.type === "text" ? !touched.has(j) : sameData(relabelledPart(part, writer), part);
       untouchedRow &&= untouched;
-      if (untouched && identity.parts[index]?.[j] !== true)
+      const kept = untouched || (part.type === "text" && sameData(rows[index]?.parts[j], part));
+      if (kept && identity.parts[index]?.[j] !== true)
         return `history pass rebuilt untouched part ${j} of row ${index}`;
       if (part.type !== "dynamic-tool") continue;
       const record = part as unknown as Record<string, unknown>;
@@ -2798,6 +3130,62 @@ oracleProperty({
             return {
               ...returned,
               identity: { ...identity, array: false, rows: identity.rows.map(() => false) },
+            };
+          })
+        ),
+    },
+    {
+      // Its first and last deltas, "ok", hold no part of a tag and come back as they were.
+      name: "the untouched delta of a split reply rebuilt",
+      law: L7,
+      history: { constructed: deltaReplyHistory("openai") },
+      corrupt: (trace) =>
+        replaced(
+          trace,
+          "history pass",
+          mapReturned((returned) => {
+            const identity = returned.identity as Identity;
+            return {
+              ...returned,
+              identity: {
+                ...identity,
+                parts: identity.parts.map((parts, index) =>
+                  index === 0 ? parts.map((same, j) => same && j !== parts.length - 1) : parts
+                ),
+              },
+            };
+          })
+        ),
+    },
+    {
+      // The renamed open tag starts the second delta. Moved onto the end of the first ("ok"),
+      // the joined text is the same, but a part no renamed tag overlaps came back rebuilt.
+      name: "a renamed tag moved into the untouched delta before it",
+      law: L7,
+      history: { constructed: deltaReplyHistory("openai") },
+      corrupt: (trace) =>
+        replaced(
+          trace,
+          "history pass",
+          mapReturned((returned) => {
+            const rows = returned.rows as MuxMessage[];
+            const identity = returned.identity as Identity;
+            const own = openTag(LABEL.self);
+            // The reply's parts: its reasoning, then the deltas "ok", the open tag onward, ...
+            const parts = rows[0].parts.map((part, slot) => {
+              if (part.type !== "text") return part;
+              if (slot === 1) return { ...part, text: part.text + own };
+              return slot === 2 ? { ...part, text: part.text.slice(own.length) } : part;
+            });
+            return {
+              ...returned,
+              rows: [{ ...rows[0], parts }, ...rows.slice(1)],
+              identity: {
+                ...identity,
+                parts: identity.parts.map((same, index) =>
+                  index === 0 ? same.map((kept, slot) => kept && slot !== 1) : same
+                ),
+              },
             };
           })
         ),
@@ -2926,9 +3314,9 @@ oracleProperty({
   law: {
     statement:
       "For every assistant row, the transcript's \"written by this agent\" flag (containsAgentMessageTag) is set exactly when the row's text holds a reserved tag, open or close, that the request labels self.",
-    authority: `agentMessageEnvelope.ts containsAgentMessageTag's JSDoc (only the send path writes the wrapper into a payload row, so anywhere else it is text the agent wrote, not a delivery); AssistantMessage.tsx UndeliveredEnvelopeFlag ("Written by this agent. Not a delivered message."). ${DECISION_2}.`,
+    authority: `agentMessageEnvelope.ts containsAgentMessageTag's JSDoc (only the send path writes the wrapper into a payload row, so anywhere else it is text the agent wrote, not a delivery); AssistantMessage.tsx UndeliveredEnvelopeFlag ("Written by this agent. Not a delivered message."); displayedMessageBuilder.ts mergeAdjacentParts' JSDoc (adjacent text and reasoning parts are merged). ${DECISION_2}. ${DECISION_3}: a run of text parts is judged as the one row the transcript shows.`,
     limits:
-      "The flag is judged per transcript row of a text part, against that part's persisted text. Reasoning shows no flag.",
+      "The flag is judged per transcript row, against the persisted text it shows: a run of a row's adjacent text parts is one row, as the transcript joins a stream's deltas. Reasoning shows no flag.",
   },
   histories: HISTORIES,
   resolve: resolveHistory,
@@ -2936,26 +3324,27 @@ oracleProperty({
   model: historyModel,
   driver: historyDriver({ flags: true }),
   // The request labels self exactly the model's own rows (writerOf), and there every reserved
-  // tag becomes the self label: so the flag is owed on each text part of such a row that holds
-  // one of the eight exact tags, open or close, and on no other row.
+  // tag becomes the self label: so the flag is owed on each transcript row of text of such a row
+  // that holds one of the eight exact tags, open or close, and on no other row.
   check: (_plan, observations, expected) => {
     const flags = returnedOrThrew<Flag[][]>(observations, "transcript flags", P3);
     if ("verdict" in flags) return flags.verdict;
     for (const [index, row] of expected.persisted.entries()) {
-      const shown = flags.value[index] ?? [];
-      if (shown.some((flag) => row.parts[flag.part]?.type !== "text")) {
+      const flagged = flags.value[index] ?? [];
+      const shown = shownPartsOf(row.parts);
+      if (flagged.some((flag) => shown[flag.shown]?.type !== "text")) {
         return violation("transcript flags", `row ${index} shows a row of no text part`, P3);
       }
       const self = writerOf(expected.origins[index]) === "self";
-      const owed = row.parts.flatMap((part, slot) =>
-        self && part.type === "text" && holdsReservedTag(part.text) ? [slot] : []
+      const owed = shown.flatMap((part, at) =>
+        self && part.type === "text" && holdsReservedTag(part.text) ? [at] : []
       );
       const verdict = differs(
         "transcript flags",
         P3,
-        shown.filter((flag) => flag.flag).map((flag) => flag.part),
+        flagged.filter((flag) => flag.flag).map((flag) => flag.shown),
         owed,
-        `row ${index} (${expected.origins[index].row.kind} ${expected.origins[index].role}) is flagged on other parts than the self-labelled ones that hold a reserved tag`
+        `row ${index} (${expected.origins[index].row.kind} ${expected.origins[index].role}) is flagged on other transcript rows than the self-labelled ones that hold a reserved tag`
       );
       if (verdict) return verdict;
     }
@@ -2970,6 +3359,23 @@ oracleProperty({
         replaced(trace, "transcript flags", (value) => ({
           returned: (value as { returned: Flag[][] }).returned.map((row, index) =>
             index === 0 ? row.map((flag) => ({ ...flag, flag: false })) : row
+          ),
+        })),
+    },
+    {
+      // The deltas apart: only the second holds a whole tag (the open one), so a flag per
+      // persisted part lands on the reply's third part, not on its one text row.
+      name: "flags indexed by persisted part, not by joined run",
+      law: P3,
+      history: { constructed: deltaReplyHistory("anthropic") },
+      corrupt: (trace) =>
+        replaced(trace, "transcript flags", () => ({
+          returned: (observed(trace, "history") as MuxMessage[]).map((row) =>
+            row.parts.flatMap((part, slot) =>
+              part.type === "text"
+                ? flagsOf({ ...row, parts: [part] }).map((flag) => ({ ...flag, shown: slot }))
+                : []
+            )
           ),
         })),
     },
@@ -4500,6 +4906,7 @@ oracleProperty({
 // ---------------------------------------------------------------------------------------------
 
 const P5 = "plan-review labels name the writer";
+const PLAN_DELTA_HISTORY = "a reply whose deltas split the plan-review wrapper";
 const PLAN_WRAPPER = "mux_plan_review";
 /** The plan-review label that names each writer (plan.md, the plan-review protocol section). */
 const PLAN_LABEL: Record<Writer, string> = {
@@ -4552,6 +4959,22 @@ function planTagsIn(text: string): string[] {
     index += tag.length - 1;
   }
   return found;
+}
+/** The text between the exact tags of either protocol in `text`: what a rename keeps as written. */
+function outsideTags(text: string): string[] {
+  const tags = [...RESERVED_TAGS, ...PLAN_TAGS];
+  const between = [""];
+  for (let index = 0; index < text.length; ) {
+    const tag = text[index] === "<" ? tags.find((each) => text.startsWith(each, index)) : undefined;
+    if (tag === undefined) {
+      between[between.length - 1] += text[index];
+      index += 1;
+    } else {
+      between.push("");
+      index += tag.length;
+    }
+  }
+  return between;
 }
 /** The tags owed: each reserved one becomes the writer's label, open or close kept. */
 const owedPlanTags = (text: string, writer: Writer): string[] =>
@@ -4615,6 +5038,7 @@ const planReviewRowArb: fc.Arbitrary<Row> = fc.oneof(
   fc.record({
     kind: fc.constant("reply" as const),
     text: planTextArb,
+    cuts: cutsArb,
     reasoning: fc.option(fc.record({ text: planTextArb, signature: fc.constant(0) }), {
       nil: null,
     }),
@@ -4670,13 +5094,14 @@ oracleProperty({
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesForProvider",
     "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/common/utils/planReview/planReviewEnvelope.ts#neutralizePlanReviewEnvelopeLookalikes",
+    "src/common/utils/planReview/planReviewEnvelope.ts#neutralizePlanReviewEnvelopeLookalikesAcross",
   ],
   law: {
     statement:
       "For every string outside an authentic plan-review row that reaches the request, each exact plan-review tag (the plan-review wrapper and user_pasted_mux_plan_review, open or close) becomes the label of that string's writer: user_pasted_mux_plan_review only for the user's own text; the model's text and tool-call inputs, tool output and another agent's rows get labels that say so. A literal user_pasted_mux_plan_review in text the user did not write never reaches the request as written.",
-    authority: `agentMessageEnvelope.ts RESERVED_TAG_PATTERN's JSDoc (tool output can forge a label, so a label is provenance only once every reserved tag carries the label of the text's own source); plan.md's plan-review protocol section (each writer's plan-review label). ${DECISION_2} (finding F8).`,
+    authority: `agentMessageEnvelope.ts RESERVED_TAG_PATTERN's JSDoc (tool output can forge a label, so a label is provenance only once every reserved tag carries the label of the text's own source); plan.md's plan-review protocol section (each writer's plan-review label). ${DECISION_2} (finding F8). ${DECISION_3}: the history pass is judged on each run of text parts joined, as the request sends it.`,
     limits:
-      "Signed reasoning keeps its bytes (P6). Only exact spellings are renamed. The history pass and the turn's step are judged, as for the agent-message labels: the built request merges rows. Plan-review tags in tool-input keys are not generated.",
+      "Signed reasoning keeps its bytes (P6). Only exact spellings are renamed. The history pass is judged on the strings the request sends: each run of a row's adjacent text parts (one per streamed delta) is joined first, as the request joins them, and how the joined text is split back across those parts is not judged. The step is judged where its strings are apart; the built request's merge of rows is not judged. Plan-review tags in tool-input keys are not generated.",
   },
   histories: {
     arbitrary: fc.record({
@@ -4701,6 +5126,7 @@ oracleProperty({
       "an authentic plan feedback row",
       "a damaged plan feedback row",
       "a plan-review tag in the turn's step",
+      "a plan-review tag across a row's text parts",
     ],
     constructed: [
       {
@@ -4717,7 +5143,12 @@ oracleProperty({
           ...base,
           rows: [
             { kind: "prompt", text: PLAN_ALL },
-            { kind: "reply", text: PLAN_ALL, reasoning: { text: PLAN_ALL, signature: 0 } },
+            {
+              kind: "reply",
+              text: PLAN_ALL,
+              cuts: [],
+              reasoning: { text: PLAN_ALL, signature: 0 },
+            },
             {
               kind: "tool call",
               input: PLAN_ALL,
@@ -4778,6 +5209,27 @@ oracleProperty({
             text: PLAN_ALL,
             damage,
           })),
+        }),
+      },
+      {
+        // "ok", the 17-unit open tag from 2, "hi ", the 18-unit close tag from 22 and "ok": cut 5
+        // falls inside the open tag and 30 inside the close tag, and the last delta holds none.
+        name: PLAN_DELTA_HISTORY,
+        enters: [
+          "a plan-review tag across a row's text parts",
+          "a plan-review tag in the model's text",
+          "a plan-review tag in unsigned reasoning",
+        ],
+        build: (base: History): History => ({
+          ...base,
+          rows: [
+            {
+              kind: "reply",
+              text: planPieces("ok", openTag(PLAN_WRAPPER), "hi ", closeTag(PLAN_WRAPPER), "ok"),
+              cuts: [5, 30, 40],
+              reasoning: { text: planPieces(openTag(PLAN_WRAPPER)), signature: 0 },
+            },
+          ],
         }),
       },
       {
@@ -4861,6 +5313,15 @@ oracleProperty({
       )
         ? ["a plan-review tag in the turn's step"]
         : []),
+      ...(plan.rows.some(
+        (row) =>
+          (row.kind === "reply" && tagAcrossParts(row.deltas, PLAN_RESERVED)) ||
+          (row.kind === "family" &&
+            row.corruption === "extra part" &&
+            tagAcrossParts([row.message, row.message], PLAN_RESERVED))
+      )
+        ? ["a plan-review tag across a row's text parts"]
+        : []),
     ];
   },
   model: (plan, trace) => ({
@@ -4897,16 +5358,49 @@ oracleProperty({
       const origin = expected.origins[index];
       if (isAuthenticFeedback(origin)) continue;
       const writer = writerOf(origin);
+      const label = `row ${index} (${origin.row.kind} ${origin.role})`;
+      const got = rows.value[index]?.parts ?? [];
+      const order = differs(
+        "history pass",
+        P5,
+        got.map((part) => part.type),
+        row.parts.map((part) => part.type),
+        `${label}: its parts are not the persisted ones in order`
+      );
+      if (order) return order;
+      // Each run of text parts is judged as the one string the request joins it into: its
+      // plan-review tags relabelled, every character outside a tag kept.
+      const gotRuns = textRunsOf(got);
+      for (const [at, run] of textRunsOf(row.parts).entries()) {
+        const text = gotRuns[at]?.text ?? "";
+        const verdict =
+          differs(
+            "history pass",
+            P5,
+            planTagsIn(text),
+            owedPlanTags(run.text, writer),
+            `${label} text run ${at}: a plan-review tag is not labelled ${writer}`
+          ) ??
+          differs(
+            "history pass",
+            P5,
+            outsideTags(text),
+            outsideTags(run.text),
+            `${label} text run ${at}: text outside its tags changed`
+          );
+        if (verdict) return verdict;
+      }
       for (const [slot, part] of row.parts.entries()) {
+        if (part.type === "text") continue;
         const sent = writtenStrings(part, writer);
-        const got = writtenStrings(rows.value[index]?.parts[slot], writer);
+        const gotStrings = writtenStrings(got[slot], writer);
         for (const [at, string] of sent.entries()) {
           const verdict = differs(
             "history pass",
             P5,
-            planTagsIn(got[at]?.text ?? ""),
+            planTagsIn(gotStrings[at]?.text ?? ""),
             owedPlanTags(string.text, string.writer),
-            `row ${index} (${origin.row.kind} ${origin.role}) part ${slot}: a plan-review tag is not labelled ${string.writer}`
+            `${label} part ${slot}: a plan-review tag is not labelled ${string.writer}`
           );
           if (verdict) return verdict;
         }
@@ -4952,6 +5446,37 @@ oracleProperty({
                   ),
                 }
               : row
+          ),
+        })),
+    },
+    {
+      // Renamed one delta at a time, no delta holds a whole tag, so each comes back as written.
+      name: "each delta of a split reply renamed on its own",
+      law: P5,
+      history: { constructed: PLAN_DELTA_HISTORY },
+      corrupt: (trace) =>
+        replaced(trace, "history pass", (value) => ({
+          returned: (value as { returned: MuxMessage[] }).returned.map((row, index) => {
+            const persisted = (observed(trace, "history") as MuxMessage[])[index];
+            return index === 0
+              ? {
+                  ...row,
+                  parts: row.parts.map((part, slot) =>
+                    part.type === "text" ? persisted.parts[slot] : part
+                  ),
+                }
+              : row;
+          }),
+        })),
+    },
+    {
+      name: "a split reply's reasoning dropped",
+      law: P5,
+      history: { constructed: PLAN_DELTA_HISTORY },
+      corrupt: (trace) =>
+        replaced(trace, "history pass", (value) => ({
+          returned: (value as { returned: MuxMessage[] }).returned.map((row, index) =>
+            index === 0 ? { ...row, parts: row.parts.filter((part) => part.type === "text") } : row
           ),
         })),
     },

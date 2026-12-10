@@ -209,7 +209,9 @@ struct WorkspaceInfoView: View {
 
     private func refresh() async {
         switch tab {
-        case .stats: await store.loadUsage()
+        case .stats:
+            await store.loadUsage()
+            await store.loadPostCompaction()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
         case .timeline: break
@@ -322,6 +324,8 @@ private struct StatsTab: View {
 
     private var contextModel: String? { store.contextModel ?? chat?.lastModel }
     /// The web's context display model: the streaming one, else the composer's.
+    /// The model whose tokenizer counts the breakdown: the last request's, else the composer's.
+    private var breakdownModel: String? { contextModel ?? composerModel }
     private var thresholdModel: String? { (chat?.isStreaming == true ? chat?.lastModel : nil) ?? composerModel ?? contextModel }
 
     var body: some View {
@@ -334,6 +338,33 @@ private struct StatsTab: View {
             }
             InfoSection(title: "Compaction") {
                 CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath)
+            }
+            if let state = store.postCompaction, !state.isEmpty {
+                InfoSection(title: "Kept after compaction") {
+                    PostCompactionCard(store: store, state: state)
+                }
+            }
+            if let b = store.contextBreakdown, !b.files.isEmpty {
+                InfoSection(title: "Files in context") {
+                    ForEach(Array(b.files.enumerated()), id: \.element.path) { i, f in
+                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
+                        ShareRow(label: f.path.hasPrefix("./") ? String(f.path.dropFirst(2)) : f.path, tokens: f.tokens,
+                                 share: b.totalTokens > 0 ? Double(f.tokens) / Double(b.totalTokens) : 0, mono: true)
+                    }
+                }
+            }
+            if store.contextBreakdownLoading && store.contextBreakdown == nil || store.contextBreakdown?.consumers.isEmpty == false {
+                InfoSection(title: "Consumers") {
+                    if let b = store.contextBreakdown, !b.consumers.isEmpty {
+                        ForEach(Array(b.consumers.enumerated()), id: \.element.name) { i, c in
+                            if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
+                            ShareRow(label: c.name, tokens: c.tokens, share: c.percentage / 100,
+                                     fixedShare: c.fixedTokens.flatMap { f in c.variableTokens.map { _ in b.totalTokens > 0 ? Double(f) / Double(b.totalTokens) : 0 } })
+                        }
+                    } else {
+                        ProgressView().frame(maxWidth: .infinity).padding(20)
+                    }
+                }
             }
             InfoSection(title: "Cost this session", trailing: store.usage.isEmpty ? nil : InfoFormat.cost(store.totalCost),
                         trailingColor: XumColor.contentPrimary) {
@@ -351,6 +382,19 @@ private struct StatsTab: View {
                         Text("Some prices are unknown.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                             .padding(.horizontal, 14).frame(minHeight: 40)
                     }
+                    if store.subagentCount > 0 {
+                        Divider().overlay(XumColor.border).padding(.leading, 14)
+                        Text("Includes \(InfoFormat.cost(store.subagentCost)) from \(store.subagentCount) open sub-agent\(store.subagentCount == 1 ? "" : "s").")
+                            .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                            .padding(.horizontal, 14).frame(minHeight: 40)
+                    }
+                }
+            }
+            if let health = store.cacheHealth {
+                InfoSection(title: "Prompt cache", trailing: health.readRatio.map { "\(Int(($0 * 100).rounded()))% read" } ?? "– read") {
+                    InfoRow(label: "Writes", value: InfoFormat.tokens(health.writeTokens))
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    InfoRow(label: "Rewrite cost", value: health.rewriteCost.map(InfoFormat.cost) ?? "–")
                 }
             }
             if let last = store.timing?.last {
@@ -364,9 +408,15 @@ private struct StatsTab: View {
             }
         }
         .task { await store.followTiming() }
-        // A finished turn changes the totals.
+        .task(id: breakdownModel) { if let breakdownModel { await store.loadContextBreakdown(model: breakdownModel) } }
+        // A finished turn changes the totals and what fills the context.
         .onChange(of: chat?.isStreaming) { _, streaming in
-            if streaming == false { Task { await store.loadUsage() } }
+            guard streaming == false else { return }
+            Task {
+                await store.loadUsage()
+                await store.loadPostCompaction()
+                if let breakdownModel { await store.loadContextBreakdown(model: breakdownModel) }
+            }
         }
     }
 
@@ -445,6 +495,130 @@ private struct StatsTab: View {
         if let window = use.window { parts.append("\(InfoFormat.tokens(use.tokens)) of \(InfoFormat.tokens(window)) tokens") }
         if let contextModel { parts.append(ModelName.display(contextModel)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// One token consumer or file: its share of the context as a bar, with tool definitions
+/// (`fixedShare`) shaded apart from the calls when the server splits them.
+private struct ShareRow: View {
+    let label: String
+    let tokens: Int
+    let share: Double
+    var fixedShare: Double?
+    var mono = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label)
+                    .font(mono ? XumTextStyle.code.font(size: 13) : XumTextStyle.callout.font(size: 15))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer(minLength: 12)
+                Text("\(InfoFormat.tokens(tokens)) · \(String(format: "%.1f", share * 100))%")
+                    .textStyle(.meta).monospacedDigit().foregroundStyle(XumColor.contentSecondary)
+                    .fixedSize()
+            }
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(XumColor.surfaceQuaternary)
+                    Capsule().fill(XumColor.contentPrimary).frame(width: g.size.width * min(max(share, 0), 1))
+                    if let fixedShare {
+                        Capsule().fill(XumColor.contentSecondary).frame(width: g.size.width * min(max(fixedShare, 0), 1))
+                    }
+                }
+            }
+            .frame(height: 4)
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The plan and file diffs compaction attaches to the next message (web PostCompactionSection).
+/// Each row includes or excludes its item; the file header toggles every file.
+private struct PostCompactionCard: View {
+    let store: WorkspaceInfoStore
+    let state: PostCompactionState
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let plan = state.planPath {
+                item(PostCompactionState.planItem, title: "Plan file", detail: (plan as NSString).lastPathComponent)
+            }
+            if !state.trackedFilePaths.isEmpty {
+                if state.planPath != nil { Divider().overlay(XumColor.border).padding(.leading, 14) }
+                let items = state.trackedFilePaths.map(PostCompactionState.fileItem)
+                let included = items.filter { !state.excluded.contains($0) }.count
+                HStack {
+                    Text("\(included) of \(items.count) file diffs").textStyle(.callout, size: 15).foregroundStyle(XumColor.contentSecondary)
+                    Spacer(minLength: 12)
+                    Button(included == 0 ? "Include all" : "Exclude all") { toggle(items, included > 0) }
+                        .buttonStyle(CardChipStyle(kind: .secondary))
+                        .disabled(busy)
+                }
+                .padding(.horizontal, 14)
+                .frame(minHeight: 50)
+                ForEach(Array(zip(state.trackedFilePaths, names)), id: \.0) { path, name in
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                    item(PostCompactionState.fileItem(path), title: name, mono: true)
+                }
+            }
+            if let error = store.postCompactionError {
+                Divider().overlay(XumColor.border).padding(.leading, 14)
+                Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+            }
+        }
+    }
+
+    /// File names, with the parent folder when two tracked files share a name (as the web does).
+    private var names: [String] {
+        let last = state.trackedFilePaths.map { ($0 as NSString).lastPathComponent }
+        return zip(state.trackedFilePaths, last).map { path, name in
+            let parts = path.split(separator: "/")
+            return last.filter { $0 == name }.count > 1 && parts.count > 1 ? parts.suffix(2).joined(separator: "/") : name
+        }
+    }
+
+    private func item(_ id: String, title: String, detail: String? = nil, mono: Bool = false) -> some View {
+        let excluded = state.excluded.contains(id)
+        return Button { toggle([id], !excluded) } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(mono ? XumTextStyle.code.font(size: 13) : XumTextStyle.callout.font(size: 15))
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .lineLimit(1).truncationMode(.middle)
+                    if let detail { Text(detail).textStyle(.meta).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.middle) }
+                }
+                .opacity(excluded ? 0.5 : 1)
+                Spacer(minLength: 12)
+                Image(systemName: excluded ? "eye.slash" : "eye")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(excluded ? XumColor.contentSecondary : XumColor.contentPrimary)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityLabel(title)
+        .accessibilityValue(excluded ? "Excluded" : "Included")
+        .accessibilityHint(excluded ? "Include in context" : "Exclude from context")
+    }
+
+    private func toggle(_ items: [String], _ excluded: Bool) {
+        busy = true
+        Task {
+            await store.setExcluded(items, excluded)
+            busy = false
+        }
     }
 }
 
