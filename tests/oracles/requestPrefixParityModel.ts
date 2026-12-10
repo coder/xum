@@ -303,7 +303,19 @@ export interface ChatHistory {
    * row, as turnRequestBuilder runs it after every build.
    */
   allRowsLeave: boolean;
+  /** How large the chat's MCP Apps context texts are (appContextText). */
+  appContextSize: AppContextSize;
 }
+
+/**
+ * The size of a chat's MCP Apps context texts: a map zoom line, or a view's text padded so that
+ * the zoom 3 and zoom 4 texts together are exactly the context budget (CONTEXT_BUDGET_BYTES) or
+ * one byte more, so a third block meets a run of exactly the budget or just past it. A section
+ * holds up to MCP_APP_MODEL_CONTEXT_MAX_VIEWS views of MCP_APP_MODEL_CONTEXT_MAX_BYTES each, so
+ * a 32 KB section is two full views. The padding is multi-byte, so its UTF-8 bytes and its
+ * UTF-16 length differ.
+ */
+export type AppContextSize = "small" | "atBudget" | "overBudget";
 
 /**
  * Rows chat.jsonl can hold that no current writer writes: a hand edit's or an older build's,
@@ -479,6 +491,8 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
     true
   ),
   switchTo: fc.constantFrom<SwitchedClient>("openai", "openrouter"),
+  // Only chats with MCP Apps views read it.
+  appContextSize: fc.constantFrom<AppContextSize>("small", "small", "atBudget", "overBudget"),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -878,10 +892,10 @@ export const sdkRetries = (end: PlanEnd): number =>
   end.kind === "error" && end.status >= 500 ? 2 : 0;
 
 /** The context a turn is built with: the turn before it's, unless a view changed it. */
-function contextFor(appContext: boolean, view: ViewChange, before: string | null): string | null {
-  if (!appContext || view === "close") return null;
+function contextFor(history: ChatHistory, view: ViewChange, before: string | null): string | null {
+  if (!history.appContext || view === "close") return null;
   if (view === "same") return before;
-  return appContextText(view === "zoom3" ? 3 : 4);
+  return appContextText(view === "zoom3" ? 3 : 4, history.appContextSize);
 }
 
 export function resolveChat(history: ChatHistory): Plan {
@@ -914,7 +928,7 @@ export function resolveChat(history: ChatHistory): Plan {
   for (const [index, turn] of history.turns.entries()) {
     const on = thinkingOf(index);
     const start = startAfter(previous);
-    const appContext = contextFor(history.appContext, turn.view, turns.at(-1)?.appContext ?? null);
+    const appContext = contextFor(history, turn.view, turns.at(-1)?.appContext ?? null);
     // A deferred search's result opens the next step's response (docs: the API runs the search
     // in the next request). The recorded exchange opens with no result, so that step streams
     // its text in a scripted response instead.
@@ -996,7 +1010,7 @@ export function resolveChat(history: ChatHistory): Plan {
     agent: turns[turns.length - 1].agent,
     thinking: thinkingOf(index),
     dropToolMedia,
-    appContext: contextFor(history.appContext, "same", turns.at(-1)?.appContext ?? null),
+    appContext: contextFor(history, "same", turns.at(-1)?.appContext ?? null),
     start,
     before: [],
     user: start === "resume" ? null : { text: FINAL_WAKE, image: false, sequence: written },
@@ -1264,9 +1278,22 @@ export const STREAMED = {
 /** The one-pixel PNG a user row and the image tools carry. */
 export const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-/** MCP Apps model context, as turnRequestBuilder builds the request-only row. */
-export const appContextText = (zoom: number) =>
-  `<mcp-app-context>\n<view server="maps" name="map">zoom ${zoom}</view>\n</mcp-app-context>`;
+/**
+ * MCP Apps model context, as turnRequestBuilder builds the request-only row. A padded text is
+ * half the context budget in UTF-8 bytes, and zoom 4's one byte more past the budget
+ * (AppContextSize): the padding is 地 (three bytes, one UTF-16 unit), then ASCII to the byte.
+ */
+export function appContextText(zoom: number, size: AppContextSize = "small"): string {
+  const open = `<mcp-app-context>\n<view server="maps" name="map">zoom ${zoom}`;
+  const close = "</view>\n</mcp-app-context>";
+  if (size === "small") return `${open}${close}`;
+  const bytes = CONTEXT_BUDGET_BYTES / 2 + (size === "overBudget" && zoom === 4 ? 1 : 0);
+  const pad = bytes - utf8Bytes(open + close);
+  return `${open} ${"地".repeat(Math.floor((pad - 1) / 3))}${".".repeat((pad - 1) % 3)}${close}`;
+}
+
+/** The UTF-8 bytes of a text: how the context budget counts a block. */
+export const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
 
 // ---------------------------------------------------------------------------------------------
 // Entries: a request's conversation as the laws compare it. An Anthropic entry is one content
@@ -1975,6 +2002,54 @@ export function newestSentContext(plan: Plan, index: number): string | null {
     if (block != null) return block;
   }
   return null;
+}
+
+/**
+ * The context budget: 64 KB, MCP_APP_MODEL_CONTEXT_MAX_VIEWS (4) × MCP_APP_MODEL_CONTEXT_MAX_BYTES
+ * (16 KB), the largest section one request can carry. Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-10 (context cap, Option A).
+ */
+export const CONTEXT_BUDGET_BYTES = 64 * 1024;
+
+/**
+ * The run before turn N's new block: the UTF-8 bytes of the blocks the turns before it sent since
+ * the newest block that trimmed, that block included. A block trims when the run before it is
+ * past the budget (trimsContext), and it starts the next run alone.
+ */
+export function contextRunBytes(plan: Plan, index: number): number {
+  let run = 0;
+  for (let earlier = 0; earlier < index; earlier++) {
+    const block = contextBlockOf(plan, earlier);
+    if (block == null) continue;
+    run = (run > CONTEXT_BUDGET_BYTES ? 0 : run) + utf8Bytes(block);
+  }
+  return run;
+}
+
+/**
+ * Whether turn N's new block trims: the blocks the request would send before it total more than
+ * the budget, so it sends none of them. Decision by Thomas Kosiewski (GitHub ThomasK33),
+ * 2026-12-10 (context cap, Option A): "For every request that adds an MCP Apps context block
+ * while the context blocks it would send before that block total more than 64 KB (the UTF-8 bytes
+ * of their texts, MCP_APP_MODEL_CONTEXT_MAX_VIEWS × MCP_APP_MODEL_CONTEXT_MAX_BYTES), the request
+ * sends none of those earlier blocks, and every later request starts with its bytes."
+ */
+export const trimsContext = (plan: Plan, index: number): boolean =>
+  contextBlockOf(plan, index) != null && contextRunBytes(plan, index) > CONTEXT_BUDGET_BYTES;
+
+/** The newest turn at or before turn N whose new block trimmed (trimsContext), or -1. */
+export function contextTrimmedAt(plan: Plan, index: number): number {
+  for (let turn = index; turn >= 0; turn--) if (trimsContext(plan, turn)) return turn;
+  return -1;
+}
+
+/** Whether an entry is the request-only row of one of the chat's MCP Apps context blocks. */
+function isContextEntry(plan: Plan, entry: Entry): boolean {
+  return plan.turns.some(
+    (turn) =>
+      turn.appContext != null &&
+      canonical(contextRowEntries(plan.wire, turn.appContext)) === canonical([entry])
+  );
 }
 
 /**
@@ -2885,8 +2960,16 @@ function owedSince(
   starts.set(index, owed.length);
   const dropped = toolMediaDroppedAt(plan, index);
   const cut = dropped > from ? (starts.get(dropped) ?? 0) : 0;
+  // The context blocks before the newest block that trimmed leave every request from it on
+  // (trimsContext); a request of `from` or after it already left them out.
+  const trimmed = contextTrimmedAt(plan, index);
+  const superseded = new Set(
+    owed
+      .slice(0, trimmed > from ? (starts.get(trimmed) ?? 0) : 0)
+      .filter((item) => isContextEntry(plan, item.entry))
+  );
   return startOwed(plan, expected, index).map((start) =>
-    owedRebuildForm(plan, index, [...owed, ...start], cut)
+    owedRebuildForm(plan, index, [...owed, ...start], cut).filter((item) => !superseded.has(item))
   );
 }
 
