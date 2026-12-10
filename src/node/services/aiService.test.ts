@@ -31,6 +31,7 @@ import { RUNTIME_SCRATCH_DIR_NAME } from "@/node/runtime/runtimeScratchDir";
 import { RuntimeError } from "@/node/runtime/Runtime";
 import * as agentDefinitionsService from "@/node/services/agentDefinitions/agentDefinitionsService";
 import { DisposableTempDir } from "@/node/services/tempDir";
+import type { XumToolBridgeTurn } from "@/node/services/xumToolBridge/xumToolBridgeService";
 
 import { createTaskTool } from "./tools/task";
 import { createTestToolConfig } from "./tools/testHelpers";
@@ -1929,6 +1930,52 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(xumEnv?.MUX_COSTS_USD).toBe(expected);
     expect(xumEnv?.XUM_COSTS_USD).toBe(expected);
   });
+
+  // bash-only experiment: only with it on does bash get the `xum tool` bridge, whose requests
+  // resolve the tools the turn attempt sent and are keyed by the turn's assistant message.
+  it.each([true, false])(
+    "gives bash the xum tool bridge only with bash-only on (%s)",
+    async (on) => {
+      using xumHome = new DisposableTempDir("ai-service-xum-tool-bridge");
+      const metadata = createLocalWorkspaceMetadata("xum-tool-bridge", xumHome.path);
+      const readTool = tool({
+        description: "read",
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: { file_read: readTool },
+        experimentsService: await experimentsServiceWith(
+          xumHome.path,
+          on ? [EXPERIMENT_IDS.BASH_ONLY] : []
+        ),
+      });
+      const turns: XumToolBridgeTurn[] = [];
+      harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        forTurn: (turn) => {
+          turns.push(turn);
+          return { openCall: () => Promise.resolve(null) };
+        },
+      };
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString: KNOWN_MODELS.SONNET.id,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      const toolConfig = harness.getToolsForModelSpy.mock.calls[0]?.[1];
+      expect(toolConfig?.xumToolBridge !== undefined).toBe(on);
+      expect(turns.length).toBe(on ? 1 : 0);
+      if (on) {
+        expect(turns[0].workspaceId).toBe(metadata.id);
+        expect(turns[0].messageId).toBe(toolConfig?.hookTurn?.turnId ?? "");
+        expect(Object.keys(turns[0].turnTools())).toContain("file_read");
+      }
+    }
+  );
 
   describe("startup transport failures (#4438)", () => {
     const transportError = () => new RuntimeError("ssh: Connection refused", "network");

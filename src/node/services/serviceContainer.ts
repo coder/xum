@@ -68,6 +68,7 @@ import type { McpOauthService } from "@/node/services/mcpOauthService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { IdleCompactionService } from "@/node/services/idleCompactionService";
 import type { IdleDispatcher } from "@/node/services/idleDispatcher";
 import type { CoderService } from "@/node/services/coderService";
@@ -105,6 +106,7 @@ import {
   Analytics,
   HistoryIndex,
   BackgroundProcessManagerTag,
+  XumToolBridge,
   Backup,
   BrowserBridgeServerTag,
   BrowserBridgeTokenManagerTag,
@@ -301,6 +303,7 @@ export class ServiceContainer {
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
+  public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
   // reports every step and the total wall time from the start of core init.
   private startupStartedAt: number | undefined;
@@ -420,6 +423,7 @@ export class ServiceContainer {
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
+    this.xumToolBridge = get(XumToolBridge);
     assert(
       new Set(this.startupCoreSteps.map((step) => step.name)).size === this.startupCoreSteps.length,
       "startupCoreSteps names must be unique (they key stepDurationsMs)"
@@ -850,6 +854,7 @@ export class ServiceContainer {
     this.idleCompactionService.stop();
     await this.browserBridgeServer.stop();
     await this.bashAiProxy.stop();
+    await this.xumToolBridge.stop();
     this.browserSessionStateHub.dispose();
     this.browserBridgeTokenManager.dispose();
     await this.timelineService.flush();
@@ -1034,6 +1039,8 @@ export class ServiceContainer {
     await shutdownStep("backgroundProcessManager.terminateAll", () =>
       this.backgroundProcessManager.terminateAll()
     );
+    // After the processes end (a clean shutdown closes the bridge last).
+    await shutdownStep("xumToolBridge.stop", () => this.xumToolBridge.stop());
     await shutdownStep("timelineService.flush", () => this.timelineService.flush());
     // Config change listeners (MemoryService and others) never unsubscribe: close the
     // config.json watches so a torn-down container gets no more foreign-edit callbacks.

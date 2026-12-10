@@ -2211,7 +2211,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
       sandbox?: "off";
-      sandboxReadPaths?: readonly string[];
+      sandboxReadPaths?: string[];
       unsetHostEnv?: readonly string[];
     }
   ): Promise<

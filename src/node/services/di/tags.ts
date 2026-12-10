@@ -22,6 +22,7 @@ import type {
 import type { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { AIService } from "@/node/services/aiService";
 import type { AutoModelRouter } from "@/node/services/autoModelRouter";
 import type { AnalyticsService } from "@/node/services/analytics/analyticsService";
@@ -240,6 +241,10 @@ export class WorkspaceOperationAdmissionTag extends Context.Service<
   WorkspaceOperationAdmissionTag,
   WorkspaceOperationAdmission
 >()("xum/WorkspaceOperationAdmission") {}
+/** The `xum tool` bridge (bash-only experiment); its listener starts on the first token. */
+export class XumToolBridge extends Context.Service<XumToolBridge, XumToolBridgeService>()(
+  "xum/XumToolBridge"
+) {}
 /** Late-bound collaborators of the turn request builder (a mutable record, filled by wiring). */
 export class TurnRequestBuilderBindingsTag extends Context.Service<
   TurnRequestBuilderBindingsTag,
@@ -435,6 +440,7 @@ export type CoreTags =
   | WorkspaceNamingTag
   | WorkspaceWorkflowRunsTag
   | WorkspaceOperationAdmissionTag
+  | XumToolBridge
   | TurnRequestBuilderBindingsTag;
 
 /**

@@ -49,6 +49,7 @@ import {
   WorkspaceGoal,
   WorkspaceMcpOverrides,
   WorkspaceTurnManagerTag,
+  XumToolBridge,
   type CoreRootTags,
   type CoreTags,
 } from "@/node/services/di/tags";
@@ -82,6 +83,7 @@ const CORE_FIELD_TAGS: Record<keyof CoreServices, Context.Key<CoreTags, unknown>
   memoryService: Memory,
   memoryMetaService: MemoryMeta,
   memoryConsolidationService: MemoryConsolidation,
+  xumToolBridge: XumToolBridge,
   turnRequestBuilderBindings: TurnRequestBuilderBindingsTag,
 };
 

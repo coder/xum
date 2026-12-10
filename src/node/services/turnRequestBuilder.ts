@@ -121,6 +121,11 @@ import type { DesktopNotifications } from "@/node/services/desktopNotifications/
 import type { HostFiles, HostPaths } from "@/node/services/hostFiles/hostFiles";
 import type { RuntimeFactory } from "@/node/services/runtimeFactory/runtimeFactoryService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import type {
+  BashCallBridge,
+  XumToolBridgeService,
+  XumToolBridgeTurn,
+} from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
 import type { DevToolsService } from "@/node/services/devToolsService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
@@ -1109,6 +1114,25 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   computerUseService?: ComputerUseService;
   /** Routes AI calls from bash commands through Xum so their spend is accounted. */
   bashAiProxy?: Pick<BashAiProxyService, "envFor" | "noteBlocked">;
+  /** The `xum tool` bridge of this process (bash-only experiment). */
+  xumToolBridge?: Pick<XumToolBridgeService, "forTurn">;
+}
+
+/**
+ * The `xum tool` bridge of a turn attempt's bash calls: with the bash-only experiment on a local
+ * or worktree runtime only. Other runtimes cannot reach a host loopback listener or run the
+ * host's `xum`; Windows bash needs PATH translation that the shim does not do yet.
+ */
+function xumToolBridgeOpener(
+  bridge: TurnRequestBuilderBindings["xumToolBridge"],
+  experimentEnabled: boolean,
+  runtimeType: ReturnType<typeof getRuntimeType>
+): (turn: XumToolBridgeTurn) => BashCallBridge | undefined {
+  const usable =
+    experimentEnabled &&
+    (runtimeType === "local" || runtimeType === "worktree") &&
+    process.platform !== "win32";
+  return usable && bridge !== undefined ? (turn) => bridge.forTurn(turn) : () => undefined;
 }
 
 /**
@@ -2699,6 +2723,11 @@ export class TurnRequestBuilder {
     const memoryToolEligible =
       memoryExperimentEnabled && this.dependencies.bindings.memoryService !== undefined;
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
+    const openXumToolBridge = xumToolBridgeOpener(
+      this.dependencies.bindings.xumToolBridge,
+      isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
+      runtimeType
+    );
     // The scratch dir lives where commands run: the host session dir for local/worktree, the
     // remote host or container otherwise (runtimeScratchDir.ts). Undefined leaves
     // XUM_SCRATCH_DIR unset, e.g. a devcontainer whose daemon cannot see host paths. Remote
@@ -3434,11 +3463,19 @@ export class TurnRequestBuilder {
             seed.effectiveThinkingLevel
           ).providerRequestMessages;
 
+        // The tools this attempt sends, which its bash calls' bridge requests resolve (set below,
+        // once assembly is final).
+        let bridgedTurnTools: Readonly<Record<string, Tool>> = {};
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(
           seed.toolsModelString,
           {
             ...toolsForModelConfig,
+            xumToolBridge: openXumToolBridge({
+              workspaceId,
+              messageId: assistantMessageId,
+              turnTools: () => bridgedTurnTools,
+            }),
             hookTurn: { ...hookTurn },
             capabilityModelString: seed.capabilityModelString,
             // Per attempt: a fallback model that calls set_goal must price and
@@ -3633,6 +3670,7 @@ export class TurnRequestBuilder {
           tools: attemptTools,
           ptcEnabled,
         });
+        bridgedTurnTools = attemptTools;
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.

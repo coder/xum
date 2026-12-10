@@ -103,14 +103,38 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   }
 }
 
+/** The workspace and operation a request names, after the transport checks. */
+function requestTarget(req: http.IncomingMessage): { workspaceId: string; op: string } {
+  // A page in a browser can send requests to loopback; it cannot make its Host this listener's.
+  if (req.headers.host !== `127.0.0.1:${req.socket.localPort}`) {
+    throw new BridgeRefusal(403, "wrong host");
+  }
+  if (req.method !== "POST") throw new BridgeRefusal(405, "bridge requests are POSTs");
+  const match = REQUEST_PATH.exec(req.url ?? "");
+  try {
+    if (match !== null) return { workspaceId: decodeURIComponent(match[1]), op: match[2] };
+  } catch {
+    // A malformed escape names no workspace.
+  }
+  throw new BridgeRefusal(404, "not a bridge path");
+}
+
+function bearerToken(req: http.IncomingMessage): string | undefined {
+  const authorization = req.headers.authorization;
+  return authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : undefined;
+}
+
 export class XumToolBridgeService {
   private readonly tokens = new BridgeTokenRegistry();
   private listening: Promise<number> | undefined;
   private server: http.Server | undefined;
   private shim: Promise<XumShim> | undefined;
   private stopped = false;
+  private readonly ops: ReadonlyMap<string, BridgeOp>;
 
-  constructor(private readonly options: XumToolBridgeServiceOptions) {}
+  constructor(private readonly options: XumToolBridgeServiceOptions) {
+    this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
+  }
 
   forTurn(turn: XumToolBridgeTurn): BashCallBridge {
     return { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }) };
@@ -211,38 +235,26 @@ export class XumToolBridgeService {
   }
 
   private async dispatch(req: http.IncomingMessage, res: http.ServerResponse): Promise<unknown> {
-    // A page in a browser can send requests to loopback; it cannot make its Host this listener's.
-    if (req.headers.host !== `127.0.0.1:${req.socket.localPort}`) {
-      throw new BridgeRefusal(403, "wrong host");
-    }
-    const match = REQUEST_PATH.exec(req.url ?? "");
-    if (match === null) throw new BridgeRefusal(404, "not a bridge path");
-    if (req.method !== "POST") throw new BridgeRefusal(405, "bridge requests are POSTs");
-    const authorization = req.headers.authorization;
-    const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
-    let workspaceId: string;
-    try {
-      workspaceId = decodeURIComponent(match[1]);
-    } catch {
-      throw new BridgeRefusal(404, "not a bridge path");
-    }
-    const call = token === undefined ? undefined : this.tokens.resolve(token, workspaceId);
+    const target = requestTarget(req);
+    const call = this.tokens.resolve(bearerToken(req), target.workspaceId);
     if (call === undefined) {
       throw new BridgeRefusal(
         401,
         "the bridge refused this token: a Stop or Terminate revoked it, or it belongs to another workspace"
       );
     }
-    const ops = this.options.ops ?? BRIDGE_OPS;
-    const op = Object.hasOwn(ops, match[2]) ? ops[match[2]] : undefined;
-    if (op === undefined) throw new BridgeRefusal(404, `unknown bridge operation: ${match[2]}`);
+    const op = this.ops.get(target.op);
+    if (op === undefined) throw new BridgeRefusal(404, `unknown bridge operation: ${target.op}`);
     const input = await readJsonBody(req);
     const disconnected = new AbortController();
     res.once("close", () => {
       if (!res.writableFinished) disconnected.abort();
     });
-    const signal = AbortSignal.any([disconnected.signal, call.revoked]);
-    const result = await op({ call, input, signal });
+    const result = await op({
+      call,
+      input,
+      signal: AbortSignal.any([disconnected.signal, call.revoked]),
+    });
     if (call.revoked.aborted) throw new BridgeRefusal(401, "the token was revoked during the call");
     return result;
   }

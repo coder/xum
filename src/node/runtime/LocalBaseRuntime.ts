@@ -458,13 +458,16 @@ export abstract class LocalBaseRuntime implements Runtime {
     const script = `${agentCgroupEnrollmentLineForProject(this.agentCgroupProjectPath())}${nonInteractivePrelude}\n${pathEnvPrelude}\n${command}`;
 
     const callerEnv = options.env ?? {};
-    const { env: mergedEnv, path: effectivePath } = localExecEnv(callerEnv, options.hostEnv);
+    const { env: mergedEnv, path: effectivePath } = localExecEnv(
+      callerEnv,
+      options.hostEnv,
+      options.unsetHostEnv
+    );
     const childEnv = optOut.env({
       ...mergedEnv,
       ...NON_INTERACTIVE_ENV_VARS,
       PATH: effectivePath,
     });
-    for (const key of options.unsetHostEnv ?? []) delete childEnv[key];
 
     // Null when the sandbox is off, not on macOS, or the caller opts out. Throws (and runs
     // nothing) when the sandbox applies but cannot start: it never falls back to running

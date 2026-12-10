@@ -59,6 +59,21 @@ async function bootstrapCli(): Promise<void> {
   startCli();
 }
 
+interface CliModule {
+  main: () => Promise<number>;
+}
+
+/** Runs a subcommand module's main() and exits with its code. */
+function runMain(cli: CliModule): void {
+  void cli
+    .main()
+    .then(exitAfterStdoutFlush)
+    .catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    });
+}
+
 function startCli(): void {
   const env = detectCliEnvironment();
   const subcommand = getSubcommand(process.argv, env);
@@ -87,14 +102,7 @@ function startCli(): void {
     }
     process.argv.splice(env.firstArgIndex, 1); // Remove "workflow"/"wf" since workflow.ts defines .name("xum workflow")
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const workflowCli = require("./workflow") as { main: () => Promise<number> };
-    void workflowCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./workflow") as CliModule);
   } else if (subcommand === "trust") {
     if (!isCommandAvailable("trust", env)) {
       console.error("The 'trust' command is only available via the CLI (bun xum trust).");
@@ -103,25 +111,11 @@ function startCli(): void {
     }
     process.argv.splice(env.firstArgIndex, 1); // Remove "trust" since trust.ts defines .name("xum trust")
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const trustCli = require("./trust") as { main: () => Promise<number> };
-    void trustCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./trust") as CliModule);
   } else if (subcommand === "tool") {
     process.argv.splice(env.firstArgIndex, 1);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const toolCli = require("./tool") as { main: () => Promise<number> };
-    void toolCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./tool") as CliModule);
   } else if (subcommand === "server") {
     process.argv.splice(env.firstArgIndex, 1);
     // eslint-disable-next-line @typescript-eslint/no-require-imports

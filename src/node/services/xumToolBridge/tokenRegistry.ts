@@ -58,7 +58,8 @@ export class BridgeTokenRegistry {
   }
 
   /** The call a live token belongs to, if it was minted for this workspace. */
-  resolve(token: string, workspaceId: string): BridgeCall | undefined {
+  resolve(token: string | undefined, workspaceId: string): BridgeCall | undefined {
+    if (token === undefined) return undefined;
     const call = this.byDigest.get(digestOf(token))?.call;
     return call?.workspaceId === workspaceId ? call : undefined;
   }

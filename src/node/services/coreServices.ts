@@ -27,6 +27,7 @@ import type { ProviderService } from "@/node/services/providerService";
 import type { AIService } from "@/node/services/aiService";
 import type { AutoModelRouter } from "@/node/services/autoModelRouter";
 import type { TurnRequestBuilderBindings } from "@/node/services/turnRequestBuilder";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { StreamManager } from "@/node/services/streamManager";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { SessionUsageService } from "@/node/services/sessionUsageService";
@@ -105,5 +106,7 @@ export interface CoreServices {
   memoryService: MemoryService;
   memoryMetaService: MemoryMetaService;
   memoryConsolidationService: MemoryConsolidationService;
+  /** The `xum tool` bridge; a root stops it in its teardown (it revokes every token). */
+  xumToolBridge: XumToolBridgeService;
   turnRequestBuilderBindings: TurnRequestBuilderBindings;
 }

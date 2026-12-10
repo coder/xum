@@ -67,11 +67,14 @@ import {
   WorkspaceTurnManagerTag,
   WorkspaceWorkflowRunsTag,
   WorkspaceOperationAdmissionTag,
+  XumToolBridge,
   type CoreRootTags,
   type CoreTags,
   type StoreTags,
 } from "@/node/services/di/tags";
 import { makeEvaluationService } from "@/node/services/evaluation/evaluationService";
+import { resolveXumCliLaunch } from "@/node/services/xumToolBridge/shim";
+import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { ExtensionMetadataService } from "@/node/services/ExtensionMetadataService";
 import { HistoryService } from "@/node/services/historyService";
 import { IdleDispatcher } from "@/node/services/idleDispatcher";
@@ -249,6 +252,16 @@ export const MemoryLive = Layer.effect(
   Effect.gen(function* () {
     return new MemoryService(yield* ConfigTag, yield* MemoryMeta);
   })
+);
+
+// Lazy: the listener and the shim appear on the first bridge token (bash-only experiment).
+export const XumToolBridgeLive = Layer.effect(
+  XumToolBridge,
+  Effect.map(
+    ConfigTag,
+    (config) =>
+      new XumToolBridgeService({ xumHome: config.rootDir, cliLaunch: resolveXumCliLaunch() })
+  )
 );
 
 export const DesktopInputCoordinatorLive = Layer.effect(
@@ -631,6 +644,7 @@ export const CoreWiringLive: Layer.Layer<
     const taskService = yield* Task;
     const workspaceTurnManager = yield* WorkspaceTurnManagerTag;
     const idleDispatcher = yield* IdleDispatcherTag;
+    const xumToolBridge = yield* XumToolBridge;
 
     // Write tombstones are process-local removal knowledge; the shared config
     // is the authority (with XUM_ALLOW_MULTIPLE_INSTANCES a downgraded backend
@@ -673,6 +687,8 @@ export const CoreWiringLive: Layer.Layer<
     });
 
     turnRequestBuilderBindings.memoryService = memoryService;
+    turnRequestBuilderBindings.xumToolBridge = xumToolBridge;
+    workspaceService.setXumToolBridge(xumToolBridge);
 
     turnRequestBuilderBindings.mcpServerManager = mcpServerManager;
     streamManager.setMCPServerManager(mcpServerManager);
@@ -803,6 +819,7 @@ const S1 = Layer.mergeAll(
   WorkspaceLifecycleGatesLive,
   WorkspaceNamingLive,
   WorkspaceWorkflowRunsLive,
+  XumToolBridgeLive,
   TurnRequestBuilderBindingsLive
 );
 // WorkspaceExternalEditorsLive and WorkspaceOperationAdmissionLive read S1's WorkspaceLifecycleGatesTag.
@@ -857,6 +874,7 @@ export function coreServicesFromContext(context: Context.Context<CoreTags>): Cor
     memoryService: Context.get(context, Memory),
     memoryMetaService: Context.get(context, MemoryMeta),
     memoryConsolidationService: Context.get(context, MemoryConsolidation),
+    xumToolBridge: Context.get(context, XumToolBridge),
     turnRequestBuilderBindings: Context.get(context, TurnRequestBuilderBindingsTag),
   };
 }
