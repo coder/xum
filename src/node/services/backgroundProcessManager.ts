@@ -18,7 +18,6 @@ import {
   BG_OUTPUT_SUBDIR,
   backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
-import { EXIT_CODE_SIGNAL_BASE } from "@/node/runtime/backgroundCommands";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
@@ -412,18 +411,21 @@ const EXIT_WAKE_MONITOR_CONFIG: BackgroundProcessMonitorConfig = {
 };
 
 /**
- * Whether a settlement is an exit of the process's own, the only one an exit wake reports. A code
- * above EXIT_CODE_SIGNAL_BASE is the nohup wrapper's record of a signal, a negative code is Xum's
- * abort or timeout of a migrated command, "killed" is a Xum terminate, and a migrated local
- * command reports a signal death as code 0 with the signal on its evidence.
+ * Whether a settlement is an exit of the process's own, the only one an exit wake reports. A
+ * negative code is Xum's abort or timeout of a migrated command, "killed" is a Xum terminate, and
+ * the handle holds the signal evidence. No code range stands in for that evidence: a script can
+ * exit 200 on its own, and ssh exits 255 for an ordinary failure. A missed wake leaves the model
+ * waiting forever, so only evidence of a signal withholds one.
  */
-function exitedOnItsOwn(terminal: MonitorTerminalStatus, handle: BackgroundHandle): boolean {
+async function exitedOnItsOwn(
+  terminal: MonitorTerminalStatus,
+  handle: BackgroundHandle
+): Promise<boolean> {
   return (
     terminal.status === "exited" &&
     terminal.exitCode != null &&
     terminal.exitCode >= 0 &&
-    terminal.exitCode <= EXIT_CODE_SIGNAL_BASE &&
-    handle.localProcess?.exitSignal == null
+    !(await handle.exitedBySignal())
   );
 }
 
@@ -1509,6 +1511,12 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     if (monitor.stopped || this.shuttingDown) return;
 
     await this.scanSettlementOutput(proc, monitor);
+    // The one decision that differs for an exit wake: it owes a wake only for an exit of the
+    // process's own, so a signal or a Xum termination settles it silently. Its evidence read is
+    // the last await, so the guard below covers it too.
+    const wakeOnExit = watchesOutput(monitor)
+      ? monitor.wakeOnExit
+      : await exitedOnItsOwn(terminal, proc.handle);
     // A rejected scan read skips scanSettlementOutput's success-path guard, and the
     // wake_on_exit=false branch below has no later guard of its own — recheck here so cancellation
     // or a mid-scan beginShutdown can never leak a pending-match emit past this point.
@@ -1529,11 +1537,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const retainedMatchedThroughOffset = includeMatched
       ? monitor.matchedThroughOffset
       : retainedMatch?.matchedThroughOffset;
-    // The one decision that differs for an exit wake: it owes a wake only for an exit of the
-    // process's own, so a signal or a Xum termination settles it silently.
-    const wakeOnExit = watchesOutput(monitor)
-      ? monitor.wakeOnExit
-      : exitedOnItsOwn(terminal, proc.handle);
     monitor.settlementDisposition = {
       status: terminal.status,
       ...(terminal.exitCode !== undefined ? { exitCode: terminal.exitCode } : {}),

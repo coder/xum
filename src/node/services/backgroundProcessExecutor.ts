@@ -162,6 +162,9 @@ export function backgroundOutputLogPath(outputDir: string): string {
 /** Exit code filename */
 const EXIT_CODE_FILENAME = "exit_code";
 
+/** The empty file the wrapper's TERM traps create (buildWrapperScript): a signal ended it. */
+const EXIT_SIGNAL_FILENAME = "exit_signal";
+
 /** Per-process spawn-record filenames that survive an app crash (see localBgWorkspaceDir). */
 export const BG_META_FILENAME = "meta.json";
 export const BG_EXIT_CODE_FILENAME = EXIT_CODE_FILENAME;
@@ -206,12 +209,13 @@ function computeOutputPaths(
   bgOutputDir: string,
   workspaceId: string,
   processId: string
-): { outputDir: string; outputPath: string; exitCodePath: string } {
+): { outputDir: string; outputPath: string; exitCodePath: string; exitSignalPath: string } {
   const outputDir = `${bgOutputDir}/${workspaceId}/${processId}`;
   return {
     outputDir,
     outputPath: backgroundOutputLogPath(outputDir),
     exitCodePath: `${outputDir}/${EXIT_CODE_FILENAME}`,
+    exitSignalPath: `${outputDir}/${EXIT_SIGNAL_FILENAME}`,
   };
 }
 
@@ -302,7 +306,7 @@ export async function spawnProcess(
   const quotePath = quotePathForShell;
 
   // Compute output paths (unified output.log instead of separate stdout/stderr)
-  const { outputDir, outputPath, exitCodePath } = computeOutputPaths(
+  const { outputDir, outputPath, exitCodePath, exitSignalPath } = computeOutputPaths(
     bgOutputDir,
     options.workspaceId,
     options.processId
@@ -350,11 +354,11 @@ export async function spawnProcess(
     // restart can reuse a previous session's directory. A stale exit_code from that prior
     // process would be trusted as proof that the NEW process exited — both by getExitCode()
     // and by crash-orphan archive gating — so it must be gone before the wrapper's trap owns
-    // the file again.
+    // the file again. A stale exit_signal would likewise withhold the new process's exit wake.
     // In the sandbox (see recordWriter), so a link a command put in place of a record folder
     // cannot make Xum create a folder where it points.
     const prepared = await writeRecord(
-      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)}`
+      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}`
     );
     if (prepared.exitCode !== 0) {
       await removeOutputDirBestEffort();
@@ -384,6 +388,7 @@ export async function spawnProcess(
 
   const wrapperScript = buildWrapperScript({
     exitCodePath,
+    exitSignalPath,
     cwd: options.cwd,
     cwdEnvVar: BACKGROUND_CWD_ENV,
     env: wrapperExports(runtime, wrapperEnv),
@@ -452,9 +457,10 @@ export async function spawnProcess(
     const probe: SpawnRecordProbe = spawnRecordsAreHostLocal(runtime)
       ? new LocalFsSpawnRecordProbe(
           await realRecordPath(tempDir, outputPath),
-          await realRecordPath(tempDir, exitCodePath)
+          await realRecordPath(tempDir, exitCodePath),
+          await realRecordPath(tempDir, exitSignalPath)
         )
-      : new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, quotePath);
+      : new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, exitSignalPath, quotePath);
     const handle = new RuntimeBackgroundHandle(
       runtime,
       pid,
@@ -509,6 +515,8 @@ interface SpawnRecordProbe {
   ): Promise<BackgroundOutputRead>;
   /** Raw exit marker contents; "" when the marker does not exist yet (process still running). */
   readExitCodeMarker(): Promise<string>;
+  /** Whether exit_signal exists, as any file type: the wrapper got SIGTERM. */
+  hasExitSignalMarker(): Promise<boolean>;
 }
 
 /** Bytes a bounded read loads past its limit, to finish a UTF-8 character cut there. */
@@ -635,7 +643,8 @@ async function readStreamBytes(stream: ReadableStream<Uint8Array>): Promise<Buff
 class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
   constructor(
     private readonly outputPath: string,
-    private readonly exitCodePath: string
+    private readonly exitCodePath: string,
+    private readonly exitSignalPath: string
   ) {}
 
   outputFileSize(): Promise<number> {
@@ -663,6 +672,16 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
     }
     return readRecordFile(this.exitCodePath);
   }
+
+  async hasExitSignalMarker(): Promise<boolean> {
+    try {
+      await fs.lstat(this.exitSignalPath);
+      return true;
+    } catch (error) {
+      if (isErrnoWithCode(error, "ENOENT")) return false;
+      throw error;
+    }
+  }
 }
 
 /** What the remote read prints on stderr when tail fails (see readOutputFrom). */
@@ -681,6 +700,7 @@ class ShellSpawnRecordProbe implements SpawnRecordProbe {
     private readonly runtime: Runtime,
     private readonly outputPath: string,
     private readonly exitCodePath: string,
+    private readonly exitSignalPath: string,
     private readonly quotePath: (p: string) => string
   ) {}
 
@@ -757,6 +777,20 @@ class ShellSpawnRecordProbe implements SpawnRecordProbe {
     this.assertProbeSucceeded("getExitCode", result.exitCode);
     return result.stdout;
   }
+
+  async hasExitSignalMarker(): Promise<boolean> {
+    const exitSignalPath = this.quotePath(this.exitSignalPath);
+    // Exit 0 when the marker exists (-L: a dangling link too), 1 when it does not; anything else
+    // is a failed probe.
+    const result = await execBuffered(
+      this.runtime,
+      `[ -e ${exitSignalPath} ] || [ -L ${exitSignalPath} ]`,
+      { cwd: FALLBACK_CWD, timeout: 10, ...XUM_INTERNAL }
+    );
+    if (result.exitCode === 1) return false;
+    this.assertProbeSucceeded("exitedBySignal", result.exitCode);
+    return true;
+  }
 }
 
 /**
@@ -821,6 +855,16 @@ class RuntimeBackgroundHandle implements BackgroundHandle {
 
   getExitCodeForMonitor(): Promise<BackgroundMonitorProbeResult<number | null>> {
     return this.probeForMonitor(() => this.getExitCodeStrict());
+  }
+
+  /** Reads the marker the wrapper's TERM traps create; a failed read is no evidence. */
+  async exitedBySignal(): Promise<boolean> {
+    try {
+      return await this.probe.hasExitSignalMarker();
+    } catch (error) {
+      log.debug(`RuntimeBackgroundHandle.exitedBySignal: Error: ${errorMsg(error)}`);
+      return false;
+    }
   }
 
   /**
@@ -1172,6 +1216,11 @@ class MigratedBackgroundHandle implements BackgroundHandle {
 
   getExitCode(): Promise<number | null> {
     return Promise.resolve(this.exitCodeValue);
+  }
+
+  /** A local exec reports a signal death as exit code 0 and the signal on its evidence. */
+  exitedBySignal(): Promise<boolean> {
+    return Promise.resolve(this.localProcess?.exitSignal != null);
   }
 
   async terminate(): Promise<void> {

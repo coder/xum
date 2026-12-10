@@ -4948,6 +4948,7 @@ describe("BackgroundProcessManager", () => {
       const stubHandle: BackgroundHandle = {
         outputDir: path.join(workspaceDir, "migrated-live"),
         getExitCode: () => Promise.resolve(null),
+        exitedBySignal: () => Promise.resolve(false),
         terminate: () => Promise.resolve(),
         dispose: () => Promise.resolve(),
         writeMeta: () => Promise.resolve(),

@@ -131,7 +131,7 @@ export type BackgroundMonitorProbeResult<T> =
 export interface LocalChildProcess extends HolderEvidence {
   /**
    * Set when the child exits: the signal that ended it, else null. A local exec reports a signal
-   * death as exit code 0, so an exit wake (BackgroundProcessManager) reads the signal here.
+   * death as exit code 0, so a migrated handle's exitedBySignal reads the signal here.
    */
   exitSignal?: NodeJS.Signals | null;
 }
@@ -158,6 +158,12 @@ export interface BackgroundHandle {
 
   /** Strict exit-code probe used only by monitor polling. */
   getExitCodeForMonitor?(): Promise<BackgroundMonitorProbeResult<number | null>>;
+
+  /**
+   * After exit: whether the handle has evidence that a signal ended the process, whatever exit
+   * code it recorded. False without evidence, including when the evidence cannot be read.
+   */
+  exitedBySignal(): Promise<boolean>;
 
   /**
    * Terminate the process (SIGTERM → wait → SIGKILL).

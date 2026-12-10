@@ -2,9 +2,6 @@ import { shellQuote } from "@/common/utils/shell";
 import { buildGuardedCommand, buildShellExport } from "./shellEnv";
 export { shellQuote };
 
-/** Exit codes above this record a signal: 128 + N for signal N, the shell's convention. */
-export const EXIT_CODE_SIGNAL_BASE = 128;
-
 /** Exit code for process killed by SIGKILL (128 + 9) */
 export const EXIT_CODE_SIGKILL = 137;
 
@@ -39,6 +36,8 @@ export function parsePid(output: string): number | null {
 export interface WrapperScriptOptions {
   /** Path where exit code will be written */
   exitCodePath: string;
+  /** Path of the empty file the wrapper creates when it receives SIGTERM (see buildWrapperScript) */
+  exitSignalPath: string;
   /** Working directory for the script */
   cwd: string;
   /** Name of the environment variable containing the translated cwd; takes precedence over cwd. */
@@ -49,7 +48,7 @@ export interface WrapperScriptOptions {
 
 /**
  * Build the wrapper script that captures exit code and sets up environment.
- * Pattern: set -- "$1" "$0" "$BASH" && trap 'echo $? > exit_code' EXIT && trap 'exit 143' TERM && cd /path && export K=V || exit; "$3" -c "$1" "$2"
+ * Pattern: set -- "$1" "$0" "$BASH" && trap 'echo $? > exit_code' EXIT && trap ': > exit_signal; exit 143' TERM && cd /path && export K=V || exit; trap 'S=$?; : > exit_signal; exit $S' TERM; "$3" -c "$1" "$2"
  *
  * The user script is not part of the wrapper: buildSpawnCommand passes it as `$1`, and the
  * wrapper runs it in a child bash. The wrapper stays alive as the recorded PID (the process group
@@ -62,6 +61,11 @@ export interface WrapperScriptOptions {
  * `)`, and a syntax error anywhere would run no line. The child bash parses the script line by
  * line, like `bash -c script`. The script is an argument, not quoted text inside the wrapper, so
  * the spawn command is no longer than before.
+ *
+ * Both TERM traps also create the empty exit_signal file before they exit, so the record shows
+ * that a signal, not the script, ended the wrapper whatever code it records (an exit wake reads
+ * it). The file exists before exit_code does. Signals the wrapper does not trap (SIGINT, SIGQUIT,
+ * SIGKILL) leave none.
  *
  * Known differences: `$$` in the script is the child's PID, not the process group ID, and a stop
  * prints `Terminated` with the child command line instead of the script's command. Bash does not
@@ -79,6 +83,7 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
   //
   // Instead, assign the (quoted) path to a variable and reference it from the trap.
   parts.push(`__MUX_EXIT_CODE_PATH=${shellQuote(options.exitCodePath)}`);
+  parts.push(`__MUX_EXIT_SIGNAL_PATH=${shellQuote(options.exitSignalPath)}`);
   // Bash sets $BASH to its own path at startup. It is saved as positional parameter $3 (after
   // the script in $1 and buildSpawnCommand's $0 in $2), not in a variable: the env exports below
   // can replace any variable, including BASH, but not a positional parameter.
@@ -87,7 +92,7 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
   // Without a TERM trap, bash killed by SIGTERM runs the EXIT trap with `$?` = 0, so a stopped
   // process would record 0. This trap runs only on SIGTERM and makes the EXIT trap record 128+15,
   // which lets buildPublishExitCodeCommand publish a stop's code only when no file exists.
-  parts.push(`trap 'exit ${EXIT_CODE_SIGTERM}' TERM`);
+  parts.push(`trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit ${EXIT_CODE_SIGTERM}' TERM`);
 
   // Change to working directory
   if (options.cwdEnvVar) {
@@ -113,8 +118,11 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
   // killed it, or the code of the script's own TERM trap, which a stop must keep. During the
   // setup steps above there is no child status yet, so the TERM trap there exits 143. A SIGTERM
   // in the instant between this trap and the child's start records 0, like the gap between the
-  // EXIT and TERM traps above.
-  return buildGuardedCommand(parts, `trap 'exit $?' TERM; "$3" -c "$1" "$2"`);
+  // EXIT and TERM traps above. The trap saves `$?` before the marker write replaces it.
+  return buildGuardedCommand(
+    parts,
+    `trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM; "$3" -c "$1" "$2"`
+  );
 }
 
 /**
