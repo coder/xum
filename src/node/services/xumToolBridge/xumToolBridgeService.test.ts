@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as path from "node:path";
-import type { Tool } from "ai";
+import { jsonSchema, type Tool } from "ai";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
 import type { XumCliLaunch } from "./shim";
@@ -139,7 +139,13 @@ describe("XumToolBridgeService", () => {
     expect((await post(b, "whoami")).status).toBe(200);
 
     await bridge.stop();
-    await expect(post(b, "whoami")).rejects.toThrow();
+    // The listener is closed: the request cannot connect.
+    expect(
+      await post(b, "whoami").then(
+        () => "answered",
+        () => "unreachable"
+      )
+    ).toBe("unreachable");
     expect(
       await bridge
         .forTurn({ workspaceId: "ws-b", messageId: "m", turnTools: () => ({}) })
@@ -155,7 +161,8 @@ describe("XumToolBridgeService", () => {
     let sent: Readonly<Record<string, Tool>> = {};
     const grant = await openCall(bridge, "ws-a", "call-1", () => sent);
     // The attempt assigns its final tool map after the bash tool was built.
-    sent = { file_read: {} as Tool, task: {} as Tool };
+    const stub: Tool = { inputSchema: jsonSchema({ type: "object" }) };
+    sent = { file_read: stub, task: stub };
     expect((await post(grant, "tools")).body.result).toEqual(["file_read", "task"]);
   });
 

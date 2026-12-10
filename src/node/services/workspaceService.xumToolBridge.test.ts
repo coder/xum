@@ -2,7 +2,7 @@
 // that Stop stops), on Terminate of the call's process in the background-processes banner, and
 // when the workspace stops. Driven through the real WorkspaceService entry points with a real
 // bridge: a token is live when its bridge request is answered.
-import * as fs from "fs";
+import * as fs from "fs/promises";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
@@ -43,7 +43,7 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
   beforeEach(async () => {
     ({ config, historyService, cleanup } = await createTestHistoryService());
     projectPath = path.join(config.rootDir, "project");
-    fs.mkdirSync(projectPath, { recursive: true });
+    await fs.mkdir(projectPath, { recursive: true });
     for (const id of [PARENT, CHILD, OTHER]) {
       await config.addWorkspace(projectPath, {
         id,

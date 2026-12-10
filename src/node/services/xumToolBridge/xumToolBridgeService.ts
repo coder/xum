@@ -106,7 +106,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 /** The workspace and operation a request names, after the transport checks. */
 function requestTarget(req: http.IncomingMessage): { workspaceId: string; op: string } {
   // A page in a browser can send requests to loopback; it cannot make its Host this listener's.
-  if (req.headers.host !== `127.0.0.1:${req.socket.localPort}`) {
+  if (req.headers.host !== `127.0.0.1:${String(req.socket.localPort)}`) {
     throw new BridgeRefusal(403, "wrong host");
   }
   if (req.method !== "POST") throw new BridgeRefusal(405, "bridge requests are POSTs");

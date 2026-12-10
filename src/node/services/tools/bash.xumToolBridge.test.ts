@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "fs";
+import * as fs from "fs/promises";
 import * as path from "path";
 import { randomUUID } from "crypto";
 import type { BashToolResult } from "@/common/types/tools";
@@ -41,7 +41,7 @@ function setup(options: { bridge: boolean }) {
   const manager = new BackgroundProcessManager(path.join(dir.path, "bg"));
   cleanups.push(async () => {
     await manager.terminateAll();
-    fs.rmSync(`/tmp/mux-bashes/${workspaceId}`, { recursive: true, force: true });
+    await fs.rm(`/tmp/mux-bashes/${workspaceId}`, { recursive: true, force: true });
   });
   const config = createTestToolConfig(dir.path, { workspaceId });
   config.backgroundProcessManager = manager;
@@ -62,7 +62,7 @@ function setup(options: { bridge: boolean }) {
 async function waitForLine(file: string): Promise<string> {
   const deadline = Date.now() + 10_000;
   for (;;) {
-    const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    const text = await fs.readFile(file, "utf8").catch(() => "");
     if (text.includes("\n")) return text.split("\n")[0];
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${file}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -79,8 +79,8 @@ describe("bash with the xum tool bridge", () => {
   it("gives the call its own token and the xum shim, and no instance API token", async () => {
     const { workspaceId, config } = setup({ bridge: true });
     // tool_env runs first and may rewrite PATH; the shim still comes first.
-    fs.mkdirSync(path.join(config.cwd, ".xum"));
-    fs.writeFileSync(path.join(config.cwd, ".xum", "tool_env"), "export PATH=/usr/bin:/bin\n");
+    await fs.mkdir(path.join(config.cwd, ".xum"));
+    await fs.writeFile(path.join(config.cwd, ".xum", "tool_env"), "export PATH=/usr/bin:/bin\n");
 
     const result = (await createBashTool(config).execute!(
       { script: PROBE, timeout_secs: 30, run_in_background: false, display_name: "probe" },
@@ -139,11 +139,14 @@ describe("bash with the xum tool bridge", () => {
       const processId =
         result.success && "backgroundProcessId" in result ? result.backgroundProcessId : "";
 
-      expect(JSON.parse(await waitForLine(path.join(dir, "first"))).workspaceId).toBe(workspaceId);
+      const first = JSON.parse(await waitForLine(path.join(dir, "first"))) as {
+        workspaceId: string;
+      };
+      expect(first.workspaceId).toBe(workspaceId);
       expect(await waitForLine(path.join(dir, "api"))).toBe("unset");
 
       bridge.revokeProcess(workspaceId, processId);
-      fs.writeFileSync(path.join(dir, "go"), "");
+      await fs.writeFile(path.join(dir, "go"), "");
       expect(await waitForLine(path.join(dir, "code"))).toBe("1");
     });
   }
