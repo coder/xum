@@ -25,6 +25,8 @@ struct WorkspaceInfoView: View {
     /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
     var onOpenChildWorkspace: ((String) -> Void)?
     @State private var shelfError: String?
+    /// A bare `/goal complete` opens the Goal tab's completion summary editor.
+    @State private var goalCompleteRequested = false
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
@@ -81,7 +83,8 @@ struct WorkspaceInfoView: View {
                             case .timeline: EmptyView()
                             case .workflows: WorkflowsTab(store: store.workflows)
                             case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
-                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil)
+                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil,
+                                                completeRequested: $goalCompleteRequested)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -95,6 +98,12 @@ struct WorkspaceInfoView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(XumColor.surfacePrimary)
         .presentationDragIndicator(.visible)
+        .task(id: chat?.goalTabRequest?.id) {
+            guard let request = chat?.takeGoalTabRequest() else { return }
+            detail = nil
+            tab = .goal
+            goalCompleteRequested = request.completeInput
+        }
     }
 
     private func open(_ d: Detail) { withAnimation(.easeOut(duration: 0.2)) { detail = d } }

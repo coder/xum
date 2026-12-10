@@ -413,6 +413,8 @@ struct ChatView: View {
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
+            // The info panel takes the request once it shows.
+            .onChange(of: store?.goalTabRequest?.id) { if store?.goalTabRequest != nil { openInfo() } }
             .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo, sheet: sizeClass != .regular)) { old, new in
                 if new.takesFocus(from: old) { composerFocus.blur() }
             }
@@ -1452,7 +1454,10 @@ struct ChatView: View {
             store.report(SlashCommands.sideChatRefusal)
             return
         }
-        switch SlashCommands.parse(text, skills: store.skills) {
+        var command = SlashCommands.parse(text, skills: store.skills)
+        // With attachments, /goal <objective> is sent as a message, which keeps the files.
+        if case .goal(.set)? = command, !attachments.isEmpty { command = nil }
+        switch command {
         case nil:
             // Captured before markPickSent: a re-pick equal to the saved settings retires the
             // pick at once, and its deliberate intent must still ride the send (the web
@@ -1513,6 +1518,12 @@ struct ChatView: View {
             Task { await store.dream() }
         case .refine(let apply)?:
             Task { await store.refine(apply: apply) }
+        case .goal(.set)? where !inline.isEmpty:
+            // #4126: the objective reaches the model as quoted text, so a skill it names never loads.
+            let name = inline[0].skillName
+            store.report("/goal sends $\(name) to the model as plain text, so the skill does not run. Set the goal without it, then send /\(name) (or a message with $\(name)). To keep the text as written, wrap it in backticks.")
+        case .goal(let goal)?:
+            Task { await store.goal(goal, typed: typed) }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
         }

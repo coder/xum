@@ -66,7 +66,7 @@ struct GoalSnapshot: Hashable, Sendable {
     }
 }
 
-enum GoalFormat {
+nonisolated enum GoalFormat {
     /// formatGoalCents.
     static func cents(_ c: Int) -> String { String(format: "$%.2f", Double(c) / 100) }
 
@@ -135,6 +135,14 @@ struct GoalDefaults: Hashable, Sendable {
     var json: JSONValue {
         ["defaultBudgetCents": .number(Double(defaultBudgetCents)), "defaultTurnCap": defaultTurnCap.map { .number(Double($0)) } ?? .null,
          "alwaysRequireExplicitBudget": .bool(alwaysRequireExplicitBudget)]
+    }
+
+    /// loadGoalDefaults: the global defaults under the workspace's override; either one that
+    /// cannot be read falls back.
+    static func load(workspaceId: String, call: ComposerDraft.Call) async -> GoalDefaults {
+        let config = try? await call("config/getConfig", nil)
+        let override = try? await call("workspace/goalDefaults/get", ["workspaceId": .string(workspaceId)])
+        return GoalDefaults(json: config?["goalDefaults"]).merged(GoalDefaultsOverride(json: override))
     }
 
     /// mergeGoalDefaults: each non-nil override field wins.
