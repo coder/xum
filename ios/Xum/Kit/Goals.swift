@@ -266,14 +266,54 @@ final class GoalStore {
         await boardCall("workspace/reviveArchivedGoal", goalId)
     }
 
+    /// UpcomingAdder: queues a goal behind the current one; blank fields take the effective defaults.
+    func addUpcoming(objective: String, budget: Int??, turnCap: Int??) async -> Bool {
+        if !defaultsLoaded { await loadDefaults() }
+        let r = defaults.resolve(budget: budget, turnCap: turnCap)
+        return await boardCall("workspace/addUpcomingGoal", ["objective": .string(objective), "budgetCents": Self.number(r.budgetCents),
+                                                             "turnCap": Self.number(r.turnCap)])
+    }
+
+    /// UpcomingRowEditor: sends only the fields that changed (nil clears a limit); no change makes no call.
+    func updateUpcoming(_ goal: GoalSnapshot, objective: String, budget: Int?, turnCap: Int?) async -> Bool {
+        var patch: [String: JSONValue] = [:]
+        if objective != goal.objective { patch["objective"] = .string(objective) }
+        if budget != goal.budgetCents { patch["budgetCents"] = Self.number(budget) }
+        if turnCap != goal.turnCap { patch["turnCap"] = Self.number(turnCap) }
+        guard !patch.isEmpty else { return true }
+        patch["goalId"] = .string(goal.goalId)
+        return await boardCall("workspace/updateUpcomingGoal", patch)
+    }
+
+    /// promoteUpcomingGoal: the server moves a live current goal back to the head of the queue.
+    func promote(_ goalId: String) async -> Bool {
+        await boardCall("workspace/promoteUpcomingGoal", goalId)
+    }
+
+    /// The web reorders by drag; a move sends the same whole order. A move off either end is refused.
+    func moveUpcoming(_ goalId: String, by offset: Int) async -> Bool {
+        var ids = entries(.upcoming).map(\.id)
+        guard let from = ids.firstIndex(of: goalId), ids.indices.contains(from + offset) else { return false }
+        ids.swapAt(from, from + offset)
+        return await boardCall("workspace/reorderUpcomingGoals", ["upcomingIds": .array(ids.map(JSONValue.string))])
+    }
+
     private func boardCall(_ procedure: String, _ goalId: String) async -> Bool {
-        let ok = await run { _ = try await self.client.call(procedure, .object(self.ws.merging(["goalId": .string(goalId)]) { $1 })) }
+        await boardCall(procedure, ["goalId": .string(goalId)])
+    }
+
+    private func boardCall(_ procedure: String, _ fields: [String: JSONValue]) async -> Bool {
+        let ok = await run { _ = try await self.client.call(procedure, .object(self.ws.merging(fields) { $1 })) }
         if ok { await loadBoard() }
         return ok
     }
 
-    func setOverride(_ next: GoalDefaultsOverride) {
-        guard defaultsLoaded else { return }
+    private static func number(_ n: Int?) -> JSONValue { n.map { .number(Double($0)) } ?? .null }
+
+    @discardableResult
+    func setOverride(_ next: GoalDefaultsOverride) -> Task<Void, Never>? {
+        guard defaultsLoaded else { return nil }
+        let prior = override
         override = next
         let previous = overrideWrite
         let body: JSONValue = .object(ws.merging([
@@ -281,7 +321,6 @@ final class GoalStore {
             "defaultTurnCap": next.defaultTurnCap.map { .number(Double($0)) } ?? .null,
             "alwaysRequireExplicitBudget": next.alwaysRequireExplicitBudget.map(JSONValue.bool) ?? .null,
         ]) { $1 })
-        let prior = override
         overrideWrite = Task {
             await previous?.value
             let ok = await run { _ = try await self.client.call("workspace/goalDefaults/set", body) }
@@ -289,6 +328,7 @@ final class GoalStore {
             // edit that already replaced this value keeps its own.
             if !ok, self.override == next { self.override = prior }
         }
+        return overrideWrite
     }
 
     func setGlobalDefaults(_ next: GoalDefaults) async {

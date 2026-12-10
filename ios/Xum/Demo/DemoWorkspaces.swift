@@ -54,6 +54,44 @@ nonisolated extension DemoState {
         return JSONValue.object(["byModel": .object(byModel), "version": 1]).setting("lastRequest", orRemoving: last)
     }
 
+    /// `tokenizer.calculateStats`: what fills the chat's context, at about four characters a
+    /// token. Each tool is a consumer; file_read output counts toward its file.
+    func contextStats(_ id: String) -> JSONValue {
+        func tokens(_ v: JSONValue?) -> Double {
+            guard let v else { return 0 }
+            return (Double(v.string?.count ?? v.prettyString.count) / 4).rounded(.up)
+        }
+        var consumers: [String: Double] = ["System": 2400]
+        var files: [String: Double] = [:]
+        for message in histories[id] ?? [] {
+            let role = message["role"]?.string == "user" ? "User" : "Assistant"
+            for part in message["parts"]?.array ?? [] {
+                if let name = part["toolName"]?.string {
+                    let n = tokens(part["input"]) + tokens(part["output"])
+                    consumers[name, default: 0] += n
+                    if name == "file_read", let path = part["input"]?["path"]?.string { files[path, default: 0] += n }
+                } else if part["type"]?.string == "text" {
+                    consumers[role, default: 0] += tokens(part["text"])
+                }
+            }
+        }
+        let total = consumers.values.reduce(0, +)
+        let sorted = consumers.sorted { $0.value > $1.value }
+        return ["consumers": .array(sorted.map { ["name": .string($0.key), "tokens": .number($0.value), "percentage": .number($0.value / total * 100)] }),
+                "topFilePaths": .array(files.sorted { $0.value > $1.value }.map { ["path": .string($0.key), "tokens": .number($0.value)] }),
+                "totalTokens": .number(total), "model": "anthropic:claude-sonnet-4-5"]
+    }
+
+    /// `workspace.getPostCompactionState`: the demo has no plans, so only the files the chat read.
+    func postCompactionState(_ id: String) -> JSONValue {
+        var paths: [String] = []
+        for part in (histories[id] ?? []).flatMap({ $0["parts"]?.array ?? [] }) where part["toolName"]?.string?.hasPrefix("file_") == true {
+            if let path = part["input"]?["path"]?.string, !paths.contains(path) { paths.append(path) }
+        }
+        return ["planPath": .null, "trackedFilePaths": .array(paths.map { .string($0) }),
+                "excludedItems": .array((postCompactionExcluded[id] ?? []).sorted().map { .string($0) })]
+    }
+
     /// One `workspace.stats.subscribe` snapshot: how long the chat's replies took.
     func stats(_ id: String) -> JSONValue {
         struct Timing { var total = 0.0, tool = 0.0, streaming = 0.0, ttft = 0.0, output = 0.0 }
@@ -226,6 +264,13 @@ extension DemoServer {
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
         case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
+        case "tokenizer/calculateStats": return id.map { .ok(state.contextStats($0)) } ?? .badRequest
+        case "workspace/getPostCompactionState": return id.map { .ok(state.postCompactionState($0)) } ?? .badRequest
+        case "workspace/setPostCompactionExclusion":
+            guard let id, let item = body?["itemId"]?.string, let excluded = body?["excluded"]?.bool else { return .badRequest }
+            guard exists else { return Self.workspaceNotFound }
+            if excluded { state.postCompactionExcluded[id, default: []].insert(item) } else { state.postCompactionExcluded[id]?.remove(item) }
+            return .success()
         case "workspace/timeline/list": return id.map { .ok(state.timelinePage($0, cursor: body?["cursor"]?.int, limit: body?["limit"]?.int ?? 50)) } ?? .badRequest
         case "workspace/timeline/preview": return id.map { .ok(state.timelinePreview($0, body: body)) } ?? .badRequest
         case "workspace/getAdditionalSystemContext": return id.map { .ok(state.systemContext[$0] ?? ["content": "", "enabled": true]) } ?? .badRequest
@@ -375,7 +420,7 @@ extension DemoServer {
     }
 
     /// `workspace.remove` answers success for a workspace that is already gone.
-    private func remove(_ id: String?) -> Reply {
+    func remove(_ id: String?) -> Reply {
         guard let id else { return .badRequest }
         if let turn = state.turns.removeValue(forKey: id) {
             turn.task?.cancel()
@@ -482,8 +527,11 @@ extension DemoServer {
                 + untracked.flatMap { ["\(count($0, "added"))", $0["path"]?.string ?? ""] }
             return ran(records.map { $0 + "\0" }.joined())
         }
-        if script.contains("git diff --no-index") || script.contains(#"git diff "$b" -- "#) {
-            let file = files.first { script.hasSuffix("'\($0["path"]?.string ?? "")'") || script.contains("'\($0["path"]?.string ?? "")';") }
+        if script.contains("git diff --no-index") || script.contains(" -M -- ") {
+            let file = files.first { f in
+                let quoted = "'\(f["path"]?.string ?? "")'"
+                return script.hasSuffix(quoted) || script.contains(quoted + ";")
+            }
             return ran(file?["diff"]?.string ?? "")
         }
         if script.contains("git diff --numstat") {

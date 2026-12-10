@@ -106,6 +106,9 @@ actor DemoServer {
 
     func open(_ request: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
         load()
+        if let (procedure, body) = Self.procedure(of: request), procedure == "projects/clone" {
+            return (clone(body), Self.response(request, status: 200, contentType: "text/event-stream"))
+        }
         guard let (procedure, body) = Self.procedure(of: request), let channel = channel(procedure, body) else {
             return (AsyncThrowingStream { $0.finish() }, Self.response(request, status: 501, contentType: "application/json"))
         }
@@ -192,7 +195,7 @@ actor DemoServer {
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
-        default: return workspaceReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
+        default: return workspaceReply(procedure, body) ?? projectsReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
 
@@ -354,7 +357,7 @@ actor DemoServer {
     }
 
     /// One oRPC event-iterator frame; a void event has no data line.
-    nonisolated private static func frame(_ event: JSONValue?) -> Data {
+    nonisolated static func frame(_ event: JSONValue?) -> Data {
         guard let event, let data = try? JSONEncoder().encode(event) else { return Data("event: message\n\n".utf8) }
         return Data("event: message\ndata: ".utf8) + data + Data("\n\n".utf8)
     }
@@ -399,6 +402,9 @@ nonisolated struct DemoState: Sendable {
     var config: JSONValue
     var providers: JSONValue
     var projects: [DemoProject]
+    /// The server's folders the directory picker walks, and which of them are not git repositories.
+    var folders: Set<String>
+    var nonGit: Set<String> = [DemoState.sketches]
     var mcp: [String: JSONValue]
     /// `workspace.mcp.get`, by workspace; the revision counts saves.
     var mcpOverrides: [String: JSONValue] = [:]
@@ -411,6 +417,8 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
+    var postCompactionExcluded: [String: Set<String>] = [:]
     /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.
     var goals: [String: JSONValue] = [:]
     var goalBoards: [String: [JSONValue]] = [:]
@@ -426,6 +434,7 @@ nonisolated struct DemoState: Sendable {
         projects = (fixtures.projects.array ?? []).compactMap { pair in
             pair[0]?.string.map { DemoProject(path: $0, config: (pair[1] ?? [:]).setting("workspaces", orRemoving: nil)) }
         }
+        folders = Set(projects.map(\.path) + [Self.sketches])
         mcp = fixtures.mcp
         sandbox = fixtures.sandbox
         limits = fixtures.limits
